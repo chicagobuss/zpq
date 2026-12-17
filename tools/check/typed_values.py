@@ -29,7 +29,7 @@ DECS = ("dec4", "dec8", "dec16")  # by the bytes the widest value needs
 FLOATS = ("f32", "f64")
 TIMES = ("tm_ms", "tm_us", "tm_ns")
 STAMPS, ZONED = ("ts_ms", "ts_us", "ts_ns"), ("tz_ms", "tz_us", "tz_ns")
-KINDS = ("bool", "str", "bytes", "date") + TIMES + STAMPS + ZONED + FLOATS + INTS + DECS
+KINDS = ("bool", "str", "bytes", "uuid", "flba", "date") + TIMES + STAMPS + ZONED + FLOATS + INTS + DECS
 NUMS = INTS + DECS + FLOATS
 MATH = tuple(k for k in NUMS if k != "u64")  # arithmetic over a UBIGINT is refused by name
 
@@ -111,6 +111,13 @@ def pool(kind, prec, scale, calm, rng, n):
     if kind == "bytes":
         return [b"", b"\x00", b"\xff", b"a", b"\x00\x01", b"\xff\xfe" * 40] + \
             [rng.randbytes(rng.randrange(1, 12)) for _ in range(n)]
+    if kind == "uuid":
+        ends = [b"\x00" * 16, b"\xff" * 16, b"\x7f" + b"\xff" * 15, b"\x80" + b"\x00" * 15,
+                bytes(range(16))]
+        return ends + [rng.randbytes(16) for _ in range(n)]
+    if kind == "flba":
+        return [b"\x00\x00\x00\x00", b"\xff\xff\xff\xff", b"abcd", b"\x22\x27\x5c\x0a"] + \
+            [rng.randbytes(4) for _ in range(n)]
     if kind == "date":
         ends = [dt.date(1970, 1, 1), dt.date(1969, 12, 31), dt.date(1, 1, 1), dt.date(9999, 12, 31), dt.date(2024, 2, 29),
                 dt.date(1900, 2, 28), dt.date(2262, 4, 11), dt.date(2000, 1, 1)]
@@ -178,7 +185,8 @@ def arrow_type(c):
         return pa.timestamp(unit)
     if c.kind in ZONED:
         return pa.timestamp(unit, "UTC")
-    return {"bool": pa.bool_(), "str": pa.string(), "bytes": pa.binary(), "date": pa.date32(), "f32": pa.float32(),
+    return {"bool": pa.bool_(), "str": pa.string(), "bytes": pa.binary(), "uuid": pa.uuid(), "flba": pa.binary(4),
+            "date": pa.date32(), "f32": pa.float32(),
             "f64": pa.float64(), "i8": pa.int8(), "i16": pa.int16(), "i32": pa.int32(), "i64": pa.int64(),
             "u8": pa.uint8(), "u16": pa.uint16(), "u32": pa.uint32(), "u64": pa.uint64()}[c.kind]
 
@@ -314,6 +322,9 @@ def literal(c, v):
         return "TRUE" if v else "FALSE"
     if k == "str":
         return "'%s'" % v.replace("'", "''")
+    if k == "uuid":
+        h = v.hex()
+        return "'%s-%s-%s-%s-%s'" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
     if k == "date":
         return "DATE '%04d-%02d-%02d'" % (v.year, v.month, v.day)
     if k in TIMES:
@@ -326,14 +337,14 @@ def literal(c, v):
 
 
 def usable(c, v):
-    """Values a literal can spell: bytes have none in both engines, and neither do NaN and infinity."""
-    return v is not None and c.kind != "bytes" and not (c.kind in FLOATS and (v != v or math.isinf(v)))
+    """Values a literal can spell: bytes/flba have none in both engines, and neither do NaN and infinity."""
+    return v is not None and c.kind not in ("bytes", "flba") and not (c.kind in FLOATS and (v != v or math.isinf(v)))
 
 
 def near(c, v, rng):
     """A value of the column, or its neighbour, so a comparison falls on both sides of a limit."""
     step = rng.choice((0, 0, 1, -1))
-    if step == 0 or c.kind in ("bool", "str"):
+    if step == 0 or c.kind in ("bool", "str", "uuid"):
         return v
     if c.kind in INTS:
         return min(max(v + step, RANGE[c.kind][0]), RANGE[c.kind][1])
@@ -659,12 +670,12 @@ def op_rounded_total(c, cols, rng):
     return ask(z % (c.name, n), z.replace("sum(", "fsum(") % (c.name, n), bound=["s"])
 
 
-HAVES = tuple(k for k in KINDS if k not in TIMES + ("bool",))  # HAVING refuses a TIME and a bare BOOLEAN by name
+HAVES = tuple(k for k in KINDS if k not in TIMES + ("bool", "uuid"))  # HAVING refuses TIME, UUID literal and bare BOOLEAN by name
 PARTS = ("date",) + STAMPS + ("tz_ms", "tz_us")
 OPS = (
     (op_bare, KINDS), (op_filter, KINDS), (op_filter_rows, KINDS), (op_compare, KINDS), (op_arith, MATH), (op_unary, MATH),
     (op_cast_number, NUMS), (op_cast_double, MATH), (op_cast_text, tuple(k for k in KINDS if k != "u64")),
-    (op_choose, MATH + ("bool", "str", "bytes", "date") + TIMES + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
+    (op_choose, MATH + ("bool", "str", "bytes", "uuid", "flba", "date") + TIMES + STAMPS + ZONED), (op_time_part, PARTS), (op_text, ("str",)),
     (op_total, KINDS), (op_group, KINDS), (op_group_value, KINDS), (op_having, HAVES), (op_having_key, HAVES),
     (op_distinct, KINDS), (op_order, KINDS), (op_top_group, KINDS), (op_window, KINDS), (op_window_group, KINDS), (op_rounded_total, ("i32", "str", "dec8")),
 )
@@ -745,12 +756,16 @@ def round_trip(args, work):
     ms, us = [0, 3723500, None, 86399999], [1, None, None, 3723500000]
     raw_b = [b"\xffa", b"\"'\\", None, b"\x00z"]
     utf_b = [b"caf\xc3\xa9", b"hi", None, b"ok"]
+    u_vals = [b"\x00" * 16, bytes(range(16)), None, b"\xff" * 16]
+    f4_vals = [b"\xffa\x00\x01", b"\"'\\x", None, b"abcd"]
+    f8_vals = [b"01234567", b"\x80\x81\x82\x83\x84\x85\x86\x87", None, b"abcdefgh"]
     pq.write_table(pa.table({
         "id": range(4), "b": [True, False, True, False], "ms": pa.array(ms, pa.time32("ms")), "us": pa.array(us, pa.time64("us")),
         "ns": pa.array([None if v is None else v * 1000 + 1 for v in us], pa.time64("ns")),
         "day": pa.array([0, 1, None, 3], pa.date32()), "ts": pa.array([0, 1, None, 3], pa.timestamp("ms")),
         "tz": pa.array([0, 1, None, 3], pa.timestamp("ns", "UTC")),
         "y": pa.array(raw_b, pa.binary()), "yu": pa.array(utf_b, pa.binary()),
+        "u": pa.array(u_vals, pa.uuid()), "f4": pa.array(f4_vals, pa.binary(4)), "f8": pa.array(f8_vals, pa.binary(8)),
         "s": pa.array(["x", "y", None, "z"], pa.string())}), os.path.join(work, "trip.parquet"))
     wide = [None if v is None else v * 1000 for v in ms]
     want = (
@@ -769,6 +784,11 @@ def round_trip(args, work):
         ("upper(yu)", pa.binary(), [b"CAF\xc3\x89", b"HI", None, b"OK"]),
         ("CAST(y AS VARCHAR)", pa.string(), ["\\xFFa", "\\x22\\x27\\x5C", None, "\\x00z"]),
         ("decode(yu)", pa.string(), ["caf\u00e9", "hi", None, "ok"]),
+        ("coalesce(u, u)", pa.uuid(), u_vals),
+        ("CAST(u AS VARCHAR)", pa.string(), ["00000000-0000-0000-0000-000000000000", "00010203-0405-0607-0809-0a0b0c0d0e0f", None, "ffffffff-ffff-ffff-ffff-ffffffffffff"]),
+        ("coalesce(f4, f4)", pa.binary(4), f4_vals),
+        ("coalesce(f4, f8)", pa.binary(), f4_vals),
+        ("CAST(f4 AS VARCHAR)", pa.string(), ["\\xFFa\\x00\\x01", "\\x22\\x27\\x5Cx", None, "abcd"]),
     )
     out = os.path.join(work, "trip-out.parquet")
     sql = "SELECT %s FROM '%s' ORDER BY id" % (", ".join("%s AS v%d" % (w[0], i) for i, w in enumerate(want)), os.path.join(work, "trip.parquet"))
@@ -778,7 +798,9 @@ def round_trip(args, work):
     got, faults = pq.read_table(out), []
     for i, (expr, kind, values) in enumerate(want):
         col = got.column(i)
-        if pa.types.is_binary(kind) or pa.types.is_string(kind):
+        if kind == pa.uuid():
+            raw = [None if v is None else v.bytes for v in col.to_pylist()]
+        elif pa.types.is_binary(kind) or pa.types.is_string(kind) or pa.types.is_fixed_size_binary(kind):
             raw = col.to_pylist()
         else:
             raw = col.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).to_pylist()

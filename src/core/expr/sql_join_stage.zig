@@ -517,8 +517,7 @@ pub fn carriedOf(raw: *const anyopaque, table: usize, name: []const u8) join.Car
 
 pub fn carriedAs(elem: schema.SchemaElement) join.Carried {
     if (elem.type != .FIXED_LEN_BYTE_ARRAY or schema.isFloat16(elem) or decimal.kindFromSchema(&elem) != null) return .value;
-    if (elem.converted_type == .INTERVAL) return .interval;
-    return if (elem.logical_type != null and elem.logical_type.? == .UUID) .uuid else .bytes;
+    return if (elem.converted_type == .INTERVAL) .interval else .value;
 }
 
 fn isSelect(node: *c.LpNode) bool {

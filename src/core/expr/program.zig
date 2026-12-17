@@ -79,6 +79,7 @@ pub const CallAttr = struct {
     temporal: ?ast.Temporal,
     utc: bool,
     bytes: ast.BytesKind,
+    fixed_len: ?i32,
     part: ?ast.DatePart,
     diff: ?ast.DiffPart,
     int: ?ast.IntType,
@@ -90,7 +91,7 @@ pub const CallAttr = struct {
     compiled: u4,
 };
 
-pub const CaseAttr = struct { temporal: ?ast.Temporal, utc: bool, bytes: ast.BytesKind, result_type: ast.Type, dec: ?ast.Dec };
+pub const CaseAttr = struct { temporal: ?ast.Temporal, utc: bool, bytes: ast.BytesKind, fixed_len: ?i32, result_type: ast.Type, dec: ?ast.Dec };
 pub const BinAttr = struct {
     op: ast.Op,
     /// The binder's DECIMAL spec. Not a function of the operands alone: `-x` is `0 - x` with x's own spec.
@@ -132,6 +133,7 @@ pub const Props = struct {
     temporal: ?ast.Temporal,
     utc: bool,
     bytes: ast.BytesKind,
+    fixed_len: ?i32,
     /// `Expr.mayBeNull`.
     nullable: bool,
     /// `Expr.isBoolean`.
@@ -929,6 +931,7 @@ pub const Builder = struct {
             .temporal = null,
             .utc = false,
             .bytes = .text,
+            .fixed_len = null,
             .nullable = false,
             .boolean = false,
             .float32 = .none,
@@ -979,6 +982,7 @@ pub const Builder = struct {
                 p.temporal = col.temporal;
                 p.utc = col.utc;
                 p.bytes = col.bytes;
+                p.fixed_len = col.fixed_len;
                 p.nullable = col.nullable;
                 p.boolean = col.physical_type == .BOOLEAN;
                 p.float32 = if (col.expr_type == .f64 and col.physical_type == .FLOAT) .exact else .none;
@@ -1035,6 +1039,7 @@ pub const Builder = struct {
                 p.temporal = call.temporal;
                 p.utc = call.utc;
                 p.bytes = call.bytes;
+                p.fixed_len = call.fixed_len;
                 var deepest: u32 = 0;
                 for (c.args) |a| deepest = @max(deepest, self.P(a).height);
                 p.height = 1 + deepest;
@@ -1094,6 +1099,7 @@ pub const Builder = struct {
                 p.temporal = k.temporal;
                 p.utc = k.utc;
                 p.bytes = k.bytes;
+                p.fixed_len = k.fixed_len;
                 const whens = (c.args.len - 1) / 2;
                 var deepest: u32 = 0;
                 var mix: Mix = .{};
@@ -1382,6 +1388,7 @@ pub const Builder = struct {
                     .temporal = k.temporal,
                     .utc = k.utc,
                     .bytes = k.bytes,
+                    .fixed_len = k.fixed_len,
                     .result_type = k.result_type,
                     .dec = k.dec,
                 } },
@@ -1624,6 +1631,7 @@ fn callAttr(c: ast.Call) CallAttr {
         .temporal = c.temporal,
         .utc = c.utc,
         .bytes = c.bytes,
+        .fixed_len = c.fixed_len,
         .part = c.part,
         .diff = c.diff,
         .int = c.int,

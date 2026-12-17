@@ -350,6 +350,11 @@ which DuckDB answers. Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted
 An unannotated `BYTE_ARRAY` (BLOB) stays unannotated through expressions (including CASE, `coalesce`, `least`, `greatest`,
 text functions, `||` and `string_agg`, so unannotated text files keep answering without writing invalid UTF-8); `CAST(b AS VARCHAR)`
 formats non-printable bytes and `"`, `'` and `\` as `\xHH`, and `decode(b)` checks UTF-8 and returns VARCHAR.
+A UUID (`FIXED_LEN_BYTE_ARRAY(16)` with the UUID annotation) stays a UUID through CASE, `coalesce`, `least`, `greatest`,
+`min`, `max`, `GROUP BY`, `DISTINCT`, `ORDER BY`, joins and windows; `CAST(u AS VARCHAR)` formats lowercase canonical
+`8-4-4-4-12` text, and text functions, `||`, `decode`, `string_agg`, `LIKE` and mixing UUID with another type are refused
+by name. Unannotated `FIXED_LEN_BYTE_ARRAY(n)` keeps its fixed width when all branches share `n`, widens to unannotated
+`BYTE_ARRAY` (BLOB) when mixed or passed through text functions, formats via `\xHH` in `CAST(... AS VARCHAR)` and takes `decode()`.
 A computed date or time (`make_date`, the casts, `date_trunc`, `epoch_ms`, `coalesce` of timestamps) is the DATE, TIME or
 TIMESTAMP a column of it would be, in its unit and time zone, wherever it leaves: a Parquet type, CSV text, a group key,
 a `min` or `max`; JSON and JSONL print the stored integer, as for a column. Each distinct text is computed once, a dictionary-coded

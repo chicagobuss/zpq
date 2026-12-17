@@ -729,7 +729,7 @@ pub fn resolveResult(func: AggFunc, arg: ?expr_ast.Expr) ResolveError!ResultShap
         // Text only: DuckDB casts anything else to text, which zpq has no spelling of that it can match.
         .string_agg => blk: {
             const e = arg orelse return error.BadAggArg;
-            if (e.typeOf() != .str) return error.UnsupportedAggType;
+            if (e.typeOf() != .str or e.isUuid()) return error.UnsupportedAggType;
             break :blk .bytes;
         },
         .approx_count_distinct => blk: {

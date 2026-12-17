@@ -378,8 +378,10 @@ pub const ColRef = struct {
     temporal: ?Temporal = null,
     /// The TIMESTAMP is UTC-adjusted (TIMESTAMP WITH TIME ZONE): the same integers, another SQL type.
     utc: bool = false,
-    /// What a `.str` column holds: UTF-8 text or unannotated/binary bytes (BLOB).
+    /// What a `.str` column holds: UTF-8 text, unannotated BLOB, UUID (FLBA(16)), or unannotated FLBA(n).
     bytes: BytesKind = .text,
+    /// Byte width when `bytes == .fixed` (`FIXED_LEN_BYTE_ARRAY(n)`).
+    fixed_len: ?i32 = null,
     /// A join's build column whose value another column's determines (`Fetch`): as a GROUP BY key it is dropped
     /// when that column is a key too, and its value fetched once per group.
     fetch: ?*const Fetch = null,
@@ -647,6 +649,7 @@ pub const Comparand = enum {
     double,
     boolean,
     string,
+    uuid,
     date,
     ts_ms,
     ts_us,
@@ -669,6 +672,7 @@ pub const Comparand = enum {
             else => {},
         }
         return switch (e.effectiveLogicalType() orelse return .exact) {
+            .UUID => .uuid,
             .DATE => .date,
             .TIME => |t| switch (t.unit) {
                 .MILLIS => .time_ms,
@@ -691,7 +695,7 @@ pub const Comparand = enum {
         };
         if (e.float32() != .none or e.isFloat16()) return .float;
         return switch (e.typeOf()) {
-            .str => .string,
+            .str => if (e.bytesKind() == .uuid) .uuid else .string,
             .f64 => .double,
             .i64, .dec => .exact,
         };
@@ -700,13 +704,13 @@ pub const Comparand = enum {
     /// A DATE, TIMESTAMP or TIME.
     pub fn isTime(self: Comparand) bool {
         return switch (self) {
-            .exact, .mean, .float, .double, .boolean, .string => false,
+            .exact, .mean, .float, .double, .boolean, .string, .uuid => false,
             else => true,
         };
     }
 
     pub fn comparable(a: Comparand, b: Comparand) bool {
-        return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string);
+        return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string or a == .uuid or b == .uuid);
     }
 
     /// Its SQL type, where that is one.
@@ -717,6 +721,7 @@ pub const Comparand = enum {
             .double => "DOUBLE",
             .boolean => "BOOLEAN",
             .string => "VARCHAR",
+            .uuid => "UUID",
             .date => "DATE",
             .ts_ms => "TIMESTAMP_MS",
             .ts_us => "TIMESTAMP",
@@ -791,6 +796,21 @@ pub const DatePart = enum {
 pub const BytesKind = enum {
     text,
     blob,
+    uuid,
+    fixed,
+};
+
+pub const blob_elem: schema.SchemaElement = .{
+    .type = .BYTE_ARRAY,
+    .type_length = null,
+    .repetition_type = .OPTIONAL,
+    .name = "",
+    .num_children = null,
+    .scale = null,
+    .precision = null,
+    .field_id = null,
+    .converted_type = null,
+    .logical_type = null,
 };
 
 pub const Call = struct {
@@ -807,6 +827,8 @@ pub const Call = struct {
     utc: bool = false,
     /// What a `.str` result holds (`Expr.bytesKind`).
     bytes: BytesKind = .text,
+    /// Byte width when `bytes == .fixed` (`FIXED_LEN_BYTE_ARRAY(n)`).
+    fixed_len: ?i32 = null,
     /// `date_trunc`/`date_part`'s part, resolved from the literal first argument.
     part: ?DatePart = null,
     /// `date_diff`'s unit.
@@ -839,6 +861,7 @@ pub const Case = struct {
     temporal: ?Temporal = null,
     utc: bool = false,
     bytes: BytesKind = .text,
+    fixed_len: ?i32 = null,
     whens: []const When,
     else_: ?*Expr,
     result_type: Type,
@@ -974,7 +997,7 @@ pub const Expr = union(enum) {
         return if (t.isTimeOfDay()) null else t;
     }
 
-    /// What this `.str` expression holds: UTF-8 text or BLOB bytes.
+    /// What this `.str` expression holds: UTF-8 text, BLOB, UUID, or fixed-length binary.
     pub fn bytesKind(self: Expr) BytesKind {
         return switch (self) {
             .col_ref => |c| c.bytes,
@@ -985,19 +1008,49 @@ pub const Expr = union(enum) {
         };
     }
 
+    pub fn fixedLen(self: Expr) ?i32 {
+        return switch (self) {
+            .col_ref => |c| c.fixed_len,
+            .call => |c| c.fixed_len,
+            .case_ => |c| c.fixed_len,
+            .literal, .binop => null,
+        };
+    }
+
     pub fn isBlob(self: Expr) bool {
         return self.bytesKind() == .blob;
     }
 
-    /// The Parquet leaf for a computed non-UTF8 byte expression (BLOB), where the `.str` lane alone would be
-    /// written as STRING/UTF8. Null for text or non-string expressions.
+    pub fn isBinary(self: Expr) bool {
+        return self.bytesKind() == .blob or self.bytesKind() == .fixed;
+    }
+
+    pub fn isUuid(self: Expr) bool {
+        return self.bytesKind() == .uuid;
+    }
+
+    /// The Parquet leaf for a computed non-UTF8 byte expression (BLOB, UUID, or FLBA(n)), where the `.str` lane alone
+    /// would be written as STRING/UTF8. Null for text or non-string expressions.
     pub fn bytesElement(self: Expr) ?schema.SchemaElement {
         if (self.typeOf() != .str) return null;
         return switch (self.bytesKind()) {
             .text => null,
-            .blob => .{
-                .type = .BYTE_ARRAY,
-                .type_length = null,
+            .blob => blob_elem,
+            .uuid => .{
+                .type = .FIXED_LEN_BYTE_ARRAY,
+                .type_length = 16,
+                .repetition_type = .OPTIONAL,
+                .name = "",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+                .converted_type = null,
+                .logical_type = .{ .UUID = .{} },
+            },
+            .fixed => .{
+                .type = .FIXED_LEN_BYTE_ARRAY,
+                .type_length = self.fixedLen() orelse return null,
                 .repetition_type = .OPTIONAL,
                 .name = "",
                 .num_children = null,

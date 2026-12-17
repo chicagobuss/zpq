@@ -77,6 +77,7 @@ pub const Error = error{
     /// A text that is no number of the type it is cast to.
     ConversionInvalid,
     DecodeInvalidUtf8,
+    InvalidBinaryValue,
     /// A DECIMAL column reached exact evaluation without its unscaled values (see `ColumnT.unscaled`).
     DecimalUnavailable,
     /// A CASE condition over a repeated (nested) column.
@@ -3836,13 +3837,34 @@ fn evalCastText(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
     if (s.max_rep > 0) return error.NestedNotSupported;
     // A column decoded to lengths alone (for `= ''`) has no texts to pass on.
     if (s.codes == null and s.values.len != s.rowCount()) return error.LengthsOnlyColumn;
-    if (!arg.isBlob()) return col;
-    return formatBlobColumn(arena, batch, col, s);
+    return switch (arg.bytesKind()) {
+        .text => col,
+        .blob, .fixed => formatBytesColumn(false, arena, batch, col, s),
+        .uuid => formatBytesColumn(true, arena, batch, col, s),
+    };
 }
 
-fn formatBlobColumn(arena: std.mem.Allocator, batch: *const Batch, col: Batch.Column, s: ColumnT([]const u8)) Error!Batch.Column {
+fn formatBytesColumn(comptime is_uuid: bool, arena: std.mem.Allocator, batch: *const Batch, col: Batch.Column, s: ColumnT([]const u8)) Error!Batch.Column {
     var bytes: std.ArrayList(u8) = .empty;
     if (s.codes) |codes| {
+        if (is_uuid) {
+            const done = try arena.alloc(bool, s.dict.len);
+            @memset(done, false);
+            const starts = try arena.alloc(usize, s.dict.len);
+            const ends = try arena.alloc(usize, s.dict.len);
+            for (codes, 0..) |code, i| {
+                if (quietRow(batch, col, i) or code >= s.dict.len or done[code]) continue;
+                starts[code] = bytes.items.len;
+                try text_format.writeUuid(&bytes, arena, s.dict[code]);
+                ends[code] = bytes.items.len;
+                done[code] = true;
+            }
+            const values = try arena.alloc([]const u8, codes.len);
+            for (codes, values, 0..) |code, *o, i| {
+                o.* = if (quietRow(batch, col, i) or code >= s.dict.len or !done[code]) "" else bytes.items[starts[code]..ends[code]];
+            }
+            return .{ .string = .{ .values = values, .def_levels = s.def_levels, .max_def = s.max_def, .has_nulls = s.has_nulls } };
+        }
         const ends = try arena.alloc(usize, s.dict.len);
         for (s.dict, ends) |entry, *end| {
             try text_format.writeBlob(&bytes, arena, entry);
@@ -3861,7 +3883,9 @@ fn formatBlobColumn(arena: std.mem.Allocator, batch: *const Batch, col: Batch.Co
     const n = s.values.len;
     const ends = try arena.alloc(usize, n);
     for (s.values, ends, 0..) |v, *end, i| {
-        if (!quietRow(batch, col, i)) try text_format.writeBlob(&bytes, arena, v);
+        if (!quietRow(batch, col, i)) {
+            if (is_uuid) try text_format.writeUuid(&bytes, arena, v) else try text_format.writeBlob(&bytes, arena, v);
+        }
         end.* = bytes.items.len;
     }
     const views = try arena.alloc([]const u8, n);

@@ -616,10 +616,13 @@ fn defaultIn(comptime T: type, default: Default) error{WindowDefaultType}!T {
 /// written to the pass's file and fail to read back) and an unsigned one reads as the type's maximum when it is negative.
 fn checkDefault(t: Table, call: Call) !void {
     const ci = try argOf(call);
-    if (call.default != .null) if (t.elems[ci].effectiveLogicalType()) |lt| {
-        if (lt == .DATE or lt == .TIME) return error.WindowDefaultType;
-        if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
-    };
+    if (call.default != .null) {
+        if (t.elems[ci].type == .FIXED_LEN_BYTE_ARRAY and t.decs[ci] == null) return error.WindowDefaultType;
+        if (t.elems[ci].effectiveLogicalType()) |lt| {
+            if (lt == .DATE or lt == .TIME or lt == .UUID) return error.WindowDefaultType;
+            if (lt == .TIMESTAMP) return error.WindowTimestampDefault;
+        }
+    }
     if (call.default == .int) {
         if (column_mod.IntRange.of(t.elems[ci])) |range| {
             if (call.default.int < range.min or call.default.int > range.max) return error.WindowDefaultType;
@@ -2011,6 +2014,7 @@ fn loadTableParallel(
             const phys = elem.type orelse return error.WindowColumnType;
             switch (phys) {
                 .INT32, .INT64, .FLOAT, .DOUBLE, .BOOLEAN, .BYTE_ARRAY => {},
+                .FIXED_LEN_BYTE_ARRAY => if (!lane_load.fixedBytes(elem) or elem.converted_type == .INTERVAL) return error.WindowColumnType,
                 else => return error.WindowColumnType,
             }
         }
@@ -2057,6 +2061,7 @@ fn loadTableParallel(
             meta: *const schema.FileMetaData,
             rg_offsets: []const usize,
             kinds: []const ?decimal_mod.Kind,
+            elems: []const schema.SchemaElement,
             cols: []Column,
             defs_arr: []const ?[]u32,
             has_nulls: []std.atomic.Value(bool),
@@ -2083,7 +2088,7 @@ fn loadTableParallel(
                         job.err = e;
                         continue;
                     };
-                    const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci] };
+                    const sink: lane_load.Sink = .{ .col = w.cols[job.ci], .defs = w.defs_arr[job.ci], .has_nulls = &w.has_nulls[job.ci], .kind = w.kinds[job.ci], .width = lane_load.widthOf(w.elems[job.ci]) };
                     const opts = column_mod.chunkOptions(.{}, w.meta, cm);
                     lane_load.decodeChunk(w.gpa, w.budget, &scratch, w.reset_mode, sink, job, chunk, cm, w.meta.storedLevels(cm.path_in_schema.items), opts, w.rg_offsets[job.ri], n, error.WindowColumnType) catch |e| {
                         job.err = e;
@@ -2099,6 +2104,7 @@ fn loadTableParallel(
             .meta = meta,
             .rg_offsets = rg_offsets,
             .kinds = kinds,
+            .elems = elems,
             .cols = cols,
             .defs_arr = defs_arr,
             .has_nulls = has_nulls,

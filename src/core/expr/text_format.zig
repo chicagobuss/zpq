@@ -165,6 +165,24 @@ pub fn writeBlob(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: []const
     }
 }
 
+/// A UUID (16 bytes) as DuckDB 2.0 prints it: lowercase canonical `8-4-4-4-12`.
+pub fn writeUuid(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: []const u8) error{ OutOfMemory, InvalidBinaryValue }!void {
+    if (value.len != 16) return error.InvalidBinaryValue;
+    const hex = "0123456789abcdef";
+    var buf: [36]u8 = undefined;
+    var p: usize = 0;
+    for (value, 0..) |b, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            buf[p] = '-';
+            p += 1;
+        }
+        buf[p] = hex[b >> 4];
+        buf[p + 1] = hex[b & 0x0F];
+        p += 2;
+    }
+    try out.appendSlice(gpa, &buf);
+}
+
 fn expectFloat(comptime T: type, x: T, want: []const u8) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
@@ -311,6 +329,16 @@ test "BLOB text is DuckDB 2.0.1's" {
         try writeBlob(&out, a, c.v);
         try testing.expectEqualStrings(c.want, out.items);
     }
+}
+
+test "UUID text is DuckDB 2.0.1's" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = testing.allocator;
+    try writeUuid(&out, a, &.{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff });
+    try testing.expectEqualStrings("00112233-4455-6677-8899-aabbccddeeff", out.items);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.InvalidBinaryValue, writeUuid(&out, a, "short"));
 }
 
 test "a millisecond count that overflows microseconds is a conversion error in text; a time below the TIMESTAMP minimum prints" {

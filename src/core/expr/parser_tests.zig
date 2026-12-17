@@ -886,6 +886,79 @@ test "parse: a BLOB stays BLOB through expressions; CAST to VARCHAR and decode g
         if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
 }
 
+test "parse: UUID and FLBA stay typed; FLOAT16, DECIMAL and INTERVAL never become fixed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try fakeFile(a, &.{ "u", "u2", "f4", "f4b", "f8", "y", "s", "h16", "dec", "iv", "n" }, &.{
+        .FIXED_LEN_BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY,
+        .FIXED_LEN_BYTE_ARRAY, .BYTE_ARRAY,           .BYTE_ARRAY,           .FIXED_LEN_BYTE_ARRAY,
+        .FIXED_LEN_BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .INT64,
+    });
+    file.schema.items[1].type_length = 16;
+    file.schema.items[1].logical_type = .{ .UUID = .{} };
+    file.schema.items[2].type_length = 16;
+    file.schema.items[2].logical_type = .{ .UUID = .{} };
+    file.schema.items[3].type_length = 4;
+    file.schema.items[4].type_length = 4;
+    file.schema.items[5].type_length = 8;
+    file.schema.items[7].logical_type = .{ .STRING = .{} };
+    file.schema.items[8].type_length = 2;
+    file.schema.items[8].logical_type = .{ .FLOAT16 = .{} };
+    file.schema.items[9].type_length = 16;
+    file.schema.items[9].logical_type = .{ .DECIMAL = .{ .precision = 18, .scale = 2 } };
+    file.schema.items[9].precision = 18;
+    file.schema.items[9].scale = 2;
+    file.schema.items[10].type_length = 12;
+    file.schema.items[10].converted_type = .INTERVAL;
+
+    // UUID stays UUID in choose functions.
+    for ([_][]const u8{ "coalesce(u, u2)", "least(u, u2)", "greatest(u, u2)", "CASE WHEN n > 0 THEN u ELSE u2 END", "CASE WHEN n > 0 THEN u END" }) |src| {
+        const e = try parseExprOnly(a, src, &file, null);
+        try testing.expectEqual(ast.BytesKind.uuid, e.bytesKind());
+        const elem = e.bytesElement().?;
+        try testing.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, elem.type.?);
+        try testing.expectEqual(@as(?i32, 16), elem.type_length);
+        try testing.expect(elem.logical_type.? == .UUID);
+    }
+    // Same-length FLBA(4) stays FLBA(4); mismatched FLBA or FLBA+BLOB/VARCHAR/text-fn becomes BLOB.
+    for ([_][]const u8{ "coalesce(f4, f4b)", "least(f4, f4b)", "CASE WHEN n > 0 THEN f4 ELSE f4b END" }) |src| {
+        const e = try parseExprOnly(a, src, &file, null);
+        try testing.expectEqual(ast.BytesKind.fixed, e.bytesKind());
+        try testing.expectEqual(@as(?i32, 4), e.fixedLen());
+        const elem = e.bytesElement().?;
+        try testing.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, elem.type.?);
+        try testing.expectEqual(@as(?i32, 4), elem.type_length);
+        try testing.expect(elem.logical_type == null and elem.converted_type == null);
+    }
+    for ([_][]const u8{ "coalesce(f4, f8)", "coalesce(f4, y)", "coalesce(f4, s)", "coalesce(f4, '')", "upper(f4)", "f4 || 'x'" }) |src| {
+        const e = try parseExprOnly(a, src, &file, null);
+        try testing.expectEqual(ast.BytesKind.blob, e.bytesKind());
+        try testing.expectEqual(@as(?i32, null), e.fixedLen());
+    }
+    // CAST(u AS VARCHAR), CAST(f4 AS VARCHAR), decode(f4) give text.
+    var s_u: syntax.Expr = .{ .column = "u" };
+    var s_f4: syntax.Expr = .{ .column = "f4" };
+    const cast_u = try bindSyntax(a, .{ .call = .{ .name = "cast$varchar", .args = &.{&s_u} } }, &file, null);
+    try testing.expectEqual(ast.BytesKind.text, cast_u.bytesKind());
+    const cast_f4 = try bindSyntax(a, .{ .call = .{ .name = "cast$varchar", .args = &.{&s_f4} } }, &file, null);
+    try testing.expectEqual(ast.BytesKind.text, cast_f4.bytesKind());
+    const dec_f4 = try parseExprOnly(a, "decode(f4)", &file, null);
+    try testing.expectEqual(ast.BytesKind.text, dec_f4.bytesKind());
+    // FLOAT16, DECIMAL-FLBA and INTERVAL must never become `.fixed`.
+    const eh = try parseExprOnly(a, "h16", &file, null);
+    try testing.expectEqual(ast.Type.f64, eh.typeOf());
+    try testing.expectEqual(ast.BytesKind.text, eh.bytesKind());
+    const ed = try parseExprOnly(a, "dec", &file, null);
+    try testing.expectEqual(ast.Type.dec, ed.typeOf());
+    try testing.expectEqual(ast.BytesKind.text, ed.bytesKind());
+    const eiv = try parseExprOnly(a, "iv", &file, null);
+    try testing.expectEqual(ast.BytesKind.text, eiv.bytesKind());
+    // UUID refuses text functions, ||, decode, and mixing with VARCHAR/BLOB/FLBA.
+    for ([_][]const u8{ "upper(u)", "lower(u)", "length(u)", "strlen(u)", "u || 'x'", "decode(u)", "coalesce(u, s)", "coalesce(u, y)", "coalesce(u, f4)", "coalesce(u, 'a')", "least(u, s)", "CASE WHEN n > 0 THEN u ELSE s END" }) |src|
+        if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
+}
+
 test "parse: a DATE or TIMESTAMP constant is a value of its type; time arithmetic names what it refuses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

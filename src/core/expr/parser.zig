@@ -737,17 +737,70 @@ fn columnTemporal(elem: *const schema.SchemaElement) ?ast.Temporal {
 }
 
 /// Whether a BYTE_ARRAY column holds unannotated/binary bytes (BLOB, BSON, etc.) rather than UTF-8 text.
-fn columnBytes(elem: *const schema.SchemaElement) ast.BytesKind {
-    if (elem.type != .BYTE_ARRAY) return .text;
+const BytesInfo = struct { bytes: ast.BytesKind, fixed_len: ?i32 };
+
+const BytesMix = struct {
+    any: bool = false,
+    any_uuid: bool = false,
+    any_non_uuid: bool = false,
+    any_binary: bool = false,
+    all_fixed: bool = true,
+    fixed_len: ?i32 = null,
+
+    fn add(self: *BytesMix, e: ast.Expr) void {
+        if (isNullLiteral(e) or e.typeOf() != .str) return;
+        self.any = true;
+        const k = e.bytesKind();
+        if (k == .uuid) {
+            self.any_uuid = true;
+            self.all_fixed = false;
+        } else {
+            self.any_non_uuid = true;
+            if (k == .blob or k == .fixed) self.any_binary = true;
+            if (k == .fixed) {
+                const len = e.fixedLen();
+                if (len == null) {
+                    self.all_fixed = false;
+                } else if (self.fixed_len) |prev| {
+                    if (prev != len.?) self.all_fixed = false;
+                } else {
+                    self.fixed_len = len;
+                }
+            } else {
+                self.all_fixed = false;
+            }
+        }
+    }
+
+    fn resolve(self: BytesMix) Error!BytesInfo {
+        if (!self.any) return .{ .bytes = .text, .fixed_len = null };
+        if (self.any_uuid) {
+            if (self.any_non_uuid) return error.TypeMismatch;
+            return .{ .bytes = .uuid, .fixed_len = null };
+        }
+        if (self.all_fixed and self.fixed_len != null) return .{ .bytes = .fixed, .fixed_len = self.fixed_len };
+        if (self.any_binary) return .{ .bytes = .blob, .fixed_len = null };
+        return .{ .bytes = .text, .fixed_len = null };
+    }
+};
+
+fn columnBytes(elem: *const schema.SchemaElement) BytesInfo {
+    if (schema.isFloat16(elem.*) or decimal_mod.kindFromSchema(elem) != null) return .{ .bytes = .text, .fixed_len = null };
+    if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
+        if (elem.converted_type == .INTERVAL) return .{ .bytes = .text, .fixed_len = null };
+        if (elem.logical_type != null and elem.logical_type.? == .UUID) return .{ .bytes = .uuid, .fixed_len = null };
+        return .{ .bytes = .fixed, .fixed_len = elem.type_length };
+    }
+    if (elem.type != .BYTE_ARRAY) return .{ .bytes = .text, .fixed_len = null };
     if (elem.logical_type) |lt| switch (lt) {
-        .STRING, .ENUM, .JSON => return .text,
-        else => return .blob,
+        .STRING, .ENUM, .JSON => return .{ .bytes = .text, .fixed_len = null },
+        else => return .{ .bytes = .blob, .fixed_len = null },
     };
     if (elem.converted_type) |ct| switch (ct) {
-        .UTF8, .ENUM, .JSON => return .text,
-        else => return .blob,
+        .UTF8, .ENUM, .JSON => return .{ .bytes = .text, .fixed_len = null },
+        else => return .{ .bytes = .blob, .fixed_len = null },
     };
-    return .blob;
+    return .{ .bytes = .blob, .fixed_len = null };
 }
 
 /// Whether a TIME or TIMESTAMP column is UTC-adjusted, which DuckDB types `WITH TIME ZONE`.
@@ -962,12 +1015,17 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
                 if (a.temporal() != args[0].temporal() or a.isUtc() != args[0].isUtc() or
                     a.isInt96() != args[0].isInt96()) return error.TypeMismatch;
             }
+            if (t == .str) {
+                var bm: BytesMix = .{};
+                for (args) |a| bm.add(a.*);
+                _ = try bm.resolve();
+            }
             return t;
         },
         .decode => {
             if (args.len != 1) return error.WrongArity;
             if (isNullLiteral(args[0].*)) return .str;
-            if (args[0].typeOf() != .str or args[0].bytesKind() != .blob) return error.TypeMismatch;
+            if (args[0].typeOf() != .str or !args[0].isBinary()) return error.TypeMismatch;
             return .str;
         },
         .strlen => {
@@ -1199,6 +1257,11 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
                     !plainNumber(a.*) or args[0].temporal() != null or args[0].typeOf() == .str) return error.TypeMismatch;
                 t = ast.Type.promote(t, a.typeOf()) orelse return error.TypeMismatch;
             }
+            if (t == .str) {
+                var bm: BytesMix = .{};
+                for (args) |a| bm.add(a.*);
+                _ = try bm.resolve();
+            }
             return t;
         },
         // A number, or a text read as one, to a number: the value is the only argument, and a DECIMAL's precision and scale
@@ -1256,7 +1319,7 @@ pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, 
     var result_type = ast.Type.promote(l.typeOf(), r.typeOf()) orelse return error.TypeMismatch;
     // Op/type compatibility first: `concat` is string-only, arithmetic ops numeric-only. A `||` over DECIMAL operands
     // must stop here, before the DECIMAL result spec below.
-    if (op == .concat and result_type != .str) return error.TypeMismatch;
+    if (op == .concat and (result_type != .str or l.isUuid() or r.isUuid())) return error.TypeMismatch;
     if (op != .concat and result_type == .str) return error.TypeMismatch;
     // DuckDB has no remainder or integer division of a date, a time or a BOOLEAN.
     if ((op == .mod or op == .intdiv) and (l.temporal() != null or r.temporal() != null or l.isBoolean() or r.isBoolean()))
@@ -1304,7 +1367,7 @@ pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, 
         .depth = depth,
         .dec = dec,
         .int = int,
-        .bytes = if (result_type == .str and (l.isBlob() or r.isBlob())) .blob else .text,
+        .bytes = if (result_type == .str and (l.isBinary() or r.isBinary())) .blob else .text,
     } };
 }
 
@@ -1445,7 +1508,11 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
     }
     if (e.isBoolean()) return t.append("BOOLEAN");
     switch (e.typeOf()) {
-        .str => t.append(if (e.isBlob()) "BLOB" else "VARCHAR"),
+        .str => t.append(switch (e.bytesKind()) {
+            .uuid => "UUID",
+            .blob, .fixed => "BLOB",
+            .text => "VARCHAR",
+        }),
         .f64 => t.append(if (e.float32() == .exact) "FLOAT" else "DOUBLE"),
         .dec => {
             var buf: [24]u8 = undefined;
@@ -1490,6 +1557,10 @@ const untyped_time_hint = "a constant time is typed: write DATE '2024-01-01' or\
     "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
 
 fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
+    for (args) |a| if (a.isUuid()) return switch (func) {
+        .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
+        else => "does not take UUID; use CAST(u AS VARCHAR)",
+    };
     switch (func) {
         .cast_date, .cast_timestamp => if (args.len == 1 and isStrLiteral(args[0].*))
             return "the text is not a valid date or timestamp (YYYY-MM-DD [HH:MM:SS])"
@@ -1525,7 +1596,9 @@ pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_as
     appendType(&d.what, file, r);
     const any_tod = (l.temporal() != null and l.temporal().?.isTimeOfDay()) or
         (r.temporal() != null and r.temporal().?.isTimeOfDay());
-    if (lt.isTime() and rt.isTime())
+    if (lt == .uuid or rt == .uuid)
+        d.hint = "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`)"
+    else if (lt.isTime() and rt.isTime())
         d.hint = if (any_tod)
             "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
         else
@@ -1875,7 +1948,8 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
             .dec = dec,
             .temporal = columnTemporal(&elem),
             .utc = columnUtc(&elem),
-            .bytes = if (expr_type == .str) columnBytes(&elem) else .text,
+            .bytes = if (expr_type == .str) columnBytes(&elem).bytes else .text,
+            .fixed_len = if (expr_type == .str) columnBytes(&elem).fixed_len else null,
             .nullable = blk: {
                 const path = (try metadata.leafPathSegments(arena, file, col_idx)) orelse break :blk true;
                 break :blk file.settledLevels(path).max_def > 0;
@@ -2119,6 +2193,24 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
     // A DECIMAL cast reads a UINT64 column whole: its i128 lane holds every value.
     for (args, 0..) |arg, i| if (!(func == .cast_dec and i == 0)) try rejectUnsigned64Operand(arg.*);
     const result_type = try resolveCallType(func, args, file);
+    // A UUID is not text: only CAST(u AS VARCHAR), coalesce, least and greatest accept it.
+    switch (func) {
+        .cast_text, .coalesce, .least, .greatest => {},
+        else => for (args) |a| if (a.isUuid()) return error.TypeMismatch,
+    }
+    const call_bytes: BytesInfo = if (result_type != .str)
+        .{ .bytes = .text, .fixed_len = null }
+    else switch (func) {
+        .cast_text, .decode, .strftime, .date_name, .chr => .{ .bytes = .text, .fixed_len = null },
+        .coalesce, .least, .greatest => blk: {
+            var bm: BytesMix = .{};
+            for (args) |a| bm.add(a.*);
+            break :blk try bm.resolve();
+        },
+        else => for (args) |a| {
+            if (a.isBinary()) break .{ .bytes = .blob, .fixed_len = null };
+        } else .{ .bytes = .text, .fixed_len = null },
+    };
     var dec: ?ast.Dec = null;
     if (func == .cast_dec) {
         dec = .{ .precision = @intCast(args[1].literal.i64), .scale = @intCast(args[2].literal.i64) };
@@ -2167,12 +2259,8 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
                 .coalesce, .least, .greatest => args[0].isUtc(),
                 else => false,
             },
-            .bytes = if (result_type != .str) .text else switch (func) {
-                .cast_text, .decode, .strftime, .date_name, .chr => .text,
-                else => for (args) |a| {
-                    if (a.isBlob()) break .blob;
-                } else .text,
-            },
+            .bytes = call_bytes.bytes,
+            .fixed_len = call_bytes.fixed_len,
             .int = switch (func) {
                 .abs => if (args[0].typeOf() == .i64) abs_int else null,
                 .cast_i8 => .i8,
@@ -2303,11 +2391,11 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
     var common_time: CommonTime = .{};
     for (0..whens.len + 1) |i| if (branches.at(i)) |v| if (!isNullLiteral(v.*)) common_time.add(v.*);
     var first: ?*ast.Expr = null;
-    var any_blob = false;
+    var bm: BytesMix = .{};
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
         if (isNullLiteral(v.*)) continue;
-        if (v.isBlob()) any_blob = true;
+        bm.add(v.*);
         if (common_time.micros()) v.* = try timeInUnit(arena, v.*, .time_us);
         if (has_int96) {
             if (v.instant() == null or v.isUtc()) {
@@ -2334,6 +2422,16 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         if (v.decSpec()) |spec| dec = if (dec) |d| ast.Dec.common(d, spec) else spec;
     }
     const result_type = result orelse return error.UnsupportedCase;
+    const case_bytes: BytesInfo = if (result_type == .str)
+        bm.resolve() catch |err| {
+            if (noteMismatch(diag)) |d| {
+                d.what.append("CASE mixes UUID with another type");
+                d.hint = "use CAST(u AS VARCHAR)";
+            }
+            return err;
+        }
+    else
+        .{ .bytes = .text, .fixed_len = null };
     const depth = 1 + deepest;
     if (depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
     return .{ .case_ = .{
@@ -2341,7 +2439,8 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         .else_ = else_,
         .temporal = first.?.temporal(),
         .utc = first.?.isUtc(),
-        .bytes = if (result_type == .str and any_blob) .blob else .text,
+        .bytes = case_bytes.bytes,
+        .fixed_len = case_bytes.fixed_len,
         .result_type = result_type,
         .depth = depth,
         .dec = if (result_type == .dec) dec else null,

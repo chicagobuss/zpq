@@ -114,6 +114,16 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
     sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, level) catch |err| return intoError(err);
     // Bind both sides for name errors first. A bare NULL compares as UNKNOWN even against text or dates.
     if (left == .null_ or right == .null_) return unknown;
+    // A computed UUID against a quoted UUID literal (`coalesce(u1, u2) = '00000000-...'`), matching the column path.
+    for (sides, 0..) |side, i| {
+        if (!side.isUuid()) continue;
+        const other = sides[1 - i];
+        if (other != .literal or other.literal != .str) continue;
+        const bytes = try arena.create([16]u8);
+        bytes.* = parseUuid(other.literal.str) orelse return error.BadValue;
+        sides[1 - i] = .{ .literal = .{ .str = bytes } };
+        return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
+    }
     // A computed TIME against a quoted time-of-day string (`coalesce(m, u) = '01:02:03'`), matching the column path.
     for (sides, 0..) |side, i| {
         const unit = side.temporal() orelse continue;
@@ -663,7 +673,10 @@ fn parseLike(
     const col_idx = try resolveCol(file, col_name, diag);
     const elem = metadata.leafSchemaElement(file, col_idx) orelse return error.UnknownColumn;
     if (elem.type != .BYTE_ARRAY) {
-        const type_name = @tagName(elem.type orelse .BYTE_ARRAY);
+        const type_name = if (elem.logical_type != null and elem.logical_type.? == .UUID)
+            "UUID"
+        else
+            @tagName(elem.type orelse .BYTE_ARRAY);
         Diag.set(diag, col_name, .{ .like_non_string = .{ .type_name = type_name } });
         return error.UnsupportedType;
     }
@@ -1727,7 +1740,10 @@ fn bindSyntaxLike(
     const col_idx = try resolveCol(file, col_name, diag);
     const elem = metadata.leafSchemaElement(file, col_idx) orelse return error.UnknownColumn;
     if (elem.type != .BYTE_ARRAY) {
-        const type_name = @tagName(elem.type orelse .BYTE_ARRAY);
+        const type_name = if (elem.logical_type != null and elem.logical_type.? == .UUID)
+            "UUID"
+        else
+            @tagName(elem.type orelse .BYTE_ARRAY);
         Diag.set(diag, col_name, .{ .like_non_string = .{ .type_name = type_name } });
         return error.UnsupportedType;
     }

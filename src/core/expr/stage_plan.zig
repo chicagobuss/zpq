@@ -19,6 +19,7 @@ const sql_setops = @import("sql_setops.zig");
 const sql_windows = @import("sql_windows.zig");
 const sql_names = @import("sql_names.zig");
 const sql_join = @import("sql_join.zig");
+const sql_opt = @import("sql_opt.zig");
 const expr_parser = @import("parser.zig");
 const pq_schema = @import("../schema.zig");
 const decimal = @import("../parquet/decimal.zig");
@@ -315,7 +316,7 @@ pub fn ntileBucketCount(total_rows: i64, buckets: u32, bucket_1based: u32) error
 
 fn mutedDiag(_: []const u8) void {}
 
-fn decline(reason: []const u8) Decision {
+pub fn decline(reason: []const u8) Decision {
     return .{ .rule = null, .reason = reason, .action = null };
 }
 
@@ -389,10 +390,13 @@ pub fn analyze(
     const first: ?Decision = tryRule2(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule7CountDistinct(arena, root, parser_text, provider, lp) orelse
         tryRule4(arena, root, parser_text, provider, lp, text_rewritten) orelse
-        tryRule1(arena, root, parser_text, provider, lp, text_rewritten) orelse
         tryRule3(arena, root, parser_text, provider, lp, text_rewritten);
     if (first) |d| if (d.rule != null) return d;
-    if (tryGroupKeyPredicatePushdown(arena, root, parser_text, clean_sql, provider, lp, text_rewritten)) |d| return d;
+    if (sql_opt.pushPredicates(arena, root, clean_sql, provider, lp, text_rewritten)) |d| {
+        if (d.rule != null or first == null or std.mem.eql(u8, first.?.reason, "outer_where_present_in_prefix_rule")) {
+            return d;
+        }
+    }
     if (!text_rewritten) if (tryGroupedProjection(arena, root, parser_text, provider, lp)) |d| return d;
     // Rules 5 and 6 come last: they admit what an earlier rule declined, but never replace its reason with theirs.
     if (tryRule56(arena, root, parser_text, provider, lp)) |d| if (d.rule != null or first == null) return d;
@@ -452,7 +456,7 @@ fn hasExcludedTopKeyword(sql: []const u8) bool {
 // Identifier and Typed Literal Helpers
 // ---------------------------------------------------------------------------
 
-fn spanOrEmpty(s: [*c]const u8) []const u8 {
+pub fn spanOrEmpty(s: [*c]const u8) []const u8 {
     return if (s == null) "" else std.mem.span(s);
 }
 
@@ -485,7 +489,7 @@ pub fn logicalIdent(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory
 /// Parse the name of a CTE, a CTE column or a derived table: bare identifiers and double-quoted ones (`"Order"`,
 /// `"x""q"`), declining bracket/backtick/single-quote names, which the baseline reads differently from a SELECT
 /// item's alias (see `parseResultAlias`).
-fn parseSqlAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8 {
+pub fn parseSqlAlias(arena: std.mem.Allocator, raw: []const u8) BindError![]const u8 {
     if (raw.len >= 2 and (raw[0] == '[' or raw[0] == '`' or raw[0] == '\'')) {
         return error.UnsupportedSyntax;
     }
@@ -628,7 +632,7 @@ fn unquoteZ(lp: *c.arena_t, raw: []const u8) ?[*c]u8 {
     return out;
 }
 
-fn tableQualifierFromPath(path: []const u8, alias_opt: ?[]const u8) []const u8 {
+pub fn tableQualifierFromPath(path: []const u8, alias_opt: ?[]const u8) []const u8 {
     if (alias_opt) |a| return a;
     const base = std.fs.path.basename(path);
     return if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
@@ -669,7 +673,7 @@ pub const TypedLit = union(enum) {
     }
 };
 
-fn parseLitNode(node: *const c.LpNode) ?TypedLit {
+pub fn parseLitNode(node: *const c.LpNode) ?TypedLit {
     switch (node.kind) {
         c.LP_EXPR_LITERAL_INT => {
             const v = std.fmt.parseInt(i128, spanOrEmpty(node.u.literal.value), 10) catch return null;
@@ -878,7 +882,7 @@ fn qualifyAlias(qs: QualifyAliasScope, name: []const u8) ?usize {
     return null;
 }
 
-fn bindExpr(
+pub fn bindExpr(
     arena: std.mem.Allocator,
     node: *const c.LpNode,
     schema: BoundSchema,
@@ -1168,7 +1172,7 @@ pub fn boundExprEqual(a: *const BoundExpr, b: *const BoundExpr) bool {
 }
 
 /// Infer conservative static type of a bound expression for cross-branch compatibility checks.
-fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
+pub fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
     return switch (expr.*) {
         .col_ref => |r| branch_schema.cols[r.ordinal].col_type,
         .lit => |l| switch (l) {
@@ -1362,7 +1366,7 @@ fn aggCallMayFault(f: anytype, ctx: AggFaultCtx) bool {
     };
 }
 
-fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
+pub fn boundExprMayFault(expr: *const BoundExpr, allow_count_star: bool) bool {
     return boundExprMayFaultWith(expr, allow_count_star, null);
 }
 
@@ -1467,7 +1471,7 @@ fn boundExprMayFaultWith(expr: *const BoundExpr, allow_count_star: bool, agg_ctx
 /// Whether the engine takes this lag or lead default for the column (`engine/window.zig`): NULL; an integer within an
 /// integer column's range (never negative for an unsigned one), or for a float column; a float for a float column; a
 /// string for a string column.
-fn lagDefaultFits(arg: *const BoundExpr, default: *const BoundExpr) bool {
+pub fn lagDefaultFits(arg: *const BoundExpr, default: *const BoundExpr) bool {
     // `-1` binds as a literal.
     if (default.* != .lit or arg.* != .col_ref) return false;
     const t = arg.col_ref.col_type;
@@ -1497,7 +1501,7 @@ fn intFits(w: IntWidth, v: i128) bool {
     return v >= lo and v <= hi;
 }
 
-fn boundContainsWindow(expr: *const BoundExpr) bool {
+pub fn boundContainsWindow(expr: *const BoundExpr) bool {
     return containsWindowOrFilter(false, expr);
 }
 
@@ -1530,7 +1534,7 @@ fn containsWindowOrFilter(comptime include_filter: bool, expr: *const BoundExpr)
     };
 }
 
-fn collectBoundRefs(
+pub fn collectBoundRefs(
     arena: std.mem.Allocator,
     expr: *const BoundExpr,
     out: *std.ArrayList(BoundRef),
@@ -1572,7 +1576,7 @@ fn collectBoundRefs(
     }
 }
 
-fn collectBoundWindows(
+pub fn collectBoundWindows(
     arena: std.mem.Allocator,
     expr: *const BoundExpr,
     out: *std.ArrayList(*const BoundExpr),
@@ -1689,7 +1693,7 @@ const TableSource = struct {
     schema: BoundSchema,
 };
 
-fn bindBaseSource(
+pub fn bindBaseSource(
     arena: std.mem.Allocator,
     sel_node: *const c.LpNode,
     forbidden_cte: ?[]const u8,
@@ -1724,13 +1728,13 @@ fn bindBaseSource(
     };
 }
 
-const BoundSelectItem = struct {
+pub const BoundSelectItem = struct {
     expr: *const BoundExpr,
     out_name: []const u8,
     explicit_alias: bool,
 };
 
-fn hasDuplicateOutputNames(items: []const BoundSelectItem) bool {
+pub fn hasDuplicateOutputNames(items: []const BoundSelectItem) bool {
     for (items, 0..) |it, idx| {
         for (items[0..idx]) |prev| {
             if (std.ascii.eqlIgnoreCase(prev.out_name, it.out_name)) return true;
@@ -1739,7 +1743,7 @@ fn hasDuplicateOutputNames(items: []const BoundSelectItem) bool {
     return false;
 }
 
-fn bindSelectList(
+pub fn bindSelectList(
     arena: std.mem.Allocator,
     items: c.LpNodeList,
     schema: BoundSchema,
@@ -1779,7 +1783,7 @@ fn bindSelectList(
     return out;
 }
 
-fn bindOrderByList(
+pub fn bindOrderByList(
     arena: std.mem.Allocator,
     order_list: c.LpNodeList,
     schema: BoundSchema,
@@ -1813,7 +1817,7 @@ const BoundLimit = struct {
     offset: i64,
 };
 
-fn parseLimitClause(limit_node: [*c]c.LpNode) !?BoundLimit {
+pub fn parseLimitClause(limit_node: [*c]c.LpNode) !?BoundLimit {
     if (limit_node == null) return null;
     const lm = limit_node.*.u.limit;
     const cnt_n: *c.LpNode = lm.count orelse return error.UnsupportedSyntax;
@@ -1833,7 +1837,7 @@ fn parseLimitClause(limit_node: [*c]c.LpNode) !?BoundLimit {
     return .{ .limit = limit_k, .offset = offset_m };
 }
 
-fn buildOutputSchemaAndAliases(
+pub fn buildOutputSchemaAndAliases(
     arena: std.mem.Allocator,
     items: []const BoundSelectItem,
     in_schema: BoundSchema,
@@ -1859,7 +1863,7 @@ fn buildOutputSchemaAndAliases(
     };
 }
 
-fn buildBoundAliasesFromOuter(
+pub fn buildBoundAliasesFromOuter(
     arena: std.mem.Allocator,
     items: []const BoundSelectItem,
     mode: OrderAliasMode,
@@ -1872,7 +1876,7 @@ fn buildBoundAliasesFromOuter(
     return als.toOwnedSlice(arena);
 }
 
-fn bindErrorReason(err: anyerror) []const u8 {
+pub fn bindErrorReason(err: anyerror) []const u8 {
     return switch (err) {
         error.UnboundColumn => "unbound_column",
         error.AmbiguousColumn => "ambiguous_column",
@@ -1887,7 +1891,7 @@ fn bindErrorReason(err: anyerror) []const u8 {
 // Rule 1: Partition-constant predicate pushdown (D19)
 // ---------------------------------------------------------------------------
 
-fn intersectWindowPartitions(
+pub fn intersectWindowPartitions(
     arena: std.mem.Allocator,
     win_nodes: []const *const BoundExpr,
     out: *std.ArrayList(*const BoundExpr),
@@ -1917,7 +1921,7 @@ fn intersectWindowPartitions(
     return null;
 }
 
-fn isExactKeyType(ct: ColType) bool {
+pub fn isExactKeyType(ct: ColType) bool {
     return switch (ct) {
         .int, .decimal, .string, .bool_, .date, .timestamp, .time => true,
         .float16, .float32, .float64, .other, .unknown => false,
@@ -1927,7 +1931,7 @@ fn isExactKeyType(ct: ColType) bool {
 /// Whether a conjunct keeps or drops whole partitions of every window, so it may run below them: each column it reads
 /// is a partition key they all share (through the derived table's `items`, when there is one). It must read the column
 /// itself: the scan refuses a filter over an inner item computed from it (P2-3a) or over a FLOAT16 column (P2-2).
-fn pushable(
+pub fn pushable(
     arena: std.mem.Allocator,
     conj: *const BoundExpr,
     common: []const *const BoundExpr,
@@ -1954,7 +1958,7 @@ fn pushable(
 }
 
 /// The conjuncts of `node`, in order, as the user's own nodes.
-fn splitNodeAnd(arena: std.mem.Allocator, node: *c.LpNode, out: *std.ArrayList(*c.LpNode)) error{OutOfMemory}!void {
+pub fn splitNodeAnd(arena: std.mem.Allocator, node: *c.LpNode, out: *std.ArrayList(*c.LpNode)) error{OutOfMemory}!void {
     if (node.kind == c.LP_EXPR_BINARY_OP and node.u.binary.op == c.LP_OP_AND) {
         try splitNodeAnd(arena, node.u.binary.left, out);
         try splitNodeAnd(arena, node.u.binary.right, out);
@@ -2102,123 +2106,6 @@ fn tryRule1Qualify(
     };
 }
 
-fn tryRule1(
-    arena: std.mem.Allocator,
-    root: *c.LpNode,
-    parser_text: []const u8,
-    provider: SchemaProvider,
-    lp: *c.arena_t,
-    text_rewritten: bool,
-) ?Decision {
-    const env = unwrapEnvelope(arena, root, parser_text) orelse return null;
-    if (env.inner.kind != c.LP_STMT_SELECT) return null;
-    const guard = stack_guard.Guard.start();
-    const os = env.outer.u.select;
-    const ins = env.inner.u.select;
-
-    if (os.where == null) return null;
-    if (os.group_by.count > 0 or os.having != null or os.distinct != 0) {
-        return decline("outer_has_grouping_or_distinct");
-    }
-    if (ins.group_by.count > 0 or ins.having != null or ins.distinct != 0) {
-        return decline("inner_has_grouping_or_distinct");
-    }
-    if (ins.limit != null or ins.order_by.count > 0) return decline("inner_has_limit_or_offset");
-
-    const src = bindBaseSource(arena, env.inner, env.cte_name, 0, provider) orelse
-        return decline("inner_source_not_base_table");
-
-    // Bind ALL inner expressions (even unused ones) against `src.schema` so bad column refs preserve errors.
-    const in_where: ?*const BoundExpr = if (ins.where != null)
-        bindExpr(arena, ins.where, src.schema, guard) catch |e| return decline(bindErrorReason(e))
-    else
-        null;
-    if (in_where != null and boundExprMayFault(in_where.?, false)) {
-        return decline("inner_expr_may_fault");
-    }
-
-    const in_items = bindSelectList(arena, ins.result_columns, src.schema, guard, false, true) catch |e|
-        return decline(bindErrorReason(e));
-    if (hasDuplicateOutputNames(in_items)) return decline("duplicate_output_column");
-
-    var win_nodes: std.ArrayList(*const BoundExpr) = .empty;
-    for (in_items) |it| {
-        if (winExprMayFault(it.expr, src)) return decline("inner_expr_may_fault");
-        var local_wins: std.ArrayList(*const BoundExpr) = .empty;
-        collectBoundWindows(arena, it.expr, &local_wins) catch return decline("out_of_memory");
-        const has_w = local_wins.items.len > 0;
-        if (has_w) {
-            if (local_wins.items.len != 1 or it.expr != local_wins.items[0]) {
-                return decline("complex_window_expr");
-            }
-            win_nodes.append(arena, it.expr) catch return decline("out_of_memory");
-        }
-    }
-    if (win_nodes.items.len == 0) return null;
-
-    // Bind outer schema, projections, WHERE, and ORDER BY against the inner output schema.
-    const derived = buildOutputSchemaAndAliases(arena, in_items, src.schema, 1, env.outer_qualifier) catch
-        return decline("out_of_memory");
-
-    const os_items = bindSelectList(arena, os.result_columns, derived.schema, guard, false, false) catch |e|
-        return decline(bindErrorReason(e));
-    if (hasDuplicateOutputNames(os_items)) return decline("duplicate_output_column");
-    for (os_items) |it| {
-        if (boundContainsWindow(it.expr)) return decline("outer_contains_window");
-    }
-    var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
-    splitNodeAnd(arena, os.where, &conj_nodes) catch return decline("out_of_memory");
-    const conjuncts = arena.alloc(*const BoundExpr, conj_nodes.items.len) catch return decline("out_of_memory");
-    for (conj_nodes.items, conjuncts) |n, *b| {
-        b.* = bindExpr(arena, n, derived.schema, guard) catch |e| return decline(bindErrorReason(e));
-        if (boundContainsWindow(b.*)) return decline("outer_contains_window");
-    }
-
-    const os_als = buildBoundAliasesFromOuter(arena, os_items, .explicit_only) catch return decline("out_of_memory");
-    _ = bindOrderByList(arena, os.order_by, derived.schema, os_als, .explicit_only, guard) catch |e|
-        return decline(bindErrorReason(e));
-    _ = parseLimitClause(os.limit) catch return decline("unsupported_syntax");
-
-    // Compute intersection of all live window PARTITION BY bound expression sets.
-    var common_part: std.ArrayList(*const BoundExpr) = .empty;
-    if (intersectWindowPartitions(arena, win_nodes.items, &common_part)) |reason| return decline(reason);
-
-    // The user's query, unparsed, with each pushed conjunct in the inner WHERE reading the inner items it names.
-    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return decline("out_of_memory");
-    prepareForUnparse(arena, lp, q, text_rewritten) catch |e| return decline(prepareErrorReason(e));
-    const q_inner: *c.LpNode = if (env.cte_name != null)
-        q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
-    else
-        q.u.select.from.*.u.from_subquery.select;
-    var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
-    var residual: ?*c.LpNode = null;
-    var residual_faults = false;
-    var any_pushed = false;
-    for (conj_nodes.items, conjuncts) |node, conj| {
-        const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return decline("out_of_memory");
-        if (!boundExprMayFault(conj, false) and
-            pushable(arena, conj, common_part.items, in_items, false) catch return decline("out_of_memory"))
-        {
-            if (!sub.run(copy)) return decline("out_of_memory");
-            q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return decline("out_of_memory");
-            any_pushed = true;
-        } else {
-            residual_faults = residual_faults or boundExprMayFault(conj, false);
-            residual = andNodes(lp, residual, copy) catch return decline("out_of_memory");
-        }
-    }
-    if (!any_pushed) return decline("no_partition_constant_conjunct");
-    if (residual_faults) return decline("outer_where_may_fault_reorder");
-    q.u.select.where = residual;
-    const rewritten = unparsed(arena, lp, q) orelse return decline("out_of_memory");
-
-    return .{
-        .rule = .window_partition_constant_predicate_pushdown,
-        .reason = "pushed_partition_constant_predicate_below_windows",
-        .action = .{ .rewritten_sql = .{ .sql = rewritten, .preserve_required_i64 = false } },
-    };
-}
-
 // ---------------------------------------------------------------------------
 // Rule 2: Partial aggregation through disjoint tagged UNION ALL branches (D39)
 // ---------------------------------------------------------------------------
@@ -2320,7 +2207,7 @@ fn boundContainsAgg(expr: *const BoundExpr) bool {
     };
 }
 
-fn unifyBranchColTypes(a: ColType, b: ColType) ?ColType {
+pub fn unifyBranchColTypes(a: ColType, b: ColType) ?ColType {
     // The scan cannot filter FLOAT16, which staging widens (P2-2).
     if (a == .unknown or b == .unknown or a == .float16 or b == .float16) return null;
     if (a.isUnsignedInt() or b.isUnsignedInt()) {
@@ -3579,7 +3466,7 @@ const InnerSource = struct {
     max_rows: ?i64,
 };
 
-fn addMetaCols(arena: std.mem.Allocator, cols: *std.ArrayList(BoundCol), meta: TableMeta, qual: ?[]const u8) !void {
+pub fn addMetaCols(arena: std.mem.Allocator, cols: *std.ArrayList(BoundCol), meta: TableMeta, qual: ?[]const u8) !void {
     for (meta.cols) |cm| {
         try cols.append(arena, .{
             .name = cm.name,
@@ -3642,7 +3529,7 @@ fn bindInnerSource(
     return .{ .schema = schema, .is_join = true, .max_rows = max_rows };
 }
 
-fn countCteRefsInTree(arena: std.mem.Allocator, root: *c.LpNode, cte_name: []const u8) ?usize {
+pub fn countCteRefsInTree(arena: std.mem.Allocator, root: *c.LpNode, cte_name: []const u8) ?usize {
     const Counter = struct {
         arena: std.mem.Allocator,
         name: []const u8,
@@ -3681,7 +3568,7 @@ fn pairNeedsStrCast(a: *const BoundExpr, b: *const BoundExpr, schema: BoundSchem
         (b.* != .lit and tb == .string and ta != .string);
 }
 
-fn predHasImplicitCast(e: *const BoundExpr, schema: BoundSchema) bool {
+pub fn predHasImplicitCast(e: *const BoundExpr, schema: BoundSchema) bool {
     return switch (e.*) {
         .col_ref, .lit, .star => false,
         .unary => |u| predHasImplicitCast(u.operand, schema),
@@ -3707,263 +3594,6 @@ fn predHasImplicitCast(e: *const BoundExpr, schema: BoundSchema) bool {
             if (predHasImplicitCast(a, schema)) break true;
         } else false,
         else => true,
-    };
-}
-
-/// Push outer WHERE conjuncts over plain exact GROUP BY keys inside a grouped subquery or CTE.
-fn tryGroupKeyPredicatePushdown(
-    arena: std.mem.Allocator,
-    root: *c.LpNode,
-    parser_text: []const u8,
-    clean_sql: []const u8,
-    provider: SchemaProvider,
-    lp: *c.arena_t,
-    text_rewritten: bool,
-) ?Decision {
-    if (root.kind != c.LP_STMT_SELECT or scanSyntaxHints(clean_sql).grouping) return null;
-    const os = root.u.select;
-    const env_opt = unwrapEnvelope(arena, root, parser_text);
-    const join_cte = env_opt == null and os.with != null and os.from != null and os.from.*.kind == c.LP_JOIN_CLAUSE;
-    if ((os.where == null and !join_cte) or (env_opt == null and !join_cte)) return null;
-
-    var cte_name: ?[]const u8 = null;
-    const inner_node: *c.LpNode = if (env_opt) |env| blk: {
-        cte_name = env.cte_name;
-        break :blk env.inner;
-    } else blk: {
-        const w = os.with.*.u.with;
-        if (w.recursive != 0 or w.ctes.count != 1) return null;
-        const cte: *c.LpNode = w.ctes.items[0] orelse return null;
-        if (cte.u.cte.columns.count != 0) return null;
-        cte_name = parseSqlAlias(arena, spanOrEmpty(cte.u.cte.name)) catch return null;
-        break :blk cte.u.cte.select orelse return null;
-    };
-    if (inner_node.kind != c.LP_STMT_SELECT) return null;
-    const ins = inner_node.u.select;
-    if (ins.group_by.count == 0 or ins.distinct != 0 or ins.limit != null or
-        ins.order_by.count != 0 or ins.window_defs.count != 0) return null;
-
-    const guard = stack_guard.Guard.start();
-    const inner_src = bindInnerSource(arena, inner_node, cte_name, 0, provider, guard) orelse return null;
-    if (bindOpt(arena, ins.where, inner_src.schema, guard) catch return null) |iw| {
-        if (boundContainsWindow(iw) or boundExprMayFault(iw, false)) return null;
-    }
-    const in_items = bindSelectList(arena, ins.result_columns, inner_src.schema, guard, false, false) catch
-        return null;
-    if (hasDuplicateOutputNames(in_items)) return null;
-    const agg_ctx: AggFaultCtx = .{ .schema = inner_src.schema, .max_rows = inner_src.max_rows };
-    for (in_items) |it| {
-        if (boundContainsWindow(it.expr) or boundExprMayFaultWith(it.expr, false, agg_ctx)) return null;
-    }
-    if (bindOpt(arena, ins.having, inner_src.schema, guard) catch return null) |hv| {
-        if (boundContainsWindow(hv) or boundExprMayFaultWith(hv, false, agg_ctx)) return null;
-    }
-
-    var group_keys: std.ArrayList(*const BoundExpr) = .empty;
-    for (0..@intCast(ins.group_by.count)) |i| {
-        const gn: *c.LpNode = ins.group_by.items[i] orelse return null;
-        if (gn.kind == c.LP_EXPR_LITERAL_INT) return null;
-        const gb = bindExpr(arena, gn, inner_src.schema, guard) catch return null;
-        if (boundContainsWindow(gb) or boundExprMayFault(gb, false)) return null;
-        if (gb.* == .col_ref) {
-            if (std.ascii.eqlIgnoreCase(gb.col_ref.name, "all")) return null;
-            if (gn.kind == c.LP_EXPR_COLUMN_REF and gn.u.column_ref.table == null) {
-                for (in_items) |it| if (it.explicit_alias and
-                    std.ascii.eqlIgnoreCase(it.out_name, gb.col_ref.name) and !boundExprEqual(it.expr, gb)) return null;
-            }
-            group_keys.append(arena, gb) catch return null;
-        }
-    }
-    if (group_keys.items.len == 0) return null;
-
-    if (env_opt) |env| {
-        if (env.cte_name) |cname| if ((countCteRefsInTree(arena, root, cname) orelse return null) != 1) return null;
-        const derived = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, env.outer_qualifier) catch
-            return null;
-        var conj_nodes: std.ArrayList(*c.LpNode) = .empty;
-        splitNodeAnd(arena, os.where, &conj_nodes) catch return null;
-        const conjuncts = arena.alloc(*const BoundExpr, conj_nodes.items.len) catch return null;
-        for (conj_nodes.items, conjuncts) |n, *b| {
-            b.* = bindExpr(arena, n, derived.schema, guard) catch return null;
-            if (boundContainsWindow(b.*)) return null;
-        }
-        const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
-        prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
-        const q_inner: *c.LpNode = if (env.cte_name != null)
-            q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select
-        else
-            q.u.select.from.*.u.from_subquery.select;
-        var sub: Substitute = .{ .lp = lp, .schema = derived.schema, .items = ins.result_columns };
-        var residual: ?*c.LpNode = null;
-        var any_pushed = false;
-        for (conj_nodes.items, conjuncts) |node, conj| {
-            const copy: *c.LpNode = c.lp_node_clone(lp, node) orelse return null;
-            if (!boundExprMayFault(conj, false) and !predHasImplicitCast(conj, derived.schema) and
-                (pushable(arena, conj, group_keys.items, in_items, true) catch return null))
-            {
-                if (!sub.run(copy)) return null;
-                q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, copy) catch return null;
-                any_pushed = true;
-            } else {
-                if (boundExprMayFault(conj, false)) return null;
-                residual = andNodes(lp, residual, copy) catch return null;
-            }
-        }
-        if (!any_pushed) return null;
-        q.u.select.where = residual;
-        return .{
-            .rule = .group_key_predicate_pushdown,
-            .reason = "pushed_group_key_predicate_into_grouped_subquery",
-            .action = .{ .rewritten_sql = .{ .sql = unparsed(arena, lp, q) orelse return null } },
-        };
-    }
-
-    // Mode 2: single CTE referenced in an outer INNER/comma join (keep outer filters intact).
-    var outer_nodes: std.ArrayList(*c.LpNode) = .empty;
-    var outer_ons: std.ArrayList(*c.LpNode) = .empty;
-    var outer_nulls: std.ArrayList(sql_join.NullSide) = .empty;
-    sql_join.flattenFrom(os.from, &outer_nodes, &outer_ons, &outer_nulls, arena) catch return null;
-    if (outer_nulls.items.len != 0 or outer_nodes.items.len < 2) return null;
-
-    const derived_base = buildOutputSchemaAndAliases(arena, in_items, inner_src.schema, 1, null) catch return null;
-    var outer_cols: std.ArrayList(BoundCol) = .empty;
-    var outer_quals: std.ArrayList([]const u8) = .empty;
-    var cte_quals: std.ArrayList([]const u8) = .empty;
-    for (outer_nodes.items) |node| {
-        if (node.kind != c.LP_FROM_TABLE or node.u.from_table.schema != null or
-            node.u.from_table.func_args.count != 0) return null;
-        const ft = node.u.from_table;
-        const raw_name = spanOrEmpty(ft.name);
-        if (raw_name.len == 0) return null;
-        const is_cte = ft.single_quoted == 0 and std.ascii.eqlIgnoreCase(
-            parseSqlAlias(arena, raw_name) catch return null,
-            cte_name.?,
-        );
-        const al_raw: ?[]const u8 = if (ft.alias != null) spanOrEmpty(ft.alias) else null;
-        const qual = if (is_cte)
-            (parseSqlAlias(arena, al_raw orelse raw_name) catch return null)
-        else
-            tableQualifierFromPath(raw_name, al_raw);
-        for (outer_quals.items) |pq| if (std.ascii.eqlIgnoreCase(pq, qual)) return null;
-        outer_quals.append(arena, qual) catch return null;
-        if (is_cte) {
-            cte_quals.append(arena, qual) catch return null;
-            for (derived_base.schema.cols) |dc| {
-                var col = dc;
-                col.qualifier = qual;
-                outer_cols.append(arena, col) catch return null;
-            }
-        } else {
-            addMetaCols(arena, &outer_cols, provider.get(arena, raw_name) orelse return null, qual) catch
-                return null;
-        }
-    }
-    const n_refs = countCteRefsInTree(arena, root, cte_name.?) orelse return null;
-    if (cte_quals.items.len == 0 or n_refs != cte_quals.items.len) return null;
-    const outer_schema: BoundSchema = .{ .rel_id = 1, .qualifier = null, .cols = outer_cols.items };
-
-    var all_conjs: std.ArrayList(*c.LpNode) = .empty;
-    for (outer_ons.items) |on_n| all_conjs.append(arena, on_n) catch return null;
-    if (os.where != null) splitNodeAnd(arena, os.where, &all_conjs) catch return null;
-
-    const PushCand = struct { node: *c.LpNode, ref_idx: usize, inner_qual: ?[]const u8 };
-    var cands: std.ArrayList(PushCand) = .empty;
-    for (all_conjs.items) |cn| {
-        const cb = bindExpr(arena, cn, outer_schema, guard) catch return null;
-        if (boundContainsWindow(cb)) return null;
-        var refs: std.ArrayList(BoundRef) = .empty;
-        collectBoundRefs(arena, cb, &refs) catch return null;
-        var target_ref: ?usize = null;
-        for (refs.items) |r| {
-            const rq = outer_cols.items[r.ordinal].qualifier.?;
-            const idx: ?usize = for (cte_quals.items, 0..) |cq, ci| {
-                if (std.ascii.eqlIgnoreCase(rq, cq)) break ci;
-            } else null;
-            if (idx == null or (target_ref != null and target_ref.? != idx.?)) {
-                target_ref = null;
-                break;
-            }
-            target_ref = idx;
-        }
-        var pushed = false;
-        if (target_ref) |ridx| {
-            const d_j: BoundSchema = .{
-                .rel_id = 1,
-                .qualifier = cte_quals.items[ridx],
-                .cols = derived_base.schema.cols,
-            };
-            if (bindExpr(arena, cn, d_j, guard) catch null) |cj| {
-                if (!boundExprMayFault(cj, false) and !predHasImplicitCast(cj, d_j) and
-                    (pushable(arena, cj, group_keys.items, in_items, true) catch return null))
-                {
-                    var irefs: std.ArrayList(BoundRef) = .empty;
-                    collectBoundRefs(arena, cj, &irefs) catch return null;
-                    var iq: ?[]const u8 = null;
-                    var multi_iq = false;
-                    for (irefs.items) |ir| {
-                        const ir_ord = in_items[ir.ordinal].expr.col_ref.ordinal;
-                        const col_q = inner_src.schema.cols[ir_ord].qualifier orelse "";
-                        if (iq == null) iq = col_q else if (!std.ascii.eqlIgnoreCase(iq.?, col_q)) multi_iq = true;
-                    }
-                    cands.append(arena, .{
-                        .node = cn,
-                        .ref_idx = ridx,
-                        .inner_qual = if (multi_iq) null else iq,
-                    }) catch return null;
-                    pushed = true;
-                }
-            }
-        }
-        if (!pushed and boundExprMayFault(cb, false)) return null;
-    }
-
-    var shared_iq: ?[]const u8 = null;
-    if (cte_quals.items.len >= 2 and inner_src.is_join) {
-        shared_iq = for (cands.items) |cand| {
-            const iq = cand.inner_qual orelse continue;
-            const ok = for (0..cte_quals.items.len) |rj| {
-                if (!for (cands.items) |c2| {
-                    if (c2.ref_idx == rj and c2.inner_qual != null and
-                        std.ascii.eqlIgnoreCase(c2.inner_qual.?, iq)) break true;
-                } else false) break false;
-            } else true;
-            if (ok) break iq;
-        } else return null;
-    } else for (0..cte_quals.items.len) |rj| {
-        if (!for (cands.items) |c2| {
-            if (c2.ref_idx == rj) break true;
-        } else false) return null;
-    }
-
-    const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
-    prepareForUnparse(arena, lp, q, text_rewritten) catch return null;
-    const q_inner: *c.LpNode = q.u.select.with.*.u.with.ctes.items[0].*.u.cte.select;
-    var combined: ?*c.LpNode = null;
-    for (0..cte_quals.items.len) |rj| {
-        const d_j: BoundSchema = .{ .rel_id = 1, .qualifier = cte_quals.items[rj], .cols = derived_base.schema.cols };
-        var sub: Substitute = .{ .lp = lp, .schema = d_j, .items = ins.result_columns };
-        var p_j: ?*c.LpNode = null;
-        for (cands.items) |cand| {
-            if (cand.ref_idx != rj) continue;
-            if (shared_iq) |siq| if (cand.inner_qual == null or
-                !std.ascii.eqlIgnoreCase(cand.inner_qual.?, siq)) continue;
-            const copy: *c.LpNode = c.lp_node_clone(lp, cand.node) orelse return null;
-            if (!sub.run(copy)) return null;
-            p_j = andNodes(lp, p_j, copy) catch return null;
-        }
-        if (combined == null) combined = p_j else {
-            const or_n: *c.LpNode = c.lp_node_alloc(lp, c.LP_EXPR_BINARY_OP) orelse return null;
-            or_n.u.binary.op = c.LP_OP_OR;
-            or_n.u.binary.left = combined;
-            or_n.u.binary.right = p_j orelse return null;
-            combined = or_n;
-        }
-    }
-    q_inner.u.select.where = andNodes(lp, q_inner.u.select.where, combined orelse return null) catch return null;
-    return .{
-        .rule = .group_key_predicate_pushdown,
-        .reason = "pushed_group_key_predicate_into_grouped_subquery",
-        .action = .{ .rewritten_sql = .{ .sql = unparsed(arena, lp, q) orelse return null } },
     };
 }
 
@@ -4329,7 +3959,7 @@ fn orderFree(e: *const BoundExpr, schema: BoundSchema) bool {
 }
 
 /// Replaces each column reference to a derived column with a clone of the inner item it names, counting its uses.
-const Substitute = struct {
+pub const Substitute = struct {
     lp: *c.arena_t,
     schema: BoundSchema,
     items: c.LpNodeList,
@@ -4341,7 +3971,7 @@ const Substitute = struct {
     computed: bool = false,
     failed: bool = false,
 
-    fn run(self: *Substitute, node: [*c]c.LpNode) bool {
+    pub fn run(self: *Substitute, node: [*c]c.LpNode) bool {
         if (node == null) return true;
         var visitor: c.LpVisitor = .{ .user_data = self, .enter = enter, .leave = null };
         return c.lp_ast_walk(node, &visitor) == 0 and !self.failed;
@@ -4373,7 +4003,7 @@ fn outerName(names: []const ?[]const u8, ref: *const c.LpNode) bool {
     return false;
 }
 
-fn andNodes(lp: *c.arena_t, left: ?*c.LpNode, right: [*c]c.LpNode) error{OutOfMemory}![*c]c.LpNode {
+pub fn andNodes(lp: *c.arena_t, left: ?*c.LpNode, right: [*c]c.LpNode) error{OutOfMemory}![*c]c.LpNode {
     const l = left orelse return right;
     if (right == null) return l;
     const r: *c.LpNode = right;
@@ -4385,7 +4015,7 @@ fn andNodes(lp: *c.arena_t, left: ?*c.LpNode, right: [*c]c.LpNode) error{OutOfMe
 }
 
 /// `name`, in `lp`.
-fn lpStr(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?[*c]u8 {
+pub fn lpStr(arena: std.mem.Allocator, lp: *c.arena_t, name: []const u8) ?[*c]u8 {
     return c.lp_strdup(lp, (arena.dupeSentinel(u8, name, 0) catch return null).ptr);
 }
 
@@ -4502,7 +4132,7 @@ fn fromNode(arena: std.mem.Allocator, lp: *c.arena_t, old: [*c]c.LpNode, name: [
 }
 
 /// `node` unparsed, in `arena`: `analyze` frees `lp`, and with it the unparser's own copy, before a rule's text runs.
-fn unparsed(arena: std.mem.Allocator, lp: *c.arena_t, node: *c.LpNode) ?[]const u8 {
+pub fn unparsed(arena: std.mem.Allocator, lp: *c.arena_t, node: *c.LpNode) ?[]const u8 {
     return arena.dupe(u8, std.mem.span(c.lp_ast_to_sql(node, lp) orelse return null)) catch null;
 }
 
@@ -5807,6 +5437,16 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
             "JOIN 'b.parquet' b ON a.k_nn = b.k_nn GROUP BY a.k_nn, b.x_col) " ++
             "SELECT count(*) AS n, max(q1.m) AS m1, max(q2.m) AS m2 FROM q q1, q q2 " ++
             "WHERE q1.k = q2.k AND q1.x = 1 AND q2.x = 2",
+        // Recursive CTEs, LEFT JOIN ON same-type exact equivalence, UNION [ALL] pushdown, literal folding.
+        "WITH a AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn), " ++
+            "b AS (SELECT k_nn, m FROM a) SELECT count(*) FROM b WHERE k_nn = 2002 - 1",
+        "WITH l AS (SELECT k_nn, count(*) AS c FROM 'a.parquet' GROUP BY k_nn), " ++
+            "r AS (SELECT k_nn, count(*) AS c FROM 'b.parquet' GROUP BY k_nn) " ++
+            "SELECT l.k_nn FROM l LEFT JOIN r ON l.k_nn = r.k_nn WHERE l.k_nn = 1",
+        "SELECT k_nn, count(*) FROM (SELECT k_nn, v_small FROM 'a.parquet' UNION ALL " ++
+            "SELECT k_nn, v_small FROM 'b.parquet') u WHERE k_nn = 1 GROUP BY k_nn",
+        "SELECT * FROM (SELECT k_nn, avg(1 / zero_denom) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, sum(v_huge) AS s FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
     }) |sql| {
         const d = analyze(a, sql, prov, .{});
         try T.expectEqual(RuleKind.group_key_predicate_pushdown, d.rule.?);
@@ -5820,10 +5460,7 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
         "SELECT * FROM (SELECT v_iv, count(*) AS c FROM 't.parquet' GROUP BY v_iv) q WHERE v_iv IS NOT NULL",
         "SELECT * FROM (SELECT label, count(*) AS c FROM 't.parquet' GROUP BY label HAVING count(*) > 2) q " ++
             "WHERE label = 1",
-        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1 AND 1/k_nn > 0",
-        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1 AND 1/m > 0",
-        "SELECT * FROM (SELECT k_nn, avg(1 / zero_denom) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
-        "SELECT * FROM (SELECT k_nn, sum(v_huge) AS s FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
+        "SELECT * FROM (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) q WHERE 1 / k_nn > 0",
         "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY ROLLUP(k_nn)) q WHERE k_nn = 1",
         "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY CUBE(k_nn)) q WHERE k_nn = 1",
         "SELECT * FROM (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY GROUPING SETS((k_nn), ())) q " ++
@@ -5833,10 +5470,6 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
         "SELECT * FROM (SELECT k_nn, v_small FROM 't.parquet') q WHERE k_nn = 1",
         "SELECT * FROM (SELECT count(*) AS n FROM 't.parquet') q WHERE n = 0",
         "SELECT * FROM (SELECT k_nn, sum(count(*)) OVER () AS w FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
-        "SELECT * FROM (SELECT a.k_nn AS k, count(*) AS c FROM 'a.parquet' a LEFT JOIN 'b.parquet' b " ++
-            "ON a.k_nn = b.k_nn GROUP BY a.k_nn) q WHERE k = 1",
-        "SELECT * FROM (SELECT k_nn, count(*) FILTER (WHERE 1 / zero_denom > 0) AS c " ++
-            "FROM 't.parquet' GROUP BY k_nn) q WHERE k_nn = 1",
         "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
             "SELECT (SELECT count(*) FROM q) AS n FROM q WHERE k_nn = 1",
         "WITH q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
@@ -5858,10 +5491,11 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
             "SELECT (SELECT count(*) FROM \"q\"\"1\") FROM \"q\"\"1\" WHERE k_nn = 1",
         "WITH Q AS (SELECT k_nn, count(*) AS c FROM 't.parquet' GROUP BY k_nn) " ++
             "SELECT (SELECT count(*) FROM q) FROM Q WHERE k_nn = 1",
+        // WHERE on NULL-filled side of LEFT JOIN and DOUBLE ON equivalence must decline.
         "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
-            "SELECT count(*) AS n FROM q q1, q q2 WHERE q1.k_nn = q2.k_nn AND q1.k_nn = 1",
-        "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
-            "SELECT count(*) AS n FROM q q1 LEFT JOIN q q2 ON q1.k_nn = q2.k_nn WHERE q1.k_nn = 1 AND q2.k_nn = 2",
+            "SELECT count(*) AS n FROM 'a.parquet' a LEFT JOIN q ON a.k_nn = q.k_nn WHERE q.k_nn IS NULL",
+        "WITH q AS (SELECT v_flt, count(*) AS c FROM 't.parquet' GROUP BY v_flt) " ++
+            "SELECT count(*) FROM 'a.parquet' a LEFT JOIN q ON a.v_flt = q.v_flt WHERE a.v_flt = 1.0",
         "WITH q AS (SELECT k_nn, avg(v_small) AS m FROM 't.parquet' GROUP BY k_nn) " ++
             "SELECT (SELECT count(*) FROM q), count(*) FROM q q1, q q2 " ++
             "WHERE q1.k_nn = q2.k_nn AND q1.k_nn = 1 AND q2.k_nn = 2",

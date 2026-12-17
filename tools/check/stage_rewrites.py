@@ -513,12 +513,48 @@ def run_cli(binary: str, sql: str, out_path: str | None, rewrite: bool, trace: b
 
 
 def duckdb_cases(f: Path):
-    """Queries a rule answers where rewrites-off refuses: the rewrite must give DuckDB's names and rows."""
+    """Queries a rule answers where rewrites-off refuses (or moving-fault guards): must match DuckDB."""
     t1 = str(f / "t1.parquet")
+    rf = str(f / "r1_fault.parquet")
+    big = str(f / "big.parquet")
     nt = f"FROM (SELECT ntile(4) OVER (ORDER BY id) AS bkt FROM '{t1}') s GROUP BY bkt ORDER BY bkt"
+    r1 = "window_partition_constant_predicate_pushdown"
+    gk = "group_key_predicate_pushdown"
     return [
         ("R4_bucket_plus_count", f"SELECT bkt, COUNT(*) AS n, bkt + COUNT(*) AS b_plus_c {nt}", R4),
         ("R4_count_mod", f"SELECT bkt, COUNT(*) % 3 AS c_mod, COUNT(*) * 2 AS n2 {nt}", R4),
+        ("R1_oracle_inner_div0", (
+            f"SELECT seq_key, org_bucket, q_val, rn FROM (SELECT tenant_shard AS org_bucket, row_seq AS seq_key, "
+            f"1000 // zero_denom AS q_val, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) AS rn "
+            f"FROM '{rf}') AS s WHERE org_bucket = 7 ORDER BY seq_key"), r1),
+        ("R1_oracle_outer_cast", (
+            f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, bad_text AS txt_v, "
+            f"row_seq AS seq_key, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) AS rn "
+            f"FROM '{rf}') AS s WHERE org_bucket = 7 AND CAST(txt_v AS BIGINT) > 0 ORDER BY seq_key"), r1),
+        ("OPT_oracle_derived_div0", (
+            f"SELECT k, m FROM (SELECT tenant_shard AS k, avg(1000 // zero_denom) AS m FROM '{rf}' "
+            f"GROUP BY tenant_shard) s WHERE k = 7 ORDER BY k"), gk),
+        ("OPT_oracle_cte_cast", (
+            f"WITH s AS (SELECT tenant_shard AS k, max(CAST(bad_text AS BIGINT)) AS m FROM '{rf}' "
+            f"GROUP BY tenant_shard) SELECT k, m FROM s WHERE k = 7 ORDER BY k"), gk),
+        ("OPT_oracle_having_key", (
+            f"SELECT k, c FROM (SELECT tenant_shard AS k, count(*) AS c, avg(1000 // zero_denom) AS m "
+            f"FROM '{rf}' GROUP BY tenant_shard HAVING count(*) > 0) s WHERE k = 7 ORDER BY k"), gk),
+        ("OPT_oracle_unused_sum", (
+            f"SELECT k, c FROM (SELECT k, count(*) AS c, sum(v) AS sv FROM '{big}' GROUP BY k) s "
+            f"WHERE k = 999 ORDER BY k"), gk),
+        ("OPT_oracle_union_div0", (
+            f"SELECT k, count(*) AS n FROM (SELECT tenant_shard AS k, 1000 // zero_denom AS q FROM '{rf}' "
+            f"UNION ALL SELECT tenant_shard AS k, CAST(bad_text AS BIGINT) AS q FROM '{rf}') u "
+            f"WHERE k = 7 GROUP BY k ORDER BY k"), gk),
+        ("OPT_guard_moving_div0", (
+            f"SELECT tenant_shard, zero_denom FROM (SELECT tenant_shard, zero_denom FROM '{rf}' "
+            f"WHERE zero_denom <> 0 GROUP BY tenant_shard, zero_denom) s "
+            f"WHERE 1000 // zero_denom > 1 ORDER BY tenant_shard, zero_denom"), "none"),
+        ("OPT_guard_moving_cast", (
+            f"WITH s AS (SELECT tenant_shard, bad_text, count(*) AS n FROM '{rf}' WHERE tenant_shard = 7 "
+            f"GROUP BY tenant_shard, bad_text) SELECT tenant_shard, n FROM s "
+            f"WHERE CAST(bad_text AS BIGINT) > 0 ORDER BY tenant_shard"), "none"),
     ]
 
 
@@ -1939,8 +1975,8 @@ def reviewer_cases(f: Path):
                 f"SELECT tag, COUNT(*) AS n FROM (SELECT 'a' AS tag, k % 3 AS p FROM '{a}' "
                 f"UNION ALL SELECT 'b' AS tag, k AS p FROM '{b}') u WHERE p BETWEEN 0 AND 1 GROUP BY tag ORDER BY tag"
             ),
-            "decline",
-            None,
+            "admit",
+            "group_key_predicate_pushdown",
             0,
             True,
             True,
@@ -2521,28 +2557,6 @@ def portable_61_plus_3_cases(f: Path):
             None,
         ),
         (
-            "R1_NEG_06",
-            (
-                f"SELECT seq_key, org_bucket, q_val, rn FROM (SELECT tenant_shard AS org_bucket, "
-                f"row_seq AS seq_key, 1000 // zero_denom AS q_val, row_number() OVER (PARTITION "
-                f"BY tenant_shard ORDER BY row_seq) AS rn FROM '{fx}/r1_fault.parquet') AS s "
-                f"WHERE org_bucket = 7 ORDER BY seq_key"
-            ),
-            "decline",
-            None,
-        ),
-        (
-            "R1_NEG_07",
-            (
-                f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, bad_text "
-                f"AS txt_v, row_seq AS seq_key, row_number() OVER (PARTITION BY tenant_shard "
-                f"ORDER BY row_seq) AS rn FROM '{fx}/r1_fault.parquet') AS s WHERE org_bucket "
-                f"= 7 AND CAST(txt_v AS BIGINT) > 0 ORDER BY seq_key"
-            ),
-            "decline",
-            None,
-        ),
-        (
             "R1_NEG_08",
             (
                 f"SELECT seq_key, org_bucket, rn FROM (SELECT tenant_shard AS org_bucket, row_seq "
@@ -2706,8 +2720,8 @@ def portable_61_plus_3_cases(f: Path):
                 f"grp AS grp_k, denom AS d_k FROM '{fx}/r2_fault_b2.parquet') AS u WHERE grp_k "
                 f"= 'keep_ok' AND 1000 // d_k > 0 GROUP BY src_tag, grp_k ORDER BY src_tag, grp_k"
             ),
-            "decline",
-            None,
+            "admit",
+            "group_key_predicate_pushdown",
         ),
         (
             "R2_NEG_08",

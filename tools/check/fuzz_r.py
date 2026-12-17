@@ -1606,6 +1606,64 @@ def gen_rule56_derived(rng: random.Random) -> Tuple[str, str]:
     return "gen_r56_derived", wrap_envelope(rng, inner, sel, where, tail)
 
 
+def gen_opt_pushdown(rng: random.Random) -> Tuple[str, str]:
+    """Pass 1 optimizer shapes: nested CTEs, derived tables, UNION [ALL], LEFT JOIN ON eq, multi-reader CTEs."""
+    f1 = rng.choice(MAIN_FILES)
+    f2 = rng.choice(MAIN_FILES)
+    k = rng.choice(["k_nn", "k_opt", "i32_nn", "kind", "f64_nn", "s_nn"])
+    val = (f"'{rng.choice(['k_0', 'k_1', 's_0', 's_1'])}'" if k in ("kind", "s_nn")
+           else (f"{rng.choice([0.0, 1.5, -0.0])}" if k == "f64_nn"
+                 else rng.choice(["1", "2", "2 - 1", "3 + 1", "0"])))
+    val2 = (f"'{rng.choice(['k_2', 'k_3', 's_2'])}'" if k in ("kind", "s_nn")
+            else ("2.5" if k == "f64_nn" else rng.choice(["2", "3", "4 - 1"])))
+    if k == "s_nn" and rng.random() < 0.35:
+        val = "1"  # text compared with number control
+    agg = rng.choice(["count(*) AS c", "sum(v_small) AS c", "min(v_opt) AS c"])
+    if rng.random() < 0.15:
+        agg = "count(*) AS c, avg(100 // zero_denom) AS bad"
+    ord_k = f" ORDER BY {k} NULLS LAST" if ORACLE or rng.random() < 0.4 else ""
+    kind_s = rng.random()
+    if kind_s < 0.22:
+        # Nested CTEs (2-level) + optional literal folding / NULL key / empty input
+        pred = f"{k} = {val}" if rng.random() < 0.75 else f"{k} IS NULL"
+        sql = (f"WITH a AS (SELECT {k}, {agg} FROM '{f1}' GROUP BY {k}), "
+               f"b AS (SELECT {k}, c FROM a) SELECT {k}, c FROM b WHERE {pred}{ord_k}")
+        return total("opt_nested_cte", sql, bool(ord_k))
+    if kind_s < 0.42:
+        # Grouped derived table or moving-predicate fault guard
+        if rng.random() < 0.25:
+            sql = (f"SELECT k_nn, zero_denom FROM (SELECT k_nn, zero_denom FROM '{f1}' "
+                   f"WHERE zero_denom <> 0 GROUP BY k_nn, zero_denom) d "
+                   f"WHERE 100 // zero_denom > 1 ORDER BY k_nn, zero_denom")
+            return total("opt_moving_fault", sql, True)
+        pred = f"{k} = {val}" if rng.random() < 0.7 else f"{k} IN ({val}, {val2})"
+        sql = f"SELECT {k}, c FROM (SELECT {k}, {agg} FROM '{f1}' GROUP BY {k}) d WHERE {pred}{ord_k}"
+        return total("opt_derived", sql, bool(ord_k))
+    if kind_s < 0.62:
+        # UNION / UNION ALL branches with filter pushdown
+        op = rng.choice(["UNION ALL", "UNION"])
+        sql = (f"SELECT {k}, count(*) AS n FROM ("
+               f"SELECT {k}, v_small FROM '{f1}' {op} SELECT {k}, v_small FROM '{f2}'"
+               f") u WHERE {k} = {val} GROUP BY {k}{ord_k}")
+        return total("opt_union", sql, bool(ord_k))
+    if kind_s < 0.82:
+        # LEFT JOIN with ON equivalence vs WHERE on NULL-filled side
+        w = rng.choice([f"l.{k} = {val}", f"r.{k} IS NULL", f"r.{k} = {val2}", f"l.{k} = {val} AND r.{k} IS NULL"])
+        ord_l = f" ORDER BY l.{k} NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+        sql = (f"WITH l AS (SELECT {k}, count(*) AS lc FROM '{f1}' GROUP BY {k}), "
+               f"r AS (SELECT {k}, count(*) AS rc FROM '{f2}' GROUP BY {k}) "
+               f"SELECT l.{k}, l.lc, r.rc FROM l LEFT JOIN r ON l.{k} = r.{k} WHERE {w}{ord_l}")
+        return total("opt_left_join", sql, bool(ord_l))
+    # Multi-reader CTE (same/different filters -> OR pushdown, or self LEFT JOIN)
+    j = rng.choice(["JOIN", "LEFT JOIN"])
+    w = rng.choice([f"q1.{k} = {val} AND q2.{k} = {val2}", f"q1.{k} = {val}", f"q2.{k} IS NULL"])
+    ord_q = f" ORDER BY q1.{k} NULLS LAST, q2.{k} NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+    sql = (f"WITH q AS (SELECT {k}, count(*) AS c FROM '{f1}' GROUP BY {k}) "
+           f"SELECT q1.{k} AS k1, q1.c AS c1, q2.c AS c2 FROM q q1 {j} q q2 "
+           f"ON q1.{k} = q2.{k} WHERE {w}{ord_q}")
+    return total("opt_multi_cte", sql, bool(ord_q))
+
+
 RULES = {
     "r1": gen_rule1_derived,
     "r1q": gen_rule1_qualify,
@@ -1614,11 +1672,12 @@ RULES = {
     "r4": gen_rule4_ntile,
     "r7": gen_rule7_count_distinct,
     "r56": gen_rule56_derived,
+    "opt": gen_opt_pushdown,
     "special": gen_special_literals,
     "crash": gen_crash_and_parser_stress,
 }
 # The mix `--rule all` draws from.
-WEIGHTS = {"r1": 20, "r1q": 18, "r2": 24, "r3": 16, "r4": 12, "r7": 12, "crash": 10, "special": 3}
+WEIGHTS = {"r1": 20, "r1q": 18, "r2": 24, "r3": 16, "r4": 12, "r7": 12, "opt": 22, "crash": 10, "special": 3}
 
 
 def generate_batch(seed: int, count: int, rule: str = "all") -> List[Tuple[str, str]]:

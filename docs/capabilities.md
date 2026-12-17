@@ -111,7 +111,8 @@ subquery in FROM, runs once, before the query, as an ordinary query (a join, a G
 in-memory stage storage when it fits under `--max-memory`, or spills to a `0700` scratch Parquet file in the directory
 set operations use, which the query reads where it named it. Guarded stage-boundary rewrites are enabled by default
 (`ZPQ_STAGE_REWRITE=0` disables them) to push eligible filters, projections, limits, and ordering across stage boundaries
-when doing so preserves exact results and error semantics. A CTE read twice is
+while preserving exact answers. An error in a row, group or column the query does not need may not be raised.
+A CTE read twice is
 computed once and its stage read twice: inlining one read twice would scan
 its inputs twice. A CTE nothing reads is not computed. A staged body computes its every column, so a CAST that fails in a
 column the outer query never reads is still an error (DuckDB skips it). Refused

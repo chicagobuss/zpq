@@ -197,9 +197,8 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     joined.meta = try join_input.joinedSchema(q.ctx.gpa, a, joined.plan);
     const pq = plan.reader;
     var source = syntax_plan.source(pq.syntax.?);
-    const fold_mode = try foldMode(a, source, &joined.meta, q.ctx.diag);
-    const folds = fold_mode != .none;
-    if (crossBudgetLimit(joined.plan, fold_mode == .count_only)) joined.plan.max_output_bytes = o.store.budget.limit;
+    const folds = try foldsInPlace(a, source, &joined.meta, q.ctx.diag);
+    if (!folds and crossBudgetLimit(joined.plan)) joined.plan.max_output_bytes = o.store.budget.limit;
     if (folds) source.hash_join = joined;
     o.bound = .{
         .pq = pq,
@@ -500,23 +499,14 @@ fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) 
     return .{ .probe = sides[probe].input, .steps = steps, .outputs = outputs };
 }
 
-const FoldMode = enum { none, fold, count_only };
-
 /// Whether the reader's aggregates fold the rows as they come. A query that doesn't bind fails here, before the join.
-fn foldMode(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema.FileMetaData, diag: ?*zpq.core.diag.Diag) !FoldMode {
+fn foldsInPlace(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema.FileMetaData, diag: ?*zpq.core.diag.Diag) !bool {
     const query = try source.bind_fn(source.context, a, meta, diag, .{ .trust_stats = false, .nested_output = false });
-    if (query != .aggregate or !join_fold.takes(&query.aggregate)) return .none;
-    if (query.aggregate.keys == null and query.aggregate.filter == null) {
-        for (query.aggregate.calls) |call| if (call.func != .count or call.arg != null or call.where != null) return .fold;
-        return .count_only;
-    }
-    return .fold;
+    return query == .aggregate and join_fold.takes(&query.aggregate);
 }
 
-/// Whether a keyless cross step can multiply rows and needs a running emitted-byte bound (excluding O(1) `COUNT(*)`).
-fn crossBudgetLimit(plan: join_input.Plan, count_only: bool) bool {
-    if (count_only and plan.steps.len == 1 and plan.steps[0].keys.len == 0 and
-        plan.steps[0].kind == .inner and plan.steps[0].residual == null) return false;
+/// Whether a keyless cross step can multiply rows and needs a running emitted-byte bound when rows are stored.
+fn crossBudgetLimit(plan: join_input.Plan) bool {
     var has_cross = false;
     for (plan.steps) |st| {
         const b_rows = join_input.SideMeta.of(st.build).rows;
@@ -738,14 +728,17 @@ test "expression join keys and keyless cross join guard" {
         try testing.expectEqual(@as(i128, 124_375), try r.run(expr_sql));
     }
 
-    // Keyless CROSS JOIN: COUNT(*) answers on 5000 x 5000 = 25,000,000 even at 16 MiB, while sum(a.g) stops at ExceededMemoryBudget
+    // Keyless CROSS JOIN: folded aggregates answer on 5000 x 5000 = 25,000,000 even at 16 MiB, while stored rows stop at ExceededMemoryBudget
     const cross_cnt = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' a CROSS JOIN '{s}' b", .{ f1, f2 });
     const cross_sum = try std.fmt.allocPrint(a, "SELECT sum(a.g) AS s FROM '{s}' a CROSS JOIN '{s}' b", .{ f1, f2 });
+    const cross_store = try std.fmt.allocPrint(a, "SELECT count(DISTINCT a.g) AS n FROM '{s}' a CROSS JOIN '{s}' b", .{ f1, f2 });
     for ([_]usize{ 1, 8 }) |threads| {
         var rc: TestRun = .{ .max_memory = 16 << 20, .threads = threads };
         try testing.expectEqual(@as(i128, 25_000_000), try rc.run(cross_cnt));
         var rs: TestRun = .{ .max_memory = 16 << 20, .threads = threads };
-        try testing.expectError(error.ExceededMemoryBudget, rs.run(cross_sum));
+        try testing.expectEqual(@as(i128, 62_487_500_000), try rs.run(cross_sum));
+        var rst: TestRun = .{ .max_memory = 16 << 20, .threads = threads };
+        try testing.expectError(error.ExceededMemoryBudget, rst.run(cross_store));
     }
 }
 
@@ -853,7 +846,7 @@ test "HB0 review regressions: residual equality kept, empty-side bad cast skippe
     try testing.expectEqual(@as(i128, 0), try rc1.run(sql_cast_empty_ba));
     try testing.expectEqual(@as(i128, 0), try rc1.run(sql_cast_where_empty));
 
-    // 4. Fan-out from duplicate key before keyless CROSS JOIN stops cleanly at ExceededMemoryBudget on tight budget.
+    // 4. Fan-out from duplicate key before keyless CROSS JOIN folds in constant memory, while stored rows stop at ExceededMemoryBudget on tight budget.
     const fp = try std.fmt.allocPrint(a, "{s}/p.parquet", .{tmp.path});
     const fq = try std.fmt.allocPrint(a, "{s}/q.parquet", .{tmp.path});
     const ft = try std.fmt.allocPrint(a, "{s}/t.parquet", .{tmp.path});
@@ -871,8 +864,10 @@ test "HB0 review regressions: residual equality kept, empty-side bad cast skippe
     });
     // 2000 * 512 * 4 = 4,096,000 rows * 8 bytes = ~32.8 MB > 12 MB
     const sql_fanout = try std.fmt.allocPrint(a, "SELECT sum(a.g) AS s FROM '{s}' a JOIN '{s}' b ON a.k = b.k CROSS JOIN '{s}' t", .{ fp, fq, ft });
+    const sql_fanout_store = try std.fmt.allocPrint(a, "SELECT count(DISTINCT a.g) AS n FROM '{s}' a JOIN '{s}' b ON a.k = b.k CROSS JOIN '{s}' t", .{ fp, fq, ft });
     var r_tight: TestRun = .{ .max_memory = 12 << 20, .threads = 4 };
-    try testing.expectError(error.ExceededMemoryBudget, r_tight.run(sql_fanout));
+    try testing.expectEqual(@as(i128, 4_093_952_000), try r_tight.run(sql_fanout));
+    try testing.expectError(error.ExceededMemoryBudget, r_tight.run(sql_fanout_store));
     var r_wide: TestRun = .{ .max_memory = 64 << 20, .threads = 4 };
     try testing.expectEqual(@as(i128, 4_093_952_000), try r_wide.run(sql_fanout));
 }
@@ -1107,12 +1102,16 @@ test "join HB1a review fixes: null-row expr keys, pure-INNER probe order, and cr
     };
     try testing.expectEqual(@as(i128, @as(i128, many_n - 1) * many_n / 2), got_1mb);
 
-    // 3. Cross product guards: empty LEFT does not excuse product; non-O(1) count(*) is not exempt.
+    // 3. Folded joins answer without a product byte limit; stored-row plans keep the product limit.
     var r_8mb: TestRun = .{ .max_memory = 8 << 20, .threads = 4 };
     const q_empty_left = try std.fmt.allocPrint(a, "SELECT sum(p.g) FROM '{s}' p CROSS JOIN '{s}' m LEFT JOIN '{s}' e ON p.k = e.k", .{ f_p65, f_many, fe });
     const q_left_ineq_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' p LEFT JOIN '{s}' m ON p.g < m.g", .{ f_p65, f_many });
     const q_where_flt_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' p CROSS JOIN '{s}' m WHERE p.g < m.g", .{ f_p65, f_many });
-    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_empty_left));
-    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_left_ineq_cnt));
-    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_where_flt_cnt));
+    const q_empty_left_store = try std.fmt.allocPrint(a, "SELECT count(DISTINCT p.g) FROM '{s}' p CROSS JOIN '{s}' m LEFT JOIN '{s}' e ON p.k = e.k", .{ f_p65, f_many, fe });
+    const q_left_ineq_store = try std.fmt.allocPrint(a, "SELECT count(DISTINCT p.g) FROM '{s}' p LEFT JOIN '{s}' m ON p.g < m.g", .{ f_p65, f_many });
+    try testing.expectEqual(@as(i128, 136_321_120), try r_8mb.run(q_empty_left));
+    try testing.expectEqual(@as(i128, 4_257_890), try r_8mb.run(q_left_ineq_cnt));
+    try testing.expectEqual(@as(i128, 4_257_890), try r_8mb.run(q_where_flt_cnt));
+    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_empty_left_store));
+    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_left_ineq_store));
 }

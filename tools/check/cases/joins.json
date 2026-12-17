@@ -15348,9 +15348,16 @@
    "oracle": {"compare": "ordered", "sql": "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"}
   },
   {
-   "id": "join:hb0:fanout-cross-refuse",
+   "id": "join:hb0:fanout-cross-12mb",
    "fixture": "hb0_fan_p",
    "cli": ["query", "--max-memory", "12MB", "--query", "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"}
+  },
+  {
+   "id": "join:hb0:fanout-cross-rows-refuse",
+   "fixture": "hb0_fan_p",
+   "cli": ["query", "--max-memory", "12MB", "--query", "SELECT a.id, b.id AS j, t.id AS h FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
   },
@@ -15495,16 +15502,30 @@
    "oracle": {"compare": "ordered", "sql": "SELECT sum(m.x) n FROM '{fixture:hb1r_one}' a CROSS JOIN '{fixture:hb1r_many}' m"}
   },
   {
-   "id": "join:hb1a:review:empty-left-cross-refuse",
+   "id": "join:hb1a:review:empty-left-cross-fold",
    "fixture": "hb1r_p65",
    "cli": ["query", "--max-memory", "8MB", "--query", "SELECT sum(p.id) n FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(p.id) n FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k"}
+  },
+  {
+   "id": "join:hb1a:review:empty-left-cross-rows-refuse",
+   "fixture": "hb1r_p65",
+   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
   },
   {
-   "id": "join:hb1a:review:left-ineq-count-refuse",
+   "id": "join:hb1a:review:left-ineq-count-fold",
    "fixture": "hb1r_p65",
    "cli": ["query", "--max-memory", "8MB", "--query", "SELECT count(*) n FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) n FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"}
+  },
+  {
+   "id": "join:hb1a:review:left-ineq-rows-refuse",
+   "fixture": "hb1r_p65",
+   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
   },

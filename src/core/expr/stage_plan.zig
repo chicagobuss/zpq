@@ -1171,54 +1171,64 @@ pub fn boundExprEqual(a: *const BoundExpr, b: *const BoundExpr) bool {
     };
 }
 
-/// Infer conservative static type of a bound expression for cross-branch compatibility checks.
+/// Infer conservative static type of a bound expression; anything not proven identical in zpq and DuckDB is `.unknown`.
 pub fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColType {
     return switch (expr.*) {
         .col_ref => |r| branch_schema.cols[r.ordinal].col_type,
         .lit => |l| switch (l) {
-            .int_val => .{ .int = .i64 },
-            .float_val => .float64,
+            .int_val => |v| if (v >= std.math.minInt(i64) and v <= std.math.maxInt(i64)) .{ .int = .i64 } else .unknown,
+            .float_val => .unknown,
             .str_val => .string,
             .bool_val => .bool_,
             .null_val => .unknown,
         },
         .unary => |u| switch (u.op) {
             c.LP_UOP_NOT => .bool_,
-            else => inferBoundType(u.operand, branch_schema),
+            c.LP_UOP_PLUS, c.LP_UOP_MINUS => blk: {
+                const t = inferBoundType(u.operand, branch_schema);
+                break :blk if ((t == .int and t.int == .i64) or t == .float64) t else .unknown;
+            },
+            else => .unknown,
         },
         .binary => |b| switch (b.op) {
-            c.LP_OP_AND,
-            c.LP_OP_OR,
-            c.LP_OP_EQ,
-            c.LP_OP_NE,
-            c.LP_OP_LT,
-            c.LP_OP_LE,
-            c.LP_OP_GT,
-            c.LP_OP_GE,
-            c.LP_OP_IS,
-            c.LP_OP_ISNOT,
-            c.LP_OP_LIKE,
+            c.LP_OP_AND, c.LP_OP_OR, c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE,
+            c.LP_OP_IS, c.LP_OP_ISNOT, c.LP_OP_LIKE,
             => .bool_,
-            else => blk: {
+            c.LP_OP_CONCAT => blk: {
                 const lt = inferBoundType(b.left, branch_schema);
                 const rt = inferBoundType(b.right, branch_schema);
-                if (lt.eql(rt)) break :blk lt;
-                if (lt == .unknown) break :blk rt;
-                if (rt == .unknown) break :blk lt;
-                if (lt.isSignedInt() and rt.isSignedInt()) break :blk .{ .int = .i64 };
-                if ((lt.isSignedInt() and rt == .float64) or (lt == .float64 and rt.isSignedInt())) {
+                break :blk if (lt == .string and rt == .string) .string else .unknown;
+            },
+            c.LP_OP_DIV => blk: {
+                const lt = inferBoundType(b.left, branch_schema);
+                const rt = inferBoundType(b.right, branch_schema);
+                const ok_l = lt.isSignedInt() or lt == .float32 or lt == .float64;
+                const ok_r = rt.isSignedInt() or rt == .float32 or rt == .float64;
+                break :blk if (ok_l and ok_r) .float64 else .unknown;
+            },
+            c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_MOD => blk: {
+                const lt = inferBoundType(b.left, branch_schema);
+                const rt = inferBoundType(b.right, branch_schema);
+                if (lt == .unknown or rt == .unknown) break :blk .unknown;
+                if ((lt == .int and lt.int == .i64 and rt.isSignedInt()) or
+                    (rt == .int and rt.int == .i64 and lt.isSignedInt()))
+                {
+                    break :blk .{ .int = .i64 };
+                }
+                if ((lt == .float64 and (rt == .float64 or rt == .float32 or rt.isSignedInt())) or
+                    (rt == .float64 and (lt == .float32 or lt.isSignedInt())))
+                {
                     break :blk .float64;
                 }
                 break :blk .unknown;
             },
+            else => .unknown,
         },
         .between, .in_list => .bool_,
         .cast => |ct| blk: {
             // A TRY_CAST is NULL where a CAST refuses: no type this infers.
             if (ct.is_try) break :blk .unknown;
-            if (std.ascii.eqlIgnoreCase(ct.type_name, "bigint") or std.ascii.eqlIgnoreCase(ct.type_name, "int64") or
-                std.ascii.eqlIgnoreCase(ct.type_name, "integer") or std.ascii.eqlIgnoreCase(ct.type_name, "int"))
-            {
+            if (std.ascii.eqlIgnoreCase(ct.type_name, "bigint") or std.ascii.eqlIgnoreCase(ct.type_name, "int64")) {
                 break :blk .{ .int = .i64 };
             }
             if (std.ascii.eqlIgnoreCase(ct.type_name, "double") or
@@ -1243,16 +1253,19 @@ pub fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColTyp
             if (std.ascii.eqlIgnoreCase(f.name, "coalesce") or std.ascii.eqlIgnoreCase(f.name, "ifnull")) {
                 var acc: ColType = .unknown;
                 for (f.args) |a| {
+                    if (a.* == .lit and a.lit == .null_val) continue;
                     const at = inferBoundType(a, branch_schema);
-                    if (at == .unknown) continue;
+                    if (at == .unknown) break :blk .unknown;
                     if (acc == .unknown) {
                         acc = at;
                     } else if (acc.eql(at)) {
                         continue;
-                    } else if (acc.isSignedInt() and at.isSignedInt()) {
+                    } else if ((acc == .int and acc.int == .i64 and at.isSignedInt()) or
+                        (at == .int and at.int == .i64 and acc.isSignedInt()))
+                    {
                         acc = .{ .int = .i64 };
-                    } else if ((acc.isSignedInt() and at == .float64) or
-                        (acc == .float64 and at.isSignedInt()))
+                    } else if ((acc == .float64 and (at == .float32 or at.isSignedInt())) or
+                        (at == .float64 and (acc == .float32 or acc.isSignedInt())))
                     {
                         acc = .float64;
                     } else {
@@ -1260,6 +1273,27 @@ pub fn inferBoundType(expr: *const BoundExpr, branch_schema: BoundSchema) ColTyp
                     }
                 }
                 break :blk acc;
+            }
+            if ((std.mem.eql(u8, f.name, "//") or std.mem.eql(u8, f.name, "\"//\"") or
+                std.ascii.eqlIgnoreCase(f.name, "intdiv")) and f.args.len == 2)
+            {
+                const lt = inferBoundType(f.args[0], branch_schema);
+                const rt = inferBoundType(f.args[1], branch_schema);
+                if ((lt == .int and lt.int == .i64 and rt.isSignedInt()) or
+                    (rt == .int and rt.int == .i64 and lt.isSignedInt())) break :blk .{ .int = .i64 };
+                break :blk .unknown;
+            }
+            if (std.ascii.eqlIgnoreCase(f.name, "count") and f.args.len == 1) break :blk .{ .int = .i64 };
+            if (std.ascii.eqlIgnoreCase(f.name, "avg") and f.args.len == 1) {
+                const at = inferBoundType(f.args[0], branch_schema);
+                break :blk if (at.isSignedInt() or at.isUnsignedInt() or at == .float32 or at == .float64)
+                    .float64
+                else
+                    .unknown;
+            }
+            if (std.ascii.eqlIgnoreCase(f.name, "sum") and f.args.len == 1) {
+                const at = inferBoundType(f.args[0], branch_schema);
+                break :blk if (at == .float32 or at == .float64) .float64 else .unknown;
             }
             break :blk .unknown;
         },
@@ -3559,11 +3593,11 @@ pub fn countCteRefsInTree(arena: std.mem.Allocator, root: *c.LpNode, cte_name: [
     return st.count;
 }
 
-/// String columns compared with numbers invoke `CAST(col AS BIGINT)`, which can fault inside the scan.
+/// String columns compared with non-strings invoke `CAST(col AS BIGINT/DOUBLE)`, which can fault inside the scan.
 fn pairNeedsStrCast(a: *const BoundExpr, b: *const BoundExpr, schema: BoundSchema) bool {
+    if ((a.* == .lit and a.lit == .null_val) or (b.* == .lit and b.lit == .null_val)) return false;
     const ta = inferBoundType(a, schema);
     const tb = inferBoundType(b, schema);
-    if (ta == .unknown or tb == .unknown) return false;
     return (a.* != .lit and ta == .string and tb != .string) or
         (b.* != .lit and tb == .string and ta != .string);
 }
@@ -5502,4 +5536,86 @@ test "stage_plan group_key_predicate_pushdown admits safe shapes and declines un
         "WITH q AS (SELECT label, count(*) AS c FROM 't.parquet' GROUP BY label) " ++
             "SELECT count(*) FROM q q1, q q2 WHERE q1.label = q2.label AND q1.label = 1 AND q2.label = 2",
     }) |sql| try T.expect(analyze(a, sql, prov, .{}).rule != .group_key_predicate_pushdown);
+
+    // Codex 2a findings: LEFT JOIN null-supplied side, window implicit cast, UNION ALL unknown/mismatched types.
+    for ([_][]const u8{
+        "SELECT i FROM (SELECT a.k_nn i, b.k_nn j FROM 'a.parquet' a " ++
+            "LEFT JOIN 'b.parquet' b ON a.x_col = b.x_col) q WHERE j IS NULL",
+        "SELECT k_nn FROM (SELECT k_nn, label, row_number() OVER (PARTITION BY label ORDER BY k_nn) n " ++
+            "FROM 't.parquet') t WHERE n = 2 AND label = 1 + 1",
+        "SELECT k_nn FROM (SELECT k_nn FROM 'a.parquet' UNION ALL SELECT avg(k_nn) j FROM 'a.parquet') t " ++
+            "WHERE k_nn = 9007199254740992",
+        "SELECT k_nn FROM (SELECT k_nn FROM 'a.parquet' UNION ALL SELECT k_nn / 2 j FROM 'a.parquet') t " ++
+            "WHERE k_nn = 9007199254740992",
+    }) |sql| try T.expect(analyze(a, sql, prov, .{}).rule == null);
+}
+
+test "inferBoundType matches zpq and DuckDB across expression kinds" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols = [_]BoundCol{
+        .{ .name = "i32c", .col_type = .{ .int = .i32 }, .non_null = true },
+        .{ .name = "i64c", .col_type = .{ .int = .i64 }, .non_null = true },
+        .{ .name = "f32c", .col_type = .float32, .non_null = true },
+        .{ .name = "f64c", .col_type = .float64, .non_null = true },
+        .{ .name = "decc", .col_type = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .non_null = true },
+        .{ .name = "dtc", .col_type = .date, .non_null = true },
+        .{ .name = "sc", .col_type = .string, .non_null = true },
+        .{ .name = "bc", .col_type = .bool_, .non_null = true },
+    };
+    const sch: BoundSchema = .{ .rel_id = 0, .qualifier = null, .cols = &cols };
+    const Case = struct { expr: []const u8, want: ColType };
+    for ([_]Case{
+        .{ .expr = "i32c + i32c", .want = .unknown },
+        .{ .expr = "i32c + i64c", .want = .{ .int = .i64 } },
+        .{ .expr = "i64c + i64c", .want = .{ .int = .i64 } },
+        .{ .expr = "i32c + decc", .want = .unknown },
+        .{ .expr = "i64c + decc", .want = .unknown },
+        .{ .expr = "decc + decc", .want = .unknown },
+        .{ .expr = "decc * decc", .want = .unknown },
+        .{ .expr = "dtc + 1", .want = .unknown },
+        .{ .expr = "dtc - dtc", .want = .unknown },
+        .{ .expr = "i64c / 2", .want = .float64 },
+        .{ .expr = "i32c / 2", .want = .float64 },
+        .{ .expr = "i64c // 2", .want = .{ .int = .i64 } },
+        .{ .expr = "i32c // i32c", .want = .unknown },
+        .{ .expr = "i64c % 2", .want = .{ .int = .i64 } },
+        .{ .expr = "i32c % i32c", .want = .unknown },
+        .{ .expr = "decc % i32c", .want = .unknown },
+        .{ .expr = "f64c % i64c", .want = .float64 },
+        .{ .expr = "count(*)", .want = .{ .int = .i64 } },
+        .{ .expr = "sum(i32c)", .want = .unknown },
+        .{ .expr = "sum(i64c)", .want = .unknown },
+        .{ .expr = "sum(decc)", .want = .unknown },
+        .{ .expr = "sum(f32c)", .want = .float64 },
+        .{ .expr = "sum(f64c)", .want = .float64 },
+        .{ .expr = "avg(i32c)", .want = .float64 },
+        .{ .expr = "avg(i64c)", .want = .float64 },
+        .{ .expr = "avg(f32c)", .want = .float64 },
+        .{ .expr = "avg(f64c)", .want = .float64 },
+        .{ .expr = "avg(decc)", .want = .unknown },
+        .{ .expr = "CASE WHEN bc THEN i32c ELSE i64c END", .want = .unknown },
+        .{ .expr = "coalesce(i32c, NULL)", .want = .{ .int = .i32 } },
+        .{ .expr = "coalesce(i32c, i64c)", .want = .{ .int = .i64 } },
+        .{ .expr = "coalesce(i32c, decc)", .want = .unknown },
+        .{ .expr = "coalesce(i64c, f64c)", .want = .float64 },
+        .{ .expr = "coalesce(i64c, sum(i64c))", .want = .unknown },
+        .{ .expr = "CAST(i64c AS INT)", .want = .unknown },
+        .{ .expr = "CAST(i64c AS BIGINT)", .want = .{ .int = .i64 } },
+        .{ .expr = "CAST(i64c AS DOUBLE)", .want = .float64 },
+    }) |tc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM 't.parquet'", .{tc.expr});
+        const text = (try sql_parser.parserText(a, sql)) orelse try a.dupeSentinel(u8, sql, 0);
+        const lp = c.arena_create(4096) orelse return error.OutOfMemory;
+        defer c.arena_destroy(lp);
+        var err_msg: [*c]const u8 = null;
+        const stmts = try sql_parser.parseAll(text.ptr, lp, &err_msg, null);
+        const root: *c.LpNode = stmts.*.items[0];
+        const items = try bindSelectList(
+            a, root.u.select.result_columns, sch, stack_guard.Guard.start(), false, false,
+        );
+        try T.expect(inferBoundType(items[0].expr, sch).eql(tc.want));
+    }
 }

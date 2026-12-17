@@ -143,10 +143,12 @@ fn resolveSchema(ctx: *Ctx, node: *c.LpNode, vis: usize, rel_id: sp.RelationId) 
         if (ls.cols.len != rs.cols.len) return null;
         const cols = ctx.arena.alloc(sp.BoundCol, ls.cols.len) catch return null;
         for (ls.cols, rs.cols, cols) |lc, rc, *oc| {
-            const ut: sp.ColType = if (lc.col_type == .unknown or rc.col_type == .unknown)
-                .unknown
+            if (lc.col_type != .unknown and rc.col_type != .unknown and
+                sp.unifyBranchColTypes(lc.col_type, rc.col_type) == null) return null;
+            const ut: sp.ColType = if (lc.col_type != .unknown and lc.col_type.eql(rc.col_type))
+                lc.col_type
             else
-                (sp.unifyBranchColTypes(lc.col_type, rc.col_type) orelse return null);
+                .unknown;
             oc.* = .{ .name = lc.name, .col_type = ut, .non_null = lc.non_null and rc.non_null };
         }
         return .{ .rel_id = rel_id, .qualifier = null, .cols = cols };
@@ -356,6 +358,17 @@ fn optCompound(
         const pb = sp.bindExpr(ctx.arena, pn, out_sch, ctx.guard) catch continue;
         if (sp.boundContainsWindow(pb) or sp.boundExprMayFault(pb, false) or
             sp.predHasImplicitCast(pb, out_sch)) continue;
+        var refs: std.ArrayList(sp.BoundRef) = .empty;
+        sp.collectBoundRefs(ctx.arena, pb, &refs) catch continue;
+        const types_ok = for (refs.items) |r| {
+            const ot = out_sch.cols[r.ordinal].col_type;
+            if (ot == .unknown) break false;
+            const all_eq = for (br_schs) |bs| {
+                if (!bs.cols[r.ordinal].col_type.eql(ot)) break false;
+            } else true;
+            if (!all_eq) break false;
+        } else true;
+        if (!types_ok) continue;
         const mapped = ctx.arena.alloc(*c.LpNode, branches.items.len) catch continue;
         const ok = for (br_schs, mapped) |bs, *mp| {
             const cl: *c.LpNode = c.lp_node_clone(ctx.lp, pn) orelse break false;
@@ -553,8 +566,10 @@ fn acceptIncoming(
         _ = sp.bindSelectList(ctx.arena, sel.result_columns, base.schema, ctx.guard, false, true) catch return;
         for (win_nodes.items) |wn| {
             const f = wn.func;
-            if (std.ascii.eqlIgnoreCase(f.name, "sum") and f.args.len == 1 and
-                sp.inferBoundType(f.args[0], base.schema).isFloat()) return;
+            if (std.ascii.eqlIgnoreCase(f.name, "sum") and f.args.len == 1) {
+                const at = sp.inferBoundType(f.args[0], base.schema);
+                if (at.isFloat() or at == .unknown) return;
+            }
             if (f.args.len > 2 and (std.ascii.eqlIgnoreCase(f.name, "lag") or
                 std.ascii.eqlIgnoreCase(f.name, "lead")) and !sp.lagDefaultFits(f.args[0], f.args[2])) return;
         }
@@ -568,7 +583,7 @@ fn acceptIncoming(
             if (gn.kind == c.LP_EXPR_LITERAL_INT) return;
             const gb = sp.bindExpr(ctx.arena, gn, bf.schema, ctx.guard) catch return;
             if (sp.boundContainsWindow(gb)) return;
-            if (gb.* == .col_ref) {
+            if (gb.* == .col_ref and !bf.flat.isNullSide(bf.table_of_col[gb.col_ref.ordinal])) {
                 if (std.ascii.eqlIgnoreCase(gb.col_ref.name, "all")) return;
                 if (gn.kind == c.LP_EXPR_COLUMN_REF and gn.u.column_ref.table == null) {
                     for (items) |it| if (it.explicit_alias and
@@ -581,20 +596,20 @@ fn acceptIncoming(
         if (allowed.items.len == 0) return;
     } else {
         if (has_agg or sel.having != null) return;
-        for (items) |it| if (it.expr.* == .col_ref) allowed.append(ctx.arena, it.expr) catch return;
+        for (items) |it| if (it.expr.* == .col_ref and !bf.flat.isNullSide(bf.table_of_col[it.expr.col_ref.ordinal]))
+            allowed.append(ctx.arena, it.expr) catch return;
     }
 
     var sub: sp.Substitute = .{ .lp = ctx.lp, .schema = out_sch, .items = sel.result_columns };
     for (incoming, 0..) |pn, pi| {
         const pb = sp.bindExpr(ctx.arena, pn, out_sch, ctx.guard) catch continue;
         if (sp.boundContainsWindow(pb) or sp.boundExprMayFault(pb, false)) continue;
-        if (reject_floats and sp.predHasImplicitCast(pb, out_sch)) continue;
+        if (sp.predHasImplicitCast(pb, out_sch)) continue;
         if (!(sp.pushable(ctx.arena, pb, allowed.items, items, reject_floats) catch continue)) continue;
         const copy: *c.LpNode = c.lp_node_clone(ctx.lp, pn) orelse continue;
         if (!sub.run(copy)) continue;
         const inner_pb = sp.bindExpr(ctx.arena, copy, bf.schema, ctx.guard) catch continue;
-        if (sp.boundExprMayFault(inner_pb, false) or
-            (reject_floats and sp.predHasImplicitCast(inner_pb, bf.schema))) continue;
+        if (sp.boundExprMayFault(inner_pb, false) or sp.predHasImplicitCast(inner_pb, bf.schema)) continue;
         sel.where = sp.andNodes(ctx.lp, sel.where, copy) catch continue;
         pushed[pi] = true;
         ctx.changed = true;

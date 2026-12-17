@@ -279,3 +279,7 @@
 "SELECT k, count(*) AS n FROM (SELECT tenant_shard AS k, 1000 // zero_denom AS q FROM '/fx/r1_fault.parquet' UNION ALL SELECT tenant_shard AS k, CAST(bad_text AS BIGINT) AS q FROM '/fx/r1_fault.parquet') u WHERE k = 7 GROUP BY k ORDER BY k"
 "SELECT tenant_shard, zero_denom FROM (SELECT tenant_shard, zero_denom FROM '/fx/r1_fault.parquet' WHERE zero_denom <> 0 GROUP BY tenant_shard, zero_denom) s WHERE 1000 // zero_denom > 1 ORDER BY tenant_shard, zero_denom"
 "WITH s AS (SELECT tenant_shard, bad_text, count(*) AS n FROM '/fx/r1_fault.parquet' WHERE tenant_shard = 7 GROUP BY tenant_shard, bad_text) SELECT tenant_shard, n FROM s WHERE CAST(bad_text AS BIGINT) > 0 ORDER BY tenant_shard"
+"SELECT i FROM (SELECT a.id i, b.id j FROM '/fx/opt_l.parquet' a LEFT JOIN '/fx/opt_rr.parquet' b ON a.k = b.k) q WHERE j IS NULL ORDER BY i"
+"SELECT id FROM (SELECT id, s, row_number() OVER (PARTITION BY s ORDER BY id) n FROM '/fx/opt_l.parquet') t WHERE n = 2 AND s = 1 + 1 ORDER BY id"
+"SELECT k FROM (SELECT k FROM '/fx/opt_wide.parquet' UNION ALL SELECT avg(k) j FROM '/fx/opt_wide.parquet') t WHERE k = 9007199254740992 ORDER BY k"
+"SELECT k FROM (SELECT k FROM '/fx/opt_wide.parquet' UNION ALL SELECT k / 2 j FROM '/fx/opt_wide.parquet') t WHERE k = 9007199254740992 ORDER BY k"

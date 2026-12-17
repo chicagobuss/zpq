@@ -1640,20 +1640,38 @@ def gen_opt_pushdown(rng: random.Random) -> Tuple[str, str]:
         sql = f"SELECT {k}, c FROM (SELECT {k}, {agg} FROM '{f1}' GROUP BY {k}) d WHERE {pred}{ord_k}"
         return total("opt_derived", sql, bool(ord_k))
     if kind_s < 0.62:
-        # UNION / UNION ALL branches with filter pushdown
+        # UNION / UNION ALL branches: same-type pushdown + mixed-type / 2^53 precision widening guards
         op = rng.choice(["UNION ALL", "UNION"])
+        if rng.random() < 0.35:
+            rhs = rng.choice(["avg(v_huge)", "v_huge / 2", "f64_nn", "i32_nn", "v_huge + 1"])
+            tv = rng.choice(["9007199254740992", "9007199254740993", "0"])
+            ord_u = " ORDER BY k NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+            sql = (f"SELECT k FROM (SELECT v_huge AS k FROM '{f1}' {op} SELECT {rhs} AS k FROM '{f2}') u "
+                   f"WHERE k = {tv}{ord_u}")
+            return total("opt_union_mixed", sql, bool(ord_u))
         sql = (f"SELECT {k}, count(*) AS n FROM ("
                f"SELECT {k}, v_small FROM '{f1}' {op} SELECT {k}, v_small FROM '{f2}'"
                f") u WHERE {k} = {val} GROUP BY {k}{ord_k}")
         return total("opt_union", sql, bool(ord_k))
     if kind_s < 0.82:
-        # LEFT JOIN with ON equivalence vs WHERE on NULL-filled side
+        # LEFT JOIN with ON equivalence vs WHERE on NULL-filled side (incl. derived LEFT JOIN)
+        if rng.random() < 0.25:
+            ord_d = " ORDER BY i NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
+            sql = (f"SELECT i FROM (SELECT a.id AS i, b.id AS j FROM '{f1}' a "
+                   f"LEFT JOIN '{f2}' b ON a.k_nn = b.k_nn) q WHERE j IS NULL{ord_d}")
+            return total("opt_derived_left_null", sql, bool(ord_d))
         w = rng.choice([f"l.{k} = {val}", f"r.{k} IS NULL", f"r.{k} = {val2}", f"l.{k} = {val} AND r.{k} IS NULL"])
         ord_l = f" ORDER BY l.{k} NULLS LAST" if ORACLE or rng.random() < 0.5 else ""
         sql = (f"WITH l AS (SELECT {k}, count(*) AS lc FROM '{f1}' GROUP BY {k}), "
                f"r AS (SELECT {k}, count(*) AS rc FROM '{f2}' GROUP BY {k}) "
                f"SELECT l.{k}, l.lc, r.rc FROM l LEFT JOIN r ON l.{k} = r.{k} WHERE {w}{ord_l}")
         return total("opt_left_join", sql, bool(ord_l))
+    if kind_s < 0.88:
+        # Window derived table with string-vs-number implicit cast guard
+        ord_w = " ORDER BY id" if ORACLE or rng.random() < 0.5 else ""
+        sql = (f"SELECT id FROM (SELECT id, s_nn, row_number() OVER (PARTITION BY s_nn ORDER BY id) AS rn "
+               f"FROM '{f1}') t WHERE rn = 1 AND s_nn = 1 + 1{ord_w}")
+        return total("opt_win_str_cast", sql, bool(ord_w))
     # Multi-reader CTE (same/different filters -> OR pushdown, or self LEFT JOIN)
     j = rng.choice(["JOIN", "LEFT JOIN"])
     w = rng.choice([f"q1.{k} = {val} AND q2.{k} = {val2}", f"q1.{k} = {val}", f"q2.{k} IS NULL"])

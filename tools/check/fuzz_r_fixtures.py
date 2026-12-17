@@ -93,7 +93,7 @@ def make_main_rows(n, seed, id_offset=0, heavy_ties=False):
         cols["u32_nn"].append(rng.choice([0, 1, 2, 10, 100, 4294967295]))
         cols["v_small"].append(rng.randint(-100, 100))
         cols["v_opt"].append(None if i % 6 == 0 else rng.randint(-50, 50))
-        cols["v_huge"].append(rng.choice([0, 10**17, 9 * 10**17, -9 * 10**17]))
+        cols["v_huge"].append(rng.choice([0, (1 << 53), (1 << 53) + 1, 10**17, 9 * 10**17, -9 * 10**17]))
         if i == 0:
             cols["v_extreme"].append(-(1 << 63))
         elif i == 1:

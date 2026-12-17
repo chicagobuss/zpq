@@ -8,6 +8,7 @@ parity on exit code, first error class, Parquet schema/nullability, Arrow IPC sc
 ordered values, and NDJSON output where requested.
 """
 import argparse
+import datetime
 from decimal import Decimal
 import json
 import os
@@ -205,6 +206,38 @@ def build_matrix_fixtures(fdir: Path):
         ),
         fdir / "r1_fault.parquet",
         row_group_size=60,
+    )
+    pq.write_table(
+        pa.table({
+            "id": pa.array([1, 2, 3, 4, 5, 6], type=pa.int32()),
+            "k": pa.array([1, 2, 3, None, 1, 4], type=pa.int32()),
+            "s": pa.array(["bad", "2", "2", "2", "2", "2"], type=pa.string()),
+        }),
+        fdir / "opt_l.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "id": pa.array([16, 15, 13, 11, 14], type=pa.int32()),
+            "k": pa.array([4, 5, 2, 1, None], type=pa.int32()),
+        }),
+        fdir / "opt_rr.parquet",
+    )
+    pq.write_table(
+        pa.table({"k": pa.array([9007199254740993], type=pa.int64())}),
+        fdir / "opt_wide.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "i32c": pa.array([2], type=pa.int32()),
+            "i64c": pa.array([9007199254740993], type=pa.int64()),
+            "f32c": pa.array([1.5], type=pa.float32()),
+            "f64c": pa.array([1.5], type=pa.float64()),
+            "decc": pa.array([Decimal("1.25")], type=pa.decimal128(10, 2)),
+            "dtc": pa.array([datetime.date(2024, 1, 1)], type=pa.date32()),
+            "sc": pa.array(["hi"], type=pa.string()),
+            "bc": pa.array([True], type=pa.bool_()),
+        }),
+        fdir / "opt_types.parquet",
     )
     # The scan cannot filter a FLOAT16 column, which the staged window widens (P2-2).
     pq.write_table(
@@ -555,7 +588,52 @@ def duckdb_cases(f: Path):
             f"WITH s AS (SELECT tenant_shard, bad_text, count(*) AS n FROM '{rf}' WHERE tenant_shard = 7 "
             f"GROUP BY tenant_shard, bad_text) SELECT tenant_shard, n FROM s "
             f"WHERE CAST(bad_text AS BIGINT) > 0 ORDER BY tenant_shard"), "none"),
+        ("OPT_codex_left_null_side", (
+            f"SELECT i FROM (SELECT a.id i, b.id j FROM '{f / 'opt_l.parquet'}' a "
+            f"LEFT JOIN '{f / 'opt_rr.parquet'}' b ON a.k = b.k) q WHERE j IS NULL ORDER BY i"), "none"),
+        ("OPT_codex_win_str_cast", (
+            f"SELECT id FROM (SELECT id, s, row_number() OVER (PARTITION BY s ORDER BY id) n "
+            f"FROM '{f / 'opt_l.parquet'}') t WHERE n = 2 AND s = 1 + 1 ORDER BY id"), "none"),
+        ("OPT_codex_union_avg_2p53", (
+            f"SELECT k FROM (SELECT k FROM '{f / 'opt_wide.parquet'}' "
+            f"UNION ALL SELECT avg(k) j FROM '{f / 'opt_wide.parquet'}') t "
+            f"WHERE k = 9007199254740992 ORDER BY k"), "none"),
+        ("OPT_codex_union_div_2p53", (
+            f"SELECT k FROM (SELECT k FROM '{f / 'opt_wide.parquet'}' "
+            f"UNION ALL SELECT k / 2 j FROM '{f / 'opt_wide.parquet'}') t "
+            f"WHERE k = 9007199254740992 ORDER BY k"), "none"),
     ]
+
+
+def check_infer_vs_duckdb_typeof(f: Path):
+    """Verify every expression kind inferBoundType claims a known type for matches DuckDB typeof()."""
+    import duckdb
+
+    ot = str(f / "opt_types.parquet")
+    # Every non-None entry is the exact DuckDB typeof() that inferBoundType asserts; None means inferBoundType returns unknown.
+    cases = [
+        ("i32c + i32c", None), ("i32c + i64c", "BIGINT"), ("i64c + i64c", "BIGINT"),
+        ("i32c + decc", None), ("i64c + decc", None), ("decc + decc", None), ("decc * decc", None),
+        ("dtc + 1", None), ("dtc - dtc", None),
+        ("i64c / 2", "DOUBLE"), ("i32c / 2", "DOUBLE"),
+        ("i64c // 2", "BIGINT"), ("i32c // i32c", None),
+        ("i64c % 2", "BIGINT"), ("i32c % i32c", None), ("decc % i32c", None), ("f64c % i64c", "DOUBLE"),
+        ("count(*)", "BIGINT"),
+        ("sum(i32c)", None), ("sum(i64c)", None), ("sum(decc)", None),
+        ("sum(f32c)", "DOUBLE"), ("sum(f64c)", "DOUBLE"),
+        ("avg(i32c)", "DOUBLE"), ("avg(i64c)", "DOUBLE"), ("avg(f32c)", "DOUBLE"), ("avg(f64c)", "DOUBLE"),
+        ("avg(decc)", None),
+        ("CASE WHEN bc THEN i32c ELSE i64c END", None),
+        ("CASE WHEN bc THEN i32c ELSE decc END", None),
+        ("coalesce(i32c, NULL)", "INTEGER"), ("coalesce(i32c, i64c)", "BIGINT"),
+        ("coalesce(i32c, decc)", None), ("coalesce(i64c, f64c)", "DOUBLE"),
+        ("CAST(i64c AS INT)", None), ("CAST(i64c AS BIGINT)", "BIGINT"), ("CAST(i64c AS DOUBLE)", "DOUBLE"),
+    ]
+    for expr, want in cases:
+        got = duckdb.sql(f"SELECT typeof({expr}) FROM '{ot}'").fetchall()[0][0]
+        if want is not None and got != want:
+            return f"OPT_typeof: {expr!r} inferBoundType={want} vs DuckDB={got}"
+    return None
 
 
 R4 = "count_only_single_partition_ntile"
@@ -3471,6 +3549,9 @@ def main():
                 records.append(rec)
                 if err:
                     failures.append(err)
+            checks += 1
+            if terr := check_infer_vs_duckdb_typeof(fdir):
+                failures.append(terr)
 
         if args.only in ("matrix", "all"):
             m_cases, d23_cases = portable_61_plus_3_cases(fdir)

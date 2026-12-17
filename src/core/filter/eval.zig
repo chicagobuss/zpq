@@ -1228,6 +1228,10 @@ fn evalFloatPlanCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection
     if (batch_rows == 0) return false;
     path_registry.note(.float_plan_filter);
 
+    // Only what the comparison reads: a sliced scan and a join's windows leave their other columns undefined here.
+    const reads = try pa.alloc(bool, column_lookup.len);
+    @memset(reads, false);
+    ast.markColumns(.{ .expr = x }, reads);
     const win_cols = try pa.alloc(Batch.Column, batch.cols.len);
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
@@ -1245,7 +1249,10 @@ fn evalFloatPlanCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection
             continue;
         }
         const win_sel = sel.alignedWindow(off, n) catch unreachable;
-        for (batch.cols, win_cols) |col, *out| out.* = try col.sliceRows(off, n);
+        for (reads, column_lookup) |read, at| if (read) {
+            const pos = at orelse return error.BadColumn;
+            win_cols[pos] = try batch.cols[pos].sliceRows(off, n);
+        };
         const win: Batch = .{ .cols = win_cols, .num_rows = n, .sel = &win_sel };
         const vals = switch (try plan.evaluateWindow(scratch.allocator(), &win, column_lookup, null)) {
             .cols => |v| v,
@@ -2822,6 +2829,26 @@ test "a per-entry WHERE leaves to the row path a dictionary larger than the rows
         try evalExprCompareRows(f.expr, &batch, &want, &.{0}, a);
         try std.testing.expectEqualSlices(u64, want.mask, sel.mask);
     }
+}
+
+test "a comparison's windows leave alone a column it does not read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d_ref: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var one: expr_ast.Expr = .{ .literal = .{ .f64 = 1 } };
+    var sum: expr_ast.Expr = .{ .binop = .{ .op = .add, .left = &d_ref, .right = &one, .result_type = .f64, .depth = 2 } };
+    var lit: expr_ast.Expr = .{ .literal = .{ .f64 = 100 } };
+    const values = [_]f64{ 99, 100, 5, 1e9 };
+    // Column 0 stands for one a sliced scan has not read yet: it covers no rows, so slicing it is an error.
+    const cols = [_]Batch.Column{ .{ .i64 = .{ .values = &.{} } }, .{ .f64 = .{ .values = &values } } };
+    const batch: Batch = .{ .cols = &cols, .num_rows = values.len };
+    var sel = try selection.SelectionVector.init(a, values.len);
+    _ = path_registry.drain();
+    try evaluate(.{ .expr = .{ .op = .Gt, .left = &sum, .right = &lit } }, &batch, &sel, &.{ 0, 1 }, a);
+    try std.testing.expect(path_registry.drain().has(.float_plan_filter));
+    try std.testing.expectEqual(@as(usize, 2), sel.count());
+    try std.testing.expect(sel.isActive(1) and sel.isActive(3));
 }
 
 test "FloatPlan filter predicates: removed-row faults, real overflow, NaN/-0.0, NULLs, and path mark" {

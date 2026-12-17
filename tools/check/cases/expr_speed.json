@@ -137,6 +137,34 @@
       "oracle": {"compare": "ordered", "sql": "SELECT count(*) FILTER (WHERE dec * 2 > 10.50) AS cd, count(*) FILTER (WHERE u64 > 9223372036854775810) AS cu FROM '{path}'"}
     },
     {
+      "id": "expr_speed:filter:limit-leaves-other-columns-unread",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, s_req, rh_n FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, s_req, rh_n FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"}
+    },
+    {
+      "id": "expr_speed:filter:limit-offset-two-expressions",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT s_opt, id FROM '{path}' WHERE rw * 2 > 100 AND rh_n + id > 300 LIMIT 40 OFFSET 5"],
+      "oracle": {"compare": "ordered", "sql": "SELECT s_opt, id FROM '{path}' WHERE rw * 2 > 100 AND rh_n + id > 300 LIMIT 40 OFFSET 5"}
+    },
+    {
+      "id": "expr_speed:filter:limit-to-a-file",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT id, s_req FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7", "-o", "{out}"],
+      "oracle": {"compare": "ordered", "sql": "SELECT id, s_req FROM '{path}' WHERE dbl + 1 > 2 LIMIT 7"}
+    },
+    {
+      "id": "expr_speed:filter:join-condition-on-expressions",
+      "fixture": "expr_speed",
+      "axes": [{"jobs": 1}, {"jobs": 16}],
+      "cli": ["query", "--query", "SELECT a.id AS i, b.id AS j, b.s_req AS s FROM '{path}' a JOIN '{path}' b ON a.g = b.g AND a.rw + b.rh > 1500 WHERE a.id < 40 AND b.id < 60 ORDER BY i, j"],
+      "oracle": {"compare": "ordered", "sql": "SELECT a.id AS i, b.id AS j, b.s_req AS s FROM '{path}' a JOIN '{path}' b ON a.g = b.g AND a.rw + b.rh > 1500 WHERE a.id < 40 AND b.id < 60 ORDER BY i, j"}
+    },
+    {
       "id": "expr_speed:rank:length-multibyte-and-tie-key",
       "fixture": "expr_speed",
       "axes": [{"jobs": 1}, {"jobs": 16}],

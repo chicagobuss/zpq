@@ -107,6 +107,7 @@ const min_parts = 64;
 /// DOUBLE partials carry Neumaier sums whose bits depend on which rows pre-aggregate together, so the DOUBLE local
 /// table keeps one capacity on every host. Exact integer lanes size theirs from the cache (`cachedLocalCap`).
 const canonical_local_cap = 2048;
+const max_local_cap: usize = 16384;
 const merge_init_slots = 32768;
 const max_pushdown_keep = 4096;
 const fast_row_limit: u64 = 1 << 31;
@@ -1306,7 +1307,7 @@ fn WorkerState(comptime S: type) type {
             errdefer w.pool.deinit();
             w.parts = try w.pool.allocSlice(S.Chunks, n_parts);
             @memset(w.parts, .{});
-            const cap = S.localCap();
+            const cap = S.localCap(max_slab);
             w.local = try w.pool.allocSlice(S.Entry, cap);
             // Twice the entries keeps linear probing short; a power of two keeps the slot mask.
             w.local_slots = try w.pool.allocSlice(u32, 2 * cap);
@@ -1345,18 +1346,18 @@ fn WorkerState(comptime S: type) type {
             var row = row_in;
             if (!w.use_local) {
                 if (w.direct_rows == 0) w.partials_flushed += 1;
-                w.direct_rows += 1;
+                w.direct_rows += row.count;
                 w.entries_flushed += 1;
                 try ownKey(&w.pool, &row);
                 try w.append(&row);
-                if (w.direct_rows >= 8192) {
+                if (w.direct_rows >= @max(@as(usize, 8192), w.local.len * 4)) {
                     w.use_local = true;
                     w.direct_rows = 0;
                     w.rows_since_flush = 0;
                 }
                 return;
             }
-            w.rows_since_flush += 1;
+            w.rows_since_flush += row.count;
             const mask = w.local_slots.len - 1;
             const h = S.hash(&row);
             var slot: usize = @intCast(h & mask);
@@ -1605,53 +1606,57 @@ inline fn canonFloatBits(v: f64) u64 {
     return @bitCast(canon);
 }
 
-/// Inline: as a call it costs a one-key query up to a third of its time, and the compiler's own choice varies.
-inline fn readNumericKeyBits(col: eval.Batch.Column, row: usize, unsigned_32: bool) error{BadColumn}!?u64 {
-    if (expr_agg.isRowNull(col, row)) return null;
+inline fn numericBitsAt(col: eval.Batch.Column, idx: usize, comptime from_dict: bool, unsigned_32: bool) error{BadColumn}!u64 {
     return switch (col) {
         .i32 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
+            const v = if (from_dict) c.dict[idx] else if (c.codes) |cs| blk2: {
+                const code = cs[idx];
                 if (code >= c.dict.len) return error.BadColumn;
                 break :blk2 c.dict[code];
-            } else c.values[row];
+            } else c.values[idx];
             const wide: i64 = if (unsigned_32) @as(i64, @as(u32, @bitCast(v))) else v;
             break :blk @bitCast(wide);
         },
         .i64 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
+            const v = if (from_dict) c.dict[idx] else if (c.codes) |cs| blk2: {
+                const code = cs[idx];
                 if (code >= c.dict.len) return error.BadColumn;
                 break :blk2 c.dict[code];
-            } else c.values[row];
+            } else c.values[idx];
             break :blk @bitCast(v);
         },
         .boolean => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
+            const v = if (from_dict) c.dict[idx] else if (c.codes) |cs| blk2: {
+                const code = cs[idx];
                 if (code >= c.dict.len) return error.BadColumn;
                 break :blk2 c.dict[code];
-            } else c.values[row];
+            } else c.values[idx];
             break :blk @as(u64, @intFromBool(v));
         },
         .f32 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
+            const v = if (from_dict) c.dict[idx] else if (c.codes) |cs| blk2: {
+                const code = cs[idx];
                 if (code >= c.dict.len) return error.BadColumn;
                 break :blk2 c.dict[code];
-            } else c.values[row];
+            } else c.values[idx];
             break :blk canonFloatBits(@as(f64, v));
         },
         .f64 => |c| blk: {
-            const v = if (c.codes) |cs| blk2: {
-                const code = cs[row];
+            const v = if (from_dict) c.dict[idx] else if (c.codes) |cs| blk2: {
+                const code = cs[idx];
                 if (code >= c.dict.len) return error.BadColumn;
                 break :blk2 c.dict[code];
-            } else c.values[row];
+            } else c.values[idx];
             break :blk canonFloatBits(v);
         },
         else => error.BadColumn,
     };
+}
+
+/// Inline: as a call it costs a one-key query up to a third of its time, and the compiler's own choice varies.
+inline fn readNumericKeyBits(col: eval.Batch.Column, row: usize, unsigned_32: bool) error{BadColumn}!?u64 {
+    if (expr_agg.isRowNull(col, row)) return null;
+    return try numericBitsAt(col, row, false, unsigned_32);
 }
 
 fn readFloatVal(col: eval.Batch.Column, row: usize) error{BadColumn}!f64 {
@@ -1681,6 +1686,78 @@ fn KeyCell(comptime K: type) type {
     return if (K == StrKey) ?[]const u8 else if (K == NumStrKey) struct { num: ?u64, str: ?[]const u8 } else if (K == [2]u64) [2]?u64 else ?u64;
 }
 
+const CodedCol = struct {
+    codes: [*]const u32,
+    def_levels: ?[*]const u32,
+    max_def: u32,
+    dict_len: usize,
+
+    fn fromBatchCol(col: eval.Batch.Column) ?CodedCol {
+        const cs = col.codes() orelse return null;
+        const dlen = col.dictLen();
+        if (dlen == 0) return null;
+        const ni = col.nullInfo();
+        return .{
+            .codes = cs.ptr,
+            .def_levels = if (ni.def_levels) |dl| dl.ptr else null,
+            .max_def = ni.max_def,
+            .dict_len = dlen,
+        };
+    }
+
+    inline fn slots(c: CodedCol) usize {
+        return c.dict_len + @intFromBool(c.def_levels != null);
+    }
+
+    inline fn codeAt(c: CodedCol, r: usize) error{BadColumn}!usize {
+        if (c.def_levels) |dl| if (dl[r] < c.max_def) return c.dict_len;
+        const code = c.codes[r];
+        if (code >= c.dict_len) return error.BadColumn;
+        return code;
+    }
+};
+
+const CodedPlan = union(enum) {
+    one: struct { col: CodedCol, space: usize },
+    two: struct { a: CodedCol, b: CodedCol, b_slots: usize, space: usize },
+
+    fn fromPair(a_opt: ?CodedCol, b_opt: ?CodedCol) ?CodedPlan {
+        const a = a_opt orelse return null;
+        const b = b_opt orelse return null;
+        const sb = b.slots();
+        const space = std.math.mul(usize, a.slots(), sb) catch return null;
+        return .{ .two = .{ .a = a, .b = b, .b_slots = sb, .space = space } };
+    }
+
+    inline fn totalSpace(p: CodedPlan) usize {
+        return switch (p) {
+            .one => |x| x.space,
+            .two => |x| x.space,
+        };
+    }
+
+    inline fn noNulls(p: CodedPlan) bool {
+        return switch (p) {
+            .one => |x| x.col.def_levels == null,
+            .two => |x| x.a.def_levels == null and x.b.def_levels == null,
+        };
+    }
+
+    inline fn slotAt(p: CodedPlan, r: usize) error{BadColumn}!usize {
+        return switch (p) {
+            .one => |x| x.col.codeAt(r),
+            .two => |x| (try x.a.codeAt(r)) * x.b_slots + try x.b.codeAt(r),
+        };
+    }
+
+    inline fn isNullSlot(p: CodedPlan, slot: usize) bool {
+        return switch (p) {
+            .one => |x| slot >= x.col.dict_len,
+            .two => |x| (slot / x.b_slots) >= x.a.dict_len or (slot % x.b_slots) >= x.b.dict_len,
+        };
+    }
+};
+
 const PairKey = struct {
     const Cell = ?u64;
     k0: I32ColReader,
@@ -1688,6 +1765,20 @@ const PairKey = struct {
 
     inline fn read(k: PairKey, r: usize) !?u64 {
         return packTwoI32(try k.k0.read(r), try k.k1.read(r));
+    }
+
+    fn codedPlan(k: PairKey) ?CodedPlan {
+        const c0 = k.k0.codes orelse return null;
+        const c1 = k.k1.codes orelse return null;
+        if (k.k0.dict_len == 0 or k.k1.dict_len == 0) return null;
+        return CodedPlan.fromPair(
+            .{ .codes = c0, .def_levels = null, .max_def = 0, .dict_len = k.k0.dict_len },
+            .{ .codes = c1, .def_levels = null, .max_def = 0, .dict_len = k.k1.dict_len },
+        );
+    }
+
+    inline fn readCoded(k: PairKey, slot: usize) error{BadColumn}!?u64 {
+        return packTwoI32(k.k0.dict[slot / k.k1.dict_len], k.k1.dict[slot % k.k1.dict_len]);
     }
 };
 
@@ -1702,6 +1793,24 @@ const OneKey = struct {
 
     inline fn read(k: OneKey, r: usize) !?u64 {
         return readNumericKeyBits(k.col, r, k.unsigned_32);
+    }
+
+    fn codedCol(k: OneKey) ?CodedCol {
+        return CodedCol.fromBatchCol(k.col);
+    }
+
+    fn codedPlan(k: OneKey) ?CodedPlan {
+        const c = k.codedCol() orelse return null;
+        return .{ .one = .{ .col = c, .space = c.slots() } };
+    }
+
+    inline fn readDict(k: OneKey, code: usize) error{BadColumn}!?u64 {
+        if (code >= k.col.dictLen()) return null;
+        return try numericBitsAt(k.col, code, true, k.unsigned_32);
+    }
+
+    inline fn readCoded(k: OneKey, slot: usize) error{BadColumn}!?u64 {
+        return k.readDict(slot);
     }
 };
 
@@ -1718,6 +1827,28 @@ const StrKeyReader = struct {
         const code = if (c.codes) |cs| cs[r] else return c.values[r];
         return if (code < c.dict.len) c.dict[code] else error.BadColumn;
     }
+
+    fn codedCol(k: StrKeyReader) ?CodedCol {
+        if (k.col != .string) return null;
+        return CodedCol.fromBatchCol(k.col);
+    }
+
+    fn codedPlan(k: StrKeyReader) ?CodedPlan {
+        const c = k.codedCol() orelse return null;
+        return .{ .one = .{ .col = c, .space = c.slots() } };
+    }
+
+    inline fn readDict(k: StrKeyReader, code: usize) error{BadColumn}!?[]const u8 {
+        const c = switch (k.col) {
+            .string => |c| c,
+            else => return error.BadColumn,
+        };
+        return if (code >= c.dict.len) null else c.dict[code];
+    }
+
+    inline fn readCoded(k: StrKeyReader, slot: usize) error{BadColumn}!?[]const u8 {
+        return k.readDict(slot);
+    }
 };
 
 const TwoKey = struct {
@@ -1726,6 +1857,15 @@ const TwoKey = struct {
 
     inline fn read(k: TwoKey, r: usize) ![2]?u64 {
         return .{ try k.k[0].read(r), try k.k[1].read(r) };
+    }
+
+    fn codedPlan(k: TwoKey) ?CodedPlan {
+        return CodedPlan.fromPair(k.k[0].codedCol(), k.k[1].codedCol());
+    }
+
+    inline fn readCoded(k: TwoKey, slot: usize) error{BadColumn}![2]?u64 {
+        const sb = k.k[1].codedCol().?.slots();
+        return .{ try k.k[0].readDict(slot / sb), try k.k[1].readDict(slot % sb) };
     }
 };
 
@@ -1736,6 +1876,15 @@ const NumStrKeyReader = struct {
 
     inline fn read(k: NumStrKeyReader, r: usize) !Cell {
         return .{ .num = try k.num.read(r), .str = try k.str.read(r) };
+    }
+
+    fn codedPlan(k: NumStrKeyReader) ?CodedPlan {
+        return CodedPlan.fromPair(k.num.codedCol(), k.str.codedCol());
+    }
+
+    inline fn readCoded(k: NumStrKeyReader, slot: usize) error{BadColumn}!Cell {
+        const sb = k.str.codedCol().?.slots();
+        return .{ .num = try k.num.readDict(slot / sb), .str = try k.str.readDict(slot % sb) };
     }
 };
 
@@ -1860,6 +2009,7 @@ fn Sink(comptime S: type) type {
         }
 
         inline fn feed(s: *Self, sb: SelectedBatch, keys: anytype, vals: S.Values, base_pos: u64) !void {
+            if (try s.tryCodedFeed(sb, keys, vals, base_pos)) return;
             if (sb.selected) |sel| {
                 for (sel.mask, 0..) |word_init, wi| {
                     var word = word_init;
@@ -1871,6 +2021,84 @@ fn Sink(comptime S: type) type {
             } else for (0..sb.batch.num_rows) |r| {
                 try s.worker.push(try vals.row(try keys.read(r), @intCast(base_pos + r), r));
             }
+        }
+
+        /// Folds a dictionary-coded batch by code in L2-sized scratch when the dictionary product is at most half the
+        /// selected rows, pushing each seen code once into `WorkerState`.
+        inline fn tryCodedFeed(s: *Self, sb: SelectedBatch, keys: anytype, vals: S.Values, base_pos: u64) !bool {
+            if (comptime S.ordered) return false;
+            const plan = keys.codedPlan() orelse return false;
+            const space = plan.totalSpace();
+            const selected_rows = if (sb.selected) |sel| sel.count() else sb.batch.num_rows;
+            if (space *| 2 > selected_rows) return false;
+            const max_code_table_bytes = @min(@as(usize, 256 << 10), s.worker.pool.max_slab / 2);
+            const scratch = s.worker.scratch.allocator();
+            if (s.layout.fast_lanes == 0) {
+                const CountSlot = struct { count: u32, first: u32 };
+                if (space *| @sizeOf(CountSlot) > max_code_table_bytes) return false;
+                const slots = scratch.alloc(CountSlot, space) catch return false;
+                @memset(slots, .{ .count = 0, .first = 0 });
+                if (sb.selected) |sel| {
+                    for (sel.mask, 0..) |word_init, wi| {
+                        var word = word_init;
+                        while (word != 0) : (word &= word - 1) {
+                            const r = wi * 64 + @as(usize, @ctz(word));
+                            const idx = try plan.slotAt(r);
+                            if (S.Key == u64 and plan.isNullSlot(idx)) return error.DirectFoldFallback;
+                            if (slots[idx].count == 0) slots[idx].first = @intCast(base_pos + r);
+                            slots[idx].count += 1;
+                        }
+                    }
+                } else if (plan.noNulls()) {
+                    switch (plan) {
+                        .one => |x| for (x.col.codes[0..sb.batch.num_rows], 0..) |code, r| {
+                            if (code >= x.col.dict_len) return error.BadColumn;
+                            if (slots[code].count == 0) slots[code].first = @intCast(base_pos + r);
+                            slots[code].count += 1;
+                        },
+                        .two => |x| for (x.a.codes[0..sb.batch.num_rows], x.b.codes[0..sb.batch.num_rows], 0..) |ca, cb, r| {
+                            if (ca >= x.a.dict_len or cb >= x.b.dict_len) return error.BadColumn;
+                            const idx = @as(usize, ca) * x.b_slots + cb;
+                            if (slots[idx].count == 0) slots[idx].first = @intCast(base_pos + r);
+                            slots[idx].count += 1;
+                        },
+                    }
+                } else for (0..sb.batch.num_rows) |r| {
+                    const idx = try plan.slotAt(r);
+                    if (S.Key == u64 and plan.isNullSlot(idx)) return error.DirectFoldFallback;
+                    if (slots[idx].count == 0) slots[idx].first = @intCast(base_pos + r);
+                    slots[idx].count += 1;
+                }
+                for (slots, 0..) |slot, idx| if (slot.count > 0) {
+                    try s.worker.push(try S.countEntry(try keys.readCoded(idx), slot.first, slot.count));
+                };
+                return true;
+            }
+            if (space *| @sizeOf(S.Entry) > max_code_table_bytes) return false;
+            const slots = scratch.alloc(S.Entry, space) catch return false;
+            for (slots) |*slot| slot.count = 0;
+            if (sb.selected) |sel| {
+                for (sel.mask, 0..) |word_init, wi| {
+                    var word = word_init;
+                    while (word != 0) : (word &= word - 1) {
+                        const r = wi * 64 + @as(usize, @ctz(word));
+                        const idx = try plan.slotAt(r);
+                        if (S.Key == u64 and plan.isNullSlot(idx)) return error.DirectFoldFallback;
+                        const row = try vals.rowNoKey(@intCast(base_pos + r), r);
+                        if (slots[idx].count == 0) slots[idx] = row else try S.merge(&slots[idx], &row);
+                    }
+                }
+            } else for (0..sb.batch.num_rows) |r| {
+                const idx = try plan.slotAt(r);
+                if (S.Key == u64 and plan.isNullSlot(idx)) return error.DirectFoldFallback;
+                const row = try vals.rowNoKey(@intCast(base_pos + r), r);
+                if (slots[idx].count == 0) slots[idx] = row else try S.merge(&slots[idx], &row);
+            }
+            for (slots, 0..) |*slot, idx| if (slot.count > 0) {
+                try S.setKey(slot, try keys.readCoded(idx));
+                try s.worker.push(slot.*);
+            };
+            return true;
         }
     };
 }
@@ -2205,8 +2433,8 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
         const flush_per_item = false;
 
-        fn localCap() usize {
-            return cachedLocalCap(@sizeOf(Entry));
+        fn localCap(max_slab: usize) usize {
+            return cachedLocalCap(@sizeOf(Entry), max_slab);
         }
         const orderValue = fastOrderValue;
         const acc = fastEntryAcc;
@@ -2239,7 +2467,20 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
                 inline for (&lanes, 0..) |*lane, i| lane.* = if (v.n_lanes > i) try v.lanes[i].read(Lane, r) else 0;
                 return .{ .key = k, .first = ord, .count = 1, .lanes = lanes };
             }
+
+            inline fn rowNoKey(v: Values, ord: u32, r: usize) !Entry {
+                var lanes: [n_lanes]Lane = undefined;
+                inline for (&lanes, 0..) |*lane, i| lane.* = if (v.n_lanes > i) try v.lanes[i].read(Lane, r) else 0;
+                return .{ .key = 0, .first = ord, .count = 1, .lanes = lanes };
+            }
         };
+        inline fn countEntry(key: ?u64, ord: u32, count: u32) !Entry {
+            const k = key orelse return error.DirectFoldFallback;
+            return .{ .key = k, .first = ord, .count = count, .lanes = @splat(0) };
+        }
+        inline fn setKey(e: *Entry, key: ?u64) !void {
+            e.key = key orelse return error.DirectFoldFallback;
+        }
         inline fn hash(e: *const Entry) u64 {
             return mix64(e.key);
         }
@@ -2360,8 +2601,8 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
         const orderValue = fastOrderValue;
         const acc = fastEntryAcc;
 
-        fn localCap() usize {
-            return cachedLocalCap(@sizeOf(Entry));
+        fn localCap(max_slab: usize) usize {
+            return cachedLocalCap(@sizeOf(Entry), max_slab);
         }
         inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
             try c.append(pool, e);
@@ -2380,7 +2621,21 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
                 const keys = packKeys(K, key, ord);
                 return .{ .key = keys[0], .first_and_null = keys[1], .count = 1, .lanes = lanes.lanes, .present = lanes.present };
             }
+
+            inline fn rowNoKey(v: Values, ord: u32, r: usize) !Entry {
+                const lanes = try v.general.row(v.layout, r);
+                return .{ .key = undefined, .first_and_null = ord, .count = 1, .lanes = lanes.lanes, .present = lanes.present };
+            }
         };
+        inline fn countEntry(key: anytype, ord: u32, count: u32) !Entry {
+            const keys = packKeys(K, key, ord);
+            return .{ .key = keys[0], .first_and_null = keys[1], .count = count, .lanes = @splat(0), .present = @splat(0) };
+        }
+        inline fn setKey(e: *Entry, key: anytype) !void {
+            const keys = packKeys(K, key, e.first_and_null);
+            e.key = keys[0];
+            e.first_and_null = keys[1];
+        }
         const hash = keysHash;
         const sameKey = sameKeys;
         const first = firstOf;
@@ -2409,7 +2664,7 @@ fn F64SpecOf(comptime K: type, comptime nv: comptime_int, comptime nl: comptime_
         /// The local table flushes when the work item changes: no partial spans two items, so `ordered` can sort them.
         const flush_per_item = true;
 
-        fn localCap() usize {
+        fn localCap(_: usize) usize {
             return canonical_local_cap;
         }
         const orderValue = fastF64OrderValue;
@@ -3177,11 +3432,13 @@ fn keepHaving(
     return entries[0..n];
 }
 
-/// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the
-/// decode batch and the partition tails that flushes stream into.
-fn cachedLocalCap(entry_bytes: usize) usize {
-    const budget = hw.l2BytesPerWorkerOrDefault() / 4;
-    return std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
+/// A quarter of the worker's L2 (or one slab step up to `max_local_cap` entries under generous memory budgets)
+/// holds the local table (each entry plus its two u32 slots); the rest stays for the decode batch and partition tails.
+fn cachedLocalCap(entry_bytes: usize, max_slab: usize) usize {
+    const l2 = hw.l2BytesPerWorkerOrDefault();
+    const l2_budget = l2 / 4;
+    const budget = if (l2 >= 256 << 10 and max_slab >= 512 << 10) @max(l2_budget, max_slab) else l2_budget;
+    return @min(max_local_cap, std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32)))));
 }
 
 /// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget
@@ -3993,13 +4250,14 @@ fn estimateLivePeakBytes(
     decode: u64,
     keys: struct { spill: f64 = 0, out: f64 = 0 },
 ) LivePeakEstimate {
+    const max_slab: u64 = slabMaxBytes(if (args.ledger) |l| l.limit else args.max_memory);
     const sizes: struct { entry: u64, header: u64, node: u64, node_items: u64, cap: u64, per_item: bool, spills: bool } = switch (specKind(layout)) {
         inline else => |k| .{
             .entry = @sizeOf(Spec(k).Entry),
             .header = @sizeOf(Spec(k).Chunks),
             .node = @sizeOf(Spec(k).Chunks.Node),
             .node_items = @typeInfo(@FieldType(Spec(k).Chunks.Node, "items")).array.len,
-            .cap = Spec(k).localCap(),
+            .cap = Spec(k).localCap(@intCast(max_slab)),
             .per_item = Spec(k).flush_per_item,
             .spills = Spec(k).spills,
         },
@@ -4021,7 +4279,6 @@ fn estimateLivePeakBytes(
     const est_partials_f: f64 = @as(f64, @floatFromInt(est_sel)) * emit_factor;
     const est_partials: u64 = @min(est_sel, @as(u64, @intFromFloat(@ceil(est_partials_f))));
     // Partials sit in chunk nodes packed into stepped `SlabPool` slabs capped at `slabMaxBytes(limit)`.
-    const max_slab: u64 = slabMaxBytes(if (args.ledger) |l| l.limit else args.max_memory);
     const streams: u64 = @as(u64, if (sizes.per_item) rg_count else eff_workers) *| n_parts;
     const nonempty: u64 = @min(streams, est_partials);
     const max_nodes: u64 = nonempty +| (est_partials - nonempty) / sizes.node_items;
@@ -6223,7 +6480,307 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
             }
         }
     }
+    // F64SpecOf is always ordered (`ordered = true`), so `tryCodedFeed` is comptime-skipped,
+    // while its `Values` and entry specs don't need `countEntry`/`setKey`/`rowNoKey`.
     _ = meta;
+}
+
+test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 keys, NULLs, -0.0/+0.0, FILTER, and tight memory" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    // 1. Write a dictionary-coded + plain mixed Parquet file exercising 1-key int, 1-key str, 2-key (int, int),
+    // 2-key (int, str), 2-key (str, int), float -0.0/+0.0, NULLs, and FILTER.
+    const cols_def = [_]expr_agg.OutputCol{
+        .{ .name = "k1", .parquet_type = .INT32, .nullable = false, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "k2", .parquet_type = .INT32, .nullable = false, .col = .{ .i32 = .{ .values = &.{} } } },
+        .{ .name = "kn", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .col = .{ .string = .{ .values = &.{} } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{} } } },
+    };
+    const dict_strs = [_][]const u8{ "", "alpha", "spilled-dict-key-past-24-bytes-a", "\xff\xfe\x80", "spilled-dict-key-past-24-bytes-b" };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var file = try consumer.AggregateFile.init(a, sink.sink());
+    defer file.deinit();
+    for ([_]bool{ false, true }) |plain_rg| {
+        const rg_rows: usize = 8192;
+        const k1 = try a.alloc(i32, rg_rows);
+        const k2 = try a.alloc(i32, rg_rows);
+        const kn = try a.alloc(i64, rg_rows);
+        const kn_def = try a.alloc(u32, rg_rows);
+        const s = try a.alloc([]const u8, rg_rows);
+        const s_def = try a.alloc(u32, rg_rows);
+        const v = try a.alloc(i64, rg_rows);
+        const v_def = try a.alloc(u32, rg_rows);
+        for (0..rg_rows) |i| {
+            k1[i] = @intCast(i % 13);
+            k2[i] = @intCast((i * 7) % 11);
+            kn[i] = @intCast(i % 19);
+            kn_def[i] = @intFromBool(i % 23 != 0);
+            s_def[i] = @intFromBool(i % 29 != 0);
+            s[i] = if (plain_rg and i >= 2048)
+                try std.fmt.allocPrint(a, "plain-fallback-{d:0>8}-{d}", .{ i, i % 5 })
+            else
+                dict_strs[i % dict_strs.len];
+            v[i] = @as(i64, @intCast(i % 101)) - 50;
+            v_def[i] = @intFromBool(i % 17 != 0);
+        }
+        var cols = cols_def;
+        cols[0].col = .{ .i32 = .{ .values = k1 } };
+        cols[1].col = .{ .i32 = .{ .values = k2 } };
+        cols[2].col = .{ .i64 = .{ .values = kn, .def_levels = kn_def, .max_def = 1 } };
+        cols[3].col = .{ .string = .{ .values = s, .def_levels = s_def, .max_def = 1 } };
+        cols[4].col = .{ .i64 = .{ .values = v, .def_levels = v_def, .max_def = 1 } };
+        try file.append(&cols, rg_rows, .SNAPPY, .{}, .{});
+    }
+    _ = try file.finish(&cols_def);
+    const inputs = [_]types.Input{.{ .name = "prefold.parquet", .bytes = sink.buffer.items }};
+
+    const queries = [_]struct { agg: []const u8, group: []const u8, where: ?[]const u8 = null }{
+        .{ .agg = "count(*) AS c", .group = "k1" },
+        .{ .agg = "count(*) AS c, sum(v) AS sv, min(v) AS mn, count(*) FILTER (WHERE v > 0) AS cf", .group = "k1", .where = "k2 <> 3" },
+        .{ .agg = "count(*) AS c", .group = "kn" },
+        .{ .agg = "count(*) AS c, sum(v) AS sv", .group = "k1, k2" },
+        .{ .agg = "count(*) AS c, max(v) AS mx", .group = "kn, s" },
+        .{ .agg = "count(*) AS c, sum(v) AS sv", .group = "s, kn" },
+        .{ .agg = "count(*) AS c", .group = "s" },
+        .{ .agg = "count(*) AS c, sum(v) AS sv, count(v) AS cv", .group = "s", .where = "k1 >= 2" },
+    };
+    for (queries) |q| {
+        var base: MultiAggArgs = .{
+            .inputs = &inputs,
+            .aggregate = q.agg,
+            .group_by = q.group,
+            .filter = q.where,
+            .parallelism = 1,
+            .direct_hash_fold = .off,
+        };
+        const want = try scan_execute.runMultiAggregate(gpa, a, base);
+        defer freeResult(want);
+        for ([_]usize{ 1, 4, 16 }) |jobs| {
+            base.parallelism = jobs;
+            base.direct_hash_fold = .force;
+            const got = try scan_execute.runMultiAggregate(gpa, a, base);
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+            try expectSameAnswer(want, got);
+        }
+    }
+
+    // 2. Direct Sink unit test: duplicate dictionary entries (-0.0 / +0.0 and identical strings) + mid-stream
+    // dict->plain batch transition in the same worker.
+    {
+        const dup_strs = [_][]const u8{ "dup", "dup", "other-long-string-exceeding-24b" };
+        const codes_s = [_]u32{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0 };
+        const plain_s = [_][]const u8{ "dup", "other-long-string-exceeding-24b", "fresh-plain-string-past-24b" };
+        const f64_dict = [_]f64{ -0.0, 0.0, 1.5 };
+        const codes_f = [_]u32{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0 };
+        const vs = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+
+        // String key: coded batch + plain batch into NumSpec(StrKey, 2).
+        const str_col: expr_ast.ColRef = .{ .col_idx = 0, .expr_type = .str, .physical_type = .BYTE_ARRAY };
+        const lay_str: Layout = .{
+            .keys = .{ .str = str_col },
+            .calls = &.{.{ .op = .count_star, .slot = .group_count }},
+            .calls_raw = &.{},
+            .key_stride_fixed = 0,
+            .rows = 13,
+            .fast_lanes = 0,
+            .general = true,
+            .keep_limit = null,
+        };
+        var ws_str: WorkerState(Spec(.str)) = undefined;
+        try ws_str.init(a, 64, slab_bytes);
+        defer ws_str.deinit();
+        ws_str.current_item = 0;
+        var sink_str: Sink(Spec(.str)) = .{ .worker = &ws_str, .layout = &lay_str, .item_bases = &.{0} };
+        const lookup1 = [_]?usize{0};
+        const batch_coded: eval.Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = &codes_s, .dict = &dup_strs } }}, .num_rows = codes_s.len };
+        try Sink(Spec(.str)).batchErased(&sink_str, .{ .batch = &batch_coded, .input_base = 0 }, &lookup1);
+        const batch_plain: eval.Batch = .{ .cols = &.{.{ .string = .{ .values = &plain_s } }}, .num_rows = plain_s.len };
+        try Sink(Spec(.str)).batchErased(&sink_str, .{ .batch = &batch_plain, .input_base = codes_s.len }, &lookup1);
+        try ws_str.flush();
+        var merged_str = std.StringHashMap(struct { c: u32, first: u32 }).init(a);
+        for (ws_str.parts) |part| {
+            var cur = part.head;
+            while (cur) |node| : (cur = node.next) for (node.items[0..node.len]) |*e| {
+                const key = e.key.slice();
+                const gop = try merged_str.getOrPut(key);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .c = e.count, .first = firstOf(e.*) } else {
+                    gop.value_ptr.c += e.count;
+                    gop.value_ptr.first = @min(gop.value_ptr.first, firstOf(e.*));
+                }
+            };
+        }
+        try testing.expectEqual(@as(u32, 8), merged_str.get("dup").?.c);
+        try testing.expectEqual(@as(u32, 0), merged_str.get("dup").?.first);
+        try testing.expectEqual(@as(u32, 4), merged_str.get("other-long-string-exceeding-24b").?.c);
+        try testing.expectEqual(@as(u32, 2), merged_str.get("other-long-string-exceeding-24b").?.first);
+        try testing.expectEqual(@as(u32, 1), merged_str.get("fresh-plain-string-past-24b").?.c);
+        try testing.expectEqual(@as(u32, 12), merged_str.get("fresh-plain-string-past-24b").?.first);
+
+        // Float -0.0 / +0.0 duplicate dictionary entries with a SUM lane.
+        const f64_col: expr_ast.ColRef = .{ .col_idx = 0, .expr_type = .f64, .physical_type = .DOUBLE };
+        var lane_vals: [max_fast_lanes]?ValueMeta = @splat(null);
+        lane_vals[0] = .{ .source = .{ .col = 1 }, .physical_type = .INT64, .expr_type = .i64, .nullable = false };
+        const lay_f64k: Layout = .{
+            .keys = .{ .each = &.{.{ .image = .{ .leaf = f64_col }, .nullable = false }} },
+            .calls = &.{.{ .op = .sum_i, .slot = .{ .general_lane = 0 } }},
+            .calls_raw = &.{},
+            .key_stride_fixed = 0,
+            .rows = 10,
+            .fast_lanes = 1,
+            .lane_values = lane_vals,
+            .general = true,
+            .keep_limit = null,
+        };
+        var ws_f64: WorkerState(Spec(.general)) = undefined;
+        try ws_f64.init(a, 64, slab_bytes);
+        defer ws_f64.deinit();
+        ws_f64.current_item = 0;
+        var sink_f64: Sink(Spec(.general)) = .{ .worker = &ws_f64, .layout = &lay_f64k, .item_bases = &.{0} };
+        const lookup2 = [_]?usize{ 0, 1 };
+        const batch_f: eval.Batch = .{
+            .cols = &.{
+                .{ .f64 = .{ .values = &.{}, .codes = &codes_f, .dict = &f64_dict } },
+                .{ .i64 = .{ .values = &vs } },
+            },
+            .num_rows = codes_f.len,
+        };
+        try Sink(Spec(.general)).batchErased(&sink_f64, .{ .batch = &batch_f, .input_base = 0 }, &lookup2);
+        try ws_f64.flush();
+        var merged_zero_sum: i64 = 0;
+        var merged_zero_cnt: u32 = 0;
+        for (ws_f64.parts) |part| {
+            var cur = part.head;
+            while (cur) |node| : (cur = node.next) for (node.items[0..node.len]) |*e| {
+                if (e.key[0] == @as(u64, @bitCast(@as(f64, 0.0)))) {
+                    merged_zero_cnt += e.count;
+                    merged_zero_sum += e.lanes[0];
+                }
+            };
+        }
+        try testing.expectEqual(@as(u32, 7), merged_zero_cnt);
+        try testing.expectEqual(@as(i64, 37), merged_zero_sum);
+    }
+
+    // 3. Invalid UTF-8 bytes + >24B tail-diff invalid UTF-8 + mid-item coded->plain merge on StrKey and NumStrKey.
+    {
+        const bad1 = "\xff\xfe\x80";
+        const bad_tail_a = "\xff\xfd" ++ "aaaaaaaaaaaaaaaaaaaaaaaaa\x80";
+        const bad_tail_b = "\xff\xfd" ++ "aaaaaaaaaaaaaaaaaaaaaaaaa\x81";
+        const bad_dict = [_][]const u8{ bad1, bad_tail_a, bad_tail_b, "1" };
+        const bad_codes = [_]u32{ 0, 1, 2, 0, 3, 1 };
+        const bad_plain = [_][]const u8{ bad1, bad_tail_a, bad_tail_b, "1" };
+        const num_dict = [_]i64{ 1, 2 };
+        const num_codes = [_]u32{ 0, 0, 1, 1, 0, 0 };
+        const num_def = [_]u32{ 1, 1, 1, 0, 1, 1 }; // row 3 has NULL num -> (NULL, bad1) vs row 0 (1, bad1)
+        const str_def_p = [_]u32{ 1, 1, 1, 1 };
+        const num_plain = [_]i64{ 1, 2, 2, 1 };
+        const num_def_p = [_]u32{ 0, 1, 1, 1 }; // row 0 plain has (NULL, bad1) merging with coded row 3
+
+        const i_col: expr_ast.ColRef = .{ .col_idx = 0, .expr_type = .i64, .physical_type = .INT64 };
+        const s_col: expr_ast.ColRef = .{ .col_idx = 1, .expr_type = .str, .physical_type = .BYTE_ARRAY };
+
+        // StrKey invalid UTF-8 coded->plain within item 0.
+        const lay_s: Layout = .{
+            .keys = .{ .str = s_col },
+            .calls = &.{.{ .op = .count_star, .slot = .group_count }},
+            .calls_raw = &.{},
+            .key_stride_fixed = 0,
+            .rows = 10,
+            .fast_lanes = 0,
+            .general = true,
+            .keep_limit = null,
+        };
+        var ws_s: WorkerState(Spec(.str)) = undefined;
+        try ws_s.init(a, 64, slab_bytes);
+        defer ws_s.deinit();
+        ws_s.current_item = 0;
+        var sink_s: Sink(Spec(.str)) = .{ .worker = &ws_s, .layout = &lay_s, .item_bases = &.{0} };
+        const lu_s = [_]?usize{ null, 0 };
+        const b_s_c: eval.Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = &bad_codes, .dict = &bad_dict } }}, .num_rows = bad_codes.len };
+        try Sink(Spec(.str)).batchErased(&sink_s, .{ .batch = &b_s_c, .input_base = 0 }, &lu_s);
+        const b_s_p: eval.Batch = .{ .cols = &.{.{ .string = .{ .values = &bad_plain } }}, .num_rows = bad_plain.len };
+        try Sink(Spec(.str)).batchErased(&sink_s, .{ .batch = &b_s_p, .input_base = bad_codes.len }, &lu_s);
+        try ws_s.flush();
+        var map_s = std.StringHashMap(struct { c: u32, first: u32 }).init(a);
+        for (ws_s.parts) |part| {
+            var cur = part.head;
+            while (cur) |node| : (cur = node.next) for (node.items[0..node.len]) |*e| {
+                const gop = try map_s.getOrPut(e.key.slice());
+                if (!gop.found_existing) gop.value_ptr.* = .{ .c = e.count, .first = firstOf(e.*) } else {
+                    gop.value_ptr.c += e.count;
+                    gop.value_ptr.first = @min(gop.value_ptr.first, firstOf(e.*));
+                }
+            };
+        }
+        try testing.expectEqual(@as(u32, 3), map_s.get(bad1).?.c);
+        try testing.expectEqual(@as(u32, 0), map_s.get(bad1).?.first);
+        try testing.expectEqual(@as(u32, 3), map_s.get(bad_tail_a).?.c);
+        try testing.expectEqual(@as(u32, 1), map_s.get(bad_tail_a).?.first);
+        try testing.expectEqual(@as(u32, 2), map_s.get(bad_tail_b).?.c);
+        try testing.expectEqual(@as(u32, 2), map_s.get(bad_tail_b).?.first);
+
+        // NumStrKey (num, str) coded->plain within item 0 with invalid UTF-8 and (1, k) vs (NULL, k).
+        const lay_ns: Layout = .{
+            .keys = .{ .num_str = .{ .num = .{ .image = .{ .leaf = i_col }, .nullable = true }, .str = s_col, .num_first = true } },
+            .calls = &.{.{ .op = .count_star, .slot = .group_count }},
+            .calls_raw = &.{},
+            .key_stride_fixed = 0,
+            .rows = 10,
+            .fast_lanes = 0,
+            .general = true,
+            .keep_limit = null,
+        };
+        var ws_ns: WorkerState(Spec(.num_str)) = undefined;
+        try ws_ns.init(a, 64, slab_bytes);
+        defer ws_ns.deinit();
+        ws_ns.current_item = 0;
+        var sink_ns: Sink(Spec(.num_str)) = .{ .worker = &ws_ns, .layout = &lay_ns, .item_bases = &.{0} };
+        const lu_ns = [_]?usize{ 0, 1 };
+        const b_ns_c: eval.Batch = .{
+            .cols = &.{
+                .{ .i64 = .{ .values = &.{}, .codes = &num_codes, .dict = &num_dict, .def_levels = &num_def, .max_def = 1 } },
+                .{ .string = .{ .values = &.{}, .codes = &bad_codes, .dict = &bad_dict } },
+            },
+            .num_rows = bad_codes.len,
+        };
+        try Sink(Spec(.num_str)).batchErased(&sink_ns, .{ .batch = &b_ns_c, .input_base = 0 }, &lu_ns);
+        const b_ns_p: eval.Batch = .{
+            .cols = &.{
+                .{ .i64 = .{ .values = &num_plain, .def_levels = &num_def_p, .max_def = 1 } },
+                .{ .string = .{ .values = &bad_plain, .def_levels = &str_def_p, .max_def = 1 } },
+            },
+            .num_rows = bad_plain.len,
+        };
+        try Sink(Spec(.num_str)).batchErased(&sink_ns, .{ .batch = &b_ns_p, .input_base = bad_codes.len }, &lu_ns);
+        try ws_ns.flush();
+        var n_groups_ns: usize = 0;
+        var null_bad1_cnt: u32 = 0;
+        var one_bad1_cnt: u32 = 0;
+        var two_tail_a_cnt: u32 = 0;
+        var two_tail_b_cnt: u32 = 0;
+        for (ws_ns.parts) |part| {
+            var cur = part.head;
+            while (cur) |node| : (cur = node.next) for (node.items[0..node.len]) |*e| {
+                n_groups_ns += 1;
+                const nulls = e.first_and_null & ~ordMask(2);
+                if (nulls != 0 and std.mem.eql(u8, e.key.str.slice(), bad1)) null_bad1_cnt += e.count;
+                if (nulls == 0 and e.key.num == 1 and std.mem.eql(u8, e.key.str.slice(), bad1)) one_bad1_cnt += e.count;
+                if (nulls == 0 and e.key.num == 2 and std.mem.eql(u8, e.key.str.slice(), bad_tail_a)) two_tail_a_cnt += e.count;
+                if (nulls == 0 and e.key.num == 2 and std.mem.eql(u8, e.key.str.slice(), bad_tail_b)) two_tail_b_cnt += e.count;
+            };
+        }
+        try testing.expectEqual(@as(u32, 2), null_bad1_cnt);
+        try testing.expectEqual(@as(u32, 1), one_bad1_cnt);
+        try testing.expectEqual(@as(u32, 1), two_tail_a_cnt);
+        try testing.expectEqual(@as(u32, 2), two_tail_b_cnt);
+        try testing.expectEqual(@as(usize, 6), n_groups_ns);
+    }
 }
 
 test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 1.02x across kinds, LIMIT/no-LIMIT, and -j1/4/16" {
@@ -7663,12 +8220,12 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
             .{ n_nodes / 4, n_nodes / 4, n_nodes / 4, n_nodes / 4 },
         };
         inline for (.{ Spec(.int), Spec(.f64), Spec(.general8) }) |S| {
-            const cap_loc = S.localCap();
-            const per_table: u64 = @max(slab_bytes, n_parts * @sizeOf(S.Chunks)) +
-                @max(slab_bytes, cap_loc * @sizeOf(S.Entry)) +
-                @max(slab_bytes, 2 * cap_loc * @sizeOf(u32));
             const node_sz: u64 = @sizeOf(S.Chunks.Node);
             for ([_]usize{ slab_bytes, 512 << 10, max_slab_bytes }) |cap| {
+                const cap_loc = S.localCap(cap);
+                const per_table: u64 = @max(slab_bytes, n_parts * @sizeOf(S.Chunks)) +
+                    @max(slab_bytes, cap_loc * @sizeOf(S.Entry)) +
+                    @max(slab_bytes, 2 * cap_loc * @sizeOf(u32));
                 const bound = 4 * per_table + slabPoolPartialsBytes(4, per_table, n_nodes * node_sz, node_sz, cap);
                 for (splits) |sp| {
                     var sum_bytes: u64 = 0;

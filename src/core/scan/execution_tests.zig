@@ -502,6 +502,182 @@ test "runMultiAggregate: a sketched COUNT cut answers as the full scan, certifie
     for ([_]Outcome{ .ineligible, .bailed, .certified, .fell_back, .census }) |o| try testing.expect(seen.contains(o));
 }
 
+test "runMultiAggregate: computed-key early bail stops scan, works with spill, and retries sketch on refusal" {
+    const path = "ci/fixtures/parquet/topk_skew.parquet";
+    const bytes = (try loadFixture(path)) orelse return error.SkipZigTest;
+    defer testing.allocator.free(bytes);
+    const inputs = [_]Input{.{ .name = path, .bytes = bytes }};
+    const Outcome = SketchTopK.Outcome;
+    const cut: expr_ast.ResultOrder = .{
+        .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } },
+        .limit = 5,
+    };
+    const agg = "count(*) AS c, sum(n) AS s, min(v) AS lo";
+
+    // Computed string and integer keys with >1 worker, both without and with PartAgg spilling armed.
+    for ([_][]const u8{ "substr(k, 1, 6) AS g", "upper(substr(k, 1, 5)) AS g", "n // 50 AS g" }) |key| {
+        for ([_]bool{ false, true }) |spill| {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const select_cols = try selectList(arena, &.{ "g", "count(*) AS c", "sum(n) AS s", "min(v) AS lo" });
+            var args: MultiAggArgs = .{
+                .inputs = &inputs,
+                .ndv_policy = false,
+                .aggregate = agg,
+                .group_by = key,
+                .select_cols = select_cols,
+                .parallelism = 2,
+                .min_bytes_per_worker = 1,
+                .result_order = cut,
+                .spill = spill,
+                .spill_groups = if (spill) 1 else 1 << 18,
+                .spill_rows = if (spill) 1_000_000 else 4,
+            };
+            var want = try runMultiAggregate(testing.allocator, arena, args);
+            defer want.deinit(testing.allocator);
+
+            var outcome: Outcome = .ineligible;
+            args.sketch_topk = .{ .cell_bits = 12, .bail_check_rows = 1000, .outcome = &outcome };
+            var got = try runMultiAggregate(testing.allocator, arena, args);
+            defer got.deinit(testing.allocator);
+            try testing.expectEqual(Outcome.bailed, outcome);
+            if (!std.mem.startsWith(u8, key, "n ")) try testing.expectEqual(spill, got.part_agg);
+            try testing.expectEqual(want.rows_in, got.rows_in);
+            try testing.expectEqual(want.rows_scanned, got.rows_scanned);
+            try testing.expectEqual(want.rows_matched, got.rows_matched);
+            try want.output.applyResultOrder(testing.allocator, cut);
+            try got.output.applyResultOrder(testing.allocator, cut);
+            const w = want.output.group_rows.?;
+            const g = got.output.group_rows.?;
+            try testing.expectEqual(w.len, g.len);
+            for (w, g) |wr, gr| for (wr, gr) |a, b| try testing.expect(sameValue(a, b));
+        }
+    }
+
+    // Early stop followed by a plain-hash memory refusal retries with the sketch, both with and without spill.
+    const ref_cut: expr_ast.ResultOrder = .{
+        .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } },
+        .limit = 1,
+    };
+    for ([_]bool{ false, true }) |spill| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const key = "CASE WHEN n < 5000 THEN substr(k, 1, 2) ELSE v END AS g";
+        const select_cols = try selectList(arena, &.{ "g", "count(*) AS c", "sum(n) AS s", "min(v) AS lo" });
+        const base: MultiAggArgs = .{
+            .inputs = &inputs,
+            .ndv_policy = false,
+            .aggregate = agg,
+            .group_by = key,
+            .select_cols = select_cols,
+            .parallelism = 2,
+            .min_bytes_per_worker = 1,
+            .result_order = ref_cut,
+            .spill = spill,
+            .spill_groups = if (spill) 1 else 1 << 18,
+            .spill_rows = if (spill) 1_000_000 else 4,
+        };
+        var want = try runMultiAggregate(testing.allocator, arena, base);
+        defer want.deinit(testing.allocator);
+        try want.output.applyResultOrder(testing.allocator, ref_cut);
+
+        // Find a tight budget where plain hash refuses but early bail fires and the sketch retry certifies.
+        var tight: usize = 256 << 10;
+        var found = false;
+        while (tight <= 4 << 20) : (tight += 64 << 10) {
+            var plain_budget: expr_agg.SharedBudget = .{ .limit = tight };
+            var plain_args = base;
+            plain_args.max_memory = tight;
+            plain_args.ledger = &plain_budget;
+            if (scan_execute.prepareAggregate(testing.allocator, arena, plain_args, false)) |r| {
+                var rr = r;
+                rr.deinit(testing.allocator);
+                break;
+            } else |err| if (err != error.ExceededMemoryBudget) return err;
+
+            var direct_budget: expr_agg.SharedBudget = .{ .limit = tight };
+            var direct_outcome: Outcome = .ineligible;
+            var direct_args = base;
+            direct_args.max_memory = tight;
+            direct_args.ledger = &direct_budget;
+            direct_args.sketch_topk = .{ .cell_bits = 14, .bail_check_rows = 0, .outcome = &direct_outcome };
+            var direct = scan_execute.prepareAggregate(testing.allocator, arena, direct_args, false) catch |err| {
+                if (err == error.ExceededMemoryBudget) continue;
+                return err;
+            };
+            direct.deinit(testing.allocator);
+            if (direct_outcome != .certified) continue;
+
+            var retry_budget: expr_agg.SharedBudget = .{ .limit = tight };
+            var retry_outcome: Outcome = .ineligible;
+            var retry_args = base;
+            retry_args.max_memory = tight;
+            retry_args.ledger = &retry_budget;
+            retry_args.sketch_topk = .{ .cell_bits = 14, .bail_check_rows = 1000, .outcome = &retry_outcome };
+            var got = try scan_execute.prepareAggregate(testing.allocator, arena, retry_args, false);
+            defer got.deinit(testing.allocator);
+            try testing.expectEqual(Outcome.certified, retry_outcome);
+            try testing.expectEqual(want.rows_matched, got.rows_matched);
+            try got.output.applyResultOrder(testing.allocator, ref_cut);
+            const w = want.output.group_rows.?;
+            const g = got.output.group_rows.?;
+            try testing.expectEqual(w.len, g.len);
+            for (w, g) |wr, gr| for (wr, gr) |a, b| try testing.expect(sameValue(a, b));
+            if (retry_budget.peak.load(.monotonic) > direct_budget.peak.load(.monotonic) + (128 << 10)) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // Ordinary sketch fallback (early stop does not fire and cells do not certify) must not arm PartAgg.
+    const census_path = "ci/fixtures/parquet/census_topk.parquet";
+    const census_bytes = (try loadFixture(census_path)) orelse return error.SkipZigTest;
+    defer testing.allocator.free(census_bytes);
+    const census_inputs = [_]Input{.{ .name = census_path, .bytes = census_bytes }};
+    for ([_]u64{ 1000, 0 }) |check_rows| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const select_cols = try selectList(arena, &.{ "g", "count(*) AS c" });
+        var args: MultiAggArgs = .{
+            .inputs = &census_inputs,
+            .ndv_policy = false,
+            .aggregate = "count(*) AS c",
+            .group_by = "upper(s) AS g",
+            .select_cols = select_cols,
+            .parallelism = 2,
+            .min_bytes_per_worker = 1,
+            .result_order = cut,
+            .spill = true,
+            .spill_groups = 1,
+            .spill_rows = 1_000_000,
+        };
+        var want = try runMultiAggregate(testing.allocator, arena, args);
+        defer want.deinit(testing.allocator);
+        var outcome: Outcome = .ineligible;
+        args.sketch_topk = .{
+            .cell_bits = 12,
+            .census = false,
+            .bail_check_rows = check_rows,
+            .outcome = &outcome,
+        };
+        var got = try runMultiAggregate(testing.allocator, arena, args);
+        defer got.deinit(testing.allocator);
+        try testing.expectEqual(Outcome.bailed, outcome);
+        try testing.expect(!got.part_agg);
+        try want.output.applyResultOrder(testing.allocator, cut);
+        try got.output.applyResultOrder(testing.allocator, cut);
+        const w = want.output.group_rows.?;
+        const g = got.output.group_rows.?;
+        try testing.expectEqual(w.len, g.len);
+        for (w, g) |wr, gr| for (wr, gr) |a, b| try testing.expect(sameValue(a, b));
+    }
+}
+
 test "runMultiAggregate: a census cut answers as the full scan, certified or not" {
     // Near-unique keys in shuffled order (tools/zpq-gen census): the cells bail, and the census decides.
     const path = "ci/fixtures/parquet/census_topk.parquet";

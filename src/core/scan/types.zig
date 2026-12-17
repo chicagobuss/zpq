@@ -473,6 +473,8 @@ pub const SketchTopK = struct {
     census_check_rows: u64 = expr_agg.Census.check_rows,
     /// Tests: identity bits below the owner partition (at most 32), fewer to force collisions.
     census_fp_bits: u6 = 40,
+    /// Rows sampled across workers before a computed-key sketch may bail early; 0 disables early bail.
+    bail_check_rows: u64 = 2 << 20,
 
     pub const Outcome = enum { ineligible, bailed, certified, fell_back, census, census_short };
     pub const HotOutcome = enum { declined, certified, residual };

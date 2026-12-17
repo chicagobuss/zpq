@@ -1,4 +1,5 @@
 const std = @import("std");
+const blocking = @import("../../blocking.zig");
 const count_certificate = @import("../../count_certificate.zig");
 
 pub fn splitMix64(x: u64) u64 {
@@ -24,6 +25,19 @@ pub const CountSketch = struct {
     /// Hash byte keys whole rather than sampled (`sketchHash`): a count(DISTINCT) census's bound is only as tight as
     /// its fingerprints are distinct, and long keys that differ between the samples would share one.
     whole_keys: bool = false,
+    /// Shared early-bail probe for computed keys; each worker contributes its cells once after `per_worker` rows.
+    bail: ?*EarlyBail = null,
+    seen: u64 = 0,
+    probed: bool = false,
+
+    pub fn offerBail(self: *CountSketch, matched: u64, cursor: *const std.atomic.Value(usize), work_len: usize) void {
+        const b = self.bail orelse return;
+        if (self.probed) return;
+        self.seen +|= matched;
+        if (self.seen < b.per_worker) return;
+        self.probed = true;
+        b.contribute(self.cells, self.seen, cursor, work_len);
+    }
 
     /// The hash a byte key is routed by.
     pub fn keyHash(self: *const CountSketch, key: []const u8) u64 {
@@ -63,6 +77,56 @@ pub const CountSketch = struct {
     pub fn admits(self: *const CountSketch, cell: u32) bool {
         const a = self.admit orelse return false;
         return (a[cell / 64] >> @intCast(cell % 64)) & 1 != 0;
+    }
+};
+
+/// Stops a computed-key sketch count pass early when the cells it would admit already hold over half the sampled rows
+/// and occupied cells stay low enough that plain hash will neither bloat with rare keys nor crowd the memory budget.
+pub const EarlyBail = struct {
+    lock: std.Io.Mutex = .init,
+    sum: []u32,
+    ranked: []u32,
+    admit_n: usize,
+    check_rows: u64,
+    per_worker: u64,
+    quorum: usize,
+    n_workers: usize = 1,
+    budget_limit: usize = std.math.maxInt(usize),
+    abandoned: *std.atomic.Value(bool),
+    rows: u64 = 0,
+    held: u64 = 0,
+    occupied: usize = 0,
+    workers: usize = 0,
+    decided: bool = false,
+
+    pub fn contribute(
+        self: *EarlyBail,
+        cells: []const u32,
+        rows: u64,
+        cursor: *const std.atomic.Value(usize),
+        work_len: usize,
+    ) void {
+        self.lock.lockUncancelable(blocking.io);
+        defer self.lock.unlock(blocking.io);
+        if (self.decided) return;
+        for (self.sum, cells) |*a, b| a.* +|= b;
+        self.rows +|= rows;
+        self.workers += 1;
+        if (self.rows < self.check_rows) return;
+        if (self.workers < self.quorum and cursor.load(.monotonic) * 2 < work_len) return;
+        self.decided = true;
+        if (cursor.load(.monotonic) * 2 >= work_len) return;
+        var occ: usize = 0;
+        for (self.sum) |c| occ += @intFromBool(c != 0);
+        self.occupied = occ;
+        if (occ *| 384 *| self.n_workers > self.budget_limit) return;
+        fullestCells(self.sum, self.ranked);
+        const bound = self.ranked[self.admit_n];
+        for (self.ranked[0..self.admit_n]) |c| self.held +|= if (c > bound) c else 0;
+        if (self.held *| 2 <= self.rows) return;
+        // When many cells are occupied and unheld rows average under 4 per cell, rare tail keys would bloat plain hash.
+        if (occ *| 4 >= self.sum.len and (self.rows -| self.held) < occ *| 4) return;
+        self.abandoned.store(true, .monotonic);
     }
 };
 
@@ -413,3 +477,48 @@ test "short composite keys hash whole: keys differing only between the samples g
     try std.testing.expectEqual(std.hash.Wyhash.hash(0, &lone), wholeRawHash(lone[5..]));
 }
 
+test "EarlyBail stops only when admitted cells hold over half the sampled rows with half the work left" {
+    var sum: [16]u32 = @splat(0);
+    var ranked: [3]u32 = undefined;
+    var abandoned: std.atomic.Value(bool) = .init(false);
+    var cursor: std.atomic.Value(usize) = .init(2);
+    const base: EarlyBail = .{
+        .sum = &sum,
+        .ranked = &ranked,
+        .admit_n = 2,
+        .check_rows = 100,
+        .per_worker = 50,
+        .quorum = 2,
+        .abandoned = &abandoned,
+    };
+    var bail = base;
+    var flat: [16]u32 = @splat(5);
+    flat[0] = 20;
+    flat[1] = 20;
+    bail.contribute(&flat, 110, &cursor, 10);
+    try std.testing.expect(!bail.decided and !abandoned.load(.monotonic));
+    bail.contribute(&flat, 110, &cursor, 10);
+    try std.testing.expect(bail.decided and !abandoned.load(.monotonic));
+    for ([_]struct { cur: usize, occ_extra: usize, tail_each: u32, lim: usize, want: bool }{
+        .{ .cur = 2, .occ_extra = 1, .tail_each = 2, .lim = std.math.maxInt(usize), .want = true },
+        .{ .cur = 5, .occ_extra = 1, .tail_each = 2, .lim = std.math.maxInt(usize), .want = false },
+        .{ .cur = 2, .occ_extra = 14, .tail_each = 1, .lim = std.math.maxInt(usize), .want = false },
+        .{ .cur = 2, .occ_extra = 6, .tail_each = 1, .lim = std.math.maxInt(usize), .want = false },
+        .{ .cur = 2, .occ_extra = 6, .tail_each = 5, .lim = std.math.maxInt(usize), .want = true },
+        .{ .cur = 2, .occ_extra = 1, .tail_each = 2, .lim = 1024, .want = false },
+    }) |tc| {
+        @memset(&sum, 0);
+        abandoned.store(false, .monotonic);
+        cursor.store(tc.cur, .monotonic);
+        bail = base;
+        bail.budget_limit = tc.lim;
+        var skewed: [16]u32 = @splat(0);
+        skewed[0] = 50;
+        skewed[1] = 30;
+        for (0..tc.occ_extra) |j| skewed[2 + j] = tc.tail_each;
+        const n_rows: u64 = 80 + @as(u64, tc.occ_extra) * tc.tail_each;
+        bail.contribute(&skewed, n_rows, &cursor, 10);
+        bail.contribute(&skewed, n_rows, &cursor, 10);
+        try std.testing.expectEqual(tc.want, abandoned.load(.monotonic));
+    }
+}

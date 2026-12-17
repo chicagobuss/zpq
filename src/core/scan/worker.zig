@@ -447,7 +447,10 @@ fn workerRunErr(w: *Worker, prof: ?*profile.Thread, items: *usize) !void {
         if (w.release_scalar_slack) for (item.accumulators) |*acc| {
             if (acc.* == .distinct) if (acc.distinct.heap()) |ds| ds.releaseSlack();
         };
-        if (item.agg_start == 0) w.rows_matched +|= @intCast(matched);
+        if (item.agg_start == 0) {
+            w.rows_matched +|= @intCast(matched);
+            if (table) |gt| if (gt.sketch) |s| s.offerBail(matched, w.cursor, w.work.len);
+        }
         if (w.pairs) |dp| if (!dp.active and !w.pairs_decided) if (table) |gt| {
             if (dp.seen >= w.pairs_pilot_rows) switch (pairsPayRuntime(gt, dp.agg_idx, dp.seen)) {
                 .pay => {

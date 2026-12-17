@@ -8,6 +8,7 @@ const metadata = @import("../parquet/metadata.zig");
 const expr_ast = @import("../expr/ast.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
+const partagg = @import("../partagg.zig");
 const agg_dense = @import("../expr/agg_dense.zig");
 const owner_groups = @import("../owner_groups.zig");
 const membership = @import("../filter/membership.zig");
@@ -228,6 +229,22 @@ fn hotCertificate(
     return true;
 }
 
+pub fn hasComputedKey(keys: []const expr_ast.Expr) bool {
+    for (keys) |key| if (key != .col_ref and key != .literal) return true;
+    return false;
+}
+
+/// Spill configuration armed lazily only after an early stop switches to the plain hash pass.
+pub const BailSpill = struct {
+    slot: *?partagg.PartAgg,
+    budget: *expr_agg.SharedBudget,
+    merge: partagg.MergeFn,
+    part_cap: usize,
+    part_probe: u64,
+    spill_groups: usize,
+    spill_rows: u64,
+};
+
 /// A COUNT-descending cut of `k = offset + limit` groups, grouping only the keys that can make it. The count pass
 /// gives no key a group: each row adds one to its key's hash cell. The cells, summed over workers, bound every key's
 /// total. The admit pass groups, exactly and with first appearance, every key of the `T` fullest cells, and drops the
@@ -246,6 +263,8 @@ pub fn certifiedTopK(
     cfg: SketchTopK,
     decision: AggregateDispatch,
     pair_handoff: bool,
+    bail_spill: ?BailSpill,
+    early_bailed: *bool,
     certified_distinct: *bool,
 ) !void {
     if (!decision.distinct_census) {
@@ -333,18 +352,125 @@ pub fn certifiedTopK(
         s.census = null;
     };
     const saved = try arena.dupe(Worker, workers);
+    var bail_stop: std.atomic.Value(bool) = .init(false);
+    var bail_unlimited: core_memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+    var bail_charge: core_memory.Charged = .{ .child = gpa, .budget = tables[0].shared orelse &bail_unlimited };
+    const ba = bail_charge.allocator();
+    var bail_buf: ?[]u32 = null;
+    var early: ?expr_agg.EarlyBail = null;
+    if (!decision.distinct_census and cfg.bail_check_rows != 0 and workers[0].work.len >= 4 and
+        hasComputedKey(workers[0].group_by_keys orelse &.{}))
+    {
+        if (ba.alloc(u32, n_cells + admit_n + 1)) |buf| {
+            bail_buf = buf;
+            @memset(buf[0..n_cells], 0);
+            const q = @min(workers.len, 8);
+            early = .{
+                .sum = buf[0..n_cells],
+                .ranked = buf[n_cells..],
+                .admit_n = admit_n,
+                .check_rows = cfg.bail_check_rows,
+                .per_worker = @max(1, cfg.bail_check_rows / q),
+                .quorum = q,
+                .n_workers = workers.len,
+                .budget_limit = if (tables[0].shared) |b| b.limit else std.math.maxInt(usize),
+                .abandoned = &bail_stop,
+            };
+        } else |_| {}
+    }
+    defer if (bail_buf) |buf| ba.free(buf);
+    if (early) |*e| for (sketches) |*s| {
+        s.bail = e;
+    };
     const t0 = nowMonoNs();
-    // A count(DISTINCT) census that would admit most rows is abandoned as soon as one worker sees it.
-    if (decision.distinct_census) for (workers) |*w| {
-        w.stop = &dropped;
+    // A count(DISTINCT) census or computed-key early bail stops workers from claiming more items once decided.
+    const stop: ?*const std.atomic.Value(bool) = if (decision.distinct_census)
+        &dropped
+    else if (early != null) &bail_stop else null;
+    if (stop) |st| for (workers) |*w| {
+        w.stop = st;
     };
     runPhase(workers, cursor) catch |e| {
         if (e != error.CensusAbandoned) return e;
         try clearWorkerErrors(workers, error.CensusAbandoned);
     };
     for (workers) |*w| w.stop = null;
+    for (sketches) |*s| s.bail = null;
     var t1 = nowMonoNs();
     for (sketches) |*s| s.census = null;
+    if (!decision.distinct_census and bail_stop.load(.monotonic)) {
+        if (cfg.trace) std.debug.print("sketch: early_bail rows={d} held={d} occ={d} ms={d}\n", .{
+            early.?.rows, early.?.held, early.?.occupied, @divTrunc(t1 - t0, 1_000_000),
+        });
+        ba.free(bail_buf.?);
+        bail_buf = null;
+        for (censuses) |*c| c.deinit();
+        for (sketches[0..made]) |s| gpa.free(s.cells);
+        made = 0;
+        for (tables) |*t| t.sketch = null;
+        restoreCounts(workers, saved);
+        const bail_err: ?anyerror = blk: {
+            if (bail_spill) |bs| {
+                bs.slot.* = partagg.PartAgg.init(
+                    gpa,
+                    bs.budget,
+                    calls,
+                    tables[0].fixed_stride,
+                    bs.merge,
+                    bs.part_cap,
+                    bs.part_probe,
+                    workers.len,
+                    false,
+                ) catch |e| break :blk e;
+                const p = &bs.slot.*.?;
+                p.compact = tables[0].compact.stride != 0;
+                if (p.compact) for (p.parts) |*part| part.table.compact.configure(calls);
+                p.spill_groups = bs.spill_groups;
+                p.spill_rows = bs.spill_rows;
+                for (workers, 0..) |*w, wi| {
+                    w.part = p;
+                    w.local = .{ .runs = &p.runs[wi], .armed = true };
+                }
+            }
+            runPhase(workers, cursor) catch |e| break :blk e;
+            break :blk null;
+        };
+        if (bail_err) |e| {
+            if (e != error.ExceededMemoryBudget) return e;
+            try clearWorkerErrors(workers, error.ExceededMemoryBudget);
+            clearTables(gpa, tables);
+            if (bail_spill) |bs| if (bs.slot.*) |*p| {
+                p.deinit();
+                bs.slot.* = null;
+            };
+            for (workers) |*w| {
+                w.part = null;
+                w.local = .{};
+            }
+            restoreCounts(workers, saved);
+            var retry = cfg;
+            retry.bail_check_rows = 0;
+            return certifiedTopK(
+                gpa,
+                arena,
+                workers,
+                cursor,
+                tables,
+                calls,
+                order,
+                a_idx,
+                retry,
+                decision,
+                pair_handoff,
+                null,
+                early_bailed,
+                certified_distinct,
+            );
+        }
+        early_bailed.* = true;
+        if (cfg.outcome) |o| o.* = .bailed;
+        return;
+    }
     if (decision.distinct_census) {
         const abandoned = dropped.load(.monotonic);
         if (cfg.trace) std.debug.print("census distinct: count_ms={d} abandoned={}\n", .{

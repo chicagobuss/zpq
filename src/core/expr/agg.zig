@@ -128,6 +128,7 @@ pub const SharedBudget = core_memory.SharedBudget;
 
 pub const census_mod = @import("aggregate/census.zig");
 pub const CountSketch = census_mod.CountSketch;
+pub const EarlyBail = census_mod.EarlyBail;
 pub const Census = census_mod.Census;
 pub const FingerprintSet = census_mod.FingerprintSet;
 pub const fullestCells = census_mod.fullestCells;

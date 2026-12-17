@@ -1160,6 +1160,34 @@ test "runMultiAggregate: every refusal narrows, admitted runs retry shared parti
     try testing.expectEqual(core_memory.lean_decode / 2, lean.decode_limit.?);
     try testing.expect(chain.lean_tried);
     try testing.expect(narrowed(args, lean, S.initMany(&.{.decode_memory}), &chain, false) == null);
+    // Refusal after a computed-key early stop clears bail_check_rows and still runs the tightened decode_limit chain
+    // to completion, both when plain_rule precedes decode_memory and when decode_memory fires directly.
+    var bail_args = args;
+    bail_args.sketch_topk = .{ .bail_check_rows = 2 << 20 };
+    for ([_]bool{ false, true }) |via_plain_rule| {
+        chain = .{ .parts_tried = true };
+        var cur = bail_args;
+        if (via_plain_rule) {
+            const plain_t = S.initMany(&.{ .plain_rule, .decode_memory, .worker_tables });
+            cur = narrowed(bail_args, cur, plain_t, &chain, false).?;
+            try testing.expectEqual(@as(u64, 0), cur.sketch_topk.?.bail_check_rows);
+            try testing.expectEqual(bail_args.parallelism, cur.parallelism);
+            try testing.expectEqual(bail_args.decode_limit.?, cur.decode_limit.?);
+            try testing.expect(!chain.decode_tightened);
+        }
+        const s1 = narrowed(bail_args, cur, S.initMany(&.{ .decode_memory, .worker_tables }), &chain, false).?;
+        try testing.expectEqual(@as(u64, 0), s1.sketch_topk.?.bail_check_rows);
+        try testing.expectEqual(bail_args.parallelism, s1.parallelism);
+        try testing.expectEqual(bail_args.decode_limit.? / 4, s1.decode_limit.?);
+        try testing.expect(chain.decode_tightened);
+        const s2 = narrowed(bail_args, s1, S.initMany(&.{ .decode_memory, .worker_tables }), &chain, false).?;
+        try testing.expectEqual(@as(u64, 0), s2.sketch_topk.?.bail_check_rows);
+        try testing.expect(s2.parallelism == 1 and s2.decode_limit.? == bail_args.decode_limit.?);
+        const s3 = narrowed(bail_args, s2, S.initMany(&.{.decode_memory}), &chain, false).?;
+        try testing.expectEqual(@as(u64, 0), s3.sketch_topk.?.bail_check_rows);
+        try testing.expect(s3.parallelism == 1 and !s3.charge_decode and chain.lean_tried);
+        try testing.expect(narrowed(bail_args, s3, S.initMany(&.{.decode_memory}), &chain, false) == null);
+    }
     // A set can hold speculative credit even when the decoder stayed within its allowance.
     chain = .{ .parts_tried = false };
     const sets = S.initMany(&.{.distinct_sets});

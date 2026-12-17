@@ -544,6 +544,7 @@ pub fn narrowed(
     // A rerun never trades a cut for a plain table again. After a cost rule's plain grouping that is the cut it stood
     // in for, planned as if the rule had not run: the chain from here is the cut's.
     next.plain_rules = false;
+    if (next.sketch_topk) |*cfg| cfg.bail_check_rows = 0;
     if (taken.contains(.plain_rule)) return next;
     if (taken.contains(.dense)) next.dense = false;
     if (taken.contains(.spill)) next.spill = false;
@@ -2077,7 +2078,12 @@ fn prepareAggregateWithMetas(
     // Fixed-width keys fold into an open-addressed table cheap enough that moving near-unique ones to runs cost more
     // than it saved; string keys, copied into a byte map per worker, gain.
     const spill_on = dense_lanes.len == 0 and !part_on and args.spill and
-        decision.strategy == .plain_hash and !use_blocks and fixed_stride == 0 and partAggSupported(args, agg_calls, group_by_keys != null) and rescannable;
+        decision.strategy == .plain_hash and !use_blocks and fixed_stride == 0 and
+        partAggSupported(args, agg_calls, group_by_keys != null) and rescannable;
+    const bail_spill_on = dense_lanes.len == 0 and !part_on and args.spill and
+        decision.strategy == .sketch and !decision.distinct_census and !use_blocks and fixed_stride == 0 and
+        partAggSupported(args, agg_calls, group_by_keys != null) and rescannable and
+        scan_census.hasComputedKey(group_by_keys orelse &.{});
     if (args.taken) |taken| {
         if (spill_on) taken.insert(.spill);
         // Chosen by the cost rules rather than asked for, a partitioned plan has the plain one to fall back to.
@@ -2246,7 +2252,17 @@ fn prepareAggregateWithMetas(
     };
     const order = args.result_order;
     const pair_handoff = pair_after_census and pair_record_path != null;
+    var early_bailed = false;
     var certified_distinct = false;
+    const bail_spill: ?scan_census.BailSpill = if (bail_spill_on) .{
+        .slot = &part_state,
+        .budget = group_budget,
+        .merge = mergeAccOwned,
+        .part_cap = args.part_cap,
+        .part_probe = args.part_probe,
+        .spill_groups = args.spill_groups,
+        .spill_rows = args.spill_rows,
+    } else null;
     const passes: anyerror!void = switch (decision.strategy) {
         .first_keys => firstAppearanceCut(gpa, arena, workers, &work_cursor, group_tables, order, args.sketch_topk.?),
         .sketch => certifiedTopK(
@@ -2261,6 +2277,8 @@ fn prepareAggregateWithMetas(
             args.sketch_topk.?,
             decision,
             pair_handoff,
+            bail_spill,
+            &early_bailed,
             &certified_distinct,
         ),
         .scalar, .plain_hash, .partitioned_hash => runWorkers(workers),
@@ -2282,6 +2300,7 @@ fn prepareAggregateWithMetas(
     };
     const t_decode_end = nowMonoNs();
     t.decode_wall_ns = @intCast(t_decode_end - t_decode);
+    if (early_bailed) if (args.taken) |taken| taken.insert(.plain_rule);
     if (certified_distinct) t.core.paths.mark(.census_distinct);
     profile.record(prof, .scan, t_decode, t_decode_end, profile.args(.{n_workers}));
     const decode_held = for (workers) |*w| {
@@ -2391,10 +2410,11 @@ fn prepareAggregateWithMetas(
         try foldDistinctPairs(gpa, group_budget, pair_sinks, group_tables, pairs_call.?, agg_calls.len, n_workers);
     }
     // Once one worker has moved to the partition runs every table goes there, so each key is in one partition.
-    const spilled = part_on or (armed and part_state.?.spilled.load(.monotonic));
+    const spill_armed = armed or (part_state != null and !part_on);
+    const spilled = part_on or (spill_armed and part_state.?.spilled.load(.monotonic));
     if (spilled) {
         const ps = &part_state.?;
-        if (armed) for (workers) |*w| if (w.local.armed) try ps.flush(&w.local, &group_tables[w.index]);
+        if (spill_armed) for (workers) |*w| if (w.local.armed) try ps.flush(&w.local, &group_tables[w.index]);
         try ps.foldRuns(n_workers);
     }
 

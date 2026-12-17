@@ -296,5 +296,12 @@
     "cases": ["piped-groups:cte"],
     "evidence": "piped_groups",
     "note": "a grouped subquery's groups are folded into the aggregate that reads them (piped_groups); 0 writes that answer and reads it back. The CLI runs it: the in-process runner has no stages. Answers match"
+  },
+  {
+    "name": "ZPQ_OUTER_TO_INNER",
+    "off": "0",
+    "cases": ["join:left-to-inner:where"],
+    "evidence": "unavailable",
+    "note": "a LEFT JOIN whose WHERE drops its unmatched rows runs as an INNER JOIN; 0 keeps it a LEFT JOIN. The CLI runs it: the in-process runner plans no join text. Answers match"
   }
 ]

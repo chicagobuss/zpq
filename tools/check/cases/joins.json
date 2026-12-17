@@ -7805,7 +7805,7 @@
    }
   },
   {
-   "id": "join:refuse:or-key-not-in-every-branch",
+   "id": "join:or-key:not-in-every-branch",
    "fixture": "fact",
    "cli": [
     "query",
@@ -7820,9 +7820,9 @@
      "jobs": 3
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join needs one key equality between its tables"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f, '{fixture:dim}' d WHERE (f.fk = d.pk AND d.grp = 1) OR (d.grp = 2)"
    }
   },
   {

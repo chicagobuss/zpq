@@ -536,22 +536,30 @@ test "runMultiAggregate: computed-key early bail stops scan, works with spill, a
             };
             var want = try runMultiAggregate(testing.allocator, arena, args);
             defer want.deinit(testing.allocator);
-
-            var outcome: Outcome = .ineligible;
-            args.sketch_topk = .{ .cell_bits = 12, .bail_check_rows = 1000, .outcome = &outcome };
-            var got = try runMultiAggregate(testing.allocator, arena, args);
-            defer got.deinit(testing.allocator);
-            try testing.expectEqual(Outcome.bailed, outcome);
-            if (!std.mem.startsWith(u8, key, "n ")) try testing.expectEqual(spill, got.part_agg);
-            try testing.expectEqual(want.rows_in, got.rows_in);
-            try testing.expectEqual(want.rows_scanned, got.rows_scanned);
-            try testing.expectEqual(want.rows_matched, got.rows_matched);
             try want.output.applyResultOrder(testing.allocator, cut);
-            try got.output.applyResultOrder(testing.allocator, cut);
-            const w = want.output.group_rows.?;
-            const g = got.output.group_rows.?;
-            try testing.expectEqual(w.len, g.len);
-            for (w, g) |wr, gr| for (wr, gr) |a, b| try testing.expect(sameValue(a, b));
+
+            // The stop needs both workers' rows before half the file is claimed, and on a busy host one worker can
+            // take most of it alone. The answer is checked every time; the stop has to fire within `tries`.
+            var tries: usize = 100;
+            while (true) {
+                var outcome: Outcome = .ineligible;
+                args.sketch_topk = .{ .cell_bits = 12, .bail_check_rows = 1000, .outcome = &outcome };
+                var got = try runMultiAggregate(testing.allocator, arena, args);
+                defer got.deinit(testing.allocator);
+                try testing.expectEqual(want.rows_in, got.rows_in);
+                try testing.expectEqual(want.rows_scanned, got.rows_scanned);
+                try testing.expectEqual(want.rows_matched, got.rows_matched);
+                try got.output.applyResultOrder(testing.allocator, cut);
+                const w = want.output.group_rows.?;
+                const g = got.output.group_rows.?;
+                try testing.expectEqual(w.len, g.len);
+                for (w, g) |wr, gr| for (wr, gr) |a, b| try testing.expect(sameValue(a, b));
+                tries -= 1;
+                if (outcome != .bailed and tries != 0) continue;
+                try testing.expectEqual(Outcome.bailed, outcome);
+                if (!std.mem.startsWith(u8, key, "n ")) try testing.expectEqual(spill, got.part_agg);
+                break;
+            }
         }
     }
 
@@ -586,7 +594,8 @@ test "runMultiAggregate: computed-key early bail stops scan, works with spill, a
         // Find a tight budget where plain hash refuses but early bail fires and the sketch retry certifies.
         var tight: usize = 256 << 10;
         var found = false;
-        while (tight <= 4 << 20) : (tight += 64 << 10) {
+        var sweeps: usize = 0;
+        while (sweeps < 20) : (tight += 64 << 10) {
             var plain_budget: expr_agg.SharedBudget = .{ .limit = tight };
             var plain_args = base;
             plain_args.max_memory = tight;
@@ -594,7 +603,10 @@ test "runMultiAggregate: computed-key early bail stops scan, works with spill, a
             if (scan_execute.prepareAggregate(testing.allocator, arena, plain_args, false)) |r| {
                 var rr = r;
                 rr.deinit(testing.allocator);
-                break;
+                // Past every tight budget. The stop did not fire in any (see above): sweep them again.
+                sweeps += 1;
+                tight = 192 << 10;
+                continue;
             } else |err| if (err != error.ExceededMemoryBudget) return err;
 
             var direct_budget: expr_agg.SharedBudget = .{ .limit = tight };

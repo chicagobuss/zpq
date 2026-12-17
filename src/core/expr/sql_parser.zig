@@ -864,6 +864,8 @@ pub const Schemas = struct {
     /// The binder's own, set as it descends into subqueries (`resolveJoin`): how many it is inside, and the stack it may use.
     depth: u16 = 0,
     guard: ?stack_guard.Guard = null,
+    /// Whether `LEFT JOIN ... WHERE key IS NULL` lowers to an anti-join (`ZPQ_LEFT_ANTI=0` disables it).
+    left_anti: bool = true,
 };
 
 /// A two-table N:1 join (`sql_join.zig`): the probe side's single-table query, with the resolved join on its syntax
@@ -948,6 +950,12 @@ pub const Owners = struct {
         const leaf = metadata.resolveColumn(self.metas[table], name) catch return null;
         return metadata.leafSchemaElement(self.metas[table], leaf);
     }
+
+    fn required(raw: *const anyopaque, table: usize, name: []const u8) bool {
+        const self: *const Owners = @ptrCast(@alignCast(raw));
+        const e = self.elem(table, name) orelse return false;
+        return e.repetition_type == .REQUIRED;
+    }
 };
 
 /// `user_from`: `sql` is the query as written, not a piece the binder unparsed (`sql_join.Tables.user_from`).
@@ -976,7 +984,7 @@ fn resolveJoin(a: std.mem.Allocator, sql: [:0]const u8, paths: []const []const u
         };
         if (root == null) return error.UnsupportedJoin;
     }
-    const p = try sql_join.plan(a, sql, .{ .paths = paths, .has = Owners.has, .same_key = Owners.sameKey, .rows = rows, .ctx = &owners, .root = root, .user_from = user_from, .reduced_mark = tracker.mark });
+    const p = try sql_join.plan(a, sql, .{ .paths = paths, .has = Owners.has, .same_key = Owners.sameKey, .required = Owners.required, .left_anti = schemas.left_anti, .rows = rows, .ctx = &owners, .root = root, .user_from = user_from, .reduced_mark = tracker.mark });
     tracker.written += p.reduced_written;
     const dims = try resolveDims(a, p.dims, schemas, markers, tracker);
     return .{

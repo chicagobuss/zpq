@@ -391,11 +391,16 @@ pub const Prepared = struct {
         // So does each key equality a build could not pack into its key (`Leaf.demoted`).
         for (self.dims, 0..) |_, i| try demotedConditions(arena, meta, self.dims[i], &residual, diag);
         try demotedConditions(arena, meta, self.main, &residual, diag);
-        for (self.semis) |s| a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
+        for (self.semis) |s| if (s.join.n <= self.main.join.n) {
+            a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
+        };
         for (self.dims) |d| a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, d, diag));
         var main_leaf = try leafOf(arena, meta, self.main, diag);
         if (residual.items.len != 0) main_leaf.lookup.residual = try self.residualOf(arena, residual.items);
         a.filter = try withLookup(arena, a.filter, main_leaf);
+        for (self.semis) |s| if (s.join.n > self.main.join.n) {
+            a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
+        };
         const j = self.main.join;
         // A group-join is admitted for a single probe file, when none exists yet and the query's shape fits one; it is
         // made below, from the calls once they are tied to the program, so its copies carry what ties them.

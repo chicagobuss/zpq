@@ -32,6 +32,31 @@ def make_fixtures(duck, d):
             (5, 50, 0, 'w'), (NULL, 10, 99, 'n'), (9, 90, 90, 'm')
         ) AS t(k, k2, b, s2)
     ) TO '{d}/right_u.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 3);
+    """
+    p = subprocess.run([duck, "-no-agent", "-c", setup], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"fixture setup failed: {p.stderr}")
+    # Also write a Parquet file with a REQUIRED (non-null) non-key column `b_req` for anti-join REQUIRED testing.
+    py = "/mnt/fast/src/zpq-wt/lead-land070/.venv/bin/python"
+    if not os.path.exists(py):
+        py = sys.executable
+    req_script = f"""
+import pyarrow as pa, pyarrow.parquet as pq
+tbl = pa.table({{
+    'k': pa.array([1, 2, 3, 5, None, 9], type=pa.int32()),
+    'b': pa.array([10, None, 30, 0, 99, 90], type=pa.int32()),
+    'b_req': pa.array([100, 200, 300, 500, 999, 900], type=pa.int32()),
+}}, schema=pa.schema([
+    pa.field('k', pa.int32(), nullable=True),
+    pa.field('b', pa.int32(), nullable=True),
+    pa.field('b_req', pa.int32(), nullable=False),
+]))
+pq.write_table(tbl, '{d}/right_req.parquet', row_group_size=3)
+"""
+    p2 = subprocess.run([py, "-c", req_script], capture_output=True, text=True)
+    if p2.returncode != 0:
+        raise RuntimeError(f"right_req fixture setup failed: {p2.stderr}")
+    setup2 = f"""
 
     COPY (
         SELECT * FROM (VALUES
@@ -54,9 +79,9 @@ def make_fixtures(duck, d):
         ) AS t(k2, c, c2)
     ) TO '{d}/right_c.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2);
     """
-    p = subprocess.run([duck, "-no-agent", "-c", setup], capture_output=True, text=True)
+    p = subprocess.run([duck, "-no-agent", "-c", setup2], capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"fixture setup failed: {p.stderr}")
+        raise RuntimeError(f"fixture setup2 failed: {p.stderr}")
 
 
 def run_duck(duck, sql):
@@ -103,6 +128,7 @@ def adversarial_cases(d):
     RD = f"'{d}/right_dup.parquet'"
     RE = f"'{d}/right_empty.parquet'"
     RC = f"'{d}/right_c.parquet'"
+    RR = f"'{d}/right_req.parquet'"
     return [
         # NULL keys on each side, null-rejecting WHERE
         ("null_keys_eq", f"SELECT count(*) AS n, sum(a.a) AS sa, sum(b.b) AS sb FROM {L} a LEFT JOIN {RU} b ON a.k = b.k WHERE b.b > 0"),
@@ -128,6 +154,10 @@ def adversarial_cases(d):
         ("between_not_between", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RU} b ON a.k = b.k WHERE 5 NOT BETWEEN 10 AND b.b"),
         # Anti-join shape (for Commit C; refused in Commit A/B or answered in B/C)
         ("left_key_is_null", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RU} b ON a.k = b.k WHERE b.k IS NULL"),
+        ("left_key_is_null_on_filter", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RU} b ON a.k = b.k AND b.b > 15 WHERE b.k IS NULL"),
+        ("left_key_is_null_composite", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RU} b ON a.k = b.k AND a.k2 = b.k2 WHERE b.k IS NULL"),
+        ("left_req_is_null", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RR} b ON a.k = b.k WHERE b.b_req IS NULL"),
+        ("left_nullable_nonkey_is_null", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RR} b ON a.k = b.k WHERE b.b IS NULL"),
         ("left_key_is_null_empty", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RE} b ON a.k = b.k WHERE b.k IS NULL"),
         ("left_key_is_null_dup", f"SELECT count(*) AS n, sum(a.a) AS sa FROM {L} a LEFT JOIN {RD} b ON a.k = b.k WHERE b.k IS NULL"),
         # USING: merged column value must stay identical after rewrite, and WHERE k > 0 must NOT flip!

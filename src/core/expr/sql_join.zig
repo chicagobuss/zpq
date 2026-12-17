@@ -125,6 +125,10 @@ pub const Tables = struct {
     /// Whether two columns can be parts of one composite key: both of a type a key takes, and types that compare as
     /// one. Null takes every pair.
     same_key: ?*const fn (ctx: *const anyopaque, table: usize, name: []const u8, other: usize, other_name: []const u8) bool = null,
+    /// Whether `name` in `table` is declared REQUIRED (non-null) in its file schema.
+    required: ?*const fn (ctx: *const anyopaque, table: usize, name: []const u8) bool = null,
+    /// Whether `LEFT JOIN ... WHERE key IS NULL` lowers to an anti-join (`ZPQ_LEFT_ANTI=0` disables it for testing).
+    left_anti: bool = true,
     /// The FROM is as the query wrote it, so a table without an alias goes by its file's name. False for the binder's
     /// own text (a probe query, a build's filter), whose FROM has lost the alias the query gave it.
     user_from: bool = true,
@@ -935,6 +939,15 @@ pub fn count(root: *c.LpNode, comptime is: fn (*c.LpNode) bool) Error!usize {
     return found;
 }
 
+fn isNullCheckCol(nd: *c.LpNode) ?*c.LpNode {
+    if (nd.kind != c.LP_EXPR_BINARY_OP or nd.u.binary.op != c.LP_OP_IS) return null;
+    const l: *c.LpNode = nd.u.binary.left orelse return null;
+    const r: *c.LpNode = nd.u.binary.right orelse return null;
+    if (r.kind == c.LP_EXPR_LITERAL_NULL and l.kind == c.LP_EXPR_COLUMN_REF) return l;
+    if (l.kind == c.LP_EXPR_LITERAL_NULL and r.kind == c.LP_EXPR_COLUMN_REF) return r;
+    return null;
+}
+
 fn isNullCmp(nd: *c.LpNode, op: c.LpBinOp, ctx: anytype, comptime is_target: fn (@TypeOf(ctx), *c.LpNode) bool) bool {
     if (nd.kind != c.LP_EXPR_BINARY_OP or nd.u.binary.op != op) return false;
     const l: *c.LpNode = nd.u.binary.left orelse return false;
@@ -1233,6 +1246,79 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
         }
     }
     for (0..n) |i| if (i != probe and keys[i] == null) return error.JoinKeyNotFound;
+    // A LEFT JOIN whose table is read only by top-level `WHERE col IS NULL` on a plain equality join key (or a
+    // REQUIRED column) lowers to an anti-join (`not_exists = true`): NULL keys on the preserved side stay, and
+    // duplicate keys on the right need no uniqueness check.
+    const anti = try a.alloc(bool, n);
+    @memset(anti, false);
+    if (t.left_anti and null_live != 0 and !isBoundedRightJoin(from)) {
+        var has_star = false;
+        for (0..@intCast(sel.result_columns.count)) |i| if (sel.result_columns.items[i]) |rc| {
+            const e: ?*c.LpNode = if (rc.*.kind == c.LP_RESULT_COLUMN) rc.*.u.result_column.expr else rc;
+            if (e) |ex| if (ex.kind == c.LP_EXPR_STAR) {
+                has_star = true;
+            };
+        };
+        var outside_reads: u64 = 0;
+        for (0..n) |e| if (e != probe and parent[e] != probe) {
+            outside_reads |= @as(u64, 1) << @intCast(parent[e]);
+        };
+        for (try columnRefs(p.root, a)) |ref| if (try sides.at(ref)) |i| {
+            outside_reads |= @as(u64, 1) << @intCast(i);
+        };
+        for (lowered) |x| for (x.fks) |ref| if (try sides.at(ref)) |i| {
+            outside_reads |= @as(u64, 1) << @intCast(i);
+        };
+        const drop_w = try a.alloc(bool, wheres[probe].items.len);
+        @memset(drop_w, false);
+        var any_drop = false;
+        for (0..n) |d| {
+            if (has_star or !left[d] or parent[d] != probe or (outside_reads & (@as(u64, 1) << @intCast(d))) != 0) continue;
+            const bit = @as(u64, 1) << @intCast(d);
+            var ok = true;
+            var matched: usize = 0;
+            for (wheres[probe].items) |node| {
+                if ((try sides.reads(node, a)) & bit == 0) continue;
+                const col_ref = isNullCheckCol(node) orelse {
+                    ok = false;
+                    break;
+                };
+                if ((try sides.at(col_ref)) != d) {
+                    ok = false;
+                    break;
+                }
+                const col = span(col_ref.u.column_ref.column);
+                const is_key = std.ascii.eqlIgnoreCase(col, keys[d].?) or for (keys_more[d].items) |km| {
+                    if (std.ascii.eqlIgnoreCase(col, km)) break true;
+                } else false;
+                const is_req = if (t.required) |req| req(t.ctx, live.items[d], col) else false;
+                if (!is_key and !is_req) {
+                    ok = false;
+                    break;
+                }
+                matched += 1;
+            }
+            if (!ok or matched == 0) continue;
+            anti[d] = true;
+            for (wheres[probe].items, drop_w) |node, *dw| if ((try sides.reads(node, a)) & bit != 0) {
+                dw.* = true;
+                any_drop = true;
+            };
+        }
+        if (any_drop) {
+            var kept_w: std.ArrayList(*c.LpNode) = .empty;
+            var kept_r: std.ArrayList(*c.LpNode) = .empty;
+            for (wheres[probe].items, drop_w) |node, dw| if (!dw) try kept_w.append(a, node);
+            for (residuals.items) |node| {
+                const dropped = for (wheres[probe].items, drop_w) |w, dw| {
+                    if (dw and w == node) break true;
+                } else false;
+                if (!dropped) try kept_r.append(a, node);
+            }
+            wheres[probe] = kept_w;
+            residuals = kept_r;
+        }
+    }
     // The probe query: its own FROM, its own conjuncts, unqualified names. A table's key reads as its FK, up the tree
     // to the probe's own column or a table's that publishes it; a LEFT JOIN's key is NULL on a miss, where the FK is
     // not, so it reads as a build column.
@@ -1323,18 +1409,20 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     if (sel.where) |w| for (try columnRefs(w, a)) |ref| {
         ref.*.u.column_ref.table = null;
     };
-    // The main build: the dimension a GROUP BY key names the FK of (a group-join's), else the first.
+    // The main build: the dimension a GROUP BY key names the FK of (a group-join's), else the first non-anti build.
     var main: usize = for (0..n) |d| {
+        if (d != probe and parent[d] == probe and !anti[d]) break d;
+    } else for (0..n) |d| {
         if (d != probe and parent[d] == probe) break d;
     } else unreachable;
     for (0..@intCast(sel.group_by.count)) |gi| if (sel.group_by.items[gi]) |g| if (g.*.kind == c.LP_EXPR_COLUMN_REF) {
         const name = span(g.*.u.column_ref.column);
-        for (0..n) |d| if (d != probe and parent[d] == probe and std.mem.eql(u8, name, fks[d].?)) {
+        for (0..n) |d| if (d != probe and parent[d] == probe and !anti[d] and std.mem.eql(u8, name, fks[d].?)) {
             main = d;
         };
     };
     // Each carried EXISTS, on the one table its FKs are columns of: the probe's own beside its lookups, a build's
-    // inside it.
+    // inside it. Non-main LEFT anti-joins ride beside the probe's NOT EXISTS joins.
     const semis = try a.alloc(std.ArrayList(Exists), n);
     @memset(semis, .empty);
     for (lowered) |x| {
@@ -1344,9 +1432,22 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     }
     const tree: Tree = .{ .t = t, .p = p, .live = live.items, .probe = probe, .parent = parent, .fks = fks, .keys = keys, .fks_more = fks_more, .keys_more = keys_more, .wheres = wheres, .columns = columns, .published = published, .left = left, .semis = semis };
     var dims: std.ArrayList(Dim) = .empty;
-    for (0..n) |d| if (d != probe and d != main and parent[d] == probe) try dims.append(a, try tree.dim(a, d));
+    for (0..n) |d| if (d != probe and d != main and parent[d] == probe) {
+        if (anti[d]) {
+            try semis[probe].append(a, .{
+                .path = t.paths[live.items[d]],
+                .fk = fks[d].?,
+                .key = keys[d].?,
+                .fk_more = fks_more[d].items,
+                .key_more = keys_more[d].items,
+                .where = try whereSql(a, p, wheres[d].items),
+                .anti = true,
+            });
+        } else try dims.append(a, try tree.dim(a, d));
+    };
     return .{
-        .kind = if (left[main]) .left else .inner,
+        .kind = if (anti[main]) .anti else if (left[main]) .left else .inner,
+        .not_exists = anti[main],
         .probe_path = t.paths[live.items[probe]],
         .build_path = t.paths[live.items[main]],
         .fk = fks[main].?,
@@ -2241,4 +2342,54 @@ test "LEFT JOIN WHERE on build columns stays on the probe as a post-lookup resid
 
     // INNER ON referencing a LEFT JOIN table stays refused as LeftJoinWhere.
     try std.testing.expectError(error.LeftJoinWhere, plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd1.parquet' d1 ON f.fk = d1.pk JOIN 'd2.parquet' d2 ON d2.pk2 = d1.v", t3));
+}
+
+test "LEFT JOIN WHERE key/REQUIRED IS NULL lowers to anti-join only when nothing else reads the table" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            const of = [_][]const []const u8{ &.{ "fk", "fk2", "dk", "amt" }, &.{ "pk", "pk2", "req", "v" }, &.{ "dk", "yr" } };
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+        fn req(_: *const anyopaque, _: usize, name: []const u8) bool {
+            return std.mem.eql(u8, name, "req");
+        }
+    };
+    const t2: Tables = .{ .paths = &.{ "f.parquet", "d.parquet" }, .has = Cols.has, .required = Cols.req, .rows = &.{ 1000, 100 }, .ctx = undefined };
+    // Plain key IS NULL -> anti with not_exists = true.
+    const p_key = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.pk IS NULL", t2);
+    try std.testing.expectEqual(Kind.anti, p_key.kind);
+    try std.testing.expect(p_key.not_exists);
+    try std.testing.expectEqual(@as(usize, 0), p_key.build_columns.len);
+    try std.testing.expect(std.mem.indexOf(u8, p_key.probe_sql, "IS NULL") == null);
+
+    // REQUIRED non-key column IS NULL -> anti with not_exists = true.
+    const p_req = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.req IS NULL", t2);
+    try std.testing.expectEqual(Kind.anti, p_req.kind);
+    try std.testing.expect(p_req.not_exists);
+
+    // Nullable non-key column IS NULL -> MUST stay LEFT (a matched row can have d.v = NULL).
+    const p_null = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.v IS NULL", t2);
+    try std.testing.expectEqual(Kind.left, p_null.kind);
+    try std.testing.expectEqual(@as(usize, 1), p_null.build_columns.len);
+
+    // Table also read in SELECT -> MUST stay LEFT; SELECT * also reads every table.
+    const p_sel = try plan(a, "SELECT count(d.pk) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.pk IS NULL", t2);
+    try std.testing.expectEqual(Kind.left, p_sel.kind);
+    const p_star = try plan(a, "SELECT * FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.pk IS NULL", t2);
+    try std.testing.expectEqual(Kind.left, p_star.kind);
+
+    // DS 78 CTE shape: composite-key LEFT anti alongside INNER dimension -> INNER main + composite anti semi.
+    const t3: Tables = .{ .paths = &.{ "f.parquet", "d.parquet", "dd.parquet" }, .has = Cols.has, .required = Cols.req, .rows = &.{ 1000, 200, 50 }, .ctx = undefined };
+    const p_78 = try plan(a, "SELECT dd.yr, sum(f.amt) AS s FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk AND f.fk2 = d.pk2 JOIN 'dd.parquet' dd ON f.dk = dd.dk WHERE d.pk IS NULL AND dd.yr = 2000 GROUP BY dd.yr", t3);
+    try std.testing.expectEqual(Kind.inner, p_78.kind);
+    try std.testing.expectEqualStrings("dd.parquet", p_78.build_path);
+    try std.testing.expectEqual(@as(usize, 1), p_78.semis.len);
+    try std.testing.expect(p_78.semis[0].anti);
+    try std.testing.expectEqualStrings("d.parquet", p_78.semis[0].path);
+    try std.testing.expectEqual(@as(usize, 1), p_78.semis[0].fk_more.len);
+    try std.testing.expect(std.mem.indexOf(u8, p_78.probe_sql, "IS NULL") == null);
 }

@@ -196,7 +196,7 @@ fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {
     schemas.restore(memo);
     defer schemas.save(memo);
     defer schemas.deinit();
-    const js: sql_parser.Schemas = .{ .ctx = &schemas, .footer = JoinSchemas.footer, .prefetch = JoinSchemas.prefetch };
+    const js: sql_parser.Schemas = .{ .ctx = &schemas, .footer = JoinSchemas.footer, .prefetch = JoinSchemas.prefetch, .left_anti = !engine_env.envDisables(ctx.env, "ZPQ_LEFT_ANTI") };
     const pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
         try sql_parser.parseSqlPlanWith(open.arena, open.sql, open.admit);
     const name = pq.table_name;

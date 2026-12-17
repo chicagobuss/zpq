@@ -7154,6 +7154,69 @@
    }
   },
   {
+   "id": "join:left-anti:key-is-null-with-null-keys",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE z.pk IS NULL"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE z.pk IS NULL"
+   }
+  },
+  {
+   "id": "join:left-anti:nullable-nonkey-is-null-keeps-matched-nulls",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE z.w IS NULL"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE z.w IS NULL"
+   }
+  },
+  {
+   "id": "join:left-anti:dup-right-key-is-null",
+   "fixture": "reroot_unique",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(u.k) AS s FROM '{fixture:reroot_unique}' u LEFT JOIN '{fixture:reroot_repeated}' f ON u.k = f.fk WHERE f.fk IS NULL"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(u.k) AS s FROM '{fixture:reroot_unique}' u LEFT JOIN '{fixture:reroot_repeated}' f ON u.k = f.fk WHERE f.fk IS NULL"
+   }
+  },
+  {
    "id": "join:refuse:left-chain",
    "fixture": "fact",
    "cli": [

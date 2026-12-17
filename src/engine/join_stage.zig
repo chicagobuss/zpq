@@ -62,6 +62,8 @@ const RunnerCtx = struct {
     first_err: ?anyerror = null,
     err_job: usize = 0,
     fail_job: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    max_rows: ?u64 = null,
+    emitted_rows: std.atomic.Value(u64) = .init(0),
 
     fn setError(self: *RunnerCtx, job: usize, e: anyerror) void {
         self.err_lock.lockUncancelable(self.io);
@@ -314,6 +316,10 @@ fn cascadeOrEmit(
 ) !void {
     if (step_idx == ctx.steps.len) {
         if (ctx.stopped(wb.job)) return error.JoinAborted;
+        if (ctx.max_rows) |limit| {
+            if (ctx.emitted_rows.fetchAdd(prev_len, .monotonic) +| prev_len > limit)
+                return error.ExceededMemoryBudget;
+        }
         for (prev_rows, wb.mb_slices) |r, *dst| dst.* = r[0..prev_len];
         const mb: MatchedBatch = .{
             .worker = wb.worker,
@@ -452,13 +458,21 @@ fn runStage(
     defer gpa.free(out_elems);
     const out_decs = try gpa.alloc(?expr_ast.Dec, plan.outputs.len);
     defer gpa.free(out_decs);
+    var row_bytes: u64 = 0;
     for (plan.outputs, 0..) |oc, oi| {
         const elems = if (oc.side == 0) probe_meta.elems else built_steps[oc.side - 1].elems;
         const decs = if (oc.side == 0) probe_meta.decs else built_steps[oc.side - 1].decs;
         if (oc.col >= elems.len) return error.BadColumn;
         out_elems[oi] = elems[oc.col];
         out_decs[oi] = decs[oc.col];
+        row_bytes += switch (join_input.laneFor(out_elems[oi], out_decs[oi])) {
+            .boolean => 1,
+            .i32, .f32 => 4,
+            .i64, .f64 => 8,
+            .i128, .string => 16,
+        };
     }
+    const max_rows: ?u64 = if (plan.max_output_bytes) |lim| lim / @max(@as(u64, 8), row_bytes) else null;
 
     const avail_after_build = budget.available();
     const budget_workers: usize = if (ext_cons) |c|
@@ -550,6 +564,7 @@ fn runStage(
                 .chunks = chunks_list.items,
                 .cons = cons,
                 .cursor = .init(0),
+                .max_rows = max_rows,
             };
             const W = struct {
                 ctx: *RunnerCtx,

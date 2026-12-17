@@ -49,6 +49,8 @@ pub const Plan = struct {
     outputs: []const OutCol,
     /// The file the joined rows end in; without one they are a table in memory, or don't fit.
     spill_path: ?[]const u8 = null,
+    /// Hard output-byte cap enforced while emitting rows when a keyless cross join can multiply rows.
+    max_output_bytes: ?u64 = null,
     threads: usize = 1,
     diag: ?*Diag = null,
 };

@@ -25,6 +25,7 @@ pub const Input = struct {
 pub const ExtraCol = struct {
     expr_sql: []const u8,
     alias: []const u8,
+    display: []const u8 = "",
 };
 
 /// A column: its table, and its place among that table's `Input.columns` (or `Input.extra` when `extra`).
@@ -43,6 +44,15 @@ pub const Plan = struct {
 
     /// Table `t`'s own query.
     pub fn query(p: *const Plan, a: std.mem.Allocator, t: usize) !sql_parser.ParsedQuery {
+        return p.queryFiltered(a, t, false);
+    }
+
+    /// Empty 0-row variant of table `t`'s query, preserving column schemas without evaluating fallible expressions.
+    pub fn queryEmpty(p: *const Plan, a: std.mem.Allocator, t: usize) !sql_parser.ParsedQuery {
+        return p.queryFiltered(a, t, true);
+    }
+
+    fn queryFiltered(p: *const Plan, a: std.mem.Allocator, t: usize, empty_only: bool) !sql_parser.ParsedQuery {
         const in = p.inputs[t];
         var text: std.ArrayList(u8) = .empty;
         var count: usize = 0;
@@ -59,8 +69,12 @@ pub const Plan = struct {
         }
         if (count == 0) try text.appendSlice(a, "SELECT 1");
         try text.print(a, " FROM '{s}'", .{in.path});
-        if (in.where) |w| try text.print(a, " WHERE {s}", .{w});
-        return sql_parser.parsePiece(a, text.items, p.markers);
+        if (empty_only) {
+            try text.appendSlice(a, " WHERE FALSE");
+        } else if (in.where) |w| {
+            try text.print(a, " WHERE {s}", .{w});
+        }
+        return sql_parser.parsePiece(a, text.items, if (empty_only) .{} else p.markers);
     }
 };
 
@@ -80,7 +94,7 @@ const Columns = struct {
         return .{ .table = table, .at = try join.addName(self.a, &self.of[table], name) };
     }
 
-    fn addExpr(self: *Columns, table: usize, expr_sql: []const u8) !Ref {
+    fn addExpr(self: *Columns, table: usize, expr_sql: []const u8, display: []const u8) !Ref {
         for (self.extra[table].items, 0..) |ex, i| {
             if (std.mem.eql(u8, ex.expr_sql, expr_sql)) return .{ .table = table, .at = i, .extra = true };
         }
@@ -95,7 +109,7 @@ const Columns = struct {
             if (!used) break;
         }
         const at = self.extra[table].items.len;
-        try self.extra[table].append(self.a, .{ .expr_sql = expr_sql, .alias = name.items });
+        try self.extra[table].append(self.a, .{ .expr_sql = expr_sql, .alias = name.items, .display = display });
         return .{ .table = table, .at = at, .extra = true };
     }
 
@@ -174,6 +188,9 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     @memset(wheres, .empty);
     var edges: std.ArrayList(Edge) = .empty;
     var across: std.ArrayList(*c.LpNode) = .empty;
+    const parent = try a.alloc(usize, n);
+    for (parent, 0..) |*slot, i| slot.* = i;
+    var deferred: std.ArrayList(*c.LpNode) = .empty;
     for (conjuncts.items) |node| {
         const refs = try join.columnRefs(node, a);
         for (refs) |ref| if (try sides.at(ref) == null) return error.UnsupportedJoin;
@@ -185,20 +202,19 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         }
         if (try join.keyEquality(sides, node)) |eq| if (sides.keyable(eq.l, eq.l_ref, eq.x, eq.x_ref)) {
             try edges.append(a, .{ .left = try cols.add(eq.l, eq.l_ref), .right = try cols.add(eq.x, eq.x_ref) });
+            ufUnite(parent, eq.l, eq.x);
             continue;
         };
-        if (try exprKeyEquality(a, p, sides, node)) |eq| {
-            const l_ref = if (eq.l_node.kind == c.LP_EXPR_COLUMN_REF)
-                try cols.add(eq.lt, eq.l_node)
-            else
-                try cols.addExpr(eq.lt, eq.l_sql.?);
-            const r_ref = if (eq.r_node.kind == c.LP_EXPR_COLUMN_REF)
-                try cols.add(eq.rt, eq.r_node)
-            else
-                try cols.addExpr(eq.rt, eq.r_sql.?);
+        try deferred.append(a, node);
+    }
+    for (deferred.items) |node| {
+        if (try exprKeyEquality(a, sides, node)) |eq| if (ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
+            const l_ref = try exprOperand(a, p, &cols, eq.lt, eq.l_node);
+            const r_ref = try exprOperand(a, p, &cols, eq.rt, eq.r_node);
             try edges.append(a, .{ .left = l_ref, .right = r_ref });
+            ufUnite(parent, eq.lt, eq.rt);
             continue;
-        }
+        };
         try across.append(a, node);
     }
 
@@ -514,11 +530,23 @@ const ExprKey = struct {
     rt: usize,
     l_node: *c.LpNode,
     r_node: *c.LpNode,
-    l_sql: ?[]const u8,
-    r_sql: ?[]const u8,
 };
 
-fn exprKeyEquality(a: std.mem.Allocator, p: join.Parsed, sides: join.Sides, node: *c.LpNode) !?ExprKey {
+fn ufFind(parent: []usize, i: usize) usize {
+    var x = i;
+    while (parent[x] != x) : (x = parent[x]) parent[x] = parent[parent[x]];
+    return x;
+}
+
+fn ufUnite(parent: []usize, x: usize, y: usize) void {
+    const rx = ufFind(parent, x);
+    const ry = ufFind(parent, y);
+    if (rx != ry) parent[ry] = rx;
+}
+
+/// Identifies an equality whose operands each belong to one distinct table without aggregates,
+/// without mutating AST nodes until the caller decides to promote it to a join edge.
+fn exprKeyEquality(a: std.mem.Allocator, sides: join.Sides, node: *c.LpNode) !?ExprKey {
     if (node.kind != c.LP_EXPR_BINARY_OP or node.u.binary.op != c.LP_OP_EQ) return null;
     const l: *c.LpNode = node.u.binary.left orelse return null;
     const r: *c.LpNode = node.u.binary.right orelse return null;
@@ -526,19 +554,15 @@ fn exprKeyEquality(a: std.mem.Allocator, p: join.Parsed, sides: join.Sides, node
     const r_reads = try sides.reads(r, a);
     if (@popCount(l_reads) != 1 or @popCount(r_reads) != 1 or l_reads == r_reads) return null;
     if ((try sql_parser.analyzeExpr(l)).has_agg or (try sql_parser.analyzeExpr(r)).has_agg) return null;
-    const lt: usize = @ctz(l_reads);
-    const rt: usize = @ctz(r_reads);
-    if (l.kind == c.LP_EXPR_COLUMN_REF and !sides.keyable(lt, l, lt, l)) return null;
-    if (r.kind == c.LP_EXPR_COLUMN_REF and !sides.keyable(rt, r, rt, r)) return null;
-    const l_sql: ?[]const u8 = if (l.kind == c.LP_EXPR_COLUMN_REF) null else blk: {
-        for (try join.columnRefs(l, a)) |ref| ref.u.column_ref.table = null;
-        break :blk try join.toSql(a, p, l);
-    };
-    const r_sql: ?[]const u8 = if (r.kind == c.LP_EXPR_COLUMN_REF) null else blk: {
-        for (try join.columnRefs(r, a)) |ref| ref.u.column_ref.table = null;
-        break :blk try join.toSql(a, p, r);
-    };
-    return .{ .lt = lt, .rt = rt, .l_node = l, .r_node = r, .l_sql = l_sql, .r_sql = r_sql };
+    return .{ .lt = @ctz(l_reads), .rt = @ctz(r_reads), .l_node = l, .r_node = r };
+}
+
+fn exprOperand(a: std.mem.Allocator, p: join.Parsed, cols: *Columns, table: usize, node: *c.LpNode) !Ref {
+    if (node.kind == c.LP_EXPR_COLUMN_REF) return cols.add(table, node);
+    const display = try join.toSql(a, p, node);
+    for (try join.columnRefs(node, a)) |ref| ref.u.column_ref.table = null;
+    const expr_sql = try join.toSql(a, p, node);
+    return cols.addExpr(table, expr_sql, display);
 }
 
 fn firstWhereCol(a: std.mem.Allocator, nodes: []const *c.LpNode) !?[]const u8 {
@@ -652,6 +676,15 @@ test "a plan gives each table its own conditions, joins on the keys and leaves t
     try t.expect(expr_k.edges[0].right.extra);
     try t.expectEqual(@as(usize, 1), expr_k.inputs[1].extra.len);
     try t.expectEqualStrings("v + 1", expr_k.inputs[1].extra[0].expr_sql);
+    try t.expectEqualStrings("b.v + 1", expr_k.inputs[1].extra[0].display);
+
+    // Plain-column equality connects the component first: an extra equality between already-connected tables
+    // stays in the reader filter with its qualifiers intact rather than promoting an expression key.
+    const keep_res = try plan(a, "SELECT count(*) AS n FROM 'x' a JOIN 'y' b ON a.k = b.k AND a.v / 2 = b.v / 2", .{}, tables, "rows");
+    try t.expectEqual(@as(usize, 1), keep_res.edges.len);
+    try t.expectEqual(@as(usize, 0), keep_res.inputs[0].extra.len);
+    try t.expectEqual(@as(usize, 0), keep_res.inputs[1].extra.len);
+    try t.expect(keep_res.reader.syntax.?.filter != null);
 
     const cross_cnt = try plan(a, "SELECT count(*) AS n FROM 'x' a CROSS JOIN 'y' b", .{}, shown, "rows");
     try t.expectEqual(@as(usize, 0), cross_cnt.edges.len);

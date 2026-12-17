@@ -142,7 +142,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     const own_words = refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch;
     const opened = sql_join_run.open(open, &memo) catch |err| switch (err) {
         // A table whose files share no type for the key: the lookup named the column.
-        error.SchemaMismatch, error.JoinKeyType, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
+        error.SchemaMismatch, error.JoinKeyType, error.JoinKeyTypeMismatch, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
         else => return err,
     };
     const joined = opened orelse {

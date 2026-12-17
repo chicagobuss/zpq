@@ -266,7 +266,15 @@
   {"name": "jsb_dim4096", "copy": "COPY (SELECT i::BIGINT AS k, 'id-' || lpad(i::VARCHAR, 6, '0') AS uid, (i % 7)::BIGINT AS grp FROM range(0, 4096) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"},
   {"name": "jsb_dim4097", "copy": "COPY (SELECT i::BIGINT AS k, 'id-' || lpad(i::VARCHAR, 6, '0') AS uid, (i % 7)::BIGINT AS grp FROM range(0, 4097) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"},
   {"name": "jhp_dim", "copy": "COPY (SELECT x::BIGINT AS x, (y * 1000003)::BIGINT AS y, ((x + y) % 5)::BIGINT AS g FROM range(0, 100) a(x), range(0, 50) b(y) WHERE (3 * x + 5 * y) % 7 = 0) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 512)"},
-  {"name": "jhp_fact", "copy": "COPY (SELECT (CASE WHEN i % 17 = 0 THEN NULL ELSE i * 13 % 110 END)::BIGINT AS a, (CASE WHEN i % 19 = 0 THEN NULL ELSE (i * 7 % 55) * 1000003 END)::BIGINT AS b, (i * 3 % 101)::BIGINT AS v FROM range(0, 6001) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1000)"}
+  {"name": "jhp_fact", "copy": "COPY (SELECT (CASE WHEN i % 17 = 0 THEN NULL ELSE i * 13 % 110 END)::BIGINT AS a, (CASE WHEN i % 19 = 0 THEN NULL ELSE (i * 7 % 55) * 1000003 END)::BIGINT AS b, (i * 3 % 101)::BIGINT AS v FROM range(0, 6001) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 1000)"},
+  {"name": "hb0_a", "copy": "COPY (SELECT * FROM (VALUES (0, 0.0::DOUBLE), (1, (-0.0)::DOUBLE), (2, 'nan'::DOUBLE), (0, 1.0::DOUBLE), (NULL, 2.0::DOUBLE), (2, 0.0::DOUBLE)) v(x, f)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_b", "copy": "COPY (SELECT * FROM (VALUES (0, 0.0::DOUBLE), (1, 0.0::DOUBLE), (2, 'nan'::DOUBLE), (0, 2.0::DOUBLE)) v(x, f)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_cast2", "copy": "COPY (SELECT * FROM (VALUES (1, '1'), (1, '1'), (2, 'bad')) v(id, s)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_ok", "copy": "COPY (SELECT * FROM (VALUES (1, 1), (1, 1)) v(id, x)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_empty", "copy": "COPY (SELECT 1::INTEGER AS id, 1::INTEGER AS x WHERE FALSE) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_fan_p", "copy": "COPY (SELECT i AS id, (i % 2)::BIGINT AS x FROM range(0, 2000) t(i)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_fan_q", "copy": "COPY (SELECT i AS id, (i % 2)::BIGINT AS x FROM range(0, 1024) t(i)) TO '{path}' (FORMAT PARQUET)"},
+  {"name": "hb0_fan_t", "copy": "COPY (SELECT i AS id FROM range(0, 4) t(i)) TO '{path}' (FORMAT PARQUET)"}
  ],
  "cases": [
   {"id": "join:hashprobe:path-parity", "fixture": "jhp_fact", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g", "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jhp_fact}' f JOIN '{fixture:jhp_dim}' d ON f.a = d.x AND f.b = d.y GROUP BY d.g ORDER BY d.g"}},
@@ -15186,6 +15194,83 @@
    ],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "refuse": {"error": "exit 1", "diag": "three-part name", "exit": 1, "no_output": true}
+  },
+  {
+   "id": "join:hb0:double-residual",
+   "fixture": "hb0_a",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x = b.x AND a.x / 2 = b.x / 2"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x = b.x AND a.x / 2 = b.x / 2"}
+  },
+  {
+   "id": "join:hb0:float-expr-residual-nan",
+   "fixture": "hb0_a",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x = b.x AND a.f + 0 = b.f + 0"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x = b.x AND a.f + 0 = b.f + 0"}
+  },
+  {
+   "id": "join:hb0:needed-float-expr-refuse",
+   "fixture": "hb0_a",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x / 2 = b.x / 2"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "refuse": {"error": "exit 1", "diag": "a.x / 2 is not an integer", "exit": 1, "no_output": true}
+  },
+  {
+   "id": "join:hb0:needed-float-expr-mixed-refuse",
+   "fixture": "hb0_a",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.f + 0 = b.f"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "refuse": {"error": "exit 1", "diag": "a.f + 0 is not an integer", "exit": 1, "no_output": true}
+  },
+  {
+   "id": "join:hb0:cast-unmatched-bad",
+   "fixture": "hb0_cast2",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_ok}' b ON a.id = b.id AND CAST(a.s AS INT) = b.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_ok}' b ON a.id = b.id AND CAST(a.s AS INT) = b.x"}
+  },
+  {
+   "id": "join:hb0:cast-unmatched-bad-swapped",
+   "fixture": "hb0_cast2",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_ok}' b JOIN '{fixture:hb0_cast2}' a ON a.id = b.id AND CAST(a.s AS INT) = b.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_ok}' b JOIN '{fixture:hb0_cast2}' a ON a.id = b.id AND CAST(a.s AS INT) = b.x"}
+  },
+  {
+   "id": "join:hb0:try-cast-null",
+   "fixture": "hb0_cast2",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_ok}' b ON TRY_CAST(a.s AS INT) = b.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_ok}' b ON TRY_CAST(a.s AS INT) = b.x"}
+  },
+  {
+   "id": "join:hb0:cast-empty-side-ab",
+   "fixture": "hb0_cast2",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_empty}' b ON CAST(a.s AS INT) = b.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_cast2}' a JOIN '{fixture:hb0_empty}' b ON CAST(a.s AS INT) = b.x"}
+  },
+  {
+   "id": "join:hb0:cast-empty-side-ba",
+   "fixture": "hb0_cast2",
+   "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_empty}' b JOIN '{fixture:hb0_cast2}' a ON CAST(a.s AS INT) = b.x"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_empty}' b JOIN '{fixture:hb0_cast2}' a ON CAST(a.s AS INT) = b.x"}
+  },
+  {
+   "id": "join:hb0:fanout-cross-ok",
+   "fixture": "hb0_fan_p",
+   "cli": ["query", "--max-memory", "64MB", "--query", "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"}
+  },
+  {
+   "id": "join:hb0:fanout-cross-refuse",
+   "fixture": "hb0_fan_p",
+   "cli": ["query", "--max-memory", "12MB", "--query", "SELECT sum(a.id) AS c FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
   }
  ]
 }

@@ -1836,6 +1836,7 @@ fn bindSyntaxExprIn(
     var null_member = false;
     var non_null_count: usize = 0;
     var can_set = list.expr.* != .null_ and !lhs.isInt96();
+    var by_pair = false;
     if (list.expr.* != .null_ and lhs.float32() == .computed) return error.FloatArithmeticComparison;
     for (list.values, bound, is_null) |val, *bm, *nul| {
         bm.* = expr_parser.bindSyntaxIn(arena, val, file, diag, level) catch |err| return intoError(err);
@@ -1845,6 +1846,11 @@ fn bindSyntaxExprIn(
             continue;
         }
         nul.* = false;
+        // A quoted UUID or time of day is read in the other side's type, a pair at a time (`bindExprCompare`).
+        if (readsQuoted(lhs.*) or readsQuoted(bm.*)) {
+            by_pair = true;
+            continue;
+        }
         if (expr_ast.Type.promote(lhs.typeOf(), bm.typeOf()) == null)
             return expr_parser.noteCompare(diag, file, op, lhs.*, bm.*);
         if (bm.float32() == .computed) return error.FloatArithmeticComparison;
@@ -1866,7 +1872,7 @@ fn bindSyntaxExprIn(
 
     if (list.expr.* == .null_) return unknown;
 
-    if (can_set) {
+    if (can_set and !by_pair) {
         if (non_null_count == 0 and null_member) {
             const node = try arena.create(ast.ExprIn);
             node.* = .{ .expr = lhs, .negated = list.negate, .null_member = true, .probe = .empty };
@@ -1885,7 +1891,7 @@ fn bindSyntaxExprIn(
     for (list.values, bound, is_null) |val, *bm, nul| {
         if (nul) {
             try children.append(arena, unknown);
-        } else if (lhs.isInt96() or bm.isInt96() or
+        } else if (by_pair or lhs.isInt96() or bm.isInt96() or
             (lhs.* == .call and lhs.call.func == .make_date and bm.temporal() == .ts_us))
         {
             try children.append(arena, try bindExprCompare(arena, list.expr.*, op, val, file, diag, depth));
@@ -1894,6 +1900,10 @@ fn bindSyntaxExprIn(
         }
     }
     return ast.join(arena, list.negate, children.items);
+}
+
+fn readsQuoted(e: expr_ast.Expr) bool {
+    return e.isUuid() or if (e.temporal()) |t| t.isTimeOfDay() else false;
 }
 
 fn buildExprInProbe(

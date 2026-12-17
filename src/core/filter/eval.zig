@@ -2113,12 +2113,12 @@ test "an expression side reads a coded DECIMAL's exact integers row by row, from
     var p: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
     var zero: expr_ast.Expr = .{ .literal = .{ .i64 = 0 } };
     const x: ast.ExprCompare = .{ .op = .Gt, .left = &p, .right = &zero };
-    const out = try withRowExact(x, &batch, &lookup, a);
+    const out = try withRowExact(.{ .expr = x }, &batch, &lookup, a);
     const u = out.cols[0].f64.unscaled.?.i128;
     try std.testing.expectEqualSlices(i128, &.{ 300, 1, 0, 300 }, u);
     // A column with no dictionary integers is left as it is.
     const plain = [_]Batch.Column{.{ .f64 = .{ .values = &view } }};
-    const kept = try withRowExact(x, &.{ .cols = &plain, .num_rows = 4 }, &lookup, a);
+    const kept = try withRowExact(.{ .expr = x }, &.{ .cols = &plain, .num_rows = 4 }, &lookup, a);
     try std.testing.expect(kept.cols[0].f64.unscaled == null);
 }
 

@@ -15760,6 +15760,20 @@
    "oracle": {"compare": "ordered", "sql": "SELECT x0.a AS i, x1.a AS j, x2.a AS k, x3.a AS l FROM '{fixture:hb1b_crash_t}' x0 LEFT JOIN ('{fixture:hb1b_crash_t}' x1 JOIN '{fixture:hb1b_crash_t}' y ON x1.a = y.a LEFT JOIN '{fixture:hb1b_crash_t}' x2 ON y.a = x2.a AND x2.b = 0 JOIN '{fixture:hb1b_crash_t}' x3 ON x1.a = x3.a AND y.b < x2.a + 3) ON x0.a = x1.a ORDER BY i, j, k, l"}
   },
   {
+   "id": "join:left-where:empty-right-table-or",
+   "fixture": "hb1b_crash_t",
+   "cli": ["query", "--query", "SELECT count(*) AS n, sum(x.a) AS s, count(y.a) AS c FROM '{fixture:hb1b_crash_t}' x LEFT JOIN '{fixture:hb1b_crash_empty}' y ON x.a = y.a WHERE y.b = 1 OR y.a IS NULL"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, sum(x.a) AS s, count(y.a) AS c FROM '{fixture:hb1b_crash_t}' x LEFT JOIN '{fixture:hb1b_crash_empty}' y ON x.a = y.a WHERE y.b = 1 OR y.a IS NULL"}
+  },
+  {
+   "id": "join:left-where:empty-right-table-or-string",
+   "fixture": "hb1b_crash_t",
+   "cli": ["query", "--query", "SELECT x.a, y.s FROM '{fixture:hb1b_crash_t}' x LEFT JOIN '{fixture:hb1b_crash_empty}' y ON x.b = y.b WHERE y.s LIKE 'x%' OR y.s IN ('p', 'q') OR x.a < 4 ORDER BY 1"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT x.a, y.s FROM '{fixture:hb1b_crash_t}' x LEFT JOIN '{fixture:hb1b_crash_empty}' y ON x.b = y.b WHERE y.s LIKE 'x%' OR y.s IN ('p', 'q') OR x.a < 4 ORDER BY 1"}
+  },
+  {
    "id": "join:hb1b:empty-last-table-two-table-cond",
    "fixture": "hb1b_crash_t",
    "cli": ["query", "--query", "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"],

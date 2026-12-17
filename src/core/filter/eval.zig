@@ -1584,6 +1584,8 @@ pub fn applyCodeMatch(
     sel: *selection.SelectionVector,
 ) void {
     std.debug.assert(codes.len == sel.len);
+    // An empty dictionary has no value, so every row is NULL (a LEFT JOIN with an empty table, say); its codes index nothing.
+    if (match.len == 0) return sel.clearAll();
     const n = codes.len;
     var w: usize = 0;
     while (w * 64 < n) : (w += 1) {
@@ -2780,6 +2782,15 @@ test "M3 WHERE: single-column expression evaluates once per dictionary entry, ha
         try std.testing.expect(!path_registry.drain().has(.dict_filter));
         try std.testing.expectEqual(@as(usize, 2), psel.count());
     }
+}
+
+test "a predicate over an empty dictionary keeps no row" {
+    var sel = try selection.SelectionVector.init(std.testing.allocator, 70);
+    defer sel.deinit();
+    const codes: [70]u32 = @splat(0);
+    const def: [70]u32 = @splat(0);
+    applyCodeMatch(&codes, &.{}, &def, 1, &sel);
+    try std.testing.expectEqual(@as(usize, 0), sel.count());
 }
 
 test "a per-entry WHERE leaves to the row path a dictionary larger than the rows still selected" {

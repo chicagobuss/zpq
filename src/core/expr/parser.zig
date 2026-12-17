@@ -2458,7 +2458,27 @@ pub fn bindAggregate(
     boolean_only: bool,
 ) Error!agg.AggCall {
     var arg = original_arg;
+    var filter = where;
     if (boolean_only) if (arg == null or !arg.?.isBoolean()) return error.TypeMismatch;
+    // `agg(CASE WHEN c THEN x [ELSE NULL] END)` -> `agg(x) FILTER (WHERE c)` for sum/avg/min/max/count
+    // when `x` is a plain column or a non-null literal. Expressions in `x` stay inside `CASE` so false/NULL
+    // conditions keep protecting them from evaluation errors.
+    if (!state and filter == null) switch (func) {
+        .sum, .avg, .min, .max, .count => if (arg) |a| if (a == .case_ and a.case_.whens.len == 1 and a.case_.else_ == null) {
+            if (a.case_.whens[0].then) |then| switch (then.*) {
+                .col_ref => {
+                    arg = then.*;
+                    filter = a.case_.whens[0].cond;
+                },
+                .literal => |lit| if (lit != .null_) {
+                    arg = if (func == .count) null else then.*;
+                    filter = a.case_.whens[0].cond;
+                },
+                else => {},
+            };
+        },
+        else => {},
+    };
     // `make_date` over a column it takes is the identity on that column's values, each of them an INTEGER, and it
     // keeps their order. So `min`/`max` of it fold the column itself, through its encoded and statistics paths, and
     // answer as a DATE.
@@ -2494,7 +2514,7 @@ pub fn bindAggregate(
     return .{
         .func = func,
         .arg = if (shifted) |s| s.col.* else arg,
-        .where = where,
+        .where = filter,
         .alias = alias,
         .default_name = default_name,
         .result = result,

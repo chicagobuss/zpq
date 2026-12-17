@@ -1283,3 +1283,48 @@ test "the fragment lexer reads digit separators between digits only" {
     // `1__0`, `1_` and `1._5` hold a name character the number cannot take: no token.
     for ([_][]const u8{ "1__0", "1_", "1._5" }) |bad| try testing.expectError(error.BadNumber, parseExprOnly(a, bad, &file, null));
 }
+
+test "bindAggregate: single-branch CASE with plain column or literal lowers to FILTER" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try fakeFile(a, &.{ "x", "s", "ok" }, &.{ .INT64, .BYTE_ARRAY, .BOOLEAN });
+
+    // Plain column rewrites for sum, avg, min, max, count; output name/default_name preserved.
+    for ([_][]const u8{
+        "sum(CASE WHEN ok = true THEN x END)",
+        "avg(CASE WHEN ok = true THEN x ELSE NULL END)",
+        "min(CASE WHEN ok = true THEN x END)",
+        "max(CASE WHEN ok = true THEN x ELSE NULL END)",
+        "count(CASE WHEN ok = true THEN x END)",
+    }) |src| {
+        const calls = try parseAggList(a, src, &file, null);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expect(calls[0].where != null);
+        try testing.expect(calls[0].arg != null and calls[0].arg.? == .col_ref);
+        try testing.expectEqualStrings(src, calls[0].default_name.?);
+    }
+
+    // Literal rewrites (count(non-null literal) lowers to count(*) FILTER).
+    {
+        const calls = try parseAggList(a, "count(CASE WHEN ok = true THEN 1 END) AS c, sum(CASE WHEN ok = true THEN 2 END) AS s, min(CASE WHEN ok = true THEN 'a' END) AS m", &file, null);
+        try testing.expect(calls[0].where != null and calls[0].arg == null);
+        try testing.expectEqualStrings("c", calls[0].alias);
+        try testing.expect(calls[1].where != null and calls[1].arg.? == .literal and calls[1].arg.?.literal.i64 == 2);
+        try testing.expect(calls[2].where != null and calls[2].arg.? == .literal and std.mem.eql(u8, calls[2].arg.?.literal.str, "a"));
+    }
+
+    // Expression in THEN, DISTINCT, non-NULL ELSE, multi-WHEN, existing FILTER, avg_state: left untouched as CASE.
+    for ([_][]const u8{
+        "sum(CASE WHEN ok = true THEN x + 1 END) AS a",
+        "sum(CASE WHEN ok = true THEN 100 // x END) AS a",
+        "count(DISTINCT CASE WHEN ok = true THEN x END) AS a",
+        "sum(CASE WHEN ok = true THEN x ELSE 0 END) AS a",
+        "sum(CASE WHEN ok = true THEN x WHEN x > 0 THEN x END) AS a",
+        "sum(CASE WHEN ok = true THEN x END) FILTER (WHERE x > 0) AS a",
+        "avg_state(CASE WHEN ok = true THEN x END) AS a",
+    }) |src| {
+        const calls = try parseAggList(a, src, &file, null);
+        try testing.expect(calls[0].arg != null and calls[0].arg.? == .case_);
+    }
+}

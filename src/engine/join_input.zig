@@ -40,7 +40,12 @@ pub fn validateReadableColumn(elem: schema.SchemaElement, dec: ?expr_ast.Dec) !v
 }
 
 pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: *const ParquetSource };
-pub const KeyPair = struct { left_step: usize = 0, left_col: usize, right_col: usize };
+pub const KeyPair = struct {
+    left_step: usize = 0,
+    left_col: usize,
+    right_col: usize,
+    empty_fill: ?Column = null,
+};
 
 pub const StepKind = enum {
     inner,
@@ -56,11 +61,6 @@ pub const ResidualCol = struct {
 pub const ResidualSpec = struct {
     cols: []const ResidualCol,
     predicate: syntax.Predicate,
-};
-
-pub const PassMode = struct {
-    probe_matched: ?[]std.atomic.Value(u64) = null,
-    final_slice: bool = true,
 };
 
 pub const StepSpec = struct {
@@ -79,7 +79,6 @@ pub const Plan = struct {
     spill_path: ?[]const u8 = null,
     /// Hard output-byte cap enforced while emitting rows when a keyless cross join can multiply rows.
     max_output_bytes: ?u64 = null,
-    pass: PassMode = .{},
     probe_calls_out: ?*usize = null,
     threads: usize = 1,
     diag: ?*Diag = null,

@@ -230,7 +230,7 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
     const owners: sql_parser.Owners = .{ .metas = metas };
     var misused: []const u8 = "";
     const tables: zpq.core.expr.sql_join.Tables = .{ .paths = paths, .has = sql_parser.Owners.has, .same_key = join_sql.sameKey, .columns = join_sql.columnsOf, .carried = join_sql.carriedOf, .misused = &misused, .stage = q.stage, .rows = &.{}, .ctx = &owners };
-    return join_sql.plan(a, folded, report.markers, tables, "joined rows") catch |err| {
+    return join_sql.planWithMetas(a, folded, report.markers, tables, metas, "joined rows") catch |err| {
         if (err == error.JoinIntervalUse or err == error.JoinBytesUse) zpq.core.diag.Diag.setColumn(q.ctx.diag, misused);
         return err;
     };
@@ -397,7 +397,14 @@ fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) 
     @memset(step, null);
     const eligible = try a.alloc(bool, n);
     @memset(eligible, false);
-    if (!plan.inputs[0].left_join and plan.inputs[0].deps == 0) {
+    var has_left = false;
+    for (plan.inputs) |in| if (in.left_join) {
+        has_left = true;
+        break;
+    };
+    if (!has_left) {
+        @memset(eligible, true);
+    } else if (!plan.inputs[0].left_join and plan.inputs[0].deps == 0) {
         eligible[0] = true;
         var changed = true;
         while (changed) {
@@ -450,6 +457,7 @@ fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) 
                 .left_step = left_step,
                 .left_col = sideCol(sides[left.table], left),
                 .right_col = sideCol(sides[build], right),
+                .empty_fill = if (left.extra) plan.inputs[left.table].extra[left.at].empty_fill else null,
             });
         }
         const residual: ?join_input.ResidualSpec = if (plan.inputs[build].left_residual) |res| blk: {
@@ -479,7 +487,7 @@ const FoldMode = enum { none, fold, count_only };
 fn foldMode(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema.FileMetaData, diag: ?*zpq.core.diag.Diag) !FoldMode {
     const query = try source.bind_fn(source.context, a, meta, diag, .{ .trust_stats = false, .nested_output = false });
     if (query != .aggregate or !join_fold.takes(&query.aggregate)) return .none;
-    if (query.aggregate.keys == null) {
+    if (query.aggregate.keys == null and query.aggregate.filter == null) {
         for (query.aggregate.calls) |call| if (call.func != .count or call.arg != null or call.where != null) return .fold;
         return .count_only;
     }
@@ -488,11 +496,15 @@ fn foldMode(a: std.mem.Allocator, source: bound_plan.Source, meta: *const schema
 
 /// Whether a keyless cross step can multiply rows and needs a running emitted-byte bound (excluding O(1) `COUNT(*)`).
 fn crossBudgetLimit(plan: join_input.Plan, count_only: bool) bool {
-    if (count_only and plan.steps.len == 1 and plan.steps[0].keys.len == 0) return false;
+    if (count_only and plan.steps.len == 1 and plan.steps[0].keys.len == 0 and
+        plan.steps[0].kind == .inner and plan.steps[0].residual == null) return false;
     var has_cross = false;
     for (plan.steps) |st| {
         const b_rows = join_input.SideMeta.of(st.build).rows;
-        if (b_rows == 0) return false;
+        if (b_rows == 0) {
+            if (st.kind == .inner) return false;
+            continue;
+        }
         if (st.keys.len == 0 and b_rows > 1) has_cross = true;
     }
     return has_cross;
@@ -946,4 +958,142 @@ test "HB1a LEFT JOIN semantics: early outer boundary, join_keys preserved side, 
         try testing.expectEqual(@as(i128, 3), try r.run(q_using_ok));
         try testing.expectEqual(@as(i128, 3), try r.run(q_ds93));
     }
+}
+
+test "join HB1a review fixes: null-row expr keys, pure-INNER probe order, and cross product guards" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fa = try std.fmt.allocPrint(a, "{s}/ra.parquet", .{tmp.path});
+    const fb = try std.fmt.allocPrint(a, "{s}/rb.parquet", .{tmp.path});
+    const fc = try std.fmt.allocPrint(a, "{s}/rc.parquet", .{tmp.path});
+    const fe = try std.fmt.allocPrint(a, "{s}/re.parquet", .{tmp.path});
+    const writeNullKG = struct {
+        fn w(
+            alloc: std.mem.Allocator,
+            path: []const u8,
+            k_vals: []const i32,
+            k_defs: []const u32,
+            g_vals: []const i64,
+            g_defs: []const u32,
+        ) !void {
+            const consumer_mod = @import("../core/consumer.zig");
+            const agg_mod = @import("../core/expr/agg.zig");
+            const fd = try write.createFile(path);
+            defer local_fs.close(fd);
+            var sink: write.FdSink = .{ .fd = fd };
+            var cols = [_]agg_mod.OutputCol{
+                .{
+                    .name = "k",
+                    .col = .{ .i32 = .{ .values = k_vals, .def_levels = k_defs, .max_def = 1, .has_nulls = true } },
+                    .parquet_type = .INT32,
+                    .nullable = true,
+                },
+                .{
+                    .name = "g",
+                    .col = .{ .i64 = .{ .values = g_vals, .def_levels = g_defs, .max_def = 1, .has_nulls = true } },
+                    .parquet_type = .INT64,
+                    .nullable = true,
+                },
+            };
+            _ = try consumer_mod.writeAggregateRows(alloc, sink.sink(), &cols, @intCast(k_vals.len), .SNAPPY, .{}, .{});
+        }
+    }.w;
+    // a: k={1, 2, 3, NULL, 1, 4}, g={1, 2, 3, 4, 5, 6}
+    try writeNullKG(a, fa, &.{ 1, 2, 3, 0, 1, 4 }, &.{ 1, 1, 1, 0, 1, 1 }, &.{ 1, 2, 3, 4, 5, 6 }, &.{ 1, 1, 1, 1, 1, 1 });
+    // b: k={1, 1, 2, NULL, 5, 4, 4}, g={1, NULL, 0, 1, 10, 2, 1}
+    // unmatched a-rows (k=3 and k=NULL) extend b to NULL; coalesce(b.k, 0) and coalesce(b.g, 0) yield 0 -> matches c(k=0, g=21).
+    try writeNullKG(a, fb, &.{ 1, 1, 2, 0, 5, 4, 4 }, &.{ 1, 1, 1, 0, 1, 1, 1 }, &.{ 1, 0, 0, 1, 10, 2, 1 }, &.{ 1, 0, 1, 1, 1, 1, 1 });
+    // c: k={0, 1, 2, 3, NULL, 4}, g={21, 22, 23, 24, 25, 26}
+    try writeNullKG(a, fc, &.{ 0, 1, 2, 3, 0, 4 }, &.{ 1, 1, 1, 1, 0, 1 }, &.{ 21, 22, 23, 24, 25, 26 }, &.{ 1, 1, 1, 1, 1, 1 });
+    try writeNullKG(a, fe, &.{}, &.{}, &.{}, &.{});
+
+    const q_coalesce_left = try std.fmt.allocPrint(a, "SELECT count(c.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k LEFT JOIN '{s}' c ON coalesce(b.k, 0) = c.k", .{ fa, fb, fc });
+    const q_coalesce_inner = try std.fmt.allocPrint(a, "SELECT count(c.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON coalesce(b.k, 0) = c.k", .{ fa, fb, fc });
+    const q_case_left = try std.fmt.allocPrint(a, "SELECT count(c.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k LEFT JOIN '{s}' c ON CASE WHEN b.k IS NULL THEN 0 ELSE b.k END = c.k", .{ fa, fb, fc });
+    const q_x_inner = try std.fmt.allocPrint(a, "SELECT count(c.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON coalesce(b.g, 0) = c.k", .{ fa, fb, fc });
+    // Expression whose null-row probe errors (integer division by zero) stays out of keys.
+    const q_divzero_err = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON 1 // coalesce(b.k, 0) = c.k", .{ fa, fb, fc });
+
+    for ([_]?[*:0]const u8{ "ZPQ_JOIN_KEYS=0", "ZPQ_JOIN_KEYS=1" }) |setting| {
+        for ([_]usize{ 1, 8 }) |threads| {
+            var r: TestRun = .{ .max_memory = 16 << 20, .threads = threads, .setting = setting };
+            const runChecked = struct {
+                fn go(tr: *TestRun, sql: []const u8, label: []const u8) !i128 {
+                    return tr.run(sql) catch |e| {
+                        std.debug.print("{s} failed unexpectedly: {}\n", .{ label, e });
+                        return e;
+                    };
+                }
+            }.go;
+            try testing.expectEqual(@as(i128, 9), try runChecked(&r, q_coalesce_left, "q_coalesce_left"));
+            try testing.expectEqual(@as(i128, 9), try runChecked(&r, q_coalesce_inner, "q_coalesce_inner"));
+            try testing.expectEqual(@as(i128, 9), try runChecked(&r, q_case_left, "q_case_left"));
+            try testing.expectEqual(@as(i128, 9), try runChecked(&r, q_x_inner, "q_x_inner"));
+            try testing.expectError(error.DivisionByZero, r.run(q_divzero_err));
+        }
+    }
+
+    // 2. Pure-INNER largest-table probe (even CROSS / non-equality): one CROSS JOIN many fits at 1MB.
+    const f_one = try std.fmt.allocPrint(a, "{s}/one.parquet", .{tmp.path});
+    const f_many = try std.fmt.allocPrint(a, "{s}/many.parquet", .{tmp.path});
+    const f_p65 = try std.fmt.allocPrint(a, "{s}/p65.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, f_one, .{ @as([]const i32, &.{1}), @as([]const i64, &.{10}) });
+    const many_n = 65_539;
+    const mk = try a.alloc(i32, many_n);
+    const mg = try a.alloc(i64, many_n);
+    for (mk, mg, 0..) |*k, *g, i| {
+        k.* = 1;
+        g.* = @intCast(i);
+    }
+    {
+        const consumer_mod = @import("../core/consumer.zig");
+        const agg_mod = @import("../core/expr/agg.zig");
+        const fd_m = try write.createFile(f_many);
+        defer local_fs.close(fd_m);
+        var sm: write.FdSink = .{ .fd = fd_m };
+        var fm = try consumer_mod.AggregateFile.init(a, sm.sink());
+        defer fm.deinit();
+        var off: usize = 0;
+        var last_cols: [2]agg_mod.OutputCol = undefined;
+        while (off < many_n) {
+            const take = @min(@as(usize, 2048), many_n - off);
+            last_cols = .{
+                .{ .name = "k", .col = .{ .i32 = .{ .values = mk[off .. off + take] } }, .parquet_type = .INT32, .nullable = false },
+                .{ .name = "g", .col = .{ .i64 = .{ .values = mg[off .. off + take] } }, .parquet_type = .INT64, .nullable = false },
+            };
+            try fm.append(&last_cols, take, .SNAPPY, .{}, .{});
+            off += take;
+        }
+        _ = try fm.finish(&last_cols);
+    }
+    const p65_n = 65;
+    const pk = try a.alloc(i32, p65_n);
+    const pg = try a.alloc(i64, p65_n);
+    for (pk, pg, 0..) |*k, *g, i| {
+        k.* = @intCast(i % 7);
+        g.* = @intCast(i);
+    }
+    try join_fold.writeTestFile(a, f_p65, .{ @as([]const i32, pk), @as([]const i64, pg) });
+
+    var r_1mb: TestRun = .{ .max_memory = 1 << 20, .threads = 4 };
+    const q_one_many = try std.fmt.allocPrint(a, "SELECT sum(m.g) FROM '{s}' o CROSS JOIN '{s}' m", .{ f_one, f_many });
+    const got_1mb = r_1mb.run(q_one_many) catch |e| {
+        std.debug.print("q_one_many 1MB failed unexpectedly: {}\n", .{e});
+        return e;
+    };
+    try testing.expectEqual(@as(i128, @as(i128, many_n - 1) * many_n / 2), got_1mb);
+
+    // 3. Cross product guards: empty LEFT does not excuse product; non-O(1) count(*) is not exempt.
+    var r_8mb: TestRun = .{ .max_memory = 8 << 20, .threads = 4 };
+    const q_empty_left = try std.fmt.allocPrint(a, "SELECT sum(p.g) FROM '{s}' p CROSS JOIN '{s}' m LEFT JOIN '{s}' e ON p.k = e.k", .{ f_p65, f_many, fe });
+    const q_left_ineq_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' p LEFT JOIN '{s}' m ON p.g < m.g", .{ f_p65, f_many });
+    const q_where_flt_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' p CROSS JOIN '{s}' m WHERE p.g < m.g", .{ f_p65, f_many });
+    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_empty_left));
+    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_left_ineq_cnt));
+    try testing.expectError(error.ExceededMemoryBudget, r_8mb.run(q_where_flt_cnt));
 }

@@ -28,7 +28,6 @@ pub const KeyPair = join_input.KeyPair;
 pub const StepKind = join_input.StepKind;
 pub const ResidualCol = join_input.ResidualCol;
 pub const ResidualSpec = join_input.ResidualSpec;
-pub const PassMode = join_input.PassMode;
 pub const StepSpec = join_input.StepSpec;
 pub const OutCol = join_input.OutCol;
 pub const Plan = join_input.Plan;
@@ -111,12 +110,10 @@ const WorkerBuffers = struct {
     charged: core_memory.Charged,
     cascade_arenas: []std.heap.ArenaAllocator,
     cascade_inited: usize = 0,
-    res_arenas: []std.heap.ArenaAllocator,
-    res_inited: usize = 0,
+    res_arenas: []?std.heap.ArenaAllocator,
     scratches: []hash_join.ProbeScratch,
     pairs: []hash_join.Pairs,
     side_stacks: [][][]u32,
-    out_stacks: [][][]u32,
     res_tmp_idx: []u32,
     mb_slices: [][]const u32,
     key_cols_buf: [][]Column,
@@ -131,13 +128,14 @@ const WorkerBuffers = struct {
         const pairs = try a.alloc(hash_join.Pairs, k);
         for (pairs) |*p| p.* = .{ .probe = try a.alloc(u32, PAIR_BUF_CAP), .build = try a.alloc(u32, PAIR_BUF_CAP) };
         const side_stacks = try a.alloc([][]u32, k);
-        const out_stacks = try a.alloc([][]u32, k);
-        for (side_stacks, out_stacks, 0..) |*arr, *oarr, s| {
+        var need_res_tmp = false;
+        for (side_stacks, steps, 0..) |*arr, sp, s| {
             arr.* = try a.alloc([]u32, s + 2);
             for (arr.*) |*b| b.* = try a.alloc(u32, PAIR_BUF_CAP);
-            oarr.* = try a.alloc([]u32, s + 2);
-            for (oarr.*) |*b| b.* = try a.alloc(u32, PAIR_BUF_CAP);
+            if (s > 0 and sp.residual != null) need_res_tmp = true;
         }
+        const res_arenas = try a.alloc(?std.heap.ArenaAllocator, k);
+        @memset(res_arenas, null);
         const key_cols_buf = try a.alloc([]Column, k);
         for (steps, key_cols_buf) |sp, *kc| kc.* = try a.alloc(Column, sp.keys.len);
         return .{
@@ -145,31 +143,29 @@ const WorkerBuffers = struct {
             .buf_arena = ba,
             .charged = .{ .child = gpa, .budget = budget },
             .cascade_arenas = try a.alloc(std.heap.ArenaAllocator, k),
-            .res_arenas = try a.alloc(std.heap.ArenaAllocator, k),
+            .res_arenas = res_arenas,
             .scratches = scratches,
             .pairs = pairs,
             .side_stacks = side_stacks,
-            .out_stacks = out_stacks,
-            .res_tmp_idx = try a.alloc(u32, PAIR_BUF_CAP),
+            .res_tmp_idx = if (need_res_tmp) try a.alloc(u32, PAIR_BUF_CAP) else &.{},
             .mb_slices = try a.alloc([]const u32, k + 1),
             .key_cols_buf = key_cols_buf,
         };
     }
 
-    fn initCascadeArenas(self: *WorkerBuffers) void {
+    fn initCascadeArenas(self: *WorkerBuffers, steps: []const StepSpec) void {
         for (self.cascade_arenas) |*ca| {
             ca.* = std.heap.ArenaAllocator.init(self.charged.allocator());
             self.cascade_inited += 1;
         }
-        for (self.res_arenas) |*ra| {
+        for (steps, self.res_arenas) |sp, *ra| if (sp.residual != null) {
             ra.* = std.heap.ArenaAllocator.init(self.charged.allocator());
-            self.res_inited += 1;
-        }
+        };
     }
 
     fn deinit(self: *WorkerBuffers) void {
         for (self.cascade_arenas[0..self.cascade_inited]) |*ca| ca.deinit();
-        for (self.res_arenas[0..self.res_inited]) |*ra| ra.deinit();
+        for (self.res_arenas) |*slot| if (slot.*) |*ra| ra.deinit();
         for (self.scratches) |*sc| sc.deinit();
         self.buf_arena.deinit();
         self.* = undefined;
@@ -181,7 +177,7 @@ fn runWorker(ctx: *RunnerCtx, worker: usize) void {
         ctx.setError(0, e);
         return;
     };
-    wb.initCascadeArenas();
+    wb.initCascadeArenas(ctx.plan.steps);
     defer wb.deinit();
 
     const ncols = ctx.probe_meta.elems.len;
@@ -221,7 +217,7 @@ fn runJob(
     if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, desc.chunk_id);
     for (ctx.probe_meta.mem_tbl.?.cols, ctx.probe_need, probe_cols) |c, needed, *dst|
         dst.* = if (needed) try c.sliceRows(desc.mem_lo, desc.num_rows) else c;
-    try processProbeChunk(ctx, wb, desc.chunk_id, desc.mem_lo, probe_cols, desc.num_rows);
+    try processProbeChunk(ctx, wb, desc.chunk_id, probe_cols, desc.num_rows);
     if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, job);
 }
 
@@ -297,7 +293,7 @@ fn processParquetRg(
         for (ctx.probe_need, 0..) |needed, ci| {
             probe_cols[ci] = if (needed) try full_rg_cols[ci].sliceRows(lo, n) else undefined;
         }
-        try processProbeChunk(ctx, wb, chunk_id, sp.row_start + lo, probe_cols, n);
+        try processProbeChunk(ctx, wb, chunk_id, probe_cols, n);
     }
     if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, rg_idx);
 }
@@ -306,7 +302,6 @@ fn processProbeChunk(
     ctx: *RunnerCtx,
     wb: *WorkerBuffers,
     chunk_id: usize,
-    chunk_row_start: usize,
     probe_cols: []const Column,
     rows: usize,
 ) !void {
@@ -338,21 +333,9 @@ fn processProbeChunk(
             if (done) break;
         }
     } else {
-        try probeLeftOrResidual(ctx, wb, chunk_id, chunk_row_start, probe_cols, 0, &chunk0, null, rows);
+        try probeLeftOrResidual(ctx, wb, chunk_id, probe_cols, 0, &chunk0, null, rows);
     }
     try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
-}
-
-inline fn atomicBitSet(bits: []std.atomic.Value(u64), idx: usize) bool {
-    const mask = @as(u64, 1) << @as(u6, @intCast(idx & 63));
-    return (bits[idx >> 6].load(.monotonic) & mask) != 0;
-}
-
-inline fn setAtomicBit(bits: []std.atomic.Value(u64), idx: usize) void {
-    const mask = @as(u64, 1) << @as(u6, @intCast(idx & 63));
-    if ((bits[idx >> 6].load(.monotonic) & mask) == 0) {
-        _ = bits[idx >> 6].fetchOr(mask, .acq_rel);
-    }
 }
 
 fn evalResidual(
@@ -364,8 +347,8 @@ fn evalResidual(
     pairs: *const hash_join.Pairs,
     res: BoundResidual,
 ) !filter_selection.SelectionVector {
-    _ = wb.res_arenas[step_idx].reset(.retain_capacity);
-    const ra = wb.res_arenas[step_idx].allocator();
+    _ = wb.res_arenas[step_idx].?.reset(.retain_capacity);
+    const ra = wb.res_arenas[step_idx].?.allocator();
     const res_cols = try ra.alloc(Column, res.cols.len);
     for (res.cols, res_cols) |rc, *dst| {
         const src = if (rc.side == 0) probe_cols[rc.col] else ctx.build_cols[rc.side - 1][rc.col];
@@ -378,7 +361,7 @@ fn evalResidual(
         } else pairs.probe[0..pairs.len];
         const can_null = join_input.sideCanNull(ctx.plan.steps[0..step_idx], rc.side);
         dst.* = (if (can_null)
-            gatherColumnMaybeNull(ra, src, idx)
+            gatherColumnMaybeNull(ra, src, idx, null)
         else
             gatherColumn(ra, src, idx)) catch |e| {
             return if (e == error.OutOfMemory and wb.charged.refused.load(.monotonic))
@@ -396,7 +379,6 @@ fn probeLeftOrResidual(
     ctx: *RunnerCtx,
     wb: *WorkerBuffers,
     chunk_id: usize,
-    chunk_row_start: usize,
     probe_cols: []const Column,
     step_idx: usize,
     pchunk: *const hash_join.ProbeChunk,
@@ -404,11 +386,9 @@ fn probeLeftOrResidual(
     probe_len: usize,
 ) anyerror!void {
     const step = &ctx.steps[step_idx];
-    const is_left = ctx.plan.steps[step_idx].kind == .left;
-    const emit_unmatched = is_left and (step_idx > 0 or ctx.plan.pass.final_slice);
-    const pm = if (step_idx == 0) ctx.plan.pass.probe_matched else null;
+    const emit_unmatched = ctx.plan.steps[step_idx].kind == .left;
     const res_opt = ctx.residuals[step_idx];
-    const out_rows = wb.out_stacks[step_idx];
+    const out_rows = wb.side_stacks[step_idx];
     var out_len: usize = 0;
 
     var cursor: hash_join.Cursor = .{};
@@ -459,17 +439,13 @@ fn probeLeftOrResidual(
                 if (p != cur_p) {
                     if (cur_p != std.math.maxInt(usize)) {
                         if (!cur_matched and emit_unmatched) {
-                            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + cur_p)) {
-                                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
-                            }
+                            try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
                         }
                         emitted_up_to = cur_p + 1;
                     }
                     if (emit_unmatched) {
                         for (emitted_up_to..p) |u| {
-                            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + u)) {
-                                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
-                            }
+                            try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
                         }
                     }
                     emitted_up_to = p;
@@ -479,7 +455,6 @@ fn probeLeftOrResidual(
                 const survived = if (sel_opt) |sel| sel.isActive(k) else true;
                 if (survived) {
                     cur_matched = true;
-                    if (pm) |bits| setAtomicBit(bits, chunk_row_start + p);
                     try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, p, pairs.build[k]);
                 }
             }
@@ -489,17 +464,13 @@ fn probeLeftOrResidual(
 
     if (cur_p != std.math.maxInt(usize)) {
         if (!cur_matched and emit_unmatched) {
-            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + cur_p)) {
-                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
-            }
+            try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
         }
         emitted_up_to = cur_p + 1;
     }
     if (emit_unmatched) {
         for (emitted_up_to..probe_len) |u| {
-            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + u)) {
-                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
-            }
+            try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
         }
     }
     if (out_len > 0) {
@@ -542,7 +513,7 @@ fn cascadeOrEmit(
         const src = if (kp.left_step == 0) probe_cols[kp.left_col] else ctx.steps[kp.left_step - 1].cols[kp.left_col];
         const can_null = join_input.sideCanNull(ctx.plan.steps[0..step_idx], kp.left_step);
         kcols[ki] = (if (can_null)
-            gatherColumnMaybeNull(ca, src, prev_rows[kp.left_step][0..prev_len])
+            gatherColumnMaybeNull(ca, src, prev_rows[kp.left_step][0..prev_len], kp.empty_fill)
         else
             gatherColumn(ca, src, prev_rows[kp.left_step][0..prev_len])) catch |e| {
             return if (e == error.OutOfMemory and wb.charged.refused.load(.monotonic))
@@ -578,33 +549,81 @@ fn cascadeOrEmit(
             if (done) break;
         }
     } else {
-        try probeLeftOrResidual(ctx, wb, chunk_id, 0, probe_cols, step_idx, &pchunk, prev_rows, prev_len);
+        try probeLeftOrResidual(ctx, wb, chunk_id, probe_cols, step_idx, &pchunk, prev_rows, prev_len);
     }
 }
 
-fn gatherColumnMaybeNull(a: std.mem.Allocator, src: Column, idx: []const u32) !Column {
+fn emptyFillScalar(comptime T: type, fill: Column) !T {
+    if (T == bool) {
+        return switch (fill) {
+            .boolean => |fc| if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0],
+            .i32 => |fc| (if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]) != 0,
+            .i64 => |fc| (if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]) != 0,
+            else => error.BadColumn,
+        };
+    }
+    if (T == []const u8) {
+        return switch (fill) {
+            .string => |fc| if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0],
+            else => error.BadColumn,
+        };
+    }
+    if (T == f32 or T == f64) {
+        return switch (fill) {
+            .f32 => |fc| @floatCast(if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]),
+            .f64 => |fc| @floatCast(if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]),
+            .i32 => |fc| @floatFromInt(if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]),
+            .i64 => |fc| @floatFromInt(if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]),
+            .i128 => |fc| @floatFromInt(if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0]),
+            else => error.BadColumn,
+        };
+    }
+    const v: i128 = switch (fill) {
+        .i32 => |fc| if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0],
+        .i64 => |fc| if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0],
+        .i128 => |fc| if (fc.codesOnly()) fc.dict[fc.codes.?[0]] else fc.values[0],
+        else => return error.BadColumn,
+    };
+    return std.math.cast(T, v) orelse error.BadColumn;
+}
+
+fn gatherColumnMaybeNull(a: std.mem.Allocator, src: Column, idx: []const u32, empty_fill: ?Column) !Column {
     const n = idx.len;
     const src_ni = src.nullInfo();
-    var any = false;
-    const defs = try a.alloc(u32, n);
-    if (src_ni.def_levels) |dl| {
+    const out_defs: ?[]u32 = if (empty_fill != null) blk: {
+        const dl = src_ni.def_levels orelse break :blk null;
+        var any = false;
+        const defs = try a.alloc(u32, n);
         for (idx, defs) |r, *d| {
-            const v: u32 = if (r == hash_join.EMPTY) 0 else @intFromBool(dl[r] >= src_ni.max_def);
+            const v: u32 = if (r == hash_join.EMPTY) 1 else @intFromBool(dl[r] >= src_ni.max_def);
             if (v == 0) any = true;
             d.* = v;
         }
-    } else {
-        for (idx, defs) |r, *d| {
-            const v: u32 = @intFromBool(r != hash_join.EMPTY);
-            if (v == 0) any = true;
-            d.* = v;
+        break :blk if (any) defs else null;
+    } else blk: {
+        var any = false;
+        const defs = try a.alloc(u32, n);
+        if (src_ni.def_levels) |dl| {
+            for (idx, defs) |r, *d| {
+                const v: u32 = if (r == hash_join.EMPTY) 0 else @intFromBool(dl[r] >= src_ni.max_def);
+                if (v == 0) any = true;
+                d.* = v;
+            }
+        } else {
+            for (idx, defs) |r, *d| {
+                const v: u32 = @intFromBool(r != hash_join.EMPTY);
+                if (v == 0) any = true;
+                d.* = v;
+            }
         }
-    }
-    const out_defs: ?[]u32 = if (any) defs else null;
+        break :blk if (any) defs else null;
+    };
     switch (src) {
         inline else => |c, tag| {
             const T = @typeInfo(@TypeOf(c.values)).pointer.child;
-            const empty_val: T = switch (T) {
+            const empty_val: T = if (empty_fill) |fill|
+                try emptyFillScalar(T, fill)
+            else switch (T) {
                 bool => false,
                 []const u8 => &.{},
                 else => 0,
@@ -2011,135 +2030,6 @@ test "join_stage LEFT refill across PAIR_BUF_CAP with forced orientation and res
             }, .{ .ptr = &cons_state, .consume = CntCons.consume, .finish_chunk = CntCons.finish });
             try t.expectEqual(@as(usize, 2), cnt_calls);
             try t.expectEqual(@as(usize, if (c.where_drop_val != null) 0 else 1), cons_state.kept);
-        }
-    }
-}
-
-test "join_stage PassMode atomic probe bits survive 63/65 row-group boundary across slices" {
-    const t = std.testing;
-    const gpa = t.allocator;
-    var tmp = test_scratch.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const p_path = try std.fmt.allocPrint(gpa, "{s}/probe_63_65.parquet", .{tmp.path});
-    defer gpa.free(p_path);
-    const b1_path = try std.fmt.allocPrint(gpa, "{s}/build_s1.parquet", .{tmp.path});
-    defer gpa.free(b1_path);
-    const b2_path = try std.fmt.allocPrint(gpa, "{s}/build_s2.parquet", .{tmp.path});
-    defer gpa.free(b2_path);
-
-    {
-        var arena_s = std.heap.ArenaAllocator.init(gpa);
-        defer arena_s.deinit();
-        const a = arena_s.allocator();
-        const pk0 = try a.alloc(i32, 63);
-        const pv0 = try a.alloc(i64, 63);
-        for (0..63) |i| {
-            pk0[i] = @intCast(i);
-            pv0[i] = @intCast(i);
-        }
-        const pk1 = try a.alloc(i32, 65);
-        const pv1 = try a.alloc(i64, 65);
-        for (0..65) |i| {
-            pk1[i] = @intCast(63 + i);
-            pv1[i] = @intCast(63 + i);
-        }
-        var p0_cols = [_]expr_agg.OutputCol{
-            .{ .name = "pk", .col = .{ .i32 = .{ .values = pk0 } }, .parquet_type = .INT32, .nullable = false },
-            .{ .name = "pv", .col = .{ .i64 = .{ .values = pv0 } }, .parquet_type = .INT64, .nullable = false },
-        };
-        var p1_cols = [_]expr_agg.OutputCol{
-            .{ .name = "pk", .col = .{ .i32 = .{ .values = pk1 } }, .parquet_type = .INT32, .nullable = false },
-            .{ .name = "pv", .col = .{ .i64 = .{ .values = pv1 } }, .parquet_type = .INT64, .nullable = false },
-        };
-        const fd_p = try engine_write.createFile(p_path);
-        defer local_fs.close(fd_p);
-        var sp: engine_write.FdSink = .{ .fd = fd_p };
-        var fp = try consumer.AggregateFile.init(a, sp.sink());
-        defer fp.deinit();
-        try fp.append(&p0_cols, 63, .UNCOMPRESSED, .{}, .{});
-        try fp.append(&p1_cols, 65, .UNCOMPRESSED, .{}, .{});
-        _ = try fp.finish(&p1_cols);
-
-        const b1k = [_]i32{ 62, 63 };
-        const b1v = [_]i64{ 620, 630 };
-        var b1_cols = [_]expr_agg.OutputCol{
-            .{ .name = "bk", .col = .{ .i32 = .{ .values = &b1k } }, .parquet_type = .INT32, .nullable = false },
-            .{ .name = "bv", .col = .{ .i64 = .{ .values = &b1v } }, .parquet_type = .INT64, .nullable = false },
-        };
-        const fd_b1 = try engine_write.createFile(b1_path);
-        defer local_fs.close(fd_b1);
-        var sb1: engine_write.FdSink = .{ .fd = fd_b1 };
-        var fb1 = try consumer.AggregateFile.init(a, sb1.sink());
-        defer fb1.deinit();
-        try fb1.append(&b1_cols, 2, .UNCOMPRESSED, .{}, .{});
-        _ = try fb1.finish(&b1_cols);
-
-        const b2k = [_]i32{ 0, 127 };
-        const b2v = [_]i64{ 10, 1270 };
-        var b2_cols = [_]expr_agg.OutputCol{
-            .{ .name = "bk", .col = .{ .i32 = .{ .values = &b2k } }, .parquet_type = .INT32, .nullable = false },
-            .{ .name = "bv", .col = .{ .i64 = .{ .values = &b2v } }, .parquet_type = .INT64, .nullable = false },
-        };
-        const fd_b2 = try engine_write.createFile(b2_path);
-        defer local_fs.close(fd_b2);
-        var sb2: engine_write.FdSink = .{ .fd = fd_b2 };
-        var fb2 = try consumer.AggregateFile.init(a, sb2.sink());
-        defer fb2.deinit();
-        try fb2.append(&b2_cols, 2, .UNCOMPRESSED, .{}, .{});
-        _ = try fb2.finish(&b2_cols);
-    }
-
-    var probe_file = try ParquetSource.open(gpa, &.{p_path});
-    defer probe_file.deinit();
-    var build1 = try ParquetSource.open(gpa, &.{b1_path});
-    defer build1.deinit();
-    var build2 = try ParquetSource.open(gpa, &.{b2_path});
-    defer build2.deinit();
-
-    for ([_]usize{ 1, 16 }) |threads| {
-        var bits = [_]std.atomic.Value(u64){ .init(0), .init(0) };
-
-        var b1: core_memory.SharedBudget = .{ .limit = 16 << 20 };
-        const r1 = try run(gpa, t.io, &b1, .{
-            .probe = .{ .parquet = &probe_file },
-            .steps = &.{.{ .build = .{ .parquet = &build1 }, .kind = .left, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
-            .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
-            .pass = .{ .probe_matched = &bits, .final_slice = false },
-            .threads = threads,
-        });
-        defer r1.deinit(gpa);
-        try t.expectEqual(@as(usize, 2), r1.mem.rows);
-        try t.expectEqual(@as(i64, 62), r1.mem.cols[0].i64.values[0]);
-        try t.expectEqual(@as(i64, 63), r1.mem.cols[0].i64.values[1]);
-        try t.expectEqual(@as(u64, (@as(u64, 1) << 62) | (@as(u64, 1) << 63)), bits[0].load(.monotonic));
-        try t.expectEqual(@as(u64, 0), bits[1].load(.monotonic));
-
-        var b2: core_memory.SharedBudget = .{ .limit = 16 << 20 };
-        const r2 = try run(gpa, t.io, &b2, .{
-            .probe = .{ .parquet = &probe_file },
-            .steps = &.{.{ .build = .{ .parquet = &build2 }, .kind = .left, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
-            .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
-            .pass = .{ .probe_matched = &bits, .final_slice = true },
-            .threads = threads,
-        });
-        defer r2.deinit(gpa);
-        // 128 probe rows minus {62, 63} matched in slice 1 = 126 rows; {0, 127} matched, rest NULL.
-        try t.expectEqual(@as(usize, 126), r2.mem.rows);
-        for (r2.mem.cols[0].i64.values) |pv| {
-            try t.expect(pv != 62 and pv != 63);
-        }
-        const bv2 = r2.mem.cols[1].i64;
-        for (r2.mem.cols[0].i64.values, 0..) |pv, idx| {
-            if (pv == 0) {
-                try t.expect(bv2.def_levels.?[idx] >= bv2.max_def);
-                try t.expectEqual(@as(i64, 10), bv2.values[idx]);
-            } else if (pv == 127) {
-                try t.expect(bv2.def_levels.?[idx] >= bv2.max_def);
-                try t.expectEqual(@as(i64, 1270), bv2.values[idx]);
-            } else {
-                try t.expect(bv2.def_levels.?[idx] < bv2.max_def);
-            }
         }
     }
 }

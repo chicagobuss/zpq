@@ -5,12 +5,17 @@ const std = @import("std");
 const c = @import("liteparser_c");
 const join = @import("sql_join.zig");
 const sql_parser = @import("sql_parser.zig");
+const expr_parser = @import("parser.zig");
+const expr_eval = @import("eval.zig");
 const syntax = @import("syntax.zig");
 const literals = @import("sql_literals.zig");
 const sql_columns = @import("sql_columns.zig");
 const sql_names = @import("sql_names.zig");
 const schema = @import("../schema.zig");
+const metadata = @import("../parquet/metadata.zig");
+const schema_tree = @import("../parquet/schema_tree.zig");
 const decimal = @import("../parquet/decimal.zig");
+const filter_eval = @import("../filter/eval.zig");
 const hash_join = @import("../join/hash_join.zig");
 const span = join.span;
 
@@ -36,6 +41,8 @@ pub const ExtraCol = struct {
     expr_sql: []const u8,
     alias: []const u8,
     display: []const u8 = "",
+    /// Value this expression evaluates to when all columns of its table are NULL (null = SQL NULL).
+    empty_fill: ?filter_eval.Batch.Column = null,
 };
 
 /// A column: its table, and its place among that table's `Input.columns` (or `Input.extra` when `extra`).
@@ -104,9 +111,18 @@ const Columns = struct {
         return .{ .table = table, .at = try join.addName(self.a, &self.of[table], name) };
     }
 
-    fn addExpr(self: *Columns, table: usize, expr_sql: []const u8, display: []const u8) !Ref {
-        for (self.extra[table].items, 0..) |ex, i| {
-            if (std.mem.eql(u8, ex.expr_sql, expr_sql)) return .{ .table = table, .at = i, .extra = true };
+    fn addExpr(
+        self: *Columns,
+        table: usize,
+        expr_sql: []const u8,
+        display: []const u8,
+        empty_fill: ?filter_eval.Batch.Column,
+    ) !Ref {
+        for (self.extra[table].items, 0..) |*ex, i| {
+            if (std.mem.eql(u8, ex.expr_sql, expr_sql)) {
+                if (ex.empty_fill == null and empty_fill != null) ex.empty_fill = empty_fill;
+                return .{ .table = table, .at = i, .extra = true };
+            }
         }
         var name: std.ArrayList(u8) = .empty;
         try name.print(self.a, "__zpq_k{d}", .{self.extra[table].items.len});
@@ -119,7 +135,12 @@ const Columns = struct {
             if (!used) break;
         }
         const at = self.extra[table].items.len;
-        try self.extra[table].append(self.a, .{ .expr_sql = expr_sql, .alias = name.items, .display = display });
+        try self.extra[table].append(self.a, .{
+            .expr_sql = expr_sql,
+            .alias = name.items,
+            .display = display,
+            .empty_fill = empty_fill,
+        });
         return .{ .table = table, .at = at, .extra = true };
     }
 
@@ -154,6 +175,17 @@ const Columns = struct {
 
 /// `sql` is the folded text, `rows_table` the name the reader's FROM gives the joined rows. The plan's text is `a`'s.
 pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, t: join.Tables, rows_table: []const u8) !Plan {
+    return planWithMetas(a, sql, markers, t, null, rows_table);
+}
+
+pub fn planWithMetas(
+    a: std.mem.Allocator,
+    sql: [:0]const u8,
+    markers: literals.Markers,
+    t: join.Tables,
+    metas: ?[]const *const schema.FileMetaData,
+    rows_table: []const u8,
+) !Plan {
     const p = try join.parse(sql);
     defer p.deinit();
     try join.refuseNested(p.root);
@@ -272,13 +304,17 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         for (ns_deferred.items) |node| {
             if (try exprKeyEquality(a, sides, node)) |eq| if (eq.lt == r or eq.rt == r) {
                 if (ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
-                    const other = if (eq.lt == r) eq.rt else eq.lt;
-                    deps[r] |= @as(u64, 1) << @intCast(other);
-                    const l_ref = try exprOperand(a, p, &cols, eq.lt, eq.l_node);
-                    const r_ref = try exprOperand(a, p, &cols, eq.rt, eq.r_node);
-                    try edges.append(a, .{ .left = l_ref, .right = r_ref, .is_left = true });
-                    ufUnite(parent, eq.lt, eq.rt);
-                    continue;
+                    const l_fill = try probeExprKey(a, p, sides, metas, markers, null_supplied, eq.lt, eq.l_node);
+                    const r_fill = try probeExprKey(a, p, sides, metas, markers, null_supplied, eq.rt, eq.r_node);
+                    if (l_fill != .err and r_fill != .err) {
+                        const other = if (eq.lt == r) eq.rt else eq.lt;
+                        deps[r] |= @as(u64, 1) << @intCast(other);
+                        const l_ref = try exprOperandWithFill(a, p, &cols, eq.lt, eq.l_node, l_fill.fill());
+                        const r_ref = try exprOperandWithFill(a, p, &cols, eq.rt, eq.r_node, r_fill.fill());
+                        try edges.append(a, .{ .left = l_ref, .right = r_ref, .is_left = true });
+                        ufUnite(parent, eq.lt, eq.rt);
+                        continue;
+                    }
                 }
             };
             try ns_res.append(a, node);
@@ -293,11 +329,15 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     }
     for (deferred.items) |node| {
         if (try exprKeyEquality(a, sides, node)) |eq| if (!left_join[@max(eq.lt, eq.rt)] and ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
-            const l_ref = try exprOperand(a, p, &cols, eq.lt, eq.l_node);
-            const r_ref = try exprOperand(a, p, &cols, eq.rt, eq.r_node);
-            try edges.append(a, .{ .left = l_ref, .right = r_ref });
-            ufUnite(parent, eq.lt, eq.rt);
-            continue;
+            const l_fill = try probeExprKey(a, p, sides, metas, markers, null_supplied, eq.lt, eq.l_node);
+            const r_fill = try probeExprKey(a, p, sides, metas, markers, null_supplied, eq.rt, eq.r_node);
+            if (l_fill != .err and r_fill != .err) {
+                const l_ref = try exprOperandWithFill(a, p, &cols, eq.lt, eq.l_node, l_fill.fill());
+                const r_ref = try exprOperandWithFill(a, p, &cols, eq.rt, eq.r_node, r_fill.fill());
+                try edges.append(a, .{ .left = l_ref, .right = r_ref });
+                ufUnite(parent, eq.lt, eq.rt);
+                continue;
+            }
         };
         try across.append(a, node);
     }
@@ -648,12 +688,125 @@ fn exprKeyEquality(a: std.mem.Allocator, sides: join.Sides, node: *c.LpNode) !?E
     return .{ .lt = @ctz(l_reads), .rt = @ctz(r_reads), .l_node = l, .r_node = r };
 }
 
-fn exprOperand(a: std.mem.Allocator, p: join.Parsed, cols: *Columns, table: usize, node: *c.LpNode) !Ref {
+const NullRowResult = union(enum) {
+    is_null,
+    value: filter_eval.Batch.Column,
+    err,
+
+    fn fill(self: NullRowResult) ?filter_eval.Batch.Column {
+        return switch (self) {
+            .value => |col| col,
+            .is_null, .err => null,
+        };
+    }
+};
+
+fn probeExprKey(
+    a: std.mem.Allocator,
+    p: join.Parsed,
+    sides: join.Sides,
+    metas: ?[]const *const schema.FileMetaData,
+    markers: literals.Markers,
+    null_supplied: []const bool,
+    table: usize,
+    node: *c.LpNode,
+) !NullRowResult {
+    if (node.kind == c.LP_EXPR_COLUMN_REF or !null_supplied[table]) return .is_null;
+    const ms = metas orelse return .err;
+    return evalNullRow(a, p, node, sides.t.paths[table], ms[table], markers);
+}
+
+/// Evaluates an expression-key operand once on a synthetic 1-row all-NULL row of `meta` without mutating `node`.
+fn evalNullRow(
+    a: std.mem.Allocator,
+    p: join.Parsed,
+    node: *c.LpNode,
+    path: []const u8,
+    meta: *const schema.FileMetaData,
+    markers: literals.Markers,
+) !NullRowResult {
+    const refs = try join.columnRefs(node, a);
+    const saved = try a.alloc(@TypeOf(refs[0].u.column_ref.table), refs.len);
+    for (refs, saved) |ref, *s| {
+        s.* = ref.u.column_ref.table;
+        ref.u.column_ref.table = null;
+    }
+    defer for (refs, saved) |ref, s| {
+        ref.u.column_ref.table = s;
+    };
+
+    const expr_sql = try join.toSql(a, p, node);
+    const piece_sql = try std.fmt.allocPrint(a, "SELECT ({s}) AS \"__zpq_null_probe\" FROM '{s}'", .{ expr_sql, path });
+    const prev_diag = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
+    defer sql_parser.diagnostic_fn = prev_diag;
+
+    const parsed = sql_parser.parsePiece(a, piece_sql, markers) catch return .err;
+    defer parsed.deinit(a);
+    const syn = parsed.syntax orelse return .err;
+    const sel_items = syn.select orelse return .err;
+    if (sel_items.len != 1) return .err;
+    const bound_expr = expr_parser.bindSyntax(a, sel_items[0].expr, meta, null) catch return .err;
+
+    const tree = schema_tree.SchemaTree.build(a, meta.schema.items) catch return .err;
+    const ncols = tree.leaves.len;
+    const cols = try a.alloc(filter_eval.Batch.Column, ncols);
+    const lookup = try a.alloc(?usize, ncols);
+    const def0 = &[_]u32{0};
+    const b0 = &[_]bool{false};
+    const i32_0 = &[_]i32{0};
+    const i64_0 = &[_]i64{0};
+    const i128_0 = &[_]i128{0};
+    const f32_0 = &[_]f32{0};
+    const f64_0 = &[_]f64{0};
+    const str_0 = &[_][]const u8{""};
+    for (tree.leaves, 0..) |leaf, i| {
+        lookup[i] = i;
+        const elem = metadata.leafSchemaElement(meta, i) orelse return .err;
+        const max_rep: u32 = if (leaf.max_rep > 0) 1 else 0;
+        if (decimal.kindFromSchema(&elem) != null) {
+            cols[i] = .{ .i128 = .{ .values = i128_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } };
+        } else switch (elem.type orelse return .err) {
+            .BOOLEAN => cols[i] = .{ .boolean = .{ .values = b0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+            .INT32 => cols[i] = .{ .i32 = .{ .values = i32_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+            .INT64, .INT96 => cols[i] = .{ .i64 = .{ .values = i64_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+            .FLOAT => cols[i] = .{ .f32 = .{ .values = f32_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+            .DOUBLE => cols[i] = .{ .f64 = .{ .values = f64_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+            .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => cols[i] = .{ .string = .{ .values = str_0, .def_levels = def0, .max_def = 1, .max_rep = max_rep, .has_nulls = true } },
+        }
+    }
+    const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = 1 };
+    const res = expr_eval.evalGroupKeyExpr(a, &batch, lookup, bound_expr) catch return .err;
+    const ni = res.nullInfo();
+    if (ni.def_levels) |dl| if (dl[0] < ni.max_def) return .is_null;
+    if (res == .string) {
+        var copy = res.string;
+        const vals = try a.alloc([]const u8, 1);
+        vals[0] = try a.dupe(u8, res.string.values[0]);
+        copy.values = vals;
+        copy.def_levels = null;
+        copy.max_def = 0;
+        copy.has_nulls = false;
+        copy.codes = null;
+        copy.dict = &.{};
+        return .{ .value = .{ .string = copy } };
+    }
+    return .{ .value = res };
+}
+
+fn exprOperandWithFill(
+    a: std.mem.Allocator,
+    p: join.Parsed,
+    cols: *Columns,
+    table: usize,
+    node: *c.LpNode,
+    empty_fill: ?filter_eval.Batch.Column,
+) !Ref {
     if (node.kind == c.LP_EXPR_COLUMN_REF) return cols.add(table, node);
     const display = try join.toSql(a, p, node);
     for (try join.columnRefs(node, a)) |ref| ref.u.column_ref.table = null;
     const expr_sql = try join.toSql(a, p, node);
-    return cols.addExpr(table, expr_sql, display);
+    return cols.addExpr(table, expr_sql, display, empty_fill);
 }
 
 fn buildResidual(

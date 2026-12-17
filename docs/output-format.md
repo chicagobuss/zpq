@@ -102,11 +102,12 @@ no rows: nothing in NDJSON, and `[]` in JSON.
 ## Join order
 
 Without `ORDER BY`, a join's rows (and first-seen `GROUP BY` groups over a join) follow a deterministic stream order that
-is identical at every `-j` and `--max-memory`: the largest staged table in table 0's `INNER`-only component (after single-table
-filters; ties broken by earlier `FROM` position) is read in input order as the probe, matching build rows for each probe row
-follow build input order, and an unmatched `LEFT` probe row emits in its probe position with `NULL`s on the null-supplying side.
-Because table sizes decide which table in that component probes, a `LEFT` or `INNER` join's row order can differ from the order
-of its written left table; add `ORDER BY` when SQL output order matters.
+is identical at every `-j` and `--max-memory`: for `INNER` plans (no `LEFT`), the largest filtered table overall (ties broken
+by earlier `FROM` position) is read in input order as the probe; when a `LEFT` join is present, the largest filtered table in
+table 0's `INNER`-only component probes, matching build rows for each probe row follow build input order, and an unmatched
+`LEFT` probe row emits in its probe position with `NULL`s on the null-supplying side. Because table sizes decide which
+table probes, a `LEFT` or `INNER` join's row order can differ from the order of its written left table; add `ORDER BY` when
+SQL output order matters.
 
 ```
 $ zpq query tiny.parquet --group-by group --aggregate 'count(*) AS n, avg(value) AS mean'

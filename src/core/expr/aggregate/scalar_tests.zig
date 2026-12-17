@@ -1500,7 +1500,7 @@ test "shared integer duplicate counts decline levels-only and short value lanes 
                 .def_levels = &defs,
                 .max_def = 1,
                 .has_nulls = true,
-                .levels_only_rows = if (len == 0) n else 0,
+                .levels_only_rows = if (len == 0) n else null,
             } }
         else
             .{ .i64 = .{
@@ -1508,7 +1508,7 @@ test "shared integer duplicate counts decline levels-only and short value lanes 
                 .def_levels = &defs,
                 .max_def = 1,
                 .has_nulls = true,
-                .levels_only_rows = if (len == 0) n else 0,
+                .levels_only_rows = if (len == 0) n else null,
             } };
         const arg: expr_ast.Expr = .{ .col_ref = .{
             .col_idx = 0,

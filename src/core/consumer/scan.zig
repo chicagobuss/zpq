@@ -362,7 +362,7 @@ fn sliceColumn(col: filter_eval.Batch.Column, lo: usize, n: usize) filter_eval.B
                 .i64 => |v| if (v.len >= lo + n) .{ .i64 = v[lo..][0..n] } else u,
                 .i128 => |v| if (v.len >= lo + n) .{ .i128 = v[lo..][0..n] } else u,
             };
-            if (o.levels_only_rows != 0) o.levels_only_rows = n;
+            if (o.levels_only_rows != null) o.levels_only_rows = n;
             break :blk @unionInit(filter_eval.Batch.Column, @tagName(tag), o);
         },
     };

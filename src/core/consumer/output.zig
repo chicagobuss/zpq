@@ -1236,7 +1236,7 @@ pub fn gatherRows(
 ) !?filter_eval.Batch.Column {
     switch (col) {
         inline else => |c, tag| {
-            if (c.max_rep > 0 or c.levels_only_rows != 0 or c.hist != null) return null;
+            if (c.max_rep > 0 or c.levels_only_rows != null or c.hist != null) return null;
             const T = @typeInfo(@TypeOf(c.values)).pointer.child;
             var out = c;
             // A length-only string column has no value slices. Compacting the empty buffer would read past it.

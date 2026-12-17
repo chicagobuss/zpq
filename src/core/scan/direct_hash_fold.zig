@@ -1567,7 +1567,7 @@ fn validateBatchCol(view: *const eval.Batch, lookup: []const ?usize, col_idx: us
             if (c.hist != null or c.max_rep != 0) return error.BadColumn;
             if (c.def_levels) |levels| if (levels.len != view.num_rows) return error.BadColumn;
             if (!need_val) return col;
-            if (c.levels_only_rows != 0) return error.BadColumn;
+            if (c.levels_only_rows != null) return error.BadColumn;
             if (c.codes) |codes| {
                 if (codes.len != view.num_rows) return error.BadColumn;
             } else if (c.values.len < view.num_rows) return error.BadColumn;

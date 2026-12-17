@@ -179,7 +179,7 @@ const BitmapSink = struct {
             .i64 => |c| c,
             else => return error.BitmapDomainDeclined,
         };
-        if (col.levels_only_rows != 0) return error.BitmapDomainDeclined;
+        if (col.levels_only_rows != null) return error.BitmapDomainDeclined;
         if (col.max_rep != 0 or col.rowCount() < source.batch.num_rows) return error.BadColumn;
         if (col.def_levels) |dl| if (dl.len < source.batch.num_rows) return error.BadColumn;
         for (0..source.batch.num_rows) |row| {

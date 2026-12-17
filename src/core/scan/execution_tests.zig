@@ -1438,6 +1438,165 @@ test "a file with no row groups aggregates to the empty answer" {
     }
 }
 
+test "empty row group count and min/count over FLOAT, DOUBLE, and DECIMAL agree across worker counts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const streaming = @import("../writer/streaming.zig");
+
+    const empty_cols = [_]expr_agg.OutputCol{
+        .{ .name = "i", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &.{}, .max_def = 1 } } },
+        .{ .name = "fl", .parquet_type = .FLOAT, .nullable = true, .col = .{ .f32 = .{ .values = &.{}, .max_def = 1 } } },
+        .{ .name = "d", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &.{}, .max_def = 1 } } },
+        .{
+            .name = "dec4",
+            .parquet_type = .INT32,
+            .nullable = true,
+            .dec = .{ .precision = 4, .scale = 2 },
+            .col = .{ .i128 = .{ .values = &.{}, .max_def = 1 } },
+        },
+        .{
+            .name = "dec10",
+            .parquet_type = .INT64,
+            .nullable = true,
+            .dec = .{ .precision = 10, .scale = 2 },
+            .col = .{ .i128 = .{ .values = &.{}, .max_def = 1 } },
+        },
+        .{
+            .name = "dec30",
+            .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+            .nullable = true,
+            .dec = .{ .precision = 30, .scale = 6 },
+            .col = .{ .i128 = .{ .values = &.{}, .max_def = 1 } },
+        },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .logical_type = .STRING, .col = .{ .string = .{ .values = &.{}, .max_def = 1 } } },
+    };
+
+    var empty_sink: streaming.MemorySink = .{ .arena = a };
+    _ = try consumer.writeAggregateRows(a, empty_sink.sink(), &empty_cols, 0, .SNAPPY, .{}, .{});
+    const empty_inputs = [_]Input{.{ .name = "empty_one_rg.parquet", .bytes = empty_sink.buffer.items }};
+
+    // File with one empty row group followed by one non-empty row group (4 rows, 1 NULL per value column).
+    const full_i = [_]i64{ 1, 1, 2, 2 };
+    const full_fl = [_]f32{ 3.5, 1.5, 0.0, 2.5 };
+    const full_d = [_]f64{ 3.5, 1.5, 0.0, 2.5 };
+    const full_dec4 = [_]i128{ 350, 150, 0, 250 };
+    const full_dec10 = [_]i128{ 350, 150, 0, 250 };
+    const full_dec30 = [_]i128{ 3_500_000, 1_500_000, 0, 2_500_000 };
+    const full_s = [_][]const u8{ "c", "a", "", "b" };
+    const full_def = [_]u32{ 1, 1, 0, 1 };
+    const full_cols = [_]expr_agg.OutputCol{
+        .{ .name = "i", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &full_i, .max_def = 1 } } },
+        .{ .name = "fl", .parquet_type = .FLOAT, .nullable = true, .col = .{ .f32 = .{ .values = &full_fl, .def_levels = &full_def, .max_def = 1, .has_nulls = true } } },
+        .{ .name = "d", .parquet_type = .DOUBLE, .nullable = true, .col = .{ .f64 = .{ .values = &full_d, .def_levels = &full_def, .max_def = 1, .has_nulls = true } } },
+        .{
+            .name = "dec4",
+            .parquet_type = .INT32,
+            .nullable = true,
+            .dec = .{ .precision = 4, .scale = 2 },
+            .col = .{ .i128 = .{ .values = &full_dec4, .def_levels = &full_def, .max_def = 1, .has_nulls = true } },
+        },
+        .{
+            .name = "dec10",
+            .parquet_type = .INT64,
+            .nullable = true,
+            .dec = .{ .precision = 10, .scale = 2 },
+            .col = .{ .i128 = .{ .values = &full_dec10, .def_levels = &full_def, .max_def = 1, .has_nulls = true } },
+        },
+        .{
+            .name = "dec30",
+            .parquet_type = .FIXED_LEN_BYTE_ARRAY,
+            .nullable = true,
+            .dec = .{ .precision = 30, .scale = 6 },
+            .col = .{ .i128 = .{ .values = &full_dec30, .def_levels = &full_def, .max_def = 1, .has_nulls = true } },
+        },
+        .{ .name = "s", .parquet_type = .BYTE_ARRAY, .nullable = true, .logical_type = .STRING, .col = .{ .string = .{ .values = &full_s, .def_levels = &full_def, .max_def = 1, .has_nulls = true } } },
+    };
+    var mixed_sink: streaming.MemorySink = .{ .arena = a };
+    var mixed_file = try consumer.AggregateFile.init(a, mixed_sink.sink());
+    defer mixed_file.deinit();
+    try mixed_file.append(&empty_cols, 0, .SNAPPY, .{}, .{});
+    try mixed_file.append(&full_cols, full_i.len, .SNAPPY, .{}, .{});
+    _ = try mixed_file.finish(&full_cols);
+    const mixed_meta = try metadata.open(a, mixed_sink.buffer.items);
+    try testing.expectEqual(@as(usize, 2), mixed_meta.row_groups.items.len);
+    try testing.expectEqual(@as(i64, 0), mixed_meta.row_groups.items[0].num_rows);
+    try testing.expectEqual(@as(i64, 4), mixed_meta.row_groups.items[1].num_rows);
+    const mixed_inputs = [_]Input{.{ .name = "empty_plus_full.parquet", .bytes = mixed_sink.buffer.items }};
+
+    for ([_][]const u8{ "i", "fl", "d", "dec4", "dec10", "dec30", "s" }) |col| {
+        const min_and_count = try std.fmt.allocPrint(a, "min({s}) AS x, count({s}) AS n", .{ col, col });
+        const count_only = try std.fmt.allocPrint(a, "count({s}) AS n", .{col});
+        const count_filtered = try std.fmt.allocPrint(a, "count({s}) FILTER (WHERE i > 0) AS n", .{col});
+        for ([_]usize{ 1, 2, 4 }) |parallelism| {
+            const r1 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &empty_inputs,
+                .aggregate = min_and_count,
+                .parallelism = parallelism,
+            });
+            defer freeResult(r1);
+            try testing.expect(r1.output.aggs[0].value == .null_val);
+            try testing.expectEqual(@as(i128, 0), r1.output.aggs[1].value.i);
+
+            const r2 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &empty_inputs,
+                .aggregate = count_only,
+                .parallelism = parallelism,
+            });
+            defer freeResult(r2);
+            try testing.expectEqual(@as(i128, 0), r2.output.aggs[0].value.i);
+
+            const r3 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &empty_inputs,
+                .aggregate = count_filtered,
+                .parallelism = parallelism,
+            });
+            defer freeResult(r3);
+            try testing.expectEqual(@as(i128, 0), r3.output.aggs[0].value.i);
+
+            const rg_empty = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &empty_inputs,
+                .aggregate = count_only,
+                .group_by = "i",
+                .parallelism = parallelism,
+            });
+            defer freeResult(rg_empty);
+            try testing.expectEqual(@as(usize, 0), rg_empty.output.group_rows.?.len);
+
+            // Empty RG + full RG: scan_all avoids metadata shortcut so the empty RG decodes levels-only.
+            const want_count: i128 = if (std.mem.eql(u8, col, "i")) 4 else 3;
+            const m1 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &mixed_inputs,
+                .aggregate = min_and_count,
+                .parallelism = parallelism,
+                .scan_all = true,
+            });
+            defer freeResult(m1);
+            try testing.expect(m1.output.aggs[0].value != .null_val);
+            try testing.expectEqual(want_count, m1.output.aggs[1].value.i);
+
+            const m2 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &mixed_inputs,
+                .aggregate = count_only,
+                .parallelism = parallelism,
+                .scan_all = true,
+            });
+            defer freeResult(m2);
+            try testing.expectEqual(want_count, m2.output.aggs[0].value.i);
+
+            const m3 = try runMultiAggregate(testing.allocator, a, .{
+                .inputs = &mixed_inputs,
+                .aggregate = count_only,
+                .group_by = "i",
+                .parallelism = parallelism,
+                .scan_all = true,
+            });
+            defer freeResult(m3);
+            try testing.expectEqual(@as(usize, 2), m3.output.group_rows.?.len);
+        }
+    }
+}
+
 test "full match: per-row-group decisions on a real footer" {
     // Unsigned columns prune in unsigned order but are never proven fully matching.
     const bytes = (try loadFullMatchFixture()) orelse return error.SkipZigTest;

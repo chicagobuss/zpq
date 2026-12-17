@@ -380,9 +380,9 @@ pub fn ColumnT(comptime T: type) type {
         /// is only handed to consumers that read codes (see `consumer.scanRGForAgg`), or materialized first.
         codes: ?[]const u32 = null,
         dict: []const T = &.{},
-        /// Nonzero when only the levels were decoded (no values, no codes) for this many rows.
+        /// Non-null when only the levels were decoded (no values, no codes) for this many rows (including 0).
         /// With `hist` set, the column was folded straight into a histogram over `dict` (no levels either).
-        levels_only_rows: usize = 0,
+        levels_only_rows: ?usize = null,
         hist: ?[]const u64 = null,
         /// With `hist`, for a GROUP BY key: each dictionary entry's first row, `maxInt(u32)` for an entry no row holds.
         hist_first: ?[]const u32 = null,
@@ -397,7 +397,7 @@ pub fn ColumnT(comptime T: type) type {
         byte_lengths: ?[]const u32 = null,
 
         pub fn rowCount(self: @This()) usize {
-            if (self.levels_only_rows != 0) return self.levels_only_rows;
+            if (self.levels_only_rows) |n| return n;
             if (self.codes) |c| return c.len;
             if (self.values.len != 0) return self.values.len;
             if (self.byte_lengths) |b| return b.len;
@@ -454,7 +454,7 @@ pub const Batch = struct {
                     // A string whose bytes were not copied carries only its lengths.
                     const lengths_only = c.values.len == 0 and c.byte_lengths != null;
                     if (c.values.len != 0 or
-                        (!lengths_only and c.codes == null and c.levels_only_rows == 0 and c.hist == null))
+                        (!lengths_only and c.codes == null and c.levels_only_rows == null and c.hist == null))
                         o.values = try rowWindow(@TypeOf(c.values[0]), c.values, lo, n);
                     if (c.byte_lengths) |bl| o.byte_lengths = try rowWindow(u32, bl, lo, n);
                     if (c.def_levels) |dl| o.def_levels = try rowWindow(u32, dl, lo, n);
@@ -466,7 +466,7 @@ pub const Batch = struct {
                             try rowWindow(@TypeOf(v[0]), v, lo, n),
                         ),
                     };
-                    if (o.levels_only_rows != 0) o.levels_only_rows = n;
+                    if (o.levels_only_rows != null) o.levels_only_rows = n;
                     break :blk @unionInit(Column, @tagName(tag), o);
                 },
             };
@@ -494,7 +494,7 @@ pub const Batch = struct {
         /// IS NULL / IS NOT NULL, which never touch values.
         pub fn levelsOnly(self: Column) bool {
             return switch (self) {
-                inline else => |c| c.levels_only_rows != 0 and c.hist == null,
+                inline else => |c| c.levels_only_rows != null and c.hist == null,
             };
         }
 
@@ -1068,7 +1068,7 @@ fn compareStrings(x: ast.ExprCompare, batch: *const Batch, sel: *selection.Selec
     const rv = r.string;
     if (lv.max_rep > 0 or rv.max_rep > 0) return false;
     for ([_]@TypeOf(lv){ lv, rv }) |c| {
-        if (c.levels_only_rows != 0 or c.hist != null) return false;
+        if (c.levels_only_rows != null or c.hist != null) return false;
         if (c.codes == null and c.values.len < sel.len) return false;
     }
     if ((x.op == .Eq or x.op == .NotEq) and lv.codes != null and rv.codes != null and

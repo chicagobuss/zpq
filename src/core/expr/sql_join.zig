@@ -690,8 +690,12 @@ pub fn create(a: std.mem.Allocator, kind: c_uint) !*c.LpNode {
 /// and otherwise read only by its own conjuncts, is a SEMI join of that other table, `x.m IN (SELECT l.k FROM l WHERE
 /// ...)`. Rewrites `sel.where` in place (the other conjuncts and the IN) and returns the position in `s.tables` of the
 /// table it took out, or null when no table reduces. `keep`, the probe-to-be, never reduces.
-fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts: []*c.LpNode, s: Sides, root: *c.LpNode, keep: usize, lowered: []const Lowered, mark: []const u8) Error!?usize {
+fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts: []*c.LpNode, s: Sides, root: *c.LpNode, keep: usize, lowered: []const Lowered, mark: []const u8, null_set: u64) Error!?usize {
     var outside: u64 = 0;
+    var null_live: u64 = 0;
+    for (s.tables, 0..) |ti, i| if (null_set & (@as(u64, 1) << @intCast(ti)) != 0) {
+        null_live |= @as(u64, 1) << @intCast(i);
+    };
     for (try columnRefs(root, a)) |ref| if (try s.at(ref)) |i| {
         outside |= @as(u64, 1) << @intCast(i);
     };
@@ -701,13 +705,17 @@ fn reduce(a: std.mem.Allocator, sel: anytype, tables_in: []*c.LpNode, conjuncts:
     };
     for (s.tables, 0..) |ti, l| {
         const bit = @as(u64, 1) << @intCast(l);
-        if (outside & bit != 0 or l == keep) continue;
+        if ((outside | null_live) & bit != 0 or l == keep) continue;
         var key: ?usize = null;
         var ok = true;
         var own: std.ArrayList(*c.LpNode) = .empty;
         for (conjuncts, 0..) |n, ci| {
             const set = try s.reads(n, a);
             if (set & bit == 0) continue;
+            if (set & null_live != 0) {
+                ok = false;
+                break;
+            }
             if (set == bit) {
                 try own.append(a, n);
                 continue;
@@ -1079,6 +1087,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     var list: std.ArrayList(*c.LpNode) = .empty;
     var nulls: std.ArrayList(NullSide) = .empty;
     try flattenFrom(from, &list, &conjuncts, &nulls, a);
+    const inner_on_len = conjuncts.items.len;
     try flatten(sel.where, &conjuncts, a);
     if (list.items.len > limits.default.join_tables) return error.JoinTooManyTables;
     if (list.items.len != t.paths.len) return error.UnsupportedJoin;
@@ -1088,22 +1097,23 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     var live: std.ArrayList(usize) = .empty;
     for (0..list.items.len) |i| try live.append(a, i);
     var reduced_written: usize = 0;
+    var null_set: u64 = 0;
+    for (nulls.items) |ns| null_set |= @as(u64, 1) << @intCast(ns.table);
     // An OR whose every branch holds one key equality joins by it (`hoistOrs`): the WHERE then holds the equality,
     // each table's own conditions the branches imply, and the rest of the OR as a condition across tables.
-    {
+    if (null_set == 0) {
         const all: Sides = .{ .t = t, .tables = live.items, .aliases = aliases };
         if (try hoistOrs(a, p, all, conjuncts.items)) |rewritten| {
             conjuncts = rewritten;
             sel.where = try andOf(a, conjuncts.items);
         }
     }
-    // A LEFT JOIN's null-supplying table is read by its ON alone: a WHERE or INNER ON condition on it would need its
-    // NULL rows, and one joining it to a third table would stack a join on the join. Having no conjunct, it never reduces.
-    var null_set: u64 = 0;
-    for (nulls.items) |ns| null_set |= @as(u64, 1) << @intCast(ns.table);
+    // INNER ON conditions and EXISTS on a LEFT JOIN's null-supplying table stay refused (and RIGHT JOIN keeps today's
+    // refusal); top-level WHERE conjuncts on LEFT build columns stay on the probe as post-lookup residuals.
     if (null_set != 0) {
         const all: Sides = .{ .t = t, .tables = live.items, .aliases = aliases };
-        for (conjuncts.items) |node| if ((try all.reads(node, a)) & null_set != 0) return error.LeftJoinWhere;
+        const refused_conjuncts = if (isBoundedRightJoin(from)) conjuncts.items else conjuncts.items[0..inner_on_len];
+        for (refused_conjuncts) |node| if ((try all.reads(node, a)) & null_set != 0) return error.LeftJoinWhere;
         for (lowered) |x| if (try all.at(x.fks[0])) |i| {
             if (null_set & (@as(u64, 1) << @intCast(i)) != 0) return error.LeftJoinWhere;
         };
@@ -1116,7 +1126,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     while (live.items.len > 2) {
         const sides: Sides = .{ .t = t, .tables = live.items, .aliases = aliases };
         const keep = std.mem.indexOfScalar(usize, live.items, center).?;
-        const out = try reduce(a, sel, list.items, conjuncts.items, sides, p.root, keep, lowered, t.reduced_mark) orelse break;
+        const out = try reduce(a, sel, list.items, conjuncts.items, sides, p.root, keep, lowered, t.reduced_mark, null_set) orelse break;
         _ = live.orderedRemove(out);
         reduced_written += 1;
         conjuncts.clearRetainingCapacity();
@@ -1182,12 +1192,13 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
         try keys_more[dn].append(a, try columnOf(a, if (dn == eq.l) eq.l_ref else eq.x_ref));
         u.* = true;
     }
-    // A condition across tables (a cycle of the tree, or a build column against the probe's) stays the probe's: it
-    // narrows after the lookups, over the columns they publish (`filter_ast.Residual`).
+    // A condition across tables (a cycle of the tree, or a build column against the probe's) or reading a LEFT JOIN's
+    // null-supplying table stays on the probe: it narrows after the lookups, over the columns they publish (`Residual`).
     var residuals: std.ArrayList(*c.LpNode) = .empty;
     for (conjuncts.items, used) |node, u| {
         if (u) continue;
-        if (@popCount(try sides.reads(node, a)) > 1) {
+        const reads = try sides.reads(node, a);
+        if (@popCount(reads) > 1 or (reads & null_live) != 0) {
             try residuals.append(a, node);
             try wheres[probe].append(a, node);
             continue;
@@ -2197,4 +2208,37 @@ test "simplifyLeftJoins flips null-rejecting LEFT JOINs and chains while preserv
     const second = (try Cols.run(a, "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k LEFT JOIN 'c.parquet' c ON a.k2 = c.k2 WHERE c.cval > 0")) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, second, "LEFT JOIN 'b.parquet'") != null);
     try std.testing.expect(std.mem.indexOf(u8, second, "INNER JOIN 'c.parquet'") != null);
+}
+
+test "LEFT JOIN WHERE on build columns stays on the probe as a post-lookup residual" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            const of = [_][]const []const u8{ &.{ "fk", "fk2", "amt" }, &.{ "pk", "v" }, &.{ "pk2", "w" } };
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+    };
+    const t2: Tables = .{ .paths = &.{ "f.parquet", "d.parquet" }, .has = Cols.has, .rows = &.{ 1000, 100 }, .ctx = undefined };
+    const p1 = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd.parquet' d ON f.fk = d.pk WHERE d.v IS NULL OR f.amt > 5", t2);
+    try std.testing.expectEqual(Kind.left, p1.kind);
+    try std.testing.expectEqual(@as(?[]const u8, null), p1.build_where);
+    try std.testing.expectEqual(@as(usize, 1), p1.build_columns.len);
+    try std.testing.expectEqualStrings("v", p1.build_columns[0]);
+    try std.testing.expect(std.mem.indexOf(u8, p1.probe_sql, "v IS NULL") != null);
+
+    // Two LEFT JOINs with OR across both build columns (DS 78 outer shape).
+    const t3: Tables = .{ .paths = &.{ "f.parquet", "d1.parquet", "d2.parquet" }, .has = Cols.has, .rows = &.{ 1000, 100, 50 }, .ctx = undefined };
+    const p2 = try plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd1.parquet' d1 ON f.fk = d1.pk LEFT JOIN 'd2.parquet' d2 ON f.fk2 = d2.pk2 WHERE coalesce(d1.v, 0) > 0 OR coalesce(d2.w, 0) > 0", t3);
+    try std.testing.expectEqual(Kind.left, p2.kind);
+    try std.testing.expectEqual(@as(usize, 1), p2.dims.len);
+    try std.testing.expect(p2.dims[0].left);
+    try std.testing.expectEqual(@as(?[]const u8, null), p2.build_where);
+    try std.testing.expectEqual(@as(?[]const u8, null), p2.dims[0].where);
+    try std.testing.expect(std.mem.indexOf(u8, p2.probe_sql, "coalesce") != null);
+
+    // INNER ON referencing a LEFT JOIN table stays refused as LeftJoinWhere.
+    try std.testing.expectError(error.LeftJoinWhere, plan(a, "SELECT count(*) AS n FROM 'f.parquet' f LEFT JOIN 'd1.parquet' d1 ON f.fk = d1.pk JOIN 'd2.parquet' d2 ON d2.pk2 = d1.v", t3));
 }

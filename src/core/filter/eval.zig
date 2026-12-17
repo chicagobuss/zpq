@@ -909,7 +909,7 @@ fn withRowExact(x: ast.ExprCompare, batch: *const Batch, column_lookup: []const 
                     const T = @TypeOf(c.values[0]);
                     const values = try arena.alloc(T, codes.len);
                     for (values, codes, 0..) |*v, k, r| {
-                        const absent = rowIsNull(c.def_levels, c.max_def, r);
+                        const absent = k >= c.dict.len or rowIsNull(c.def_levels, c.max_def, r);
                         v.* = if (absent) std.mem.zeroes(T) else c.dict[k];
                     }
                     out.values = values;
@@ -989,6 +989,7 @@ fn evalDictExprCompare(x: ast.ExprCompare, batch: *const Batch, sel: *selection.
 
 /// `evalExprCompare` for any two sides, a row at a time at DuckDB's common type: the answer every fast path must give.
 fn evalExprCompareRows(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!void {
+    if (sel.count() == 0) return;
     const exact = try withRowExact(x, batch, column_lookup, arena);
     const wanted = exact.restrictedTo(sel);
     const l = try expr_eval.evalGroupKeyExpr(arena, &wanted, column_lookup, x.left.*);

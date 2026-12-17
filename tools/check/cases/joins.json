@@ -7112,7 +7112,7 @@
    }
   },
   {
-   "id": "join:left:where-non-rejecting",
+   "id": "join:left-where:non-rejecting-or",
    "fixture": "fact",
    "cli": [
     "query",
@@ -7130,6 +7130,27 @@
    "oracle": {
     "compare": "ordered",
     "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE d.grp IS NULL OR f.q = 1"
+   }
+  },
+  {
+   "id": "join:left-where:two-left-coalesce-or",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE COALESCE(d.w, 0) > 100 OR COALESCE(z.w, 0) > 0"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 16
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n, sum(f.amt) AS s FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk LEFT JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk WHERE COALESCE(d.w, 0) > 100 OR COALESCE(z.w, 0) > 0"
    }
   },
   {

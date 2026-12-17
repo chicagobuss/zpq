@@ -2183,6 +2183,26 @@ fn charRange(text: []const u8, n: usize, lo: i128, hi: i128) []const u8 {
     return text[charOffset(text, @intCast(first - 1))..charOffset(text, @intCast(last))];
 }
 
+/// Characters `skip..skip+take` (0-based) without scanning past the slice; matches `charCount` + `charRange`.
+fn charRangeFromStart(text: []const u8, skip: usize, take: usize) []const u8 {
+    if (take == 0 or skip >= text.len) return "";
+    const end = skip +| take;
+    const end_lim = @min(text.len, end);
+    var non_ascii: u8 = 0;
+    for (text[0..end_lim]) |b| non_ascii |= b;
+    if (non_ascii < 0x80 and (end_lim == text.len or text[end_lim] & 0xC0 != 0x80)) return text[skip..end_lim];
+    var seen: usize = 0;
+    var start_byte: ?usize = null;
+    for (text, 0..) |b, i| {
+        if (b & 0xC0 != 0x80) {
+            if (seen == skip) start_byte = if (skip == 0) 0 else i;
+            if (seen == end) return text[start_byte.?..i];
+            seen += 1;
+        }
+    }
+    return if (start_byte) |sb| text[sb..] else "";
+}
+
 /// A mapped text: a slice of the input, or `bytes[start..end]` of the buffer results are built in (an offset, as the
 /// buffer moves while it grows).
 const Mapped = union(enum) { text: []const u8, built: [2]usize };
@@ -2296,8 +2316,16 @@ fn applyStringFn(arena: std.mem.Allocator, bytes: *std.ArrayList(u8), scratch: *
     }.at;
     switch (c.func) {
         .substring => {
-            const n: i128 = @intCast(charCount(text));
             const start = int(c, 1);
+            if (c.args.len == 3 and start > 0) {
+                const len = int(c, 2);
+                if (len >= 0) {
+                    const skip = std.math.cast(usize, start - 1) orelse return .{ .text = "" };
+                    const take: usize = @intCast(@min(len, @as(i128, @intCast(text.len))));
+                    return .{ .text = charRangeFromStart(text, skip, take) };
+                }
+            }
+            const n: i128 = @intCast(charCount(text));
             const pos: i128 = if (start > 0) start else if (start < 0) n + start + 1 else 0;
             var lo = pos;
             var hi = n;
@@ -4566,6 +4594,44 @@ test "substring takes characters as DuckDB does: negative starts from the end, a
     };
     try expectString("", .substring, "", &.{ intArg(1), intArg(3) });
     try expectString("日本", .substring, "日本語", &.{ intArg(1), intArg(2) });
+}
+
+test "substring positive start and length matches charRange on ASCII, multi-byte, invalid UTF-8 and NULL" {
+    const samples = [_][]const u8{
+        "",
+        "abcdef",
+        "héllo wörld",
+        "日本語😀a",
+        "\x80\x80",
+        "\x80abc",
+        "a\x80b",
+        "a\x80",
+        "\xC3a\xFF\x80\x81z",
+        "ab\xC3\xA9c",
+    };
+    const starts = [_]i64{ 1, 2, 3, 5, 12, std.math.maxInt(i64) };
+    const lens = [_]i64{ 0, 1, 2, 4, 20, std.math.maxInt(i64) };
+    for (samples) |s| {
+        const n = charCount(s);
+        for (starts) |st| for (lens) |ln| {
+            const want = charRange(s, n, st, @as(i128, st) + @as(i128, ln) - 1);
+            try expectString(want, .substring, s, &.{ intArg(st), intArg(ln) });
+        };
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var vals = [_][]const u8{ "hello", "ignored" };
+    var defs = [_]u32{ 1, 0 };
+    const col: Batch.Column = .{ .string = .{ .values = &vals, .def_levels = &defs, .max_def = 1, .has_nulls = true } };
+    var cols = [_]Batch.Column{col};
+    const batch: Batch = .{ .cols = &cols, .num_rows = 2 };
+    const cr: ast.ColRef = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str, .nullable = true };
+    var args = [_]ast.Expr{ .{ .col_ref = cr }, intArg(1), intArg(3) };
+    const ptrs = [_]*ast.Expr{ &args[0], &args[1], &args[2] };
+    const expr: ast.Expr = .{ .call = .{ .func = .substring, .args = &ptrs, .result_type = .str, .depth = 1 } };
+    const out = try evalGroupKeyExpr(arena.allocator(), &batch, &.{0}, expr);
+    try std.testing.expectEqualStrings("hel", out.string.values[0]);
+    try std.testing.expect(rowIsNull(out, 1));
 }
 
 test "upper and lower map code points as DuckDB does, and leave what it leaves" {

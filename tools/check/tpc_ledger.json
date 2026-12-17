@@ -240,9 +240,9 @@
       "n": 21,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio",
+      "j16": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio",
+      "mem": "refused:subqueries are not supported yet zpq query: [NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditio"
     },
     {
       "suite": "h",
@@ -447,10 +447,11 @@
       "n": 16,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "order": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",
@@ -1540,10 +1541,11 @@
       "n": 94,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "order": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",

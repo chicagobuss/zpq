@@ -520,6 +520,13 @@ fn makeResCol(arena: *c.arena_t, expr: *c.LpNode, alias_z: [:0]const u8) !*c.LpN
     return rc;
 }
 
+fn makeAgg1(arena: *c.arena_t, name: [:0]const u8, arg: *c.LpNode) !*c.LpNode {
+    const fn_node = try allocNode(arena, c.LP_EXPR_FUNCTION);
+    fn_node.u.function.name = @constCast(name.ptr);
+    c.lp_list_push(arena, &fn_node.u.function.args, try cloneNode(arena, arg));
+    return fn_node;
+}
+
 const CorrPair = struct { inner_col: *c.LpNode, outer_col: *c.LpNode, inner_idx: usize, outer_idx: usize };
 
 fn sameColRef(a: *c.LpNode, b: *c.LpNode) bool {
@@ -530,17 +537,20 @@ fn sameColRef(a: *c.LpNode, b: *c.LpNode) bool {
     return std.ascii.eqlIgnoreCase(ta, tb);
 }
 
-fn splitInnerWhere(s: Scope, where_opt: ?*c.LpNode, inner_tables: []const TableRef) !struct { inner_only: []*c.LpNode, pairs: []CorrPair } {
+fn splitInnerWhere(s: Scope, where_opt: ?*c.LpNode, inner_tables: []const TableRef, allow_neq: bool) !struct { inner_only: []*c.LpNode, pairs: []CorrPair, neq: ?CorrPair } {
     var terms: std.ArrayList(*c.LpNode) = .empty;
     try sql_join.flatten(where_opt, &terms, s.sc);
     var inner_only: std.ArrayList(*c.LpNode) = .empty;
     var pairs: std.ArrayList(CorrPair) = .empty;
+    var neq: ?CorrPair = null;
     for (terms.items) |term| {
         if (!(try exprHasOuterRef(s, term, inner_tables))) {
             try inner_only.append(s.sc, term);
             continue;
         }
-        if (term.kind != c.LP_EXPR_BINARY_OP or term.u.binary.op != c.LP_OP_EQ) return error.CorrelatedSubqueryNotSupported;
+        if (term.kind != c.LP_EXPR_BINARY_OP) return error.CorrelatedSubqueryNotSupported;
+        const op = term.u.binary.op;
+        if (op != c.LP_OP_EQ and !(allow_neq and op == c.LP_OP_NE)) return error.CorrelatedSubqueryNotSupported;
         const l: *c.LpNode = term.u.binary.left orelse return error.CorrelatedSubqueryNotSupported;
         const r: *c.LpNode = term.u.binary.right orelse return error.CorrelatedSubqueryNotSupported;
         if (l.kind != c.LP_EXPR_COLUMN_REF or r.kind != c.LP_EXPR_COLUMN_REF) return error.CorrelatedSubqueryNotSupported;
@@ -558,13 +568,20 @@ fn splitInnerWhere(s: Scope, where_opt: ?*c.LpNode, inner_tables: []const TableR
             else => return error.CorrelatedSubqueryNotSupported,
         };
         if (s.outer[pair.outer_idx].null_supplied) return error.CorrelatedSubqueryNotSupported;
-        const dup = for (pairs.items) |prev| {
-            if (prev.outer_idx == pair.outer_idx and sameColRef(prev.inner_col, pair.inner_col) and sameColRef(prev.outer_col, pair.outer_col)) break true;
-        } else false;
-        if (!dup) try pairs.append(s.sc, pair);
+        if (op == c.LP_OP_EQ) {
+            const dup = for (pairs.items) |prev| {
+                if (prev.outer_idx == pair.outer_idx and sameColRef(prev.inner_col, pair.inner_col) and sameColRef(prev.outer_col, pair.outer_col)) break true;
+            } else false;
+            if (!dup) try pairs.append(s.sc, pair);
+        } else if (neq) |prev| {
+            if (prev.outer_idx != pair.outer_idx or !sameColRef(prev.inner_col, pair.inner_col) or !sameColRef(prev.outer_col, pair.outer_col))
+                return error.CorrelatedSubqueryNotSupported;
+        } else {
+            neq = pair;
+        }
     }
     if (pairs.items.len == 0) return error.CorrelatedSubqueryNotSupported;
-    return .{ .inner_only = inner_only.items, .pairs = pairs.items };
+    return .{ .inner_only = inner_only.items, .pairs = pairs.items, .neq = neq };
 }
 
 fn ensureOuterTableAlias(
@@ -694,7 +711,7 @@ fn tryCorrelatedScalarSubquery(
     }
     if (try joinOnHasOuterRef(s, sub.from, inner_tables.items)) return error.CorrelatedSubqueryNotSupported;
 
-    const split = try splitInnerWhere(s, sub.where, inner_tables.items);
+    const split = try splitInnerWhere(s, sub.where, inner_tables.items, false);
 
     var inner_where: std.ArrayList(*c.LpNode) = .empty;
     try inner_where.appendSlice(sc, split.inner_only);
@@ -1063,7 +1080,7 @@ fn lowerCorrInToExists(s: Scope, arena: *c.arena_t, cn: *c.LpNode, sql: []const 
 
     if (try exprHasOuterRef(s, y, inner_tables.items)) return false;
     if (try joinOnHasOuterRef(s, sub.from, inner_tables.items)) return false;
-    _ = splitInnerWhere(s, sub.where, inner_tables.items) catch |e| switch (e) {
+    _ = splitInnerWhere(s, sub.where, inner_tables.items, false) catch |e| switch (e) {
         error.CorrelatedSubqueryNotSupported => return false,
         else => return e,
     };
@@ -1177,13 +1194,19 @@ fn trySemiAntiSubquery(
             sub.order_by.count == 0 and sub.limit == null and sub.window_defs.count == 0 and sub.with == null and
             sub.distinct == 0 and !selectHasAgg(sub) and !(try scanSubqueries(null, sub.where, null, true)))
         {
-            if ((try qualifyBareOuterRefs(s, parsed.arena, sub.where, inner_tables.items, outer_tables, &used, sql, root)) or
-                changed_to_exists)
-            {
-                const outer_sql = try restoreMarkers(sc, try sql_join.toSql(sc, parsed, root), markers);
-                return try q.dupe(u8, outer_sql);
+            const neq_probe = if (!is_not_ex)
+                splitInnerWhere(s, sub.where, inner_tables.items, true) catch null
+            else
+                null;
+            if (neq_probe == null or neq_probe.?.neq == null) {
+                if ((try qualifyBareOuterRefs(s, parsed.arena, sub.where, inner_tables.items, outer_tables, &used, sql, root)) or
+                    changed_to_exists)
+                {
+                    const outer_sql = try restoreMarkers(sc, try sql_join.toSql(sc, parsed, root), markers);
+                    return try q.dupe(u8, outer_sql);
+                }
+                continue;
             }
-            continue;
         }
 
         if (sub.order_by.count != 0 or sub.limit != null or sub.window_defs.count != 0 or sub.with != null)
@@ -1200,10 +1223,12 @@ fn trySemiAntiSubquery(
         if ((try exprHasOuterRef(s, sub.having, inner_tables.items)) or
             (try joinOnHasOuterRef(s, sub_from, inner_tables.items))) return error.ExistsSubquery;
 
-        const split = splitInnerWhere(s, sub.where, inner_tables.items) catch |e| switch (e) {
+        const allow_neq = !is_not_ex and sub.group_by.count == 0 and sub.having == null and !selectHasAgg(sub);
+        const split = splitInnerWhere(s, sub.where, inner_tables.items, allow_neq) catch |e| switch (e) {
             error.CorrelatedSubqueryNotSupported => return error.ExistsSubquery,
             else => return e,
         };
+        if (split.neq != null and hasBareStarSelect(&root.u)) return error.ExistsSubquery;
         const oi = split.pairs[0].outer_idx;
         for (split.pairs[1..]) |p| if (p.outer_idx != oi) return error.ExistsSubquery;
 
@@ -1222,6 +1247,18 @@ fn trySemiAntiSubquery(
             nn.u.binary.right = try allocNode(parsed.arena, c.LP_EXPR_LITERAL_NULL);
             try s_where.append(sc, nn);
         }
+        if (split.neq) |nq| {
+            const seen = for (split.pairs) |p| {
+                if (sameColRef(p.inner_col, nq.inner_col)) break true;
+            } else false;
+            if (!seen) {
+                const nn = try allocNode(parsed.arena, c.LP_EXPR_BINARY_OP);
+                nn.u.binary.op = c.LP_OP_ISNOT;
+                nn.u.binary.left = try cloneNode(parsed.arena, nq.inner_col);
+                nn.u.binary.right = try allocNode(parsed.arena, c.LP_EXPR_LITERAL_NULL);
+                try s_where.append(sc, nn);
+            }
+        }
         staged.u.select.where = try sql_join.andOf(sc, s_where.items);
 
         var eqs: std.ArrayList(*c.LpNode) = .empty;
@@ -1235,6 +1272,55 @@ fn trySemiAntiSubquery(
             eq.u.binary.right.*.u.column_ref.table = o_alias_z.ptr;
             try eqs.append(sc, eq);
         }
+        if (split.neq) |nq| {
+            const lo_z = try sc.dupeSentinel(u8, try pickFreshName(sc, sql, outer_tables, inner_tables.items, &used, "__zpq_ex_lo", null), 0);
+            const hi_z = try sc.dupeSentinel(u8, try pickFreshName(sc, sql, outer_tables, inner_tables.items, &used, "__zpq_ex_hi", null), 0);
+            c.lp_list_push(parsed.arena, &staged.u.select.result_columns, try makeResCol(parsed.arena, try makeAgg1(parsed.arena, "min", nq.inner_col), lo_z));
+            c.lp_list_push(parsed.arena, &staged.u.select.result_columns, try makeResCol(parsed.arena, try makeAgg1(parsed.arena, "max", nq.inner_col), hi_z));
+            for (split.pairs) |p| {
+                c.lp_list_push(parsed.arena, &staged.u.select.group_by, try cloneNode(parsed.arena, p.inner_col));
+            }
+            const stage_sql = try restoreMarkers(sc, try sql_join.toSql(sc, parsed, staged), markers);
+
+            const nq_o_z = if (nq.outer_idx == oi)
+                o_alias_z
+            else
+                try sc.dupeSentinel(u8, try ensureOuterTableAlias(s, sql, &outer_tables[nq.outer_idx], inner_tables.items, &used, root), 0);
+            const ox_z = try sc.dupeSentinel(u8, stripQuotes(span(nq.outer_col.u.column_ref.column)), 0);
+
+            const ne_lo = try allocNode(parsed.arena, c.LP_EXPR_BINARY_OP);
+            ne_lo.u.binary.op = c.LP_OP_NE;
+            ne_lo.u.binary.left = try makeColRef(parsed.arena, ex_alias_z, lo_z);
+            ne_lo.u.binary.right = try makeColRef(parsed.arena, nq_o_z, ox_z);
+
+            const ne_hi = try allocNode(parsed.arena, c.LP_EXPR_BINARY_OP);
+            ne_hi.u.binary.op = c.LP_OP_NE;
+            ne_hi.u.binary.left = try makeColRef(parsed.arena, ex_alias_z, hi_z);
+            ne_hi.u.binary.right = try makeColRef(parsed.arena, nq_o_z, ox_z);
+
+            ex.* = std.mem.zeroes(c.LpNode);
+            ex.kind = c.LP_EXPR_BINARY_OP;
+            ex.u.binary.op = c.LP_OP_OR;
+            ex.u.binary.left = ne_lo;
+            ex.u.binary.right = ne_hi;
+
+            const staged_from = try allocNode(parsed.arena, c.LP_FROM_TABLE);
+            staged_from.u.from_table.name = ex_alias_z.ptr;
+            const jc = try allocNode(parsed.arena, c.LP_JOIN_CLAUSE);
+            jc.u.join.join_type = c.LP_JOIN_CROSS;
+            jc.u.join.left = sel.from;
+            jc.u.join.right = staged_from;
+            sel.from = jc;
+
+            var new_where: std.ArrayList(*c.LpNode) = .empty;
+            try new_where.appendSlice(sc, eqs.items);
+            if (sel.where) |w| try new_where.append(sc, w);
+            sel.where = try sql_join.andOf(sc, new_where.items);
+
+            const outer_sql = try restoreMarkers(sc, try sql_join.toSql(sc, parsed, root), markers);
+            return try std.fmt.allocPrint(q, "WITH {s} AS ({s}) {s}", .{ ex_alias, stage_sql, outer_sql });
+        }
+
         if (sub.group_by.count == 0) {
             staged.u.select.distinct = 1;
         } else {
@@ -1501,4 +1587,23 @@ test "sql_unnest HB2 1c qualifies 1-table EXISTS, stages multi-table/grouped EXI
     try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT count(*) FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k)", .{}, TestTables.tc()));
     try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.v = p.p_partkey)", .{}, TestTables.tc()));
     try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.v < o.v)", .{}, TestTables.tc()));
+
+    // EXISTS with key equality plus one `inner.x <> outer.x` stages min/max CTE + CROSS JOIN + OR.
+    const q_ex_ne1 = "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT * FROM 's.parquet' s WHERE s.k = o.k AND s.v <> o.v)";
+    const rw_ex_ne1 = (try step(sc, qa, q_ex_ne1, .{}, TestTables.tc())).?;
+    try testing.expect(std.mem.startsWith(u8, rw_ex_ne1, "WITH __zpq_ex_0 AS (SELECT s.k AS __zpq_ex_k0, min(s.v) AS __zpq_ex_lo, max(s.v) AS __zpq_ex_hi FROM 's.parquet' AS s WHERE s.k IS NOT NULL AND s.v IS NOT NULL GROUP BY s.k)"));
+    try testing.expect(std.mem.indexOf(u8, rw_ex_ne1, "CROSS JOIN __zpq_ex_0") != null);
+    try testing.expect(std.mem.indexOf(u8, rw_ex_ne1, "__zpq_ex_0.__zpq_ex_lo != o.v OR __zpq_ex_0.__zpq_ex_hi != o.v") != null);
+
+    const q_ex_ne_multi = "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.k = p.p_partkey AND p.p_size > 5 AND s.v <> o.v)";
+    const rw_ex_ne_multi = (try step(sc, qa, q_ex_ne_multi, .{}, TestTables.tc())).?;
+    try testing.expect(std.mem.startsWith(u8, rw_ex_ne_multi, "WITH __zpq_ex_0 AS (SELECT s.k AS __zpq_ex_k0, min(s.v) AS __zpq_ex_lo, max(s.v) AS __zpq_ex_hi"));
+
+    // Refusals for <>: outer SELECT *, NOT EXISTS, two <> terms, no key equality, GROUP BY/HAVING/LIMIT/ORDER BY.
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT * FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s WHERE s.k = o.k AND s.v <> o.v)", .{}, TestTables.tc()));
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE NOT EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.v <> o.v)", .{}, TestTables.tc()));
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.v <> o.v AND p.p_size <> o.only_o)", .{}, TestTables.tc()));
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.v <> o.v)", .{}, TestTables.tc()));
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.v <> o.v GROUP BY s.k)", .{}, TestTables.tc()));
+    try testing.expectError(error.ExistsSubquery, step(sc, qa, "SELECT o.k FROM 'o.parquet' o WHERE EXISTS (SELECT 1 FROM 's.parquet' s, 'p.parquet' p WHERE s.k = o.k AND s.v <> o.v ORDER BY s.k LIMIT 1)", .{}, TestTables.tc()));
 }

@@ -37,16 +37,15 @@ MATH = tuple(k for k in NUMS if k != "u64")  # arithmetic over a UBIGINT is refu
 ALLOWED = ()
 # Filed faults: id, SQL, the task. {kind} is a column of the first file; without one the query reads fixed_table.
 # A match fails the run: take the entry out, and what op_choose or op_cast_text leaves out for it.
-MIXED = "coalesce of a DECIMAL and a DOUBLE is off in the last digit (580e62dd)"
 NO_ZERO = "CAST of a DECIMAL(p,p) to VARCHAR prints a zero before the point, where DuckDB prints none (1214745d)"
 KNOWN = (
-    ("coalesce-column", "SELECT coalesce(mixed, x) AS v FROM '{path}'", MIXED),
-    ("coalesce-constant", "SELECT coalesce(mixed, 1.5e0) AS v FROM '{path}'", MIXED),
     ("text-no-zero", "SELECT CAST(d18 AS VARCHAR) AS v FROM '{path}'", NO_ZERO),
 )
 
 # One row at each limit, over fixed_table. A refusal is (exit code, message).
 FIXED = (
+    ("coalesce-column", "SELECT coalesce(mixed, x) AS v FROM '{path}'", None),
+    ("coalesce-constant", "SELECT coalesce(mixed, 1.5e0) AS v FROM '{path}'", None),
     ("cast-18", "SELECT CAST(d18 AS DOUBLE) AS v FROM '{path}'", None),
     ("cast-19", "SELECT CAST(d19 AS DOUBLE) AS v FROM '{path}'", None),
     ("cast-20", "SELECT CAST(d20 AS DOUBLE) AS v FROM '{path}'", None),
@@ -505,7 +504,6 @@ def op_choose(c, cols, rng):
         # A TIME in milliseconds and one in microseconds are one type, and TIME_NS is another.
         same = ("tm_ms", "tm_us") if c.kind in ("tm_ms", "tm_us") else (c.kind,)
         other = pick(rng, cols, same if c.kind not in NUMS else rng.choice((across, MATH)))
-        mixed = {c.kind, other.kind} & set(DECS) and {c.kind, other.kind} & set(FLOATS)
         x, y, t = col(c), col(other), "other"
         if c.kind in NUMS:
             t = "dbl" if "dbl" in (x.t, y.t) else "int"
@@ -518,7 +516,7 @@ def op_choose(c, cols, rng):
                     continue
         b = pick(rng, cols, ("bool",)).name
         forms = ["CASE WHEN %s THEN {0} ELSE {1} END" % b, "CASE WHEN %s IS NULL THEN {1} WHEN %s THEN {0} END" % (b, b)]
-        if c.kind != "bool" and not mixed:  # coalesce of BOOLEANs is refused by name, and the mixed one is in KNOWN
+        if c.kind != "bool":  # coalesce of BOOLEANs is refused by name
             forms += ["coalesce({0}, {1})", "coalesce({1}, {0}, {1})"]
         if c.kind != "bool":
             forms += ["least({0}, {1})", "greatest({0}, {1})"]

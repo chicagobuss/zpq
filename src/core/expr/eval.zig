@@ -4140,9 +4140,11 @@ fn evalCoalesce(
 ) Error!Batch.Column {
     // The kernels below serve the common `coalesce(column, literal | column)`; any other arguments, as many as given,
     // take the general form.
-    // A NULL or a BOOLEAN literal is no default value a kernel reads: the general form takes it as a column.
+    // A NULL or a BOOLEAN literal is no default value a kernel reads, and a DECIMAL meeting a DOUBLE converts from
+    // its exact unscaled integer (`decimalToDouble`), never the decoder's double-rounded f64 view.
     const fast = args.len == 2 and args[0].* == .col_ref and
-        ((args[1].* == .literal and args[1].literal != .null_ and args[1].literal != .bool_) or args[1].* == .col_ref);
+        ((args[1].* == .literal and args[1].literal != .null_ and args[1].literal != .bool_) or args[1].* == .col_ref) and
+        !(result_type == .f64 and (args[0].typeOf() == .dec or args[1].typeOf() == .dec));
     if (!fast) return evalCoalesceAny(arena, batch, column_lookup, args, result_type, c_dec);
 
     // `coalesce(col, X)`. X is either a literal (the original form —

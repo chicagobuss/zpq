@@ -109,7 +109,7 @@ fn asFloat(k: SortKey) f64 {
     return switch (k) {
         .int => |i| @floatFromInt(i),
         .float => |f| f,
-        .dec => |d| @as(f64, @floatFromInt(d.v)) / std.math.pow(f64, 10, @floatFromInt(d.spec.scale)),
+        .dec => |d| expr_ast.decimalToDouble(d.v, d.spec.scale),
         .none, .bytes => unreachable,
     };
 }

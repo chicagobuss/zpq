@@ -791,7 +791,11 @@ pub fn column(j: *const Join, p: usize, at: []const u32, sel: *const selection.S
         },
         else => unreachable,
     };
-    if (payload.plain) return switch (payload.dict) {
+    // A build that kept no value of this column has no entry for a code to name: its rows are NULLs, as plain values.
+    const no_entries = switch (payload.dict) {
+        inline else => |dict| dict.len == 0,
+    };
+    if (payload.plain or (values and no_entries)) return switch (payload.dict) {
         inline else => |dict, tag| blk: {
             const T = @TypeOf(dict[0]);
             const vals = try a.alloc(T, sel.len);

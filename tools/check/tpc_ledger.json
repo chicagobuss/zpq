@@ -37,9 +37,10 @@
       "n": 2,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 44,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -197,9 +198,10 @@
       "n": 17,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -252,9 +254,10 @@
       "n": 1,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -301,10 +304,11 @@
       "n": 6,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported",
-      "order": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 12,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "refused:HavingNotSupported"
     },
     {
       "suite": "ds",
@@ -735,9 +739,10 @@
       "n": 30,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 21,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -754,9 +759,10 @@
       "n": 32,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1318,9 +1324,10 @@
       "n": 81,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 34,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1463,10 +1470,11 @@
       "n": 92,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported",
-      "order": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",

@@ -57,6 +57,10 @@ pub const core = struct {
             @import("core/expr/sql_values.zig")
         else
             struct {};
+        pub const sql_unnest = if (@import("build_options").enable_sql)
+            @import("core/expr/sql_unnest.zig")
+        else
+            struct {};
         pub const window_plan = @import("core/expr/window_plan.zig");
         pub const sql_windows = if (@import("build_options").enable_sql)
             @import("core/expr/sql_windows.zig")

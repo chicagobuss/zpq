@@ -1,0 +1,215 @@
+{
+ "fixtures": [
+  {
+   "name": "su_o",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v, only_o::INTEGER AS only_o, dup_id::INTEGER AS dup_id FROM (VALUES (1, 0, 10, 1), (2, 5, 20, 2), (2, 5, 21, 3), (3, -1, 30, 4), (NULL::INTEGER, 0, 40, 5), (NULL::INTEGER, 100, 41, 6), (4, 15, 50, 7)) t(k, v, only_o, dup_id)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_s",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v, only_s::INTEGER AS only_s FROM (VALUES (2, 10, 1), (2, 20, 2), (4, 10, 3), (4, 30, 4), (NULL::INTEGER, 99, 5)) t(k, v, only_s)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_s_zpq",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v, __zpq_k0::INTEGER AS __zpq_k0, __zpq_v::INTEGER AS __zpq_v FROM (VALUES (1, 5, 1, 10), (2, 10, 2, 20), (2, 30, 2, 40), (4, 20, 4, 50)) t(k, v, __zpq_k0, __zpq_v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_dec",
+   "copy": "COPY (SELECT k::INTEGER AS k, cost::DECIMAL(10,2) AS cost, tag::VARCHAR AS tag FROM (VALUES (1, 10.50, 'a'), (1, 20.00, 'a'), (2, 5.25, 'b'), (3, 99.00, 'a')) t(k, cost, tag)) TO '{path}' (FORMAT PARQUET)"
+  }
+ ],
+ "cases": [
+  {
+   "id": "sql_unnest:1b:sum",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 16, "max_memory": "24MB"}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:avg",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 16, "max_memory": "24MB"}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:min",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 16, "max_memory": "24MB"}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:max",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 16, "max_memory": "24MB"}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:duplicate-outer-and-null-keys",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}, {"jobs": 16, "max_memory": "24MB"}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v + 1 <= (SELECT 0.5 * sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k, o.v FROM '{path}' o WHERE o.v + 1 <= (SELECT 0.5 * sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:multi-agg-expr",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT max(s.v) - min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT max(s.v) - min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:decimal-key-first",
+   "fixture": "su_dec",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT d1.k, d1.cost FROM '{path}' d1 WHERE d1.tag = 'a' AND d1.cost = (SELECT min(d2.cost) FROM '{path}' d2 WHERE d2.k = d1.k) ORDER BY d1.k", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT d1.k, d1.cost FROM '{path}' d1 WHERE d1.tag = 'a' AND d1.cost = (SELECT min(d2.cost) FROM '{path}' d2 WHERE d2.k = d1.k) ORDER BY d1.k"}
+  },
+  {
+   "id": "sql_unnest:1b:same-col-uncorrelated-shadow",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.v > (SELECT avg(v) FROM '{fixture:su_s}' WHERE k = k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.v > (SELECT avg(v) FROM '{fixture:su_s}' WHERE k = k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:alias-equals-table-name",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT su_s.dup_id FROM '{path}' su_s WHERE su_s.v < (SELECT avg(x.v) FROM '{fixture:su_s}' x WHERE x.k = su_s.k) ORDER BY su_s.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT su_s.dup_id FROM '{path}' su_s WHERE su_s.v < (SELECT avg(x.v) FROM '{fixture:su_s}' x WHERE x.k = su_s.k) ORDER BY su_s.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:zpq-prefixed-names",
+   "fixture": "su_s_zpq",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT __zpq_s_zpq.k, __zpq_s_zpq.__zpq_v FROM '{path}' __zpq_s_zpq WHERE __zpq_s_zpq.__zpq_v > (SELECT avg(o.v) FROM '{fixture:su_o}' o WHERE o.k = __zpq_s_zpq.__zpq_k0) ORDER BY __zpq_s_zpq.k, __zpq_s_zpq.__zpq_v", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT __zpq_s_zpq.k, __zpq_s_zpq.__zpq_v FROM '{path}' __zpq_s_zpq WHERE __zpq_s_zpq.__zpq_v > (SELECT avg(o.v) FROM '{fixture:su_o}' o WHERE o.k = __zpq_s_zpq.__zpq_k0) ORDER BY __zpq_s_zpq.k, __zpq_s_zpq.__zpq_v"}
+  },
+  {
+   "id": "sql_unnest:1b:with-1a-coexist",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.only_o >= (SELECT min(only_o) FROM '{path}') AND o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.only_o >= (SELECT min(only_o) FROM '{path}') AND o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:unordered-deterministic",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 3}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.v FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.v FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
+  },
+  {
+   "id": "sql_unnest:1b:quoted-alias",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT CAST(sum(o.v) AS BIGINT) AS \"excess discount amount\" FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT CAST(sum(o.v) AS BIGINT) AS \"excess discount amount\" FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
+  },
+  {
+   "id": "sql_unnest:refuse:count",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT count(*) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:coalesce-empty",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT coalesce(avg(s.v), 0) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:or",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:not",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:is-null",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:sum-is-null",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:sum-coalesce",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:sum-not",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:min-is-null",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:min-coalesce",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:min-not",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:max-is-null",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:max-coalesce",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:max-not",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:having-inner",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k HAVING count(*) > 0)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:group-by-inner",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k GROUP BY s.k)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:select",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k, (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) AS a FROM '{path}' o", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  }
+ ]
+}

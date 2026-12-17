@@ -37,6 +37,7 @@ const sql_grouping = zpq.core.expr.sql_grouping;
 const sql_items = zpq.core.expr.sql_items;
 const sql_parser = zpq.core.expr.sql_parser;
 const sql_setops = zpq.core.expr.sql_setops;
+const sql_unnest = zpq.core.expr.sql_unnest;
 const sql_values = zpq.core.expr.sql_values;
 const sql_windows = zpq.core.expr.sql_windows;
 
@@ -428,6 +429,19 @@ fn correlated(req: Request, outer: []const u8, text: []const u8, err: anyerror) 
     return error.SubqueryNotSupported;
 }
 
+fn runUnnest(req: Request, sql: []const u8) !?[]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(req.gpa);
+    defer scratch_state.deinit();
+    const tc: sql_unnest.TableColumns = .{ .ctx = req.host.ctx, .columns = req.host.table_columns };
+    return sql_unnest.step(scratch_state.allocator(), req.arena, sql, req.admit, tc) catch |err| switch (err) {
+        error.CorrelatedSubqueryNotSupported => {
+            req.stager.say("sql: a correlated scalar subquery is supported only in a top-level WHERE comparison with sum, avg, min or max\n");
+            return error.SubqueryNotSupported;
+        },
+        else => return err,
+    };
+}
+
 /// Runs each scalar subquery of `sql`, and then `sql` with their values in their places. False where it has none.
 fn runValues(req: Request, sql: []const u8) !bool {
     const sites = try sql_values.find(req.arena, sql);
@@ -667,6 +681,16 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         }
         return err;
     };
+
+    if (combination == null and sets == null) {
+        if (try runUnnest(req, stripped)) |text| {
+            if (req.explain) {
+                req.stager.say("zpq query: --explain is not supported for a query with a correlated subquery\n");
+                return error.BadArgs;
+            }
+            return rewritten(req, text);
+        }
+    }
 
     if (combination == null and sets == null and try runValues(req, stripped))
         return .{ .handled = true, .query = expanded };

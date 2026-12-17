@@ -55,6 +55,8 @@ pub fn pushPredicates(
     text_rewritten: bool,
 ) ?sp.Decision {
     if (root.kind != c.LP_STMT_SELECT) return null;
+    // Binding opens a footer (15 ms for one of 100 million rows), so not for a query no filter of which can move.
+    if (!filterOverStage(root, stack_guard.Guard.start())) return null;
     const q: *c.LpNode = c.lp_node_clone(lp, root) orelse return null;
     var ctes_buf: []CteInfo = &.{};
     if (q.u.select.with != null) {
@@ -102,6 +104,50 @@ pub fn pushPredicates(
             "pushed_group_key_predicate_into_grouped_subquery",
         .action = .{ .rewritten_sql = .{ .sql = sql, .preserve_required_i64 = false } },
     };
+}
+
+/// Whether some SELECT of `node` has a WHERE or a join beside a subquery or a CTE name in its FROM: what `optSelect`
+/// moves a predicate from, and where to.
+fn filterOverStage(node: *c.LpNode, g: stack_guard.Guard) bool {
+    if (!g.ok()) return true;
+    switch (node.kind) {
+        c.LP_COMPOUND_SELECT => {
+            const l: *c.LpNode = node.u.compound.left orelse return true;
+            const r: *c.LpNode = node.u.compound.right orelse return true;
+            return filterOverStage(l, g) or filterOverStage(r, g);
+        },
+        c.LP_STMT_SELECT => {
+            const sel = &node.u.select;
+            if (sel.with != null) {
+                const ctes = sel.with.*.u.with.ctes;
+                for (0..@intCast(ctes.count)) |i| {
+                    const cte: *c.LpNode = ctes.items[i] orelse return true;
+                    const body: *c.LpNode = cte.u.cte.select orelse return true;
+                    if (filterOverStage(body, g)) return true;
+                }
+            }
+            const from: *c.LpNode = sel.from orelse return false;
+            return filterOverFrom(from, sel.where != null or from.kind == c.LP_JOIN_CLAUSE, g);
+        },
+        else => return true,
+    }
+}
+
+fn filterOverFrom(from: *c.LpNode, filtered: bool, g: stack_guard.Guard) bool {
+    if (!g.ok()) return true;
+    switch (from.kind) {
+        c.LP_FROM_TABLE => return filtered and from.u.from_table.single_quoted == 0,
+        c.LP_FROM_SUBQUERY => {
+            const sub: *c.LpNode = from.u.from_subquery.select orelse return true;
+            return filtered or filterOverStage(sub, g);
+        },
+        c.LP_JOIN_CLAUSE => {
+            const l: *c.LpNode = from.u.join.left orelse return true;
+            const r: *c.LpNode = from.u.join.right orelse return true;
+            return filterOverFrom(l, filtered, g) or filterOverFrom(r, filtered, g);
+        },
+        else => return true,
+    }
 }
 
 fn flattenFrom(n: *c.LpNode, out: *FlatFrom, a: std.mem.Allocator, g: stack_guard.Guard) bool {

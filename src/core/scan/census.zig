@@ -396,14 +396,16 @@ pub fn certifiedTopK(
     };
     for (workers) |*w| w.stop = null;
     for (sketches) |*s| s.bail = null;
+    if (bail_buf) |buf| {
+        ba.free(buf);
+        bail_buf = null;
+    }
     var t1 = nowMonoNs();
     for (sketches) |*s| s.census = null;
     if (!decision.distinct_census and bail_stop.load(.monotonic)) {
         if (cfg.trace) std.debug.print("sketch: early_bail rows={d} held={d} occ={d} ms={d}\n", .{
             early.?.rows, early.?.held, early.?.occupied, @divTrunc(t1 - t0, 1_000_000),
         });
-        ba.free(bail_buf.?);
-        bail_buf = null;
         for (censuses) |*c| c.deinit();
         for (sketches[0..made]) |s| gpa.free(s.cells);
         made = 0;

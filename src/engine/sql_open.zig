@@ -7,9 +7,11 @@ const syntax_plan = @import("syntax_plan.zig");
 const types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
 const sql_join_run = @import("sql_join_run.zig");
+const engine_env = @import("env.zig");
 const frontend = zpq.frontend;
 const JoinSchemas = frontend.JoinSchemas;
 const sql_parser = zpq.core.expr.sql_parser;
+const sql_join = zpq.core.expr.sql_join;
 const parseJoin = sql_parser.parseSqlJoinPlanRoot;
 const Diag = zpq.core.diag.Diag;
 
@@ -92,16 +94,20 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     const diag = open.ctx.diag.?;
     var memo: frontend.JoinMemo = .{ .remote_arena = .init(open.ctx.gpa) };
     defer memo.remote_arena.deinit();
+    var req = open;
+    if (req.prebuilt == null and !engine_env.envDisables(req.ctx.env, "ZPQ_OUTER_TO_INNER")) {
+        if (try simplifyOuter(req, &memo)) |rewritten| req.sql = rewritten;
+    }
     var root: ?[]const u8 = null;
     var prior: Diag = .{};
     var rebound = false;
     const refused = while (true) : (diag.* = .{}) {
         var join: ?zpq.core.expr.syntax.Join = null;
         const err = attempt: {
-            const bound = bind(open, &memo, root) catch |err| break :attempt err;
+            const bound = bind(req, &memo, root) catch |err| break :attempt err;
             join = bound.pq.syntax.?.join;
             if (exec(caller, bound)) |r| return r else |err| {
-                if (mayRetry(open.output, bound.plan_source.kind)) break :attempt err;
+                if (mayRetry(req.output, bound.plan_source.kind)) break :attempt err;
                 return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
             }
         };
@@ -140,7 +146,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
     const said = diag.*;
     diag.* = .{};
     const own_words = refused == error.JoinKeyType or refused == error.JoinKeyTypeMismatch;
-    const opened = sql_join_run.open(open, &memo) catch |err| switch (err) {
+    const opened = sql_join_run.open(req, &memo) catch |err| switch (err) {
         // A table whose files share no type for the key: the lookup named the column.
         error.SchemaMismatch, error.JoinKeyType, error.JoinKeyTypeMismatch, error.JoinIntervalUse, error.JoinBytesUse => if (own_words) null else return err,
         else => return err,
@@ -156,6 +162,31 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
         diag.* = said;
         return refused;
     };
+}
+
+fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {
+    if (std.ascii.findIgnoreCase(open.sql, "left") == null or
+        std.ascii.findIgnoreCase(open.sql, "where") == null) return null;
+    var report: zpq.core.expr.sql_literals.Report = .{};
+    const folded = sql_parser.fold(open.arena, open.sql, &report) catch return null;
+    const folded_z = try open.arena.dupeSentinel(u8, folded, 0);
+    const parsed = (sql_join.parseRaw(folded_z, open.admit) catch return null) orelse return null;
+    defer parsed.deinit();
+    const nodes = (sql_join.leftJoinNodes(open.arena, parsed.root) catch return null) orelse return null;
+    const paths = try open.arena.alloc([]const u8, nodes.len);
+    for (nodes, paths) |nd, *p| p.* = sql_join.fromTable(nd).?.path;
+    var schemas = open.schemas();
+    schemas.restore(memo);
+    defer schemas.save(memo);
+    defer schemas.deinit();
+    const metas = try open.arena.alloc(*const zpq.core.schema.FileMetaData, paths.len);
+    if (schemas.local.ctx != null) JoinSchemas.prefetch(&schemas, paths) catch return null;
+    for (paths, metas) |path, *m| m.* = JoinSchemas.footer(&schemas, path) catch return null;
+    const owners: sql_parser.Owners = .{ .metas = metas };
+    if (!(sql_join.simplifyLeftJoins(open.arena, parsed.root, nodes, .{ .paths = paths, .has = sql_parser.Owners.has, .rows = &.{}, .ctx = &owners }) catch return null))
+        return null;
+    const unparsed = try sql_join.toSql(open.arena, parsed, parsed.root);
+    return try zpq.core.expr.sql_unnest.restoreMarkers(open.arena, unparsed, report.markers);
 }
 
 fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {

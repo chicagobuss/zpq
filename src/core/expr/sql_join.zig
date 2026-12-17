@@ -927,6 +927,143 @@ pub fn count(root: *c.LpNode, comptime is: fn (*c.LpNode) bool) Error!usize {
     return found;
 }
 
+fn isNullCmp(nd: *c.LpNode, op: c.LpBinOp, ctx: anytype, comptime is_target: fn (@TypeOf(ctx), *c.LpNode) bool) bool {
+    if (nd.kind != c.LP_EXPR_BINARY_OP or nd.u.binary.op != op) return false;
+    const l: *c.LpNode = nd.u.binary.left orelse return false;
+    const r: *c.LpNode = nd.u.binary.right orelse return false;
+    return (r.kind == c.LP_EXPR_LITERAL_NULL and mustBeNull(l, ctx, is_target)) or
+        (l.kind == c.LP_EXPR_LITERAL_NULL and mustBeNull(r, ctx, is_target));
+}
+
+/// Whether `node_opt` is guaranteed NULL whenever every node matching `is_target` is NULL.
+fn mustBeNull(node_opt: ?*c.LpNode, ctx: anytype, comptime is_target: fn (@TypeOf(ctx), *c.LpNode) bool) bool {
+    const nd = node_opt orelse return false;
+    if (is_target(ctx, nd)) return true;
+    return switch (nd.kind) {
+        c.LP_EXPR_BINARY_OP => switch (nd.u.binary.op) {
+            c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD, c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_LIKE => mustBeNull(nd.u.binary.left, ctx, is_target) or mustBeNull(nd.u.binary.right, ctx, is_target),
+            else => false,
+        },
+        c.LP_EXPR_UNARY_OP => switch (nd.u.unary.op) {
+            c.LP_UOP_PLUS, c.LP_UOP_MINUS, c.LP_UOP_NOT => mustBeNull(nd.u.unary.operand, ctx, is_target),
+            else => false,
+        },
+        c.LP_EXPR_CAST => nd.u.cast.is_try == 0 and mustBeNull(nd.u.cast.expr, ctx, is_target),
+        c.LP_EXPR_BETWEEN => mustBeNull(nd.u.between.expr, ctx, is_target),
+        else => false,
+    };
+}
+
+/// Whether predicate `node_opt` can never be TRUE whenever every node matching `is_target` is NULL.
+pub fn isNullRejecting(node_opt: ?*c.LpNode, ctx: anytype, comptime is_target: fn (@TypeOf(ctx), *c.LpNode) bool) bool {
+    const nd = node_opt orelse return false;
+    if (mustBeNull(nd, ctx, is_target) or isNullCmp(nd, c.LP_OP_ISNOT, ctx, is_target)) return true;
+    return switch (nd.kind) {
+        c.LP_EXPR_BINARY_OP => switch (nd.u.binary.op) {
+            c.LP_OP_AND => isNullRejecting(nd.u.binary.left, ctx, is_target) or isNullRejecting(nd.u.binary.right, ctx, is_target),
+            c.LP_OP_OR => isNullRejecting(nd.u.binary.left, ctx, is_target) and isNullRejecting(nd.u.binary.right, ctx, is_target),
+            else => false,
+        },
+        c.LP_EXPR_UNARY_OP => nd.u.unary.op == c.LP_UOP_NOT and nd.u.unary.operand != null and isNullCmp(nd.u.unary.operand.?, c.LP_OP_IS, ctx, is_target),
+        c.LP_EXPR_BETWEEN => nd.u.between.is_not == 0 and (mustBeNull(nd.u.between.low, ctx, is_target) or mustBeNull(nd.u.between.high, ctx, is_target)),
+        c.LP_EXPR_IN => nd.u.in.is_not == 0 and mustBeNull(nd.u.in.expr, ctx, is_target),
+        else => false,
+    };
+}
+
+fn collectLeftTables(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), has_left: *bool, a: std.mem.Allocator) Error!bool {
+    if (n.kind == c.LP_JOIN_CLAUSE) {
+        const j = n.u.join;
+        if (j.join_type & (c.LP_JOIN_RIGHT | c.LP_JOIN_FULL | c.LP_JOIN_NATURAL) != 0) return false;
+        if (j.join_type & c.LP_JOIN_LEFT != 0) has_left.* = true;
+        return (try collectLeftTables(j.left orelse return false, out, has_left, a)) and
+            (try collectLeftTables(j.right orelse return false, out, has_left, a));
+    }
+    if (fromTable(n) == null or out.items.len >= 64) return false;
+    try out.append(a, n);
+    return true;
+}
+
+/// Base table nodes of `root` when its FROM is a plain join tree with a LEFT JOIN and a WHERE; else null.
+/// RIGHT, FULL, NATURAL, subqueries and parenthesized joins return null so they stay on today's path.
+pub fn leftJoinNodes(a: std.mem.Allocator, root: *c.LpNode) Error!?[]const *c.LpNode {
+    const from: *c.LpNode = root.u.select.from orelse return null;
+    if (root.u.select.where == null or from.kind != c.LP_JOIN_CLAUSE) return null;
+    var nodes: std.ArrayList(*c.LpNode) = .empty;
+    var has_left = false;
+    return if ((try collectLeftTables(from, &nodes, &has_left, a)) and has_left) nodes.items else null;
+}
+
+/// Turn LEFT JOINs in `root` into INNER when a top-level WHERE or enclosing INNER ON predicate cannot be true
+/// for a NULL-padded right row; repeats to a fixed point so chains simplify too. Returns true when any join changed.
+pub fn simplifyLeftJoins(a: std.mem.Allocator, root: *c.LpNode, nodes: []const *c.LpNode, t: Tables) Error!bool {
+    if (nodes.len != t.paths.len) return false;
+    const indices = try a.alloc(usize, nodes.len);
+    const aliases = try a.alloc([]const u8, nodes.len);
+    for (nodes, 0..) |nd, i| {
+        indices[i] = i;
+        aliases[i] = fromTable(nd).?.name();
+    }
+    const S = struct {
+        a: std.mem.Allocator,
+        nodes: []const *c.LpNode,
+        sides: Sides,
+        fn mask(self: @This(), n: *c.LpNode) u64 {
+            if (n.kind == c.LP_JOIN_CLAUSE) return self.mask(n.u.join.left.?) | self.mask(n.u.join.right.?);
+            return if (std.mem.indexOfScalar(*c.LpNode, self.nodes, n)) |i| @as(u64, 1) << @intCast(i) else 0;
+        }
+        const Ctx = struct { sides: Sides, null_mask: u64, using_cols: []const []const u8 };
+        fn isNullCol(ctx: Ctx, nd: *c.LpNode) bool {
+            if (nd.kind != c.LP_EXPR_COLUMN_REF) return false;
+            if (nd.u.column_ref.table == null) for (ctx.using_cols) |u| if (std.ascii.eqlIgnoreCase(u, span(nd.u.column_ref.column))) return false;
+            const idx = (ctx.sides.at(nd) catch return false) orelse return false;
+            return (ctx.null_mask & (@as(u64, 1) << @intCast(idx))) != 0;
+        }
+        fn walk(self: @This(), n: *c.LpNode, preds: *std.ArrayList(*c.LpNode), using_cols: *std.ArrayList([]const u8), changed: *bool) Error!void {
+            if (n.kind != c.LP_JOIN_CLAUSE) return;
+            const j = &n.u.join;
+            const u_mark = using_cols.items.len;
+            defer using_cols.shrinkRetainingCapacity(u_mark);
+            for (0..@intCast(j.using_columns.count)) |i| if (j.using_columns.items[i]) |raw_uc| {
+                const uc: *c.LpNode = raw_uc;
+                if (uc.kind == c.LP_EXPR_COLUMN_REF) try using_cols.append(self.a, span(uc.u.column_ref.column));
+            };
+            if (j.join_type & c.LP_JOIN_LEFT != 0) {
+                const ctx: Ctx = .{ .sides = self.sides, .null_mask = self.mask(j.right.?), .using_cols = using_cols.items };
+                for (preds.items) |pred| if (isNullRejecting(pred, ctx, isNullCol)) {
+                    j.join_type = c.LP_JOIN_INNER;
+                    changed.* = true;
+                    break;
+                };
+            }
+            if (j.join_type & c.LP_JOIN_LEFT == 0) {
+                const p_mark = preds.items.len;
+                defer preds.shrinkRetainingCapacity(p_mark);
+                try flatten(j.on_expr, preds, self.a);
+                try self.walk(j.left.?, preds, using_cols, changed);
+                try self.walk(j.right.?, preds, using_cols, changed);
+            } else {
+                try self.walk(j.left.?, preds, using_cols, changed);
+                var on_preds: std.ArrayList(*c.LpNode) = .empty;
+                try flatten(j.on_expr, &on_preds, self.a);
+                try self.walk(j.right.?, &on_preds, using_cols, changed);
+            }
+        }
+    };
+    const s: S = .{ .a = a, .nodes = nodes, .sides = .{ .t = t, .tables = indices, .aliases = aliases } };
+    var preds: std.ArrayList(*c.LpNode) = .empty;
+    try flatten(root.u.select.where, &preds, a);
+    var using_cols: std.ArrayList([]const u8) = .empty;
+    var any = false;
+    while (true) {
+        var changed = false;
+        try s.walk(root.u.select.from.?, &preds, &using_cols, &changed);
+        if (!changed) break;
+        any = true;
+    }
+    return any;
+}
+
 /// Split `sql` into the probe query and the build specs: one build for a two-table join or an IN, one per dimension for
 /// a star (each joined to the probe by one key equality), after every filter-only table is reduced to an IN.
 pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
@@ -2001,4 +2138,63 @@ test "a join refuses a three-part name wherever the query has one" {
         "SELECT count(*) AS n FROM 'f.parquet' f WHERE f.x NOT IN (SELECT d.k FROM 'd.parquet' d WHERE d.d.v = 1)",
         "SELECT count(*) AS n FROM 'f.parquet' f WHERE NOT EXISTS (SELECT 1 FROM 'd.parquet' d WHERE d.k = f.x AND d.d.v = 1)",
     }) |sql| try std.testing.expectError(error.JoinNestedColumn, plan(a, sql, t));
+}
+
+test "simplifyLeftJoins flips null-rejecting LEFT JOINs and chains while preserving non-rejecting shapes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Cols = struct {
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            const of = [_][]const []const u8{ &.{ "k", "k2", "q" }, &.{ "k", "k2", "v", "w" }, &.{ "k2", "cval" } };
+            for (of[table]) |col| if (std.mem.eql(u8, col, name)) return true;
+            return false;
+        }
+        fn run(alloc: std.mem.Allocator, sql: [:0]const u8) !?[]const u8 {
+            const p = (try parseRaw(sql, null)) orelse return null;
+            defer p.deinit();
+            const nodes = (try leftJoinNodes(alloc, p.root)) orelse return null;
+            const paths = try alloc.alloc([]const u8, nodes.len);
+            for (nodes, paths) |nd, *dst| dst.* = fromTable(nd).?.path;
+            if (!(try simplifyLeftJoins(alloc, p.root, nodes, .{ .paths = paths, .has = has, .rows = &.{}, .ctx = undefined }))) return null;
+            return try toSql(alloc, p, p.root);
+        }
+    };
+    // Single LEFT JOIN: null-rejecting WHERE flips to INNER.
+    inline for (.{
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v > 1",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE v IS NOT NULL",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE NOT (b.v IS NULL)",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v = 1 OR b.w = 2",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v IN (1, 2)",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE NOT (b.v > 0)",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b USING (k) WHERE b.v > 0",
+    }) |sql| {
+        const out = (try Cols.run(a, sql)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, out, "INNER JOIN") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "LEFT") == null);
+    }
+    // Non-rejecting WHERE, USING merged column, RIGHT, FULL, and no WHERE stay untouched.
+    inline for (.{
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v IS NULL",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE NOT (b.v IS NOT NULL)",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE NOT (a.q = 1 AND b.v = 1)",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v = 1 OR a.q = 2",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE b.v IS DISTINCT FROM 1",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE coalesce(b.v, 0) > -1",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE CASE WHEN b.v IS NULL THEN 1 ELSE 0 END = 1",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k WHERE 5 NOT BETWEEN 10 AND b.v",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b USING (k) WHERE k > 0",
+        "SELECT 1 FROM 'a.parquet' a RIGHT JOIN 'b.parquet' b ON a.k = b.k WHERE a.q > 0",
+        "SELECT 1 FROM 'a.parquet' a FULL JOIN 'b.parquet' b ON a.k = b.k WHERE b.v > 0",
+        "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k",
+    }) |sql| try std.testing.expectEqual(@as(?[]const u8, null), try Cols.run(a, sql));
+
+    // Chain: dependent second LEFT turned INNER turns the first LEFT INNER too.
+    const chain = (try Cols.run(a, "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k LEFT JOIN 'c.parquet' c ON b.k2 = c.k2 WHERE c.cval > 0")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, chain, "LEFT") == null);
+    // Independent second LEFT: only the second flips, the first stays LEFT.
+    const second = (try Cols.run(a, "SELECT 1 FROM 'a.parquet' a LEFT JOIN 'b.parquet' b ON a.k = b.k LEFT JOIN 'c.parquet' c ON a.k2 = c.k2 WHERE c.cval > 0")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, second, "LEFT JOIN 'b.parquet'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "INNER JOIN 'c.parquet'") != null);
 }

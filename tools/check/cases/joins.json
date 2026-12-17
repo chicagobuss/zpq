@@ -2734,12 +2734,12 @@
    }
   },
   {
-   "id": "join:refuse:residual-on-left",
+   "id": "join:left-to-inner:residual-on-left",
    "fixture": "fact",
    "cli": [
     "query",
     "--query",
-    "SELECT kind, count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.q > d.grp GROUP BY kind"
+    "SELECT kind, count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.q > d.grp GROUP BY kind ORDER BY kind"
    ],
    "axes": [
     {
@@ -2749,9 +2749,9 @@
      "jobs": 3
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a condition outside a LEFT JOIN's ON reads its table"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT kind, count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.q > d.grp GROUP BY kind ORDER BY kind"
    }
   },
   {
@@ -7051,12 +7051,33 @@
    }
   },
   {
-   "id": "join:refuse:left-where",
+   "id": "join:left-to-inner:where",
    "fixture": "fact",
    "cli": [
     "query",
     "--query",
     "SELECT count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE d.grp = 1"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 4
+    }
+   ],
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE d.grp = 1"
+   }
+  },
+  {
+   "id": "join:refuse:left-where-non-rejecting",
+   "fixture": "fact",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE d.grp IS NULL OR f.q = 1"
    ],
    "axes": [
     {

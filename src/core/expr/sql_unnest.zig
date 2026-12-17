@@ -136,7 +136,7 @@ fn pickFreshName(
 }
 
 /// Restore `sql_literals` markers (`GROUP BY ALL`, `ILIKE`) after `sql_join.toSql`.
-fn restoreMarkers(arena: std.mem.Allocator, unparsed: []const u8, markers: literals.Markers) ![]const u8 {
+pub fn restoreMarkers(arena: std.mem.Allocator, unparsed: []const u8, markers: literals.Markers) ![]const u8 {
     var out = try arena.dupe(u8, unparsed);
     if (!markers.rewrote) return out;
     const g = markers.groupAll();
@@ -401,21 +401,6 @@ fn scanSubqueries(sc: ?std.mem.Allocator, root_opt: ?*c.LpNode, out: ?*std.Array
     return ctx.hit;
 }
 
-fn containsNodePtr(root_opt: ?*c.LpNode, target: *c.LpNode) bool {
-    const Ctx = struct {
-        target: *c.LpNode,
-        hit: bool = false,
-        fn visit(self: *@This(), n: [*c]c.LpNode, _: [*c]c.LpVisitor) c_int {
-            if (@as(*c.LpNode, n) != self.target) return 0;
-            self.hit = true;
-            return 2;
-        }
-    };
-    var ctx: Ctx = .{ .target = target };
-    _ = walkAst(root_opt, &ctx);
-    return ctx.hit;
-}
-
 // ---------------------------------------------------------------------------
 // Step 1b provably-INNER scalar proof checks
 // ---------------------------------------------------------------------------
@@ -501,40 +486,12 @@ fn pathToTargetIsNullRejecting(conj: *c.LpNode, target: *c.LpNode) bool {
         c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => {},
         else => return false,
     }
-    const H = struct {
-        fn check(node_opt: ?*c.LpNode, tgt: *c.LpNode) ?bool {
-            const nd = node_opt orelse return false;
-            if (nd == tgt) return true;
-            return switch (nd.kind) {
-                c.LP_EXPR_BINARY_OP => blk: {
-                    const in_l = check(nd.u.binary.left, tgt) orelse return null;
-                    const in_r = check(nd.u.binary.right, tgt) orelse return null;
-                    if (!in_l and !in_r) break :blk false;
-                    break :blk switch (nd.u.binary.op) {
-                        c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD => true,
-                        else => null,
-                    };
-                },
-                c.LP_EXPR_UNARY_OP => blk: {
-                    const in_c = check(nd.u.unary.operand, tgt) orelse return null;
-                    if (!in_c) break :blk false;
-                    break :blk switch (nd.u.unary.op) {
-                        c.LP_UOP_PLUS, c.LP_UOP_MINUS => true,
-                        else => null,
-                    };
-                },
-                c.LP_EXPR_CAST => blk: {
-                    const in_c = check(nd.u.cast.expr, tgt) orelse return null;
-                    if (!in_c) break :blk false;
-                    break :blk if (nd.u.cast.is_try != 0) null else true;
-                },
-                else => if (containsNodePtr(nd, tgt)) null else false,
-            };
+    const Match = struct {
+        fn is(tgt: *c.LpNode, nd: *c.LpNode) bool {
+            return nd == tgt;
         }
     };
-    const in_l = H.check(conj.u.binary.left, target) orelse return false;
-    const in_r = H.check(conj.u.binary.right, target) orelse return false;
-    return in_l or in_r;
+    return sql_join.isNullRejecting(conj, target, Match.is);
 }
 
 // ---------------------------------------------------------------------------

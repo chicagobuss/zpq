@@ -943,9 +943,10 @@
       "n": 49,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+      "j1": "answered",
+      "rows": 6,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1481,9 +1482,10 @@
       "n": 93,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",

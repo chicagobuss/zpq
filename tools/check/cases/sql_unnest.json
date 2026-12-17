@@ -15,6 +15,18 @@
   {
    "name": "su_dec",
    "copy": "COPY (SELECT k::INTEGER AS k, cost::DECIMAL(10,2) AS cost, tag::VARCHAR AS tag FROM (VALUES (1, 10.50, 'a'), (1, 20.00, 'a'), (2, 5.25, 'b'), (3, 99.00, 'a')) t(k, cost, tag)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_max",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v FROM (VALUES (2, 10), (2147483647, 99)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_sdec",
+   "copy": "COPY (SELECT k::DECIMAL(10,1) AS k, v::INTEGER AS v FROM (VALUES (2.0, 10), (2.1, 15)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_sfloat",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::FLOAT AS v FROM (VALUES (2, 'NaN'::FLOAT), (4, 10::FLOAT)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
   }
  ],
  "cases": [
@@ -108,6 +120,46 @@
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "cli": ["query", "--query", "SELECT CAST(sum(o.v) AS BIGINT) AS \"excess discount amount\" FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "-o", "{out}"],
    "oracle": {"compare": "answer", "sql": "SELECT CAST(sum(o.v) AS BIGINT) AS \"excess discount amount\" FROM '{path}' o WHERE o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
+  },
+  {
+   "id": "sql_unnest:1b:no-arith-copy-add",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.k + 1 > 0 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_max}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.k + 1 > 0 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_max}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:no-arith-copy-mul",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.k * 2 < 20 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_max}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.k * 2 < 20 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_max}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:int-vs-decimal-key-with-filter",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.dup_id > 0 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_sdec}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.dup_id > 0 AND o.v < (SELECT sum(s.v) FROM '{fixture:su_sdec}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1b:float-nan-max",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT max(s.v) FROM '{fixture:su_sfloat}' s WHERE s.k = o.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT max(s.v) FROM '{fixture:su_sfloat}' s WHERE s.k = o.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:refuse:inner-order-by-missing",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k ORDER BY missing)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:inner-order-by-pos",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k ORDER BY 2)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
   },
   {
    "id": "sql_unnest:refuse:count",

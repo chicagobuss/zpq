@@ -14,9 +14,22 @@ const sql_parser = @import("sql_parser.zig");
 const parser = @import("parser.zig");
 const stack_guard = @import("../stack_guard.zig");
 
+pub const KeyCompat = struct {
+    in_filter: bool = false,
+    direct_copy: bool = false,
+};
+
 pub const TableColumns = struct {
     ctx: *anyopaque,
     columns: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8,
+    key_compat: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        inner_table: []const u8,
+        inner_col: []const u8,
+        outer_table: []const u8,
+        outer_col: []const u8,
+    ) KeyCompat = null,
 };
 
 pub const Error = error{
@@ -851,6 +864,7 @@ fn containsNodePtr(root_opt: ?*c.LpNode, target: *c.LpNode) bool {
 const CorrPair = struct {
     inner_col: *c.LpNode,
     outer_col: *c.LpNode,
+    inner_idx: usize,
     outer_idx: usize,
 };
 
@@ -889,12 +903,12 @@ fn splitInnerWhere(
         const ls = resolveColRef(l, inner_tables, outer_tables);
         const rs = resolveColRef(r, inner_tables, outer_tables);
         const pair: CorrPair = switch (ls) {
-            .inner => switch (rs) {
-                .outer => |oi| .{ .inner_col = l, .outer_col = r, .outer_idx = oi },
+            .inner => |ii| switch (rs) {
+                .outer => |oi| .{ .inner_col = l, .outer_col = r, .inner_idx = ii, .outer_idx = oi },
                 else => return error.CorrelatedSubqueryNotSupported,
             },
             .outer => |oi| switch (rs) {
-                .inner => .{ .inner_col = r, .outer_col = l, .outer_idx = oi },
+                .inner => |ii| .{ .inner_col = r, .outer_col = l, .inner_idx = ii, .outer_idx = oi },
                 else => return error.CorrelatedSubqueryNotSupported,
             },
             else => return error.CorrelatedSubqueryNotSupported,
@@ -962,120 +976,102 @@ fn ensureOuterTableAlias(
     return al;
 }
 
-/// Only non-faulting operators/literals/column-refs may be lifted into key restrictions (no CAST, /, %, or functions).
-fn isSafeKeyRestrictionExpr(expr_opt: ?*c.LpNode) bool {
-    const expr = expr_opt orelse return false;
-    const Ctx = struct {
-        ok: bool = true,
-        fn enter(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
-            const nd: *c.LpNode = n;
-            switch (nd.kind) {
-                c.LP_EXPR_COLUMN_REF,
-                c.LP_EXPR_LITERAL_INT,
-                c.LP_EXPR_LITERAL_FLOAT,
-                c.LP_EXPR_LITERAL_STRING,
-                c.LP_EXPR_LITERAL_BOOL,
-                c.LP_EXPR_LITERAL_NULL,
-                c.LP_EXPR_BETWEEN,
-                => return 0,
-                c.LP_EXPR_IN => {
-                    if (nd.u.in.select != null) {
-                        self.ok = false;
-                        return 2;
-                    }
-                    return 0;
-                },
-                c.LP_EXPR_UNARY_OP => {
-                    switch (nd.u.unary.op) {
-                        c.LP_UOP_PLUS, c.LP_UOP_MINUS, c.LP_UOP_NOT => return 0,
-                        else => {
-                            self.ok = false;
-                            return 2;
-                        },
-                    }
-                },
-                c.LP_EXPR_BINARY_OP => {
-                    switch (nd.u.binary.op) {
-                        c.LP_OP_AND,
-                        c.LP_OP_OR,
-                        c.LP_OP_EQ,
-                        c.LP_OP_NE,
-                        c.LP_OP_LT,
-                        c.LP_OP_LE,
-                        c.LP_OP_GT,
-                        c.LP_OP_GE,
-                        c.LP_OP_IS,
-                        c.LP_OP_ISNOT,
-                        c.LP_OP_LIKE,
-                        c.LP_OP_ADD,
-                        c.LP_OP_SUB,
-                        c.LP_OP_MUL,
-                        => return 0,
-                        else => {
-                            self.ok = false;
-                            return 2;
-                        },
-                    }
-                },
-                else => {
-                    self.ok = false;
-                    return 2;
-                },
-            }
-        }
+fn isPlainLiteral(node_opt: ?*c.LpNode) bool {
+    const nd = node_opt orelse return false;
+    return switch (nd.kind) {
+        c.LP_EXPR_LITERAL_INT,
+        c.LP_EXPR_LITERAL_FLOAT,
+        c.LP_EXPR_LITERAL_STRING,
+        c.LP_EXPR_LITERAL_BOOL,
+        c.LP_EXPR_LITERAL_NULL,
+        => true,
+        c.LP_EXPR_UNARY_OP => (nd.u.unary.op == c.LP_UOP_PLUS or nd.u.unary.op == c.LP_UOP_MINUS) and
+            nd.u.unary.operand != null and
+            (nd.u.unary.operand.*.kind == c.LP_EXPR_LITERAL_INT or
+                nd.u.unary.operand.*.kind == c.LP_EXPR_LITERAL_FLOAT),
+        else => false,
     };
-    var ctx: Ctx = .{};
-    var visitor: c.LpVisitor = .{ .user_data = &ctx, .enter = Ctx.enter, .leave = null };
-    _ = c.lp_ast_walk(expr, &visitor);
-    return ctx.ok;
 }
 
-/// Checks if `conj` reads ONLY `outer_tables[t_idx]` (and no subqueries/casts/div/functions).
-/// Also reports whether it reads only the single column `key_col`.
+/// Only non-faulting boolean combinations of single-column filters against plain literals may copy into inner WHERE
+/// (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IN (...)`, `BETWEEN ... AND ...`, `LIKE '...'`, `IS [NOT] NULL`; no arithmetic/CAST/fns).
 fn conjunctSingleOuterTable(
-    conj: *c.LpNode,
+    node_opt: ?*c.LpNode,
     t_idx: usize,
     outer_tables: []const TableRef,
     key_col: []const u8,
 ) struct { ok: bool, only_key: bool } {
-    if (nodeContainsSubqueryOrExists(conj, true)) return .{ .ok = false, .only_key = false };
-    if (!isSafeKeyRestrictionExpr(conj)) return .{ .ok = false, .only_key = false };
-    const Ctx = struct {
+    const Check = struct {
         t_idx: usize,
         outer: []const TableRef,
         key_col: []const u8,
-        ok: bool = true,
         reads_t: bool = false,
         only_key: bool = true,
-        fn enter(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
-            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
-            const nd: *c.LpNode = n;
-            if (nd.kind == c.LP_EXPR_COLUMN_REF) {
-                switch (resolveColRef(nd, self.outer, &.{})) {
-                    .inner => |idx| {
-                        if (idx != self.t_idx) {
-                            self.ok = false;
-                            return 2;
-                        }
-                        self.reads_t = true;
-                        if (!std.ascii.eqlIgnoreCase(stripQuotes(span(nd.u.column_ref.column)), self.key_col)) {
-                            self.only_key = false;
-                        }
-                    },
-                    else => {
-                        self.ok = false;
-                        return 2;
-                    },
-                }
+
+        fn colOk(self: *@This(), nd_opt: ?*c.LpNode) bool {
+            const nd = nd_opt orelse return false;
+            if (nd.kind != c.LP_EXPR_COLUMN_REF) return false;
+            switch (resolveColRef(nd, self.outer, &.{})) {
+                .inner => |idx| {
+                    if (idx != self.t_idx) return false;
+                    self.reads_t = true;
+                    if (!std.ascii.eqlIgnoreCase(stripQuotes(span(nd.u.column_ref.column)), self.key_col)) {
+                        self.only_key = false;
+                    }
+                    return true;
+                },
+                else => return false,
             }
-            return 0;
+        }
+
+        fn predOk(self: *@This(), nd_opt: ?*c.LpNode) bool {
+            const nd = nd_opt orelse return false;
+            switch (nd.kind) {
+                c.LP_EXPR_UNARY_OP => {
+                    if (nd.u.unary.op != c.LP_UOP_NOT) return false;
+                    return self.predOk(nd.u.unary.operand);
+                },
+                c.LP_EXPR_BINARY_OP => {
+                    const op = nd.u.binary.op;
+                    const l = nd.u.binary.left;
+                    const r = nd.u.binary.right;
+                    switch (op) {
+                        c.LP_OP_AND, c.LP_OP_OR => return self.predOk(l) and self.predOk(r),
+                        c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => {
+                            return (self.colOk(l) and isPlainLiteral(r)) or
+                                (isPlainLiteral(l) and self.colOk(r));
+                        },
+                        c.LP_OP_LIKE => {
+                            if (nd.u.binary.escape != null) return false;
+                            return self.colOk(l) and r != null and r.*.kind == c.LP_EXPR_LITERAL_STRING;
+                        },
+                        c.LP_OP_IS, c.LP_OP_ISNOT => {
+                            return self.colOk(l) and r != null and r.*.kind == c.LP_EXPR_LITERAL_NULL;
+                        },
+                        else => return false,
+                    }
+                },
+                c.LP_EXPR_BETWEEN => {
+                    const b = nd.u.between;
+                    return self.colOk(b.expr) and isPlainLiteral(b.low) and isPlainLiteral(b.high);
+                },
+                c.LP_EXPR_IN => {
+                    const in_e = nd.u.in;
+                    if (in_e.select != null) return false;
+                    if (!self.colOk(in_e.expr)) return false;
+                    if (in_e.values.count == 0) return false;
+                    for (0..@intCast(in_e.values.count)) |i| {
+                        if (!isPlainLiteral(in_e.values.items[i])) return false;
+                    }
+                    return true;
+                },
+                else => return false,
+            }
         }
     };
-    var ctx: Ctx = .{ .t_idx = t_idx, .outer = outer_tables, .key_col = key_col };
-    var visitor: c.LpVisitor = .{ .user_data = &ctx, .enter = Ctx.enter, .leave = null };
-    _ = c.lp_ast_walk(conj, &visitor);
-    return .{ .ok = ctx.ok and ctx.reads_t, .only_key = ctx.ok and ctx.reads_t and ctx.only_key };
+    var chk: Check = .{ .t_idx = t_idx, .outer = outer_tables, .key_col = key_col };
+    const ok = chk.predOk(node_opt);
+    return .{ .ok = ok and chk.reads_t, .only_key = ok and chk.reads_t and chk.only_key };
 }
 
 fn cloneReplacingCol(
@@ -1109,27 +1105,44 @@ fn cloneReplacingCol(
     return cloned;
 }
 
-fn isSimpleUncorrelatedSingleColIn(
+fn simpleUncorrelatedInTarget(
     scratch: std.mem.Allocator,
     query: std.mem.Allocator,
     sub_opt: ?*c.LpNode,
     outer_tables: []const TableRef,
     tc: TableColumns,
     guard: stack_guard.Guard,
-) !bool {
-    const sub_node = sub_opt orelse return false;
-    if (sub_node.kind != c.LP_STMT_SELECT) return false;
+) !?struct { path: []const u8, col: []const u8 } {
+    const sub_node = sub_opt orelse return null;
+    if (sub_node.kind != c.LP_STMT_SELECT) return null;
     const sub = &sub_node.u.select;
     if (sub.distinct != 0 or sub.group_by.count != 0 or sub.having != null or sub.limit != null or
-        sub.window_defs.count != 0 or sub.with != null or sub.result_columns.count != 1) return false;
-    const from: *c.LpNode = sub.from orelse return false;
-    if (from.kind != c.LP_FROM_TABLE) return false;
-    const rc: *c.LpNode = sub.result_columns.items[0] orelse return false;
-    if (rc.kind != c.LP_RESULT_COLUMN) return false;
-    const e: *c.LpNode = rc.u.result_column.expr orelse return false;
-    if (e.kind != c.LP_EXPR_COLUMN_REF) return false;
-    if (nodeContainsSubqueryOrExists(sub.where, true)) return false;
-    return !(try hasOuterRef(scratch, query, sub_node, outer_tables, tc, guard));
+        sub.window_defs.count != 0 or sub.with != null or sub.result_columns.count != 1) return null;
+    const from: *c.LpNode = sub.from orelse return null;
+    if (from.kind != c.LP_FROM_TABLE) return null;
+    const raw_path = stripQuotes(span(from.u.from_table.name));
+    if (raw_path.len == 0) return null;
+    const rc: *c.LpNode = sub.result_columns.items[0] orelse return null;
+    if (rc.kind != c.LP_RESULT_COLUMN) return null;
+    const e: *c.LpNode = rc.u.result_column.expr orelse return null;
+    if (e.kind != c.LP_EXPR_COLUMN_REF) return null;
+    if (nodeContainsSubqueryOrExists(sub.where, true)) return null;
+    if (try hasOuterRef(scratch, query, sub_node, outer_tables, tc, guard)) return null;
+    return .{ .path = raw_path, .col = stripQuotes(span(e.u.column_ref.column)) };
+}
+
+fn checkKeyCompat(
+    query: std.mem.Allocator,
+    inner_table: TableRef,
+    inner_col: *c.LpNode,
+    other_path: []const u8,
+    other_col: []const u8,
+    tc: TableColumns,
+) KeyCompat {
+    if (inner_table.node.kind != c.LP_FROM_TABLE or inner_table.path.len == 0 or other_path.len == 0) return .{};
+    const func = tc.key_compat orelse return .{ .in_filter = true, .direct_copy = true };
+    const in_col = stripQuotes(span(inner_col.u.column_ref.column));
+    return func(tc.ctx, query, inner_table.path, in_col, other_path, other_col);
 }
 
 fn maybeAppendKeyRestrictions(
@@ -1138,6 +1151,7 @@ fn maybeAppendKeyRestrictions(
     lp_arena: *c.arena_t,
     outer_conjuncts: []const *c.LpNode,
     outer_tables: []const TableRef,
+    inner_tables: []const TableRef,
     pairs: []const CorrPair,
     inner_where: *std.ArrayList(*c.LpNode),
     tc: TableColumns,
@@ -1148,13 +1162,16 @@ fn maybeAppendKeyRestrictions(
         if (ot.null_supplied or ot.node.kind != c.LP_FROM_TABLE or ot.path.len == 0) continue;
 
         const outer_k_name = stripQuotes(span(p.outer_col.u.column_ref.column));
+        const compat = checkKeyCompat(query, inner_tables[p.inner_idx], p.inner_col, ot.path, outer_k_name, tc);
+        if (!compat.in_filter and !compat.direct_copy) continue;
+
         var t_preds: std.ArrayList(*c.LpNode) = .empty;
         for (outer_conjuncts) |c_node| {
             const info = conjunctSingleOuterTable(c_node, p.outer_idx, outer_tables, outer_k_name);
             if (!info.ok) continue;
-            if (info.only_key) {
+            if (info.only_key and compat.direct_copy) {
                 try inner_where.append(scratch, try cloneReplacingCol(lp_arena, c_node, p.inner_col));
-            } else {
+            } else if (compat.in_filter) {
                 try t_preds.append(scratch, c.lp_node_clone(lp_arena, c_node) orelse return error.OutOfMemory);
             }
         }
@@ -1173,7 +1190,7 @@ fn maybeAppendKeyRestrictions(
             try inner_where.append(scratch, in_node);
         }
 
-        // Outer `outer_k IN (SELECT c FROM 'p' [WHERE ...])`: copy onto `inner_col`.
+        // Outer `outer_k IN (SELECT c FROM 'p' [WHERE ...])`: copy onto `inner_col` when key types are semi-compatible.
         for (outer_conjuncts) |c_node| {
             if (c_node.kind == c.LP_EXPR_IN and c_node.u.in.is_not == 0 and c_node.u.in.select != null and c_node.u.in.expr != null) {
                 const lhs: *c.LpNode = c_node.u.in.expr;
@@ -1181,14 +1198,17 @@ fn maybeAppendKeyRestrictions(
                     std.ascii.eqlIgnoreCase(stripQuotes(span(lhs.u.column_ref.column)), outer_k_name))
                 {
                     const r = resolveColRef(lhs, outer_tables, &.{});
-                    if (r == .inner and r.inner == p.outer_idx and
-                        (try isSimpleUncorrelatedSingleColIn(scratch, query, c_node.u.in.select, outer_tables, tc, guard)))
-                    {
-                        const in_node: *c.LpNode = c.lp_node_alloc(lp_arena, c.LP_EXPR_IN) orelse return error.OutOfMemory;
-                        in_node.u.in.expr = c.lp_node_clone(lp_arena, p.inner_col) orelse return error.OutOfMemory;
-                        in_node.u.in.select = c.lp_node_clone(lp_arena, c_node.u.in.select) orelse return error.OutOfMemory;
-                        try inner_where.append(scratch, in_node);
-                        break;
+                    if (r == .inner and r.inner == p.outer_idx) {
+                        if (try simpleUncorrelatedInTarget(scratch, query, c_node.u.in.select, outer_tables, tc, guard)) |sub_target| {
+                            const sub_path = try query.dupe(u8, sub_target.path);
+                            if (checkKeyCompat(query, inner_tables[p.inner_idx], p.inner_col, sub_path, sub_target.col, tc).in_filter) {
+                                const in_node: *c.LpNode = c.lp_node_alloc(lp_arena, c.LP_EXPR_IN) orelse return error.OutOfMemory;
+                                in_node.u.in.expr = c.lp_node_clone(lp_arena, p.inner_col) orelse return error.OutOfMemory;
+                                in_node.u.in.select = c.lp_node_clone(lp_arena, c_node.u.in.select) orelse return error.OutOfMemory;
+                                try inner_where.append(scratch, in_node);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1255,8 +1275,9 @@ fn tryCorrelatedScalarSubquery(
     const sub_node: *c.LpNode = sq.u.subquery.select orelse return error.CorrelatedSubqueryNotSupported;
     if (sub_node.kind != c.LP_STMT_SELECT) return error.CorrelatedSubqueryNotSupported;
     const sub = &sub_node.u.select;
-    if (sub.distinct != 0 or sub.group_by.count != 0 or sub.having != null or sub.limit != null or
-        sub.window_defs.count != 0 or sub.with != null or sub.result_columns.count != 1 or sub.from == null)
+    if (sub.distinct != 0 or sub.group_by.count != 0 or sub.having != null or sub.order_by.count != 0 or
+        sub.limit != null or sub.window_defs.count != 0 or sub.with != null or
+        sub.result_columns.count != 1 or sub.from == null)
     {
         return error.CorrelatedSubqueryNotSupported;
     }
@@ -1290,6 +1311,7 @@ fn tryCorrelatedScalarSubquery(
         lp_arena,
         outer_conjs,
         outer_tables,
+        inner_tables.items,
         split.pairs,
         &inner_where_list,
         tc,
@@ -1590,6 +1612,8 @@ test "sql_unnest HB1 refuses non-INNER shapes, count, COALESCE, OR, SELECT, HAVI
         "SELECT o.k FROM 'o.parquet' o WHERE o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k = o.k HAVING count(*) > 0)",
         "SELECT o.k FROM 'o.parquet' o WHERE o.v > (SELECT s.v FROM 's.parquet' s WHERE s.k = o.k)",
         "SELECT o.k FROM 'o.parquet' o WHERE o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k < o.k)",
+        "SELECT o.k FROM 'o.parquet' o WHERE o.v < (SELECT sum(s.v) FROM 's.parquet' s WHERE s.k = o.k ORDER BY missing)",
+        "SELECT o.k FROM 'o.parquet' o WHERE o.v < (SELECT sum(s.v) FROM 's.parquet' s WHERE s.k = o.k ORDER BY 2)",
         "SELECT * FROM 'o.parquet' o WHERE o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k = o.k)",
         "SELECT o.k FROM 'o.parquet' o LEFT JOIN 'p.parquet' p ON o.k = p.p_partkey WHERE o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k = p.p_partkey)",
     };
@@ -1597,9 +1621,27 @@ test "sql_unnest HB1 refuses non-INNER shapes, count, COALESCE, OR, SELECT, HAVI
         try testing.expectError(error.CorrelatedSubqueryNotSupported, step(sc, qa, q, .{}, TestTables.tc()));
     }
 
-    // Unsafe outer predicates (CAST, /) are NOT lifted into key restriction.
-    const q_unsafe_kr = "SELECT o.k FROM 'o.parquet' o WHERE CAST(o.only_o AS INTEGER) > 0 AND 10 / o.v > 1 AND o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k = o.k)";
+    // Unsafe/arithmetic outer predicates (CAST, /, +, -, *, unary -) are NOT lifted into key restriction.
+    const q_unsafe_kr = "SELECT o.k FROM 'o.parquet' o WHERE o.k + 1 > 0 AND -o.k < 0 AND o.k * 2 < 20 AND CAST(o.only_o AS INTEGER) > 0 AND 10 / o.v > 1 AND o.v > (SELECT avg(s.v) FROM 's.parquet' s WHERE s.k = o.k)";
     const rw_unsafe = (try step(sc, qa, q_unsafe_kr, .{}, TestTables.tc())).?;
     try testing.expect(std.mem.indexOf(u8, rw_unsafe, "CAST(") != null);
     try testing.expect(std.mem.indexOf(u8, rw_unsafe, "IN (SELECT") == null);
+    const cte_end = std.mem.indexOf(u8, rw_unsafe, ") SELECT").?;
+    try testing.expect(std.mem.indexOf(u8, rw_unsafe[0..cte_end], "s.k + 1") == null);
+    try testing.expect(std.mem.indexOf(u8, rw_unsafe[0..cte_end], "-s.k") == null);
+    try testing.expect(std.mem.indexOf(u8, rw_unsafe[0..cte_end], "s.k * 2") == null);
+
+    // Incompatible key_compat skips synthesized IN / direct key-filter copy without refusing the query.
+    const Incompat = struct {
+        fn incompat(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: []const u8) KeyCompat {
+            return .{ .in_filter = false, .direct_copy = false };
+        }
+    };
+    var tc_incompat = TestTables.tc();
+    tc_incompat.key_compat = Incompat.incompat;
+    const q_incompat = "SELECT o.k FROM 'o.parquet' o WHERE o.only_o > 0 AND o.k > 0 AND o.v < (SELECT sum(s.v) FROM 's.parquet' s WHERE s.k = o.k)";
+    const rw_incompat = (try step(sc, qa, q_incompat, .{}, tc_incompat)).?;
+    const cte_end_inc = std.mem.indexOf(u8, rw_incompat, ") SELECT").?;
+    try testing.expect(std.mem.indexOf(u8, rw_incompat[0..cte_end_inc], "IN (SELECT") == null);
+    try testing.expect(std.mem.indexOf(u8, rw_incompat[0..cte_end_inc], "s.k > 0") == null);
 }

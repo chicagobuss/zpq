@@ -129,13 +129,15 @@ expression in them. It must give one column. No row is NULL, as in DuckDB, and m
 subquery runs once, before the query, under the same memory limit, and its value compares as a column of its type does: a
 FLOAT column against a DOUBLE value compares as DOUBLE, and an integer does not compare with a DATE. It sees the
 query's `WITH` tables. Types: integers, DECIMAL, DOUBLE, DATE, TIMESTAMP, VARCHAR and BOOLEAN. An unsigned or
-millisecond-timestamp value is compared, but refused inside an expression, and as a `SELECT` item. A correlated scalar
-subquery in a top-level `WHERE` comparison (`=`, `<>`, `<`, `<=`, `>`, `>=` over `sum`, `avg`, `min` or `max` with
-equality ties `inner.k = outer.k` to non-null-supplied outer tables, no `GROUP BY`/`HAVING`/`DISTINCT`/`LIMIT`/window)
-is rewritten into a grouped `WITH` table joined on its correlation keys, so unmatched outer rows are provably dropped by
-the `WHERE` comparison. Refused by name (`SubqueryNotSupported`): correlated scalar subqueries in `SELECT`, `HAVING`,
-`OR`, `NOT`, `IS NULL`, `COALESCE`, `CASE`, with `count`, or over empty groups that are not provably false, and a value
-that is a FLOAT, a TIME, a timestamp with a time zone or nanoseconds, NaN, an infinity, or text with a NUL. A `SELECT`
+millisecond-timestamp value is compared, but refused inside an expression, and as a `SELECT` item. Refused by name
+(`SubqueryNotSupported`) for an uncorrelated scalar subquery: a value that is a FLOAT, a TIME, a timestamp with a time
+zone or nanoseconds, NaN, an infinity, or text with a NUL. A correlated scalar subquery in a top-level `WHERE` comparison
+(`=`, `<>`, `<`, `<=`, `>`, `>=` over `sum`, `avg`, `min` or `max` with equality ties `inner.k = outer.k` to
+non-null-supplied outer tables, no `GROUP BY`/`HAVING`/`ORDER BY`/`DISTINCT`/`LIMIT`/window) is rewritten into a grouped
+`WITH` table joined on its correlation keys, so unmatched outer rows are provably dropped by the `WHERE` comparison; its
+returned aggregate follows grouped-query and join type rules (including `FLOAT` and `NaN`). Refused by name
+(`SubqueryNotSupported`): correlated scalar subqueries in `SELECT`, `HAVING`, `OR`, `NOT`, `IS NULL`, `COALESCE`, `CASE`,
+with `count`, with an inner `ORDER BY`, or over empty groups that are not provably false. A `SELECT`
 item that holds a subquery needs an alias. `--explain` is not available.
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The

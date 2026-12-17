@@ -429,10 +429,62 @@ fn correlated(req: Request, outer: []const u8, text: []const u8, err: anyerror) 
     return error.SubqueryNotSupported;
 }
 
+fn colSchemaElem(
+    req: Request,
+    arena: std.mem.Allocator,
+    table_path: []const u8,
+    col_name: []const u8,
+    single_file_only: bool,
+) ?schema.SchemaElement {
+    if (req.mem_store) |st| if (st.get(table_path)) |tbl| {
+        for (tbl.names, tbl.elems) |n, elem| {
+            if (std.ascii.eqlIgnoreCase(n, col_name)) return elem;
+        }
+        return null;
+    };
+    if (std.mem.startsWith(u8, table_path, "s3://")) return null;
+    const matches = zpq.frontend.expandGlob(arena, req.io, table_path, req.env, null) catch return null;
+    if (matches.len == 0 or (single_file_only and matches.len != 1)) return null;
+    const m = local_fs.mapFile(matches[0]) catch return null;
+    defer m.unmap();
+    const meta = metadata.open(arena, m.bytes) catch return null;
+    const leaf = metadata.resolveColumn(&meta, col_name) catch return null;
+    return metadata.leafSchemaElement(&meta, leaf);
+}
+
 fn runUnnest(req: Request, sql: []const u8) !?[]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(req.gpa);
     defer scratch_state.deinit();
-    const tc: sql_unnest.TableColumns = .{ .ctx = req.host.ctx, .columns = req.host.table_columns };
+    const KeyCtx = struct {
+        req: Request,
+        fn keyCompat(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            inner_table: []const u8,
+            inner_col: []const u8,
+            outer_table: []const u8,
+            outer_col: []const u8,
+        ) sql_unnest.KeyCompat {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const inner_elem = colSchemaElem(self.req, arena, inner_table, inner_col, false) orelse return .{};
+            const outer_elem = colSchemaElem(self.req, arena, outer_table, outer_col, true) orelse return .{};
+            const inner_dom = zpq.core.join_lookup.KeyDomain.of(inner_elem) orelse return .{};
+            const outer_dom = zpq.core.join_lookup.KeyDomain.of(outer_elem) orelse return .{};
+            const in_ok = inner_dom.reads(outer_dom) != null;
+            const copy_ok = in_ok and std.meta.eql(inner_dom, outer_dom) and inner_elem.type == outer_elem.type;
+            return .{ .in_filter = in_ok, .direct_copy = copy_ok };
+        }
+        fn columns(raw: *anyopaque, arena: std.mem.Allocator, table: []const u8) anyerror![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.req.host.table_columns(self.req.host.ctx, arena, table);
+        }
+    };
+    var kctx: KeyCtx = .{ .req = req };
+    const tc: sql_unnest.TableColumns = .{
+        .ctx = &kctx,
+        .columns = KeyCtx.columns,
+        .key_compat = KeyCtx.keyCompat,
+    };
     return sql_unnest.step(scratch_state.allocator(), req.arena, sql, req.admit, tc) catch |err| switch (err) {
         error.CorrelatedSubqueryNotSupported => {
             req.stager.say("sql: a correlated scalar subquery is supported only in a top-level WHERE comparison with sum, avg, min or max\n");

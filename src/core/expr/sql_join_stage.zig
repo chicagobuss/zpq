@@ -14,12 +14,22 @@ const decimal = @import("../parquet/decimal.zig");
 const hash_join = @import("../join/hash_join.zig");
 const span = join.span;
 
+pub const Residual = struct {
+    refs: []const Ref,
+    names: []const []const u8,
+    predicate: syntax.Predicate,
+};
+
 /// One table of the FROM: the columns the join reads of it, computed key expressions, and its own conditions.
 pub const Input = struct {
     path: []const u8,
     columns: []const []const u8,
     extra: []const ExtraCol = &.{},
     where: ?[]const u8,
+    left_join: bool = false,
+    null_supplied: bool = false,
+    deps: u64 = 0,
+    left_residual: ?Residual = null,
 };
 
 pub const ExtraCol = struct {
@@ -30,7 +40,7 @@ pub const ExtraCol = struct {
 
 /// A column: its table, and its place among that table's `Input.columns` (or `Input.extra` when `extra`).
 pub const Ref = struct { table: usize, at: usize, extra: bool = false };
-pub const Edge = struct { left: Ref, right: Ref };
+pub const Edge = struct { left: Ref, right: Ref, is_left: bool = false };
 pub const Output = struct { ref: Ref, name: []const u8 };
 
 pub const Plan = struct {
@@ -157,7 +167,8 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     var conjuncts: std.ArrayList(*c.LpNode) = .empty;
     var nulls: std.ArrayList(join.NullSide) = .empty;
     try join.flattenFrom(from, &nodes, &conjuncts, &nulls, a);
-    if (nulls.items.len != 0 or nodes.items.len != t.paths.len) return error.UnsupportedJoin;
+    if (nodes.items.len != t.paths.len) return error.UnsupportedJoin;
+    for (nulls.items) |ns| if (ns.table == 0) return error.UnsupportedJoin;
     try join.flatten(sel.where, &conjuncts, a);
 
     const n = nodes.items.len;
@@ -172,8 +183,20 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     const sides: join.Sides = .{ .t = t, .tables = all, .aliases = aliases };
     try expandStars(a, sel, sides, using);
     try nameItems(a, sel, sql_parser.selectAsWritten(sql, markers));
-    try refuseMisuse(a, p.root, conjuncts.items, sides);
+    var all_conds: std.ArrayList(*c.LpNode) = .empty;
+    try all_conds.appendSlice(a, conjuncts.items);
+    for (nulls.items) |ns| try all_conds.appendSlice(a, ns.on.items);
+    try refuseMisuse(a, p.root, all_conds.items, sides);
     if (try join.hoistOrs(a, p, sides, conjuncts.items)) |rewritten| conjuncts = rewritten;
+
+    const left_join = try a.alloc(bool, n);
+    @memset(left_join, false);
+    const null_supplied = try a.alloc(bool, n);
+    @memset(null_supplied, false);
+    for (nulls.items) |ns| {
+        left_join[ns.table] = true;
+        null_supplied[ns.table] = true;
+    }
 
     var cols: Columns = .{
         .a = a,
@@ -186,8 +209,13 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
     @memset(cols.extra, .empty);
     const wheres = try a.alloc(std.ArrayList(*c.LpNode), n);
     @memset(wheres, .empty);
+    const deps = try a.alloc(u64, n);
+    @memset(deps, 0);
+    const left_residuals = try a.alloc(?Residual, n);
+    @memset(left_residuals, null);
     var edges: std.ArrayList(Edge) = .empty;
     var across: std.ArrayList(*c.LpNode) = .empty;
+
     const parent = try a.alloc(usize, n);
     for (parent, 0..) |*slot, i| slot.* = i;
     var deferred: std.ArrayList(*c.LpNode) = .empty;
@@ -196,19 +224,75 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         for (refs) |ref| if (try sides.at(ref) == null) return error.UnsupportedJoin;
         const reads = try sides.reads(node, a);
         if (@popCount(reads) == 1) {
-            for (refs) |ref| ref.u.column_ref.table = null;
-            try wheres[@ctz(reads)].append(a, node);
+            const tbl = @ctz(reads);
+            if (!null_supplied[tbl]) {
+                for (refs) |ref| ref.u.column_ref.table = null;
+                try wheres[tbl].append(a, node);
+                continue;
+            }
+            try across.append(a, node);
             continue;
         }
         if (try join.keyEquality(sides, node)) |eq| if (sides.keyable(eq.l, eq.l_ref, eq.x, eq.x_ref)) {
-            try edges.append(a, .{ .left = try cols.add(eq.l, eq.l_ref), .right = try cols.add(eq.x, eq.x_ref) });
-            ufUnite(parent, eq.l, eq.x);
-            continue;
+            if (!left_join[@max(eq.l, eq.x)]) {
+                try edges.append(a, .{ .left = try cols.add(eq.l, eq.l_ref), .right = try cols.add(eq.x, eq.x_ref) });
+                ufUnite(parent, eq.l, eq.x);
+                continue;
+            }
         };
         try deferred.append(a, node);
     }
+    for (nulls.items) |ns| {
+        const r = ns.table;
+        var ns_deferred: std.ArrayList(*c.LpNode) = .empty;
+        var ns_res: std.ArrayList(*c.LpNode) = .empty;
+        for (ns.on.items) |node| {
+            const refs = try join.columnRefs(node, a);
+            for (refs) |ref| {
+                const tbl = try sides.at(ref) orelse return error.UnsupportedJoin;
+                if (tbl > r) return error.UnsupportedJoin;
+            }
+            const reads = try sides.reads(node, a);
+            if (@popCount(reads) == 1 and @ctz(reads) == r) {
+                for (refs) |ref| ref.u.column_ref.table = null;
+                try wheres[r].append(a, node);
+                continue;
+            }
+            if (try join.keyEquality(sides, node)) |eq| if (sides.keyable(eq.l, eq.l_ref, eq.x, eq.x_ref)) {
+                if (eq.l == r or eq.x == r) {
+                    const other = if (eq.l == r) eq.x else eq.l;
+                    deps[r] |= @as(u64, 1) << @intCast(other);
+                    try edges.append(a, .{ .left = try cols.add(eq.l, eq.l_ref), .right = try cols.add(eq.x, eq.x_ref), .is_left = true });
+                    ufUnite(parent, eq.l, eq.x);
+                    continue;
+                }
+            };
+            try ns_deferred.append(a, node);
+        }
+        for (ns_deferred.items) |node| {
+            if (try exprKeyEquality(a, sides, node)) |eq| if (eq.lt == r or eq.rt == r) {
+                if (ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
+                    const other = if (eq.lt == r) eq.rt else eq.lt;
+                    deps[r] |= @as(u64, 1) << @intCast(other);
+                    const l_ref = try exprOperand(a, p, &cols, eq.lt, eq.l_node);
+                    const r_ref = try exprOperand(a, p, &cols, eq.rt, eq.r_node);
+                    try edges.append(a, .{ .left = l_ref, .right = r_ref, .is_left = true });
+                    ufUnite(parent, eq.lt, eq.rt);
+                    continue;
+                }
+            };
+            try ns_res.append(a, node);
+        }
+        if (ns_res.items.len > 0) {
+            left_residuals[r] = try buildResidual(a, p, sides, &cols, t.paths[r], ns_res.items, markers);
+            for (left_residuals[r].?.refs) |ref| if (ref.table != r) {
+                deps[r] |= @as(u64, 1) << @intCast(ref.table);
+            };
+        }
+        if (deps[r] == 0) deps[r] = 1;
+    }
     for (deferred.items) |node| {
-        if (try exprKeyEquality(a, sides, node)) |eq| if (ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
+        if (try exprKeyEquality(a, sides, node)) |eq| if (!left_join[@max(eq.lt, eq.rt)] and ufFind(parent, eq.lt) != ufFind(parent, eq.rt)) {
             const l_ref = try exprOperand(a, p, &cols, eq.lt, eq.l_node);
             const r_ref = try exprOperand(a, p, &cols, eq.rt, eq.r_node);
             try edges.append(a, .{ .left = l_ref, .right = r_ref });
@@ -217,6 +301,10 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         };
         try across.append(a, node);
     }
+    for (edges.items) |e| if (!e.is_left) {
+        if (left_join[e.left.table] and !left_join[e.right.table]) deps[e.right.table] |= @as(u64, 1) << @intCast(e.left.table);
+        if (left_join[e.right.table] and !left_join[e.left.table]) deps[e.left.table] |= @as(u64, 1) << @intCast(e.right.table);
+    };
 
     // The reader: the query with the joined rows for its FROM. A selected column keeps the name the query gave it.
     const named = try a.alloc(?[:0]const u8, @intCast(sel.result_columns.count));
@@ -267,6 +355,10 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, markers: literals.Markers, 
         .columns = cols.of[i].items,
         .extra = cols.extra[i].items,
         .where = if (try join.andOf(a, wheres[i].items)) |w| try join.toSql(a, p, w) else null,
+        .left_join = left_join[i],
+        .null_supplied = null_supplied[i],
+        .deps = deps[i],
+        .left_residual = left_residuals[i],
     };
     return .{
         .inputs = inputs,
@@ -564,6 +656,42 @@ fn exprOperand(a: std.mem.Allocator, p: join.Parsed, cols: *Columns, table: usiz
     return cols.addExpr(table, expr_sql, display);
 }
 
+fn buildResidual(
+    a: std.mem.Allocator,
+    p: join.Parsed,
+    sides: join.Sides,
+    cols: *Columns,
+    base_path: []const u8,
+    nodes: []const *c.LpNode,
+    markers: literals.Markers,
+) !Residual {
+    var refs_list: std.ArrayList(Ref) = .empty;
+    var names_list: std.ArrayList([]const u8) = .empty;
+    for (nodes) |node| {
+        for (try join.columnRefs(node, a)) |ref| {
+            const tbl = (try sides.at(ref)).?;
+            const col_ref = try cols.add(tbl, ref);
+            const rname = for (refs_list.items, names_list.items) |prev, pname| {
+                if (std.meta.eql(prev, col_ref)) break pname;
+            } else blk: {
+                const cand = try std.fmt.allocPrint(a, "__zpq_res_{d}", .{refs_list.items.len});
+                try refs_list.append(a, col_ref);
+                try names_list.append(a, cand);
+                break :blk cand;
+            };
+            ref.u.column_ref.table = null;
+            ref.u.column_ref.column = (try a.dupeSentinel(u8, rname, 0)).ptr;
+            ref.u.column_ref.quoted &= ~@as(@TypeOf(ref.u.column_ref.quoted), c.LP_QUOTED_COLUMN);
+        }
+    }
+    const combined = (try join.andOf(a, nodes)).?;
+    const where_sql = try join.toSql(a, p, combined);
+    const pred_sql = try std.fmt.allocPrint(a, "SELECT 1 FROM '{s}' WHERE {s}", .{ base_path, where_sql });
+    const parsed = try sql_parser.parsePiece(a, pred_sql, markers);
+    const pred = parsed.syntax.?.filter orelse return error.UnsupportedJoin;
+    return .{ .refs = refs_list.items, .names = names_list.items, .predicate = pred };
+}
+
 fn firstWhereCol(a: std.mem.Allocator, nodes: []const *c.LpNode) !?[]const u8 {
     for (nodes) |w| {
         const refs = try join.columnRefs(w, a);
@@ -689,5 +817,25 @@ test "a plan gives each table its own conditions, joins on the keys and leaves t
     try t.expectEqual(@as(usize, 0), cross_cnt.edges.len);
     try t.expectEqual(@as(usize, 1), cross_cnt.outputs.len);
 
-    try t.expectError(error.UnsupportedJoin, plan(a, "SELECT a.k FROM 'x' a LEFT JOIN 'y' b ON a.k = b.k", .{}, tables, "rows"));
+    try t.expectError(error.UnsupportedJoin, plan(a, "SELECT a.k FROM 'x' a RIGHT JOIN 'y' b ON a.k = b.k", .{}, tables, "rows"));
+    const left_p = try plan(a, "SELECT a.k, b.v FROM 'x' a LEFT JOIN 'y' b ON a.k = b.k AND a.v > 0 AND b.w = 1 WHERE b.v IS NULL", .{}, tables, "rows");
+    try t.expect(left_p.inputs[1].left_join);
+    try t.expect(left_p.inputs[1].null_supplied);
+    try t.expectEqualStrings("w = 1", left_p.inputs[1].where.?);
+    try t.expect(left_p.inputs[1].left_residual != null);
+    try t.expect(left_p.reader.syntax.?.filter != null);
+
+    // A JOIN C LEFT JOIN B must not introduce circular deps between C (INNER) and B (LEFT).
+    const chain_tables: join.Tables = .{ .paths = &.{ "a", "c", "b" }, .rows = &.{}, .ctx = &arena, .has = struct {
+        fn has(_: *const anyopaque, table: usize, name: []const u8) bool {
+            return std.mem.eql(u8, name, "k") or std.mem.eql(u8, name, "v") or
+                (table == 2 and (std.mem.eql(u8, name, "w") or std.mem.eql(u8, name, "order")));
+        }
+    }.has };
+    const chain_p = try plan(a, "SELECT a.k, b.w FROM 'a' a JOIN 'c' c ON a.k = c.k LEFT JOIN 'b' b ON c.k = b.k AND c.v < b.\"order\"", .{}, chain_tables, "rows");
+    try t.expectEqual(@as(u64, 0), chain_p.inputs[1].deps);
+    try t.expectEqual(@as(u64, @as(u64, 1) << 1), chain_p.inputs[2].deps);
+    try t.expect(chain_p.inputs[2].left_residual != null);
+    try t.expectEqualStrings("__zpq_res_0", chain_p.inputs[2].left_residual.?.names[0]);
+    try t.expectEqualStrings("__zpq_res_1", chain_p.inputs[2].left_residual.?.names[1]);
 }

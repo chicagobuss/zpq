@@ -15,7 +15,10 @@ const agg_plan = @import("../core/agg_plan.zig");
 const decimal_mod = @import("../core/parquet/decimal.zig");
 const expr_ast = @import("../core/expr/ast.zig");
 const expr_agg = @import("../core/expr/agg.zig");
+const filter_ast = @import("../core/filter/ast.zig");
+const filter_eval = @import("../core/filter/eval.zig");
 const filter_selection = @import("../core/filter/selection.zig");
+const hash_join = @import("../core/join/hash_join.zig");
 const scan = @import("../core/scan.zig");
 const owned_merge = @import("../core/scan/owned_merge.zig");
 const orderSensitive = @import("../core/scan/plan.zig").orderSensitive;
@@ -44,7 +47,6 @@ const BATCH_ROWS = 16_384;
 /// Whether a block over a join folds here rather than reading stored rows. The query's shape alone decides: never
 /// `threads`, the memory limit or a row count, and a refusal here is the query's.
 pub fn takes(q: *const Aggregate) bool {
-    if (q.filter != null) return false;
     const keys = q.keys orelse {
         // Nothing charges a set of distinct values here.
         for (q.calls) |call| if (call.func == .count_distinct) return false;
@@ -102,7 +104,13 @@ fn attempt(
         .meta = meta,
     };
     defer f.deinit();
-    f.reads = agg_plan.consumedColumns(f.arena, q.calls, f.keys, plan.outputs.len) catch |e| return charged.refusal(e);
+    const reads = agg_plan.consumedColumns(f.arena, q.calls, f.keys, plan.outputs.len) catch |e| return charged.refusal(e);
+    if (q.filter) |flt| agg_plan.markFilterColumns(f.arena, flt, reads) catch |e| return charged.refusal(e);
+    f.reads = reads;
+    const can_null = f.arena.alloc(bool, plan.outputs.len) catch |e| return charged.refusal(e);
+    for (plan.outputs, can_null) |oc, *cn| cn.* = join_input.sideCanNull(plan.steps, oc.side);
+    f.can_null = can_null;
+    const last_st = plan.steps[plan.steps.len - 1];
     join_stage.runWithConsumer(gpa, io, budget, plan, .{
         .ptr = &f,
         .consume = Fold.consume,
@@ -111,7 +119,7 @@ fn attempt(
         .start_job = Fold.startJob,
         .finish_job = Fold.finishJob,
         .on_abort = Fold.abort,
-        .consume_count = if (countsRows(q)) Fold.count else null,
+        .consume_count = if (countsRows(q) and last_st.kind == .inner and last_st.residual == null) Fold.count else null,
         // The buffer, up to 20 bytes a value, and about as much again for the keys, ids and arguments worked out from it.
         .worker_bytes = @max(2 << 20, 3 * 20 * BATCH_ROWS * std.mem.countScalar(bool, f.reads, true)),
     }) catch |e| return charged.refusal(e);
@@ -120,7 +128,7 @@ fn attempt(
 
 /// Whether the answer is the number of joined rows and nothing else.
 fn countsRows(q: *const BoundQuery) bool {
-    if (q.keys != null) return false;
+    if (q.keys != null or q.filter != null) return false;
     for (q.calls) |call| if (call.func != .count or call.arg != null or call.where != null) return false;
     return true;
 }
@@ -164,6 +172,7 @@ const Fold = struct {
     meta: *const schema.FileMetaData,
     ordered: bool,
     reads: []const bool = &.{},
+    can_null: []const bool = &.{},
     lookup: []?usize = &.{},
     /// A table a worker, or a job when `ordered`; those merge into `parts` as the jobs finish.
     tables: []expr_agg.GroupTable = &.{},
@@ -251,6 +260,10 @@ const Fold = struct {
 
     fn consume(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
         const f: *Fold = @ptrCast(@alignCast(ptr));
+        if (countsRows(f.q)) {
+            _ = f.counted.fetchAdd(batch.len, .monotonic);
+            return;
+        }
         const w = &f.workers[batch.worker];
         f.take(w, batch) catch |e| return w.charged.refusal(e);
     }
@@ -274,9 +287,13 @@ const Fold = struct {
         var lo: usize = 0;
         while (lo < batch.len) {
             const n = @min(batch.len - lo, BATCH_ROWS - w.rows);
-            for (f.plan.outputs, f.reads, w.cols, w.defs, w.nulls) |out, read, *dst, defs, *nulls| if (read) {
+            for (f.plan.outputs, f.reads, f.can_null, w.cols, w.defs, w.nulls) |out, read, can_null, *dst, defs, *nulls| if (read) {
                 const src = if (out.side == 0) batch.probe_cols[out.col] else batch.build_cols[out.side - 1][out.col];
-                try gather(dst, defs, nulls, w.rows, src, batch.side_rows[out.side][lo..][0..n]);
+                if (can_null) {
+                    try gather(true, dst, defs, nulls, w.rows, src, batch.side_rows[out.side][lo..][0..n]);
+                } else {
+                    try gather(false, dst, defs, nulls, w.rows, src, batch.side_rows[out.side][lo..][0..n]);
+                }
             };
             w.rows += n;
             lo += n;
@@ -302,11 +319,18 @@ const Fold = struct {
             };
         }
         var sel = try filter_selection.SelectionVector.init(a, n);
+        var kept: usize = n;
         defer {
             w.folded += n;
-            w.matched += n;
+            w.matched += kept;
             w.rows = 0;
             @memset(w.nulls, false);
+        }
+        if (f.q.filter) |flt| {
+            const flt_batch: Batch = .{ .cols = cols, .num_rows = n };
+            try filter_eval.evaluate(flt, &flt_batch, &sel, f.lookup, a);
+            kept = sel.count();
+            if (kept == 0) return;
         }
         if (f.q.keys == null) {
             const batch: Batch = .{ .cols = cols, .num_rows = n };
@@ -378,12 +402,22 @@ const Fold = struct {
 };
 
 /// Appends rows `idx` of `src` at `at` to the buffer `dst`, its levels in `defs` from the first NULL of a batch on.
-fn gather(dst: *Column, defs: []u32, nulls: *bool, at: usize, src: Column, idx: []const u32) !void {
+fn gather(comptime may_empty: bool, dst: *Column, defs: []u32, nulls: *bool, at: usize, src: Column, idx: []const u32) !void {
     const info = src.nullInfo();
     if (info.def_levels) |levels| {
         var valid: u32 = 1;
         for (idx, defs[at..][0..idx.len]) |r, *d| {
-            d.* = @intFromBool(levels[r] >= info.max_def);
+            d.* = if (may_empty and r == hash_join.EMPTY) 0 else @intFromBool(levels[r] >= info.max_def);
+            valid &= d.*;
+        }
+        if (valid == 0 and !nulls.*) {
+            @memset(defs[0..at], 1);
+            nulls.* = true;
+        }
+    } else if (may_empty) {
+        var valid: u32 = 1;
+        for (idx, defs[at..][0..idx.len]) |r, *d| {
+            d.* = @intFromBool(r != hash_join.EMPTY);
             valid &= d.*;
         }
         if (valid == 0 and !nulls.*) {
@@ -397,13 +431,27 @@ fn gather(dst: *Column, defs: []u32, nulls: *bool, at: usize, src: Column, idx: 
             const out = @constCast(d.values)[at..][0..idx.len];
             switch (src) {
                 inline else => |s, from| if (comptime from == to or (from == .i32 and to == .i64)) {
-                    if (s.codesOnly()) {
-                        for (idx, out) |r, *v| v.* = widen(T, s.dict[s.codes.?[r]]);
-                    } else for (idx, out) |r, *v| v.* = widen(T, s.values[r]);
+                    if (may_empty) {
+                        if (s.codesOnly()) {
+                            for (idx, out) |r, *v| v.* = if (r == hash_join.EMPTY) emptyValue(T) else widen(T, s.dict[s.codes.?[r]]);
+                        } else for (idx, out) |r, *v| v.* = if (r == hash_join.EMPTY) emptyValue(T) else widen(T, s.values[r]);
+                    } else {
+                        if (s.codesOnly()) {
+                            for (idx, out) |r, *v| v.* = widen(T, s.dict[s.codes.?[r]]);
+                        } else for (idx, out) |r, *v| v.* = widen(T, s.values[r]);
+                    }
                 } else return error.BadColumn,
             }
         },
     }
+}
+
+inline fn emptyValue(comptime T: type) T {
+    return switch (T) {
+        bool => false,
+        []const u8 => &.{},
+        else => 0,
+    };
 }
 
 /// A stored value as the buffer holds it: an unsigned integer stored as INT32 is the only one wider there.
@@ -423,7 +471,7 @@ test "gather reads an unsigned column by its values or by its codes alone" {
         var defs: [2]u32 = undefined;
         var nulls = false;
         var dst: Column = .{ .i64 = .{ .values = &out } };
-        try gather(&dst, &defs, &nulls, 0, src, &.{ 2, 1 });
+        try gather(false, &dst, &defs, &nulls, 0, src, &.{ 2, 1 });
         try testing.expectEqual([_]i64{ 7, 4_000_000_000 }, out);
     }
 }

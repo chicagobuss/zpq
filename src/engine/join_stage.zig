@@ -7,6 +7,11 @@
 const std = @import("std");
 const schema = @import("../core/schema.zig");
 const expr_ast = @import("../core/expr/ast.zig");
+const expr_program = @import("../core/expr/program.zig");
+const filter_ast = @import("../core/filter/ast.zig");
+const filter_parser = @import("../core/filter/parser.zig");
+const filter_eval = @import("../core/filter/eval.zig");
+const filter_selection = @import("../core/filter/selection.zig");
 const core_memory = @import("../core/memory.zig");
 const spawn = @import("../core/spawn.zig");
 const consumer = @import("../core/consumer.zig");
@@ -20,12 +25,22 @@ pub const CHUNK_ROWS = join_input.CHUNK_ROWS;
 pub const Error = join_input.Error;
 pub const Input = join_input.Input;
 pub const KeyPair = join_input.KeyPair;
+pub const StepKind = join_input.StepKind;
+pub const ResidualCol = join_input.ResidualCol;
+pub const ResidualSpec = join_input.ResidualSpec;
+pub const PassMode = join_input.PassMode;
 pub const StepSpec = join_input.StepSpec;
 pub const OutCol = join_input.OutCol;
 pub const Plan = join_input.Plan;
 pub const MatchedBatch = join_input.MatchedBatch;
 pub const Consumer = join_input.Consumer;
 pub const Result = join_sink.Result;
+
+const BoundResidual = struct {
+    filter: filter_ast.Filter,
+    cols: []const ResidualCol,
+    lookup: []const ?usize,
+};
 
 const Column = join_input.Column;
 const RgSpan = join_input.RgSpan;
@@ -46,6 +61,7 @@ const RunnerCtx = struct {
     probe_meta: SideMeta,
     probe_need: []const bool,
     steps: []const BuiltStep,
+    residuals: []const ?BoundResidual,
     build_cols: []const []const Column,
     pq_rg_list: []const RgSpan,
     pq_rg_ests: []const usize = &.{},
@@ -64,6 +80,7 @@ const RunnerCtx = struct {
     fail_job: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     max_rows: ?u64 = null,
     emitted_rows: std.atomic.Value(u64) = .init(0),
+    probe_calls: std.atomic.Value(usize) = .init(0),
 
     fn setError(self: *RunnerCtx, job: usize, e: anyerror) void {
         self.err_lock.lockUncancelable(self.io);
@@ -94,9 +111,13 @@ const WorkerBuffers = struct {
     charged: core_memory.Charged,
     cascade_arenas: []std.heap.ArenaAllocator,
     cascade_inited: usize = 0,
+    res_arenas: []std.heap.ArenaAllocator,
+    res_inited: usize = 0,
     scratches: []hash_join.ProbeScratch,
     pairs: []hash_join.Pairs,
     side_stacks: [][][]u32,
+    out_stacks: [][][]u32,
+    res_tmp_idx: []u32,
     mb_slices: [][]const u32,
     key_cols_buf: [][]Column,
 
@@ -110,9 +131,12 @@ const WorkerBuffers = struct {
         const pairs = try a.alloc(hash_join.Pairs, k);
         for (pairs) |*p| p.* = .{ .probe = try a.alloc(u32, PAIR_BUF_CAP), .build = try a.alloc(u32, PAIR_BUF_CAP) };
         const side_stacks = try a.alloc([][]u32, k);
-        for (side_stacks, 0..) |*arr, s| {
+        const out_stacks = try a.alloc([][]u32, k);
+        for (side_stacks, out_stacks, 0..) |*arr, *oarr, s| {
             arr.* = try a.alloc([]u32, s + 2);
             for (arr.*) |*b| b.* = try a.alloc(u32, PAIR_BUF_CAP);
+            oarr.* = try a.alloc([]u32, s + 2);
+            for (oarr.*) |*b| b.* = try a.alloc(u32, PAIR_BUF_CAP);
         }
         const key_cols_buf = try a.alloc([]Column, k);
         for (steps, key_cols_buf) |sp, *kc| kc.* = try a.alloc(Column, sp.keys.len);
@@ -121,9 +145,12 @@ const WorkerBuffers = struct {
             .buf_arena = ba,
             .charged = .{ .child = gpa, .budget = budget },
             .cascade_arenas = try a.alloc(std.heap.ArenaAllocator, k),
+            .res_arenas = try a.alloc(std.heap.ArenaAllocator, k),
             .scratches = scratches,
             .pairs = pairs,
             .side_stacks = side_stacks,
+            .out_stacks = out_stacks,
+            .res_tmp_idx = try a.alloc(u32, PAIR_BUF_CAP),
             .mb_slices = try a.alloc([]const u32, k + 1),
             .key_cols_buf = key_cols_buf,
         };
@@ -134,10 +161,15 @@ const WorkerBuffers = struct {
             ca.* = std.heap.ArenaAllocator.init(self.charged.allocator());
             self.cascade_inited += 1;
         }
+        for (self.res_arenas) |*ra| {
+            ra.* = std.heap.ArenaAllocator.init(self.charged.allocator());
+            self.res_inited += 1;
+        }
     }
 
     fn deinit(self: *WorkerBuffers) void {
         for (self.cascade_arenas[0..self.cascade_inited]) |*ca| ca.deinit();
+        for (self.res_arenas[0..self.res_inited]) |*ra| ra.deinit();
         for (self.scratches) |*sc| sc.deinit();
         self.buf_arena.deinit();
         self.* = undefined;
@@ -189,7 +221,7 @@ fn runJob(
     if (ctx.cons.wait_window) |wf| try wf(ctx.cons.ptr, desc.chunk_id);
     for (ctx.probe_meta.mem_tbl.?.cols, ctx.probe_need, probe_cols) |c, needed, *dst|
         dst.* = if (needed) try c.sliceRows(desc.mem_lo, desc.num_rows) else c;
-    try processProbeChunk(ctx, wb, desc.chunk_id, probe_cols, desc.num_rows);
+    try processProbeChunk(ctx, wb, desc.chunk_id, desc.mem_lo, probe_cols, desc.num_rows);
     if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, job);
 }
 
@@ -265,7 +297,7 @@ fn processParquetRg(
         for (ctx.probe_need, 0..) |needed, ci| {
             probe_cols[ci] = if (needed) try full_rg_cols[ci].sliceRows(lo, n) else undefined;
         }
-        try processProbeChunk(ctx, wb, chunk_id, probe_cols, n);
+        try processProbeChunk(ctx, wb, chunk_id, sp.row_start + lo, probe_cols, n);
     }
     if (ctx.cons.finish_job) |finish| try finish(ctx.cons.ptr, wb.worker, rg_idx);
 }
@@ -274,6 +306,7 @@ fn processProbeChunk(
     ctx: *RunnerCtx,
     wb: *WorkerBuffers,
     chunk_id: usize,
+    chunk_row_start: usize,
     probe_cols: []const Column,
     rows: usize,
 ) !void {
@@ -282,27 +315,196 @@ fn processProbeChunk(
     for (ctx.plan.steps[0].keys, 0..) |kp, ki| keys0[ki] = probe_cols[kp.left_col];
 
     const chunk0 = try step0.table.prepareProbe(&wb.scratches[0], keys0, rows);
-    if (ctx.steps.len == 1) if (ctx.cons.consume_count) |cc| {
+    if (ctx.steps.len == 1 and ctx.plan.steps[0].kind == .inner and ctx.residuals[0] == null) if (ctx.cons.consume_count) |cc| {
         try cc(ctx.cons.ptr, chunk_id, try step0.table.countMatches(&chunk0, null));
         try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
         return;
     };
 
-    var cursor0: hash_join.Cursor = .{};
-    var pairs0 = &wb.pairs[0];
+    if (ctx.plan.steps[0].kind == .inner and ctx.residuals[0] == null) {
+        var cursor0: hash_join.Cursor = .{};
+        var pairs0 = &wb.pairs[0];
+        while (true) {
+            if (ctx.stopped(wb.job)) return error.JoinAborted;
+            pairs0.len = 0;
+            _ = ctx.probe_calls.fetchAdd(1, .monotonic);
+            const done = try step0.table.probe(&chunk0, null, &cursor0, pairs0);
+            if (pairs0.len > 0) {
+                const side_rows = wb.side_stacks[0];
+                @memcpy(side_rows[0][0..pairs0.len], pairs0.probe[0..pairs0.len]);
+                @memcpy(side_rows[1][0..pairs0.len], pairs0.build[0..pairs0.len]);
+                try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, 1, side_rows, pairs0.len);
+            }
+            if (done) break;
+        }
+    } else {
+        try probeLeftOrResidual(ctx, wb, chunk_id, chunk_row_start, probe_cols, 0, &chunk0, null, rows);
+    }
+    try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
+}
+
+inline fn atomicBitSet(bits: []std.atomic.Value(u64), idx: usize) bool {
+    const mask = @as(u64, 1) << @as(u6, @intCast(idx & 63));
+    return (bits[idx >> 6].load(.monotonic) & mask) != 0;
+}
+
+inline fn setAtomicBit(bits: []std.atomic.Value(u64), idx: usize) void {
+    const mask = @as(u64, 1) << @as(u6, @intCast(idx & 63));
+    if ((bits[idx >> 6].load(.monotonic) & mask) == 0) {
+        _ = bits[idx >> 6].fetchOr(mask, .acq_rel);
+    }
+}
+
+fn evalResidual(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    step_idx: usize,
+    probe_cols: []const Column,
+    prev_rows: ?[][]u32,
+    pairs: *const hash_join.Pairs,
+    res: BoundResidual,
+) !filter_selection.SelectionVector {
+    _ = wb.res_arenas[step_idx].reset(.retain_capacity);
+    const ra = wb.res_arenas[step_idx].allocator();
+    const res_cols = try ra.alloc(Column, res.cols.len);
+    for (res.cols, res_cols) |rc, *dst| {
+        const src = if (rc.side == 0) probe_cols[rc.col] else ctx.build_cols[rc.side - 1][rc.col];
+        const idx = if (rc.side == step_idx + 1)
+            pairs.build[0..pairs.len]
+        else if (prev_rows) |pr| blk: {
+            const tmp = wb.res_tmp_idx[0..pairs.len];
+            for (pairs.probe[0..pairs.len], tmp) |pi, *d| d.* = pr[rc.side][pi];
+            break :blk tmp;
+        } else pairs.probe[0..pairs.len];
+        const can_null = join_input.sideCanNull(ctx.plan.steps[0..step_idx], rc.side);
+        dst.* = (if (can_null)
+            gatherColumnMaybeNull(ra, src, idx)
+        else
+            gatherColumn(ra, src, idx)) catch |e| {
+            return if (e == error.OutOfMemory and wb.charged.refused.load(.monotonic))
+                error.ExceededMemoryBudget
+            else
+                e;
+        };
+    }
+    var sel = try filter_selection.SelectionVector.init(ra, pairs.len);
+    try filter_eval.evaluate(res.filter, &.{ .cols = res_cols, .num_rows = pairs.len }, &sel, res.lookup, ra);
+    return sel;
+}
+
+fn probeLeftOrResidual(
+    ctx: *RunnerCtx,
+    wb: *WorkerBuffers,
+    chunk_id: usize,
+    chunk_row_start: usize,
+    probe_cols: []const Column,
+    step_idx: usize,
+    pchunk: *const hash_join.ProbeChunk,
+    prev_rows: ?[][]u32,
+    probe_len: usize,
+) anyerror!void {
+    const step = &ctx.steps[step_idx];
+    const is_left = ctx.plan.steps[step_idx].kind == .left;
+    const emit_unmatched = is_left and (step_idx > 0 or ctx.plan.pass.final_slice);
+    const pm = if (step_idx == 0) ctx.plan.pass.probe_matched else null;
+    const res_opt = ctx.residuals[step_idx];
+    const out_rows = wb.out_stacks[step_idx];
+    var out_len: usize = 0;
+
+    var cursor: hash_join.Cursor = .{};
+    var pairs = &wb.pairs[step_idx];
+    var emitted_up_to: usize = 0;
+    var cur_p: usize = std.math.maxInt(usize);
+    var cur_matched = false;
+
+    const emitRow = struct {
+        inline fn push(
+            c: *RunnerCtx,
+            w: *WorkerBuffers,
+            cid: usize,
+            pc: []const Column,
+            sidx: usize,
+            pr_opt: ?[][]u32,
+            orows: [][]u32,
+            olen: *usize,
+            p: usize,
+            b: u32,
+        ) !void {
+            if (pr_opt) |pr| {
+                for (0..sidx + 1) |s| orows[s][olen.*] = pr[s][p];
+            } else {
+                orows[0][olen.*] = @intCast(p);
+            }
+            orows[sidx + 1][olen.*] = b;
+            olen.* += 1;
+            if (olen.* == PAIR_BUF_CAP) {
+                try cascadeOrEmit(c, w, cid, pc, sidx + 1, orows, olen.*);
+                olen.* = 0;
+            }
+        }
+    }.push;
+
     while (true) {
         if (ctx.stopped(wb.job)) return error.JoinAborted;
-        pairs0.len = 0;
-        const done = try step0.table.probe(&chunk0, null, &cursor0, pairs0);
-        if (pairs0.len > 0) {
-            const side_rows = wb.side_stacks[0];
-            @memcpy(side_rows[0][0..pairs0.len], pairs0.probe[0..pairs0.len]);
-            @memcpy(side_rows[1][0..pairs0.len], pairs0.build[0..pairs0.len]);
-            try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, 1, side_rows, pairs0.len);
+        pairs.len = 0;
+        _ = ctx.probe_calls.fetchAdd(1, .monotonic);
+        const done = try step.table.probe(pchunk, null, &cursor, pairs);
+        if (pairs.len > 0) {
+            const sel_opt: ?filter_selection.SelectionVector = if (res_opt) |res|
+                try evalResidual(ctx, wb, step_idx, probe_cols, prev_rows, pairs, res)
+            else
+                null;
+            for (0..pairs.len) |k| {
+                const p: usize = pairs.probe[k];
+                if (p != cur_p) {
+                    if (cur_p != std.math.maxInt(usize)) {
+                        if (!cur_matched and emit_unmatched) {
+                            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + cur_p)) {
+                                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
+                            }
+                        }
+                        emitted_up_to = cur_p + 1;
+                    }
+                    if (emit_unmatched) {
+                        for (emitted_up_to..p) |u| {
+                            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + u)) {
+                                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
+                            }
+                        }
+                    }
+                    emitted_up_to = p;
+                    cur_p = p;
+                    cur_matched = false;
+                }
+                const survived = if (sel_opt) |sel| sel.isActive(k) else true;
+                if (survived) {
+                    cur_matched = true;
+                    if (pm) |bits| setAtomicBit(bits, chunk_row_start + p);
+                    try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, p, pairs.build[k]);
+                }
+            }
         }
         if (done) break;
     }
-    try ctx.cons.finish_chunk(ctx.cons.ptr, chunk_id);
+
+    if (cur_p != std.math.maxInt(usize)) {
+        if (!cur_matched and emit_unmatched) {
+            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + cur_p)) {
+                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, cur_p, hash_join.EMPTY);
+            }
+        }
+        emitted_up_to = cur_p + 1;
+    }
+    if (emit_unmatched) {
+        for (emitted_up_to..probe_len) |u| {
+            if (pm == null or !atomicBitSet(pm.?, chunk_row_start + u)) {
+                try emitRow(ctx, wb, chunk_id, probe_cols, step_idx, prev_rows, out_rows, &out_len, u, hash_join.EMPTY);
+            }
+        }
+    }
+    if (out_len > 0) {
+        try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, step_idx + 1, out_rows, out_len);
+    }
 }
 
 fn cascadeOrEmit(
@@ -313,7 +515,7 @@ fn cascadeOrEmit(
     step_idx: usize,
     prev_rows: [][]u32,
     prev_len: usize,
-) !void {
+) anyerror!void {
     if (step_idx == ctx.steps.len) {
         if (ctx.stopped(wb.job)) return error.JoinAborted;
         if (ctx.max_rows) |limit| {
@@ -338,7 +540,11 @@ fn cascadeOrEmit(
     const kcols = wb.key_cols_buf[step_idx];
     for (ctx.plan.steps[step_idx].keys, 0..) |kp, ki| {
         const src = if (kp.left_step == 0) probe_cols[kp.left_col] else ctx.steps[kp.left_step - 1].cols[kp.left_col];
-        kcols[ki] = gatherColumn(ca, src, prev_rows[kp.left_step][0..prev_len]) catch |e| {
+        const can_null = join_input.sideCanNull(ctx.plan.steps[0..step_idx], kp.left_step);
+        kcols[ki] = (if (can_null)
+            gatherColumnMaybeNull(ca, src, prev_rows[kp.left_step][0..prev_len])
+        else
+            gatherColumn(ca, src, prev_rows[kp.left_step][0..prev_len])) catch |e| {
             return if (e == error.OutOfMemory and wb.charged.refused.load(.monotonic))
                 error.ExceededMemoryBudget
             else
@@ -347,27 +553,75 @@ fn cascadeOrEmit(
     }
 
     const pchunk = try step.table.prepareProbe(&wb.scratches[step_idx], kcols, prev_len);
-    if (step_idx + 1 == ctx.steps.len) if (ctx.cons.consume_count) |cc| {
+    if (step_idx + 1 == ctx.steps.len and ctx.plan.steps[step_idx].kind == .inner and ctx.residuals[step_idx] == null) if (ctx.cons.consume_count) |cc| {
         if (ctx.stopped(wb.job)) return error.JoinAborted;
         return cc(ctx.cons.ptr, chunk_id, try step.table.countMatches(&pchunk, null));
     };
-    var cursor: hash_join.Cursor = .{};
-    var pairs = &wb.pairs[step_idx];
-    const next_rows = wb.side_stacks[step_idx];
-    while (true) {
-        if (ctx.stopped(wb.job)) return error.JoinAborted;
-        pairs.len = 0;
-        const done = try step.table.probe(&pchunk, null, &cursor, pairs);
-        if (pairs.len > 0) {
-            for (0..step_idx + 1) |s| {
-                const pr = prev_rows[s];
-                const nr = next_rows[s];
-                for (pairs.probe[0..pairs.len], 0..) |idx, k| nr[k] = pr[idx];
+    if (ctx.plan.steps[step_idx].kind == .inner and ctx.residuals[step_idx] == null) {
+        var cursor: hash_join.Cursor = .{};
+        var pairs = &wb.pairs[step_idx];
+        const next_rows = wb.side_stacks[step_idx];
+        while (true) {
+            if (ctx.stopped(wb.job)) return error.JoinAborted;
+            pairs.len = 0;
+            _ = ctx.probe_calls.fetchAdd(1, .monotonic);
+            const done = try step.table.probe(&pchunk, null, &cursor, pairs);
+            if (pairs.len > 0) {
+                for (0..step_idx + 1) |s| {
+                    const pr = prev_rows[s];
+                    const nr = next_rows[s];
+                    for (pairs.probe[0..pairs.len], 0..) |idx, k| nr[k] = pr[idx];
+                }
+                @memcpy(next_rows[step_idx + 1][0..pairs.len], pairs.build[0..pairs.len]);
+                try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, step_idx + 1, next_rows, pairs.len);
             }
-            @memcpy(next_rows[step_idx + 1][0..pairs.len], pairs.build[0..pairs.len]);
-            try cascadeOrEmit(ctx, wb, chunk_id, probe_cols, step_idx + 1, next_rows, pairs.len);
+            if (done) break;
         }
-        if (done) break;
+    } else {
+        try probeLeftOrResidual(ctx, wb, chunk_id, 0, probe_cols, step_idx, &pchunk, prev_rows, prev_len);
+    }
+}
+
+fn gatherColumnMaybeNull(a: std.mem.Allocator, src: Column, idx: []const u32) !Column {
+    const n = idx.len;
+    const src_ni = src.nullInfo();
+    var any = false;
+    const defs = try a.alloc(u32, n);
+    if (src_ni.def_levels) |dl| {
+        for (idx, defs) |r, *d| {
+            const v: u32 = if (r == hash_join.EMPTY) 0 else @intFromBool(dl[r] >= src_ni.max_def);
+            if (v == 0) any = true;
+            d.* = v;
+        }
+    } else {
+        for (idx, defs) |r, *d| {
+            const v: u32 = @intFromBool(r != hash_join.EMPTY);
+            if (v == 0) any = true;
+            d.* = v;
+        }
+    }
+    const out_defs: ?[]u32 = if (any) defs else null;
+    switch (src) {
+        inline else => |c, tag| {
+            const T = @typeInfo(@TypeOf(c.values)).pointer.child;
+            const empty_val: T = switch (T) {
+                bool => false,
+                []const u8 => &.{},
+                else => 0,
+            };
+            const out_v = try a.alloc(T, n);
+            if (c.codesOnly()) {
+                for (idx, out_v) |r, *d| d.* = if (r == hash_join.EMPTY) empty_val else c.dict[c.codes.?[r]];
+            } else {
+                for (idx, out_v) |r, *d| d.* = if (r == hash_join.EMPTY) empty_val else c.values[r];
+            }
+            return @unionInit(Column, @tagName(tag), .{
+                .values = out_v,
+                .def_levels = out_defs,
+                .max_def = @intFromBool(out_defs != null),
+                .has_nulls = out_defs != null,
+            });
+        },
     }
 }
 
@@ -425,13 +679,22 @@ fn runStage(
             probe_need[oc.col] = true;
         }
     }
-    for (plan.steps, 0..) |st, si| for (st.keys) |kp| {
-        if (kp.left_step > si) return error.BadColumn;
-        if (kp.left_step == 0) {
-            if (kp.left_col >= probe_meta.elems.len) return error.BadColumn;
-            probe_need[kp.left_col] = true;
+    for (plan.steps, 0..) |st, si| {
+        for (st.keys) |kp| {
+            if (kp.left_step > si) return error.BadColumn;
+            if (kp.left_step == 0) {
+                if (kp.left_col >= probe_meta.elems.len) return error.BadColumn;
+                probe_need[kp.left_col] = true;
+            }
         }
-    };
+        if (st.residual) |res| for (res.cols) |rc| {
+            if (rc.side > si + 1) return error.BadColumn;
+            if (rc.side == 0) {
+                if (rc.col >= probe_meta.elems.len) return error.BadColumn;
+                probe_need[rc.col] = true;
+            }
+        };
+    }
     if (probe_meta.pq) |pq| try pq.checkReads(probe_need, plan.diag);
 
     var built_steps = try gpa.alloc(BuiltStep, plan.steps.len);
@@ -454,17 +717,45 @@ fn runStage(
         built_count = si + 1;
     }
 
+    var res_arena = std.heap.ArenaAllocator.init(gpa);
+    defer res_arena.deinit();
+    const ra = res_arena.allocator();
+    const residuals = try ra.alloc(?BoundResidual, plan.steps.len);
+    @memset(residuals, null);
+    var res_program_charge: usize = 0;
+    defer budget.release(res_program_charge);
+    for (plan.steps, 0..) |st, si| if (st.residual) |res| {
+        const res_elems = try ra.alloc(schema.SchemaElement, res.cols.len);
+        const lookup = try ra.alloc(?usize, res.cols.len);
+        for (res.cols, res_elems, lookup, 0..) |rc, *e, *lk, idx| {
+            const elems = if (rc.side == 0) probe_meta.elems else built_steps[rc.side - 1].elems;
+            if (rc.col >= elems.len) return error.BadColumn;
+            e.* = try mem_stage.cloneSchemaElem(ra, elems[rc.col], rc.name);
+            if (join_input.sideCanNull(plan.steps[0..si], rc.side)) e.*.repetition_type = .OPTIONAL;
+            lk.* = idx;
+        }
+        const res_meta = try mem_stage.metaOf(ra, res_elems, 0);
+        var flt = try filter_parser.bindSyntax(ra, res.predicate, &res_meta, plan.diag);
+        const roots: expr_program.RowRoots = .{ .filter = &flt };
+        res_program_charge += try roots.attach(ra, &res_meta, budget);
+        residuals[si] = .{ .filter = flt, .cols = res.cols, .lookup = lookup };
+    };
+
     const out_elems = try gpa.alloc(schema.SchemaElement, plan.outputs.len);
     defer gpa.free(out_elems);
     const out_decs = try gpa.alloc(?expr_ast.Dec, plan.outputs.len);
     defer gpa.free(out_decs);
+    const out_can_null = try gpa.alloc(bool, plan.outputs.len);
+    defer gpa.free(out_can_null);
     var row_bytes: u64 = 0;
     for (plan.outputs, 0..) |oc, oi| {
         const elems = if (oc.side == 0) probe_meta.elems else built_steps[oc.side - 1].elems;
         const decs = if (oc.side == 0) probe_meta.decs else built_steps[oc.side - 1].decs;
         if (oc.col >= elems.len) return error.BadColumn;
         out_elems[oi] = elems[oc.col];
+        if (join_input.sideCanNull(plan.steps, oc.side)) out_elems[oi].repetition_type = .OPTIONAL;
         out_decs[oi] = decs[oc.col];
+        out_can_null[oi] = join_input.sideCanNull(plan.steps, oc.side);
         row_bytes += switch (join_input.laneFor(out_elems[oi], out_decs[oi])) {
             .boolean => 1,
             .i32, .f32 => 4,
@@ -482,17 +773,17 @@ fn runStage(
     const max_workers = @min(@max(@as(usize, 1), plan.threads), budget_workers);
 
     var sink_opt: ?JoinSink = if (ext_cons == null)
-        try JoinSink.init(gpa, io, budget, plan.outputs, out_elems, out_decs, plan.spill_path, max_workers)
+        try JoinSink.init(gpa, io, budget, plan.outputs, out_elems, out_decs, out_can_null, plan.spill_path, max_workers)
     else
         null;
     defer if (sink_opt) |*s| s.deinit();
     const cons = ext_cons orelse sink_opt.?.asConsumer();
 
-    var any_empty = false;
-    for (built_steps[0..built_count]) |bs| if (bs.table.num_rows == 0) {
-        any_empty = true;
+    var skip_probe = probe_meta.rows == 0;
+    for (plan.steps, built_steps[0..built_count]) |st, bs| if (bs.table.num_rows == 0 and st.kind == .inner) {
+        skip_probe = true;
     };
-    if (!any_empty and probe_meta.rows > 0) {
+    if (!skip_probe) {
         const build_cols = try gpa.alloc([]const Column, built_count);
         defer gpa.free(build_cols);
         for (built_steps[0..built_count], 0..) |bs, i| build_cols[i] = bs.cols;
@@ -557,6 +848,7 @@ fn runStage(
                 .probe_meta = probe_meta,
                 .probe_need = probe_need,
                 .steps = built_steps[0..built_count],
+                .residuals = residuals,
                 .build_cols = build_cols,
                 .pq_rg_list = pq_rgs,
                 .pq_rg_ests = pq_rg_ests,
@@ -578,6 +870,7 @@ fn runStage(
             for (ws, 0..) |*w, i| w.* = .{ .ctx = &ctx, .worker = i };
             // The workers that start take every job; with none, worker 0 runs them here.
             if (w_count == 1 or !spawn.runTree(W, ws, .{ .stack_size = 1 << 20 }, W.go)) ws[0].go();
+            if (plan.probe_calls_out) |pco| pco.* = ctx.probe_calls.load(.monotonic);
             if (ctx.first_err) |e| return e;
         }
     }
@@ -1602,6 +1895,253 @@ test "join_stage reports the lowest failed job's error, never the abort it cause
     ctx.setError(5, error.ExceededMemoryBudget);
     try std.testing.expectEqual(error.ExceededMemoryBudget, ctx.first_err.?);
     try std.testing.expect(ctx.stopped(3) and !ctx.stopped(2));
+}
+
+test "join_stage LEFT refill across PAIR_BUF_CAP with forced orientation and residual" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const syntax = @import("../core/expr/syntax.zig");
+
+    var input_b: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    const i32_elem = testElem("k", .INT32, false, null);
+    const i64_elem = testElem("v", .INT64, false, null);
+
+    const p_k = [_]i32{1};
+    const p_v = [_]i64{100};
+    const p_tbl = try buildTestMemTable(gpa, &input_b, &.{
+        .{ .name = "pk", .elem = i32_elem, .col = .{ .i32 = .{ .values = &p_k } } },
+        .{ .name = "pv", .elem = i64_elem, .col = .{ .i64 = .{ .values = &p_v } } },
+    }, 1);
+    defer p_tbl.deinit();
+
+    const b_rows = PAIR_BUF_CAP + 1; // 32,769 equal build keys -> forces >= 2 probe() calls
+    const b_k = try gpa.alloc(i32, b_rows);
+    defer gpa.free(b_k);
+    const b_v = try gpa.alloc(i64, b_rows);
+    defer gpa.free(b_v);
+    for (0..b_rows) |i| {
+        b_k[i] = 1;
+        b_v[i] = @intCast(i);
+    }
+    const b_tbl = try buildTestMemTable(gpa, &input_b, &.{
+        .{ .name = "bk", .elem = i32_elem, .col = .{ .i32 = .{ .values = b_k } } },
+        .{ .name = "bv", .elem = i64_elem, .col = .{ .i64 = .{ .values = b_v } } },
+    }, b_rows);
+    defer b_tbl.deinit();
+
+    const res_cols = [_]ResidualCol{.{ .side = 1, .col = 1, .name = "bv" }};
+    const Case = struct { val_txt: []const u8, expect_val: ?i64, where_drop_val: ?i64 };
+    const cases = [_]Case{
+        .{ .val_txt = "32768", .expect_val = 32768, .where_drop_val = null }, // only last passes ON
+        .{ .val_txt = "0", .expect_val = 0, .where_drop_val = null }, // only first passes ON
+        .{ .val_txt = "99999", .expect_val = null, .where_drop_val = null }, // none passes ON -> NULL row
+        .{ .val_txt = "0", .expect_val = 0, .where_drop_val = 0 }, // passes ON, dropped by consumer/WHERE -> 0 rows
+    };
+
+    for ([_]usize{ 1, 16 }) |threads| {
+        for (cases) |c| {
+            const pred: syntax.Predicate = .{ .comparison = .{
+                .operand = .{ .column = "bv" },
+                .op = .Eq,
+                .value = .{ .sql_int = c.val_txt },
+            } };
+            var probe_calls: usize = 0;
+            var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+            const res = try run(gpa, t.io, &budget, .{
+                .probe = .{ .mem = p_tbl },
+                .steps = &.{.{
+                    .build = .{ .mem = b_tbl },
+                    .kind = .left,
+                    .keys = &.{.{ .left_col = 0, .right_col = 0 }},
+                    .residual = .{ .cols = &res_cols, .predicate = pred },
+                }},
+                .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
+                .probe_calls_out = &probe_calls,
+                .threads = threads,
+            });
+            defer res.deinit(gpa);
+            try t.expectEqual(@as(usize, 2), probe_calls);
+            try t.expectEqual(@as(usize, 1), res.mem.rows);
+            try t.expectEqual(@as(i64, 100), res.mem.cols[0].i64.values[0]);
+            const bv_col = res.mem.cols[1].i64;
+            if (c.expect_val) |ev| {
+                if (bv_col.def_levels) |dl| try t.expect(dl[0] >= bv_col.max_def);
+                try t.expectEqual(ev, bv_col.values[0]);
+            } else {
+                try t.expect(bv_col.has_nulls);
+                try t.expect(bv_col.def_levels.?[0] < bv_col.max_def);
+            }
+
+            // Also verify streaming Consumer COUNT(*) (and WHERE filter drop for case d) across 2 probe() calls.
+            var cnt_calls: usize = 0;
+            const CntCons = struct {
+                io: std.Io,
+                mu: std.Io.Mutex = .init,
+                kept: usize = 0,
+                drop_val: ?i64,
+                fn consume(ptr: *anyopaque, batch: *const MatchedBatch) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const bv = batch.build_cols[0][1].i64;
+                    var local: usize = 0;
+                    for (batch.side_rows[1]) |b_row| {
+                        if (self.drop_val) |dv| {
+                            if (b_row != hash_join.EMPTY and bv.values[b_row] == dv) continue;
+                        }
+                        local += 1;
+                    }
+                    self.mu.lockUncancelable(self.io);
+                    self.kept += local;
+                    self.mu.unlock(self.io);
+                }
+                fn finish(_: *anyopaque, _: usize) anyerror!void {}
+            };
+            var cons_state: CntCons = .{ .io = t.io, .drop_val = c.where_drop_val };
+            var cbudget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
+            try runWithConsumer(gpa, t.io, &cbudget, .{
+                .probe = .{ .mem = p_tbl },
+                .steps = &.{.{
+                    .build = .{ .mem = b_tbl },
+                    .kind = .left,
+                    .keys = &.{.{ .left_col = 0, .right_col = 0 }},
+                    .residual = .{ .cols = &res_cols, .predicate = pred },
+                }},
+                .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
+                .probe_calls_out = &cnt_calls,
+                .threads = threads,
+            }, .{ .ptr = &cons_state, .consume = CntCons.consume, .finish_chunk = CntCons.finish });
+            try t.expectEqual(@as(usize, 2), cnt_calls);
+            try t.expectEqual(@as(usize, if (c.where_drop_val != null) 0 else 1), cons_state.kept);
+        }
+    }
+}
+
+test "join_stage PassMode atomic probe bits survive 63/65 row-group boundary across slices" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var tmp = test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const p_path = try std.fmt.allocPrint(gpa, "{s}/probe_63_65.parquet", .{tmp.path});
+    defer gpa.free(p_path);
+    const b1_path = try std.fmt.allocPrint(gpa, "{s}/build_s1.parquet", .{tmp.path});
+    defer gpa.free(b1_path);
+    const b2_path = try std.fmt.allocPrint(gpa, "{s}/build_s2.parquet", .{tmp.path});
+    defer gpa.free(b2_path);
+
+    {
+        var arena_s = std.heap.ArenaAllocator.init(gpa);
+        defer arena_s.deinit();
+        const a = arena_s.allocator();
+        const pk0 = try a.alloc(i32, 63);
+        const pv0 = try a.alloc(i64, 63);
+        for (0..63) |i| {
+            pk0[i] = @intCast(i);
+            pv0[i] = @intCast(i);
+        }
+        const pk1 = try a.alloc(i32, 65);
+        const pv1 = try a.alloc(i64, 65);
+        for (0..65) |i| {
+            pk1[i] = @intCast(63 + i);
+            pv1[i] = @intCast(63 + i);
+        }
+        var p0_cols = [_]expr_agg.OutputCol{
+            .{ .name = "pk", .col = .{ .i32 = .{ .values = pk0 } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "pv", .col = .{ .i64 = .{ .values = pv0 } }, .parquet_type = .INT64, .nullable = false },
+        };
+        var p1_cols = [_]expr_agg.OutputCol{
+            .{ .name = "pk", .col = .{ .i32 = .{ .values = pk1 } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "pv", .col = .{ .i64 = .{ .values = pv1 } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd_p = try engine_write.createFile(p_path);
+        defer local_fs.close(fd_p);
+        var sp: engine_write.FdSink = .{ .fd = fd_p };
+        var fp = try consumer.AggregateFile.init(a, sp.sink());
+        defer fp.deinit();
+        try fp.append(&p0_cols, 63, .UNCOMPRESSED, .{}, .{});
+        try fp.append(&p1_cols, 65, .UNCOMPRESSED, .{}, .{});
+        _ = try fp.finish(&p1_cols);
+
+        const b1k = [_]i32{ 62, 63 };
+        const b1v = [_]i64{ 620, 630 };
+        var b1_cols = [_]expr_agg.OutputCol{
+            .{ .name = "bk", .col = .{ .i32 = .{ .values = &b1k } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "bv", .col = .{ .i64 = .{ .values = &b1v } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd_b1 = try engine_write.createFile(b1_path);
+        defer local_fs.close(fd_b1);
+        var sb1: engine_write.FdSink = .{ .fd = fd_b1 };
+        var fb1 = try consumer.AggregateFile.init(a, sb1.sink());
+        defer fb1.deinit();
+        try fb1.append(&b1_cols, 2, .UNCOMPRESSED, .{}, .{});
+        _ = try fb1.finish(&b1_cols);
+
+        const b2k = [_]i32{ 0, 127 };
+        const b2v = [_]i64{ 10, 1270 };
+        var b2_cols = [_]expr_agg.OutputCol{
+            .{ .name = "bk", .col = .{ .i32 = .{ .values = &b2k } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "bv", .col = .{ .i64 = .{ .values = &b2v } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd_b2 = try engine_write.createFile(b2_path);
+        defer local_fs.close(fd_b2);
+        var sb2: engine_write.FdSink = .{ .fd = fd_b2 };
+        var fb2 = try consumer.AggregateFile.init(a, sb2.sink());
+        defer fb2.deinit();
+        try fb2.append(&b2_cols, 2, .UNCOMPRESSED, .{}, .{});
+        _ = try fb2.finish(&b2_cols);
+    }
+
+    var probe_file = try ParquetSource.open(gpa, &.{p_path});
+    defer probe_file.deinit();
+    var build1 = try ParquetSource.open(gpa, &.{b1_path});
+    defer build1.deinit();
+    var build2 = try ParquetSource.open(gpa, &.{b2_path});
+    defer build2.deinit();
+
+    for ([_]usize{ 1, 16 }) |threads| {
+        var bits = [_]std.atomic.Value(u64){ .init(0), .init(0) };
+
+        var b1: core_memory.SharedBudget = .{ .limit = 16 << 20 };
+        const r1 = try run(gpa, t.io, &b1, .{
+            .probe = .{ .parquet = &probe_file },
+            .steps = &.{.{ .build = .{ .parquet = &build1 }, .kind = .left, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+            .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
+            .pass = .{ .probe_matched = &bits, .final_slice = false },
+            .threads = threads,
+        });
+        defer r1.deinit(gpa);
+        try t.expectEqual(@as(usize, 2), r1.mem.rows);
+        try t.expectEqual(@as(i64, 62), r1.mem.cols[0].i64.values[0]);
+        try t.expectEqual(@as(i64, 63), r1.mem.cols[0].i64.values[1]);
+        try t.expectEqual(@as(u64, (@as(u64, 1) << 62) | (@as(u64, 1) << 63)), bits[0].load(.monotonic));
+        try t.expectEqual(@as(u64, 0), bits[1].load(.monotonic));
+
+        var b2: core_memory.SharedBudget = .{ .limit = 16 << 20 };
+        const r2 = try run(gpa, t.io, &b2, .{
+            .probe = .{ .parquet = &probe_file },
+            .steps = &.{.{ .build = .{ .parquet = &build2 }, .kind = .left, .keys = &.{.{ .left_col = 0, .right_col = 0 }} }},
+            .outputs = &.{ .{ .side = 0, .col = 1, .name = "pv" }, .{ .side = 1, .col = 1, .name = "bv" } },
+            .pass = .{ .probe_matched = &bits, .final_slice = true },
+            .threads = threads,
+        });
+        defer r2.deinit(gpa);
+        // 128 probe rows minus {62, 63} matched in slice 1 = 126 rows; {0, 127} matched, rest NULL.
+        try t.expectEqual(@as(usize, 126), r2.mem.rows);
+        for (r2.mem.cols[0].i64.values) |pv| {
+            try t.expect(pv != 62 and pv != 63);
+        }
+        const bv2 = r2.mem.cols[1].i64;
+        for (r2.mem.cols[0].i64.values, 0..) |pv, idx| {
+            if (pv == 0) {
+                try t.expect(bv2.def_levels.?[idx] >= bv2.max_def);
+                try t.expectEqual(@as(i64, 10), bv2.values[idx]);
+            } else if (pv == 127) {
+                try t.expect(bv2.def_levels.?[idx] >= bv2.max_def);
+                try t.expectEqual(@as(i64, 1270), bv2.values[idx]);
+            } else {
+                try t.expect(bv2.def_levels.?[idx] < bv2.max_def);
+            }
+        }
+    }
 }
 
 test {

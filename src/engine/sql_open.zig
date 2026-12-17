@@ -123,6 +123,7 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
                 break error.DuplicateBuildKey;
             },
             error.JoinKeyNotFound, error.JoinResidualNotSupported, error.JoinMultiFileBuild => break err,
+            error.LeftJoinOn, error.LeftJoinWhere, error.UsingJoinNotSupported => break err,
             // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
             // the lookup builds, so both go on.
             error.JoinKeyType, error.JoinKeyTypeMismatch => break err,

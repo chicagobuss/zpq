@@ -160,9 +160,10 @@
       "n": 13,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only",
-      "j16": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only",
-      "mem": "refused:'<path> holds a key of o_custkey twice: this build joins N:1 only"
+      "j1": "answered",
+      "rows": 37,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -1242,9 +1243,9 @@
       "n": 72,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+      "j1": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a",
+      "j16": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a",
+      "mem": "refused:type mismatch in expression `DATE > BIGINT`: compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`) a"
     },
     {
       "suite": "ds",
@@ -1271,10 +1272,30 @@
       "suite": "ds",
       "n": 75,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+      "accept": [
+        {
+          "column": "prev_yr_cnt",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "curr_yr_cnt",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "sales_cnt_diff",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 23,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1300,11 +1321,31 @@
       "suite": "ds",
       "n": 78,
       "order_not_checked": [],
-      "accept": [],
-      "j1": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "j16": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "mem": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY",
-      "order": "refused:a condition outside a LEFT JOIN's ON reads its table; this release reads it only in SELECT, GROUP BY and ORDER BY"
+      "accept": [
+        {
+          "column": "store_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "other_chan_qty",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        },
+        {
+          "column": "ord0",
+          "duck": "HUGEINT",
+          "written": "BIGINT",
+          "why": "DuckDB's integer sum is HUGEINT; zpq writes BIGINT"
+        }
+      ],
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered",
+      "order": "answered"
     },
     {
       "suite": "ds",
@@ -1322,9 +1363,10 @@
       "n": 80,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "j16": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table",
-      "mem": "refused:a LEFT JOIN's ON is one key equality with the largest table the joins keep, and conditions on its own table"
+      "j1": "answered",
+      "rows": 100,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",

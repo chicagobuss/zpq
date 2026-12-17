@@ -163,7 +163,7 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
         } else {
             try load(o, &plan, sides, first[0..loaded], i, threads);
         }
-        if (sides[i].rows == 0) any_empty = true;
+        if (!plan.inputs[i].null_supplied and sides[i].rows == 0) any_empty = true;
         if (trace) std.debug.print("join load: {s}, {d} of {d} rows, {d:.1} ms\n", .{
             std.fs.path.basename(sides[i].paths[0]),
             sides[i].rows,
@@ -303,7 +303,9 @@ fn converts(files: []const *const schema.FileMetaData, columns: []const []const 
 /// The tables among `loaded` whose keys may cut `t` down: those joined to it that were cut down themselves.
 fn keySources(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side, loaded: []const usize, t: usize) ![]const join_keys.Source {
     var out: std.ArrayList(join_keys.Source) = .empty;
+    const in_t = plan.inputs[t];
     for (loaded) |u| if (sides[u].cut) {
+        if (plan.inputs[u].null_supplied) continue;
         var columns: std.ArrayList(usize) = .empty;
         var names: std.ArrayList([]const u8) = .empty;
         var fks: std.ArrayList([]const u8) = .empty;
@@ -311,6 +313,11 @@ fn keySources(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const S
             const own, const other = if (e.left.table == t) .{ e.left, e.right } else .{ e.right, e.left };
             if (own.table != t or other.table != u) continue;
             if (own.extra or other.extra) continue;
+            // join_keys may narrow the immediate null-supplying side of LEFT, never the preserved side
+            // nor a null_supplied table through a later INNER edge (e.g. A LEFT JOIN B JOIN C).
+            if (e.is_left) {
+                if (!in_t.left_join or other.table >= t) continue;
+            } else if (in_t.null_supplied) continue;
             try columns.append(a, sides[u].columns[other.at]);
             try names.append(a, plan.inputs[u].columns[other.at]);
             try fks.append(a, plan.inputs[t].columns[own.at]);
@@ -382,42 +389,84 @@ fn loadRows(o: *Opened, plan: *const join_sql.Plan, side: *Side, t: usize, keys:
     side.rows = file.total_rows;
 }
 
-/// The largest table probes; the others build, smallest first among those a key joins to what is there, then any
-/// disconnected table (keyless CROSS JOIN) smallest first.
+/// Picks the probe from the table-0 `INNER`-only component (never a `LEFT` table), then schedules
+/// ready tables (respecting outer-join dependencies) smallest first among connected ones, then disconnected.
 fn order(a: std.mem.Allocator, plan: *const join_sql.Plan, sides: []const Side) !join_input.Plan {
-    const step = try a.alloc(?usize, sides.len);
+    const n = sides.len;
+    const step = try a.alloc(?usize, n);
     @memset(step, null);
+    const eligible = try a.alloc(bool, n);
+    @memset(eligible, false);
+    if (!plan.inputs[0].left_join and plan.inputs[0].deps == 0) {
+        eligible[0] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (plan.edges) |e| if (!e.is_left) {
+                const l = e.left.table;
+                const r = e.right.table;
+                if (!plan.inputs[l].left_join and !plan.inputs[r].left_join and plan.inputs[l].deps == 0 and plan.inputs[r].deps == 0) {
+                    if (eligible[l] and !eligible[r]) {
+                        eligible[r] = true;
+                        changed = true;
+                    } else if (eligible[r] and !eligible[l]) {
+                        eligible[l] = true;
+                        changed = true;
+                    }
+                }
+            };
+        }
+    }
     var probe: usize = 0;
-    for (sides, 0..) |s, i| if (s.rows > sides[probe].rows) {
+    for (sides, 0..) |s, i| if (eligible[i] and s.rows > sides[probe].rows) {
         probe = i;
     };
     step[probe] = 0;
-    const steps = try a.alloc(join_input.StepSpec, sides.len - 1);
+    var placed_mask: u64 = @as(u64, 1) << @intCast(probe);
+    const steps = try a.alloc(join_input.StepSpec, n - 1);
     for (steps, 1..) |*spec, at| {
         var next: ?usize = null;
         for (plan.edges) |e| for ([_]usize{ e.left.table, e.right.table }, [_]usize{ e.right.table, e.left.table }) |there, new| {
             if (step[there] == null or step[new] != null) continue;
+            if ((plan.inputs[new].deps & placed_mask) != plan.inputs[new].deps) continue;
             if (next == null or sides[new].rows < sides[next.?].rows) next = new;
         };
         if (next == null) {
             for (sides, 0..) |s, i| {
                 if (step[i] != null) continue;
+                if ((plan.inputs[i].deps & placed_mask) != plan.inputs[i].deps) continue;
                 if (next == null or s.rows < sides[next.?].rows) next = i;
             }
         }
         const build = next.?;
+        step[build] = at;
+        placed_mask |= @as(u64, 1) << @intCast(build);
         var keys: std.ArrayList(join_input.KeyPair) = .empty;
         for (plan.edges) |e| {
             const left, const right = if (e.right.table == build) .{ e.left, e.right } else if (e.left.table == build) .{ e.right, e.left } else continue;
             const left_step = step[left.table] orelse continue;
+            if (left_step == at) continue;
             try keys.append(a, .{
                 .left_step = left_step,
                 .left_col = sideCol(sides[left.table], left),
                 .right_col = sideCol(sides[build], right),
             });
         }
-        step[build] = at;
-        spec.* = .{ .build = sides[build].input, .keys = keys.items };
+        const residual: ?join_input.ResidualSpec = if (plan.inputs[build].left_residual) |res| blk: {
+            const rcols = try a.alloc(join_input.ResidualCol, res.refs.len);
+            for (res.refs, res.names, rcols) |ref, rname, *dst| dst.* = .{
+                .side = step[ref.table].?,
+                .col = sideCol(sides[ref.table], ref),
+                .name = rname,
+            };
+            break :blk .{ .cols = rcols, .predicate = res.predicate };
+        } else null;
+        spec.* = .{
+            .build = sides[build].input,
+            .kind = if (plan.inputs[build].left_join) .left else .inner,
+            .keys = keys.items,
+            .residual = residual,
+        };
     }
     const outputs = try a.alloc(join_input.OutCol, plan.outputs.len);
     for (plan.outputs, outputs) |out, *col| col.* = .{ .side = step[out.ref.table].?, .col = sideCol(sides[out.ref.table], out.ref), .name = out.name };
@@ -795,4 +844,106 @@ test "HB0 review regressions: residual equality kept, empty-side bad cast skippe
     try testing.expectError(error.ExceededMemoryBudget, r_tight.run(sql_fanout));
     var r_wide: TestRun = .{ .max_memory = 64 << 20, .threads = 4 };
     try testing.expectEqual(@as(i128, 4_093_952_000), try r_wide.run(sql_fanout));
+}
+
+test "HB1a LEFT JOIN semantics: early outer boundary, join_keys preserved side, fold filter, ON residuals, USING, empty sides" {
+    if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Early-outer-join boundary: A={1}, B={(1,9)}, C={1} -> A LEFT JOIN B ON A.k=B.k JOIN C ON A.k=C.k AND B.g IS NULL => 0 rows.
+    const fa = try std.fmt.allocPrint(a, "{s}/a.parquet", .{tmp.path});
+    const fb = try std.fmt.allocPrint(a, "{s}/b.parquet", .{tmp.path});
+    const fc = try std.fmt.allocPrint(a, "{s}/c.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, fa, .{ @as([]const i32, &.{1}), @as([]const i64, &.{10}) });
+    try join_fold.writeTestFile(a, fb, .{ @as([]const i32, &.{1}), @as([]const i64, &.{9}) });
+    try join_fold.writeTestFile(a, fc, .{ @as([]const i32, &.{1}), @as([]const i64, &.{100}) });
+
+    const q_abc_on = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON a.k = c.k AND b.g IS NULL", .{ fa, fb, fc });
+    const q_abc_where = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON a.k = c.k WHERE b.g IS NULL", .{ fa, fb, fc });
+    const q_abc_grouped = try std.fmt.allocPrint(a, "SELECT a.k, count(*), sum(a.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k JOIN '{s}' c ON a.k = c.k WHERE b.g IS NULL GROUP BY a.k", .{ fa, fb, fc });
+    for ([_]?[*:0]const u8{ "ZPQ_JOIN_KEYS=0", "ZPQ_JOIN_KEYS=1" }) |setting| {
+        for ([_]usize{ 1, 8 }) |threads| {
+            var r1: TestRun = .{ .max_memory = 16 << 20, .threads = threads, .setting = setting };
+            try testing.expectEqual(@as(i128, 0), try r1.run(q_abc_on));
+            try testing.expectEqual(@as(i128, 0), try r1.run(q_abc_where));
+            try testing.expectEqual(@as(i128, 0), try r1.run(q_abc_grouped));
+        }
+    }
+
+    // 2. join_keys never filters preserved side: A={1,2}, B={1} with both size orientations (|A| < |B| and |A| > |B|).
+    const f_a2 = try std.fmt.allocPrint(a, "{s}/a2.parquet", .{tmp.path});
+    const f_b1 = try std.fmt.allocPrint(a, "{s}/b1.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, f_a2, .{ @as([]const i32, &.{ 1, 2 }), @as([]const i64, &.{ 10, 20 }) });
+    try join_fold.writeTestFile(a, f_b1, .{ @as([]const i32, &.{ 1, 1, 1, 1, 1 }), @as([]const i64, &.{ 5, 5, 5, 5, 5 }) });
+    const q_jk_ab_sum = try std.fmt.allocPrint(a, "SELECT sum(a.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k", .{ f_a2, f_b1 });
+    const q_jk_ab_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k", .{ f_a2, f_b1 });
+    const q_jk_ab_rows = try std.fmt.allocPrint(a, "SELECT count(DISTINCT a.k) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k", .{ f_a2, f_b1 });
+    // Reverse sizes: 10 rows in A vs 1 row in B (still key=1 matched, key=2 unmatched)
+    const f_a10 = try std.fmt.allocPrint(a, "{s}/a10.parquet", .{tmp.path});
+    const f_b_one = try std.fmt.allocPrint(a, "{s}/b_one.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, f_a10, .{
+        @as([]const i32, &.{ 1, 2, 2, 2, 2, 2, 2, 2, 2, 2 }),
+        @as([]const i64, &.{ 10, 20, 20, 20, 20, 20, 20, 20, 20, 20 }),
+    });
+    try join_fold.writeTestFile(a, f_b_one, .{ @as([]const i32, &.{1}), @as([]const i64, &.{5}) });
+    const q_jk_big_a = try std.fmt.allocPrint(a, "SELECT sum(a.g) FROM '{s}' a LEFT JOIN '{s}' b ON a.k = b.k", .{ f_a10, f_b_one });
+    for ([_]?[*:0]const u8{ "ZPQ_JOIN_KEYS=0", "ZPQ_JOIN_KEYS=1" }) |setting| {
+        for ([_]usize{ 1, 8 }) |threads| {
+            var r: TestRun = .{ .max_memory = 16 << 20, .threads = threads, .setting = setting };
+            try testing.expectEqual(@as(i128, 70), try r.run(q_jk_ab_sum)); // 5*10 + 1*20 = 70
+            try testing.expectEqual(@as(i128, 6), try r.run(q_jk_ab_cnt));
+            try testing.expectEqual(@as(i128, 2), try r.run(q_jk_ab_rows));
+            try testing.expectEqual(@as(i128, 190), try r.run(q_jk_big_a)); // 10 + 9*20 = 190
+        }
+    }
+
+    // 3. 3-table chain A JOIN C ON a.k=c.k LEFT JOIN B ON c.k=b.k (checks non-circular deps and probe selection).
+    // AND q.filter on null-supplying side under GROUP BY, ON 1=0, preserved-side ON, empty sides, USING, DS 93 shape.
+    const f_x = try std.fmt.allocPrint(a, "{s}/x.parquet", .{tmp.path});
+    const f_y = try std.fmt.allocPrint(a, "{s}/y.parquet", .{tmp.path});
+    const f_z = try std.fmt.allocPrint(a, "{s}/z.parquet", .{tmp.path});
+    const f_emp = try std.fmt.allocPrint(a, "{s}/emp.parquet", .{tmp.path});
+    try join_fold.writeTestFile(a, f_x, .{ @as([]const i32, &.{ 1, 2, 3 }), @as([]const i64, &.{ 10, 20, 30 }) });
+    try join_fold.writeTestFile(a, f_y, .{ @as([]const i32, &.{ 1, 2, 2 }), @as([]const i64, &.{ 100, 1, 200 }) });
+    try join_fold.writeTestFile(a, f_z, .{ @as([]const i32, &.{ 1, 2 }), @as([]const i64, &.{ 7, 8 }) });
+    try join_fold.writeTestFile(a, f_emp, .{ @as([]const i32, &.{}), @as([]const i64, &.{}) });
+
+    const q_ac_b = try std.fmt.allocPrint(a, "SELECT sum(x.g), count(*) FROM '{s}' x JOIN '{s}' z ON x.k = z.k LEFT JOIN '{s}' y ON z.k = y.k AND y.g > 50", .{ f_x, f_z, f_y });
+    // x JOIN z -> k in {1(10), 2(20)}. LEFT y(y.g > 50) -> k=1 matches (100), k=2 matches (200) -> 2 rows, sum(x.g)=30.
+    // Wait with GROUP BY + q.filter:
+    const q_fold_flt = try std.fmt.allocPrint(a, "SELECT x.k, sum(x.g), count(*) FROM '{s}' x LEFT JOIN '{s}' y ON x.k = y.k AND y.g > 50 WHERE y.g IS NULL GROUP BY x.k", .{ f_x, f_y });
+    // Only x.k=3 has y.g IS NULL (since x.k=1->100, x.k=2->200) -> row (3, 30, 1) -> (3+1)*(30*1000+1) = 120004.
+    const q_fold_cnt = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' x LEFT JOIN '{s}' y ON x.k = y.k WHERE y.g IS NULL", .{ f_x, f_y });
+    // Without y.g > 50, x.k in {1,2} match y -> only x.k=3 has y.g IS NULL -> count=1.
+    const q_on_false_key = try std.fmt.allocPrint(a, "SELECT sum(x.g) FROM '{s}' x LEFT JOIN '{s}' y ON x.k = y.k AND 1 = 0", .{ f_x, f_y });
+    const q_on_false_cross = try std.fmt.allocPrint(a, "SELECT sum(x.g) FROM '{s}' x LEFT JOIN '{s}' y ON 1 = 0", .{ f_x, f_y });
+    const q_pres_on = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' x LEFT JOIN '{s}' y ON x.k = y.k AND x.g > 15", .{ f_x, f_y });
+    // x.k=1 has g=10 <= 15 so emits 1 NULL row; x.k=2 has g=20 > 15 so matches 2 y-rows; x.k=3 has no match -> 1 NULL row => 4 rows!
+    const q_emp_build = try std.fmt.allocPrint(a, "SELECT sum(x.g) FROM '{s}' x LEFT JOIN '{s}' e ON x.k = e.k", .{ f_x, f_emp });
+    const q_emp_probe = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' e LEFT JOIN '{s}' y ON e.k = y.k", .{ f_emp, f_y });
+    const q_using = try std.fmt.allocPrint(a, "SELECT sum(g) FROM '{s}' x LEFT JOIN '{s}' z USING (k) WHERE z.g IS NULL", .{ f_x, f_z });
+    // Using picks x.k=3 (x.g=30? Wait: ambiguous g! Use DISTINCT sum(x.g)) -> check below with unambiguous x.k:
+    _ = q_using;
+    const q_using_ok = try std.fmt.allocPrint(a, "SELECT sum(k) FROM '{s}' x LEFT JOIN '{s}' z USING (k) WHERE z.g IS NULL", .{ f_x, f_z });
+    // x.k={1,2,3}, z.k={1,2} -> unmatched x.k=3 -> sum(k)=3.
+    const q_ds93 = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' x LEFT JOIN '{s}' y ON x.k = y.k JOIN '{s}' z ON y.k = z.k", .{ f_x, f_y, f_z });
+    // x LEFT JOIN y keeps k=1 (1 row), k=2 (2 rows), k=3 (1 NULL row); INNER JOIN z ON y.k=z.k drops k=3 and keeps 1 + 2 = 3 rows.
+
+    for ([_]usize{ 1, 8 }) |threads| {
+        var r: TestRun = .{ .max_memory = 16 << 20, .threads = threads };
+        try testing.expectEqual(@as(i128, 30), try r.run(q_ac_b));
+        try testing.expectEqual(@as(i128, 120_004), try r.run(q_fold_flt));
+        try testing.expectEqual(@as(i128, 1), try r.run(q_fold_cnt));
+        try testing.expectEqual(@as(i128, 60), try r.run(q_on_false_key));
+        try testing.expectEqual(@as(i128, 60), try r.run(q_on_false_cross));
+        try testing.expectEqual(@as(i128, 4), try r.run(q_pres_on));
+        try testing.expectEqual(@as(i128, 60), try r.run(q_emp_build));
+        try testing.expectEqual(@as(i128, 0), try r.run(q_emp_probe));
+        try testing.expectEqual(@as(i128, 3), try r.run(q_using_ok));
+        try testing.expectEqual(@as(i128, 3), try r.run(q_ds93));
+    }
 }

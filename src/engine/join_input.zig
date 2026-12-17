@@ -17,6 +17,7 @@ const filter_eval = @import("../core/filter/eval.zig");
 const core_memory = @import("../core/memory.zig");
 const spawn = @import("../core/spawn.zig");
 const hash_join = @import("../core/join/hash_join.zig");
+const syntax = @import("../core/expr/syntax.zig");
 const engine_types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
 const lane_load = @import("lane_load.zig");
@@ -40,7 +41,34 @@ pub fn validateReadableColumn(elem: schema.SchemaElement, dec: ?expr_ast.Dec) !v
 
 pub const Input = union(enum) { mem: *const mem_stage.MemTable, parquet: *const ParquetSource };
 pub const KeyPair = struct { left_step: usize = 0, left_col: usize, right_col: usize };
-pub const StepSpec = struct { build: Input, keys: []const KeyPair };
+
+pub const StepKind = enum {
+    inner,
+    left,
+};
+
+pub const ResidualCol = struct {
+    side: usize,
+    col: usize,
+    name: []const u8,
+};
+
+pub const ResidualSpec = struct {
+    cols: []const ResidualCol,
+    predicate: syntax.Predicate,
+};
+
+pub const PassMode = struct {
+    probe_matched: ?[]std.atomic.Value(u64) = null,
+    final_slice: bool = true,
+};
+
+pub const StepSpec = struct {
+    build: Input,
+    kind: StepKind = .inner,
+    keys: []const KeyPair,
+    residual: ?ResidualSpec = null,
+};
 pub const OutCol = struct { side: usize, col: usize, name: []const u8 };
 
 pub const Plan = struct {
@@ -51,9 +79,15 @@ pub const Plan = struct {
     spill_path: ?[]const u8 = null,
     /// Hard output-byte cap enforced while emitting rows when a keyless cross join can multiply rows.
     max_output_bytes: ?u64 = null,
+    pass: PassMode = .{},
+    probe_calls_out: ?*usize = null,
     threads: usize = 1,
     diag: ?*Diag = null,
 };
+
+pub fn sideCanNull(steps: []const StepSpec, side: usize) bool {
+    return side > 0 and side <= steps.len and steps[side - 1].kind == .left;
+}
 
 /// Joined row batch handed to a consumer without materializing combined tuples first.
 /// `side_rows[0]` indexes `probe_cols`; `side_rows[1 + s]` indexes `build_cols[s]`.
@@ -442,6 +476,7 @@ pub fn joinedSchema(gpa: std.mem.Allocator, arena: std.mem.Allocator, plan: Plan
             if (out.col >= meta.elems.len) return error.BadColumn;
             need[out.col] = true;
             e.* = try mem_stage.cloneSchemaElem(arena, meta.elems[out.col], out.name);
+            if (sideCanNull(plan.steps, out.side)) e.*.repetition_type = .OPTIONAL;
         };
         // Before a query binds to the first file's types: unlike ones are the same refusal in either file order.
         if (meta.pq) |pq| try pq.checkReads(need, plan.diag);
@@ -490,6 +525,14 @@ pub fn buildStep(
     for (later_steps) |later| for (later.keys) |kp| if (kp.left_step == step_idx + 1) {
         if (kp.left_col >= ncols) return error.BadColumn;
         keep_cols[kp.left_col] = true;
+    };
+    if (spec.residual) |res| for (res.cols) |rc| if (rc.side == step_idx + 1) {
+        if (rc.col >= ncols) return error.BadColumn;
+        keep_cols[rc.col] = true;
+    };
+    for (later_steps) |later| if (later.residual) |res| for (res.cols) |rc| if (rc.side == step_idx + 1) {
+        if (rc.col >= ncols) return error.BadColumn;
+        keep_cols[rc.col] = true;
     };
 
     const cols = try gpa.alloc(Column, ncols);

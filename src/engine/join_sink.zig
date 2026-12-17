@@ -10,6 +10,7 @@ const core_memory = @import("../core/memory.zig");
 const engine_write = @import("write.zig");
 const mem_stage = @import("mem_stage.zig");
 const setops = @import("setops.zig");
+const hash_join = @import("../core/join/hash_join.zig");
 const join_input = @import("join_input.zig");
 
 const Column = join_input.Column;
@@ -139,6 +140,7 @@ const RowAccumulator = struct {
     fn appendMatchedSlice(
         self: *RowAccumulator,
         outputs: []const OutCol,
+        can_null: []const bool,
         batch: *const MatchedBatch,
         lo: usize,
         hi: usize,
@@ -165,20 +167,14 @@ const RowAccumulator = struct {
             }
             self.bytes_est = prev_bytes;
         }
-        for (outputs, 0..) |oc, oi| {
+        for (outputs, can_null, 0..) |oc, may_empty, oi| {
             appended = oi + 1;
             const src = if (oc.side == 0) batch.probe_cols[oc.col] else batch.build_cols[oc.side - 1][oc.col];
-            try appendColRows(
-                a,
-                sa,
-                &self.cols[oi],
-                &self.defs[oi],
-                &self.has_nulls[oi],
-                src,
-                batch.side_rows[oc.side][lo..hi],
-                prev,
-                &self.bytes_est,
-            );
+            if (may_empty) {
+                try appendColRows(true, a, sa, &self.cols[oi], &self.defs[oi], &self.has_nulls[oi], src, batch.side_rows[oc.side][lo..hi], prev, &self.bytes_est);
+            } else {
+                try appendColRows(false, a, sa, &self.cols[oi], &self.defs[oi], &self.has_nulls[oi], src, batch.side_rows[oc.side][lo..hi], prev, &self.bytes_est);
+            }
         }
         self.rows = prev + (hi - lo);
     }
@@ -196,6 +192,7 @@ const RowAccumulator = struct {
         const prev = self.rows;
         for (src_cols, 0..) |sc, oi| {
             try appendColRows(
+                false,
                 a,
                 sa,
                 &self.cols[oi],
@@ -446,6 +443,7 @@ pub const JoinSink = struct {
     outputs: []const OutCol,
     elems: []const schema.SchemaElement,
     decs: []const ?expr_ast.Dec,
+    can_null: []const bool,
     lanes: []const LaneTag,
     spill_path: ?[]const u8,
     workers: usize,
@@ -467,6 +465,7 @@ pub const JoinSink = struct {
         outputs: []const OutCol,
         elems: []const schema.SchemaElement,
         decs: []const ?expr_ast.Dec,
+        can_null: []const bool,
         spill_path: ?[]const u8,
         threads: usize,
     ) !JoinSink {
@@ -491,6 +490,7 @@ pub const JoinSink = struct {
             .outputs = outputs,
             .elems = elems,
             .decs = decs,
+            .can_null = can_null,
             .lanes = lanes,
             .spill_path = spill_path,
             .workers = w,
@@ -573,7 +573,7 @@ pub const JoinSink = struct {
             {
                 try self.flushOrderedSlot(batch.chunk_id, slot);
             }
-            slot.buf.appendMatchedSlice(self.outputs, batch, off, off + n) catch |err| {
+            slot.buf.appendMatchedSlice(self.outputs, self.can_null, batch, off, off + n) catch |err| {
                 if (!(err == error.OutOfMemory and slot.buf.charged.refused.load(.monotonic))) return err;
                 slot.buf.charged.refused.store(false, .monotonic);
                 if (slot.buf.rows > 0) {
@@ -742,6 +742,7 @@ fn ensureDefs(a: std.mem.Allocator, defs: *std.ArrayList(u32), target_len: usize
 }
 
 fn appendColRows(
+    comptime may_empty: bool,
     a: std.mem.Allocator,
     str_alloc: std.mem.Allocator,
     dst: *TypedColStore,
@@ -759,7 +760,22 @@ fn appendColRows(
         if (!has_nulls.*) try ensureDefs(a, defs, prev_rows, 1);
         try defs.ensureUnusedCapacity(a, n);
         for (row_idx) |r| {
-            const is_n = dl[r] < src_ni.max_def;
+            const is_n = (may_empty and r == hash_join.EMPTY) or (!may_empty and dl[r] < src_ni.max_def) or (may_empty and r != hash_join.EMPTY and dl[r] < src_ni.max_def);
+            if (is_n) any_null = true;
+            defs.appendAssumeCapacity(if (is_n) 0 else 1);
+        }
+        if (any_null or has_nulls.*) {
+            has_nulls.* = true;
+            bytes_est.* += n * @sizeOf(u32);
+        } else {
+            defs.clearRetainingCapacity();
+        }
+    } else if (may_empty) {
+        var any_null = false;
+        if (!has_nulls.*) try ensureDefs(a, defs, prev_rows, 1);
+        try defs.ensureUnusedCapacity(a, n);
+        for (row_idx) |r| {
+            const is_n = r == hash_join.EMPTY;
             if (is_n) any_null = true;
             defs.appendAssumeCapacity(if (is_n) 0 else 1);
         }
@@ -780,6 +796,11 @@ fn appendColRows(
             const sc = src.string;
             const coded = sc.codesOnly();
             for (row_idx) |r| {
+                if (may_empty and r == hash_join.EMPTY) {
+                    list.appendAssumeCapacity(&.{});
+                    bytes_est.* += @sizeOf([]const u8);
+                    continue;
+                }
                 const s = if (coded) sc.dict[sc.codes.?[r]] else sc.values[r];
                 const duped = if (s.len > 0) try str_alloc.dupe(u8, s) else @as([]const u8, &.{});
                 list.appendAssumeCapacity(duped);
@@ -789,12 +810,22 @@ fn appendColRows(
         inline else => |*list, tag| {
             try list.ensureUnusedCapacity(a, n);
             const sc = @field(src, @tagName(tag));
-            if (sc.codesOnly()) {
-                for (row_idx) |r| list.appendAssumeCapacity(sc.dict[sc.codes.?[r]]);
+            const T = @TypeOf(sc.values[0]);
+            const empty_val: T = if (T == bool) false else 0;
+            if (may_empty) {
+                if (sc.codesOnly()) {
+                    for (row_idx) |r| list.appendAssumeCapacity(if (r == hash_join.EMPTY) empty_val else sc.dict[sc.codes.?[r]]);
+                } else {
+                    for (row_idx) |r| list.appendAssumeCapacity(if (r == hash_join.EMPTY) empty_val else sc.values[r]);
+                }
             } else {
-                for (row_idx) |r| list.appendAssumeCapacity(sc.values[r]);
+                if (sc.codesOnly()) {
+                    for (row_idx) |r| list.appendAssumeCapacity(sc.dict[sc.codes.?[r]]);
+                } else {
+                    for (row_idx) |r| list.appendAssumeCapacity(sc.values[r]);
+                }
             }
-            bytes_est.* += n * @sizeOf(@TypeOf(sc.values[0]));
+            bytes_est.* += n * @sizeOf(T);
         },
     }
 }

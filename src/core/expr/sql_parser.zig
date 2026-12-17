@@ -631,8 +631,8 @@ fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{ BadV
                     => self.readsColumn(node.*.u.binary.right) or self.readsColumn(node.*.u.binary.escape),
                     else => false,
                 },
-                c.LP_EXPR_BETWEEN => self.readsColumn(node.*.u.between.low) or self.readsColumn(node.*.u.between.high),
-                c.LP_EXPR_IN => for (0..@intCast(node.*.u.in.values.count)) |i| {
+                c.LP_EXPR_BETWEEN => !self.where and (self.readsColumn(node.*.u.between.low) or self.readsColumn(node.*.u.between.high)),
+                c.LP_EXPR_IN => !self.where and for (0..@intCast(node.*.u.in.values.count)) |i| {
                     if (self.readsColumn(node.*.u.in.values.items[i])) break true;
                 } else false,
                 else => false,
@@ -3148,8 +3148,14 @@ test "sql_parser: abs and nullif over aggregates are post-aggregate expressions;
     try std.testing.expect(items[0].expr.case_.whens[0].then == null);
     try std.testing.expectEqualStrings("abs", items[1].expr.call.name);
     try std.testing.expect(items[2].expr == .case_);
-    try std.testing.expectError(error.BadValue, parseSqlPlan(a, "SELECT nullif(n, m) AS z FROM 't'"));
-    try std.testing.expectError(error.ExpressionInPredicate, parseSqlPlan(a, "SELECT nullif(n - 1, 0) AS z FROM 't'"));
+    const col_nullif = try parseSqlPlan(a, "SELECT nullif(n, m) AS z FROM 't'");
+    defer col_nullif.deinit(a);
+    try std.testing.expect(col_nullif.syntax.?.select.?[0].expr == .case_);
+    try std.testing.expect(col_nullif.syntax.?.select.?[0].expr.case_.whens[0].cond == .expr_compare);
+    const expr_nullif = try parseSqlPlan(a, "SELECT nullif(n - 1, 0) AS z FROM 't'");
+    defer expr_nullif.deinit(a);
+    try std.testing.expect(expr_nullif.syntax.?.select.?[0].expr == .case_);
+    try std.testing.expect(expr_nullif.syntax.?.select.?[0].expr.case_.whens[0].cond == .expr_compare);
     try std.testing.expectError(error.WrongArity, parseSqlPlan(a, "SELECT nullif(n) AS z FROM 't'"));
 }
 

@@ -815,6 +815,20 @@ test "parse: a TIME stays a TIME through CASE, coalesce, least and greatest, in 
         try testing.expectEqual(c.t == .time_ms or c.t == .date, elem.type == .INT32);
         try testing.expect(if (c.t == .date) elem.logical_type.? == .DATE else elem.logical_type.? == .TIME);
     }
+    // Untyped NULL literals drop out when choosing a TIME unit in least/greatest/coalesce.
+    var s_ms: syntax.Expr = .{ .column = "ms" };
+    var s_us: syntax.Expr = .{ .column = "us" };
+    var s_ns: syntax.Expr = .{ .column = "ns" };
+    var s_null: syntax.Expr = .null_;
+    for ([_]struct { expr: syntax.Expr, t: ast.Temporal }{
+        .{ .expr = .{ .call = .{ .name = "least", .args = &.{ &s_ms, &s_null } } }, .t = .time_ms },
+        .{ .expr = .{ .call = .{ .name = "greatest", .args = &.{ &s_null, &s_ns } } }, .t = .time_ns },
+        .{ .expr = .{ .call = .{ .name = "least", .args = &.{ &s_null, &s_ms, &s_null, &s_us } } }, .t = .time_us },
+        .{ .expr = .{ .call = .{ .name = "coalesce", .args = &.{ &s_null, &s_ms, &s_us } } }, .t = .time_us },
+    }) |c| {
+        const e = try bindSyntax(a, c.expr, &file, null);
+        try testing.expectEqual(c.t, e.temporal().?);
+    }
     // DuckDB's TIME_NS meets neither of the others, and no TIME is a number or a moment.
     for ([_][]const u8{
         "coalesce(us, ns)", "least(ms, ns)",  "CASE WHEN n > 0 THEN ns ELSE us END", "coalesce(us, n)", "least(n, us)",

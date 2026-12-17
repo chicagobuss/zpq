@@ -98,6 +98,8 @@ pub const Detail = union(enum) {
     /// types (`DATE - TIMESTAMP`, `date_diff(VARCHAR, DATE, DATE)`), `hint` (static, may be empty) what to write
     /// instead.
     type_mismatch: struct { what: Text, hint: []const u8 = "" },
+    /// A TIME column holds a value outside 00:00:00..24:00:00 in its unit.
+    invalid_time: struct { value: i128 },
     /// Where this thread last decoded when the query failed: input `input`, row group `row_group` (0 the first), leaf
     /// `column`, page `page` (0 the first, a dictionary page counted) when known. Set on any failure past the first
     /// decode, so a frontend reads it only for a decode error (`consumer.isDecodeError`); it leaves `Diag.column` and

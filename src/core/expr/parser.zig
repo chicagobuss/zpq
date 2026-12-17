@@ -1499,8 +1499,13 @@ pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_as
         .GtEq => " >= ",
     });
     appendType(&d.what, file, r);
+    const any_tod = (l.temporal() != null and l.temporal().?.isTimeOfDay()) or
+        (r.temporal() != null and r.temporal().?.isTimeOfDay());
     if (lt.isTime() and rt.isTime())
-        d.hint = "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP"
+        d.hint = if (any_tod)
+            "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
+        else
+            "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP"
     else if (lt.isTime() or rt.isTime())
         d.hint = ast.Comparand.hint;
     return error.TypeMismatch;
@@ -2033,9 +2038,9 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
     }
     const math: ?ast.MathFn = if (func == .math) ast.MathFn.parse(name) else null;
     if (math) |m| if (args.len != m.arity()) return error.WrongArity;
-    if (func == .coalesce) {
-        if (args.len < 2) return error.WrongArity;
-        // A NULL argument is never the answer, and has no type of its own to join the others': coalesce reads the rest.
+    if (func == .coalesce or func == .least or func == .greatest) {
+        if (args.len < 2) return noteCall(error.WrongArity, diag, file, name, func_named, args_named);
+        // A NULL argument is never the answer, and has no type of its own to join the others': read the rest.
         const kept = try arena.alloc(*ast.Expr, args.len);
         var n: usize = 0;
         for (args) |a| {
@@ -2044,7 +2049,12 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
             n += 1;
         }
         if (n == 0) return args[0].*;
-        if (n == 1 and args.len > 1) return kept[0].*;
+        if (n == 1) {
+            try rejectUnsigned64Operand(kept[0].*);
+            if (func != .coalesce and (kept[0].isInt96() or (kept[0].temporal() == null and !plainNumber(kept[0].*))))
+                return noteCall(error.TypeMismatch, diag, file, name, func_named, args_named);
+            return kept[0].*;
+        }
         if (n < args.len) args = kept[0..n];
     }
     if (func == .coalesce and for (args) |a| {
@@ -2059,7 +2069,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, dia
         var common: CommonTime = .{};
         for (args) |a| common.add(a.*);
         if (common.micros()) for (args) |a| {
-            a.* = try timeInMicros(arena, a.*);
+            a.* = try timeInUnit(arena, a.*, .time_us);
         };
     }
     // Named as written: `date_part('epoch', x)` keeps its first argument.
@@ -2210,9 +2220,11 @@ const CommonTime = struct {
     }
 };
 
-/// A TIME in milliseconds as one in microseconds; anything else as it is.
-fn timeInMicros(arena: std.mem.Allocator, e: ast.Expr) Error!ast.Expr {
-    if (e.temporal() != .time_ms) return e;
+/// A TIME widened exactly to a finer TIME unit (`time_ms` -> `time_us`/`time_ns`, `time_us` -> `time_ns`);
+/// anything already at `target` (or not a TIME) as it is.
+pub fn timeInUnit(arena: std.mem.Allocator, e: ast.Expr, target: ast.Temporal) Error!ast.Expr {
+    const unit = e.temporal() orelse return e;
+    if (!unit.isTimeOfDay() or unit == target) return e;
     if (e.depth() >= MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
     const args = try arena.alloc(*ast.Expr, 1);
     args[0] = try arena.create(ast.Expr);
@@ -2222,7 +2234,7 @@ fn timeInMicros(arena: std.mem.Allocator, e: ast.Expr) Error!ast.Expr {
         .func = .cast_timestamp,
         .args = args,
         .depth = e.depth() + 1,
-        .temporal = .time_us,
+        .temporal = target,
         .utc = e.isUtc(),
         .result_type = .i64,
     } };
@@ -2258,11 +2270,12 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         if (branches.at(i)) |v| if (v.temporal() == .ts_us and !v.isUtc()) break true;
     } else false;
     var common_time: CommonTime = .{};
-    for (0..whens.len + 1) |i| if (branches.at(i)) |v| common_time.add(v.*);
+    for (0..whens.len + 1) |i| if (branches.at(i)) |v| if (!isNullLiteral(v.*)) common_time.add(v.*);
     var first: ?*ast.Expr = null;
     for (0..whens.len + 1) |i| {
         const v = branches.at(i) orelse continue;
-        if (common_time.micros()) v.* = try timeInMicros(arena, v.*);
+        if (isNullLiteral(v.*)) continue;
+        if (common_time.micros()) v.* = try timeInUnit(arena, v.*, .time_us);
         if (has_int96) {
             if (v.instant() == null or v.isUtc()) {
                 if (noteMismatch(diag)) |d| {

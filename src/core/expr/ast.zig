@@ -621,6 +621,13 @@ pub const Temporal = enum {
             .time_ms, .time_us, .time_ns => true,
         };
     }
+
+    /// The finer of two TIME units, so widening the coarser one to it is exact.
+    pub fn finerTime(a: Temporal, b: Temporal) Temporal {
+        if (a == .time_ns or b == .time_ns) return .time_ns;
+        if (a == .time_us or b == .time_us) return .time_us;
+        return .time_ms;
+    }
 };
 
 /// What a value is to a comparison. Numbers compare with numbers, text with text, and a date or time only with one of

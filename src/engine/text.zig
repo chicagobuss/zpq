@@ -761,7 +761,24 @@ fn AggregateTextEmitter(comptime Writer: type) type {
 
         fn field(e: *@This(), name: []const u8, value: scan.AggValue, ci: usize) !void {
             if (ci > 0) try e.writer.writeByte(',');
-            if (e.format == .csv) return writeAggValueCsv(e.writer, value, kindAt(e.kinds, ci), typeAt(e.types, ci));
+            if (e.format == .csv) {
+                writeAggValueCsv(e.writer, value, kindAt(e.kinds, ci), typeAt(e.types, ci)) catch |err| {
+                    if (comptime @typeInfo(@TypeOf(e.writer)) == .pointer and @hasField(@TypeOf(e.writer.*), "diag")) {
+                        if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) {
+                            Diag.setColumn(e.writer.diag, name);
+                        } else if (err == error.InvalidTimeValue) {
+                            const raw: i128 = switch (value) {
+                                .i => |x| x,
+                                .dec => |d| d.v,
+                                else => 0,
+                            };
+                            Diag.set(e.writer.diag, name, .{ .invalid_time = .{ .value = raw } });
+                        }
+                    }
+                    return err;
+                };
+                return;
+            }
             try e.writer.writeByte('"');
             try writeJsonString(e.writer, name);
             try e.writer.writeAll("\":");

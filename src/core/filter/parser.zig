@@ -114,6 +114,56 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
     sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, level) catch |err| return intoError(err);
     // Bind both sides for name errors first. A bare NULL compares as UNKNOWN even against text or dates.
     if (left == .null_ or right == .null_) return unknown;
+    // A computed TIME against a quoted time-of-day string (`coalesce(m, u) = '01:02:03'`), matching the column path.
+    for (sides, 0..) |side, i| {
+        const unit = side.temporal() orelse continue;
+        if (!unit.isTimeOfDay()) continue;
+        const other = sides[1 - i];
+        if (other != .literal or other.literal != .str) continue;
+        const lit = try parseTimeOfDayNs(other.literal.str);
+        const ns: i64 = @intCast(lit.ns);
+        const ns_per_tick: i64 = switch (unit) {
+            .time_ms => 1_000_000,
+            .time_us => 1_000,
+            .time_ns => 1,
+            else => unreachable,
+        };
+        if (!lit.sub_ns) {
+            if (@mod(ns, ns_per_tick) != 0) {
+                sides[i] = expr_parser.timeInUnit(arena, sides[i], .time_ns) catch |err| return intoError(err);
+                sides[1 - i] = .{ .literal = .{ .i64 = ns } };
+            } else {
+                sides[1 - i] = .{ .literal = .{ .i64 = @divExact(ns, ns_per_tick) } };
+            }
+            return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
+        }
+        sides[i] = expr_parser.timeInUnit(arena, sides[i], .time_ns) catch |err| return intoError(err);
+        const eff_op = if (i == 0) op else switch (op) {
+            .Eq, .NotEq => op,
+            .Lt => .Gt,
+            .LtEq => .GtEq,
+            .Gt => .Lt,
+            .GtEq => .LtEq,
+        };
+        switch (eff_op) {
+            .Eq => {
+                sides[1 - i] = sides[i];
+                return .{ .expr = .{ .op = .Lt, .left = &sides[0], .right = &sides[1] } };
+            },
+            .NotEq => {
+                sides[1 - i] = sides[i];
+                return .{ .expr = .{ .op = .GtEq, .left = &sides[0], .right = &sides[1] } };
+            },
+            .Lt, .LtEq => {
+                sides[1 - i] = .{ .literal = .{ .i64 = ns } };
+                return .{ .expr = .{ .op = if (i == 0) .LtEq else .GtEq, .left = &sides[0], .right = &sides[1] } };
+            },
+            .Gt, .GtEq => {
+                sides[1 - i] = .{ .literal = .{ .i64 = ns } };
+                return .{ .expr = .{ .op = if (i == 0) .Gt else .Lt, .left = &sides[0], .right = &sides[1] } };
+            },
+        }
+    }
     if (expr_ast.Type.promote(sides[0].typeOf(), sides[1].typeOf()) == null)
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.
@@ -127,6 +177,13 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
             side.call.args[0].* == .literal and sides[1 - i].temporal() == .ts_us and !sides[1 - i].isUtc())
             side.* = expr_parser.asTimestamp(arena, file, side.*) catch |err| return intoError(err);
     }
+    // Exact widening when two TIMEs meet at different units: ms -> us, or ms/us -> ns (never ns -> us).
+    if (sides[0].temporal()) |t0| if (sides[1].temporal()) |t1| {
+        if (t0.isTimeOfDay() and t1.isTimeOfDay() and t0 != t1) {
+            const target = expr_ast.Temporal.finerTime(t0, t1);
+            for (sides) |*side| side.* = expr_parser.timeInUnit(arena, side.*, target) catch |err| return intoError(err);
+        }
+    };
     if (!expr_ast.Comparand.of(sides[0]).comparable(.of(sides[1])))
         return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };

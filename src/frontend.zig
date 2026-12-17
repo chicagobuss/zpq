@@ -753,6 +753,18 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
                 "  the file is invalid (UUID is 16 bytes, INTERVAL 12)\n",
             .{diag.column.get()},
         ),
+        error.InvalidTimeValue => switch (diag.detail) {
+            .invalid_time => |t| diagnosticPrint(
+                "zpq query: column `{s}` holds TIME value {d}, outside 00:00:00..24:00:00;\n" ++
+                    "  the file is invalid\n",
+                .{ diag.column.get(), t.value },
+            ),
+            else => diagnosticPrint(
+                "zpq query: column `{s}` holds a TIME value outside 00:00:00..24:00:00;\n" ++
+                    "  the file is invalid\n",
+                .{diag.column.get()},
+            ),
+        },
         error.NestedRowOutputNotSupported => if (diag.column.len > 0) diagnosticPrint(
             "zpq query: column `{s}` is repeated\n" ++
                 "  (in a LIST or MAP, or a legacy REPEATED field); row output does not\n" ++
@@ -1082,7 +1094,7 @@ fn printDetail(diag: *const Diag) void {
             .{name},
         ),
         // Printed with the error itself.
-        .nested_selected, .type_mismatch => {},
+        .nested_selected, .type_mismatch, .invalid_time => {},
         .bare_non_boolean => |b| diagnosticPrint(
             "filter: `{s}` alone is a predicate only if it is BOOLEAN (it is {s}); compare it, e.g. `{s} != 0`\n",
             .{ name, b.type_name, name },

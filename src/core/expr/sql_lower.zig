@@ -193,8 +193,7 @@ pub const Lower = struct {
     }
 
     /// A function that is a spelling of a CASE, which the binder, the batch evaluator and every strategy already run:
-    /// `nullif(x, v)` is `CASE WHEN x = v THEN NULL ELSE x END`. Its first argument is a column (the CASE's condition
-    /// compares a column with a literal) and its second a literal; any other form is no function zpq has, and refuses.
+    /// `nullif(x, v)` is `CASE WHEN x = v THEN NULL ELSE x END`.
     fn sugarCall(self: *Lower, f: anytype, func: []const u8, depth: u32) Error!?syntax.Expr {
         if (std.ascii.eqlIgnoreCase(func, "if")) {
             if (f.args.count != 3) return error.WrongArity;
@@ -226,14 +225,19 @@ pub const Lower = struct {
         }
         const arg_node: *const c.LpNode = f.args.items[0] orelse return error.SqlParseError;
         const other: *const c.LpNode = f.args.items[1] orelse return error.SqlParseError;
-        // The column, and the same column as the branch's value.
-        const column = self.operand(arg_node) catch return error.ExpressionInPredicate;
+        if (arg_node.kind == c.LP_EXPR_LITERAL_NULL) {
+            _ = try self.side(other, depth + 1);
+            return .null_;
+        }
         const value = try self.ptr(arg_node, depth + 1);
+        if (other.kind == c.LP_EXPR_LITERAL_NULL) return value.*;
         const whens = try self.arena.alloc(syntax.Expr.When, 1);
-        const condition: syntax.Predicate = switch (other.kind) {
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => .{ .expr_compare = .{ .left = value, .op = .Eq, .right = try self.ptr(other, depth + 1) } },
-            else => .{ .comparison = .{ .operand = column, .op = .Eq, .value = try self.literal(other) } },
-        };
+        const condition: syntax.Predicate = if (other.kind == c.LP_EXPR_LITERAL_STRING) blk: {
+            if (self.operand(arg_node)) |column|
+                break :blk .{ .comparison = .{ .operand = column, .op = .Eq, .value = try self.literal(other) } }
+            else |_|
+                break :blk .{ .expr_compare = .{ .left = value, .op = .Eq, .right = try self.ptr(other, depth + 1) } };
+        } else .{ .expr_compare = .{ .left = value, .op = .Eq, .right = try self.ptr(other, depth + 1) } };
         whens[0] = .{ .cond = condition, .then = null };
         return .{ .case_ = .{ .whens = whens, .else_ = value } };
     }
@@ -879,7 +883,7 @@ pub const Lower = struct {
                 const values = try self.arena.alloc(syntax.Literal, @intCast(list.values.count));
                 for (values, 0..) |*out, i| {
                     const member = list.values.items[i] orelse return error.BadValue;
-                    out.* = try self.literalOrNull(member) orelse
+                    out.* = (if (try readsColumn(member)) null else try self.literalOrNull(member)) orelse
                         break :blk try self.comparisons(x, list.values, not, depth);
                 }
                 try self.inOneType(values);
@@ -892,8 +896,8 @@ pub const Lower = struct {
                 const low_node = b.low orelse return error.BadValue;
                 const high_node = b.high orelse return error.BadValue;
                 // Computed operands need expression bounds too. Division, for instance, is no filter literal.
-                const low = if (column != null) try self.literalOrNull(low_node) else null;
-                const high = if (column != null) try self.literalOrNull(high_node) else null;
+                const low = if (column != null and !(try readsColumn(low_node))) try self.literalOrNull(low_node) else null;
+                const high = if (column != null and !(try readsColumn(high_node))) try self.literalOrNull(high_node) else null;
                 if (low == null or high == null) {
                     // `x >= low AND x <= high`, or for NOT the other way round.
                     const sides = try self.arena.alloc(syntax.Expr, 3);

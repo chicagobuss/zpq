@@ -596,7 +596,20 @@ pub fn flushAggregator(
         } else {
             for (agg.cols, 0..) |col, col_idx| {
                 if (col_idx > 0) try writer.writeAll(",");
-                try printCell(writer, col, row_idx, agg.schema_elems[col_idx], false);
+                printCell(writer, col, row_idx, agg.schema_elems[col_idx], false) catch |err| {
+                    if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) {
+                        Diag.setColumn(writer.diag, names[col_idx]);
+                    } else if (err == error.InvalidTimeValue) {
+                        const raw: i128 = switch (col) {
+                            .i32 => |tb| tb.values.items[row_idx],
+                            .i64 => |tb| tb.values.items[row_idx],
+                            .i128 => |tb| tb.values.items[row_idx],
+                            else => 0,
+                        };
+                        Diag.set(writer.diag, names[col_idx], .{ .invalid_time = .{ .value = raw } });
+                    }
+                    return err;
+                };
             }
             try writer.writeAll("\n");
         }

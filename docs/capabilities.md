@@ -337,8 +337,10 @@ DuckDB 2.0.1 is not: `year(t)` of a TIMESTAMP_NS within 500 ns below a year's st
 `year()` rounds up, its `date_part('year', t)` agrees with zpq), and `epoch_ms` of a TIMESTAMP_NS answers where DuckDB
 raises an error.
 A TIME in CASE, `coalesce`, `least` and `greatest` stays a TIME; milliseconds beside microseconds give microseconds,
-and nanoseconds (DuckDB's TIME_NS) mix with neither, as in DuckDB. Arithmetic, `sum` and a cast to anything but VARCHAR are
-refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of a TIME, which DuckDB answers.
+and nanoseconds (DuckDB's TIME_NS) mix with neither, as in DuckDB. Comparisons, `IN` and `BETWEEN` between TIMEs of
+different units widen to the finer unit (milliseconds to microseconds, or either to nanoseconds). Arithmetic, `sum` and
+a cast to anything but VARCHAR are refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of a TIME,
+which DuckDB answers. Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted TIME exports its ticks as Arrow `time32`/`time64`.
 A computed date or time (`make_date`, the casts, `date_trunc`, `epoch_ms`, `coalesce` of timestamps) is the DATE, TIME or
 TIMESTAMP a column of it would be, in its unit and time zone, wherever it leaves: a Parquet type, CSV text, a group key,
 a `min` or `max`; JSON and JSONL print the stored integer, as for a column. Each distinct text is computed once, a dictionary-coded

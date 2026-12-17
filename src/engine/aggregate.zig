@@ -709,7 +709,7 @@ pub fn answerAggregate(
     try intact.check(intact.ctx);
     if (args.output == null) if (args.text_output) |text| {
         t.output_started_ns = nowMonoNs();
-        var writer: StdoutWriter = .{ .fd = text.fd, .sink = text.sink };
+        var writer: StdoutWriter = .{ .fd = text.fd, .sink = text.sink, .diag = args.diag };
         const rows = if (args.empty_scalar) 0 else r.output.rowCount();
         try writeAggregateText(&writer, r.output, text_kinds, answer_types, rows, text.format);
         try writer.flush();

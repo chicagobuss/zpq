@@ -112,9 +112,9 @@ pub const Temporal = struct {
             try writeCivilDate(writer, days);
             try writer.writeByte(' ');
         }
-        // A TIME past a day is no time of day; it prints its hours whole.
+        // A TIME must lie within 00:00:00..24:00:00 in its unit.
+        if (self.kind == .time and (v < 0 or v > day)) return error.InvalidTimeValue;
         const t = if (self.kind == .time) v else in_day;
-        if (t < 0) return error.InvalidBinaryValue;
         const secs = @divFloor(t, per);
         try writer.print("{d:0>2}:{d:0>2}:{d:0>2}.", .{ @as(u128, @intCast(@divFloor(secs, 3600))), @as(u128, @intCast(@mod(@divFloor(secs, 60), 60))), @as(u128, @intCast(@mod(secs, 60))) });
         var frac_buf: [9]u8 = undefined;

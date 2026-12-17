@@ -34,7 +34,7 @@ fi
 kind=$2 ref=$3 record=$4
 for lock in "${night_timing_locks[@]}"; do
   exec {fd}<>"$lock"
-  flock -sn "$fd" || { note "did not run (timing lock held)"; exit 1; }
+  flock -s -w "$SLOT_WAIT" "$fd" || { note "did not run (timing lock held)"; exit 1; }
 done
 note "could not fetch $ref"
 cd "$night_dir/src"
@@ -97,6 +97,8 @@ fi
 
 note "fleet $sweep, could not start runners"
 if [[ $mode != fuzz ]]; then
+  # A landing's fleet step or a timing run on the ARM host ends first; the runner then takes both locks without waiting.
+  arm flock -w "$SLOT_WAIT" "$night_arm_build" flock -s -w "$SLOT_WAIT" "$night_arm_timing" true || echo "ARM locks still held"
   # The lock processes live in the transient runner unit, not the SSH session.
   if arm bash -s -- "$night_arm_dir/ci-cache" <<<"$check_containers" &&
      arm bash -s -- "$night_arm_dir/runner" "$night_arm_dir/runner-cache" "$secs" "$unit" \

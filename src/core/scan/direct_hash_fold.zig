@@ -1350,7 +1350,7 @@ fn WorkerState(comptime S: type) type {
                 w.entries_flushed += 1;
                 try ownKey(&w.pool, &row);
                 try w.append(&row);
-                if (w.direct_rows >= @max(@as(usize, 8192), w.local.len * 4)) {
+                if (w.direct_rows >= 8192) {
                     w.use_local = true;
                     w.direct_rows = 0;
                     w.rows_since_flush = 0;
@@ -2433,8 +2433,8 @@ fn IntSpec(comptime Lane: type, comptime n_lanes: usize) type {
         /// Partials may span work items; a new item only re-arms the local table's bypass heuristic.
         const flush_per_item = false;
 
-        fn localCap(max_slab: usize) usize {
-            return cachedLocalCap(@sizeOf(Entry), max_slab);
+        fn localCap(_: usize) usize {
+            return cachedLocalCap(@sizeOf(Entry), null);
         }
         const orderValue = fastOrderValue;
         const acc = fastEntryAcc;
@@ -2602,7 +2602,7 @@ fn NumSpec(comptime K: type, comptime n: comptime_int) type {
         const acc = fastEntryAcc;
 
         fn localCap(max_slab: usize) usize {
-            return cachedLocalCap(@sizeOf(Entry), max_slab);
+            return cachedLocalCap(@sizeOf(Entry), if (spills) max_slab else null);
         }
         inline fn append(c: *Chunks, pool: *SlabPool, e: Entry, _: u32) !void {
             try c.append(pool, e);
@@ -3432,13 +3432,18 @@ fn keepHaving(
     return entries[0..n];
 }
 
-/// A quarter of the worker's L2 (or one slab step up to `max_local_cap` entries under generous memory budgets)
-/// holds the local table (each entry plus its two u32 slots); the rest stays for the decode batch and partition tails.
-fn cachedLocalCap(entry_bytes: usize, max_slab: usize) usize {
+/// A quarter of the worker's L2 holds the local table (each entry plus its two u32 slots); the rest stays for the
+/// decode batch and the partition tails that flushes stream into. Spilling string specs pass `max_slab` so wider
+/// string entries still fit medium-cardinality tables before spilling bytes into the slab pool.
+fn cachedLocalCap(entry_bytes: usize, spill_slab: ?usize) usize {
     const l2 = hw.l2BytesPerWorkerOrDefault();
     const l2_budget = l2 / 4;
-    const budget = if (l2 >= 256 << 10 and max_slab >= 512 << 10) @max(l2_budget, max_slab) else l2_budget;
-    return @min(max_local_cap, std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32)))));
+    const budget = if (spill_slab) |ms|
+        (if (l2 >= 256 << 10 and ms >= 512 << 10) @max(l2_budget, ms) else l2_budget)
+    else
+        l2_budget;
+    const cap = std.math.floorPowerOfTwo(usize, @max(1, budget / (entry_bytes + 2 * @sizeOf(u32))));
+    return if (spill_slab != null) @min(max_local_cap, cap) else cap;
 }
 
 /// The L2 a DOUBLE fold sizes its partitions by: its memory estimate picks its route under a tight budget

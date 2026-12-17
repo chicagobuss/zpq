@@ -4654,7 +4654,7 @@
    }
   },
   {
-   "id": "join:exists:refuse-unqualified-outer",
+   "id": "join:exists:unqualified-outer",
    "fixture": "fact",
    "cli": [
     "query",
@@ -4669,9 +4669,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = fk)"
    }
   },
   {

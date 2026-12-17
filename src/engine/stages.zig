@@ -490,6 +490,14 @@ fn runUnnest(req: Request, sql: []const u8) !?[]const u8 {
             req.stager.say("sql: a correlated scalar subquery is supported only in a top-level WHERE comparison with sum, avg, min or max\n");
             return error.SubqueryNotSupported;
         },
+        error.CorrelatedNotIn => {
+            req.stager.say("sql: a correlated NOT IN subquery is not supported\n");
+            return error.SubqueryNotSupported;
+        },
+        error.SubqueryNotSupported => {
+            req.stager.say("sql: this IN (SELECT ...) subquery shape is not supported\n");
+            return error.SubqueryNotSupported;
+        },
         else => return err,
     };
 }
@@ -737,7 +745,7 @@ pub fn dispatch(req: Request) !DispatchOutcome {
     if (combination == null and sets == null) {
         if (try runUnnest(req, stripped)) |text| {
             if (req.explain) {
-                req.stager.say("zpq query: --explain is not supported for a query with a correlated subquery\n");
+                req.stager.say("zpq query: --explain is not supported for a query with a correlated or staged subquery\n");
                 return error.BadArgs;
             }
             return rewritten(req, text);

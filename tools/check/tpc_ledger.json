@@ -57,9 +57,10 @@
       "n": 4,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -208,9 +209,10 @@
       "n": 18,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+      "j1": "answered",
+      "rows": 5,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -227,9 +229,10 @@
       "n": 20,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 9,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "h",
@@ -245,9 +248,10 @@
       "n": 22,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "answered",
+      "rows": 7,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -363,9 +367,9 @@
       "n": 10,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
     },
     {
       "suite": "ds",
@@ -789,9 +793,9 @@
       "n": 35,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "refused:SubqueryNotSupported",
+      "j16": "refused:SubqueryNotSupported",
+      "mem": "refused:SubqueryNotSupported"
     },
     {
       "suite": "ds",
@@ -1086,9 +1090,10 @@
       "n": 58,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:SubqueryNotSupported",
-      "j16": "refused:SubqueryNotSupported",
-      "mem": "refused:SubqueryNotSupported"
+      "j1": "answered",
+      "rows": 0,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1205,9 +1210,10 @@
       "n": 69,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "j16": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on",
-      "mem": "refused:[NOT] EXISTS takes (SELECT ... FROM one table WHERE its_column = outer_alias.column AND conditions on its own table): key equalities with on"
+      "j1": "answered",
+      "rows": 72,
+      "j16": "answered",
+      "mem": "answered"
     },
     {
       "suite": "ds",
@@ -1502,9 +1508,10 @@
       "n": 95,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
+      "j1": "answered",
+      "rows": 1,
+      "j16": "answered",
+      "mem": "answered",
       "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL; check the syntax shown above"
     },
     {

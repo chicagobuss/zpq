@@ -27,6 +27,18 @@
   {
    "name": "su_sfloat",
    "copy": "COPY (SELECT k::INTEGER AS k, v::FLOAT AS v FROM (VALUES (2, 'NaN'::FLOAT), (4, 10::FLOAT)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_no_null",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v FROM (VALUES (1, 10), (2, 20)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_all_null",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v FROM (VALUES (NULL::INTEGER, 1), (NULL::INTEGER, 2)) t(k, v)) TO '{path}' (FORMAT PARQUET)"
+  },
+  {
+   "name": "su_empty",
+   "copy": "COPY (SELECT k::INTEGER AS k, v::INTEGER AS v FROM (VALUES (1, 1)) t(k, v) WHERE 1 = 0) TO '{path}' (FORMAT PARQUET)"
   }
  ],
  "cases": [
@@ -262,6 +274,168 @@
    "fixture": "su_o",
    "cli": ["query", "--query", "SELECT o.k, (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) AS a FROM '{path}' o", "--summary=json"],
    "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:1c:exists-bare-outer-aliased",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT * FROM '{fixture:su_s}' s WHERE s.k = dup_id AND s.v > 10) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT * FROM '{fixture:su_s}' s WHERE s.k = o.dup_id AND s.v > 10) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:exists-bare-outer-unaliased",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT dup_id, k FROM '{path}' WHERE NOT EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = dup_id) ORDER BY dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT dup_id, k FROM '{path}' WHERE NOT EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = dup_id) ORDER BY dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:exists-multi-table-and-not-exists",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT * FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.k = n.k) AND NOT EXISTS (SELECT * FROM '{fixture:su_s}' s2, '{fixture:su_max}' m WHERE s2.k = o.k AND s2.k = m.k AND m.v > 50) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT * FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.k = n.k) AND NOT EXISTS (SELECT * FROM '{fixture:su_s}' s2, '{fixture:su_max}' m WHERE s2.k = o.k AND s2.k = m.k AND m.v > 50) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:exists-grouped-having",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:in-grouped-having",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:in-union",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k = 1 UNION SELECT m.k FROM '{fixture:su_max}' m WHERE m.k < 10) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k = 1 UNION SELECT m.k FROM '{fixture:su_max}' m WHERE m.k < 10) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:in-nested-corr-1b",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s WHERE s.v > (SELECT avg(n.v) FROM '{fixture:su_no_null}' n WHERE n.k = s.k)) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s WHERE s.v > (SELECT avg(n.v) FROM '{fixture:su_no_null}' n WHERE n.k = s.k)) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:corr-pos-in-1table",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s WHERE s.only_s = o.dup_id) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s WHERE s.only_s = o.dup_id) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:corr-pos-in-multi-table",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_max}' m WHERE s.k = m.k AND s.v = o.only_o) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_max}' m WHERE s.k = m.k AND s.v = o.only_o) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-nulls-outer-only",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n GROUP BY n.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n GROUP BY n.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-nulls-inner-and-both",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-empty-subquery",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k HAVING count(*) > 99) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT s.k FROM '{fixture:su_s}' s GROUP BY s.k HAVING count(*) > 99) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-only-nulls",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT a.k FROM '{fixture:su_all_null}' a, '{fixture:su_no_null}' n WHERE a.v = n.k) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT a.k FROM '{fixture:su_all_null}' a, '{fixture:su_no_null}' n WHERE a.v = n.k) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-empty-max-null-row",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT max(e.k) FROM '{fixture:su_empty}' e) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE o.k NOT IN (SELECT max(e.k) FROM '{fixture:su_empty}' e) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-exists-nulls-vs-not-in",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o WHERE NOT EXISTS (SELECT * FROM '{fixture:su_s}' s, '{fixture:su_all_null}' a WHERE s.k = o.k AND s.v = 10 * a.v) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o WHERE NOT EXISTS (SELECT * FROM '{fixture:su_s}' s, '{fixture:su_all_null}' a WHERE s.k = o.k AND s.v = 10 * a.v) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:zpq-prefixed-exists",
+   "fixture": "su_s_zpq",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT t.k, t.__zpq_v FROM '{path}' t WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = t.__zpq_k0 AND s.k = n.k) ORDER BY t.k, t.__zpq_v", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT t.k, t.__zpq_v FROM '{path}' t WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = t.__zpq_k0 AND s.k = n.k) ORDER BY t.k, t.__zpq_v"}
+  },
+  {
+   "id": "sql_unnest:refuse:corr-not-in",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k NOT IN (SELECT s.k FROM '{fixture:su_s}' s WHERE s.v = o.v)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated NOT IN", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:complex-in-limit",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n LIMIT 2)", "--summary=json"],
+   "refuse": {"error": "SubqueryLimitNotSupported", "diag": "LIMIT or OFFSET", "exit": 1}
+  },
+  {
+   "id": "sql_unnest:refuse:multi-exists-count",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT count(*) FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k)", "--summary=json"],
+   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+  },
+  {
+   "id": "sql_unnest:refuse:multi-exists-residual",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.v > o.v)", "--summary=json"],
+   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+  },
+  {
+   "id": "sql_unnest:refuse:exists-under-or",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.k = n.k)", "--summary=json"],
+   "refuse": {"error": "SubqueryNotSupported", "diag": "subqueries are not supported", "exit": 2}
+  },
+  {
+   "id": "sql_unnest:refuse:not-in-beside-mn-join",
+   "fixture": "su_o",
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o JOIN '{fixture:su_s}' s ON o.k = s.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2)", "--summary=json"],
+   "refuse": {"error": "JoinNonUnique", "diag": "with no subquery beside them", "exit": 1}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-beside-n1-join-nulls",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o JOIN '{fixture:su_max}' m ON o.k = m.k WHERE o.k NOT IN (SELECT a.k FROM '{fixture:su_all_null}' a) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o JOIN '{fixture:su_max}' m ON o.k = m.k WHERE o.k NOT IN (SELECT a.k FROM '{fixture:su_all_null}' a) ORDER BY o.dup_id"}
+  },
+  {
+   "id": "sql_unnest:1c:not-in-beside-n1-join-filter",
+   "fixture": "su_o",
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "cli": ["query", "--query", "SELECT o.dup_id, o.k FROM '{path}' o JOIN '{fixture:su_max}' m ON o.k = m.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2) ORDER BY o.dup_id", "-o", "{out}"],
+   "oracle": {"compare": "answer", "sql": "SELECT o.dup_id, o.k FROM '{path}' o JOIN '{fixture:su_max}' m ON o.k = m.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2) ORDER BY o.dup_id"}
   }
  ]
 }

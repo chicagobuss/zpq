@@ -15,9 +15,9 @@
 //!     key, or an integer the footers bound to fewer than `agg_coded.max_int_range` values;
 //!   - but a dictionary with more than one entry in `rows_per_entry` rows codes nothing, and its
 //!     query is the fold's;
-//!   - and where a `GroupSink` takes the groups or `HAVING` filters them in Phase 2, a coded key
-//!     whose run would still hash `piped_hashed_tenths` of the rows is the fold's too
-//!     (`KeyCoding.hashed`): it drops or drains groups before building answer rows;
+//!   - and where a `GroupSink` takes the groups, or `HAVING` or a `LIMIT` cuts the answer in Phase 2,
+//!     a coded key whose run would still hash `piped_hashed_tenths` of the rows is the fold's too
+//!     (`KeyCoding.hashed`): it drops, ranks, or drains groups before building answer rows;
 //!   - a bare LIMIT's first keys, and a scalar query: their own routes;
 //!   - a count cut with two or more aggregates beside the count, and no filter: the sketch finds the
 //!     winners and computes the payload for those groups alone;
@@ -4492,10 +4492,17 @@ pub fn selectForAuto(
     // plan makes of it.
     const codes_nothing = !coding.ranged and if (coding.entries) |n| n *| rows_per_entry > layout.rows else false;
     const coded = dec.join_coded_key or coding.ranged or (coding.rows > 0 and !codes_nothing);
-    // A DOUBLE sum keeps the route whose digits it has without a sink or HAVING.
+    const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
+    // A LIMIT cuts the answer when it keeps at most `max_pushdown_keep` rows or a small fraction of rows and groups;
+    // a LIMIT near the group count does not cut and would pay Phase 2's heap sort over the full table.
+    const limit_cuts = if (layout.keep_limit) |k|
+        k <= max_pushdown_keep or (k *| 64 <= layout.rows and k *| 64 <= ndv_hi)
+    else
+        false;
+    // A DOUBLE sum keeps the route whose digits it has without a sink, HAVING, or a cutting LIMIT.
     const cuts_before_answer = coded and !dense_active and !dec.join_coded_key and !coding.ranged and
         !dec.is_f64 and coding.hashed *| 10 >= layout.rows *| piped_hashed_tenths and
-        (args.result_order.having != null or
+        (args.result_order.having != null or limit_cuts or
             try sinkTakes(arena, args, metas, &layout, calls, agg_sources, keys_opt.?, outputs_opt));
     const spares = cutSparesPayload(calls, args.filtered());
     var incumbent = classifyIncumbent(scan_plan, dense_active, coded and !cuts_before_answer, spares);
@@ -4510,7 +4517,6 @@ pub fn selectForAuto(
     const unfunded: plan_types.FoldDecline = if (cuts_before_answer) .incumbent_kept else .insufficient_headroom;
     const str_key = layout.keys == .str or layout.keys == .num_str;
     const ndv_proven = if (ndv_stat) |s| s.confidence == .upper_bound else false;
-    const ndv_hi: u64 = if (ndv_stat) |s| s.hi else layout.rows;
 
     // A DOUBLE fold's route must not depend on -j: price it on the one worker a refusal falls back to (`run`).
     const peak_workers: usize = if (dec.is_f64 or serial) 1 else eff_workers;
@@ -5178,6 +5184,8 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         narrow: bool = false,
         /// A HAVING predicate filters groups in Phase 2 before building answer rows.
         having: bool = false,
+        /// An ORDER BY ... LIMIT cuts groups in Phase 2 before building answer rows.
+        order_limit: ?u64 = null,
     };
     // No dictionary bounds the groups; the footers' key bounds (0 to 4095) still do.
     const unknown_stat: ndv.Stat = .{
@@ -5208,6 +5216,14 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         .{ .footer = .covered, .entries = 4096, .having = true, .reason = .incumbent_kept },
         .{ .footer = .mixed, .having = true, .dense = true, .reason = .incumbent_kept },
         .{ .narrow = true, .having = true, .reason = .incumbent_kept },
+        // ORDER BY ... LIMIT on a coded key whose run still hashes >= 30% of rows goes to the fold (Phase 2 cuts
+        // before building answer rows), unless dense, narrow-ranged, low-cardinality, or short of memory.
+        .{ .footer = .mixed, .order_limit = 10, .reason = .generic_hash },
+        .{ .footer = .mixed, .order_limit = 100_000, .reason = .incumbent_kept },
+        .{ .footer = .mixed, .order_limit = 10, .limit = 2 << 20, .reason = .incumbent_kept },
+        .{ .footer = .covered, .entries = 4096, .order_limit = 10, .reason = .incumbent_kept },
+        .{ .footer = .mixed, .order_limit = 10, .dense = true, .reason = .incumbent_kept },
+        .{ .narrow = true, .order_limit = 10, .reason = .incumbent_kept },
         // An integer key the footers bound to a few thousand values is coded by offset, dictionary or none.
         .{ .narrow = true, .reason = .incumbent_kept },
         .{ .narrow = true, .strategy = .sketch, .reason = .incumbent_kept },
@@ -5245,6 +5261,7 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
         .num_rows = plain_rg.num_rows,
     };
     const having_gt1: expr_ast.Having = .{ .cmp = .{ .column = 1, .op = .gt, .literal = .{ .number = "1" } } };
+    const order_by_sv = [_]expr_ast.OrderKey{.{ .column = 2, .descending = true }};
     for (cases) |c| {
         cm.statistics = if (c.narrow) narrow_stats else wide_stats;
         // Every row group's key chunk is dictionary-coded, as `membership.dictionaryCodesChunk` reads the footer;
@@ -5267,6 +5284,10 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             args.ledger = &budget;
             args.filter = c.filter;
             if (c.having) args.result_order.having = &having_gt1;
+            if (c.order_limit) |lim| {
+                args.result_order.keys = &order_by_sv;
+                args.result_order.limit = lim;
+            }
             var routed = sp;
             routed.dispatch.strategy = c.strategy;
             const dec = try selectForAuto(gpa, a, args, &.{meta}, &plan, routed, work, if (c.wide) wide_calls else calls, &.{}, keys, &outputs, stat, c.share, c.dense, 4);
@@ -6527,6 +6548,43 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
             defer freeResult(got);
             try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
             try got.output.applyResultOrder(gpa, order);
+            try expectSameAnswer(want, got);
+        }
+    }
+
+    // Coded string key + ORDER BY ... LIMIT (DISTINCT key, and non-count aggregate): auto routes to direct_hash_fold
+    // and matches the hash route including ties and NULLS FIRST.
+    const ord_key_asc = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
+    const ord_key_nf = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false, .nulls_first = true }};
+    const ord_min_asc = [_]expr_ast.OrderKey{.{ .column = 1, .descending = false }};
+    for ([_]struct { agg: []const u8, order: expr_ast.ResultOrder }{
+        .{ .agg = "", .order = .{ .keys = &ord_key_asc, .limit = 10 } },
+        .{ .agg = "", .order = .{ .keys = &ord_key_nf, .limit = 10, .offset = 2 } },
+        .{ .agg = "min(k) AS lo", .order = .{ .keys = &ord_min_asc, .limit = 10 } },
+    }) |tc| {
+        const cut = result_program.ResultProgram.cutOrder(tc.order);
+        var want = try scan_execute.runMultiAggregate(gpa, a, .{
+            .inputs = &inputs,
+            .aggregate = tc.agg,
+            .group_by = "s",
+            .result_order = cut,
+            .parallelism = 1,
+            .direct_hash_fold = .off,
+        });
+        defer freeResult(want);
+        try want.output.applyResultOrder(gpa, tc.order);
+        for ([_]usize{ 1, 4 }) |jobs| {
+            var got = try scan_execute.runMultiAggregate(gpa, a, .{
+                .inputs = &inputs,
+                .aggregate = tc.agg,
+                .group_by = "s",
+                .result_order = cut,
+                .parallelism = jobs,
+                .direct_hash_fold = .auto,
+            });
+            defer freeResult(got);
+            try testing.expect(got.timings.core.paths.has(.direct_hash_fold));
+            try got.output.applyResultOrder(gpa, tc.order);
             try expectSameAnswer(want, got);
         }
     }

@@ -567,6 +567,78 @@ pub const Batch = struct {
     };
 };
 
+fn canFailChild(f: ast.Filter) bool {
+    return switch (f) {
+        .lookup => |l| if (l.residual) |r| !plan_facts.filterCannotFail(r.filter) else false,
+        else => !plan_facts.filterCannotFail(f),
+    };
+}
+
+fn slotOf(leaf: @FieldType(ast.Filter, "lookup"), slots: []const []u32) ?[]u32 {
+    return if (leaf.join.publishes and leaf.join.slot_index < slots.len and slots[leaf.join.slot_index].len != 0)
+        slots[leaf.join.slot_index]
+    else
+        null;
+}
+
+/// As `evaluate`, for a join's filter: each publishing join's build rows go to `slots` (an empty one is not wanted), and
+/// whatever can raise an error runs after every condition and join that only drops rows.
+pub fn evaluateCapturing(
+    filter: ast.Filter,
+    batch: *const Batch,
+    sel: *selection.SelectionVector,
+    column_lookup: []const ?usize,
+    arena: std.mem.Allocator,
+    slots: []const []u32,
+) Error!void {
+    const join_lookup = @import("../join/lookup.zig");
+    switch (filter) {
+        .and_filter => |c| if (c.in_set == null and !c.null_member) {
+            // Run non-failing predicates and lookup narrows first so a row dropped by any join or safe condition
+            // never reaches an expression or residual that can raise.
+            var deferred = false;
+            for (c.children) |child| {
+                if (canFailChild(child)) {
+                    deferred = true;
+                    if (child == .lookup) {
+                        const leaf = child.lookup;
+                        const col_pos = column_lookup[leaf.col_idx] orelse return error.BadColumn;
+                        const more = try join_lookup.moreColumns(arena, batch.cols, column_lookup, leaf.more);
+                        try join_lookup.narrow(leaf.join, batch.cols[col_pos], more, sel, arena, slotOf(leaf, slots));
+                        if (sel.count() == 0) return;
+                    }
+                    continue;
+                }
+                try evaluateCapturing(child, batch, sel, column_lookup, arena, slots);
+                if (sel.count() == 0) return;
+            }
+            if (!deferred) return;
+            for (c.children) |child| {
+                if (!canFailChild(child)) continue;
+                if (child == .lookup) {
+                    const leaf = child.lookup;
+                    const cap = slotOf(leaf, slots);
+                    if (leaf.residual) |r| try evalResidual(r, batch, sel, column_lookup, arena, if (cap) |s| .{ .join = leaf.join, .slots = s } else null);
+                } else {
+                    try evaluateCapturing(child, batch, sel, column_lookup, arena, slots);
+                }
+                if (sel.count() == 0) return;
+            }
+            return;
+        },
+        .lookup => |leaf| {
+            const col_pos = column_lookup[leaf.col_idx] orelse return error.BadColumn;
+            const more = try join_lookup.moreColumns(arena, batch.cols, column_lookup, leaf.more);
+            const cap = slotOf(leaf, slots);
+            try join_lookup.narrow(leaf.join, batch.cols[col_pos], more, sel, arena, cap);
+            if (leaf.residual) |r| try evalResidual(r, batch, sel, column_lookup, arena, if (cap) |s| .{ .join = leaf.join, .slots = s } else null);
+            return;
+        },
+        else => {},
+    }
+    return evaluate(filter, batch, sel, column_lookup, arena);
+}
+
 /// Walk the AST and apply each predicate to `sel` against `batch`.
 /// `column_lookup[col_idx]` returns the index into `batch.cols` for
 /// the column that AST leaf nodes reference, or null if the caller

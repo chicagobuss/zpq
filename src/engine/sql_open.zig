@@ -24,6 +24,27 @@ pub const Output = enum {
     shared,
 };
 
+/// Join setup errors raised during build preparation or binding, strictly before any row or header byte can reach
+/// stdout: safe to retry (flip root) or hand off to `sql_join_run` even when `output == .shared` and `kind == .rows`.
+fn isPrePublishJoinRefusal(err: anyerror) bool {
+    return switch (err) {
+        error.DuplicateBuildKey,
+        error.UnsupportedJoin,
+        error.JoinKeyNotFound,
+        error.JoinResidualNotSupported,
+        error.JoinMultiFileBuild,
+        error.JoinKeyType,
+        error.JoinKeyTypeMismatch,
+        error.JoinRowsFloat,
+        error.JoinRowsShape,
+        error.JoinPayloadType,
+        error.JoinBuildExceedsBudget,
+        error.JoinRowsExceedBudget,
+        => true,
+        else => false,
+    };
+}
+
 /// Whether an attempt that failed while it ran may run again. A row query publishes as it scans, so a later read that
 /// finds a table changed would publish its first rows twice. An aggregate, a join's rows included, publishes only once
 /// its reads are done.
@@ -99,15 +120,16 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
         if (try simplifyOuter(req, &memo)) |rewritten| req.sql = rewritten;
     }
     var root: ?[]const u8 = null;
+    var direct_rows = false;
     var prior: Diag = .{};
     var rebound = false;
     const refused = while (true) : (diag.* = .{}) {
         var join: ?zpq.core.expr.syntax.Join = null;
         const err = attempt: {
-            const bound = bind(req, &memo, root) catch |err| break :attempt err;
+            const bound = bind(req, &memo, root, direct_rows) catch |err| break :attempt err;
             join = bound.pq.syntax.?.join;
             if (exec(caller, bound)) |r| return r else |err| {
-                if (mayRetry(req.output, bound.plan_source.kind)) break :attempt err;
+                if (mayRetry(req.output, bound.plan_source.kind) or isPrePublishJoinRefusal(err)) break :attempt err;
                 return if (err == error.AlignedJoinSnapshotChanged) error.InputChanged else err;
             }
         };
@@ -127,8 +149,16 @@ pub fn run(comptime R: type, open: Open, caller: anytype, comptime exec: anytype
             // The hash join compares more pairs of key types. Which of the two errors a pair gets depends on the table
             // the lookup builds, so both go on.
             error.JoinKeyType, error.JoinKeyTypeMismatch => break err,
-            // A FLOAT or DOUBLE among a join's rows, `SELECT *`, and types no build carries.
-            error.JoinRowsFloat, error.JoinRowsShape, error.JoinPayloadType => break err,
+            // An ordered join with FLOAT or DOUBLE retries directly through the row-sort path (no grouping of floats).
+            error.JoinRowsFloat => {
+                if (!direct_rows) {
+                    direct_rows = true;
+                    continue;
+                }
+                break err;
+            },
+            // `SELECT *`, unaliased computed expressions, and types no build carries.
+            error.JoinRowsShape, error.JoinPayloadType => break err,
             // The hash join keeps in files what doesn't fit. How much the lookup needs, and so which of its refusals
             // comes first, depends on the thread count; left to stand, these would hide a repeated key at some.
             error.JoinBuildExceedsBudget, error.JoinRowsExceedBudget => break err,
@@ -190,13 +220,19 @@ fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {
     return try zpq.core.expr.sql_unnest.restoreMarkers(open.arena, unparsed, report.markers);
 }
 
-fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8) !Bound {
+fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8, direct_rows: bool) !Bound {
     const ctx = open.ctx;
     var schemas = open.schemas();
     schemas.restore(memo);
     defer schemas.save(memo);
     defer schemas.deinit();
-    const js: sql_parser.Schemas = .{ .ctx = &schemas, .footer = JoinSchemas.footer, .prefetch = JoinSchemas.prefetch, .left_anti = !engine_env.envDisables(ctx.env, "ZPQ_LEFT_ANTI") };
+    const js: sql_parser.Schemas = .{
+        .ctx = &schemas,
+        .footer = JoinSchemas.footer,
+        .prefetch = JoinSchemas.prefetch,
+        .left_anti = !engine_env.envDisables(ctx.env, "ZPQ_LEFT_ANTI"),
+        .direct_join_rows = direct_rows,
+    };
     const pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
         try sql_parser.parseSqlPlanWith(open.arena, open.sql, open.admit);
     const name = pq.table_name;

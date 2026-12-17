@@ -987,6 +987,7 @@ pub fn filterExprsCannotFail(f: filter_ast.Filter) bool {
             if (!filterExprsCannotFail(child)) break false;
         } else true,
         .expr, .expr_like, .expr_in, .expr_null_check => plan_facts.filterCannotFail(f),
+        .lookup => |l| if (l.residual) |r| filterExprsCannotFail(r.filter) else true,
         else => true,
     };
 }

@@ -18,6 +18,7 @@ const agg_coded = @import("../expr/agg_coded.zig");
 const filter_eval = @import("../filter/eval.zig");
 const schema = @import("../schema.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
+const join_lookup = @import("../join/lookup.zig");
 const types = @import("types.zig");
 const OutputCol = types.OutputCol;
 const computedSchemaElem = types.computedSchemaElem;
@@ -985,11 +986,12 @@ pub const ProjectedRG = struct {
         const ra = self.arena_state.allocator();
         const num_rows: usize = @intCast(rg.num_rows);
         const num_leaves = rg.columns.items.len;
+        const total_leaves = @max(num_leaves, fetch_set.len);
 
         var batch_cols: std.ArrayList(filter_eval.Batch.Column) = .empty;
-        const lookup = try ra.alloc(?usize, meta.schema.items.len);
+        const lookup = try ra.alloc(?usize, @max(meta.schema.items.len, total_leaves));
         @memset(lookup, null);
-        const batch_pos_for_col = try ra.alloc(?usize, num_leaves);
+        const batch_pos_for_col = try ra.alloc(?usize, total_leaves);
         @memset(batch_pos_for_col, null);
 
         const early = try ra.alloc(bool, num_leaves);
@@ -1002,15 +1004,15 @@ pub const ProjectedRG = struct {
             };
         }
         // Columns a computed output reads stay values; any other may decode to dictionary codes (`keep_codes`).
-        const computed_refs = try ra.alloc(bool, num_leaves);
+        const computed_refs = try ra.alloc(bool, total_leaves);
         @memset(computed_refs, false);
         for (output_specs) |spec| switch (spec) {
             .computed => |c| c.expr.collectColumns(computed_refs),
             .passthrough => {},
         };
-        for (early, computed_refs) |*e, c| e.* = e.* or c;
+        for (early, computed_refs[0..num_leaves]) |*e, c| e.* = e.* or c;
         // Leaves an output writes through the lossless DECIMAL lane (INT32/INT64-backed passthrough decimals).
-        const unscaled = try ra.alloc(?filter_eval.ColumnT(i128), num_leaves);
+        const unscaled = try ra.alloc(?filter_eval.ColumnT(i128), total_leaves);
         @memset(unscaled, null);
         const lossless = try ra.alloc(bool, num_leaves);
         @memset(lossless, false);
@@ -1022,7 +1024,7 @@ pub const ProjectedRG = struct {
         };
 
         const t_decode_start = nowMonoNs();
-        for (fetch_set, 0..) |needed, ci| {
+        for (fetch_set[0..@min(fetch_set.len, num_leaves)], 0..) |needed, ci| {
             if (!needed or !early[ci]) continue;
             const kind = if (lossless[ci]) decimalKind(rg, meta, ci) else null;
             const int_backed = if (kind) |k| k.physical == .INT32 or k.physical == .INT64 else false;
@@ -1046,9 +1048,9 @@ pub const ProjectedRG = struct {
         timings.decode_ns += @intCast(t_decode_end - t_decode_start);
         profile.record(timings.prof, .decode, t_decode_start, t_decode_end, profile.args(.{ 0, 0, batch_cols.items.len }));
 
-        const batch: filter_eval.Batch = .{ .cols = batch_cols.items, .num_rows = num_rows };
         var sel = try filter_selection.SelectionVector.init(ra, num_rows);
-        if (filter) |f| try filter_eval.evaluate(f, &batch, &sel, lookup, ra);
+        try evaluateWithVirtual(ra, filter, fetch_set, num_leaves, &batch_cols, lookup, batch_pos_for_col, unscaled, &sel, num_rows);
+        const batch: filter_eval.Batch = .{ .cols = batch_cols.items, .num_rows = num_rows };
         const t_eval_end = nowMonoNs();
         timings.eval_ns += @intCast(t_eval_end - t_decode_end);
         const surviving = sel.count();
@@ -1273,6 +1275,68 @@ pub fn gatherRows(
             };
             return @unionInit(filter_eval.Batch.Column, @tagName(tag), out);
         },
+    }
+}
+
+/// Evaluate `filter` over `batch_cols`, capturing lookup slots for any publishing join whose virtual columns
+/// (`ci >= num_physical`) are marked in `fetch_set`, and appending those virtual columns for the surviving rows.
+pub fn evaluateWithVirtual(
+    ra: std.mem.Allocator,
+    filter: ?filter_ast.Filter,
+    fetch_set: []const bool,
+    num_physical: usize,
+    batch_cols: *std.ArrayList(filter_eval.Batch.Column),
+    lookup: []?usize,
+    batch_pos_for_col: ?[]?usize,
+    unscaled: ?[]?filter_eval.ColumnT(i128),
+    sel: *filter_selection.SelectionVector,
+    num_rows: usize,
+) !void {
+    const f = filter orelse return;
+    const batch: filter_eval.Batch = .{ .cols = batch_cols.items, .num_rows = num_rows };
+    if (!join_lookup.inFilter(f)) {
+        try filter_eval.evaluate(f, &batch, sel, lookup, ra);
+        return;
+    }
+    if (fetch_set.len <= num_physical) {
+        try filter_eval.evaluateCapturing(f, &batch, sel, lookup, ra, &.{});
+        return;
+    }
+    const pubs = try join_lookup.publishers(ra, f);
+    if (pubs.len == 0) {
+        try filter_eval.evaluateCapturing(f, &batch, sel, lookup, ra, &.{});
+        return;
+    }
+    const slots = try ra.alloc([]u32, pubs.len);
+    var any = false;
+    for (pubs, slots) |j, *sl| {
+        const want = for (0..j.payloads.len) |p| {
+            const ci = j.virtual_base + p;
+            if (ci < fetch_set.len and fetch_set[ci]) break true;
+        } else false;
+        sl.* = if (want) try ra.alloc(u32, num_rows) else &.{};
+        any = any or want;
+    }
+    if (!any) {
+        try filter_eval.evaluateCapturing(f, &batch, sel, lookup, ra, &.{});
+        return;
+    }
+    try filter_eval.evaluateCapturing(f, &batch, sel, lookup, ra, slots);
+    if (sel.count() == 0) return;
+    for (pubs, slots) |j, sl| {
+        if (sl.len == 0) continue;
+        for (0..j.payloads.len) |p| {
+            const ci = j.virtual_base + p;
+            if (ci >= fetch_set.len or !fetch_set[ci]) continue;
+            const col = try join_lookup.column(j, p, sl, sel, ra, true);
+            const pos = batch_cols.items.len;
+            lookup[ci] = pos;
+            if (batch_pos_for_col) |bp| bp[ci] = pos;
+            if (unscaled) |u| if (col == .f64 and col.f64.unscaled != null) {
+                u[ci] = try expr_eval.unscaledView(ra, col);
+            };
+            try batch_cols.append(ra, col);
+        }
     }
 }
 

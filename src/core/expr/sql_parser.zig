@@ -341,12 +341,13 @@ fn distinctAsGroupBy(root: *c.LpNode, lp_arena: *c.arena_t) !void {
     sel.distinct = 0;
 }
 
-/// A join's plain rows as the groups the aggregate path runs, which is where a join binds: `SELECT a, b FROM <join>` is
-/// `SELECT a, b ... GROUP BY a, b` with each group shown as often as it occurs, the join's exact multiset of rows (a
-/// DISTINCT's groups, repeated). Every select item becomes a key; so does an ORDER BY term no item gives, which ranks
-/// the rows and is not shown; and a `count(*)` ranked last carries each group's size, for the caller to take out of
-/// the ranking again (`ResultOrder.repeat`). False for a query that groups or aggregates already.
-fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t) !bool {
+const JoinRows = enum { none, ordered_groups, direct };
+
+/// A join's plain rows: unordered rows (and `.direct` retries for FLOAT/DOUBLE ordered rows) stream directly through
+/// the projection path, while ordered rows keep `rowsAsGroups` so `join_topk` applies. `SELECT *` and unaliased
+/// computed expressions keep `JoinRowsShape` (their DuckDB names need the pre-rewrite qualifiers).
+fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t, mode: JoinRows) !bool {
+    if (mode == .none) return false;
     const sel = &root.*.u.select;
     if (sel.group_by.count != 0 or sel.having != null) return false;
     const n: usize = @intCast(sel.result_columns.count);
@@ -357,9 +358,12 @@ fn rowsAsGroups(root: *c.LpNode, lp_arena: *c.arena_t) !bool {
     for (0..n) |i| {
         const rc = sel.result_columns.items[i] orelse return error.SqlParseError;
         const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
-        // A key is named as it is written and a row's computed column as DuckDB names it: only an alias is both.
         const aliased = rc.*.kind == c.LP_RESULT_COLUMN and rc.*.u.result_column.alias != null;
         if (expr.kind == c.LP_EXPR_STAR or (expr.kind != c.LP_EXPR_COLUMN_REF and !aliased)) return error.JoinRowsShape;
+    }
+    if (sel.order_by.count == 0 or mode == .direct) return false;
+    for (0..n) |i| {
+        const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
         try pushGroupTerm(sel, lp_arena, expr);
     }
     for (0..@intCast(sel.order_by.count)) |t| {
@@ -866,6 +870,8 @@ pub const Schemas = struct {
     guard: ?stack_guard.Guard = null,
     /// Whether `LEFT JOIN ... WHERE key IS NULL` lowers to an anti-join (`ZPQ_LEFT_ANTI=0` disables it).
     left_anti: bool = true,
+    /// When true, even ordered plain join rows stream directly through `.projection` instead of `rowsAsGroups`.
+    direct_join_rows: bool = false,
 };
 
 /// A two-table N:1 join (`sql_join.zig`): the probe side's single-table query, with the resolved join on its syntax
@@ -895,7 +901,7 @@ pub fn parseSqlJoinPlanRoot(
     const peeled = try peelSemis(allocator, first.probe_sql, schemas, markers, &tracker);
     // An IN a reduction wrote that did not come back marked would join without its check for repeated keys.
     if (tracker.read != tracker.written) return error.UnsupportedJoin;
-    var pq = try parseFolded(true, allocator, peeled.rest, markers, null, true);
+    var pq = try parseFolded(true, allocator, peeled.rest, markers, null, if (schemas.direct_join_rows) .direct else .ordered_groups);
     const q = try allocator.create(syntax.Query);
     q.* = pq.syntax.?.*;
     const semis = try std.mem.concat(allocator, syntax.Semi, &.{ first.semis, peeled.semis });
@@ -1023,7 +1029,7 @@ fn resolveBuild(a: std.mem.Allocator, path: []const u8, key: []const u8, key_mor
     const text = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE {s}", .{ path, w });
     const peeled = try peelSemis(a, text, schemas, markers, tracker);
     build.semis = try std.mem.concat(a, syntax.Semi, &.{ build.semis, peeled.semis });
-    build.filter = (try parseFolded(true, a, peeled.rest, markers, null, false)).syntax.?.filter;
+    build.filter = (try parseFolded(true, a, peeled.rest, markers, null, .none)).syntax.?.filter;
     return build;
 }
 
@@ -1127,7 +1133,7 @@ pub fn parseSqlUpdate(allocator: std.mem.Allocator, sql: []const u8, admit: Admi
 /// A predicate of an UPDATE as filter text: read as the WHERE of a SELECT, under that SELECT's rules.
 fn updatePredicate(allocator: std.mem.Allocator, predicate: []const u8, markers: literals.Markers) !syntax.Predicate {
     const select = try std.fmt.allocPrint(allocator, "SELECT * FROM 'update_target' WHERE {s}", .{predicate});
-    const pq = try parseFolded(true, allocator, select, markers, null, false);
+    const pq = try parseFolded(true, allocator, select, markers, null, .none);
     return pq.syntax.?.filter orelse error.SqlParseError;
 }
 
@@ -1182,7 +1188,7 @@ pub fn parseSqlPlan(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery 
 
 /// A query the binder wrote from folded text, with the literals that text names (`markers`).
 pub fn parsePiece(allocator: std.mem.Allocator, sql: []const u8, markers: literals.Markers) !ParsedQuery {
-    return parseFolded(true, allocator, sql, markers, null, false);
+    return parseFolded(true, allocator, sql, markers, null, .none);
 }
 
 /// The plan of a single-table SELECT, the text admitted by `admit`.
@@ -1194,7 +1200,7 @@ fn parseSql(comptime structured: bool, allocator: std.mem.Allocator, sql: []cons
     var literal_report: literals.Report = .{};
     const folded_sql = try fold(allocator, sql, &literal_report);
     defer allocator.free(folded_sql);
-    return parseFolded(structured, allocator, folded_sql, literal_report.markers, admit, false);
+    return parseFolded(structured, allocator, folded_sql, literal_report.markers, admit, .none);
 }
 
 /// `sql` with each comment written over by spaces (newlines kept, so every position stays where it was). DuckDB's block
@@ -1362,7 +1368,7 @@ fn parseFolded(
     folded_sql: []const u8,
     markers: literals.Markers,
     admit: ?Admit,
-    join_rows: bool,
+    join_rows: JoinRows,
 ) !ParsedQuery {
     const lp_arena = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
@@ -1434,7 +1440,7 @@ pub fn aggregatesOnly(arena: std.mem.Allocator, lp_arena: *c.arena_t, node: *c.L
 /// text, no item is named from it (`namableItems`): the rule gives every computed item an alias.
 pub fn planBoundSelect(allocator: std.mem.Allocator, root: *const c.LpNode, lp_arena: *c.arena_t) !ParsedQuery {
     const clone = c.lp_node_clone(lp_arena, root) orelse return error.OutOfMemory;
-    return planRoot(true, allocator, clone, lp_arena, "", "", .{}, false);
+    return planRoot(true, allocator, clone, lp_arena, "", "", .{}, .none);
 }
 
 fn planRoot(
@@ -1445,7 +1451,7 @@ fn planRoot(
     folded_sql: []const u8,
     sql_c: []const u8,
     markers: literals.Markers,
-    join_rows: bool,
+    join_rows: JoinRows,
 ) !ParsedQuery {
     // Only single-table SELECT. UNION/INSERT/etc. arrive as a non-SELECT
     // root; joins and subqueries arrive as a non-LP_FROM_TABLE `from`.
@@ -1465,7 +1471,7 @@ fn planRoot(
     };
     try distinctAsGroupBy(root, lp_arena);
     try groupByAll(root, lp_arena, markers.groupAll());
-    const repeated = join_rows and try rowsAsGroups(root, lp_arena);
+    const repeated = try rowsAsGroups(root, lp_arena, join_rows);
     // Reject clauses we'd otherwise silently drop → wrong answers.
     try rejectUnsupportedClauses(root.*.u.select);
     try quoteWholePaths(root);
@@ -3457,7 +3463,7 @@ test "a join's plain rows parse as their groups, with a hidden count to repeat b
         "SELECT q, kind AS k FROM 't' WHERE q > 1 ORDER BY id DESC, k LIMIT 5 OFFSET 2",
         markers,
         null,
-        true,
+        .ordered_groups,
     );
     try std.testing.expect(q.is_aggregate);
     // Keys: the two items and the ORDER BY term no item gives. Hidden: that term, then the count.
@@ -3473,23 +3479,26 @@ test "a join's plain rows parse as their groups, with a hidden count to repeat b
     try std.testing.expectEqual(@as(usize, 1), q.result_order.keys[1].column);
     try std.testing.expectEqual(@as(?u64, 5), q.result_order.limit);
     try std.testing.expectEqual(@as(u64, 2), q.result_order.offset);
-    // Without an ORDER BY the count is the only hidden term, and nothing is ranked.
-    const plain = try parseFolded(true, a, "SELECT q FROM 't'", markers, null, true);
-    try std.testing.expectEqual(@as(?usize, 1), plain.result_order.repeat);
-    try std.testing.expectEqual(@as(usize, 0), plain.result_order.keys.len);
+    // Without an ORDER BY (or under `.direct`), plain join rows stream directly as a projection.
+    const plain = try parseFolded(true, a, "SELECT q FROM 't'", markers, null, .ordered_groups);
+    try std.testing.expect(!plain.is_aggregate);
+    try std.testing.expectEqual(@as(?usize, null), plain.result_order.repeat);
+    const direct = try parseFolded(true, a, "SELECT q FROM 't' ORDER BY id DESC LIMIT 5", markers, null, .direct);
+    try std.testing.expect(!direct.is_aggregate);
+    try std.testing.expectEqual(@as(usize, 1), direct.result_order.rows.len);
     // A query that groups, aggregates or is DISTINCT already is as it was; so is any query that is no join's.
     for ([_][]const u8{ "SELECT q, count(*) AS n FROM 't' GROUP BY q", "SELECT count(*) AS n FROM 't'", "SELECT DISTINCT q FROM 't'" }) |sql| {
         try std.testing.expectEqual(
             @as(?usize, null),
-            (try parseFolded(true, a, sql, markers, null, true)).result_order.repeat,
+            (try parseFolded(true, a, sql, markers, null, .ordered_groups)).result_order.repeat,
         );
     }
-    const single = try parseFolded(true, a, "SELECT q FROM 't'", markers, null, false);
+    const single = try parseFolded(true, a, "SELECT q FROM 't'", markers, null, .none);
     try std.testing.expect(!single.is_aggregate);
-    try std.testing.expectError(error.JoinRowsShape, parseFolded(true, a, "SELECT * FROM 't'", markers, null, true));
+    try std.testing.expectError(error.JoinRowsShape, parseFolded(true, a, "SELECT * FROM 't'", markers, null, .ordered_groups));
     try std.testing.expectError(
         error.JoinRowsShape,
-        parseFolded(true, a, "SELECT q + 1 FROM 't'", markers, null, true),
+        parseFolded(true, a, "SELECT q + 1 FROM 't'", markers, null, .ordered_groups),
     );
 }
 
@@ -3507,7 +3516,7 @@ test "an ORDER BY name that is a select alias is that item, quoted or not, whate
         "SELECT q AS \"my n\" FROM 't' ORDER BY \"my n\"",
         "SELECT q AS \"a\"\"b\" FROM 't' ORDER BY \"a\"\"b\"",
     }) |sql| {
-        const q = try parseFolded(true, a, sql, markers, null, true);
+        const q = try parseFolded(true, a, sql, markers, null, .ordered_groups);
         // One key (the item), one hidden term (the count), and the ranking is the item itself.
         try std.testing.expectEqual(@as(usize, 1), q.syntax.?.keys.?.len);
         try std.testing.expectEqual(@as(usize, 1), q.result_order.hidden.len);
@@ -3515,19 +3524,19 @@ test "an ORDER BY name that is a select alias is that item, quoted or not, whate
         try std.testing.expectEqual(@as(usize, 0), q.result_order.keys[0].column);
     }
     // A name no item is aliased is a column: a key of its own, ranked by but not shown.
-    const col = try parseFolded(true, a, "SELECT q AS \"dup2\" FROM 't' ORDER BY dup", markers, null, true);
+    const col = try parseFolded(true, a, "SELECT q AS \"dup2\" FROM 't' ORDER BY dup", markers, null, .ordered_groups);
     try std.testing.expectEqual(@as(usize, 2), col.syntax.?.keys.?.len);
     try std.testing.expectEqual(@as(usize, 1), col.result_order.keys[0].column);
     // A qualified name is the column, never the alias: one key more, ranked by it.
     for ([_][]const u8{ "SELECT q AS dup FROM 't' ORDER BY t.dup", "SELECT q AS \"dup\" FROM 't' x ORDER BY \"x\".\"dup\"" }) |sql| {
-        const q = try parseFolded(true, a, sql, markers, null, true);
+        const q = try parseFolded(true, a, sql, markers, null, .ordered_groups);
         try std.testing.expectEqual(@as(usize, 2), q.syntax.?.keys.?.len);
         try std.testing.expectEqual(@as(usize, 1), q.result_order.keys[0].column);
     }
     // On one table's plain rows too: ranked by the column `dup`, not by the item aliased so.
-    const rows = try parseFolded(true, a, "SELECT q AS dup FROM 't' ORDER BY t.dup", markers, null, false);
+    const rows = try parseFolded(true, a, "SELECT q AS dup FROM 't' ORDER BY t.dup", markers, null, .none);
     try std.testing.expectEqualStrings("dup", rows.result_order.rows[0].expr);
-    const by_alias = try parseFolded(true, a, "SELECT q AS dup FROM 't' ORDER BY dup", markers, null, false);
+    const by_alias = try parseFolded(true, a, "SELECT q AS dup FROM 't' ORDER BY dup", markers, null, .none);
     try std.testing.expectEqualStrings("q", by_alias.result_order.rows[0].expr);
     try std.testing.expect(aliasIs("\"a\"\"b\"", "a\"b"));
     try std.testing.expect(aliasIs("Dup", "dup"));

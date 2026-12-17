@@ -43,6 +43,7 @@ const Timings = engine_types.Timings;
 const POOL_SIZE = engine_types.POOL_SIZE;
 const OutputLane = engine_types.OutputLane;
 const projection = @import("projection.zig");
+const engine_join = @import("join.zig");
 const ProjectionPlan = projection.ProjectionPlan;
 const planProjection = projection.planProjection;
 const input = @import("input.zig");
@@ -173,7 +174,7 @@ pub fn runWrite(ctx: Context, initial_args: QueryArgs, out_path: []const u8) !Wr
 /// `through_reader` says whether the run read a local input through the reader.
 fn runWriteOver(
     ctx: Context,
-    args: QueryArgs,
+    args_in: QueryArgs,
     out_path: []const u8,
     changed: *bool,
     mapped: ?local_reader.Reason,
@@ -185,7 +186,29 @@ fn runWriteOver(
 
     var t: Timings = .{};
 
-    if (args.select != null and args.columns != null) return error.AggregateMutexWithSelect;
+    if (args_in.select != null and args_in.columns != null) return error.AggregateMutexWithSelect;
+
+    // The write's ledger: any join builds, the local reader's row groups, the producers' decode and encode memory,
+    // the row groups waiting for the writer and the filters the pool builds hold no more than the budget together.
+    var ledger: core_memory.SharedBudget = .{ .limit = args_in.max_memory };
+    defer if (args_in.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), args_in.max_memory);
+    if (args_in.plan_cache) |c| {
+        c.ledger = &ledger;
+        c.tree_plans = ctx.tuning.tree_plans;
+    }
+    defer if (args_in.plan_cache) |c| {
+        c.ledger = null;
+        c.releaseProgram();
+    };
+    var args = args_in;
+    const joined = try engine_join.prepare(ctx, arena, args_in, &ledger);
+    defer if (joined) |j| if (!ctx.exit_after or std.debug.runtime_safety) j.release();
+    errdefer if (ctx.exit_after and !std.debug.runtime_safety and args.remote_footers != null)
+        if (joined) |j| j.release();
+    if (joined) |j| {
+        args.plan_source = j.source(args_in.plan_source.?);
+        args.join = j;
+    }
 
     // 1. Open all inputs (mmap or parallel s3 range-fetch w/ column
     //    pruning — same path runAggregate uses).
@@ -194,7 +217,11 @@ fn runWriteOver(
     const t_open = nowMonoNs();
     var opened = try openInputs(ctx, arena, args, .{ .limit = s3FetchWindow(ctx.env, args.max_memory) });
     defer opened.deinit();
-    errdefer changed.* = !opened.whole();
+    if (args.observed_sources) |observed| {
+        try opened.recordSources(observed, args.diag);
+        if (joined) |j| try j.recordSources(observed, args.diag);
+    }
+    errdefer changed.* = !opened.whole() or if (joined) |j| std.meta.isError(j.intact()) else false;
     const t_open_end = nowMonoNs();
     t.read_ns = @intCast(t_open_end - t_open);
     profile.record(prof, .open_inputs, t_open, t_open_end, profile.args(.{args.inputs.len}));
@@ -202,7 +229,11 @@ fn runWriteOver(
     // 2. Parse meta of every file (cheap; serial), validate schemas
     //    against meta[0].
     const t_parse_start = nowMonoNs();
-    const metas = try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof));
+    const metas = try engine_join.Prepared.extendMetas(
+        arena,
+        try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof)),
+        joined,
+    );
     consumer.setDecodeFailure(null);
     errdefer consumer.resolveDecodeFailure(args.diag, metas, opened.inputs);
     const meta0 = &metas[0];
@@ -248,11 +279,6 @@ fn runWriteOver(
     var kept_in_order: std.ArrayList(usize) = .empty;
     for (kept_arr, 0..) |b, i| if (b) try kept_in_order.append(arena, i);
 
-    // The write's ledger: the local reader's row groups, the producers' decode and encode memory, the row groups
-    // waiting for the writer and the filters the pool builds hold no more than the budget together.
-    var ledger: core_memory.SharedBudget = .{ .limit = args.max_memory };
-    defer if (args.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), args.max_memory);
-
     // Local inputs are read as the scan reads them (`input.chooseLocalIo`): a cold planned read goes through the
     // reader, ahead of every write path below, each of which waits on a row group's gate and gives it back once
     // it is written; a resident one stays on the mapping. Off Linux there is no reader.
@@ -279,7 +305,7 @@ fn runWriteOver(
     const settled = for (metas) |*m| {
         if (column_types.converted(m, fetch_arr)) break true;
     } else false;
-    const copies = !settled and copiesOnly(args, proj, blooms);
+    const copies = args.join == null and !settled and copiesOnly(args, proj, blooms);
     const range_copy: ?local_reader.Reason = if (shares and copies) .range_copy else null;
     const io_mapped = mapped orelse range_copy;
     const io = try input.chooseLocalIo(ctx.gpa, arena, args, opened, metas, io_policy, whole, io_mapped, prof);
@@ -287,9 +313,10 @@ fn runWriteOver(
     // Declared after `opened`, so it is torn down (its threads joined) before the mappings go.
     var reader: ?*local_reader.Reader = null;
     defer if (on_linux) if (reader) |rd| rd.destroy();
-    // Never more than a quarter of the budget ahead (a row group larger still reads, alone): the window's floor
+    // Never more than a quarter of the remaining budget ahead (a row group larger still reads, alone): the window's floor
     // suits a scan, but a write's filters and encoders draw on the same ledger and would be refused beside it.
-    const write_inputs = try input.localReaderInputs(ctx, arena, args, opened, io, &ledger, args.max_memory / 4, &reader);
+    const reader_cap = (args.max_memory -| ledger.used.load(.monotonic)) / 4;
+    const write_inputs = try input.localReaderInputs(ctx, arena, args, opened, io, &ledger, reader_cap, &reader);
     const t_reader = nowMonoNs();
     defer if (on_linux) if (reader) |rd| profile.record(prof, .local_read, t_reader, nowMonoNs(), profile.args(.{
         @as(u64, if (io.choice.mode == .uring) 2 else 1),
@@ -339,7 +366,7 @@ fn runWriteOver(
     // copied row-group data (N chunks, M<N columns). Routing it through the
     // encoder makes the footer match what's written. (`--columns` keeps the
     // fast lossless subset path via `kept_set`.)
-    var need_encoder = filter_opt != null or select_schema or settled;
+    var need_encoder = filter_opt != null or select_schema or settled or args.join != null;
     // Byte-copied bounds keep their source's column order. Inputs that disagree on one leave no footer that is
     // truthful for every row group, so re-encode, which writes every bound in TYPE_DEFINED_ORDER.
     if (!need_encoder) {
@@ -442,6 +469,7 @@ fn runWriteOver(
 
     // Publish only after the sink has reported completion, and only what was read of inputs that stayed whole.
     try opened.intact();
+    if (joined) |j| try j.intact();
     if (try out.finish()) |mp_stats| {
         t.mp_complete_ns = mp_stats.complete_ns;
         t.mp_await_ns = mp_stats.await_ns;
@@ -771,7 +799,7 @@ const WriteRows = struct {
                     }
                 }
             }
-            const bytecopy_ok = !self.select_schema and self.filter_opt != null and !has_widened_output;
+            const bytecopy_ok = self.args.join == null and !self.select_schema and self.filter_opt != null and !has_widened_output;
 
             // 1. Collect surviving row groups (serial, cheap stats-only pruning).
             var jobs: std.ArrayList(RGJob) = .empty;

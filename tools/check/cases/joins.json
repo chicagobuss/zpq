@@ -15779,6 +15779,41 @@
    "cli": ["query", "--query", "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
    "oracle": {"compare": "ordered", "sql": "SELECT x1.b AS g, count(*) AS n FROM '{fixture:hb1b_crash_t}' x0 JOIN '{fixture:hb1b_crash_t}' x1 ON x0.a = x1.a AND x0.b = x1.b JOIN '{fixture:hb1b_crash_empty}' x2 ON x0.s = x2.s AND x1.a + x2.b < 9 GROUP BY x1.b"}
+  },
+  {
+   "id": "join:rows:direct-probe-order-repeated",
+   "fixture": "fact",
+   "cli": ["query", "--query", "SELECT f.q, d.kind FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 40"],
+   "axes": [{"jobs": 1}, {"jobs": 5}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.q, d.kind FROM '{fixture:fact}' f JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 40 ORDER BY f.id"}
+  },
+  {
+   "id": "join:rows:direct-left-double-decimal-coalesce",
+   "fixture": "fact",
+   "cli": ["query", "--query", "SELECT f.q, f.amt, f.dec, d.kind, COALESCE(d.w, 0) + f.q AS score FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 50"],
+   "axes": [{"jobs": 1}, {"jobs": 5}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.q, f.amt, f.dec, d.kind, COALESCE(d.w, 0) + f.q AS score FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 50 ORDER BY f.id"}
+  },
+  {
+   "id": "join:rows:direct-left-ordered-double",
+   "fixture": "fact",
+   "cli": ["query", "--query", "SELECT f.id, f.amt, COALESCE(d.w, 0) + f.amt AS score, d.kind FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 200 ORDER BY score DESC, f.id ASC LIMIT 15 OFFSET 5"],
+   "axes": [{"jobs": 1}, {"jobs": 5}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT f.id, f.amt, COALESCE(d.w, 0) + f.amt AS score, d.kind FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 200 ORDER BY score DESC, f.id ASC LIMIT 15 OFFSET 5"}
+  },
+  {
+   "id": "join:rows:direct-parquet-left-double",
+   "fixture": "fact",
+   "cli": ["query", "--query", "SELECT f.id, f.amt, d.kind, COALESCE(d.w, 0) AS dw FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 300", "-o", "{out}"],
+   "axes": [{"jobs": 1}, {"jobs": 5}, {"jobs": 16}],
+   "oracle": {"compare": "written_sql", "sql": "SELECT f.id, f.amt, d.kind, COALESCE(d.w, 0) AS dw FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE f.id <= 300"}
+  },
+  {
+   "id": "join:rows:direct-dropped-by-join-never-raises",
+   "fixture": "anti_text",
+   "cli": ["query", "--query", "SELECT s.id, CAST(s.x AS INT) AS xi FROM '{fixture:anti_text}' s WHERE s.k NOT IN (SELECT k FROM '{fixture:anti_drop}' WHERE k = 1)"],
+   "axes": [{"jobs": 1}, {"jobs": 16}],
+   "oracle": {"compare": "ordered", "sql": "SELECT s.id, CAST(s.x AS INT) AS xi FROM '{fixture:anti_text}' s WHERE s.k NOT IN (SELECT k FROM '{fixture:anti_drop}' WHERE k = 1)"}
   }
  ]
 }

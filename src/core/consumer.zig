@@ -83,6 +83,7 @@ const gatherRows = output.gatherRows;
 const decodeWriteColumn = consumer_column.decodeWriteColumn;
 
 pub const appendSliceRows = output.appendSliceRows;
+pub const evaluateWithVirtual = output.evaluateWithVirtual;
 
 pub const namedLevels = output.namedLevels;
 const flatLevels = output.flatLevels;

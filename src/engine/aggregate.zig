@@ -206,7 +206,6 @@ pub fn runQuery(caller_ctx: Context, args: QueryArgs) !QueryResult {
     const span = profile.Span.begin(profile.threadOf(args.profiler, .main));
     defer span.end(.query, profile.args(.{}));
     if (args.inputs.len == 0) return error.NoInputs;
-    if (args.kind() == .rows) try args.refuseRowJoin();
     // A CSV input is written to Parquet whole, filtered or projected, or aggregated during its parse (`csv_agg`).
     if (try csv_write.csvInput(args)) |path| {
         if (args.kind() != .rows) return .{ .aggregate = try csv_agg.query(ctx, args, path) };

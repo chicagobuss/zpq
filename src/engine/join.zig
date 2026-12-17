@@ -316,6 +316,14 @@ pub const Prepared = struct {
         for (self.dims) |d| try lookup.extend(d.join, arena, meta);
     }
 
+    /// Copy `metas` and append this join's virtual build columns to each footer; returns `metas` unchanged when `joined == null`.
+    pub fn extendMetas(arena: std.mem.Allocator, metas: []const schema.FileMetaData, joined: ?*Prepared) ![]const schema.FileMetaData {
+        const j = joined orelse return metas;
+        const out = try arena.dupe(schema.FileMetaData, metas);
+        for (out) |*meta| try j.extend(arena, meta);
+        return out;
+    }
+
     /// A demoted key column is a build column the query never named, so it is published under a name of its own: the
     /// column's, with underscores until no column of the probe and no other build column has it and the query spells
     /// it nowhere, as a build column the binder renames (`sql_join.publishedName`). Chosen once, against the first
@@ -367,28 +375,16 @@ pub const Prepared = struct {
         return first;
     }
 
-    fn bind(raw: *const anyopaque, arena: std.mem.Allocator, meta: *const schema.FileMetaData, diag: ?*Diag, options: plans.Options) anyerror!plans.Query {
-        const self: *Prepared = @ptrCast(@alignCast(@constCast(raw)));
-        var q = try self.inner.bind_fn(self.inner.context, arena, meta, diag, options);
-        const a = switch (q) {
-            .aggregate => |*a| a,
-            // Row output of a join is not in this release.
-            .projection => return error.JoinRowsNotSupported,
-        };
-        // A join's rows run as their groups (`ResultOrder.repeat`), and a group's FLOAT or DOUBLE key is no row's value:
-        // -0.0 groups with 0.0, every NaN with every other, and a FLOAT is held as a DOUBLE.
-        if (self.order.repeat != null) for (a.keys orelse &.{}) |k| if (k.typeOf() == .f64) {
-            // The refusal names the key's column from its tree: a query refused here has no program, and none is built
-            // for a diagnostic.
-            const deferral = program_check.deferred(.join_float_key);
-            defer deferral.end();
-            if (try floatColumn(arena, meta, k)) |leaf| if (try metadata.leafPathSegments(arena, meta, leaf)) |path| {
-                Diag.setColumn(diag, path[path.len - 1]);
-            };
-            return error.JoinRowsFloat;
-        };
+    fn attachLookups(
+        self: *Prepared,
+        arena: std.mem.Allocator,
+        meta: *const schema.FileMetaData,
+        filter: *?filter_ast.Filter,
+        diag: ?*Diag,
+        options: plans.Options,
+    ) !void {
         // Conditions on build columns come out of the probe's filter: they narrow after the lookups (`Residual`).
-        var residual = try self.splitResidual(arena, &a.filter);
+        var residual = try self.splitResidual(arena, filter);
         // So does each key equality a build could not pack into its key (`Leaf.demoted`).
         for (self.dims, 0..) |_, i| try demotedConditions(arena, meta, self.dims[i], &residual, diag);
         try demotedConditions(arena, meta, self.main, &residual, diag);
@@ -402,15 +398,58 @@ pub const Prepared = struct {
             } else true;
         };
         for (self.semis) |s| if (!late or s.join.n <= self.main.join.n) {
-            a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
+            filter.* = try withLookup(arena, filter.*, try leafOf(arena, meta, s, diag));
         };
-        for (self.dims) |d| a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, d, diag));
+        for (self.dims) |d| filter.* = try withLookup(arena, filter.*, try leafOf(arena, meta, d, diag));
         var main_leaf = try leafOf(arena, meta, self.main, diag);
         if (residual.items.len != 0) main_leaf.lookup.residual = try self.residualOf(arena, residual.items);
-        a.filter = try withLookup(arena, a.filter, main_leaf);
+        filter.* = try withLookup(arena, filter.*, main_leaf);
         for (self.semis) |s| if (late and s.join.n > self.main.join.n) {
-            a.filter = try withLookup(arena, a.filter, try leafOf(arena, meta, s, diag));
+            filter.* = try withLookup(arena, filter.*, try leafOf(arena, meta, s, diag));
         };
+        if (options.trust_stats) if (filter.*) |f| {
+            filter.* = try filter_ast.trustStats(arena, f);
+        };
+    }
+
+    fn bind(raw: *const anyopaque, arena: std.mem.Allocator, meta: *const schema.FileMetaData, diag: ?*Diag, options: plans.Options) anyerror!plans.Query {
+        const self: *Prepared = @ptrCast(@alignCast(@constCast(raw)));
+        var q = try self.inner.bind_fn(self.inner.context, arena, meta, diag, options);
+        const a = switch (q) {
+            .aggregate => |*a| a,
+            .projection => |*p| {
+                try self.attachLookups(arena, meta, &p.filter, diag, options);
+                const sort_exprs = try arena.alloc(*const expr_ast.Expr, p.row_keys.len);
+                var n_sort: usize = 0;
+                for (p.row_keys) |*key| switch (key.spec) {
+                    .computed => |*c| {
+                        sort_exprs[n_sort] = &c.expr;
+                        n_sort += 1;
+                    },
+                    .passthrough => {},
+                };
+                const roots: program.RowRoots = .{
+                    .items = p.select_items orelse &.{},
+                    .filter = if (p.filter) |*f| f else null,
+                    .sort_keys = sort_exprs[0..n_sort],
+                };
+                self.program_bytes += try roots.attachWith(arena, meta, .{ .budget = self.ledger, .tree_plans = self.tuning.tree_plans });
+                return q;
+            },
+        };
+        // A join's rows run as their groups (`ResultOrder.repeat`), and a group's FLOAT or DOUBLE key is no row's value:
+        // -0.0 groups with 0.0, every NaN with every other, and a FLOAT is held as a DOUBLE.
+        if (self.order.repeat != null) for (a.keys orelse &.{}) |k| if (k.typeOf() == .f64) {
+            // The refusal names the key's column from its tree: a query refused here has no program, and none is built
+            // for a diagnostic.
+            const deferral = program_check.deferred(.join_float_key);
+            defer deferral.end();
+            if (try floatColumn(arena, meta, k)) |leaf| if (try metadata.leafPathSegments(arena, meta, leaf)) |path| {
+                Diag.setColumn(diag, path[path.len - 1]);
+            };
+            return error.JoinRowsFloat;
+        };
+        try self.attachLookups(arena, meta, &a.filter, diag, options);
         const j = self.main.join;
         // A group-join is admitted for a single probe file, when none exists yet and the query's shape fits one; it is
         // made below, from the calls once they are tied to the program, so its copies carry what ties them.
@@ -419,13 +458,6 @@ pub const Prepared = struct {
         // and reads once per group (`expr_ast.Fetch`).
         if (j.group == null and !admit) if (a.keys) |keys| {
             a.keys = try self.withFetches(arena, keys);
-        };
-        // The trees are final: the filter has the lookups, the residual and what `--trust-stats` makes of its leaves
-        // (the plan cache would do it for any other source, `Source.settled`), and the keys their fetches. The program
-        // is built from them, so what it holds of a column's fetch and a leaf's trust is what the plan-time passes
-        // read.
-        if (options.trust_stats) if (a.filter) |f| {
-            a.filter = try filter_ast.trustStats(arena, f);
         };
         const roots: program.AggregateRoots = .{
             .calls = a.calls,

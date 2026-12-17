@@ -8,6 +8,7 @@ const print_window = @import("print_window.zig");
 const engine_projection = @import("projection.zig");
 const engine_input = @import("input.zig");
 const engine_write = @import("write.zig");
+const engine_join = @import("join.zig");
 const engine_env = @import("env.zig");
 const std = @import("std");
 const nowMonoNs = @import("../clock.zig").monoNs;
@@ -400,7 +401,7 @@ fn printRowGroupSliced(
         try readers.append(pages.allocator(), r);
         try early.append(pages.allocator(), if (filter) |f| filter_ast.reads(f, ci) else false);
     }
-    var columns: SliceColumns = .{ .readers = readers.items, .early = early.items };
+    var columns: SliceColumns = .{ .readers = readers.items, .early = early.items, .fetch_arr = fetch_arr, .num_physical = rg.columns.items.len };
     // A slice takes a quarter of the budget. Under a limit the first slice is about twice the rows still wanted, and
     // each one after (a filter dropped rows) twice the last.
     const per_row = @max(1, est / num_rows);
@@ -443,6 +444,8 @@ fn printRowGroupSliced(
 const SliceColumns = struct {
     readers: []consumer.SliceReader,
     early: []const bool,
+    fetch_arr: []const bool,
+    num_physical: usize,
     owed: usize = 0,
 
     const Kept = struct { batch: filter_eval.Batch, sel: filter_selection.SelectionVector };
@@ -453,25 +456,26 @@ const SliceColumns = struct {
         sa: std.mem.Allocator,
         n: usize,
         filter: ?filter_ast.Filter,
-        lookup: []const ?usize,
+        lookup: []?usize,
     ) !?Kept {
-        const cols = try sa.alloc(filter_eval.Batch.Column, self.readers.len);
-        for (self.readers, self.early, cols) |*r, e, *c| if (e) {
+        var cols: std.ArrayList(filter_eval.Batch.Column) = .empty;
+        try cols.resize(sa, self.readers.len);
+        for (self.readers, self.early, cols.items) |*r, e, *c| if (e) {
             c.* = try r.next(sa, n);
         };
-        const batch: filter_eval.Batch = .{ .cols = cols, .num_rows = n };
+        if (lookup.len > self.num_physical) @memset(lookup[self.num_physical..], null);
         var sel = try filter_selection.SelectionVector.init(sa, n);
-        if (filter) |f| try filter_eval.evaluate(f, &batch, &sel, lookup, sa);
+        try consumer.evaluateWithVirtual(sa, filter, self.fetch_arr, self.num_physical, &cols, lookup, null, null, &sel, n);
         if (sel.count() == 0) {
             self.owed += n;
             return null;
         }
-        for (self.readers, self.early, cols) |*r, e, *c| if (!e) {
+        for (self.readers, self.early, cols.items[0..self.readers.len]) |*r, e, *c| if (!e) {
             try r.skip(sa, self.owed);
             c.* = try r.next(sa, n);
         };
         self.owed = 0;
-        return .{ .batch = batch, .sel = sel };
+        return .{ .batch = .{ .cols = cols.items, .num_rows = n }, .sel = sel };
     }
 };
 
@@ -809,7 +813,6 @@ pub fn runPrintSink(
     sink: ?*std.Io.Writer,
 ) !PrintResult {
     const ctx = caller_ctx.forQuery(&initial_args);
-    if (initial_args.kind() == .rows) try initial_args.refuseRowJoin();
     // Rows are printed from Parquet: a CSV input is only ever written to Parquet whole (`csv_write.queryInput`). One
     // that gets here asked for more, such as a raw `--limit`, which travels beside the query's own result order.
     if (try @import("csv_write.zig").queryInput(initial_args) != null) return error.CsvQueryNotSupported;
@@ -823,7 +826,7 @@ pub fn runPrintSink(
 /// As `executeAggregateOver`.
 fn runPrintSinkOver(
     ctx: Context,
-    args: QueryArgs,
+    args_in: QueryArgs,
     format: PrintFormat,
     limit: ?usize,
     fd: local_fs.fd_t,
@@ -832,14 +835,34 @@ fn runPrintSinkOver(
     changed: *bool,
 ) !PrintResult {
     const t_start = nowMonoNs();
-    const prof = profile.threadOf(args.profiler, .main);
+    const prof = profile.threadOf(args_in.profiler, .main);
     const query_span = profile.Span.begin(prof);
     defer query_span.end(.query, profile.args(.{}));
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    if (args.select != null and args.columns != null) return error.AggregateMutexWithSelect;
+    if (args_in.select != null and args_in.columns != null) return error.AggregateMutexWithSelect;
+
+    var ledger: core_memory.SharedBudget = .{ .limit = args_in.max_memory };
+    defer if (args_in.profiler) |p| p.noteLedger(ledger.peak.load(.monotonic), args_in.max_memory);
+    if (args_in.plan_cache) |c| {
+        c.ledger = &ledger;
+        c.tree_plans = ctx.tuning.tree_plans;
+    }
+    defer if (args_in.plan_cache) |c| {
+        c.ledger = null;
+        c.releaseProgram();
+    };
+    var args = args_in;
+    const joined = try engine_join.prepare(ctx, arena, args_in, &ledger);
+    defer if (joined) |j| if (!ctx.exit_after or std.debug.runtime_safety) j.release();
+    errdefer if (ctx.exit_after and !std.debug.runtime_safety and args.remote_footers != null)
+        if (joined) |j| j.release();
+    if (joined) |j| {
+        args.plan_source = j.source(args_in.plan_source.?);
+        args.join = j;
+    }
 
     const open_span = profile.Span.begin(prof);
     // With a limit, fetch as the rows are printed, so a query that stops early stops fetching too.
@@ -849,11 +872,19 @@ fn runPrintSinkOver(
         .footer_only = limit == 0,
     });
     defer opened.deinit();
-    errdefer changed.* = !opened.whole();
+    if (args.observed_sources) |observed| {
+        try opened.recordSources(observed, args.diag);
+        if (joined) |j| try j.recordSources(observed, args.diag);
+    }
+    errdefer changed.* = !opened.whole() or if (joined) |j| std.meta.isError(j.intact()) else false;
     open_span.end(.open_inputs, profile.args(.{args.inputs.len}));
 
     const parse_span = profile.Span.begin(prof);
-    const metas = try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof));
+    const metas = try engine_join.Prepared.extendMetas(
+        arena,
+        try column_types.settle(arena, try materializeMetas(arena, opened, args.diag, prof)),
+        joined,
+    );
     consumer.setDecodeFailure(null);
     errdefer consumer.resolveDecodeFailure(args.diag, metas, opened.inputs);
     if (metas.len == 0) return .{};
@@ -999,7 +1030,8 @@ fn runPrintSinkOver(
     var t: Timings = .{};
     t.core.prof = prof;
 
-    const counts = try printRows(ctx, arena, args, opened, metas, proj, &agg, names, &stdout_writer, format, limit, offset, &t);
+    const remaining_budget = args.max_memory -| ledger.used.load(.monotonic);
+    const counts = try printRows(ctx, arena, args, opened, metas, proj, &agg, names, &stdout_writer, format, limit, offset, remaining_budget, &t);
     const total_printed = counts.rows;
     const rgs_in = counts.groups;
     const rgs_pruned = counts.pruned;
@@ -1008,6 +1040,7 @@ fn runPrintSinkOver(
     const finish_start = nowMonoNs();
     if (stdout_writer.output_started_ns == 0) stdout_writer.output_started_ns = finish_start;
     try opened.intact();
+    if (joined) |j| try j.intact();
     if (args.mem_capture) |mc| {
         try mc.commit(&agg, names);
     } else {
@@ -1181,6 +1214,7 @@ fn printRows(
     format: PrintFormat,
     limit: ?usize,
     offset: usize,
+    remaining_budget: usize,
     t: *Timings,
 ) !PrintCounts {
     const prof = profile.threadOf(args.profiler, .main);
@@ -1221,9 +1255,9 @@ fn printRows(
         }
         // What the default decides, whatever the executor then chooses: the gather through keep 65,536, else the serial heap
         // (or `row_full`). The run replaces only the serial routes, where `row_auto` finds it measured to win.
-        const legacy_gather = safe and
+        const legacy_gather = safe and args.join == null and
             gatherEligible(ctx.env, opened.inputs, meta0, limit, keep, output_specs, proj.row_keys);
-        const run_eligible = limit != 0 and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys);
+        const run_eligible = limit != 0 and args.join == null and engine_rank.runEligible(ctx.env, opened.inputs, meta0, output_specs, proj.row_keys);
         const eligible = if (forced_run) run_eligible else legacy_gather;
         // A knob that names a route, or the switch off (`ZPQ_ROWS_RUN=0`), leaves the default's choice alone.
         const auto_off = forced_run or envDisables(ctx.env, "ZPQ_ROWS_RUN") or envDisables(ctx.env, "ZPQ_TOPN_GATHER");
@@ -1291,7 +1325,7 @@ fn printRows(
         if (gathered == null) {
             const saved = t.core;
             serial = serial: {
-                const top_limit = topnLimit(ctx, args, opened.inputs);
+                const top_limit = @min(topnLimit(ctx, args, opened.inputs), remaining_budget);
                 var top: TopRows = try .init(ctx.gpa, meta0, output_specs, proj.row_keys, keep, top_limit);
                 defer top.deinit();
                 defer if (args.profiler) |p| p.noteLedger(top.mem.ledger.peak.load(.monotonic), top.mem.ledger.limit);
@@ -1353,8 +1387,8 @@ fn printRows(
             .is_jsonl = is_jsonl,
             .limit = limit,
             .total_printed = &total_printed,
-            .budget = args.max_memory / 2,
-            .decode_options = .{ .fast_levels = args.fast_levels, .expand_limit = args.max_memory },
+            .budget = @max(1, remaining_budget / 2),
+            .decode_options = .{ .fast_levels = args.fast_levels, .expand_limit = remaining_budget },
             .counts = &t.core,
             .scratch = &print_scratch,
         };

@@ -849,7 +849,7 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
     const queries = [_][]const u8{
         "SELECT d.b, count(*) FROM 's3://bkt/w/fact.parquet' f " ++
             "JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts WHERE d.b IS NOT NULL GROUP BY d.b",
-        "SELECT f.ts, d.b FROM 's3://bkt/w/fact.parquet' f JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts",
+        "SELECT f.ts, d.b FROM 's3://bkt/w/fact.parquet' f JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts ORDER BY f.ts",
     };
     for (queries) |sql| {
         var diag: Diag = .{};
@@ -881,6 +881,36 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
         var res = try engine.runQuery(ctx, qa);
         defer res.deinit(std.testing.allocator);
         try std.testing.expectEqual(fact_info.rows, res.aggregate.rows_matched);
+    }
+    // Unordered plain join rows stream directly through runPrintSink over windowed S3 without reading past rg.columns.
+    {
+        var diag: Diag = .{};
+        var schemas = schemasFor(a, env, &diag);
+        defer schemas.deinit();
+        const js: sql_parser.Schemas = .{
+            .ctx = &schemas,
+            .footer = frontend.JoinSchemas.footer,
+            .prefetch = frontend.JoinSchemas.prefetch,
+        };
+        const sql = "SELECT f.ts, d.b FROM 's3://bkt/w/fact.parquet' f JOIN 's3://bkt/w/dim.parquet' d ON f.ts = d.ts";
+        const pq = (try sql_parser.parseSqlJoinPlanRoot(a, sql, js, null, .{})).?;
+        const ctx = schemas.local.ctx.?;
+        const qa: engine.QueryArgs = .{
+            .inputs = &.{"s3://bkt/w/fact.parquet"},
+            .plan_source = engine.syntax_plan.source(pq.syntax.?),
+            .remote_footers = &schemas.local.remote,
+            .remote_read_policies = &schemas.local.read_policies,
+            .filter = pq.filter_str,
+            .select = pq.select_str,
+            .select_cols = pq.select_cols,
+            .result_order = pq.result_order,
+            .parallelism = 1,
+            .diag = &diag,
+        };
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        const pr = try engine.runPrintSink(ctx, qa, .jsonl, null, 0, 0, &out.writer);
+        try std.testing.expectEqual(@as(usize, @intCast(fact_info.rows)), pr.rows);
     }
 }
 

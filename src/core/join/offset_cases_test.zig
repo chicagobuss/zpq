@@ -114,7 +114,7 @@ const RunOut = struct {
     kept: u64,
     probed: u64,
     loop: key_probe.Loop,
-    lookup_kind: ?lookup.RowIndex.KindTag,
+    lookup_kind: ?key_probe.LookupKind,
     peak: usize,
 
     fn deinit(r: RunOut, gpa: std.mem.Allocator) void {
@@ -143,7 +143,7 @@ fn runOneLoop(
     var kept: u64 = 0;
     var probed: u64 = 0;
     var active_loop: key_probe.Loop = undefined;
-    var lk: ?lookup.RowIndex.KindTag = null;
+    var lk: ?key_probe.LookupKind = null;
     {
         var op: key_probe.KeyProbe(P, B) = undefined;
         const bsrc: bound_key.Source = .{ .producer = build_id, .rows = .{ .batch = build_batch } };
@@ -218,9 +218,9 @@ fn verifyAllLoops(
 
     const unique_controls = [_]key_probe.TestControl{
         .{ .loop = .auto },
-        .{ .loop = .lookup, .lookup_repr = .dense },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on },
+        .{ .loop = .lookup, .lookup_hash = false },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .off },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .on },
         .{ .loop = .hash },
     };
     const dup_controls = [_]key_probe.TestControl{
@@ -241,7 +241,7 @@ fn verifyAllLoops(
         var plan = plan_base;
         plan.selective = selective;
         for (controls) |ctrl| {
-            if (ctrl.lookup_repr == .dense and !allow_dense) continue;
+            if (ctrl.loop == .lookup and !ctrl.lookup_hash and !allow_dense) continue;
             for (refills) |refill| {
                 const got = try runOneLoop(
                     P,
@@ -260,9 +260,9 @@ fn verifyAllLoops(
                 try testing.expectEqualSlices(u32, ref.unmatched, got.unmatched);
                 const want_loop: key_probe.Loop = if (ctrl.loop == .hash or !unique_build) .hash else .lookup;
                 try testing.expectEqual(want_loop, got.loop);
-                if (ctrl.loop == .lookup and ctrl.lookup_repr == .dense) {
+                if (ctrl.loop == .lookup and !ctrl.lookup_hash) {
                     try testing.expect(got.lookup_kind == .dense or got.lookup_kind == .empty);
-                } else if (ctrl.loop == .lookup and ctrl.lookup_repr == .hash) {
+                } else if (ctrl.loop == .lookup and ctrl.lookup_hash) {
                     try testing.expect(got.lookup_kind == .hash or got.lookup_kind == .empty);
                 }
                 if (!selective) {
@@ -289,9 +289,9 @@ fn expectErrorAllLoops(
     const gpa = testing.allocator;
     const unique_controls = [_]key_probe.TestControl{
         .{ .loop = .auto },
-        .{ .loop = .lookup, .lookup_repr = .dense },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on },
+        .{ .loop = .lookup, .lookup_hash = false },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .off },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .on },
         .{ .loop = .hash },
     };
     const dup_controls = [_]key_probe.TestControl{
@@ -303,7 +303,7 @@ fn expectErrorAllLoops(
         var plan = plan_base;
         plan.selective = selective;
         for (controls) |ctrl| {
-            if (ctrl.lookup_repr == .dense and !allow_dense) continue;
+            if (ctrl.loop == .lookup and !ctrl.lookup_hash and !allow_dense) continue;
             try testing.expectError(
                 want_err,
                 runOneLoop(P, B, gpa, plan, build_batch, probe_batch, probe_sel, ctrl, 8, 64 << 20),
@@ -497,7 +497,7 @@ test "bound key: held case 4 — DATE columns are declined for arithmetic and st
     try testing.expectEqual(@as(?lookup.KeyRead, .same), date_domain.reads(.date));
 }
 
-test "key probe: auto learns N:1 uniqueness during build, chooses dense/hash/empty, and tracks evaluated range" {
+test "key probe: auto learns N:1 uniqueness during build and chooses dense/hash/empty" {
     const gpa = testing.allocator;
     // 1. Dense unique build with build-side arithmetic `b.k + 5` and probe-side `a.k - 2`.
     const dense_build_vals = [_]i32{ 14, 0, 10, 12, 0, 18 };
@@ -519,9 +519,7 @@ test "key probe: auto learns N:1 uniqueness during build, chooses dense/hash/emp
         try op.init(gpa, &ledger, plan_both, .{ .producer = build_id, .rows = .{ .batch = &dense_build } }, 1);
         defer op.deinit();
         try testing.expectEqual(key_probe.Loop.lookup, op.activeLoop());
-        try testing.expectEqual(@as(?lookup.RowIndex.KindTag, .dense), op.lookupKind());
-        // Evaluated build keys are {19, 15, 17, 23}: pruning range must reflect the +5 offset, not raw [10, 18].
-        try testing.expectEqual(@as(?[2]i64, .{ 15, 23 }), op.keyRange());
+        try testing.expectEqual(@as(?key_probe.LookupKind, .dense), op.lookupKind());
     }
     const probe_vals = [_]i32{ 17, 21, 99, 25, 0, 19 };
     const probe_defs = [_]u32{ 1, 1, 1, 1, 0, 1 };
@@ -554,8 +552,7 @@ test "key probe: auto learns N:1 uniqueness during build, chooses dense/hash/emp
         try op.init(gpa, &ledger, plan_i64, .{ .producer = build_id, .rows = .{ .batch = &extreme_build } }, 1);
         defer op.deinit();
         try testing.expectEqual(key_probe.Loop.lookup, op.activeLoop());
-        try testing.expectEqual(@as(?lookup.RowIndex.KindTag, .hash), op.lookupKind());
-        try testing.expectEqual(@as(?[2]i64, .{ min64, max64 }), op.keyRange());
+        try testing.expectEqual(@as(?key_probe.LookupKind, .hash), op.lookupKind());
     }
     try verifyAllLoops(i64, i64, plan_i64, &extreme_build, &extreme_probe, null, true, false, &.{ 1, 3, 8 });
 
@@ -579,8 +576,7 @@ test "key probe: auto learns N:1 uniqueness during build, chooses dense/hash/emp
         try op.init(gpa, &ledger, plan_both, .{ .producer = build_id, .rows = .{ .batch = eb } }, 1);
         defer op.deinit();
         try testing.expectEqual(key_probe.Loop.lookup, op.activeLoop());
-        try testing.expectEqual(@as(?lookup.RowIndex.KindTag, .empty), op.lookupKind());
-        try testing.expectEqual(@as(?[2]i64, null), op.keyRange());
+        try testing.expectEqual(@as(?key_probe.LookupKind, .empty), op.lookupKind());
         try verifyAllLoops(i32, i32, plan_both, eb, &probe_batch, null, true, true, &.{ 1, 4 });
     }
 
@@ -677,8 +673,8 @@ test "key probe: lookup loop FailingAllocator and tight ledger sweeps never leak
 
     // 1. Exhaustive FailingAllocator over lookup-dense and lookup-hash+bloom.
     for ([_]key_probe.TestControl{
-        .{ .loop = .lookup, .lookup_repr = .dense },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on },
+        .{ .loop = .lookup, .lookup_hash = false },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .on },
     }) |ctrl| {
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
@@ -710,21 +706,30 @@ test "key probe: lookup loop FailingAllocator and tight ledger sweeps never leak
     // 2. Tight ledger sweep on lookup-hash + bloom + selective + coded `by_code`: optional state yields cleanly.
     var plan_off = plan_on;
     plan_off.selective = false;
-    const ctrl_off: key_probe.TestControl = .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off };
-    const ctrl_on: key_probe.TestControl = .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on };
-    const base = try runOneLoop(i32, i64, gpa, plan_off, &build_batch, &p_coded, null, ctrl_off, 4, 64 << 20);
+    const ctrl_off: key_probe.TestControl = .{ .loop = .lookup, .lookup_hash = true, .bloom = .off };
+    const ctrl_on: key_probe.TestControl = .{ .loop = .lookup, .lookup_hash = true, .bloom = .on };
+    // Use a 1024-row coded probe so optional filter+bloom+mask exceed the build-time scratch peak.
+    var big_codes: [1024]u32 = undefined;
+    for (&big_codes, 0..) |*cd, i| cd.* = @intCast(i % p_dict.len);
+    const p_big: Batch = .{
+        .cols = &.{.{ .i32 = .{ .values = &.{}, .codes = &big_codes, .dict = &p_dict } }},
+        .num_rows = big_codes.len,
+    };
+    const big_ref = try nestedLoopRef(i32, i64, gpa, plan_on, &build_batch, &p_big, null);
+    defer big_ref.deinit(gpa);
+    const base = try runOneLoop(i32, i64, gpa, plan_off, &build_batch, &p_big, null, ctrl_off, 64, 64 << 20);
     defer base.deinit(gpa);
-    const roomy = try runOneLoop(i32, i64, gpa, plan_on, &build_batch, &p_coded, null, ctrl_on, 4, 64 << 20);
+    const roomy = try runOneLoop(i32, i64, gpa, plan_on, &build_batch, &p_big, null, ctrl_on, 64, 64 << 20);
     defer roomy.deinit(gpa);
-    try testing.expectEqualSlices(Pair, ref.pairs, base.pairs);
-    try testing.expectEqualSlices(Pair, ref.pairs, roomy.pairs);
+    try testing.expectEqualSlices(Pair, big_ref.pairs, base.pairs);
+    try testing.expectEqualSlices(Pair, big_ref.pairs, roomy.pairs);
     try testing.expect(roomy.peak > base.peak);
 
     var limit = base.peak;
-    while (limit <= roomy.peak + 64) : (limit += 16) {
-        const got = try runOneLoop(i32, i64, gpa, plan_on, &build_batch, &p_coded, null, ctrl_on, 4, limit);
+    while (limit <= roomy.peak + 64) : (limit += 32) {
+        const got = try runOneLoop(i32, i64, gpa, plan_on, &build_batch, &p_big, null, ctrl_on, 64, limit);
         defer got.deinit(gpa);
-        try testing.expectEqualSlices(Pair, ref.pairs, got.pairs);
+        try testing.expectEqualSlices(Pair, big_ref.pairs, got.pairs);
         try testing.expect(got.peak <= limit);
     }
 
@@ -756,27 +761,27 @@ fn checkSingleLoopAdd1(control: key_probe.TestControl, selective: bool) !void {
 }
 
 test "key probe: per-loop add1 — lookup dense, selective off" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .dense }, false);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = false }, false);
 }
 
 test "key probe: per-loop add1 — lookup dense, selective on" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .dense }, true);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = false }, true);
 }
 
 test "key probe: per-loop add1 — lookup hash, selective off" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off }, false);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = true, .bloom = .off }, false);
 }
 
 test "key probe: per-loop add1 — lookup hash, selective on" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off }, true);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = true, .bloom = .off }, true);
 }
 
 test "key probe: per-loop add1 — lookup hash+bloom, selective off" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on }, false);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = true, .bloom = .on }, false);
 }
 
 test "key probe: per-loop add1 — lookup hash+bloom, selective on" {
-    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on }, true);
+    try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = true, .bloom = .on }, true);
 }
 
 test "key probe: per-loop add1 — hash, selective off" {

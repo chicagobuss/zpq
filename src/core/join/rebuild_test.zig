@@ -162,14 +162,14 @@ test "key probe: unique build gives identical ordered pairs on lookup (dense, ha
     const codes = [_]u32{ 0, 1, 1, 2, 0, 3 };
     const controls = [_]kp.TestControl{
         .{ .loop = .auto },
-        .{ .loop = .lookup, .lookup_repr = .dense },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .off },
-        .{ .loop = .lookup, .lookup_repr = .hash, .bloom = .on },
+        .{ .loop = .lookup, .lookup_hash = false },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .off },
+        .{ .loop = .lookup, .lookup_hash = true, .bloom = .on },
         .{ .loop = .hash },
     };
     for (builds) |bcase| for ([_]bool{ false, true }) |selective| {
         for (controls) |ctrl| {
-            if (ctrl.lookup_repr == .dense and !bcase.dense) continue;
+            if (ctrl.loop == .lookup and !ctrl.lookup_hash and !bcase.dense) continue;
             var op: Probe = undefined;
             try startControlled(&op, &budget, selective, &.{ .cols = &.{bcase.col}, .num_rows = 6 }, ctrl);
             defer op.deinit();

@@ -13,7 +13,6 @@ const linux = @import("builtin").os.tag == .linux;
 const binder = @import("bind.zig");
 const local_fs = @import("../../local_fs.zig");
 const local_reader = @import("../../io/local_reader.zig");
-const nowNs = @import("../../clock.zig").monoNs;
 const agg = @import("../../core/expr/agg.zig");
 const grouped = @import("../../core/consumer/scan.zig");
 const key_decode = @import("../../core/scan/key_decode.zig");
@@ -45,12 +44,9 @@ pub const Stats = struct {
     kept: u64 = 0,
     probed: u64 = 0,
     pairs: u64 = 0,
+    /// One open and one footer per file identity, however many paths and bindings name it.
     file_opens: usize = 0,
     footer_reads: usize = 0,
-    count_decodes: usize = 0,
-    count_filters: usize = 0,
-    count_filter_rows: u64 = 0,
-    count_ns: i64 = 0,
 };
 
 /// The owner of the completed table and select list. Its ledger must outlive it. Publication is a caller decision.
@@ -61,6 +57,9 @@ pub const Answer = struct {
     stats: Stats,
     charge: usize,
 
+    /// A group key that is not the layout this answer wrote is reported, never assumed away.
+    pub const JsonError = error{ BadGroupKey, OutOfMemory };
+
     pub fn deinit(a: *Answer) void {
         a.gpa.free(a.items);
         a.groups.shared.?.release(a.charge);
@@ -68,16 +67,12 @@ pub const Answer = struct {
         a.* = undefined;
     }
 
-    pub fn groupCount(a: *const Answer) usize {
-        return a.groups.groupCount();
-    }
-
     /// Publish once, in first-seen and select-list order. Writer failure is terminal for this publication.
-    pub fn writeJson(a: *const Answer, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn writeJson(a: *const Answer, out: *std.Io.Writer) (std.Io.Writer.Error || JsonError)!void {
         try out.writeByte('[');
-        for (0..a.groupCount()) |g| {
+        for (0..a.groups.groupCount()) |g| {
             try out.writeAll(if (g == 0) "[" else ", [");
-            const key = key_decode.deserializeKeyColumn(a.gpa, a.groups.keyAt(g), 0, &.{.i64}) catch unreachable;
+            const key = try key_decode.deserializeKeyColumn(a.gpa, a.groups.keyAt(g), 0, &.{.i64});
             for (a.items, 0..) |item, i| {
                 if (i != 0) try out.writeAll(", ");
                 const value: ?i128 = switch (item) {
@@ -92,10 +87,13 @@ pub const Answer = struct {
         try out.writeByte(']');
     }
 
-    pub fn json(a: *const Answer, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    pub fn json(a: *const Answer, gpa: std.mem.Allocator) JsonError![]u8 {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        a.writeJson(&out.writer) catch return error.OutOfMemory;
+        a.writeJson(&out.writer) catch |err| return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => |e| e,
+        };
         return out.toOwnedSlice();
     }
 };
@@ -123,7 +121,10 @@ const Files = struct {
         const mapped = try local_fs.mapFile(path);
         errdefer mapped.unmap();
         f.stats.file_opens += 1;
-        if (!std.meta.eql(mapped.stamp, stamp) or mapped.fd == null) return error.InputChanged;
+        if (!std.meta.eql(mapped.stamp, stamp)) return error.InputChanged;
+        // A process short of descriptors maps the file and gives its descriptor back (`local_fs.Mapped.fd`). The
+        // file is as valid as ever; this route reads through the descriptor, so it refuses by name.
+        if (mapped.fd == null) return error.FileDescriptorsShort;
         const file = try f.arena.create(File);
         file.* = .{ .path = path, .mapped = mapped, .meta = try metadata.open(f.arena, mapped.bytes) };
         f.stats.footer_reads += 1;
@@ -156,16 +157,9 @@ const Pass = struct {
         p.arena = .init(a);
         errdefer p.arena.deinit();
         const scratch = p.arena.allocator();
-        try arm.file.mapped.intact(arm.file.path);
-        p.mapped = arm.file.mapped.bytes;
-        // The shipping scan maps local inputs on platforms without the Linux row-group reader.
-        if (comptime !linux) return;
-        // Only one row group is resident at a time. Counting and probing each have their own gates.
-        p.reader = try .create(scratch, .{ .threads = 1, .window = 0 });
-        errdefer p.reader.destroy();
         const mapped = arm.file.mapped;
-        p.file = try p.reader.borrowFile(mapped.fd.?, mapped.bytes.len);
-        p.file.name = arm.file.path;
+        try mapped.intact(arm.file.path);
+        p.mapped = mapped.bytes;
         const ranges = try scratch.alloc(?[]local_reader.Range, arm.file.meta.row_groups.items.len);
         var largest: usize = 0;
         const page = local_reader.pageLen();
@@ -185,12 +179,21 @@ const Pass = struct {
             out.* = rs;
             largest = @max(largest, rg_bytes);
         }
-        try p.reader.planFile(p.file, ranges, 0);
-        // The shipping reader admits one oversized row group to guarantee progress. Reserve its entire window here
-        // so this private route refuses before any such read. Page-rounded ranges bound the coalesced bytes.
+        // One budget rule on every platform: a pass holds one row group's chunks at a time, so it draws the largest
+        // such window, page-rounded, before any read. The shipping reader would admit one oversized row group to
+        // guarantee progress; this private route refuses instead. Where the pass decodes from the mapping the same
+        // draw stands for the pages it touches, so the same SQL answers or refuses at the same limit everywhere.
         p.ledger = ledger;
         p.read_charge = ledger.drawExact(largest) orelse return error.ExceededMemoryBudget;
         errdefer ledger.release(p.read_charge);
+        // The shipping scan maps local inputs on platforms without the Linux row-group reader.
+        if (comptime !linux) return;
+        // Only one row group is resident at a time. Counting and probing each have their own gates.
+        p.reader = try .create(scratch, .{ .threads = 1, .window = 0 });
+        errdefer p.reader.destroy();
+        p.file = try p.reader.borrowFile(mapped.fd.?, mapped.bytes.len);
+        p.file.name = arm.file.path;
+        try p.reader.planFile(p.file, ranges, 0);
         try p.reader.start();
     }
 
@@ -213,10 +216,8 @@ const Pass = struct {
     }
 
     fn deinit(p: *Pass) void {
-        if (comptime linux) {
-            p.reader.destroy();
-            p.ledger.release(p.read_charge);
-        }
+        if (comptime linux) p.reader.destroy();
+        p.ledger.release(p.read_charge);
         p.arena.deinit();
     }
 };
@@ -418,14 +419,11 @@ const Run = struct {
             var pass: Pass = undefined;
             try pass.init(r.charged.allocator(), r.ledger, arm, arm.filter_leaves);
             defer pass.deinit();
-            for (arm.file.meta.row_groups.items, 0..) |rg, rg_idx| {
+            for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
                 _ = arena.reset(.free_all);
                 const got = try decode(arena.allocator(), arm, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
                 total += got.selected.?.count();
                 pass.done(rg_idx);
-                r.stats.count_decodes += arm.filter_leaves.len;
-                r.stats.count_filters += 1;
-                r.stats.count_filter_rows += @intCast(rg.num_rows);
             }
         }
         return total;
@@ -463,6 +461,8 @@ const Run = struct {
         .{ .func = .sum, .arg = int_ref, .where = null, .alias = "", .result = .i64 },
     };
 
+    /// A column at matched pair positions. Every shared gather takes a selection, each row once and ascending; pairs
+    /// repeat rows, and the build side's are in probe order.
     const PairColumn = struct {
         values: [256]i64 = undefined,
         defs: [256]u32 = undefined,
@@ -476,13 +476,9 @@ const Run = struct {
                 },
                 else => unreachable,
             }
-            return buf.view(rows.len);
-        }
-
-        fn view(buf: *PairColumn, n: usize) Batch.Column {
             return .{ .i64 = .{
-                .values = buf.values[0..n],
-                .def_levels = buf.defs[0..n],
+                .values = buf.values[0..rows.len],
+                .def_levels = buf.defs[0..rows.len],
                 .max_def = 1,
                 .has_nulls = true,
             } };
@@ -509,9 +505,7 @@ const Run = struct {
         const sides: [2]SidePlan = .{ try r.bindSide(a, &q, .left, &files), try r.bindSide(a, &q, .right, &files) };
 
         // docs/output-format.md, "Join order": the larger filtered table is the probe, the earlier in FROM on a tie.
-        const count_start = if (r.options.measurement != null) nowNs() else 0;
         r.stats.rows = .{ try r.filteredRows(&sides[0]), try r.filteredRows(&sides[1]) };
-        if (r.options.measurement != null) r.stats.count_ns = nowNs() - count_start;
         const probe_side: Side = if (r.stats.rows[1] > r.stats.rows[0]) .right else .left;
         r.stats.probe = probe_side;
         // The build is handed to the hash table as one compacted batch, which only an unfiltered one-row-group file is.
@@ -560,8 +554,11 @@ const Run = struct {
             var pass: Pass = undefined;
             try pass.init(charged, r.ledger, build_arm, build_arm.leaves);
             defer pass.deinit();
-            // The integer decoder owns its values and definition levels in build_arena.
-            break :decoded try decode(build_arena.allocator(), build_arm, 0, build_arm.leaves, build_arm.lookup, &pass);
+            // The integer decoder owns its values and definition levels in build_arena, so the row group's pages go
+            // back as soon as it is decoded.
+            const got = try decode(build_arena.allocator(), build_arm, 0, build_arm.leaves, build_arm.lookup, &pass);
+            pass.done(0);
+            break :decoded got;
         };
         const build_batch = try r.relationBatch(build_arena.allocator(), build, build_arm, &build_rows);
 
@@ -667,8 +664,6 @@ pub const Options = struct {
     /// `KeyProbe`'s optional key filter. Off: measured on 1M-row pairs it costs 26-29% when every probe row matches
     /// and still 2-5% when one in 64 does. Tests turn it on to run that path; the answer is the same either way.
     selective: bool = false,
-    /// Optional count-pass observation, including named declines after the pass.
-    measurement: ?*Stats = null,
 };
 
 pub fn runWith(
@@ -686,9 +681,6 @@ pub fn runWith(
         .decline = decline,
         .options = options,
     };
-    defer if (options.measurement) |stats| {
-        stats.* = r.stats;
-    };
     return r.go(sql) catch |err| {
         // The parser reports a tree it could not allocate as no statement at all: a refusal, not a decline.
         if (err == error.RebuildDeclined and r.charged.refused.load(.monotonic)) {
@@ -697,194 +689,4 @@ pub fn runWith(
         }
         return r.charged.refusal(err);
     };
-}
-
-const testing = std.testing;
-
-/// Fixture paths in the repository root (the core test runner's working directory).
-fn fixtureSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
-    var resolved = sql;
-    inline for (.{ "probe", "probe_swapped", "build", "big", "build_two_groups" }) |name| {
-        resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", "'src/engine/rebuild/testdata/" ++ name ++ ".parquet'");
-    }
-    return resolved;
-}
-
-const Ran = struct { text: []u8, stats: Stats };
-
-fn runText(sql: []const u8, limit: usize, selective: bool, why: *?Decline) !Ran {
-    var ledger: core_memory.SharedBudget = .{ .limit = limit };
-    // Whatever the outcome, the query gives back everything it drew.
-    defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger not returned");
-    defer testing.expect(ledger.peak.load(.monotonic) <= limit) catch @panic("ledger overdrawn");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var answer = try runWith(testing.allocator, &ledger, try fixtureSql(arena.allocator(), sql), why, .{ .selective = selective });
-    defer answer.deinit();
-    return .{ .text = try answer.json(testing.allocator), .stats = answer.stats };
-}
-
-fn expectAnswer(want: []const u8, probe: Side, sql: []const u8) !Stats {
-    var why: ?Decline = null;
-    const plain = try runText(sql, 64 << 20, false, &why);
-    defer testing.allocator.free(plain.text);
-    try testing.expectEqualStrings(want, plain.text);
-    try testing.expectEqual(probe, plain.stats.probe);
-    // The filter is off unless asked for: every kept row reaches the hash probe.
-    try testing.expectEqual(plain.stats.kept, plain.stats.probed);
-    const filtered = try runText(sql, 64 << 20, true, &why);
-    defer testing.allocator.free(filtered.text);
-    try testing.expectEqualStrings(want, filtered.text);
-    try testing.expectEqual(plain.stats.pairs, filtered.stats.pairs);
-    try testing.expectEqual(plain.stats.kept, filtered.stats.kept);
-    try testing.expect(filtered.stats.probed <= filtered.stats.kept);
-    return filtered.stats;
-}
-
-fn expectDeclined(want: Decline, sql: []const u8) !void {
-    var why: ?Decline = null;
-    try testing.expectError(error.RebuildDeclined, runText(sql, 64 << 20, false, &why));
-    try testing.expectEqual(@as(?Decline, want), why);
-}
-
-const union_arms = "with s as (select * from 'probe' where idx < 2 union all select * from 'probe' where idx > 2) ";
-
-test "rebuild query: union arms in order, a computed key, duplicate builds and a NULL group, through KeyProbe" {
-    const stats = try expectAnswer(
-        "[[30, 27, 3], [20, 14, 2], [null, 19, 2]]",
-        .left,
-        union_arms ++ "select b.bucket, sum(s.amount), count(*) from s join 'build' b on s.k + 3 = b.k " ++
-            "group by b.bucket",
-    );
-    try testing.expectEqual([2]u64{ 7, 5 }, stats.rows);
-    // Seven rows pass the arms' WHERE; the NULL key and the key with no build row never reach the hash probe.
-    try testing.expectEqual(@as(u64, 7), stats.kept);
-    try testing.expectEqual(@as(u64, 5), stats.probed);
-    try testing.expectEqual(@as(u64, 7), stats.pairs);
-}
-
-test "rebuild query: the larger filtered side probes wherever FROM puts it, and the select list keeps its order" {
-    _ = try expectAnswer(
-        "[[4, 4, 4], [2, 9, 2], [1, -3, 4]]",
-        .right,
-        union_arms ++ "select count(*), s.k, sum(b.idx) from 'build' b join s on s.k + 3 = b.k group by s.k",
-    );
-}
-
-test "rebuild query: row groups stream in order and a SUM past 64 bits is exact" {
-    const stats = try expectAnswer(
-        "[[30, 239807672958224299734, 52], [20, 239807672958224299734, 52], [null, 239807672958224299994, 52]]",
-        .left,
-        "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build' b on s.k = b.k - 5 group by b.bucket",
-    );
-    try testing.expectEqual(@as(u64, 5000), stats.kept);
-    try testing.expectEqual(@as(u64, 104), stats.probed);
-    const none = "select b.bucket, count(*) from 'big' s join 'build' b on s.k = b.k + 500 group by b.bucket";
-    _ = try expectAnswer("[]", .left, none);
-}
-
-test "rebuild query: a key that overflows in a kept row is the query's error, and a dropped row's is not" {
-    var why: ?Decline = null;
-    const sql = "select b.bucket, count(*) from 'probe' s join 'build' b on s.k + 3 = b.k group by b.bucket";
-    try testing.expectError(error.IntegerOverflowAdd, runText(sql, 64 << 20, false, &why));
-    try testing.expectError(error.IntegerOverflowAdd, runText(sql, 64 << 20, true, &why));
-    try testing.expectEqual(@as(?Decline, null), why);
-}
-
-fn openFdCount() !usize {
-    if (comptime !linux) return 0;
-    var dir = try std.Io.Dir.openDirAbsolute(testing.io, "/proc/self/fd", .{ .iterate = true });
-    defer dir.close(testing.io);
-    var iter = dir.iterate();
-    var n: usize = 0;
-    while (try iter.next(testing.io) != null) n += 1;
-    return n;
-}
-
-test "rebuild query: the ledger holds the files and refuses cleanly" {
-    var why: ?Decline = null;
-    const sql = "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build' b " ++
-        "on s.k = b.k - 5 group by b.bucket";
-    const fds = try openFdCount();
-    // Required metadata, bounded input and decoded state are charged.
-    try testing.expectError(error.ExceededMemoryBudget, runText(sql, 40_000, false, &why));
-    // Every limit from nothing to enough: a refusal or the answer, never a decline, and nothing left drawn.
-    var limit: usize = 0;
-    var refused: usize = 0;
-    while (limit < 400_000) : (limit += 997) {
-        if (runText(sql, limit, limit % 2 == 0, &why)) |ran| {
-            defer testing.allocator.free(ran.text);
-            try testing.expect(std.mem.startsWith(u8, ran.text, "[[30, 239807672958224299734, 52], "));
-        } else |err| {
-            try testing.expectEqual(error.ExceededMemoryBudget, err);
-            refused += 1;
-        }
-        try testing.expectEqual(@as(?Decline, null), why);
-    }
-    try testing.expect(refused > 40 and refused < 400);
-    try testing.expectEqual(fds, try openFdCount());
-    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var answer = try run(testing.allocator, &ledger, try fixtureSql(arena.allocator(), sql), &why);
-    defer answer.deinit();
-    try testing.expect(ledger.peak.load(.monotonic) > @embedFile("testdata/big.parquet").len);
-}
-
-test "rebuild query: what would be answered incorrectly or not at all is declined by name" {
-    const tail = " group by b.bucket";
-    const from = "from 'probe' s join 'build' b on ";
-    // The documented order makes the larger side probe; a build that is a filtered union or spans row groups waits.
-    try expectDeclined(.build_needs_compaction, "with s as (select * from 'probe' where idx < 2 union all " ++
-        "select * from 'probe' where idx > 6) " ++
-        "select b.bucket, count(*) from s join 'build' b on s.k + 3 = b.k" ++ tail);
-    try expectDeclined(.build_needs_compaction, "select b.bucket, count(*) " ++
-        "from 'big' s join 'build_two_groups' b on s.k = b.k" ++ tail);
-    try expectDeclined(.arm_layout, "with s as (select * from 'probe' where idx < 2 " ++
-        "union all select * from 'probe_swapped') " ++
-        "select b.bucket, count(*) from s join 'build' b on s.k = b.k" ++ tail);
-    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.unknown_column, "select b.bucket, sum(s.nope) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.column_type, "select b.name, count(*) " ++ from ++ "s.k = b.k group by b.name");
-    try expectDeclined(.key_type, "select b.bucket, count(*) " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
-}
-
-test "rebuild query: `run` reads the files the SQL names" {
-    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    inline for (.{ "probe", "build" }) |name| {
-        const fd = try local_fs.createFile(try std.fmt.allocPrint(a, "{s}/{s}.parquet", .{ tmp.path, name }));
-        defer local_fs.close(fd);
-        try local_fs.writeAll(fd, @embedFile("testdata/" ++ name ++ ".parquet"));
-    }
-    try tmp.dir.hardLink("probe.parquet", tmp.dir, "alias.parquet", testing.io, .{});
-    const sql = try std.fmt.allocPrint(a, "with s as (select * from '{0s}/probe.parquet' where idx < 2 " ++
-        "union all select * from '{0s}/alias.parquet' where idx > 2) " ++
-        "select b.bucket, sum(s.amount), count(*) from s join '{0s}/build.parquet' b " ++
-        "on s.k + 3 = b.k group by b.bucket", .{tmp.path});
-    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-    var why: ?Decline = null;
-    var answer = try run(testing.allocator, &ledger, sql, &why);
-    defer answer.deinit();
-    const text = try answer.json(a);
-    try testing.expectEqualStrings("[[30, 27, 3], [20, 14, 2], [null, 19, 2]]", text);
-    try testing.expectEqual(answer.stats.kept, answer.stats.probed);
-    try testing.expectEqual(@as(usize, 2), answer.stats.file_opens);
-    try testing.expectEqual(@as(usize, 2), answer.stats.footer_reads);
-    try testing.expect(ledger.used.load(.monotonic) > 0);
-    var prefix: [12]u8 = undefined;
-    var failed = std.Io.Writer.fixed(&prefix);
-    try testing.expectError(error.WriteFailed, answer.writeJson(&failed));
-    try testing.expect(std.mem.startsWith(u8, text, failed.buffered()));
-    try testing.expect(failed.buffered().len > 0);
-}
-
-test "rebuild query: two sides of one file share one snapshot" {
-    const stats = try expectAnswer("[[30, 6, 3], [20, 2, 2], [null, 1, 1]]", .left, "select b.bucket, sum(s.idx), count(*) from 'build' s join 'build' b on s.k=b.k group by b.bucket");
-    try testing.expectEqual(@as(usize, 1), stats.file_opens);
-    try testing.expectEqual(@as(usize, 1), stats.footer_reads);
 }

@@ -84,7 +84,9 @@ pub fn Reader(comptime T: type) type {
         };
 
         /// Refuses what this reader cannot evaluate exactly: a SQL type stored in another width, unsigned and
-        /// HUGEINT arithmetic, and a constant outside `T` (the binder types such an expression wider).
+        /// HUGEINT arithmetic, and a constant outside `binding.sql`'s range. SQL types `TINYINT + 200` or
+        /// `SMALLINT + 40000` wider than the column (`typeof(x::TINYINT + 200)` is `INTEGER` in DuckDB);
+        /// computing in `binding.sql` would turn valid sums like `100::TINYINT + 200` into a false overflow.
         pub fn open(binding: Binding) OpenError!Self {
             const stored_bits: u16 = switch (binding.sql) {
                 .i8, .i16, .i32 => 32,
@@ -92,16 +94,23 @@ pub fn Reader(comptime T: type) type {
                 .i128, .u8, .u16, .u32, .u64 => return error.JoinKeyType,
             };
             if (stored_bits != @bitSizeOf(T)) return error.JoinKeyType;
+            const lo: T = @intCast(binding.sql.minValue());
+            const hi: T = @intCast(binding.sql.maxValue());
+            const step: Step = switch (binding.op) {
+                .column => .column,
+                .add => |k| .{ .add = std.math.cast(T, k) orelse return error.JoinKeyType },
+                .sub => |k| .{ .sub = std.math.cast(T, k) orelse return error.JoinKeyType },
+            };
+            switch (step) {
+                .column => {},
+                .add, .sub => |k| if (k < lo or k > hi) return error.JoinKeyType,
+            }
             return .{
                 .producer = binding.producer,
                 .col_idx = binding.col_idx,
-                .step = switch (binding.op) {
-                    .column => .column,
-                    .add => |k| .{ .add = std.math.cast(T, k) orelse return error.JoinKeyType },
-                    .sub => |k| .{ .sub = std.math.cast(T, k) orelse return error.JoinKeyType },
-                },
-                .lo = @intCast(binding.sql.minValue()),
-                .hi = @intCast(binding.sql.maxValue()),
+                .step = step,
+                .lo = lo,
+                .hi = hi,
             };
         }
 
@@ -307,6 +316,24 @@ test "bound key: open refuses what it cannot evaluate exactly; next refuses anot
     var big = b;
     big.op = .{ .add = @as(i64, max32) + 1 };
     try testing.expectError(error.JoinKeyType, Reader(i32).open(big));
+    // Constants outside a narrower SQL type widen the expression in SQL (`TINYINT + 200` -> `INTEGER`), so this
+    // reader refuses them rather than computing in the narrower width and raising a false overflow on `100 + 200`.
+    try testing.expectError(
+        error.JoinKeyType,
+        Reader(i32).open(.{ .producer = fact, .col_idx = 0, .sql = .i8, .op = .{ .add = 200 } }),
+    );
+    try testing.expectError(
+        error.JoinKeyType,
+        Reader(i32).open(.{ .producer = fact, .col_idx = 0, .sql = .i8, .op = .{ .sub = 200 } }),
+    );
+    try testing.expectError(
+        error.JoinKeyType,
+        Reader(i32).open(.{ .producer = fact, .col_idx = 0, .sql = .i16, .op = .{ .add = 40_000 } }),
+    );
+    try testing.expectError(
+        error.JoinKeyType,
+        Reader(i32).open(.{ .producer = fact, .col_idx = 0, .sql = .i16, .op = .{ .sub = 40_000 } }),
+    );
 
     const R = Reader(i32);
     var scratch: R.Scratch = .{ .gpa = testing.failing_allocator };

@@ -16,6 +16,7 @@
 //! downstream depends on `-j`. A build column's NULL is a bit of its slot (`Payload.nulls`), and reads as a LEFT
 //! join's miss does.
 const std = @import("std");
+const builtin = @import("builtin");
 const schema = @import("../schema.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_eval = @import("../filter/eval.zig");
@@ -27,6 +28,7 @@ const hw = @import("../hw.zig");
 const prune = @import("../filter/prune.zig");
 const Column = filter_eval.Batch.Column;
 const Selection = selection.SelectionVector;
+const A = std.mem.Allocator;
 
 /// INNER and LEFT builds are N:1 (a key twice refuses); SEMI and ANTI take duplicates. INNER and SEMI keep a probe
 /// row with a match, ANTI one without (`NOT IN`), and LEFT every row, a miss reading its build columns as NULL.
@@ -246,6 +248,13 @@ const Hash = struct {
     fn slot(h: *const Hash, k: i64) ?u32 {
         return if (h.mayHold(k)) h.find(k) else null;
     }
+
+    fn initBloom(h: *Hash, a: std.mem.Allocator, n: usize) error{OutOfMemory}!void {
+        const words = bloomWords(n);
+        h.bloom = try a.alloc(u64, words);
+        @memset(h.bloom, 0);
+        h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, words)));
+    }
 };
 
 /// A string key's distinct build values, numbered from 0 in (row group, row) order of first appearance. A string's
@@ -424,6 +433,123 @@ pub const Join = struct {
     null_key: bool = false,
     /// An ANTI join a NOT EXISTS wrote: a NULL matches nothing, so a NULL FK stays and a NULL build key drops no row.
     not_exists: bool = false,
+    /// Row-returning N:1 builds (`rowsOf`): maps each slot (`0..n-1`) to its original build row index.
+    /// Empty for payload-carrying builds and for NULL-free hash builds where slot == row.
+    slot_rows: []const u32 = &.{},
+
+    inline fn rowOfSlot(j: *const Join, s: u32) u32 {
+        return if (j.slot_rows.len == 0) s else j.slot_rows[s];
+    }
+
+    /// Attaches the blocked Bloom filter on `a` when `j` is a `.hash` lookup that needs one (or `mode == .on`).
+    pub fn attachBloom(j: *Join, a: std.mem.Allocator, mode: BloomMode) error{OutOfMemory}!void {
+        if (j.keys != .hash or j.n == 0 or mode == .off) return;
+        const h = &j.keys.hash;
+        if (h.bloom.len != 0 or (mode == .auto and h.keys.len * 12 <= hw.l2BytesPerWorkerOrDefault())) return;
+        try h.initBloom(a, j.n);
+        for (h.slots, h.keys) |s, k| if (s != EMPTY) {
+            h.bloom[h.bloomWord(k)] |= Hash.bloomBits(k);
+        };
+        h.use_bloom = true;
+    }
+
+    /// Releases a Bloom filter attached via `attachBloom` back to `a` and disables Bloom probing.
+    pub fn dropBloom(j: *Join, a: std.mem.Allocator) void {
+        if (j.keys != .hash) return;
+        const h = &j.keys.hash;
+        if (h.bloom.len != 0) a.free(h.bloom);
+        h.bloom = &.{};
+        h.bloom_shift = 0;
+        h.use_bloom = false;
+    }
+
+    /// Looks up each dictionary entry once into `out` (slots when `!to_row`, original build rows when `to_row`).
+    pub fn fillCodeMap(j: *const Join, comptime T: type, comptime to_row: bool, dict: []const T, out: []u32) void {
+        if (to_row and j.slot_rows.len != 0) {
+            for (dict, out) |k, *s| s.* = if (j.slotOf(k)) |slot_idx| j.slot_rows[slot_idx] else EMPTY;
+        } else for (dict, out) |k, *s| s.* = j.slotOf(k) orelse EMPTY;
+    }
+
+    pub fn ProbeBatch(comptime P: type) type {
+        return struct {
+            col: filter_eval.ColumnT(P),
+            rows: usize,
+            by_code: []const u32 = &.{},
+            sel: ?*const Selection = null,
+        };
+    }
+
+    const ProbeMode = enum { by_code, coded, dense, hash };
+
+    /// Fused pass over an evaluated integer column: emits `(probe, build)` pairs into `out` when `emit`, else counts.
+    pub fn scanPairs(
+        j: *const Join,
+        comptime emit: bool,
+        comptime P: type,
+        b: ProbeBatch(P),
+        pos: *usize,
+        out: anytype,
+    ) if (emit) bool else u64 {
+        if (emit) std.debug.assert(out.probe.len == out.build.len);
+        if (j.n == 0 or b.rows == 0 or (emit and pos.* >= b.rows)) {
+            if (emit) pos.* = b.rows;
+            return if (emit) true else 0;
+        }
+        const mode: ProbeMode = if (b.col.codesOnly())
+            (if (b.by_code.len != 0) .by_code else .coded)
+        else if (j.keys == .dense) .dense else .hash;
+        switch (mode) {
+            inline else => |m| {
+                const c = b.col;
+                var len: usize = if (emit) out.len else 0;
+                var count: u64 = 0;
+                const start = if (emit) pos.* else 0;
+                var wi: usize = start >> 6;
+                const n_words = (b.rows + 63) / 64;
+                var bits: u64 = if (b.sel) |s| s.mask[wi] & (~@as(u64, 0) << @intCast(start & 63)) else 0;
+                var r: usize = start;
+                while (true) {
+                    if (b.sel) |s| {
+                        while (bits == 0) {
+                            wi += 1;
+                            if (wi >= n_words) break;
+                            bits = s.mask[wi];
+                        }
+                        if (bits == 0) break;
+                        r = wi * 64 + @ctz(bits);
+                        bits &= bits - 1;
+                        if (r >= b.rows) break;
+                    } else if (r >= b.rows) break;
+                    const cur = r;
+                    if (b.sel == null) r += 1;
+                    if (c.def_levels) |dl| if (dl[cur] < c.max_def) continue;
+                    const hit: ?u32 = switch (m) {
+                        .by_code => if (b.by_code[c.codes.?[cur]] == EMPTY) null else b.by_code[c.codes.?[cur]],
+                        .coded => if (j.slot(c.dict[c.codes.?[cur]])) |s| j.rowOfSlot(s) else null,
+                        .dense => if (j.keys.dense.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
+                        .hash => if (j.keys.hash.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
+                    };
+                    const row = hit orelse continue;
+                    if (emit) {
+                        if (len == out.probe.len) {
+                            out.len = len;
+                            pos.* = cur;
+                            return false;
+                        }
+                        out.probe[len] = @intCast(cur);
+                        out.build[len] = row;
+                        len += 1;
+                    } else count += 1;
+                }
+                if (emit) {
+                    out.len = len;
+                    pos.* = b.rows;
+                    return true;
+                }
+                return count;
+            },
+        }
+    }
 
     pub fn slot(j: *const Join, k: i64) ?u32 {
         return switch (j.keys) {
@@ -566,7 +692,7 @@ fn slotsOf(j: *const Join, comptime T: type, c: filter_eval.ColumnT(T), sel: *co
     if (c.codes) |codes| {
         const by_code = try a.alloc(u32, c.dict.len);
         defer a.free(by_code);
-        for (c.dict, by_code) |k, *s| s.* = j.slotOf(k) orelse EMPTY;
+        j.fillCodeMap(T, false, c.dict, by_code);
         var it = sel.iterator();
         while (it.next()) |r| {
             const is_null = if (c.def_levels) |dl| dl[r] < c.max_def else false;
@@ -838,22 +964,24 @@ fn nullAt(def: ?[]const u32, r: usize) bool {
 
 // ---------------------------------------------------------------- build
 
+pub const BloomMode = enum { auto, on, off };
+
 pub const Spec = struct {
     kind: Kind,
-    build_name: []const u8,
-    key_name: []const u8,
+    build_name: []const u8 = "",
+    key_name: []const u8 = "",
     /// Build leaf indices. `key_more`: a composite key's further columns.
-    key: usize,
+    key: usize = 0,
     key_more: []const usize = &.{},
-    payload: []const usize,
+    payload: []const usize = &.{},
     deferred: []const bool = &.{},
-    filter: ?filter_ast.Filter,
+    filter: ?filter_ast.Filter = null,
     threads: usize,
     /// Bytes the build may hold; null when the query has no `--max-memory`.
-    budget: ?usize,
+    budget: ?usize = null,
     /// Whether a hash's probes read its Bloom filter: `auto` where its table outgrows a worker's L2. Tests force
     /// either way. The filter is built either way, so the build holds the same memory on every host.
-    bloom: enum { auto, on, off } = .auto,
+    bloom: BloomMode = .auto,
     /// Time the build's phases on stderr (`Tuning.join_trace`).
     trace: bool = false,
     /// The shards a string key's numbering splits into (`Numbering`), forced for tests; null sizes them by the cache.
@@ -863,6 +991,10 @@ pub const Spec = struct {
     exact: ?std.mem.Allocator = null,
     /// The query's other builds, when it has some.
     others: ?Others = null,
+    /// Skip building Bloom inside `layKeys` (`rowsOf` attaches Bloom optionally after the required table fits).
+    skip_bloom: bool = false,
+    /// Test-only override to force open-addressing `Hash` instead of `Dense` in `layKeys`.
+    force_hash: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     /// The query's builds run beside each other, and its error is the first failing one's in the query's order. So a
     /// build stops once an earlier one failed; after a later one has, its own keys can still refuse, its payloads
@@ -1004,12 +1136,14 @@ const Ctx = struct {
     /// The order the row groups are read in.
     order: []const usize = &.{},
 
-    /// `n` parts, their arenas and the workers' in `a`.
-    fn init(a: std.mem.Allocator, gpa: std.mem.Allocator, n: usize, spec: Spec, reads: []const KeyRead) !Ctx {
-        const parts = try a.alloc(Part, n);
+    /// `n` parts, their arenas and the workers' on `gpa` (freed in `deinit`, never retained in the Join's arena).
+    fn init(gpa: std.mem.Allocator, n: usize, spec: Spec, reads: []const KeyRead) !Ctx {
+        const parts = try gpa.alloc(Part, n);
+        errdefer gpa.free(parts);
         @memset(parts, .{});
-        const arenas = try a.alloc(std.heap.ArenaAllocator, n * (spec.payload.len + 1));
-        const workers = try a.alloc(std.heap.ArenaAllocator, max_workers);
+        const arenas = try gpa.alloc(std.heap.ArenaAllocator, n * (spec.payload.len + 1));
+        errdefer gpa.free(arenas);
+        const workers = try gpa.alloc(std.heap.ArenaAllocator, @max(1, @min(max_workers, spec.threads)));
         for (arenas) |*ar| ar.* = .init(gpa);
         for (workers) |*w| w.* = .init(gpa);
         return .{ .arenas = arenas, .gpa = gpa, .workers = workers, .spec = spec, .reads = reads, .parts = parts };
@@ -1019,6 +1153,9 @@ const Ctx = struct {
         for (c.parts) |*p| p.freeLarge(c.gpa);
         for (c.arenas) |*ar| ar.deinit();
         for (c.workers) |*w| w.deinit();
+        c.gpa.free(c.parts);
+        c.gpa.free(c.arenas);
+        c.gpa.free(c.workers);
         if (c.repeats) |r| c.gpa.free(r.last);
     }
 
@@ -1222,8 +1359,10 @@ fn keepKeys(c: *Ctx, sa: std.mem.Allocator, index: usize, key_col: Column, key_m
     var it = sel.iterator();
     while (it.next()) |r| {
         const k: ?i64 = switch (key_col) {
-            .i32 => |kc| keyAt(c.reads[0], i32, kc, r),
-            .i64 => |kc| keyAt(c.reads[0], i64, kc, r),
+            inline .i32, .i64 => |kc| blk: {
+                if (kc.def_levels) |dl| if (dl[r] < kc.max_def) break :blk null;
+                break :blk c.reads[0].key(if (kc.codesOnly()) kc.dict[kc.codes.?[r]] else kc.values[r]);
+            },
             // A string's key is its number among the build's, known once every part is read (`packKeys`).
             .string => |kc| if (kc.def_levels != null and kc.def_levels.?[r] < kc.max_def) null else 0,
             else => return error.JoinKeyType,
@@ -1346,6 +1485,11 @@ const max_workers = 64;
 
 /// `f(ctx, worker, i)` for every `i` below `n`, on up to `threads` workers numbered from 0.
 fn parallel(n: usize, threads: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize, usize) anyerror!void) !void {
+    if (n == 0) return;
+    if (threads <= 1 or n == 1) {
+        for (0..n) |i| try f(ctx, 0, i);
+        return;
+    }
     const C = @TypeOf(ctx);
     const W = struct {
         fn run(c: C, worker: usize, cursor: *std.atomic.Value(usize), total: usize, errs: []?anyerror) void {
@@ -1856,6 +2000,7 @@ const SetBits = struct {
 
     /// Whether no two parts' `[lo, hi]` key ranges overlap.
     fn disjointParts(a: std.mem.Allocator, parts: []const Part) !bool {
+        if (parts.len <= 1) return true;
         var order: std.ArrayList(*const Part) = .empty;
         defer order.deinit(a);
         for (parts) |*p| if (p.keys.len() != 0) try order.append(a, p);
@@ -1975,12 +2120,14 @@ fn layKeys(a: std.mem.Allocator, c: *Ctx, domains: []const KeyDomain) !KeysLaid 
     // A hash's Bloom filter where the budget leaves room past the table's estimate: from the build and the query's
     // budget alone, never the host or the probes' choice to read it, so neither the structure, the memory held nor a
     // refusal changes with them.
-    const bloom_words: usize = if (dense_bytes <= hash_bytes) 0 else bloomWords(n);
-    const bloomed = bloom_words != 0 and if (spec.budget) |b| j.bytes +| bloom_words * @sizeOf(u64) <= b else true;
+    const use_dense = (dense_bytes <= hash_bytes) and !(if (builtin.is_test) spec.force_hash else false);
+    const bloom_words: usize = if (use_dense) 0 else bloomWords(n);
+    const bloomed = !spec.skip_bloom and bloom_words != 0 and
+        if (spec.budget) |b| j.bytes +| bloom_words * @sizeOf(u64) <= b else true;
     // A hash's slots by part (`ParInsert`); FillCodes reads a unique key's slot from them instead of the table.
-    const slot_bases = try gpa.alloc(u32, if (dense_bytes <= hash_bytes) 0 else parts.len);
+    const slot_bases = try gpa.alloc(u32, if (use_dense) 0 else parts.len);
     errdefer gpa.free(slot_bases);
-    if (dense_bytes <= hash_bytes) {
+    if (use_dense) {
         const words: usize = @intCast(span / 64 + 1);
         const d: Dense = .{ .lo = if (n == 0) 0 else lo, .bits = try a.alloc(u64, words), .rank = try a.alloc(u32, words) };
         @memset(d.bits, 0);
@@ -2009,9 +2156,7 @@ fn layKeys(a: std.mem.Allocator, c: *Ctx, domains: []const KeyDomain) !KeysLaid 
         try parallel(parts.len, spec.threads, ParInsert{ .h = &h, .parts = parts, .bases = slot_bases, .dup = &dup }, ParInsert.run);
         if (dup.load(.monotonic) and spec.kind.unique()) return error.DuplicateBuildKey;
         if (bloomed) {
-            h.bloom = try (spec.exact orelse a).alloc(u64, bloom_words);
-            @memset(h.bloom, 0);
-            h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, bloom_words)));
+            try h.initBloom(spec.exact orelse a, n);
             try parallel(parts.len, spec.threads, FillBloom{ .h = &h, .parts = parts }, FillBloom.run);
             h.use_bloom = switch (spec.bloom) {
                 .on => true,
@@ -2124,7 +2269,7 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
         d.* = KeyDomain.of(element) orelse return error.JoinKeyType;
         read.* = d.own();
     }
-    var ctx: Ctx = try .init(a, gpa, meta.row_groups.items.len, spec, reads);
+    var ctx: Ctx = try .init(gpa, meta.row_groups.items.len, spec, reads);
     defer ctx.deinit();
     const parts = ctx.parts;
     // By the row groups' leaves: a build with none decodes nothing, and its filter marks nothing.
@@ -2269,17 +2414,56 @@ pub fn build(a: std.mem.Allocator, gpa: std.mem.Allocator, bytes: []const u8, me
 /// The keys among `rows` rows held in memory, as a SEMI lookup: `cols` are the key's columns, stored as `domains` say.
 /// Allocates as `build` does.
 pub fn keysOf(a: std.mem.Allocator, gpa: std.mem.Allocator, cols: []const Column, domains: []const KeyDomain, rows: usize, threads: usize) !*Join {
+    return buildColumns(a, gpa, cols, domains, rows, .{ .kind = .semi, .threads = threads }, false);
+}
+
+/// An N:1 lookup over one in-memory evaluated integer column (`i32` or `i64`): shares `buildColumns`/`keepKeys`/
+/// `layKeys` with `keysOf`/`build`, learns uniqueness during insertion (`DuplicateBuildKey`), and records each
+/// slot's original build row in `Join.slot_rows` (empty for NULL-free hash builds where slot == row).
+pub fn rowsOf(a: std.mem.Allocator, gpa: std.mem.Allocator, col: Column, rows: usize, threads: usize) !*Join {
+    const spec: Spec = .{ .kind = .inner, .threads = threads, .skip_bloom = true };
+    return buildColumns(a, gpa, &.{col}, &.{.signed}, rows, spec, true);
+}
+
+/// Test-only variant of `rowsOf` that can force open-addressing `Hash` instead of `Dense`.
+pub fn rowsOfForTest(a: A, gpa: A, col: Column, rows: usize, threads: usize, force_hash: bool) !*Join {
+    if (!builtin.is_test) @compileError("lookup.rowsOfForTest is test-only");
+    const spec: Spec = .{ .kind = .inner, .threads = threads, .skip_bloom = true, .force_hash = force_hash };
+    return buildColumns(a, gpa, &.{col}, &.{.signed}, rows, spec, true);
+}
+
+fn buildColumns(
+    a: A,
+    gpa: A,
+    cols: []const Column,
+    domains: []const KeyDomain,
+    rows: usize,
+    spec: Spec,
+    comptime record_rows: bool,
+) !*Join {
+    if (record_rows) switch (cols[0]) {
+        inline .i32, .i64 => |kc| if (kc.codesOnly() and kc.def_levels == null and rows > kc.dict.len)
+            return error.DuplicateBuildKey,
+        else => return error.JoinKeyType,
+    };
     const part_rows = 1 << 16;
-    const reads = try a.alloc(KeyRead, domains.len);
+    const reads = try gpa.alloc(KeyRead, domains.len);
+    defer gpa.free(reads);
     for (domains, reads) |d, *read| read.* = d.own();
     const n = std.math.divCeil(usize, rows, part_rows) catch unreachable;
-    var c: Ctx = try .init(a, gpa, n, .{ .kind = .semi, .build_name = "", .key_name = "", .key = 0, .payload = &.{}, .filter = null, .threads = threads, .budget = null }, reads);
+    var c: Ctx = try .init(gpa, n, spec, reads);
     defer c.deinit();
+    const kept_rows: [][]u32 = if (record_rows) try gpa.alloc([]u32, n) else &.{};
+    defer if (record_rows) {
+        for (kept_rows) |kr| gpa.free(kr);
+        gpa.free(kept_rows);
+    };
+    if (record_rows) @memset(kept_rows, &.{});
     const Task = struct {
         c: *Ctx,
         cols: []const Column,
         rows: usize,
-
+        kept: [][]u32,
         fn run(t: @This(), worker: usize, i: usize) !void {
             const scratch = &t.c.workers[worker];
             defer _ = scratch.reset(.retain_capacity);
@@ -2287,15 +2471,33 @@ pub fn keysOf(a: std.mem.Allocator, gpa: std.mem.Allocator, cols: []const Column
             const at = i * part_rows;
             const len = @min(part_rows, t.rows - at);
             const own = try sa.alloc(Column, t.cols.len);
-            for (t.cols, own) |col, *o| o.* = try col.sliceRows(at, len);
+            for (t.cols, own) |col, *o| o.* = if (t.c.parts.len == 1) col else try col.sliceRows(at, len);
             var sel: Selection = try .init(sa, len);
-            _ = try keepKeys(t.c, sa, i, own[0], own[1..], &sel);
+            const keep = try keepKeys(t.c, sa, i, own[0], own[1..], &sel);
+            if (record_rows and keep.len != 0) {
+                t.kept[i] = try t.c.gpa.alloc(u32, keep.len);
+                for (keep, t.kept[i]) |r, *d| d.* = @intCast(at + r);
+            }
         }
     };
-    try parallel(n, threads, Task{ .c = &c, .cols = cols, .rows = rows }, Task.run);
+    try parallel(n, spec.threads, Task{ .c = &c, .cols = cols, .rows = rows, .kept = kept_rows }, Task.run);
+    for (c.workers) |*w| _ = w.reset(.free_all);
     const laid = try layKeys(a, &c, domains);
-    gpa.free(laid.bases);
-    return laid.join;
+    defer gpa.free(laid.bases);
+    const j = laid.join;
+    if (record_rows and j.n != 0 and (j.keys == .dense or j.null_key)) {
+        const slot_rows = try a.alloc(u32, j.n);
+        switch (j.keys) {
+            .dense => |*d| for (c.parts, kept_rows) |part, kr| switch (part.keys) {
+                inline else => |ks| for (ks, kr) |raw, row| {
+                    slot_rows[d.below(Keys.of(raw, part.lo))] = row;
+                },
+            },
+            .hash => for (laid.bases, kept_rows) |base, kr| @memcpy(slot_rows[base..][0..kr.len], kr),
+        }
+        j.slot_rows = slot_rows;
+    }
+    return j;
 }
 
 /// Publish `inner`'s payloads through `j` (a snowflake): each slot of `j` reads the `inner` slot its payloads `fks`,

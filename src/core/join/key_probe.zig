@@ -1,27 +1,32 @@
-//! One equi-join probe operation: plan -> bound key batch -> selective key filter -> the existing hash probe.
+//! One equi-join probe operation: plan -> bound key batch -> selective key filter -> lookup or hash probe.
 //!
 //! The plan names each side's key once (`bound_key.Binding`, typed by `ast.IntType`). The operation evaluates the
-//! probe key once per batch (`bound_key.Reader`) and both consumers read that one evaluated column: the selective
-//! filter (the build's keys as an `in_set.NumSet`, the set `IN (...)` already uses) and `hash_join.Table`. Neither
-//! sees the raw column or the plan's operation, so the filter cannot test a different value than the join matches,
-//! and it cannot run before the overflow check.
+//! probe key once per batch (`bound_key.Reader`) and every consumer reads that one evaluated column: the selective
+//! filter (`in_set.NumSet`), the N:1 lookup loop (`lookup.RowIndex`, dense-rank or open-addressing), and the general
+//! hash probe (`hash_join.Table`). None sees the raw column or the plan's operation, so they cannot disagree about
+//! the offset, the overflow rule or the type, and none can run before the check.
+//!
+//! Loop choice lives in one place (`init`). During the private build, `KeyProbe` inserts the evaluated build keys
+//! into `lookup.RowIndex` directly (never with a separate uniqueness prescan). If every non-NULL build key is unique,
+//! the lookup loop runs; on the first duplicate key, the partial lookup is freed and `hash_join.Table` is built
+//! before any pair leaves the operation.
 //!
 //! The filter only narrows the selection handed to the probe. It changes no pair and no order: a row it drops has no
 //! build match. It is legal only where an unmatched probe row may vanish, which the planner states in
 //! `Plan.selective`. Rows keep their batch positions; the caller maps them to input ordinals from its own batch.
 //!
-//! The filter is optional, so it never costs the join an answer. Its set, mask and match bytes draw from the ledger
-//! through their own allocator (`optional`), after the hash table and each batch's key and probe scratch have theirs.
-//! When the ledger refuses the filter, the batch goes to the probe unfiltered. When it refuses the reader or the
-//! probe while the filter holds bytes, the filter gives all of them back for good and that one step runs again, once,
-//! over the batch already in hand: no input is read twice and every key is checked as before.
+//! Optional state (selective filter, lookup Bloom filter, coded-probe lookup cache) draws through `optional`, never
+//! costing the join an answer. When the ledger refuses required work while optional state holds bytes, `yield` gives
+//! all optional bytes back for good and that one in-hand step runs again, once.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const eval = @import("../filter/eval.zig");
 const selection = @import("../filter/selection.zig");
 const in_set = @import("../filter/in_set.zig");
 const core_memory = @import("../memory.zig");
 const hash_join = @import("hash_join.zig");
+const lookup = @import("lookup.zig");
 const bound_key = @import("bound_key.zig");
 
 pub const Plan = struct {
@@ -32,6 +37,16 @@ pub const Plan = struct {
     selective: bool,
 };
 
+pub const Loop = enum { lookup, hash };
+
+/// Test-only overrides for forcing a specific execution loop. Rejected at compile time outside tests.
+pub const TestControl = struct {
+    loop: enum { auto, lookup, hash } = .auto,
+    lookup_repr: lookup.RowIndex.Repr = .auto,
+    bloom: enum { auto, on, off } = .auto,
+    selective: ?bool = null,
+};
+
 /// `P` and `B`: the probe and build key columns' decoded integers. Physical layout only.
 pub fn KeyProbe(comptime P: type, comptime B: type) type {
     return struct {
@@ -40,36 +55,57 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         const BuildReader = bound_key.Reader(B);
         const Set = in_set.NumSet(P);
 
-        /// What the join cannot run without draws from the ledger through this: the key scratch. Address held.
+        /// What the join cannot run without draws from the ledger through this: build index and key scratch.
         charged: core_memory.Charged,
-        /// What it can run without: the filter's set, mask and match. Address held.
+        /// What it can run without: selective filter, masks, Bloom filter, coded-probe `by_code` cache.
         optional: core_memory.Charged,
         reader: ProbeReader,
         scratch: ProbeReader.Scratch,
-        table: hash_join.Table,
-        probe_scratch: hash_join.ProbeScratch,
+        index: Index,
         filter: Filter = .off,
         arena: std.heap.ArenaAllocator,
         mask: []u64 = &.{},
         match: []u8 = &.{},
+        by_code: []u32 = &.{},
         narrowed: selection.SelectionVector = undefined,
         stats: Stats = .{},
+
+        const Index = union(enum) {
+            lookup: lookup.RowIndex,
+            hash: struct {
+                table: hash_join.Table,
+                probe_scratch: hash_join.ProbeScratch,
+            },
+        };
 
         /// `none`: the build holds no key, so no probe row matches.
         const Filter = union(enum) { off, none, set: Set };
 
-        /// Rows WHERE kept, and rows that went on to the hash probe. Equal with the filter off.
+        /// Rows WHERE kept, and rows that went on to the probe. Equal with the filter off.
         pub const Stats = struct { kept: u64 = 0, probed: u64 = 0 };
 
+        const LookupBatch = struct {
+            col: ProbeReader.Col,
+            rows: usize,
+            by_code: []const u32 = &.{},
+        };
+
         /// One probe batch, ready to drain. Expires at the next `begin`.
-        pub const Prepared = struct { chunk: hash_join.ProbeChunk, selected: ?*const selection.SelectionVector };
+        pub const Prepared = struct {
+            state: union(enum) {
+                hash: hash_join.ProbeChunk,
+                lookup: LookupBatch,
+            },
+            selected: ?*const selection.SelectionVector,
+        };
 
         pub const InitError = bound_key.OpenError || bound_key.Error || hash_join.BuildError;
+        pub const TestInitError = InitError || error{DuplicateBuildKey};
         pub const Error = bound_key.Error || hash_join.ProbeError;
         const Selection = selection.SelectionVector;
 
         /// Reads the whole build side once. `op` must not move afterwards: its allocators and the chunks it hands out
-        /// point into it. `build` must be compacted (no selection): the hash table indexes its rows by position.
+        /// point into it. `build` must be compacted (no selection): the index records build rows by position.
         pub fn init(
             op: *Self,
             gpa: std.mem.Allocator,
@@ -78,6 +114,38 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             build: bound_key.Source,
             threads: usize,
         ) InitError!void {
+            if (builtin.is_test) {
+                return op.initWith(gpa, ledger, plan, build, threads, .{}) catch |err| switch (err) {
+                    error.DuplicateBuildKey => unreachable,
+                    else => |e| return e,
+                };
+            }
+            return op.initWith(gpa, ledger, plan, build, threads, {});
+        }
+
+        /// Test-only initializer forcing a specific loop (`lookup`, `hash`, `lookup_repr`, `bloom`, `selective`).
+        pub fn initForTest(
+            op: *Self,
+            gpa: std.mem.Allocator,
+            ledger: *core_memory.SharedBudget,
+            plan: Plan,
+            build: bound_key.Source,
+            threads: usize,
+            control: TestControl,
+        ) TestInitError!void {
+            if (!builtin.is_test) @compileError("KeyProbe.initForTest is test-only");
+            return op.initWith(gpa, ledger, plan, build, threads, control);
+        }
+
+        fn initWith(
+            op: *Self,
+            gpa: std.mem.Allocator,
+            ledger: *core_memory.SharedBudget,
+            plan: Plan,
+            build: bound_key.Source,
+            threads: usize,
+            control: if (builtin.is_test) TestControl else void,
+        ) (if (builtin.is_test) TestInitError else InitError)!void {
             const reader = try ProbeReader.open(plan.probe);
             const build_reader = try BuildReader.open(plan.build);
             op.* = .{
@@ -85,8 +153,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
                 .optional = .{ .child = gpa, .budget = ledger },
                 .reader = reader,
                 .scratch = undefined,
-                .table = undefined,
-                .probe_scratch = undefined,
+                .index = undefined,
                 .arena = undefined,
             };
             const a = op.charged.allocator();
@@ -94,43 +161,170 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             errdefer op.arena.deinit();
             var build_scratch: BuildReader.Scratch = .{ .gpa = a };
             defer build_scratch.deinit();
-            const keys = try build_reader.next(&build_scratch, build);
+            const keys = build_reader.next(&build_scratch, build) catch |err| {
+                return if (err == error.OutOfMemory and op.charged.refused.load(.monotonic))
+                    error.JoinBuildExceedsBudget
+                else
+                    err;
+            };
             if (keys.selected != null) return error.BadColumn;
+
             // INTEGER against INTEGER compares in 32 bits; any wider side widens both, exactly.
             const spec: hash_join.KeySpec = .{ .domain = if (P == i32 and B == i32) .i32 else .i64 };
-            op.table = try hash_join.Table.build(gpa, ledger, &.{spec}, &.{keys.key}, keys.rows, threads);
-            errdefer op.table.deinit();
-            // The table has its bytes first. A set the ledger has no room for is left out; any other failure stands.
-            if (plan.selective) op.filter = setOf(op.arena.allocator(), keys) catch |err| off: {
+            const build_col = @field(keys.key, @typeName(B));
+            const kslice: []const eval.Batch.Column = &.{keys.key};
+            if (builtin.is_test) {
+                switch (control.loop) {
+                    .hash => {
+                        const table = try hash_join.Table.build(gpa, ledger, &.{spec}, kslice, keys.rows, threads);
+                        op.index = .{ .hash = .{ .table = table, .probe_scratch = .init(gpa, ledger) } };
+                    },
+                    .lookup => {
+                        const repr = control.lookup_repr;
+                        const idx = lookup.RowIndex.buildForTest(B, a, build_col, keys.rows, repr) catch |err| {
+                            return if (err == error.OutOfMemory and op.charged.refused.load(.monotonic))
+                                error.JoinBuildExceedsBudget
+                            else
+                                err;
+                        };
+                        op.index = .{ .lookup = idx };
+                    },
+                    .auto => {
+                        const repr = control.lookup_repr;
+                        if (lookup.RowIndex.buildForTest(B, a, build_col, keys.rows, repr)) |idx| {
+                            op.index = .{ .lookup = idx };
+                        } else |err| switch (err) {
+                            error.DuplicateBuildKey => {
+                                const table = try hash_join.Table.build(
+                                    gpa,
+                                    ledger,
+                                    &.{spec},
+                                    kslice,
+                                    keys.rows,
+                                    threads,
+                                );
+                                op.index = .{ .hash = .{ .table = table, .probe_scratch = .init(gpa, ledger) } };
+                            },
+                            error.OutOfMemory => return if (op.charged.refused.load(.monotonic))
+                                error.JoinBuildExceedsBudget
+                            else
+                                error.OutOfMemory,
+                            error.JoinBuildExceedsBudget => return error.JoinBuildExceedsBudget,
+                        }
+                    },
+                }
+            } else {
+                if (lookup.RowIndex.build(B, a, build_col, keys.rows)) |idx| {
+                    op.index = .{ .lookup = idx };
+                } else |err| switch (err) {
+                    error.DuplicateBuildKey => {
+                        const table = try hash_join.Table.build(gpa, ledger, &.{spec}, kslice, keys.rows, threads);
+                        op.index = .{ .hash = .{ .table = table, .probe_scratch = .init(gpa, ledger) } };
+                    },
+                    error.OutOfMemory => return if (op.charged.refused.load(.monotonic))
+                        error.JoinBuildExceedsBudget
+                    else
+                        error.OutOfMemory,
+                    error.JoinBuildExceedsBudget => return error.JoinBuildExceedsBudget,
+                }
+            }
+            errdefer op.deinitIndex();
+
+            // Optional state draws only after the required build index has its bytes.
+            if (op.index == .lookup) {
+                const want_bloom = if (builtin.is_test) switch (control.bloom) {
+                    .on => true,
+                    .off => false,
+                    .auto => op.index.lookup.needsBloom(),
+                } else op.index.lookup.needsBloom();
+                if (want_bloom) {
+                    op.index.lookup.buildBloom(op.optional.allocator()) catch |err| {
+                        if (!op.optional.refused.load(.monotonic)) return err;
+                        op.optional.refused.store(false, .monotonic);
+                    };
+                }
+            }
+            const want_selective = if (builtin.is_test) (control.selective orelse plan.selective) else plan.selective;
+            if (want_selective) op.filter = setOf(op.arena.allocator(), keys) catch |err| off: {
                 if (!op.optional.refused.load(.monotonic)) return err;
                 op.yield();
                 break :off .off;
             };
             op.scratch = .{ .gpa = a };
-            op.probe_scratch = .init(gpa, ledger);
         }
 
-        /// Gives back every byte the filter holds and turns it off for the rest of the operation.
+        fn deinitIndex(op: *Self) void {
+            switch (op.index) {
+                .lookup => |*l| l.deinit(),
+                .hash => |*h| {
+                    h.probe_scratch.deinit();
+                    h.table.deinit();
+                },
+            }
+        }
+
+        fn hasOptional(op: *const Self) bool {
+            return op.filter != .off or op.mask.len != 0 or op.match.len != 0 or op.by_code.len != 0 or
+                (op.index == .lookup and op.index.lookup.hasBloom());
+        }
+
+        /// Gives back every byte held by optional state and disables the selective filter for this operation.
         fn yield(op: *Self) void {
+            const a = op.optional.allocator();
+            a.free(op.mask);
+            a.free(op.match);
+            a.free(op.by_code);
+            op.mask = &.{};
+            op.match = &.{};
+            op.by_code = &.{};
+            _ = op.arena.reset(.free_all);
+            op.filter = .off;
+            if (op.index == .lookup) op.index.lookup.dropBloom();
+            op.optional.refused.store(false, .monotonic);
+        }
+
+        fn dropFilterBuffers(op: *Self) void {
             const a = op.optional.allocator();
             a.free(op.mask);
             a.free(op.match);
             op.mask = &.{};
             op.match = &.{};
-            _ = op.arena.reset(.free_all);
-            op.filter = .off;
             op.optional.refused.store(false, .monotonic);
         }
 
         pub fn deinit(op: *Self) void {
             const a = op.optional.allocator();
-            op.probe_scratch.deinit();
-            op.table.deinit();
+            op.deinitIndex();
             op.scratch.deinit();
             a.free(op.mask);
             a.free(op.match);
+            a.free(op.by_code);
             op.arena.deinit();
             op.* = undefined;
+        }
+
+        /// Which loop `init` chose for this operation.
+        pub fn activeLoop(op: *const Self) Loop {
+            return switch (op.index) {
+                .lookup => .lookup,
+                .hash => .hash,
+            };
+        }
+
+        /// The underlying lookup representation when `activeLoop() == .lookup`.
+        pub fn lookupKind(op: *const Self) ?lookup.RowIndex.KindTag {
+            return switch (op.index) {
+                .lookup => |l| l.kind(),
+                .hash => null,
+            };
+        }
+
+        /// Verified `[lo, hi]` key bounds of a non-empty lookup build, usable for row-group pruning.
+        pub fn keyRange(op: *const Self) ?[2]i64 {
+            return switch (op.index) {
+                .lookup => |l| if (l.n != 0) .{ l.lo, l.hi } else null,
+                .hash => null,
+            };
         }
 
         /// The build's keys as the probe's type. A NULL key, or one the probe's type cannot hold, matches nothing.
@@ -157,40 +351,64 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             return buf.*[0..n];
         }
 
-        /// Evaluates the batch's key once, prepares the hash probe over that evaluated column, and narrows the
+        /// Evaluates the batch's key once, prepares the active probe loop over that evaluated column, and narrows the
         /// selection to rows whose key the build holds where the ledger has room for it.
         pub fn begin(op: *Self, src: bound_key.Source) Error!Prepared {
             op.charged.refused.store(false, .monotonic);
             const keys = op.reader.next(&op.scratch, src) catch |err| again: {
-                // Only the ledger's own refusal, and only while the filter holds bytes it can give back.
+                // Only the ledger's own refusal, and only while optional state holds bytes it can give back.
                 if (err != error.OutOfMemory or !op.charged.refused.load(.monotonic)) return err;
-                if (op.filter == .off) return error.ExceededMemoryBudget;
+                if (!op.hasOptional()) return error.ExceededMemoryBudget;
                 op.yield();
                 break :again op.reader.next(&op.scratch, src) catch |e| return op.charged.refusal(e);
             };
             const n = keys.rows;
             op.stats.kept += if (keys.selected) |s| s.count() else n;
-            const chunk = op.table.prepareProbe(&op.probe_scratch, &.{keys.key}, n) catch |err| again: {
-                if (err != error.ExceededMemoryBudget or op.filter == .off) return err;
-                op.yield();
-                // A fresh scratch asks for this batch alone, never more than the retained one would hold.
-                op.probe_scratch.deinit();
-                op.probe_scratch = .init(op.charged.child, op.charged.budget);
-                break :again try op.table.prepareProbe(&op.probe_scratch, &.{keys.key}, n);
-            };
-            const selected = op.narrow(keys) catch |err| unfiltered: {
-                if (!op.optional.refused.load(.monotonic)) return err;
-                // No room for this batch's mask: it goes unfiltered. The set stays for a batch that fits.
-                const a = op.optional.allocator();
-                a.free(op.mask);
-                a.free(op.match);
-                op.mask = &.{};
-                op.match = &.{};
-                op.optional.refused.store(false, .monotonic);
-                break :unfiltered keys.selected;
-            };
-            op.stats.probed += if (selected) |s| s.count() else n;
-            return .{ .chunk = chunk, .selected = selected };
+            switch (op.index) {
+                .hash => |*h| {
+                    const chunk = h.table.prepareProbe(&h.probe_scratch, &.{keys.key}, n) catch |err| again: {
+                        if (err != error.ExceededMemoryBudget or !op.hasOptional()) return err;
+                        op.yield();
+                        // A fresh scratch asks for this batch alone, never more than the retained one would hold.
+                        h.probe_scratch.deinit();
+                        h.probe_scratch = .init(op.charged.child, op.charged.budget);
+                        break :again try h.table.prepareProbe(&h.probe_scratch, &.{keys.key}, n);
+                    };
+                    const selected = op.narrow(keys) catch |err| unfiltered: {
+                        if (!op.optional.refused.load(.monotonic)) return err;
+                        // No room for this batch's mask: it goes unfiltered. The set stays for a batch that fits.
+                        op.dropFilterBuffers();
+                        break :unfiltered keys.selected;
+                    };
+                    op.stats.probed += if (selected) |s| s.count() else n;
+                    return .{ .state = .{ .hash = chunk }, .selected = selected };
+                },
+                .lookup => |*l| {
+                    const c = @field(keys.key, @typeName(P));
+                    const by_code: []const u32 = if (n != 0 and l.n != 0 and c.codesOnly()) blk: {
+                        const buf = op.grown(u32, &op.by_code, c.dict.len) catch |err| {
+                            if (!op.optional.refused.load(.monotonic)) return err;
+                            const oa = op.optional.allocator();
+                            oa.free(op.by_code);
+                            op.by_code = &.{};
+                            op.optional.refused.store(false, .monotonic);
+                            break :blk &.{};
+                        };
+                        l.fillDict(P, c.dict, buf);
+                        break :blk buf;
+                    } else &.{};
+                    const selected = op.narrow(keys) catch |err| unfiltered: {
+                        if (!op.optional.refused.load(.monotonic)) return err;
+                        op.dropFilterBuffers();
+                        break :unfiltered keys.selected;
+                    };
+                    op.stats.probed += if (selected) |s| s.count() else n;
+                    return .{
+                        .state = .{ .lookup = .{ .col = c, .rows = n, .by_code = by_code } },
+                        .selected = selected,
+                    };
+                },
+            }
         }
 
         /// `keys.selected` less the rows whose key the build does not hold, or `keys.selected` itself with no filter.
@@ -221,6 +439,17 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             return &op.narrowed;
         }
 
+        /// Exact match count for the prepared batch across either loop.
+        pub fn countMatches(op: *const Self, prepared: *const Prepared) Error!u64 {
+            return switch (op.index) {
+                .hash => |*h| h.table.countMatches(&prepared.state.hash, prepared.selected),
+                .lookup => |*l| blk: {
+                    const lb = prepared.state.lookup;
+                    break :blk l.countMatches(P, lb.col, lb.rows, lb.by_code, prepared.selected);
+                },
+            };
+        }
+
         /// Fills `out` with `(probe row, build row)` pairs in probe order, a probe row's matches in build order. True
         /// when the batch is spent; otherwise call again with the same cursor.
         pub fn drain(
@@ -229,7 +458,30 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             cursor: *hash_join.Cursor,
             out: *hash_join.Pairs,
         ) Error!bool {
-            return op.table.probe(&prepared.chunk, prepared.selected, cursor, out);
+            return switch (op.index) {
+                .hash => |*h| h.table.probe(&prepared.state.hash, prepared.selected, cursor, out),
+                .lookup => |*l| blk: {
+                    const lb = prepared.state.lookup;
+                    const done = l.probe(
+                        P,
+                        lb.col,
+                        lb.rows,
+                        lb.by_code,
+                        prepared.selected,
+                        &cursor.probe_pos,
+                        out.probe,
+                        out.build,
+                        &out.len,
+                    );
+                    if (done) cursor.* = .{
+                        .probe_pos = lb.rows,
+                        .build_row = hash_join.EMPTY,
+                        .probe_hash = 0,
+                        .active = false,
+                    };
+                    break :blk done;
+                },
+            };
         }
     };
 }

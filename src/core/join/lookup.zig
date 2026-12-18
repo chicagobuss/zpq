@@ -16,6 +16,7 @@
 //! downstream depends on `-j`. A build column's NULL is a bit of its slot (`Payload.nulls`), and reads as a LEFT
 //! join's miss does.
 const std = @import("std");
+const builtin = @import("builtin");
 const schema = @import("../schema.zig");
 const filter_ast = @import("../filter/ast.zig");
 const filter_eval = @import("../filter/eval.zig");
@@ -2297,6 +2298,648 @@ pub fn keysOf(a: std.mem.Allocator, gpa: std.mem.Allocator, cols: []const Column
     gpa.free(laid.bases);
     return laid.join;
 }
+
+// ---------------------------------------------------------------- evaluated-key N:1 row index
+
+/// An N:1 integer key -> build row (`u32`) index built directly from one evaluated `Batch.Column` (`i32` or `i64`).
+/// Reuses `Dense` and `Hash` (with optional blocked Bloom filter) without duplicating arithmetic: callers evaluate
+/// keys first (`bound_key.Reader`). Learns uniqueness during insertion (never with a separate uniqueness prescan);
+/// a duplicate non-NULL key frees partial state and returns `error.DuplicateBuildKey`. NULL build keys are skipped.
+pub const RowIndex = struct {
+    allocator: std.mem.Allocator,
+    /// Verified min/max of non-NULL build keys (unbounded when `n == 0`); usable for row-group pruning.
+    lo: i64 = std.math.maxInt(i64),
+    hi: i64 = std.math.minInt(i64),
+    /// Number of unique non-NULL build keys.
+    n: usize = 0,
+    keys: KeysMap = .empty,
+    bloom_alloc: ?std.mem.Allocator = null,
+
+    pub const Repr = enum { auto, dense, hash };
+    pub const KindTag = enum { empty, dense, hash };
+    pub const BuildErr = error{ DuplicateBuildKey, JoinBuildExceedsBudget, OutOfMemory };
+
+    const KeysMap = union(enum) {
+        empty,
+        dense: struct {
+            map: Dense,
+            /// Maps dense rank (`0..n-1`) -> original build batch row index (`u32`).
+            rows: []u32,
+        },
+        hash: Hash,
+    };
+
+    /// Builds an N:1 index choosing `Dense` or `Hash` strictly from verified key span vs hash-table bytes.
+    pub fn build(
+        comptime B: type,
+        allocator: std.mem.Allocator,
+        col: filter_eval.ColumnT(B),
+        rows: usize,
+    ) BuildErr!RowIndex {
+        return buildInner(B, allocator, col, rows, if (builtin.is_test) .auto else {});
+    }
+
+    /// Test-only build that forces `Dense` or open-addressing `Hash` regardless of key density.
+    pub fn buildForTest(
+        comptime B: type,
+        allocator: std.mem.Allocator,
+        col: filter_eval.ColumnT(B),
+        rows: usize,
+        repr: Repr,
+    ) BuildErr!RowIndex {
+        if (!builtin.is_test) @compileError("lookup.RowIndex.buildForTest is test-only");
+        return buildInner(B, allocator, col, rows, repr);
+    }
+
+    fn buildInner(
+        comptime B: type,
+        allocator: std.mem.Allocator,
+        col: filter_eval.ColumnT(B),
+        rows: usize,
+        repr: if (builtin.is_test) Repr else void,
+    ) BuildErr!RowIndex {
+        if (B != i32 and B != i64) @compileError("lookup.RowIndex: i32 or i64 build keys");
+        if (rows >= EMPTY) return error.JoinBuildExceedsBudget;
+        const coded = col.codesOnly();
+        const codes = col.codes orelse &.{};
+        const defs = col.def_levels;
+        const max_def = col.max_def;
+
+        var valid: usize = 0;
+        var lo: i64 = std.math.maxInt(i64);
+        var hi: i64 = std.math.minInt(i64);
+        if (coded) {
+            for (0..rows) |r| {
+                if (defs) |dl| if (dl[r] < max_def) continue;
+                const k: i64 = col.dict[codes[r]];
+                valid += 1;
+                lo = @min(lo, k);
+                hi = @max(hi, k);
+            }
+        } else {
+            for (0..rows) |r| {
+                if (defs) |dl| if (dl[r] < max_def) continue;
+                const k: i64 = col.values[r];
+                valid += 1;
+                lo = @min(lo, k);
+                hi = @max(hi, k);
+            }
+        }
+        if (valid == 0) return .{ .allocator = allocator };
+        // Pigeonhole: more non-NULL rows than dictionary entries guarantees a duplicate key.
+        if (coded and valid > col.dict.len) return error.DuplicateBuildKey;
+
+        const span: u128 = @as(u128, @intCast(@as(i128, hi) - lo)) + 1;
+        const dense_words: u128 = (span + 63) / 64;
+        const dense_bytes: u128 = dense_words * 12 + @as(u128, valid) * 4;
+        const hash_cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(16, valid * 2));
+        const hash_bytes: u128 = @as(u128, hash_cap) * 12;
+        const use_dense = if (builtin.is_test) switch (repr) {
+            .auto => dense_bytes <= hash_bytes,
+            .dense => blk: {
+                if (dense_words > std.math.maxInt(usize) / 16) return error.JoinBuildExceedsBudget;
+                break :blk true;
+            },
+            .hash => false,
+        } else dense_bytes <= hash_bytes;
+
+        if (use_dense) {
+            const words: usize = @intCast(dense_words);
+            const bits = try allocator.alloc(u64, words);
+            errdefer allocator.free(bits);
+            @memset(bits, 0);
+            for (0..rows) |r| {
+                if (defs) |dl| if (dl[r] < max_def) continue;
+                const k: i64 = if (coded) col.dict[codes[r]] else col.values[r];
+                const at: u64 = @bitCast(k -% lo);
+                const w: usize = @intCast(at >> 6);
+                const bit = @as(u64, 1) << @intCast(at & 63);
+                if (bits[w] & bit != 0) return error.DuplicateBuildKey;
+                bits[w] |= bit;
+            }
+            const rank = try allocator.alloc(u32, words);
+            errdefer allocator.free(rank);
+            var acc: u32 = 0;
+            for (bits, rank) |w, *rk| {
+                rk.* = acc;
+                acc += @popCount(w);
+            }
+            const build_rows = try allocator.alloc(u32, valid);
+            errdefer allocator.free(build_rows);
+            const d: Dense = .{ .lo = lo, .bits = bits, .rank = rank };
+            for (0..rows) |r| {
+                if (defs) |dl| if (dl[r] < max_def) continue;
+                const k: i64 = if (coded) col.dict[codes[r]] else col.values[r];
+                build_rows[d.below(k)] = @intCast(r);
+            }
+            return .{
+                .allocator = allocator,
+                .lo = lo,
+                .hi = hi,
+                .n = valid,
+                .keys = .{ .dense = .{ .map = d, .rows = build_rows } },
+            };
+        }
+
+        const hkeys = try allocator.alloc(i64, hash_cap);
+        errdefer allocator.free(hkeys);
+        const hslots = try allocator.alloc(u32, hash_cap);
+        errdefer allocator.free(hslots);
+        @memset(hslots, EMPTY);
+        const h: Hash = .{ .keys = hkeys, .slots = hslots };
+        const mask = hash_cap - 1;
+        for (0..rows) |r| {
+            if (defs) |dl| if (dl[r] < max_def) continue;
+            const k: i64 = if (coded) col.dict[codes[r]] else col.values[r];
+            var i = h.home(k);
+            while (h.slots[i] != EMPTY) : (i = (i + 1) & mask) {
+                if (h.keys[i] == k) return error.DuplicateBuildKey;
+            }
+            h.keys[i] = k;
+            h.slots[i] = @intCast(r);
+        }
+        return .{
+            .allocator = allocator,
+            .lo = lo,
+            .hi = hi,
+            .n = valid,
+            .keys = .{ .hash = h },
+        };
+    }
+
+    pub fn deinit(idx: *RowIndex) void {
+        idx.dropBloom();
+        switch (idx.keys) {
+            .empty => {},
+            .dense => |d| {
+                idx.allocator.free(d.map.bits);
+                idx.allocator.free(d.map.rank);
+                idx.allocator.free(d.rows);
+            },
+            .hash => |h| {
+                idx.allocator.free(h.keys);
+                idx.allocator.free(h.slots);
+            },
+        }
+        idx.* = undefined;
+    }
+
+    pub fn kind(idx: *const RowIndex) KindTag {
+        return switch (idx.keys) {
+            .empty => .empty,
+            .dense => .dense,
+            .hash => .hash,
+        };
+    }
+
+    pub fn needsBloom(idx: *const RowIndex) bool {
+        return switch (idx.keys) {
+            .hash => |h| h.keys.len * 12 > hw.l2BytesPerWorkerOrDefault(),
+            else => false,
+        };
+    }
+
+    pub fn hasBloom(idx: *const RowIndex) bool {
+        return switch (idx.keys) {
+            .hash => |h| h.bloom.len != 0,
+            else => false,
+        };
+    }
+
+    /// Builds the blocked Bloom filter on `ba` (typically the optional allocator). No-op for `.empty`/`.dense`.
+    pub fn buildBloom(idx: *RowIndex, ba: std.mem.Allocator) error{OutOfMemory}!void {
+        switch (idx.keys) {
+            .hash => |*h| {
+                if (h.bloom.len != 0) return;
+                const bw = bloomWords(idx.n);
+                const bloom = try ba.alloc(u64, bw);
+                @memset(bloom, 0);
+                h.bloom = bloom;
+                h.bloom_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, bw)));
+                for (h.slots, h.keys) |s, k| if (s != EMPTY) {
+                    h.bloom[h.bloomWord(k)] |= Hash.bloomBits(k);
+                };
+                h.use_bloom = true;
+                idx.bloom_alloc = ba;
+            },
+            else => {},
+        }
+    }
+
+    /// Releases the optional Bloom filter and disables it; the hash table stays intact.
+    pub fn dropBloom(idx: *RowIndex) void {
+        switch (idx.keys) {
+            .hash => |*h| {
+                if (idx.bloom_alloc) |ba| {
+                    ba.free(h.bloom);
+                    idx.bloom_alloc = null;
+                }
+                h.bloom = &.{};
+                h.bloom_shift = 0;
+                h.use_bloom = false;
+            },
+            else => {},
+        }
+    }
+
+    pub inline fn row(idx: *const RowIndex, k: i64) ?u32 {
+        return switch (idx.keys) {
+            .empty => null,
+            .dense => |d| if (d.map.slot(k)) |s| d.rows[s] else null,
+            .hash => |*h| h.slot(k),
+        };
+    }
+
+    /// Looks up each evaluated dictionary entry once so coded probes index `by_code[code]` without per-row hashing.
+    pub fn fillDict(idx: *const RowIndex, comptime P: type, dict: []const P, by_code: []u32) void {
+        switch (idx.keys) {
+            .empty => @memset(by_code, EMPTY),
+            .dense => |d| for (dict, by_code) |v, *out| {
+                out.* = if (d.map.slot(v)) |s| d.rows[s] else EMPTY;
+            },
+            .hash => |*h| if (h.use_bloom) {
+                for (dict, by_code) |v, *out| out.* = h.slot(v) orelse EMPTY;
+            } else {
+                for (dict, by_code) |v, *out| out.* = h.find(v) orelse EMPTY;
+            },
+        }
+    }
+
+    /// One fused pass from the evaluated key column `col` into `(out_probe, out_build)`, resuming at `pos.*`.
+    /// Returns true when the batch is exhausted, false when `out_probe` filled before the end.
+    pub fn probe(
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        by_code: []const u32,
+        sel: ?*const Selection,
+        pos: *usize,
+        out_probe: []u32,
+        out_build: []u32,
+        out_len: *usize,
+    ) bool {
+        std.debug.assert(out_probe.len == out_build.len);
+        if (idx.keys == .empty or rows == 0 or pos.* >= rows) {
+            pos.* = rows;
+            return true;
+        }
+        return dispatch(true, idx, P, col, rows, by_code, sel, pos, out_probe, out_build, out_len);
+    }
+
+    pub fn countMatches(
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        by_code: []const u32,
+        sel: ?*const Selection,
+    ) u64 {
+        if (idx.keys == .empty or rows == 0) return 0;
+        var pos: usize = 0;
+        var out_len: usize = 0;
+        return dispatch(false, idx, P, col, rows, by_code, sel, &pos, &.{}, &.{}, &out_len);
+    }
+
+    fn dispatch(
+        comptime emit: bool,
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        by_code: []const u32,
+        sel: ?*const Selection,
+        pos: *usize,
+        out_probe: []u32,
+        out_build: []u32,
+        out_len: *usize,
+    ) if (emit) bool else u64 {
+        if (col.codesOnly()) {
+            if (by_code.len != 0) {
+                return dispatchMask(
+                    emit,
+                    .by_code,
+                    .none,
+                    idx,
+                    P,
+                    col,
+                    rows,
+                    by_code,
+                    sel,
+                    pos,
+                    out_probe,
+                    out_build,
+                    out_len,
+                );
+            }
+            return runCodedDirect(emit, idx, P, col, rows, sel, pos, out_probe, out_build, out_len);
+        }
+        return switch (idx.keys) {
+            .empty => unreachable,
+            .dense => dispatchMask(
+                emit,
+                .flat,
+                .dense,
+                idx,
+                P,
+                col,
+                rows,
+                &.{},
+                sel,
+                pos,
+                out_probe,
+                out_build,
+                out_len,
+            ),
+            .hash => |h| if (h.use_bloom)
+                dispatchMask(
+                    emit,
+                    .flat,
+                    .hash_bloom,
+                    idx,
+                    P,
+                    col,
+                    rows,
+                    &.{},
+                    sel,
+                    pos,
+                    out_probe,
+                    out_build,
+                    out_len,
+                )
+            else
+                dispatchMask(
+                    emit,
+                    .flat,
+                    .hash_plain,
+                    idx,
+                    P,
+                    col,
+                    rows,
+                    &.{},
+                    sel,
+                    pos,
+                    out_probe,
+                    out_build,
+                    out_len,
+                ),
+        };
+    }
+
+    const SrcKind = enum { flat, by_code };
+    const MapKind = enum { none, dense, hash_plain, hash_bloom };
+
+    fn dispatchMask(
+        comptime emit: bool,
+        comptime src_kind: SrcKind,
+        comptime map_kind: MapKind,
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        by_code: []const u32,
+        sel: ?*const Selection,
+        pos: *usize,
+        out_probe: []u32,
+        out_build: []u32,
+        out_len: *usize,
+    ) if (emit) bool else u64 {
+        if (col.def_levels != null) {
+            if (sel != null) {
+                return runLoop(
+                    emit,
+                    src_kind,
+                    map_kind,
+                    true,
+                    true,
+                    idx,
+                    P,
+                    col,
+                    rows,
+                    by_code,
+                    sel,
+                    pos,
+                    out_probe,
+                    out_build,
+                    out_len,
+                );
+            }
+            return runLoop(
+                emit,
+                src_kind,
+                map_kind,
+                true,
+                false,
+                idx,
+                P,
+                col,
+                rows,
+                by_code,
+                null,
+                pos,
+                out_probe,
+                out_build,
+                out_len,
+            );
+        }
+        if (sel != null) {
+            return runLoop(
+                emit,
+                src_kind,
+                map_kind,
+                false,
+                true,
+                idx,
+                P,
+                col,
+                rows,
+                by_code,
+                sel,
+                pos,
+                out_probe,
+                out_build,
+                out_len,
+            );
+        }
+        return runLoop(
+            emit,
+            src_kind,
+            map_kind,
+            false,
+            false,
+            idx,
+            P,
+            col,
+            rows,
+            by_code,
+            null,
+            pos,
+            out_probe,
+            out_build,
+            out_len,
+        );
+    }
+
+    inline fn lookupRow(
+        comptime src_kind: SrcKind,
+        comptime map_kind: MapKind,
+        idx: *const RowIndex,
+        comptime P: type,
+        vals: []const P,
+        codes: []const u32,
+        by_code: []const u32,
+        r: usize,
+    ) ?u32 {
+        if (src_kind == .by_code) {
+            const b = by_code[codes[r]];
+            return if (b == EMPTY) null else b;
+        }
+        const k: i64 = vals[r];
+        return switch (map_kind) {
+            .none => unreachable,
+            .dense => if (idx.keys.dense.map.slot(k)) |s| idx.keys.dense.rows[s] else null,
+            .hash_plain => idx.keys.hash.find(k),
+            .hash_bloom => idx.keys.hash.slot(k),
+        };
+    }
+
+    fn runLoop(
+        comptime emit: bool,
+        comptime src_kind: SrcKind,
+        comptime map_kind: MapKind,
+        comptime has_defs: bool,
+        comptime has_sel: bool,
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        by_code: []const u32,
+        sel: ?*const Selection,
+        pos: *usize,
+        out_probe: []u32,
+        out_build: []u32,
+        out_len: *usize,
+    ) if (emit) bool else u64 {
+        const vals: []const P = if (src_kind == .flat) col.values else &.{};
+        const codes: []const u32 = if (src_kind == .by_code) col.codes.? else &.{};
+        const defs: []const u32 = if (has_defs) col.def_levels.? else &.{};
+        const max_def = col.max_def;
+        const cap = if (emit) out_probe.len else 0;
+        var len: usize = if (emit) out_len.* else 0;
+        var count: u64 = 0;
+
+        if (has_sel) {
+            const s = sel.?;
+            const start = if (emit) pos.* else 0;
+            const n_words = (rows + 63) / 64;
+            var wi: usize = start >> 6;
+            const first_bit: u6 = @intCast(start & 63);
+            var bits: u64 = s.mask[wi] & (~@as(u64, 0) << first_bit);
+            while (true) {
+                while (bits != 0) : (bits &= bits - 1) {
+                    const r = wi * 64 + @ctz(bits);
+                    if (r >= rows) {
+                        if (emit) {
+                            out_len.* = len;
+                            pos.* = rows;
+                            return true;
+                        }
+                        return count;
+                    }
+                    if (has_defs and defs[r] < max_def) continue;
+                    if (lookupRow(src_kind, map_kind, idx, P, vals, codes, by_code, r)) |b| {
+                        if (emit) {
+                            if (len == cap) {
+                                out_len.* = len;
+                                pos.* = r;
+                                return false;
+                            }
+                            out_probe[len] = @intCast(r);
+                            out_build[len] = b;
+                            len += 1;
+                        } else {
+                            count += 1;
+                        }
+                    }
+                }
+                wi += 1;
+                if (wi >= n_words) break;
+                bits = s.mask[wi];
+            }
+        } else {
+            var r: usize = if (emit) pos.* else 0;
+            while (r < rows) : (r += 1) {
+                if (has_defs and defs[r] < max_def) continue;
+                if (lookupRow(src_kind, map_kind, idx, P, vals, codes, by_code, r)) |b| {
+                    if (emit) {
+                        if (len == cap) {
+                            out_len.* = len;
+                            pos.* = r;
+                            return false;
+                        }
+                        out_probe[len] = @intCast(r);
+                        out_build[len] = b;
+                        len += 1;
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if (emit) {
+            out_len.* = len;
+            pos.* = rows;
+            return true;
+        }
+        return count;
+    }
+
+    /// Cold fallback for coded probe columns when `by_code` could not be allocated under a tight budget.
+    fn runCodedDirect(
+        comptime emit: bool,
+        idx: *const RowIndex,
+        comptime P: type,
+        col: filter_eval.ColumnT(P),
+        rows: usize,
+        sel: ?*const Selection,
+        pos: *usize,
+        out_probe: []u32,
+        out_build: []u32,
+        out_len: *usize,
+    ) if (emit) bool else u64 {
+        const codes = col.codes.?;
+        const defs = col.def_levels;
+        const max_def = col.max_def;
+        const cap = if (emit) out_probe.len else 0;
+        var len: usize = if (emit) out_len.* else 0;
+        var count: u64 = 0;
+        var r: usize = if (emit) pos.* else 0;
+        while (r < rows) : (r += 1) {
+            if (sel) |s| if (!s.isActive(r)) continue;
+            if (defs) |dl| if (dl[r] < max_def) continue;
+            if (idx.row(col.dict[codes[r]])) |b| {
+                if (emit) {
+                    if (len == cap) {
+                        out_len.* = len;
+                        pos.* = r;
+                        return false;
+                    }
+                    out_probe[len] = @intCast(r);
+                    out_build[len] = b;
+                    len += 1;
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        if (emit) {
+            out_len.* = len;
+            pos.* = rows;
+            return true;
+        }
+        return count;
+    }
+};
 
 /// Publish `inner`'s payloads through `j` (a snowflake): each slot of `j` reads the `inner` slot its payloads `fks`,
 /// the FK into `inner`, name, and the codes keep `inner`'s dictionaries. Every slot has one: `inner`'s lookup in `j`'s

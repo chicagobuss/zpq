@@ -92,16 +92,23 @@ pub fn Reader(comptime T: type) type {
                 .i128, .u8, .u16, .u32, .u64 => return error.JoinKeyType,
             };
             if (stored_bits != @bitSizeOf(T)) return error.JoinKeyType;
+            const lo: T = @intCast(binding.sql.minValue());
+            const hi: T = @intCast(binding.sql.maxValue());
+            const step: Step = switch (binding.op) {
+                .column => .column,
+                .add => |k| .{ .add = std.math.cast(T, k) orelse return error.JoinKeyType },
+                .sub => |k| .{ .sub = std.math.cast(T, k) orelse return error.JoinKeyType },
+            };
+            switch (step) {
+                .column => {},
+                .add, .sub => |k| if (k < lo or k > hi) return error.JoinKeyType,
+            }
             return .{
                 .producer = binding.producer,
                 .col_idx = binding.col_idx,
-                .step = switch (binding.op) {
-                    .column => .column,
-                    .add => |k| .{ .add = std.math.cast(T, k) orelse return error.JoinKeyType },
-                    .sub => |k| .{ .sub = std.math.cast(T, k) orelse return error.JoinKeyType },
-                },
-                .lo = @intCast(binding.sql.minValue()),
-                .hi = @intCast(binding.sql.maxValue()),
+                .step = step,
+                .lo = lo,
+                .hi = hi,
             };
         }
 

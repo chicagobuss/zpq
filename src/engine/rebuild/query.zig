@@ -5,16 +5,18 @@
 //!   probeSide    the documented order rule on exact filtered row counts
 //!   exec         existing decode and filter evaluation feed `key_probe.KeyProbe`; pairs fold into first-seen groups
 //!
-//! Not wired to the CLI or the shipping planner: `run` is the whole entry. One footer is opened per file path however
-//! many arms read it. The only place a key is evaluated is `bound_key.Reader`, inside `KeyProbe`.
-//!
-//! Stand-ins, to be replaced by existing mechanisms as the rebuild reaches them: whole files are read through
-//! `local_fs.readFile` (no mapping, S3 or snapshot identity), and the fold is a minimal first-seen group table that
-//! reads values a row at a time.
+//! Private SQL entry. The query retains one local snapshot per file identity, and the answer owns its grouped state.
+//! The only place a key is evaluated is `bound_key.Reader`, inside `KeyProbe`.
 
 const std = @import("std");
+const linux = @import("builtin").os.tag == .linux;
 const binder = @import("bind.zig");
 const local_fs = @import("../../local_fs.zig");
+const local_reader = @import("../../io/local_reader.zig");
+const nowNs = @import("../../clock.zig").monoNs;
+const agg = @import("../../core/expr/agg.zig");
+const grouped = @import("../../core/consumer/scan.zig");
+const key_decode = @import("../../core/scan/key_decode.zig");
 const lane_load = @import("../lane_load.zig");
 const schema = @import("../../core/schema.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
@@ -34,9 +36,6 @@ const Batch = filter_eval.Batch;
 pub const Decline = binder.Decline;
 pub const Side = binder.Side;
 
-/// One group: the grouped column's value, SUM over the non-NULL values (NULL when there were none) and COUNT(*).
-pub const Row = struct { key: ?i64, sum: ?i128 = null, count: u64 = 0 };
-
 pub const Stats = struct {
     /// The relation that was streamed; its row order is the output's.
     probe: Side = .left,
@@ -46,73 +45,179 @@ pub const Stats = struct {
     kept: u64 = 0,
     probed: u64 = 0,
     pairs: u64 = 0,
+    file_opens: usize = 0,
+    footer_reads: usize = 0,
+    count_decodes: usize = 0,
+    count_filters: usize = 0,
+    count_filter_rows: u64 = 0,
+    count_ns: i64 = 0,
 };
 
+/// The owner of the completed table and select list. Its ledger must outlive it. Publication is a caller decision.
 pub const Answer = struct {
     gpa: std.mem.Allocator,
-    rows: []Row,
-    /// The select list as written: what each output column is.
+    groups: agg.GroupTable,
     items: []const std.meta.Tag(binder.Item),
     stats: Stats,
+    charge: usize,
 
     pub fn deinit(a: *Answer) void {
-        a.gpa.free(a.rows);
         a.gpa.free(a.items);
+        a.groups.shared.?.release(a.charge);
+        a.groups.deinit();
         a.* = undefined;
     }
 
-    /// The rows as JSON arrays in select-list order, spaced as Python's `json.dumps` spaces them.
-    pub fn json(a: *const Answer, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(gpa);
-        try out.append(gpa, '[');
-        for (a.rows, 0..) |row, r| {
-            try out.appendSlice(gpa, if (r == 0) "[" else ", [");
+    pub fn groupCount(a: *const Answer) usize {
+        return a.groups.groupCount();
+    }
+
+    /// Publish once, in first-seen and select-list order. Writer failure is terminal for this publication.
+    pub fn writeJson(a: *const Answer, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try out.writeByte('[');
+        for (0..a.groupCount()) |g| {
+            try out.writeAll(if (g == 0) "[" else ", [");
+            const key = key_decode.deserializeKeyColumn(a.gpa, a.groups.keyAt(g), 0, &.{.i64}) catch unreachable;
             for (a.items, 0..) |item, i| {
-                if (i != 0) try out.appendSlice(gpa, ", ");
+                if (i != 0) try out.writeAll(", ");
                 const value: ?i128 = switch (item) {
-                    .group => if (row.key) |k| k else null,
-                    .sum => row.sum,
-                    .count_star => row.count,
+                    .group => if (key == .i) key.i else null,
+                    .sum => a.groups.compact.integer(g, 1),
+                    .count_star => a.groups.compact.integer(g, 0),
                 };
-                var buf: [48]u8 = undefined;
-                const text = if (value) |v| std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable else "null";
-                try out.appendSlice(gpa, text);
+                if (value) |v| try out.print("{d}", .{v}) else try out.writeAll("null");
             }
-            try out.append(gpa, ']');
+            try out.writeByte(']');
         }
-        try out.append(gpa, ']');
-        return out.toOwnedSlice(gpa);
+        try out.writeByte(']');
+    }
+
+    pub fn json(a: *const Answer, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        a.writeJson(&out.writer) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
     }
 };
 
-/// Where a path's bytes come from. The default reads the local file; tests hand in embedded files.
-pub const Opener = struct {
-    ctx: ?*const anyopaque = null,
-    /// Returns bytes allocated from `gpa`: the query's arena, which draws from its ledger.
-    read: *const fn (ctx: ?*const anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 = local,
+const File = struct { path: []const u8, mapped: local_fs.Mapped, meta: schema.FileMetaData };
 
-    fn local(_: ?*const anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-        return local_fs.readFile(gpa, path);
-    }
-};
-
-const File = struct { path: []const u8, bytes: []u8, meta: schema.FileMetaData };
-
-/// The files a query reads: one read and one footer per path, shared by every arm that names it. All of it is the
-/// query arena's, which draws from the ledger: a footer parse that fails part-way leaves nothing behind to free.
+/// A descriptor and footer survive every binding and pass over the same immutable local snapshot.
 const Files = struct {
     arena: std.mem.Allocator,
-    opener: Opener,
+    stats: *Stats,
     list: std.ArrayList(*const File) = .empty,
+    paths: std.StringHashMapUnmanaged(*const File) = .empty,
+
+    fn deinit(f: *Files) void {
+        for (f.list.items) |file| file.mapped.unmap();
+    }
 
     fn get(f: *Files, path: []const u8) !*const File {
-        for (f.list.items) |file| if (std.mem.eql(u8, file.path, path)) return file;
-        const bytes = try f.opener.read(f.opener.ctx, f.arena, path);
+        if (f.paths.get(path)) |file| return file;
+        const stamp = try local_fs.pathStamp(path);
+        for (f.list.items) |file| if (std.meta.eql(file.mapped.stamp, stamp)) {
+            try f.paths.put(f.arena, path, file);
+            return file;
+        };
+        const mapped = try local_fs.mapFile(path);
+        errdefer mapped.unmap();
+        f.stats.file_opens += 1;
+        if (!std.meta.eql(mapped.stamp, stamp) or mapped.fd == null) return error.InputChanged;
         const file = try f.arena.create(File);
-        file.* = .{ .path = path, .bytes = bytes, .meta = try metadata.open(f.arena, bytes) };
+        file.* = .{ .path = path, .mapped = mapped, .meta = try metadata.open(f.arena, mapped.bytes) };
+        f.stats.footer_reads += 1;
+        try f.paths.put(f.arena, path, file);
         try f.list.append(f.arena, file);
         return file;
+    }
+
+    fn intact(f: *const Files) !void {
+        for (f.list.items) |file| try file.mapped.intact(file.path);
+    }
+};
+
+/// One declared pass over a replayable local snapshot, through the shipping row-group gate.
+const Pass = struct {
+    arena: std.heap.ArenaAllocator,
+    reader: *local_reader.Reader,
+    file: *local_reader.File,
+    mapped: []const u8,
+    ledger: *core_memory.SharedBudget,
+    read_charge: usize,
+
+    fn init(
+        p: *Pass,
+        a: std.mem.Allocator,
+        ledger: *core_memory.SharedBudget,
+        arm: *const Arm,
+        leaves: []const usize,
+    ) !void {
+        p.arena = .init(a);
+        errdefer p.arena.deinit();
+        const scratch = p.arena.allocator();
+        try arm.file.mapped.intact(arm.file.path);
+        p.mapped = arm.file.mapped.bytes;
+        // The shipping scan maps local inputs on platforms without the Linux row-group reader.
+        if (comptime !linux) return;
+        // Only one row group is resident at a time. Counting and probing each have their own gates.
+        p.reader = try .create(scratch, .{ .threads = 1, .window = 0 });
+        errdefer p.reader.destroy();
+        const mapped = arm.file.mapped;
+        p.file = try p.reader.borrowFile(mapped.fd.?, mapped.bytes.len);
+        p.file.name = arm.file.path;
+        const ranges = try scratch.alloc(?[]local_reader.Range, arm.file.meta.row_groups.items.len);
+        var largest: usize = 0;
+        const page = local_reader.pageLen();
+        for (ranges, arm.file.meta.row_groups.items) |*out, rg| {
+            var rg_bytes: usize = 0;
+            const rs = try scratch.alloc(local_reader.Range, leaves.len);
+            for (rs, leaves) |*range, leaf| {
+                if (leaf >= rg.columns.items.len) return error.BadColumn;
+                const cm = rg.columns.items[leaf].meta_data orelse return error.BadColumn;
+                const chunk = try lane_load.chunkOf(mapped.bytes, cm);
+                const start = @intFromPtr(chunk.ptr) - @intFromPtr(mapped.bytes.ptr);
+                range.* = .{ .start = start, .end = start + chunk.len };
+                const lo = std.mem.alignBackward(u64, range.start, page);
+                const hi = std.mem.alignForward(u64, range.end, page);
+                rg_bytes +|= @intCast(hi - lo);
+            }
+            out.* = rs;
+            largest = @max(largest, rg_bytes);
+        }
+        try p.reader.planFile(p.file, ranges, 0);
+        // The shipping reader admits one oversized row group to guarantee progress. Reserve its entire window here
+        // so this private route refuses before any such read. Page-rounded ranges bound the coalesced bytes.
+        p.ledger = ledger;
+        p.read_charge = ledger.drawExact(largest) orelse return error.ExceededMemoryBudget;
+        errdefer ledger.release(p.read_charge);
+        try p.reader.start();
+    }
+
+    fn bytes(p: *const Pass) []const u8 {
+        return if (comptime linux) p.file.bytes() else p.mapped;
+    }
+
+    fn wait(p: *Pass, rg: usize) !void {
+        if (comptime linux) {
+            const gate = p.file.gate();
+            try gate.wait(gate.ctx, rg);
+        }
+    }
+
+    fn done(p: *Pass, rg: usize) void {
+        if (comptime linux) {
+            const gate = p.file.gate();
+            gate.done(gate.ctx, rg, 1);
+        }
+    }
+
+    fn deinit(p: *Pass) void {
+        if (comptime linux) {
+            p.reader.destroy();
+            p.ledger.release(p.read_charge);
+        }
+        p.arena.deinit();
     }
 };
 
@@ -276,8 +381,10 @@ const Run = struct {
         rg_idx: usize,
         leaves: []const usize,
         lookup: []const ?usize,
+        pass: *Pass,
     ) !Decoded {
         const file = arm.file;
+        try pass.wait(rg_idx);
         const rg = &file.meta.row_groups.items[rg_idx];
         const n: usize = @intCast(rg.num_rows);
         const cols = try a.alloc(Batch.Column, leaves.len);
@@ -285,7 +392,7 @@ const Run = struct {
         for (cols, leaves) |*col, leaf| {
             if (leaf >= rg.columns.items.len) return error.BadColumn;
             const cm = rg.columns.items[leaf].meta_data orelse return error.BadColumn;
-            const chunk = try lane_load.chunkOf(file.bytes, cm);
+            const chunk = try lane_load.chunkOf(pass.bytes(), cm);
             const opts = column_mod.chunkOptions(.{}, &file.meta, cm);
             col.* = try agg_column.decodeAggColumn(a, chunk, cm, &file.meta, null, opts, &scratch);
         }
@@ -303,15 +410,24 @@ const Run = struct {
         var arena = std.heap.ArenaAllocator.init(r.charged.allocator());
         defer arena.deinit();
         var total: u64 = 0;
-        for (side.arms) |*arm| for (arm.file.meta.row_groups.items, 0..) |rg, rg_idx| {
+        for (side.arms) |*arm| {
             if (arm.filter == null) {
-                total += @intCast(rg.num_rows);
+                for (arm.file.meta.row_groups.items) |rg| total += @intCast(rg.num_rows);
                 continue;
             }
-            _ = arena.reset(.free_all);
-            const got = try decode(arena.allocator(), arm, rg_idx, arm.filter_leaves, arm.filter_lookup);
-            total += got.selected.?.count();
-        };
+            var pass: Pass = undefined;
+            try pass.init(r.charged.allocator(), r.ledger, arm, arm.filter_leaves);
+            defer pass.deinit();
+            for (arm.file.meta.row_groups.items, 0..) |rg, rg_idx| {
+                _ = arena.reset(.free_all);
+                const got = try decode(arena.allocator(), arm, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
+                total += got.selected.?.count();
+                pass.done(rg_idx);
+                r.stats.count_decodes += arm.filter_leaves.len;
+                r.stats.count_filters += 1;
+                r.stats.count_filter_rows += @intCast(rg.num_rows);
+            }
+        }
         return total;
     }
 
@@ -341,48 +457,37 @@ const Run = struct {
         return .{ .cols = cols, .num_rows = got.batch.num_rows };
     }
 
-    /// First-seen groups. Stand-in for the existing grouping kernels.
-    const Groups = struct {
-        gpa: std.mem.Allocator,
-        index: std.AutoHashMapUnmanaged(i64, u32) = .empty,
-        null_group: ?u32 = null,
-        rows: std.ArrayList(Row) = .empty,
-
-        fn deinit(g: *Groups) void {
-            g.index.deinit(g.gpa);
-            g.rows.deinit(g.gpa);
-        }
-
-        fn fold(g: *Groups, key: ?i64, amount: ?i64) !void {
-            const at: u32 = if (key) |k| at: {
-                const slot = try g.index.getOrPut(g.gpa, k);
-                if (!slot.found_existing) slot.value_ptr.* = try g.add(key);
-                break :at slot.value_ptr.*;
-            } else g.null_group orelse at: {
-                g.null_group = try g.add(null);
-                break :at g.null_group.?;
-            };
-            const row = &g.rows.items[at];
-            row.count += 1;
-            if (amount) |v| row.sum = try std.math.add(i128, row.sum orelse 0, v);
-        }
-
-        fn add(g: *Groups, key: ?i64) !u32 {
-            try g.rows.append(g.gpa, .{ .key = key });
-            return @intCast(g.rows.items.len - 1);
-        }
+    const int_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    const calls = [_]agg.AggCall{
+        .{ .func = .count, .arg = null, .where = null, .alias = "", .result = .i64 },
+        .{ .func = .sum, .arg = int_ref, .where = null, .alias = "", .result = .i64 },
     };
 
-    /// Row `i` of a flat signed integer column, plain or dictionary-coded.
-    fn intAt(col: Batch.Column, i: usize) ?i64 {
-        switch (col) {
-            inline .i32, .i64 => |c| {
-                if (c.def_levels) |dl| if (dl[i] < c.max_def) return null;
-                return if (c.codesOnly()) c.dict[c.codes.?[i]] else c.values[i];
-            },
-            else => unreachable,
+    const PairColumn = struct {
+        values: [256]i64 = undefined,
+        defs: [256]u32 = undefined,
+
+        fn gather(buf: *PairColumn, col: Batch.Column, rows: []const u32) Batch.Column {
+            switch (col) {
+                inline .i32, .i64 => |c| for (rows, 0..) |row, i| {
+                    const present = if (c.def_levels) |dl| dl[row] >= c.max_def else true;
+                    buf.defs[i] = @intFromBool(present);
+                    buf.values[i] = if (!present) 0 else if (c.codesOnly()) c.dict[c.codes.?[row]] else c.values[row];
+                },
+                else => unreachable,
+            }
+            return buf.view(rows.len);
         }
-    }
+
+        fn view(buf: *PairColumn, n: usize) Batch.Column {
+            return .{ .i64 = .{
+                .values = buf.values[0..n],
+                .def_levels = buf.defs[0..n],
+                .max_def = 1,
+                .has_nulls = true,
+            } };
+        }
+    };
 
     /// Where a select item's value is read: which side's batch, which column of it.
     const Source = struct { side: Side, col: u32 };
@@ -393,17 +498,20 @@ const Run = struct {
         defer plan_arena.deinit();
         const a = plan_arena.allocator();
         const q = try binder.bind(a, sql, r.decline);
-        // One SUM in the whole select list: each side has one slot for it, and the fold reads one.
+        // One SUM in the whole select list: the fold has one slot for it.
         var sums: usize = 0;
         for (q.items) |item| sums += @intFromBool(item == .sum);
         if (sums > 1) return r.no(.select_item);
 
-        // File bytes and footers are the query's too, so they draw from the ledger like everything decoded from them.
-        var files: Files = .{ .arena = a, .opener = r.options.opener };
+        // File identities and footers belong to the query; each pass borrows its descriptor.
+        var files: Files = .{ .arena = a, .stats = &r.stats };
+        defer files.deinit();
         const sides: [2]SidePlan = .{ try r.bindSide(a, &q, .left, &files), try r.bindSide(a, &q, .right, &files) };
 
         // docs/output-format.md, "Join order": the larger filtered table is the probe, the earlier in FROM on a tie.
+        const count_start = if (r.options.measurement != null) nowNs() else 0;
         r.stats.rows = .{ try r.filteredRows(&sides[0]), try r.filteredRows(&sides[1]) };
+        if (r.options.measurement != null) r.stats.count_ns = nowNs() - count_start;
         const probe_side: Side = if (r.stats.rows[1] > r.stats.rows[0]) .right else .left;
         r.stats.probe = probe_side;
         // The build is handed to the hash table as one compacted batch, which only an unfiltered one-row-group file is.
@@ -411,18 +519,25 @@ const Run = struct {
         if (build.arms.len != 1 or build.arms[0].filter != null) return r.no(.build_needs_compaction);
         if (build.arms[0].file.meta.row_groups.items.len != 1) return r.no(.build_needs_compaction);
 
-        var groups: Groups = .{ .gpa = charged };
-        defer groups.deinit();
+        var groups: agg.GroupTable = .init(r.gpa, 0);
+        errdefer groups.deinit();
+        groups.shared = r.ledger;
+        const key_expr: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+        groups.fixed_stride = agg.fixedGroupStride(&.{key_expr}).?;
+        groups.compact.configure(calls[0 .. 1 + sums]);
         switch (sides[@backingInt(probe_side)].width()) {
             inline else => |pw| switch (build.width()) {
                 inline else => |bw| try r.exec(pw.Int(), bw.Int(), &q, &sides, probe_side, &groups),
             },
         }
 
+        try files.intact();
+        const charge = r.ledger.drawExact(q.items.len * @sizeOf(std.meta.Tag(binder.Item))) orelse
+            return error.ExceededMemoryBudget;
+        errdefer r.ledger.release(charge);
         const items = try r.gpa.alloc(std.meta.Tag(binder.Item), q.items.len);
-        errdefer r.gpa.free(items);
         for (items, q.items) |*tag, item| tag.* = item;
-        return .{ .gpa = r.gpa, .rows = try r.gpa.dupe(Row, groups.rows.items), .items = items, .stats = r.stats };
+        return .{ .gpa = r.gpa, .groups = groups, .items = items, .stats = r.stats, .charge = charge };
     }
 
     fn exec(
@@ -432,7 +547,7 @@ const Run = struct {
         q: *const binder.Query,
         sides: *const [2]SidePlan,
         probe_side: Side,
-        groups: *Groups,
+        groups: *agg.GroupTable,
     ) !void {
         const probe = &sides[@backingInt(probe_side)];
         const build = &sides[1 - @backingInt(probe_side)];
@@ -441,7 +556,13 @@ const Run = struct {
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
         const build_arm = &build.arms[0];
-        const build_rows = try decode(build_arena.allocator(), build_arm, 0, build_arm.leaves, build_arm.lookup);
+        const build_rows = decoded: {
+            var pass: Pass = undefined;
+            try pass.init(charged, r.ledger, build_arm, build_arm.leaves);
+            defer pass.deinit();
+            // The integer decoder owns its values and definition levels in build_arena.
+            break :decoded try decode(build_arena.allocator(), build_arm, 0, build_arm.leaves, build_arm.lookup, &pass);
+        };
         const build_batch = try r.relationBatch(build_arena.allocator(), build, build_arm, &build_rows);
 
         const plan: key_probe.Plan = .{
@@ -468,35 +589,69 @@ const Run = struct {
 
         var arena = std.heap.ArenaAllocator.init(charged);
         defer arena.deinit();
-        for (probe.arms) |*arm| for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
-            _ = arena.reset(.free_all);
-            const a = arena.allocator();
-            const got = try decode(a, arm, rg_idx, arm.leaves, arm.lookup);
-            const batch = try r.relationBatch(a, probe, arm, &got);
-            const selected: ?*const selection.SelectionVector = if (got.selected) |*s| s else null;
-            const rows: @FieldType(bound_key.Source, "rows") = .{ .batch = &batch, .selected = selected };
-            const prepared = try op.begin(.{ .producer = probe.id, .rows = rows });
-            var cursor: hash_join.Cursor = .{};
-            var done = false;
-            while (!done) {
-                var probe_rows: [256]u32 = undefined;
-                var build_rows_at: [256]u32 = undefined;
-                var pairs: hash_join.Pairs = .{ .probe = &probe_rows, .build = &build_rows_at };
-                done = try op.drain(&prepared, &cursor, &pairs);
-                r.stats.pairs += pairs.len;
-                for (probe_rows[0..pairs.len], build_rows_at[0..pairs.len]) |p, b| {
+        var fold_arena: std.heap.ArenaAllocator = .init(charged);
+        defer fold_arena.deinit();
+        for (probe.arms) |*arm| {
+            var pass: Pass = undefined;
+            try pass.init(charged, r.ledger, arm, arm.leaves);
+            defer pass.deinit();
+            for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
+                _ = arena.reset(.free_all);
+                const a = arena.allocator();
+                const got = try decode(a, arm, rg_idx, arm.leaves, arm.lookup, &pass);
+                const batch = try r.relationBatch(a, probe, arm, &got);
+                const selected: ?*const selection.SelectionVector = if (got.selected) |*s| s else null;
+                const rows: @FieldType(bound_key.Source, "rows") = .{ .batch = &batch, .selected = selected };
+                const prepared = try op.begin(.{ .producer = probe.id, .rows = rows });
+                var cursor: hash_join.Cursor = .{};
+                var done = false;
+                while (!done) {
+                    var probe_rows: [256]u32 = undefined;
+                    var build_rows_at: [256]u32 = undefined;
+                    var pairs: hash_join.Pairs = .{ .probe = &probe_rows, .build = &build_rows_at };
+                    done = try op.drain(&prepared, &cursor, &pairs);
+                    if (pairs.len == 0) continue;
+                    var group_buf: PairColumn = .{};
+                    var sum_buf: PairColumn = .{};
                     const key = if (group_from.side == probe_side)
-                        intAt(batch.cols[group_from.col], p)
+                        group_buf.gather(batch.cols[group_from.col], probe_rows[0..pairs.len])
                     else
-                        intAt(build_batch.cols[group_from.col], b);
-                    const amount: ?i64 = if (sum_from) |s|
-                        (if (s.side == probe_side) intAt(batch.cols[s.col], p) else intAt(build_batch.cols[s.col], b))
+                        group_buf.gather(build_batch.cols[group_from.col], build_rows_at[0..pairs.len]);
+                    var cols: [2]Batch.Column = undefined;
+                    cols[0] = key;
+                    if (sum_from) |s| cols[1] = if (s.side == probe_side)
+                        sum_buf.gather(batch.cols[s.col], probe_rows[0..pairs.len])
                     else
-                        null;
-                    try groups.fold(key, amount);
+                        sum_buf.gather(build_batch.cols[s.col], build_rows_at[0..pairs.len]);
+                    const n_cols: usize = if (sum_from != null) 2 else 1;
+                    const joined: Batch = .{ .cols = cols[0..n_cols], .num_rows = pairs.len };
+                    var resolver: agg.GroupKeyResolver = .init(joined.cols[0..1]);
+                    _ = fold_arena.reset(.retain_capacity);
+                    const scratch = fold_arena.allocator();
+                    defer resolver.deinit(scratch);
+                    var mask: [4]u64 = undefined;
+                    var sel = selection.SelectionVector.borrowed(mask[0 .. (pairs.len + 63) / 64], pairs.len);
+                    var ids: [256]u32 = undefined;
+                    try grouped.foldGroupedBatch(
+                        scratch,
+                        r.gpa,
+                        &resolver,
+                        groups,
+                        calls[0..n_cols],
+                        joined.cols[0..1],
+                        &joined,
+                        &.{ 0, 1 },
+                        &sel,
+                        ids[0..pairs.len],
+                        r.stats.pairs,
+                        .{},
+                        false,
+                    );
+                    r.stats.pairs += pairs.len;
                 }
+                pass.done(rg_idx);
             }
-        };
+        }
         r.stats.kept = op.stats.kept;
         r.stats.probed = op.stats.probed;
     }
@@ -512,7 +667,8 @@ pub const Options = struct {
     /// `KeyProbe`'s optional key filter. Off: measured on 1M-row pairs it costs 26-29% when every probe row matches
     /// and still 2-5% when one in 64 does. Tests turn it on to run that path; the answer is the same either way.
     selective: bool = false,
-    opener: Opener = .{},
+    /// Optional count-pass observation, including named declines after the pass.
+    measurement: ?*Stats = null,
 };
 
 pub fn runWith(
@@ -530,6 +686,9 @@ pub fn runWith(
         .decline = decline,
         .options = options,
     };
+    defer if (options.measurement) |stats| {
+        stats.* = r.stats;
+    };
     return r.go(sql) catch |err| {
         // The parser reports a tree it could not allocate as no statement at all: a refusal, not a decline.
         if (err == error.RebuildDeclined and r.charged.refused.load(.monotonic)) {
@@ -542,17 +701,14 @@ pub fn runWith(
 
 const testing = std.testing;
 
-/// Fixtures written by DuckDB 2.0.1 (testdata/): probe 8 rows (idx INT32, k INT32, amount INT64) with a NULL key, a
-/// maximum key and a NULL amount; build 5 rows (idx INT32, k INT64, bucket INT32, name VARCHAR) with duplicate keys, a
-/// NULL key and a NULL bucket; big 5000 rows in three row groups; build_two_groups 4100 rows in three.
-const fixtures: Opener = .{ .read = struct {
-    fn read(_: ?*const anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-        inline for (.{ "probe", "probe_swapped", "build", "big", "build_two_groups" }) |name| {
-            if (std.mem.eql(u8, path, name)) return gpa.dupe(u8, @embedFile("testdata/" ++ name ++ ".parquet"));
-        }
-        return error.FileNotFound;
+/// Fixture paths in the repository root (the core test runner's working directory).
+fn fixtureSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var resolved = sql;
+    inline for (.{ "probe", "probe_swapped", "build", "big", "build_two_groups" }) |name| {
+        resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", "'src/engine/rebuild/testdata/" ++ name ++ ".parquet'");
     }
-}.read };
+    return resolved;
+}
 
 const Ran = struct { text: []u8, stats: Stats };
 
@@ -560,7 +716,10 @@ fn runText(sql: []const u8, limit: usize, selective: bool, why: *?Decline) !Ran 
     var ledger: core_memory.SharedBudget = .{ .limit = limit };
     // Whatever the outcome, the query gives back everything it drew.
     defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger not returned");
-    var answer = try runWith(testing.allocator, &ledger, sql, why, .{ .selective = selective, .opener = fixtures });
+    defer testing.expect(ledger.peak.load(.monotonic) <= limit) catch @panic("ledger overdrawn");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var answer = try runWith(testing.allocator, &ledger, try fixtureSql(arena.allocator(), sql), why, .{ .selective = selective });
     defer answer.deinit();
     return .{ .text = try answer.json(testing.allocator), .stats = answer.stats };
 }
@@ -632,11 +791,22 @@ test "rebuild query: a key that overflows in a kept row is the query's error, an
     try testing.expectEqual(@as(?Decline, null), why);
 }
 
+fn openFdCount() !usize {
+    if (comptime !linux) return 0;
+    var dir = try std.Io.Dir.openDirAbsolute(testing.io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var iter = dir.iterate();
+    var n: usize = 0;
+    while (try iter.next(testing.io) != null) n += 1;
+    return n;
+}
+
 test "rebuild query: the ledger holds the files and refuses cleanly" {
     var why: ?Decline = null;
     const sql = "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build' b " ++
         "on s.k = b.k - 5 group by b.bucket";
-    // Less than big.parquet's own bytes: the read itself is refused.
+    const fds = try openFdCount();
+    // Required metadata, bounded input and decoded state are charged.
     try testing.expectError(error.ExceededMemoryBudget, runText(sql, 40_000, false, &why));
     // Every limit from nothing to enough: a refusal or the answer, never a decline, and nothing left drawn.
     var limit: usize = 0;
@@ -652,8 +822,11 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
         try testing.expectEqual(@as(?Decline, null), why);
     }
     try testing.expect(refused > 40 and refused < 400);
+    try testing.expectEqual(fds, try openFdCount());
     var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-    var answer = try runWith(testing.allocator, &ledger, sql, &why, .{ .opener = fixtures });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var answer = try run(testing.allocator, &ledger, try fixtureSql(arena.allocator(), sql), &why);
     defer answer.deinit();
     try testing.expect(ledger.peak.load(.monotonic) > @embedFile("testdata/big.parquet").len);
 }
@@ -688,7 +861,9 @@ test "rebuild query: `run` reads the files the SQL names" {
         defer local_fs.close(fd);
         try local_fs.writeAll(fd, @embedFile("testdata/" ++ name ++ ".parquet"));
     }
-    const sql = try std.fmt.allocPrint(a, "with s as (select * from '{0s}/probe.parquet' where idx <> 2) " ++
+    try tmp.dir.hardLink("probe.parquet", tmp.dir, "alias.parquet", testing.io, .{});
+    const sql = try std.fmt.allocPrint(a, "with s as (select * from '{0s}/probe.parquet' where idx < 2 " ++
+        "union all select * from '{0s}/alias.parquet' where idx > 2) " ++
         "select b.bucket, sum(s.amount), count(*) from s join '{0s}/build.parquet' b " ++
         "on s.k + 3 = b.k group by b.bucket", .{tmp.path});
     var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
@@ -698,5 +873,18 @@ test "rebuild query: `run` reads the files the SQL names" {
     const text = try answer.json(a);
     try testing.expectEqualStrings("[[30, 27, 3], [20, 14, 2], [null, 19, 2]]", text);
     try testing.expectEqual(answer.stats.kept, answer.stats.probed);
-    try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    try testing.expectEqual(@as(usize, 2), answer.stats.file_opens);
+    try testing.expectEqual(@as(usize, 2), answer.stats.footer_reads);
+    try testing.expect(ledger.used.load(.monotonic) > 0);
+    var prefix: [12]u8 = undefined;
+    var failed = std.Io.Writer.fixed(&prefix);
+    try testing.expectError(error.WriteFailed, answer.writeJson(&failed));
+    try testing.expect(std.mem.startsWith(u8, text, failed.buffered()));
+    try testing.expect(failed.buffered().len > 0);
+}
+
+test "rebuild query: two sides of one file share one snapshot" {
+    const stats = try expectAnswer("[[30, 6, 3], [20, 2, 2], [null, 1, 1]]", .left, "select b.bucket, sum(s.idx), count(*) from 'build' s join 'build' b on s.k=b.k group by b.bucket");
+    try testing.expectEqual(@as(usize, 1), stats.file_opens);
+    try testing.expectEqual(@as(usize, 1), stats.footer_reads);
 }

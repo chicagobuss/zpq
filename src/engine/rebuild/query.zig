@@ -399,7 +399,8 @@ const Run = struct {
             defer pass.deinit();
             for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
                 _ = arena.reset(.free_all);
-                const got = try decode(arena.allocator(), arm.file, arm.filter, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
+                const a = arena.allocator();
+                const got = try decode(a, arm.file, arm.filter, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
                 total += got.selected.?.count();
                 pass.done(rg_idx);
             }
@@ -864,7 +865,8 @@ const Run = struct {
                 var read: std.ArrayList(usize) = .empty;
                 try f.collectColumns(&read, a);
                 for (read.items) |leaf| {
-                    if (std.mem.indexOfScalar(usize, filter_leaves.items, leaf) == null) try filter_leaves.append(a, leaf);
+                    const seen = std.mem.indexOfScalar(usize, filter_leaves.items, leaf) != null;
+                    if (!seen) try filter_leaves.append(a, leaf);
                     if (std.mem.indexOfScalar(usize, leaves.items, leaf) == null) try leaves.append(a, leaf);
                 }
             }
@@ -924,7 +926,8 @@ const Run = struct {
                     for (parts.items) |part| {
                         const c = @field(part.cols[pos], @tagName(tag));
                         @memcpy(values[at..][0..part.num_rows], c.values);
-                        if (c.def_levels) |dl| @memcpy(defs[at..][0..part.num_rows], dl) else @memset(defs[at..][0..part.num_rows], 1);
+                        const to = defs[at..][0..part.num_rows];
+                        if (c.def_levels) |dl| @memcpy(to, dl) else @memset(to, 1);
                         at += part.num_rows;
                     }
                     col.* = @unionInit(Batch.Column, @tagName(tag), .{
@@ -969,7 +972,8 @@ const Run = struct {
                 for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
                     _ = arena.reset(.free_all);
                     const a = arena.allocator();
-                    const got = try decode(a, arm.file, arm.of.filter, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
+                    const f = arm.of.filter;
+                    const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
                     rows += got.selected.?.count();
                     pass.done(rg_idx);
                 }
@@ -986,7 +990,11 @@ const Run = struct {
                 inline else => |bw| {
                     const name = @tagName(pw) ++ "_" ++ @tagName(bw);
                     op.* = @unionInit(Op, name, undefined);
-                    const plan: key_probe.Plan = .{ .probe = join.probe, .build = join.build, .selective = join.selective };
+                    const plan: key_probe.Plan = .{
+                        .probe = join.probe,
+                        .build = join.build,
+                        .selective = join.selective,
+                    };
                     const src: bound_key.Source = .{ .producer = join.build.producer, .rows = .{ .batch = built } };
                     @field(op.*, name).init(r.gpa, r.ledger, plan, src, 1) catch |err| switch (err) {
                         error.JoinKeyType => return r.no(.key_type),
@@ -1025,7 +1033,8 @@ const Run = struct {
                     _ = x.keys[k].reset(.retain_capacity);
                     const ty = x.rels[x.fact].of.types[next.col_idx];
                     const cols = x.key_cols[k];
-                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), x.batch.cols[next.col_idx], ty, 1, out[x.fact][0..n], false);
+                    const key = x.batch.cols[next.col_idx];
+                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), key, ty, 1, out[x.fact][0..n], false);
                     const reached: Batch = .{ .cols = cols, .num_rows = n };
                     try r.stage(x, k + 1, .{ .producer = next.producer, .rows = .{ .batch = &reached } }, out);
                 }
@@ -1223,7 +1232,8 @@ const Run = struct {
                 x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
                 x.folded = 0;
                 const selected: ?*const selection.SelectionVector = if (got.selected) |*s| s else null;
-                try r.stage(&x, 0, .{ .producer = first.producer, .rows = .{ .batch = &x.batch, .selected = selected } }, null);
+                const rows: @FieldType(bound_key.Source, "rows") = .{ .batch = &x.batch, .selected = selected };
+                try r.stage(&x, 0, .{ .producer = first.producer, .rows = rows }, null);
                 // Gathered text points into the row group: its last rows fold before it goes.
                 try r.fold(&x);
                 pass.done(rg_idx);

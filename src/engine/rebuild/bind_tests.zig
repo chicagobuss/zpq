@@ -1,10 +1,9 @@
-//! Bind the seven-query family to plans. Sources here is the test stand-in until Runtime's sources.zig lands.
+//! Bind the seven-query family to plans. Files come from Runtime's sources.zig.
 
 const std = @import("std");
 const bind = @import("bind.zig");
 const plan = @import("plan.zig");
-const local_fs = @import("../../local_fs.zig");
-const metadata = @import("../../core/parquet/metadata.zig");
+const sources = @import("sources.zig");
 const schema = @import("../../core/schema.zig");
 const ast = @import("../../core/expr/ast.zig");
 const agg = @import("../../core/expr/agg.zig");
@@ -20,57 +19,6 @@ const returns_netted =
     \\WITH s AS (SELECT ss_store_sk AS k, ss_sold_date_sk AS d, ss_ext_sales_price AS sale, CAST(0 AS DECIMAL(7,2)) AS ret FROM 'store_sales.parquet' UNION ALL SELECT sr_store_sk AS k, sr_returned_date_sk AS d, CAST(0 AS DECIMAL(7,2)) AS sale, sr_return_amt AS ret FROM 'store_returns.parquet') SELECT st.s_store_id, sum(s.sale) AS sales, sum(s.ret) AS returned, sum(s.sale - s.ret) AS net FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk JOIN 'store.parquet' st ON s.k = st.s_store_sk WHERE dd.d_year = 2000 AND dd.d_moy = 8 GROUP BY st.s_store_id ORDER BY st.s_store_id LIMIT 100
 ;
 
-const File = struct { mapped: local_fs.Mapped, meta: schema.FileMetaData, stamp: local_fs.Stamp };
-
-const StandIn = struct {
-    arena: std.mem.Allocator,
-    files: std.ArrayList(File) = .empty,
-    n_opens: usize = 0,
-    n_footers: usize = 0,
-
-    fn deinit(s: *StandIn) void {
-        for (s.files.items) |*f| f.mapped.unmap();
-    }
-
-    fn sources(s: *StandIn) plan.Sources {
-        return .{
-            .ptr = s,
-            .identity_fn = identity,
-            .meta_fn = meta,
-            .opens_fn = opens,
-            .footers_fn = footers,
-        };
-    }
-
-    fn identity(ptr: *anyopaque, path: []const u8) anyerror!plan.Source {
-        const s: *StandIn = @ptrCast(@alignCast(ptr));
-        const stamp = try local_fs.pathStamp(path);
-        for (s.files.items, 0..) |f, i| if (std.meta.eql(f.stamp, stamp)) return @fromBackingInt(@intCast(i));
-        const mapped = try local_fs.mapFile(path);
-        errdefer mapped.unmap();
-        s.n_opens += 1;
-        const meta_ = try metadata.open(s.arena, mapped.bytes);
-        s.n_footers += 1;
-        try s.files.append(s.arena, .{ .mapped = mapped, .meta = meta_, .stamp = stamp });
-        return @fromBackingInt(@intCast(s.files.items.len - 1));
-    }
-
-    fn meta(ptr: *anyopaque, id: plan.Source) *const schema.FileMetaData {
-        const s: *StandIn = @ptrCast(@alignCast(ptr));
-        return &s.files.items[@backingInt(id)].meta;
-    }
-
-    fn opens(ptr: *anyopaque) usize {
-        const s: *StandIn = @ptrCast(@alignCast(ptr));
-        return s.n_opens;
-    }
-
-    fn footers(ptr: *anyopaque) usize {
-        const s: *StandIn = @ptrCast(@alignCast(ptr));
-        return s.n_footers;
-    }
-};
-
 fn resolveSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     var out = sql;
     inline for (.{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store" }) |name| {
@@ -79,10 +27,10 @@ fn resolveSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     return out;
 }
 
-fn bindFamily(arena: std.mem.Allocator, sql: []const u8, stand: *StandIn, counts: *bind.Counts) !plan.Plan {
+fn bindFamily(arena: std.mem.Allocator, sql: []const u8, files: *sources.Sources, counts: *bind.Counts) !plan.Plan {
     var why: ?bind.Decline = null;
     const resolved = try resolveSql(arena, sql);
-    return bind.bindPlan(arena, resolved, stand.sources(), &why, counts) catch |err| {
+    return bind.bindPlan(arena, resolved, files.interface(), &why, counts) catch |err| {
         if (err == error.RebuildDeclined) std.debug.print("declined {s}\n", .{@tagName(why.?)});
         return err;
     };
@@ -91,17 +39,17 @@ fn bindFamily(arena: std.mem.Allocator, sql: []const u8, stand: *StandIn, counts
 test "rebuild bind: returns_netted prints the A5 plan" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
-    const p = try bindFamily(arena.allocator(), returns_netted, &stand, &counts);
+    const p = try bindFamily(arena.allocator(), returns_netted, &files, &counts);
     try testing.expectEqual(@as(usize, 1), counts.parses);
-    try testing.expectEqual(@as(usize, 4), stand.sources().file_opens());
-    try testing.expectEqual(@as(usize, 4), stand.sources().footer_reads());
+    try testing.expectEqual(@as(usize, 4), files.interface().file_opens());
+    try testing.expectEqual(@as(usize, 4), files.interface().footer_reads());
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
-    try printPlan(&p, &buf.writer, stand.sources(), arena.allocator());
+    try printPlan(&p, &buf.writer, files.interface(), arena.allocator());
     const got = buf.written();
     const want =
         \\relations
@@ -220,15 +168,15 @@ test "rebuild bind: the other six print their plans" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     for (family, family_want) |q, want| {
-        var stand: StandIn = .{ .arena = arena.allocator() };
-        defer stand.deinit();
+        var files: sources.Sources = .{ .arena = arena.allocator() };
+        defer files.deinit();
         var counts: bind.Counts = .{};
-        const p = try bindFamily(arena.allocator(), q.sql, &stand, &counts);
+        const p = try bindFamily(arena.allocator(), q.sql, &files, &counts);
         try testing.expectEqual(@as(usize, 1), counts.parses);
-        try testing.expectEqual(stand.n_opens, stand.n_footers);
+        try testing.expectEqual(files.file_opens, files.footer_reads);
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
-        try printPlan(&p, &buf.writer, stand.sources(), arena.allocator());
+        try printPlan(&p, &buf.writer, files.interface(), arena.allocator());
         try testing.expectEqualStrings(want, buf.written());
     }
 }
@@ -277,7 +225,7 @@ fn printConst(c: plan.Const, w: *std.Io.Writer) !void {
     }
 }
 
-fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, sources: plan.Sources, arena: std.mem.Allocator) !void {
+fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, src: plan.Sources, arena: std.mem.Allocator) !void {
     try w.writeAll("relations\n");
     for (p.relations) |rel| {
         try w.print("  {s}   (Rel {d}", .{ rel.qualifier, plan.relIndex(rel.id) });
@@ -297,12 +245,12 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, sources: plan.Sources, aren
             try w.print("      one arm, {s}    ", .{std.fs.path.basename(rel.arms[0].path)});
             for (rel.arms[0].values, 0..) |v, j| {
                 if (j != 0) try w.writeAll(", ");
-                try printValue(w, v, sources.meta(rel.arms[0].source));
+                try printValue(w, v, src.meta(rel.arms[0].source));
             }
             if (rel.arms[0].empty) try w.writeAll("   empty");
             if (rel.arms[0].filter) |f| {
                 try w.writeAll("   filter ");
-                try printFilter(w, f, sources.meta(rel.arms[0].source));
+                try printFilter(w, f, src.meta(rel.arms[0].source));
             }
             try w.writeByte('\n');
         } else {
@@ -310,12 +258,12 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, sources: plan.Sources, aren
                 try w.print("      arm {d}  {s}    ", .{ i, std.fs.path.basename(arm.path) });
                 for (arm.values, 0..) |v, j| {
                     if (j != 0) try w.writeAll(", ");
-                    try printValue(w, v, sources.meta(arm.source));
+                    try printValue(w, v, src.meta(arm.source));
                 }
                 if (arm.empty) try w.writeAll("   empty");
                 if (arm.filter) |f| {
                     try w.writeAll("   filter ");
-                    try printFilter(w, f, sources.meta(arm.source));
+                    try printFilter(w, f, src.meta(arm.source));
                 }
                 try w.writeByte('\n');
             }
@@ -392,24 +340,24 @@ fn outputTypes(p: *const plan.Plan, arena: std.mem.Allocator) ![]plan.Type {
     const out = try arena.alloc(plan.Type, p.select.len);
     var raw: std.ArrayList(scan.GroupColType) = .empty;
     var calls: std.ArrayList(agg.AggCall) = .empty;
-    var sources: std.ArrayList(?schema.SchemaElement) = .empty;
+    var agg_srcs: std.ArrayList(?schema.SchemaElement) = .empty;
     var call_i: usize = 0;
     for (p.select) |sc| {
         if (sc.role == .derived) continue;
         if (sc.role == .agg) {
             try calls.append(arena, p.aggregate.calls[call_i]);
-            try sources.append(arena, p.agg_sources[call_i]);
+            try agg_srcs.append(arena, p.agg_sources[call_i]);
             try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
             call_i += 1;
         } else try raw.append(arena, keyLane(sc.bound_expr.?));
     }
     for (p.result_order.hidden) |_| {
         try calls.append(arena, p.aggregate.calls[call_i]);
-        try sources.append(arena, p.agg_sources[call_i]);
+        try agg_srcs.append(arena, p.agg_sources[call_i]);
         try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
         call_i += 1;
     }
-    const pp = try result_program.PostPlan.init(arena, p.select, p.result_order, raw.items, calls.items, sources.items);
+    const pp = try result_program.PostPlan.init(arena, p.select, p.result_order, raw.items, calls.items, agg_srcs.items);
     call_i = 0;
     for (p.select, out, 0..) |sc, *ty, i| {
         if (sc.role == .derived) {
@@ -469,6 +417,11 @@ fn leafName(meta: *const schema.FileMetaData, leaf: u32) []const u8 {
 fn printBinding(w: *std.Io.Writer, p: *const plan.Plan, b: bound_key.Binding) !void {
     const rel = p.relations[@backingInt(b.producer)];
     try w.print("{s}.{s}", .{ rel.qualifier, rel.names[b.col_idx] });
+    switch (b.op) {
+        .column => {},
+        .add => |k| try w.print(" + {d}", .{k}),
+        .sub => |k| try w.print(" - {d}", .{k}),
+    }
 }
 
 fn printExpr(w: *std.Io.Writer, p: *const plan.Plan, e: ast.Expr) !void {
@@ -544,15 +497,15 @@ fn printHaving(w: *std.Io.Writer, h: ast.Having) !void {
 test "rebuild bind: int_widens fixture widens INTEGER beside BIGINT" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const resolved = try resolvePrefixed(arena.allocator(), family[5].sql, "int_widens_");
-    const p = try bind.bindPlan(arena.allocator(), resolved, stand.sources(), &why, &counts);
+    const p = try bind.bindPlan(arena.allocator(), resolved, files.interface(), &why, &counts);
     try testing.expectEqual(@as(usize, 1), counts.parses);
-    try testing.expectEqual(@as(usize, 3), stand.n_opens);
-    try testing.expectEqual(@as(usize, 3), stand.n_footers);
+    try testing.expectEqual(@as(usize, 3), files.file_opens);
+    try testing.expectEqual(@as(usize, 3), files.footer_reads);
     try testing.expect(p.relations[0].types[1] == .int and p.relations[0].types[1].int == .i64);
     try testing.expect(p.relations[0].arms[0].values[1] == .leaf);
     try testing.expect(p.relations[0].arms[1].values[1] == .cast);
@@ -571,17 +524,17 @@ fn resolvePrefixed(a: std.mem.Allocator, sql: []const u8, prefix: []const u8) ![
 test "rebuild bind: plan strings survive parser destroy" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
-    const having = try bindFamily(arena.allocator(), family[3].sql, &stand, &counts);
+    const having = try bindFamily(arena.allocator(), family[3].sql, &files, &counts);
     const lit = having.result_order.having.?.cmp.literal;
     try testing.expect(lit == .number);
     try testing.expectEqualStrings("1000", lit.number);
-    const hidden_avg = try bindFamily(arena.allocator(), family[0].sql, &stand, &counts);
+    const hidden_avg = try bindFamily(arena.allocator(), family[0].sql, &files, &counts);
     try testing.expect(hidden_avg.result_order.hidden.len != 0);
     try testing.expectEqualStrings("avg", hidden_avg.result_order.hidden[0].expr);
-    const tagged = try bindFamily(arena.allocator(), family[2].sql, &stand, &counts);
+    const tagged = try bindFamily(arena.allocator(), family[2].sql, &files, &counts);
     try testing.expectEqual(@as(usize, 2), tagged.result_order.hidden.len);
     try testing.expectEqualStrings("sum", tagged.result_order.hidden[0].expr);
     try testing.expectEqualStrings("count", tagged.result_order.hidden[1].expr);
@@ -597,8 +550,8 @@ test "rebuild bind: plan strings survive parser destroy" {
 test "rebuild bind: a DATE-key join declines by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const sql = try resolveSql(arena.allocator(),
@@ -607,7 +560,7 @@ test "rebuild bind: a DATE-key join declines by name" {
         \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date
         \\GROUP BY dd.d_date
     );
-    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
     try testing.expectEqual(@as(?bind.Decline, .column_type), why);
 }
 
@@ -616,40 +569,40 @@ test "rebuild bind: a DATE-key join declines by name" {
 test "rebuild bind: a DATE key against BIGINT keeps today's mismatch" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const sql = try resolveSql(arena.allocator(),
         \\SELECT count(*) FROM 'store.parquet' s
         \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date_sk
     );
-    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
 }
 
 test "rebuild bind: a wrong column and a wrong type keep today's error names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const bad_col = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_no_such AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk");
     // frozen CLI: zpq query: unknown column referenced in expression
-    try testing.expectError(error.UnknownColumn, bind.bindPlan(arena.allocator(), bad_col, stand.sources(), &why, &counts));
+    try testing.expectError(error.UnknownColumn, bind.bindPlan(arena.allocator(), bad_col, files.interface(), &why, &counts));
     const bad_ty = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'store.parquet' st ON s.d = st.s_store_id");
     // frozen CLI: zpq query: the join compares d with a key of another SQL type; a join's keys must share one
-    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), bad_ty, stand.sources(), &why, &counts));
+    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), bad_ty, files.interface(), &why, &counts));
     // Fixture tables have no FLOAT, DOUBLE, BOOLEAN or INT96 column, so there is no unkeyable join key to run.
 }
 
 test "rebuild bind: returns_netted keeps sale and ret on their arms" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
-    const p = try bindFamily(arena.allocator(), returns_netted, &stand, &counts);
+    const p = try bindFamily(arena.allocator(), returns_netted, &files, &counts);
     try testing.expect(p.relations[0].arms[0].values[2] == .leaf);
     try testing.expect(p.relations[0].arms[0].values[3] == .constant);
     try testing.expect(p.relations[0].arms[1].values[2] == .constant);
@@ -659,10 +612,10 @@ test "rebuild bind: returns_netted keeps sale and ret on their arms" {
 test "rebuild bind: empty_arm still settles DECIMAL types" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
-    const p = try bindFamily(arena.allocator(), family[1].sql, &stand, &counts);
+    const p = try bindFamily(arena.allocator(), family[1].sql, &files, &counts);
     try testing.expect(p.relations[0].types[1] == .decimal);
     try testing.expectEqual(@as(u8, 7), p.relations[0].types[1].decimal.precision);
     try testing.expectEqual(@as(u8, 2), p.relations[0].types[1].decimal.scale);
@@ -672,24 +625,171 @@ test "rebuild bind: empty_arm still settles DECIMAL types" {
 test "rebuild bind: empty arm still widens INTEGER to BIGINT" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_profit AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk AS d, ws_net_profit AS v FROM 'web_sales.parquet' WHERE ws_item_sk < 0) SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy";
     const resolved = try resolvePrefixed(arena.allocator(), sql, "empty_widen_");
-    const p = try bind.bindPlan(arena.allocator(), resolved, stand.sources(), &why, &counts);
+    const p = try bind.bindPlan(arena.allocator(), resolved, files.interface(), &why, &counts);
     try testing.expect(p.relations[0].types[1] == .int and p.relations[0].types[1].int == .i64);
     try testing.expect(p.relations[0].arms[1].filter != null);
+}
+
+const k_plus_shapes = [_][]const u8{
+    "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk + 1 = dd.d_date_sk GROUP BY dd.d_moy",
+    "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON 1 + s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy",
+    "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk - 1 = dd.d_date_sk GROUP BY dd.d_moy",
+};
+
+test "rebuild bind: family k + 1 join shapes bind through bindPlan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const want_ops = [_]bound_key.Op{ .{ .add = 1 }, .{ .add = 1 }, .{ .sub = 1 } };
+    for (k_plus_shapes, want_ops) |sql, op| {
+        var files: sources.Sources = .{ .arena = arena.allocator() };
+        defer files.deinit();
+        var counts: bind.Counts = .{};
+        const p = try bindFamily(arena.allocator(), sql, &files, &counts);
+        try testing.expectEqual(@as(usize, 1), p.joins.len);
+        try testing.expectEqualDeep(op, p.joins[0].probe.op);
+        try testing.expectEqualDeep(bound_key.Op.column, p.joins[0].build.op);
+    }
+}
+
+// frozen CLI DECIMAL(8,4):
+// {"d_moy":10,"total":1.0000}
+// {"d_moy":11,"total":1.0000}
+// DECIMAL(7,2) has five whole digits; DECIMAL(8,4) has four. castWidens declines by name.
+test "rebuild bind: DECIMAL(7,2) to DECIMAL(8,4) declines by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\WITH s AS (
+        \\  SELECT ss_sold_date_sk AS d, CAST(ss_ext_sales_price AS DECIMAL(8,4)) AS v
+        \\  FROM 'store_sales.parquet'
+        \\)
+        \\SELECT dd.d_moy, sum(s.v) AS total
+        \\FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk
+        \\GROUP BY dd.d_moy
+    );
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
+    try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+}
+
+fn expectWidenDecline(sql: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const resolved = try resolveSql(arena.allocator(), sql);
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), resolved, files.interface(), &why, &counts));
+    try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+}
+
+// frozen CLI CAST BIGINT AS INTEGER:
+// {"d_moy":10,"total":10}
+// {"d_moy":11,"total":11}
+// BIGINT has 19 digits; INTEGER holds 10. castWidens declines by name.
+// frozen CLI CAST DECIMAL(7,2) AS DECIMAL(7,1):
+// {"d_moy":10,"total":1.0}
+// {"d_moy":11,"total":1.0}
+// Scale 2 does not fit scale 1. castWidens declines by name.
+// frozen CLI CAST INTEGER AS DECIMAL(4,2):
+// {"d_moy":10,"total":10.00}
+// {"d_moy":11,"total":11.00}
+// INTEGER has 10 digits; DECIMAL(4,2) has 2 whole digits. castWidens declines by name.
+// frozen CLI CAST text AS INTEGER:
+// zpq query: a CAST text is no number of the type it casts to (TRY_CAST makes it NULL)
+test "rebuild bind: castWidens declines the bindRel cases by name" {
+    try expectWidenDecline(
+        \\WITH s AS (SELECT ss_sold_date_sk AS d, CAST(ss_quantity AS INTEGER) AS v FROM 'store_sales.parquet')
+        \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+    );
+    try expectWidenDecline(
+        \\WITH s AS (SELECT ss_sold_date_sk AS d, CAST(ss_ext_sales_price AS DECIMAL(7,1)) AS v FROM 'store_sales.parquet')
+        \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+    );
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var files: sources.Sources = .{ .arena = arena.allocator() };
+        defer files.deinit();
+        var counts: bind.Counts = .{};
+        var why: ?bind.Decline = null;
+        const sql = try resolvePrefixed(arena.allocator(),
+            \\WITH s AS (SELECT ss_sold_date_sk AS d, CAST(ss_quantity AS DECIMAL(4,2)) AS v FROM 'store_sales.parquet')
+            \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+        , "int_widens_");
+        try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
+        try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+    }
+    try expectWidenDecline(
+        \\WITH s AS (SELECT s_store_sk AS d, CAST(s_store_id AS INTEGER) AS v FROM 'store.parquet')
+        \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI CAST INTEGER AS DECIMAL(12,2):
+// {"d_moy":10,"total":10.00}
+// {"d_moy":11,"total":11.00}
+test "rebuild bind: INTEGER digits fit DECIMAL(12,2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolvePrefixed(arena.allocator(),
+        \\WITH s AS (SELECT ss_sold_date_sk AS d, CAST(ss_quantity AS DECIMAL(12,2)) AS v FROM 'store_sales.parquet')
+        \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+    , "int_widens_");
+    const p = try bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts);
+    try testing.expect(p.relations[0].types[1] == .decimal);
+    try testing.expectEqual(@as(u8, 12), p.relations[0].types[1].decimal.precision);
+    try testing.expectEqual(@as(u8, 2), p.relations[0].types[1].decimal.scale);
+    try testing.expect(p.relations[0].arms[0].values[1] == .cast);
+}
+
+// frozen CLI UNION DECIMAL(7,2) with DECIMAL(8,2):
+// zpq query: SetOperationTypes
+// Same scale, more whole digits: the bare DECIMAL(7,2) leaf widens to DECIMAL(8,2).
+test "rebuild bind: a bare DECIMAL leaf widens to the settled arm type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\WITH s AS (
+        \\  SELECT ss_sold_date_sk AS d, ss_ext_sales_price AS v FROM 'store_sales.parquet'
+        \\  UNION ALL
+        \\  SELECT ws_sold_date_sk, CAST(ws_ext_sales_price AS DECIMAL(8,2)) FROM 'web_sales.parquet'
+        \\)
+        \\SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy
+    );
+    const p = try bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts);
+    try testing.expect(p.relations[0].types[1] == .decimal);
+    try testing.expectEqual(@as(u8, 8), p.relations[0].types[1].decimal.precision);
+    try testing.expectEqual(@as(u8, 2), p.relations[0].types[1].decimal.scale);
+    try testing.expect(p.relations[0].arms[0].values[1] == .leaf);
+    try testing.expect(p.relations[0].arms[1].values[1] == .cast);
 }
 
 test "rebuild bind: returns_netted WHERE stays on date_dim" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var stand: StandIn = .{ .arena = arena.allocator() };
-    defer stand.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
     var counts: bind.Counts = .{};
-    const p = try bindFamily(arena.allocator(), returns_netted, &stand, &counts);
+    const p = try bindFamily(arena.allocator(), returns_netted, &files, &counts);
     try testing.expect(p.relations[1].arms[0].filter != null);
     try testing.expect(p.relations[0].arms[0].filter == null);
     try testing.expect(p.relations[2].arms[0].filter == null);

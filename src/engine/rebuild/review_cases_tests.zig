@@ -279,6 +279,21 @@ test "rebuild review: walkCols declines an unknown expression kind by name" {
     );
 }
 
+// frozen CLI k + 1 join:
+// {"d_moy":8,"n":124}
+test "rebuild review: a k + 1 join answers" {
+    try expectAnswer(
+        \\{"d_moy":8,"n":124}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(*) AS n
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk + 1 = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

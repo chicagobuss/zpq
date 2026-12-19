@@ -239,35 +239,12 @@ const Binder = struct {
         return .{ .side = side, .name = try b.text(ref.column) };
     }
 
-    fn integer(node: *const c.LpNode) ?i64 {
-        if (node.kind != c.LP_EXPR_LITERAL_INT or node.u.literal.value == null) return null;
-        return std.fmt.parseInt(i64, std.mem.span(node.u.literal.value), 10) catch null;
-    }
-
     const SideKey = struct { side: Side, key: Key };
 
     fn key(b: *Binder, q: *const Query, node: *const c.LpNode) Error!SideKey {
-        if (node.kind == c.LP_EXPR_COLUMN_REF) {
-            const col = try b.column(q, node);
-            return .{ .side = col.side, .key = .{ .column = col.name, .op = .column } };
-        }
-        if (node.kind != c.LP_EXPR_BINARY_OP) return b.no(.key_expression);
-        const bin = &node.u.binary;
-        const left: *const c.LpNode = bin.left orelse return b.no(.key_expression);
-        const right: *const c.LpNode = bin.right orelse return b.no(.key_expression);
-        // `col + k`, `k + col` and `col - k`. `k - col` is another expression, not an offset.
-        const col_node, const k = if (integer(right)) |k| .{ left, k } else if (bin.op == c.LP_OP_ADD)
-            .{ right, integer(left) orelse return b.no(.key_expression) }
-        else
-            return b.no(.key_expression);
-        if (col_node.kind != c.LP_EXPR_COLUMN_REF) return b.no(.key_expression);
-        const col = try b.column(q, col_node);
-        const op: bound_key.Op = switch (bin.op) {
-            c.LP_OP_ADD => .{ .add = k },
-            c.LP_OP_SUB => .{ .sub = k },
-            else => return b.no(.key_expression),
-        };
-        return .{ .side = col.side, .key = .{ .column = col.name, .op = op } };
+        const parsed = keyOperand(node) orelse return b.no(.key_expression);
+        const col = try b.column(q, parsed.col);
+        return .{ .side = col.side, .key = .{ .column = col.name, .op = parsed.op } };
     }
 
     fn item(b: *Binder, q: *const Query, result: *const c.LpNode) Error!Item {
@@ -512,15 +489,18 @@ const Planner = struct {
         const types = try p.arena.alloc(plan.Type, names.len);
         var settled = try p.arena.alloc(?plan.Type, names.len);
         @memset(settled, null);
-        for (written.arms, arms) |armw, *arm| {
+        const arm_tys = try p.arena.alloc([]plan.Type, written.arms.len);
+        for (written.arms, arms, arm_tys) |armw, *arm, *tys| {
             const src = try p.sources.identity(armw.path);
             const meta = p.sources.meta(src);
             const values = try p.arena.alloc(plan.Value, names.len);
-            for (armw.items, values, 0..) |item, *val, pos| {
+            tys.* = try p.arena.alloc(plan.Type, names.len);
+            for (armw.items, values, tys.*) |item, *val, *ty| {
                 const bound = try p.bindArmItem(item, meta);
                 val.* = bound.value;
-                settled[pos] = try p.meet(settled[pos], bound.ty);
+                ty.* = bound.ty;
             }
+            for (tys.*, 0..) |ty, pos| settled[pos] = try p.meet(settled[pos], ty);
             const filter: ?filter_ast.Filter = if (armw.filter) |pred|
                 filter_parser.bindSyntax(p.arena, pred, meta, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -532,6 +512,9 @@ const Planner = struct {
             arm.* = .{ .source = src, .path = armw.path, .values = values, .filter = filter };
         }
         for (settled, types) |s, *t| t.* = s orelse return p.no(.arm_types);
+        for (arm_tys) |tys| for (tys, types) |from, to| {
+            if (!castWidens(from, to)) return p.no(.column_type);
+        };
         return .{ .id = id, .qualifier = written.qualifier, .names = names, .types = types, .arms = arms };
     }
 
@@ -588,11 +571,6 @@ const Planner = struct {
             },
             else => return p.no(.select_item),
         }
-    }
-
-    fn integer(p: *Planner, node: *const c.LpNode) ?i64 {
-        _ = p;
-        return Binder.integer(node);
     }
 
     fn meet(p: *Planner, have: ?plan.Type, got: plan.Type) PlanError!plan.Type {
@@ -708,8 +686,8 @@ const Planner = struct {
         // A dimension build is selective: the worked example marks both returns_netted joins so, store unfiltered.
         const selective = dim.rel != fact;
         try list.append(p.arena, .{
-            .probe = .{ .producer = plan.bindingId(probe.rel), .col_idx = probe.pos, .sql = probe.ty.int, .op = .column },
-            .build = .{ .producer = plan.bindingId(dim.rel), .col_idx = dim.pos, .sql = dim.ty.int, .op = .column },
+            .probe = .{ .producer = plan.bindingId(probe.rel), .col_idx = probe.pos, .sql = probe.ty.int, .op = probe.op },
+            .build = .{ .producer = plan.bindingId(dim.rel), .col_idx = dim.pos, .sql = dim.ty.int, .op = dim.op },
             .selective = selective,
         });
     }
@@ -734,12 +712,12 @@ const Planner = struct {
         };
     }
 
-    const KeyAt = struct { rel: plan.Rel, pos: u32, ty: plan.Type };
+    const KeyAt = struct { rel: plan.Rel, pos: u32, ty: plan.Type, op: bound_key.Op };
 
     fn joinKey(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!KeyAt {
-        if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.key_expression);
-        const ref = try p.colRef(rels, node);
-        return .{ .rel = ref.rel, .pos = ref.pos, .ty = rels[plan.relIndex(ref.rel)].types[ref.pos] };
+        const parsed = keyOperand(node) orelse return p.no(.key_expression);
+        const ref = try p.colRef(rels, parsed.col);
+        return .{ .rel = ref.rel, .pos = ref.pos, .ty = rels[plan.relIndex(ref.rel)].types[ref.pos], .op = parsed.op };
     }
 
     fn colRef(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!plan.Ref {
@@ -1331,14 +1309,70 @@ fn decimalItem(p: *Planner, mant: i256, scale: u32, precision: u8) PlanError!Pla
     };
 }
 
+const KeyOperand = struct { col: *const c.LpNode, op: bound_key.Op };
+
+fn integerLit(node: *const c.LpNode) ?i64 {
+    if (node.kind != c.LP_EXPR_LITERAL_INT or node.u.literal.value == null) return null;
+    return std.fmt.parseInt(i64, std.mem.span(node.u.literal.value), 10) catch null;
+}
+
+/// `q.col`, `q.col + k`, `k + q.col` and `q.col - k`. `k - q.col` is another expression, not an offset.
+fn keyOperand(node: *const c.LpNode) ?KeyOperand {
+    if (node.kind == c.LP_EXPR_COLUMN_REF) return .{ .col = node, .op = .column };
+    if (node.kind != c.LP_EXPR_BINARY_OP) return null;
+    const bin = &node.u.binary;
+    const left: *const c.LpNode = bin.left orelse return null;
+    const right: *const c.LpNode = bin.right orelse return null;
+    const col_node, const k = if (integerLit(right)) |k| .{ left, k } else if (bin.op == c.LP_OP_ADD)
+        .{ right, integerLit(left) orelse return null }
+    else
+        return null;
+    if (col_node.kind != c.LP_EXPR_COLUMN_REF) return null;
+    const op: bound_key.Op = switch (bin.op) {
+        c.LP_OP_ADD => .{ .add = k },
+        c.LP_OP_SUB => .{ .sub = k },
+        else => return null,
+    };
+    return .{ .col = col_node, .op = op };
+}
+
+fn intDigits(t: ast.IntType) ?u8 {
+    return switch (t) {
+        .i8 => 3,
+        .i16 => 5,
+        .i32 => 10,
+        .i64 => 19,
+        else => null,
+    };
+}
+
+/// Whether every value of `from` is a value of `to`: an integer of no more digits, a DECIMAL of no smaller
+/// scale with room for the digits before the point, an integer whose digits fit those whole digits, text for text.
 fn castWidens(from: plan.Type, to: plan.Type) bool {
     if (from.eql(to)) return true;
-    if (from == .int and to == .int) return intBits(to.int) >= intBits(from.int) and intSigned(to.int) == intSigned(from.int);
-    if (from == .decimal and to == .decimal) {
-        if (to.decimal.scale < from.decimal.scale) return false;
-        return to.decimal.precision - to.decimal.scale >= from.decimal.precision - from.decimal.scale;
+    switch (to) {
+        .int => |t| {
+            if (from != .int) return false;
+            const fd = intDigits(from.int) orelse return false;
+            const td = intDigits(t) orelse return false;
+            return fd <= td;
+        },
+        .decimal => |d| {
+            if (d.scale > d.precision) return false;
+            const whole: i32 = d.precision - d.scale;
+            if (from == .decimal) {
+                const k = from.decimal;
+                return k.scale >= 0 and k.scale <= d.scale and k.precision - k.scale <= whole;
+            }
+            if (from == .int) {
+                const digits = intDigits(from.int) orelse return false;
+                return digits <= whole;
+            }
+            return false;
+        },
+        .text => return from == .text,
+        .double => return false,
     }
-    return false;
 }
 
 fn intBits(t: ast.IntType) u8 {

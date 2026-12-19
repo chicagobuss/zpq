@@ -6,6 +6,12 @@ const plan = @import("plan.zig");
 const local_fs = @import("../../local_fs.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
+const ast = @import("../../core/expr/ast.zig");
+const agg = @import("../../core/expr/agg.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
+const bound_key = @import("../../core/join/bound_key.zig");
+const scan = @import("../../core/scan.zig");
+const result_program = @import("../../core/result_program.zig");
 const testing = std.testing;
 
 const sf10 = "/home/userzpq-test-work/070-join-sql/sf10";
@@ -95,7 +101,7 @@ test "rebuild bind: returns_netted prints the A5 plan" {
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
-    try plan.print(&p, &buf.writer, stand.sources());
+    try printPlan(&p, &buf.writer, stand.sources(), arena.allocator());
     const got = buf.written();
     const want =
         \\relations
@@ -103,9 +109,9 @@ test "rebuild bind: returns_netted prints the A5 plan" {
         \\      arm 0  store_sales.parquet    leaf ss_store_sk, leaf ss_sold_date_sk, leaf ss_ext_sales_price, constant 0.00
         \\      arm 1  store_returns.parquet    leaf sr_store_sk, leaf sr_returned_date_sk, constant 0.00, leaf sr_return_amt
         \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
-        \\      one arm, date_dim.parquet   filter d_year = 2000 AND d_moy = 8
+        \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 8
         \\  st   (Rel 2)  names s_store_sk, s_store_id   types BIGINT, VARCHAR
-        \\      one arm, store.parquet
+        \\      one arm, store.parquet    leaf s_store_sk, leaf s_store_id
         \\joins  s.d = dd.d_date_sk (selective), s.k = st.s_store_sk (selective); BIGINT, op .column
         \\group  st.s_store_id (VARCHAR)
         \\aggs   sum(s.sale), sum(s.ret), sum(s.sale - s.ret)      inner type DECIMAL(8,2)
@@ -114,4 +120,422 @@ test "rebuild bind: returns_netted prints the A5 plan" {
         \\
     ;
     try testing.expectEqualStrings(want, got);
+}
+
+const family = [_]struct { name: []const u8, sql: []const u8 }{
+    .{ .name = "ds5_two_arms", .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_store_sk AS k, CAST(ss_ext_sales_price AS DECIMAL(12,4)) AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_web_site_sk, CAST(ws_ext_sales_price AS DECIMAL(12,4)) FROM 'web_sales.parquet') SELECT s.k, sum(s.v) AS total, avg(s.v) * 2 AS twice_avg, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2000 AND dd.d_moy = 8 GROUP BY s.k ORDER BY total DESC, s.k LIMIT 20" },
+    .{ .name = "empty_arm_sets_type", .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_profit AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk AS d, ws_net_profit AS v FROM 'web_sales.parquet' WHERE ws_item_sk < 0) SELECT dd.d_moy, sum(s.v) AS total, avg(s.v) AS mean, min(s.v) AS lo FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy ORDER BY dd.d_moy" },
+    .{ .name = "three_arms_tag", .sql = "WITH s AS (SELECT 'store' AS ch, ss_sold_date_sk AS d, ss_ext_sales_price AS v FROM 'store_sales.parquet' WHERE ss_quantity > 50 UNION ALL SELECT 'web' AS ch, ws_sold_date_sk AS d, ws_ext_sales_price AS v FROM 'web_sales.parquet' WHERE ws_quantity > 50 UNION ALL SELECT 'catalog' AS ch, cs_sold_date_sk AS d, cs_ext_sales_price AS v FROM 'catalog_sales.parquet' WHERE cs_quantity > 50) SELECT s.ch, dd.d_qoy, sum(s.v) AS total, sum(s.v) / count(*) AS per_row FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 1999 GROUP BY s.ch, dd.d_qoy ORDER BY s.ch, dd.d_qoy" },
+    .{ .name = "two_joins_having", .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_item_sk AS i, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_item_sk, ws_net_paid FROM 'web_sales.parquet') SELECT it.i_category, sum(s.v) AS total, avg(s.v) AS mean FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk JOIN 'item.parquet' it ON s.i = it.i_item_sk WHERE dd.d_year = 2000 AND dd.d_moy = 12 AND it.i_current_price > 50 GROUP BY it.i_category HAVING sum(s.v) > 1000 ORDER BY total DESC" },
+    .{ .name = "no_rows", .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) AS total, avg(s.v) + 1 AS mean1, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 1776" },
+    .{ .name = "int_widens", .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_quantity AS v FROM 'store_sales.parquet' WHERE ss_item_sk < 0 UNION ALL SELECT ws_sold_date_sk, CAST(ws_quantity AS BIGINT) FROM 'web_sales.parquet') SELECT dd.d_moy, sum(s.v) AS total, max(s.v) AS hi, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy ORDER BY dd.d_moy" },
+};
+
+const family_want = [_][]const u8{
+    \\relations
+    \\  s   (Rel 0, fact)  names d, k, v   types BIGINT, BIGINT, DECIMAL(12,4)
+    \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_store_sk, cast leaf ss_ext_sales_price to DECIMAL(12,4)
+    \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_web_site_sk, cast leaf ws_ext_sales_price to DECIMAL(12,4)
+    \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 8
+    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\group  s.k (BIGINT)
+    \\aggs   sum(s.v), count(*), avg(s.v)
+    \\outputs k BIGINT, total DECIMAL(38,4), twice_avg DECIMAL(18,8), n BIGINT
+    \\order  total descending, k ascending; limit 20; order_total = true
+    \\
+    ,
+    \\relations
+    \\  s   (Rel 0, fact)  names d, v   types BIGINT, DECIMAL(7,2)
+    \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_net_profit
+    \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_net_profit   filter ws_item_sk < 0
+    \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2001
+    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\group  dd.d_moy (BIGINT)
+    \\aggs   sum(s.v), avg(s.v), min(s.v)
+    \\outputs d_moy BIGINT, total DECIMAL(38,2), mean DECIMAL(11,6), lo DECIMAL(7,2)
+    \\order  d_moy ascending; order_total = true
+    \\
+    ,
+    \\relations
+    \\  s   (Rel 0, fact)  names ch, d, v   types VARCHAR, BIGINT, DECIMAL(7,2)
+    \\      arm 0  store_sales.parquet    constant 'store', leaf ss_sold_date_sk, leaf ss_ext_sales_price   filter ss_quantity > 50
+    \\      arm 1  web_sales.parquet    constant 'web', leaf ws_sold_date_sk, leaf ws_ext_sales_price   filter ws_quantity > 50
+    \\      arm 2  catalog_sales.parquet    constant 'catalog', leaf cs_sold_date_sk, leaf cs_ext_sales_price   filter cs_quantity > 50
+    \\  dd   (Rel 1)  names d_date_sk, d_year, d_qoy   types BIGINT, BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_qoy   filter d_year = 1999
+    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\group  s.ch (VARCHAR), dd.d_qoy (BIGINT)
+    \\aggs   sum(s.v), sum(s.v), count(*)
+    \\outputs ch VARCHAR, d_qoy BIGINT, total DECIMAL(38,2), per_row DOUBLE
+    \\order  ch ascending, d_qoy ascending; order_total = true
+    \\
+    ,
+    \\relations
+    \\  s   (Rel 0, fact)  names d, i, v   types BIGINT, BIGINT, DECIMAL(7,2)
+    \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_item_sk, leaf ss_net_paid
+    \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_item_sk, leaf ws_net_paid
+    \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 12
+    \\  it   (Rel 2)  names i_item_sk, i_current_price, i_category   types BIGINT, DECIMAL(7,2), VARCHAR
+    \\      one arm, item.parquet    leaf i_item_sk, leaf i_current_price, leaf i_category   filter i_current_price > 5000
+    \\joins  s.d = dd.d_date_sk (selective), s.i = it.i_item_sk (selective); BIGINT, op .column
+    \\group  it.i_category (VARCHAR)
+    \\aggs   sum(s.v), avg(s.v)
+    \\outputs i_category VARCHAR, total DECIMAL(38,2), mean DECIMAL(11,6)
+    \\order  total descending; order_total = false
+    \\having col1 gt 1000
+    \\
+    ,
+    \\relations
+    \\  s   (Rel 0, fact)  names d, v   types BIGINT, DECIMAL(7,2)
+    \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_net_paid
+    \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_net_paid
+    \\  dd   (Rel 1)  names d_date_sk, d_year   types BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year   filter d_year = 1776
+    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\group  (none)
+    \\aggs   sum(s.v), count(*), avg(s.v)
+    \\outputs total DECIMAL(38,2), mean1 DECIMAL(17,6), n BIGINT
+    \\order  (none); order_total = false
+    \\
+    ,
+    \\relations
+    \\  s   (Rel 0, fact)  names d, v   types BIGINT, BIGINT
+    \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_quantity   filter ss_item_sk < 0
+    \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, cast leaf ws_quantity to BIGINT
+    \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
+    \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2001
+    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\group  dd.d_moy (BIGINT)
+    \\aggs   sum(s.v), max(s.v), count(*)
+    \\outputs d_moy BIGINT, total BIGINT, hi BIGINT, n BIGINT
+    \\order  d_moy ascending; order_total = true
+    \\
+    ,
+};
+
+test "rebuild bind: the other six print their plans" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (family, family_want) |q, want| {
+        var stand: StandIn = .{ .arena = arena.allocator() };
+        defer stand.deinit();
+        var counts: bind.Counts = .{};
+        const p = try bindFamily(arena.allocator(), q.sql, &stand, &counts);
+        try testing.expectEqual(@as(usize, 1), counts.parses);
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try printPlan(&p, &buf.writer, stand.sources(), arena.allocator());
+        try testing.expectEqualStrings(want, buf.written());
+    }
+}
+
+fn printType(t: plan.Type, w: *std.Io.Writer) !void {
+    switch (t) {
+        .int => |v| try w.writeAll(switch (v) {
+            .i8 => "TINYINT",
+            .i16 => "SMALLINT",
+            .i32 => "INTEGER",
+            .i64 => "BIGINT",
+            .i128 => "HUGEINT",
+            .u8 => "UTINYINT",
+            .u16 => "USMALLINT",
+            .u32 => "UINTEGER",
+            .u64 => "UBIGINT",
+        }),
+        .decimal => |d| try w.print("DECIMAL({d},{d})", .{ d.precision, d.scale }),
+        .text => try w.writeAll("VARCHAR"),
+        .double => try w.writeAll("DOUBLE"),
+    }
+}
+
+fn printConst(c: plan.Const, w: *std.Io.Writer) !void {
+    switch (c) {
+        .int => |v| try w.print("{d}", .{v}),
+        .decimal => |d| {
+            const scale = d.spec.scale;
+            const pow: u128 = @intCast(ast.pow10(scale));
+            if (d.unscaled < 0) try w.writeByte('-');
+            const mag: u128 = @abs(d.unscaled);
+            if (scale == 0) try w.print("{d}", .{mag}) else {
+                try w.print("{d}.", .{mag / pow});
+                var frac = mag % pow;
+                var digits: u8 = scale;
+                var div = pow / 10;
+                while (digits > 0) : (digits -= 1) {
+                    try w.print("{d}", .{frac / div});
+                    frac %= div;
+                    if (div > 1) div /= 10;
+                }
+            }
+        },
+        .text => |t| try w.print("'{s}'", .{t}),
+        .null => try w.writeAll("NULL"),
+    }
+}
+
+fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, sources: plan.Sources, arena: std.mem.Allocator) !void {
+    try w.writeAll("relations\n");
+    for (p.relations) |rel| {
+        try w.print("  {s}   (Rel {d}", .{ rel.qualifier, plan.relIndex(rel.id) });
+        if (rel.id == p.fact) try w.writeAll(", fact");
+        try w.writeAll(")  names ");
+        for (rel.names, 0..) |n, i| {
+            if (i != 0) try w.writeAll(", ");
+            try w.writeAll(n);
+        }
+        try w.writeAll("   types ");
+        for (rel.types, 0..) |t, i| {
+            if (i != 0) try w.writeAll(", ");
+            try printType(t, w);
+        }
+        try w.writeByte('\n');
+        if (rel.arms.len == 1) {
+            try w.print("      one arm, {s}    ", .{std.fs.path.basename(rel.arms[0].path)});
+            for (rel.arms[0].values, 0..) |v, j| {
+                if (j != 0) try w.writeAll(", ");
+                try printValue(w, v, sources.meta(rel.arms[0].source));
+            }
+            if (rel.arms[0].empty) try w.writeAll("   empty");
+            if (rel.arms[0].filter) |f| {
+                try w.writeAll("   filter ");
+                try printFilter(w, f, sources.meta(rel.arms[0].source));
+            }
+            try w.writeByte('\n');
+        } else {
+            for (rel.arms, 0..) |arm, i| {
+                try w.print("      arm {d}  {s}    ", .{ i, std.fs.path.basename(arm.path) });
+                for (arm.values, 0..) |v, j| {
+                    if (j != 0) try w.writeAll(", ");
+                    try printValue(w, v, sources.meta(arm.source));
+                }
+                if (arm.empty) try w.writeAll("   empty");
+                if (arm.filter) |f| {
+                    try w.writeAll("   filter ");
+                    try printFilter(w, f, sources.meta(arm.source));
+                }
+                try w.writeByte('\n');
+            }
+        }
+    }
+    try w.writeAll("joins  ");
+    for (p.joins, 0..) |j, i| {
+        if (i != 0) try w.writeAll(", ");
+        try printBinding(w, p, j.probe);
+        try w.writeAll(" = ");
+        try printBinding(w, p, j.build);
+        if (j.selective) try w.writeAll(" (selective)");
+    }
+    if (p.joins.len != 0) {
+        try w.writeAll("; ");
+        try printType(p.relations[@backingInt(p.joins[0].probe.producer)].types[p.joins[0].probe.col_idx], w);
+        try w.writeAll(", op .column");
+    }
+    try w.writeByte('\n');
+    try w.writeAll("group  ");
+    if (p.keys.len == 0) try w.writeAll("(none)") else {
+        for (p.keys, 0..) |k, i| {
+            if (i != 0) try w.writeAll(", ");
+            try printExpr(w, p, k);
+            try w.writeAll(" (");
+            try printType(switch (k.typeOf()) {
+                .str => .text,
+                .f64 => .double,
+                .dec => .{ .decimal = k.decSpec().? },
+                .i64 => .{ .int = .i64 },
+            }, w);
+            try w.writeByte(')');
+        }
+    }
+    try w.writeByte('\n');
+    try w.writeAll("aggs   ");
+    for (p.aggregate.calls, 0..) |call, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(@tagName(call.func));
+        try w.writeByte('(');
+        if (call.arg) |arg| try printExpr(w, p, arg) else try w.writeByte('*');
+        try w.writeByte(')');
+        if (call.arg) |arg| if (arg.typeOf() == .dec) if (arg.decSpec()) |d| if (call.func == .sum or call.func == .avg or call.func == .min or call.func == .max) {
+            if (arg == .binop) try w.print("      inner type DECIMAL({d},{d})", .{ d.precision, d.scale });
+        };
+    }
+    try w.writeByte('\n');
+    try w.writeAll("outputs ");
+    const types = try outputTypes(p, arena);
+    for (p.select, types, 0..) |sc, ty, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.print("{s} ", .{sc.alias orelse sc.expr});
+        try printType(ty, w);
+    }
+    try w.writeByte('\n');
+    try w.writeAll("order  ");
+    if (p.result_order.keys.len == 0) try w.writeAll("(none)") else {
+        for (p.result_order.keys, 0..) |k, i| {
+            if (i != 0) try w.writeAll(", ");
+            const sc = p.select[k.column];
+            try w.print("{s} {s}", .{ sc.alias orelse sc.expr, if (k.descending) "descending" else "ascending" });
+        }
+    }
+    if (p.result_order.limit) |n| try w.print("; limit {d}", .{n});
+    try w.print("; order_total = {s}\n", .{if (p.order_total) "true" else "false"});
+    if (p.result_order.having) |h| {
+        try w.writeAll("having ");
+        try printHaving(w, h.*);
+        try w.writeByte('\n');
+    }
+}
+
+fn outputTypes(p: *const plan.Plan, arena: std.mem.Allocator) ![]plan.Type {
+    const out = try arena.alloc(plan.Type, p.select.len);
+    var raw: std.ArrayList(scan.GroupColType) = .empty;
+    var calls: std.ArrayList(agg.AggCall) = .empty;
+    var sources: std.ArrayList(?schema.SchemaElement) = .empty;
+    var call_i: usize = 0;
+    for (p.select) |sc| {
+        if (sc.role == .derived) continue;
+        if (sc.role == .agg) {
+            try calls.append(arena, p.aggregate.calls[call_i]);
+            try sources.append(arena, p.agg_sources[call_i]);
+            try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
+            call_i += 1;
+        } else try raw.append(arena, keyLane(sc.bound_expr.?));
+    }
+    for (p.result_order.hidden) |_| {
+        try calls.append(arena, p.aggregate.calls[call_i]);
+        try sources.append(arena, p.agg_sources[call_i]);
+        try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
+        call_i += 1;
+    }
+    const pp = try result_program.PostPlan.init(arena, p.select, p.result_order, raw.items, calls.items, sources.items);
+    call_i = 0;
+    for (p.select, out, 0..) |sc, *ty, i| {
+        if (sc.role == .derived) {
+            ty.* = switch (pp.programs[i].?.ty) {
+                .int => |t| .{ .int = t },
+                .dec => |d| .{ .decimal = d },
+                .float => .double,
+            };
+        } else if (sc.role == .agg) {
+            const call = p.aggregate.calls[call_i];
+            ty.* = switch (call.result) {
+                .dec, .avg_dec => .{ .decimal = agg.resultDec(call) },
+                .f64, .avg_f64 => .double,
+                .bytes => .text,
+                .i64 => .{ .int = .i64 },
+            };
+            call_i += 1;
+        } else ty.* = switch (sc.bound_expr.?.typeOf()) {
+            .str => .text,
+            .f64 => .double,
+            .dec => .{ .decimal = sc.bound_expr.?.decSpec().? },
+            .i64 => .{ .int = .i64 },
+        };
+    }
+    return out;
+}
+
+fn keyLane(e: ast.Expr) scan.GroupColType {
+    return switch (e.typeOf()) {
+        .str => .{ .lane = .string, .nullable = true },
+        .f64 => .{ .lane = .f64, .nullable = true },
+        .dec => .{ .lane = .dec, .dec = e.decSpec(), .nullable = true },
+        .i64 => .{ .lane = .i64, .nullable = true },
+    };
+}
+
+fn printValue(w: *std.Io.Writer, v: plan.Value, meta: *const schema.FileMetaData) !void {
+    switch (v) {
+        .leaf => |leaf| try w.print("leaf {s}", .{leafName(meta, leaf)}),
+        .constant => |c| {
+            try w.writeAll("constant ");
+            try printConst(c, w);
+        },
+        .cast => |c| {
+            try w.print("cast leaf {s} to ", .{leafName(meta, c.leaf)});
+            try printType(c.to, w);
+        },
+    }
+}
+
+fn leafName(meta: *const schema.FileMetaData, leaf: u32) []const u8 {
+    var walk: schema.LeafIterator = undefined;
+    const got = meta.leafAt(leaf, &walk) orelse return "?";
+    return got.path[got.path.len - 1];
+}
+
+fn printBinding(w: *std.Io.Writer, p: *const plan.Plan, b: bound_key.Binding) !void {
+    const rel = p.relations[@backingInt(b.producer)];
+    try w.print("{s}.{s}", .{ rel.qualifier, rel.names[b.col_idx] });
+}
+
+fn printExpr(w: *std.Io.Writer, p: *const plan.Plan, e: ast.Expr) !void {
+    switch (e) {
+        .col_ref => |c_ref| try w.writeAll(leafName(p.row, @intCast(c_ref.col_idx))),
+        .literal => |l| switch (l) {
+            .i64 => |v| try w.print("{d}", .{v}),
+            .dec => |d| try printConst(.{ .decimal = .{ .unscaled = d.unscaled, .spec = d.spec } }, w),
+            .str => |s| try w.print("'{s}'", .{s}),
+            else => try w.writeAll("lit"),
+        },
+        .binop => |b| {
+            try printExpr(w, p, b.left.*);
+            try w.writeAll(switch (b.op) {
+                .add => " + ",
+                .sub => " - ",
+                .mul => " * ",
+                .div => " / ",
+                else => " ? ",
+            });
+            try printExpr(w, p, b.right.*);
+        },
+        .call => try w.writeAll("call"),
+        .case_ => try w.writeAll("case"),
+    }
+}
+
+fn printFilter(w: *std.Io.Writer, f: filter_ast.Filter, meta: *const schema.FileMetaData) !void {
+    switch (f) {
+        .and_filter => |c| {
+            for (c.children, 0..) |child, i| {
+                if (i != 0) try w.writeAll(" AND ");
+                try printFilter(w, child, meta);
+            }
+        },
+        .or_filter => |c| {
+            for (c.children, 0..) |child, i| {
+                if (i != 0) try w.writeAll(" OR ");
+                try printFilter(w, child, meta);
+            }
+        },
+        .int64 => |l| try w.print("{s} {s} {d}", .{ leafName(meta, @intCast(l.col_idx)), opName(l.op), l.value }),
+        .int32 => |l| try w.print("{s} {s} {d}", .{ leafName(meta, @intCast(l.col_idx)), opName(l.op), l.value }),
+        .decimal => |l| try w.print("{s} {s} {d}", .{ leafName(meta, @intCast(l.col_idx)), opName(l.op), l.value }),
+        else => try w.writeAll("pred"),
+    }
+}
+
+fn opName(op: filter_ast.Operator) []const u8 {
+    return switch (op) {
+        .Eq => "=",
+        .NotEq => "<>",
+        .Lt => "<",
+        .LtEq => "<=",
+        .Gt => ">",
+        .GtEq => ">=",
+    };
+}
+
+fn printHaving(w: *std.Io.Writer, h: ast.Having) !void {
+    switch (h) {
+        .cmp => |c| {
+            try w.print("col{d} {s} ", .{ c.column, @tagName(c.op) });
+            switch (c.literal) {
+                .number => |n| try w.writeAll(n),
+                else => try w.writeAll("lit"),
+            }
+        },
+        else => try w.writeAll("having"),
+    }
 }

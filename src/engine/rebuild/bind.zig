@@ -345,7 +345,6 @@ const Planner = struct {
     lp: *c.arena_t,
     ctes: ?*const c.LpNodeList = null,
     rels: std.ArrayList(RelWrite) = .empty,
-    select_agg_n: usize = 0,
 
     fn no(p: *Planner, why: Decline) error{RebuildDeclined} {
         p.decline.* = why;
@@ -386,45 +385,9 @@ const Planner = struct {
         const join_list = try p.bindJoins(sel.from.?, built);
         try p.pushWhere(sel.where, built);
         const grouped = try p.groups(sel, built);
-        var aggs: std.ArrayList(agg.AggCall) = .empty;
-        const outs = try p.bindOutputs(sel, built, grouped, &aggs);
-        const having_tree = try p.bindHaving(sel, outs, aggs.items);
-        const order_keys = try p.bindOrder(sel, outs);
-        var order_total = grouped.len != 0;
-        if (order_total) {
-            var seen = try p.arena.alloc(bool, grouped.len);
-            @memset(seen, false);
-            for (grouped, 0..) |g, gi| {
-                const rel = built[plan.relIndex(g.rel)];
-                const gname = rel.names[g.pos];
-                var hit = false;
-                for (order_keys) |k| if (std.ascii.eqlIgnoreCase(outs[k.output].name, gname)) {
-                    hit = true;
-                };
-                seen[gi] = hit;
-            }
-            for (seen) |s| if (!s) {
-                order_total = false;
-            };
-            if (order_keys.len == 0) order_total = false;
-        }
-        const limit: ?u64 = if (sel.limit) |lim| blk: {
-            const n = p.integer(lim.*.u.limit.count orelse return p.no(.clause)) orelse return p.no(.clause);
-            if (n < 0) return p.no(.clause);
-            break :blk @intCast(n);
-        } else null;
-        return .{
-            .relations = built,
-            .fact = built[0].id,
-            .joins = join_list,
-            .group = grouped,
-            .aggs = aggs.items,
-            .having = having_tree,
-            .outputs = outs,
-            .order = order_keys,
-            .limit = limit,
-            .order_total = order_total,
-        };
+        const row = try p.synthMeta(built);
+        const keys = try p.bindKeys(built, grouped, row);
+        return try p.finish(sel, built, join_list, grouped, row, keys);
     }
 
     fn walkFrom(p: *Planner, node: *const c.LpNode) PlanError!void {
@@ -873,19 +836,35 @@ const Planner = struct {
         return out;
     }
 
-    fn bindOutputs(
+    fn bindKeys(p: *Planner, rels: []plan.Relation, grouped: []const plan.Ref, row: *const schema.FileMetaData) PlanError![]const ast.Expr {
+        const keys = try p.arena.alloc(ast.Expr, grouped.len);
+        for (grouped, keys) |g, *k| {
+            const rel = rels[plan.relIndex(g.rel)];
+            const name = try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ rel.qualifier, rel.names[g.pos] });
+            k.* = parser.bindSyntax(p.arena, .{ .column = name }, row, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownColumn => return error.UnknownColumn,
+                error.UnsupportedColumnType => return error.UnsupportedColumnType,
+                else => return error.TypeMismatch,
+            };
+        }
+        return keys;
+    }
+
+    fn finish(
         p: *Planner,
         sel: anytype,
         rels: []plan.Relation,
+        joins: []const plan.Join,
         grouped: []const plan.Ref,
-        aggs: *std.ArrayList(agg.AggCall),
-    ) PlanError![]plan.Output {
+        row: *const schema.FileMetaData,
+        keys: []const ast.Expr,
+    ) PlanError!plan.Plan {
         const n: usize = @intCast(sel.result_columns.count);
         if (n == 0) return p.no(.select_item);
-        const out = try p.arena.alloc(plan.Output, n);
-        const synth = try p.synthMeta(rels);
         var hidden: std.ArrayList(ast.SelectColumn) = .empty;
         var hidden_nodes: std.ArrayList(*const c.LpNode) = .empty;
+        var aggs: std.ArrayList(agg.AggCall) = .empty;
         const select_cols = try p.arena.alloc(ast.SelectColumn, n);
         const nodes = try p.arena.alloc(*const c.LpNode, n);
         for (0..n) |i| {
@@ -897,76 +876,125 @@ const Planner = struct {
             }
             nodes[i] = rc;
             if (sql_parser.isAggregateCall(rc)) {
-                const call = try p.aggCall(rc, synth, alias, false);
+                const call = try p.aggCall(rc, row, alias, false);
                 try aggs.append(p.arena, call);
                 select_cols[i] = .{ .expr = call.alias, .alias = alias, .role = .agg };
-                out[i] = .{
-                    .name = alias orelse call.alias,
-                    .type = aggOutType(call, synth),
-                    .expr = .{ .col = .{ .column = i, .mean = call.func == .avg } },
-                };
             } else if (rc.kind == c.LP_EXPR_COLUMN_REF) {
                 const ref = try p.colRef(rels, rc);
-                var is_group = false;
-                for (grouped) |g| if (g.rel == ref.rel and g.pos == ref.pos) {
-                    is_group = true;
-                };
-                if (!is_group) return p.no(.group_by);
+                const at = for (grouped, 0..) |g, gi| {
+                    if (g.rel == ref.rel and g.pos == ref.pos) break gi;
+                } else return p.no(.group_by);
                 const rel = rels[plan.relIndex(ref.rel)];
-                select_cols[i] = .{ .expr = rel.names[ref.pos], .alias = alias, .role = .key };
-                out[i] = .{
-                    .name = alias orelse rel.names[ref.pos],
-                    .type = rel.types[ref.pos],
-                    .expr = .{ .col = .{ .column = i } },
+                select_cols[i] = .{
+                    .expr = rel.names[ref.pos],
+                    .alias = alias,
+                    .role = .key,
+                    .bound_expr = keys[at],
                 };
             } else if (isPostAgg(rc)) {
                 select_cols[i] = .{ .expr = alias orelse "derived", .alias = alias, .role = .derived };
-                out[i] = .{ .name = alias orelse "derived", .type = .double, .expr = .{ .number = "0" } };
             } else return p.no(.select_item);
         }
         for (select_cols, 0..) |*sc, i| if (sc.role == .derived) {
-            const post = try p.postExpr(nodes[i], synth, aggs, &hidden, &hidden_nodes, n);
-            sc.post = post;
-            out[i].expr = post.*;
+            sc.post = try p.postExpr(nodes[i], row, &aggs, &hidden, &hidden_nodes, n);
         };
-        var raw_types: std.ArrayList(scan.GroupColType) = .empty;
-        var sources_meta: std.ArrayList(?schema.SchemaElement) = .empty;
-        var calls: std.ArrayList(agg.AggCall) = .empty;
+        for (hidden.items, 0..) |h, hi| try aggs.append(p.arena, try p.aggCall(hidden_nodes.items[hi], row, h.alias, true));
+        const sources = try p.arena.alloc(?schema.SchemaElement, aggs.items.len);
+        const raw_types = try p.arena.alloc(scan.GroupColType, aggs.items.len + keys.len);
+        var raw_i: usize = 0;
         var call_i: usize = 0;
-        for (select_cols, out) |sc, o| {
+        for (select_cols) |sc| {
             if (sc.role == .derived) continue;
             if (sc.role == .agg) {
-                const call = aggs.items[call_i];
+                sources[call_i] = aggSource(aggs.items[call_i], row);
+                raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
                 call_i += 1;
-                const src = aggSource(call, synth);
-                try calls.append(p.arena, call);
-                try sources_meta.append(p.arena, src);
-                try raw_types.append(p.arena, scan.GroupColType.ofAgg(call, src));
-            } else try raw_types.append(p.arena, groupType(o.type));
+            } else raw_types[raw_i] = groupType(try typeOfBound(sc.bound_expr.?, row));
+            raw_i += 1;
         }
-        for (hidden.items, 0..) |h, hi| {
-            const call = try p.aggCall(hidden_nodes.items[hi], synth, h.alias, true);
-            try aggs.append(p.arena, call);
-            const src = aggSource(call, synth);
-            try calls.append(p.arena, call);
-            try sources_meta.append(p.arena, src);
-            try raw_types.append(p.arena, scan.GroupColType.ofAgg(call, src));
+        for (hidden.items) |_| {
+            sources[call_i] = aggSource(aggs.items[call_i], row);
+            raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
+            call_i += 1;
+            raw_i += 1;
         }
-        const any_derived = for (select_cols) |sc| {
-            if (sc.role == .derived) break true;
-        } else false;
-        const result_order: ast.ResultOrder = .{ .hidden = hidden.items, .post = any_derived };
-        _ = result_program.PostPlan.init(p.arena, select_cols, result_order, raw_types.items, calls.items, sources_meta.items) catch |err| switch (err) {
+        const bound_outputs = try p.boundOutputs(select_cols, hidden.items, keys);
+        var result_order: ast.ResultOrder = .{
+            .hidden = hidden.items,
+            .post = for (select_cols) |sc| {
+                if (sc.role == .derived) break true;
+            } else false,
+            .having = try p.bindHaving(sel, select_cols),
+            .keys = try p.bindOrder(sel, select_cols),
+        };
+        if (sel.limit) |lim| {
+            const lim_n = p.integer(lim.*.u.limit.count orelse return p.no(.clause)) orelse return p.no(.clause);
+            if (lim_n < 0) return p.no(.clause);
+            result_order.limit = @intCast(lim_n);
+        }
+        _ = result_program.PostPlan.init(p.arena, select_cols, result_order, raw_types[0..raw_i], aggs.items, sources) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TypeMismatch, error.HavingTypeMismatch => return error.TypeMismatch,
             error.DecimalScaleTooLarge, error.AvgDecimalScaleTooLarge => return p.no(.decimal_width),
             else => return p.no(.select_item),
         };
-        for (select_cols, 0..) |sc, i| if (sc.role == .derived) {
-            out[i].type = try p.derivedType(out[i].expr, out, aggs.items, hidden.items.len, n);
+        var order_total = grouped.len != 0 and result_order.keys.len != 0;
+        if (order_total) {
+            var seen = try p.arena.alloc(bool, grouped.len);
+            @memset(seen, false);
+            for (grouped, 0..) |g, gi| {
+                const gname = rels[plan.relIndex(g.rel)].names[g.pos];
+                for (result_order.keys) |k| if (k.column < select_cols.len) {
+                    const sc = select_cols[k.column];
+                    const name = sc.alias orelse sc.expr;
+                    if (std.ascii.eqlIgnoreCase(name, gname) or std.ascii.eqlIgnoreCase(sc.expr, gname)) seen[gi] = true;
+                };
+            }
+            for (seen) |s| if (!s) {
+                order_total = false;
+            };
+        }
+        return .{
+            .relations = rels,
+            .fact = rels[0].id,
+            .joins = joins,
+            .row = row,
+            .keys = keys,
+            .aggregate = .{
+                .calls = aggs.items,
+                .keys = if (keys.len == 0) null else keys,
+                .outputs = bound_outputs,
+                .filter = null,
+            },
+            .agg_sources = sources,
+            .select = select_cols,
+            .result_order = result_order,
+            .order_total = order_total,
         };
-        p.select_agg_n = call_i;
-        return out;
+    }
+
+    fn boundOutputs(p: *Planner, select_cols: []const ast.SelectColumn, hidden: []const ast.SelectColumn, keys: []const ast.Expr) PlanError![]const scan.scan_types.BoundOutputColumn {
+        var slots: usize = 0;
+        for (select_cols) |sc| slots += @intFromBool(sc.role != .derived);
+        for (hidden) |sc| slots += @intFromBool(sc.role != .derived);
+        const bound = try p.arena.alloc(scan.scan_types.BoundOutputColumn, slots);
+        var next_agg: usize = 0;
+        var at: usize = 0;
+        for (0..select_cols.len + hidden.len) |i| {
+            const spec = if (i < select_cols.len) select_cols[i] else hidden[i - select_cols.len];
+            if (spec.role == .derived) continue;
+            const source: scan.scan_types.ColSource = if (spec.role == .agg) blk: {
+                next_agg += 1;
+                break :blk .{ .agg = next_agg - 1 };
+            } else blk: {
+                const e = spec.bound_expr orelse return p.no(.group_by);
+                for (keys, 0..) |k, ki| if (k.eql(e)) break :blk .{ .key = ki };
+                return p.no(.group_by);
+            };
+            bound[at] = .{ .source = source, .name = if (i >= select_cols.len) "" else spec.alias orelse spec.expr };
+            at += 1;
+        }
+        return bound;
     }
 
     fn synthMeta(p: *Planner, rels: []plan.Relation) PlanError!*const schema.FileMetaData {
@@ -1057,61 +1085,20 @@ const Planner = struct {
         return out;
     }
 
-    fn derivedType(
-        p: *Planner,
-        expr: ast.PostExpr,
-        out: []const plan.Output,
-        aggs: []const agg.AggCall,
-        hidden_n: usize,
-        n_select: usize,
-    ) PlanError!plan.Type {
-        return switch (expr) {
-            .number => |t| if (std.mem.indexOfAny(u8, t, ".eE") != null) .double else .{ .int = .i32 },
-            .col => |c_ol| blk: {
-                if (c_ol.column < n_select) break :blk out[c_ol.column].type;
-                const hi = c_ol.column - n_select;
-                const call = aggs[p.select_agg_n + hi];
-                if (c_ol.mean) break :blk if (call.result == .avg_dec) .{ .decimal = agg.resultDec(call) } else .double;
-                break :blk aggOutType(call, null);
-            },
-            .neg => |x| try p.derivedType(x.*, out, aggs, hidden_n, n_select),
-            .binary => |b| blk: {
-                const l = try p.derivedType(b.left.*, out, aggs, hidden_n, n_select);
-                const r = try p.derivedType(b.right.*, out, aggs, hidden_n, n_select);
-                if (b.op == .div or l == .double or r == .double) break :blk .double;
-                if (l == .decimal or r == .decimal) {
-                    const ld = asDec(l);
-                    const rd = asDec(r);
-                    break :blk .{ .decimal = if (b.op == .mul) ld.mul(rd) catch return p.no(.decimal_width) else ast.Dec.addSub(ld, rd) };
-                }
-                break :blk l;
-            },
-            else => p.no(.select_item),
-        };
-    }
-
-    fn bindHaving(p: *Planner, sel: anytype, outs: []const plan.Output, aggs: []const agg.AggCall) PlanError!?*const ast.Having {
-        _ = aggs;
+    fn bindHaving(p: *Planner, sel: anytype, select_cols: []const ast.SelectColumn) PlanError!?*const ast.Having {
         const node = sel.having orelse return null;
         const tree = try p.arena.create(ast.Having);
-        tree.* = try p.havingNode(node, outs);
-        const columns = try p.arena.alloc(ast.Comparand, outs.len);
-        for (columns, outs) |*c_mp, o| c_mp.* = switch (o.type) {
-            .text => .string,
-            .double => .double,
-            else => .exact,
-        };
-        result_program.checkHaving(tree.*, columns) catch return error.TypeMismatch;
+        tree.* = try p.havingNode(node, select_cols);
         return tree;
     }
 
-    fn havingNode(p: *Planner, node: *const c.LpNode, outs: []const plan.Output) PlanError!ast.Having {
+    fn havingNode(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!ast.Having {
         if (node.kind != c.LP_EXPR_BINARY_OP) return p.no(.clause);
         const op = node.u.binary.op;
         if (op == c.LP_OP_AND or op == c.LP_OP_OR) {
             const terms = try p.arena.alloc(ast.Having, 2);
-            terms[0] = try p.havingNode(node.u.binary.left orelse return p.no(.clause), outs);
-            terms[1] = try p.havingNode(node.u.binary.right orelse return p.no(.clause), outs);
+            terms[0] = try p.havingNode(node.u.binary.left orelse return p.no(.clause), select_cols);
+            terms[1] = try p.havingNode(node.u.binary.right orelse return p.no(.clause), select_cols);
             return if (op == c.LP_OP_AND) .{ .all = terms } else .{ .any = terms };
         }
         const cmp: ast.CmpOp = switch (op) {
@@ -1125,48 +1112,49 @@ const Planner = struct {
         };
         const left = node.u.binary.left orelse return p.no(.clause);
         const right = node.u.binary.right orelse return p.no(.clause);
-        const col = try p.havingTerm(left, outs);
+        const col = try p.havingTerm(left, select_cols);
         const lit = havingLit(right) orelse return p.no(.clause);
         const in = try p.arena.create(ast.Having.Common);
         in.* = .{};
         return .{ .cmp = .{ .column = col, .op = cmp, .literal = lit, .in = in } };
     }
 
-    fn havingTerm(p: *Planner, node: *const c.LpNode, outs: []const plan.Output) PlanError!usize {
+    fn havingTerm(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!usize {
         if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null) {
             const name = std.mem.span(node.u.column_ref.column);
-            for (outs, 0..) |o, i| if (std.ascii.eqlIgnoreCase(o.name, name)) return i;
+            for (select_cols, 0..) |sc, i| if (std.ascii.eqlIgnoreCase(sc.alias orelse sc.expr, name)) return i;
         }
         if (sql_parser.isAggregateCall(node)) {
-            const name = std.mem.span(node.u.function.name orelse return p.no(.clause));
-            for (outs, 0..) |o, i| if (o.expr == .col and o.expr.col.column == i and o.type != .text) {
-                _ = name;
-                if (node.u.function.args.count == 1) return i;
+            const fname = std.mem.span(node.u.function.name orelse return p.no(.clause));
+            for (select_cols, 0..) |sc, i| if (sc.role == .agg) {
+                if (std.ascii.eqlIgnoreCase(sc.expr, fname) or node.u.function.args.count == 1) return i;
             };
         }
         return p.no(.clause);
     }
 
-    fn bindOrder(p: *Planner, sel: anytype, outs: []const plan.Output) PlanError![]const plan.OrderKey {
+    fn bindOrder(p: *Planner, sel: anytype, select_cols: []const ast.SelectColumn) PlanError![]const ast.OrderKey {
         const n: usize = @intCast(sel.order_by.count);
         if (n == 0) return &.{};
-        const keys = try p.arena.alloc(plan.OrderKey, n);
+        const keys = try p.arena.alloc(ast.OrderKey, n);
         for (keys, 0..) |*k, i| {
             const term = nodeOf(sel.order_by.items[i]) orelse return p.no(.order_key);
             if (term.kind != c.LP_ORDER_TERM) return p.no(.order_key);
             const expr = term.u.order_term.expr orelse return p.no(.order_key);
             k.* = .{
-                .output = try p.orderOutput(expr, outs),
-                .desc = term.u.order_term.direction == c.LP_SORT_DESC,
+                .column = try p.orderOutput(expr, select_cols),
+                .descending = term.u.order_term.direction == c.LP_SORT_DESC,
             };
         }
         return keys;
     }
 
-    fn orderOutput(p: *Planner, node: *const c.LpNode, outs: []const plan.Output) PlanError!u32 {
+    fn orderOutput(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!usize {
         if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null) {
             const name = std.mem.span(node.u.column_ref.column);
-            for (outs, 0..) |o, i| if (std.ascii.eqlIgnoreCase(o.name, name)) return @intCast(i);
+            for (select_cols, 0..) |sc, i| {
+                if (std.ascii.eqlIgnoreCase(sc.alias orelse sc.expr, name) or std.ascii.eqlIgnoreCase(sc.expr, name)) return i;
+            }
             return p.no(.order_key);
         }
         return p.no(.order_key);
@@ -1204,19 +1192,15 @@ fn typeOfBound(expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!plan.
             .f64 => .double,
             else => error.TypeMismatch,
         },
-        .binop => if (expr.decSpec()) |d| .{ .decimal = d } else switch (expr.typeOf()) {
-            .i64 => .{ .int = .i64 },
+        .binop, .call, .case_ => switch (expr.typeOf()) {
+            .dec => .{ .decimal = expr.decSpec() orelse return error.TypeMismatch },
             .f64 => .double,
             .str => .text,
-            .dec => error.TypeMismatch,
+            .i64 => .{ .int = switch (expr) {
+                .call => |call| call.int orelse .i64,
+                else => .i64,
+            } },
         },
-        .call => if (expr.decSpec()) |d| .{ .decimal = d } else switch (expr.typeOf()) {
-            .i64 => .{ .int = if (expr.call.func == .cast_i32) .i32 else .i64 },
-            .f64 => .double,
-            .str => .text,
-            .dec => error.TypeMismatch,
-        },
-        else => error.TypeMismatch,
     };
 }
 
@@ -1351,15 +1335,6 @@ fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
     };
 }
 
-fn aggOutType(call: agg.AggCall, synth: ?*const schema.FileMetaData) plan.Type {
-    return switch (call.result) {
-        .dec, .avg_dec => .{ .decimal = agg.resultDec(call) },
-        .f64, .avg_f64 => .double,
-        .bytes => .text,
-        .i64 => .{ .int = scan.GroupColType.intType(call, if (synth) |s| aggSource(call, s) else null) orelse .i64 },
-    };
-}
-
 fn aggSource(call: agg.AggCall, synth: *const schema.FileMetaData) ?schema.SchemaElement {
     const arg = call.arg orelse return null;
     if (arg != .col_ref) return null;
@@ -1372,14 +1347,6 @@ fn groupType(t: plan.Type) scan.GroupColType {
         .decimal => |d| .{ .lane = .dec, .dec = d, .nullable = true },
         .text => .{ .lane = .string, .nullable = true },
         .double => .{ .lane = .f64, .nullable = true },
-    };
-}
-
-fn asDec(t: plan.Type) ast.Dec {
-    return switch (t) {
-        .decimal => |d| d,
-        .int => |i| ast.Dec.ofInt(i.digits()),
-        else => .{ .precision = 1, .scale = 0 },
     };
 }
 

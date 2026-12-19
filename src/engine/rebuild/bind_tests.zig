@@ -225,6 +225,7 @@ test "rebuild bind: the other six print their plans" {
         var counts: bind.Counts = .{};
         const p = try bindFamily(arena.allocator(), q.sql, &stand, &counts);
         try testing.expectEqual(@as(usize, 1), counts.parses);
+        try testing.expectEqual(stand.n_opens, stand.n_footers);
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
         try printPlan(&p, &buf.writer, stand.sources(), arena.allocator());
@@ -538,4 +539,98 @@ fn printHaving(w: *std.Io.Writer, h: ast.Having) !void {
         },
         else => try w.writeAll("having"),
     }
+}
+
+const fixture_dir = "/home/usercode/zpq-out/070-rb-plan/int_widens";
+
+test "rebuild bind: int_widens fixture widens INTEGER beside BIGINT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const resolved = try resolveTo(arena.allocator(), family[5].sql, fixture_dir);
+    const p = try bind.bindPlan(arena.allocator(), resolved, stand.sources(), &why, &counts);
+    try testing.expectEqual(@as(usize, 1), counts.parses);
+    try testing.expectEqual(@as(usize, 3), stand.n_opens);
+    try testing.expectEqual(@as(usize, 3), stand.n_footers);
+    try testing.expect(p.relations[0].types[1] == .int and p.relations[0].types[1].int == .i64);
+    try testing.expect(p.relations[0].arms[0].values[1] == .leaf);
+    try testing.expect(p.relations[0].arms[1].values[1] == .cast);
+}
+
+fn resolveTo(a: std.mem.Allocator, sql: []const u8, dir: []const u8) ![]const u8 {
+    var out = sql;
+    inline for (.{ "store_sales", "web_sales", "date_dim" }) |name| {
+        const from = "'" ++ name ++ ".parquet'";
+        const to = try std.fmt.allocPrint(a, "'{s}/{s}.parquet'", .{ dir, name });
+        out = try std.mem.replaceOwned(u8, a, out, from, to);
+    }
+    return out;
+}
+
+test "rebuild bind: a wrong column and a wrong type keep today's error names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const bad_col = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_no_such AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk");
+    try testing.expectError(error.UnknownColumn, bind.bindPlan(arena.allocator(), bad_col, stand.sources(), &why, &counts));
+    const bad_ty = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'store.parquet' st ON s.d = st.s_store_id");
+    try testing.expectError(error.UnsupportedColumnType, bind.bindPlan(arena.allocator(), bad_ty, stand.sources(), &why, &counts));
+}
+
+test "rebuild bind: returns_netted keeps sale and ret on their arms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    const p = try bindFamily(arena.allocator(), returns_netted, &stand, &counts);
+    try testing.expect(p.relations[0].arms[0].values[2] == .leaf);
+    try testing.expect(p.relations[0].arms[0].values[3] == .constant);
+    try testing.expect(p.relations[0].arms[1].values[2] == .constant);
+    try testing.expect(p.relations[0].arms[1].values[3] == .leaf);
+}
+
+test "rebuild bind: empty_arm still settles DECIMAL types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    const p = try bindFamily(arena.allocator(), family[1].sql, &stand, &counts);
+    try testing.expect(p.relations[0].types[1] == .decimal);
+    try testing.expectEqual(@as(u8, 7), p.relations[0].types[1].decimal.precision);
+    try testing.expectEqual(@as(u8, 2), p.relations[0].types[1].decimal.scale);
+    try testing.expect(p.relations[0].arms[1].filter != null);
+}
+
+test "rebuild bind: empty arm still widens INTEGER to BIGINT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_profit AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk AS d, ws_net_profit AS v FROM 'web_sales.parquet' WHERE ws_item_sk < 0) SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy";
+    const resolved = try resolveTo(arena.allocator(), sql, "/home/usercode/zpq-out/070-rb-plan/empty_widen");
+    const p = try bind.bindPlan(arena.allocator(), resolved, stand.sources(), &why, &counts);
+    try testing.expect(p.relations[0].types[1] == .int and p.relations[0].types[1].int == .i64);
+    try testing.expect(p.relations[0].arms[1].filter != null);
+}
+
+test "rebuild bind: returns_netted WHERE stays on date_dim" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    const p = try bindFamily(arena.allocator(), returns_netted, &stand, &counts);
+    try testing.expect(p.relations[1].arms[0].filter != null);
+    try testing.expect(p.relations[0].arms[0].filter == null);
+    try testing.expect(p.relations[2].arms[0].filter == null);
 }

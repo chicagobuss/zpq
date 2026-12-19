@@ -277,7 +277,8 @@ test "rebuild query: a build of several row groups keeps its row order across th
     try testing.expect(refused > 2 and refused < 40);
 }
 
-// The plan route. `shapes` is the seven-query family and three order cases over testdata/seven (fixtures.sql there):
+// The plan route. `shapes` is the seven-query family, three order cases and the review cases (dimensions with
+// duplicate and NULL keys over several row groups, an INTEGER arm beside a BIGINT one) over testdata/seven (fixtures.sql there):
 // each `want` is what the frozen db97b030 CLI printed, checked against DuckDB 2.0.1 when it was recorded.
 
 const Shape = struct { name: []const u8, sql: []const u8, want: []const u8 };
@@ -433,11 +434,66 @@ const shapes = [_]Shape{
         \\
         ,
     },
+    .{
+        .name = "dup_dims",
+        .sql = "SELECT p.p_name, t.t_tag, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s JOIN 'promo.parquet' p ON s.ss_sold_date_sk = p.p_sk JOIN 'tag.parquet' t ON s.ss_item_sk = t.t_sk GROUP BY p.p_name, t.t_tag",
+        .want =
+        \\{"p_name":"p5","t_tag":"t3","n":1344,"paid":334483.06}
+        \\{"p_name":"p0","t_tag":"t3","n":1348,"paid":331880.68}
+        \\{"p_name":"p2","t_tag":"t3","n":1347,"paid":336009.45}
+        \\{"p_name":"p5","t_tag":"t1","n":1329,"paid":331141.51}
+        \\{"p_name":"p0","t_tag":"t1","n":1342,"paid":331994.64}
+        \\{"p_name":"p2","t_tag":"t1","n":1353,"paid":336730.33}
+        \\{"p_name":"p0","t_tag":"t0","n":1336,"paid":334776.30}
+        \\{"p_name":"p4","t_tag":"t0","n":1358,"paid":342688.60}
+        \\{"p_name":"p0","t_tag":"t2","n":1343,"paid":337706.72}
+        \\{"p_name":"p4","t_tag":"t2","n":1356,"paid":339920.94}
+        \\{"p_name":"p2","t_tag":"t2","n":1363,"paid":338910.14}
+        \\{"p_name":"p2","t_tag":"t0","n":1353,"paid":334529.06}
+        \\{"p_name":"p4","t_tag":"t1","n":1362,"paid":337754.64}
+        \\{"p_name":"p6","t_tag":"t1","n":1358,"paid":338369.22}
+        \\{"p_name":"p4","t_tag":"t3","n":1348,"paid":334236.68}
+        \\{"p_name":"p6","t_tag":"t3","n":1357,"paid":341560.55}
+        \\{"p_name":"p6","t_tag":"t2","n":1356,"paid":335768.30}
+        \\{"p_name":"p1","t_tag":"t2","n":1343,"paid":332256.94}
+        \\{"p_name":"p6","t_tag":"t0","n":1356,"paid":338830.12}
+        \\{"p_name":"p1","t_tag":"t0","n":1350,"paid":337387.54}
+        \\{"p_name":"p1","t_tag":"t3","n":1355,"paid":338936.89}
+        \\{"p_name":"p1","t_tag":"t1","n":1351,"paid":338748.39}
+        \\{"p_name":"p3","t_tag":"t3","n":1352,"paid":338155.52}
+        \\{"p_name":"p3","t_tag":"t1","n":1339,"paid":333908.55}
+        \\{"p_name":"p3","t_tag":"t0","n":1350,"paid":338543.52}
+        \\{"p_name":"p5","t_tag":"t0","n":1346,"paid":332286.42}
+        \\{"p_name":"p3","t_tag":"t2","n":1350,"paid":337167.60}
+        \\{"p_name":"p5","t_tag":"t2","n":1352,"paid":336925.22}
+        \\
+        ,
+    },
+    .{
+        .name = "int_beside",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_quantity AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_quantity FROM 'web_sales.parquet') SELECT dd.d_moy, sum(s.v) AS total, max(s.v) AS hi, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy ORDER BY dd.d_moy",
+        .want =
+        \\{"d_moy":1,"total":14866,"hi":100,"n":274}
+        \\{"d_moy":2,"total":11583,"hi":97,"n":233}
+        \\{"d_moy":3,"total":11848,"hi":100,"n":233}
+        \\{"d_moy":4,"total":11443,"hi":96,"n":232}
+        \\{"d_moy":5,"total":11682,"hi":100,"n":230}
+        \\{"d_moy":6,"total":12573,"hi":100,"n":230}
+        \\{"d_moy":7,"total":10529,"hi":92,"n":231}
+        \\{"d_moy":8,"total":11971,"hi":100,"n":230}
+        \\{"d_moy":9,"total":11925,"hi":99,"n":226}
+        \\{"d_moy":10,"total":10722,"hi":100,"n":226}
+        \\{"d_moy":11,"total":11767,"hi":100,"n":231}
+        \\{"d_moy":12,"total":11572,"hi":97,"n":231}
+        \\
+        ,
+    },
 };
 
 fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     var resolved = sql;
-    inline for (.{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store" }) |name| {
+    const names = .{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store", "promo", "tag" };
+    inline for (names) |name| {
         const path = "'src/engine/rebuild/testdata/seven/" ++ name ++ ".parquet'";
         resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ ".parquet'", path);
     }
@@ -515,4 +571,43 @@ test "rebuild query: a fact smaller than its dimension declines where first-seen
         "SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy";
     try testing.expectError(error.RebuildDeclined, planText(filtered, 64 << 20, null, &why));
     try testing.expectEqual(@as(?Decline, .join_shape), why);
+}
+
+const many_groups = "SELECT dd.d_date_sk, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s " ++
+    "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_date_sk ORDER BY dd.d_date_sk";
+
+test "rebuild query: a thousand groups answer within the limit or refuse, at every limit around the finish" {
+    // The frozen CLI's 1,098 rows (DuckDB agrees), by their SHA-256.
+    const want = "dfb55aab4b683e37f06e09bbccf1cf37c940f2690142d562be36040faf370a9c";
+    var why: ?Decline = null;
+    var answered: usize = 0;
+    var limit: usize = 0;
+    // `planText` holds every run to peak <= limit: the answer's rows are drawn after the scan's memory is given back.
+    while (limit < 1_600_000) : (limit += 3_989) {
+        const text = planText(many_groups, limit, null, &why) catch |err| {
+            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+            continue;
+        };
+        defer testing.allocator.free(text);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
+        answered += 1;
+    }
+    try testing.expect(answered > 2 and answered < 400);
+}
+
+test "rebuild query: an arm's cast that could lose a value is declined, never skipped" {
+    var why: ?Decline = null;
+    inline for (.{ "CAST(ss_ext_sales_price AS DECIMAL(4,2))", "CAST(ss_quantity AS INTEGER)", "CAST(ss_quantity AS DECIMAL(7,2))" }) |cast| {
+        const sql = "WITH s AS (SELECT ss_sold_date_sk AS d, " ++ cast ++ " AS v FROM 'store_sales.parquet') " ++
+            "SELECT dd.d_moy, sum(s.v) AS total FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk " ++
+            "GROUP BY dd.d_moy ORDER BY dd.d_moy";
+        try testing.expectError(error.RebuildDeclined, planText(sql, 64 << 20, null, &why));
+    }
+    // A key cast narrower than its column is declined too: the key reader must not read the column as stored.
+    const key = "WITH s AS (SELECT CAST(ss_sold_date_sk AS INTEGER) AS d FROM 'store_sales.parquet') " ++
+        "SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk " ++
+        "GROUP BY dd.d_moy ORDER BY dd.d_moy";
+    try testing.expectError(error.RebuildDeclined, planText(key, 64 << 20, null, &why));
 }

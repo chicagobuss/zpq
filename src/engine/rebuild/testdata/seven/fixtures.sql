@@ -32,3 +32,10 @@ COPY (SELECT (1 + (i * 37) % 9)::BIGINT AS sr_store_sk, (1 + (i * 5501) % 1200):
         CASE WHEN i % 43 = 0 THEN NULL ELSE CAST((i * 1543) % 30000 / 100.0 AS DECIMAL(7,2)) END AS sr_return_amt
         FROM range(1, 2101) t(i))
   TO 'store_returns.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+-- Dimensions with duplicate and NULL keys: `promo` spans three row groups, `tag` is the smaller of the two.
+COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE 1 + i % 1500 END::BIGINT AS p_sk, 'p' || (i % 7) AS p_name
+        FROM range(1, 4501) t(i))
+  TO 'promo.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+COPY (SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE 1 + i % 30 END::BIGINT AS t_sk, 't' || (i % 4) AS t_tag
+        FROM range(1, 91) t(i))
+  TO 'tag.parquet' (FORMAT parquet);

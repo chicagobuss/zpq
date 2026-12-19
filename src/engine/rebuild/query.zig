@@ -679,7 +679,10 @@ const Run = struct {
         var files: sources.Sources = .{ .arena = footers.allocator() };
         defer files.deinit();
         var counts: binder.Counts = .{};
-        const p = try binder.bindPlan(a, sql, files.interface(), r.decline, &counts);
+        const p = binder.bindPlan(a, sql, files.interface(), r.decline, &counts) catch |err| switch (err) {
+            error.NotOneLocalFile => return r.no(.from),
+            else => return err,
+        };
         r.stats.parses = counts.parses;
         // Binding pushes every WHERE into an arm; nothing here evaluates one over joined rows.
         if (p.aggregate.filter != null) return r.no(.where_scope);

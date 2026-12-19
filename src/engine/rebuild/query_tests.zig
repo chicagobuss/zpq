@@ -630,3 +630,42 @@ test "rebuild query: an arm's cast that could lose a value is declined, never sk
         "GROUP BY dd.d_moy ORDER BY dd.d_moy";
     try testing.expectError(error.RebuildDeclined, planText(key, 64 << 20, null, &why));
 }
+
+test "rebuild query: bytes that are not strings, and a table of several files, are declined by name" {
+    const many = "'src/engine/rebuild/testdata/types_many.parquet' a";
+    const join = " from " ++ many ++ " join 'src/engine/rebuild/testdata/types_once.parquet' b on a.k = b.k";
+    // The joined row types every byte column a string, so the answer would print these as text. Frozen CLI:
+    //   {"lo":"00000000-0000-0000-0000-000000000001","hi":"00000000-0000-0000-0000-000000000019","n":40,"m":39}
+    try expectDeclined(.column_type, "select min(a.id_) as lo, max(b.id_) as hi, count(a.id_) as n, count(b.id_) as m" ++
+        join);
+    //   {"g":null,"n":21,"lo":0,"hi":58}
+    //   {"g":"00000000-0000-0000-0000-000000000001","n":3,"lo":1,"hi":41} ...
+    try expectDeclined(.column_type, "select b.id_ as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ join ++
+        " group by b.id_ order by lo");
+    // A BLOB. Frozen CLI: {"lo":{"base64":"/wAw"},"hi":{"base64":"/wA2"},"n":40,"m":39}
+    try expectDeclined(.column_type, "select min(a.bl) as lo, max(b.bl) as hi, count(a.bl) as n, count(b.bl) as m" ++
+        join);
+    //   {"g":null,"n":21,"lo":0,"hi":58}
+    //   {"g":{"base64":"/wAx"},"n":6,"lo":1,"hi":48} ...
+    try expectDeclined(.column_type, "select b.bl as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ join ++
+        " group by b.bl order by lo");
+    // An INTERVAL. Frozen CLI, for each of the three: zpq query: this join can show the INTERVAL column iv, count it
+    // and test it for NULL, but not compare, sort, group or compute with it, nor hand it to an outer query
+    try expectDeclined(.column_type, "select max(b.iv) as v" ++ join);
+    try expectDeclined(.column_type, "select a.k, count(*) as n" ++ join ++
+        " group by a.k having max(b.iv) is not null");
+    try expectDeclined(.column_type, "select arg_max(a.id, b.iv) as z" ++ join);
+    // FLOAT16. Frozen CLI: {"s":50,"hi":9.5}
+    const halves = "'ci/fixtures/parquet/float16_rows.parquet'";
+    try expectDeclined(.column_type, "select sum(a.h) as s, max(b.h) as hi from " ++ halves ++ " a join " ++ halves ++
+        " b on a.id = b.id");
+    // A `*` lists files, as shipping reads a table (`frontend.expandGlob`); a relation here is one file. Frozen CLI
+    // over the one file this pattern names: {"n":208}
+    try expectDeclined(.from, "select count(*) as n from 'src/engine/rebuild/testdata/bi*.parquet' a" ++
+        " join 'src/engine/rebuild/testdata/build.parquet' b on a.k = b.k");
+    // The other columns of the same files still answer.
+    var why: ?Decline = null;
+    const text = try planText("select count(*) as n, max(a.id) as hi" ++ join, 64 << 20, null, &why);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("{\"n\":60,\"hi\":59}\n", text);
+}

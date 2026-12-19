@@ -28,6 +28,10 @@ pub const Sources = struct {
 
     /// The identity `path` names now. A second spelling of a file already held opens nothing.
     pub fn identity(s: *Sources, path: []const u8) !Id {
+        // As `frontend.expandGlob` reads a table: a `*` lists files and `s3://` is not this disk. A relation here is
+        // one local file, so the query declines such a table before anything is opened.
+        const listed = std.mem.indexOfScalar(u8, path, '*') != null;
+        if (listed or std.mem.startsWith(u8, path, "s3://")) return error.NotOneLocalFile;
         if (s.paths.get(path)) |id| return id;
         const stamp = try local_fs.pathStamp(path);
         for (s.list.items, 0..) |f, i| if (std.meta.eql(f.mapped.stamp, stamp)) {

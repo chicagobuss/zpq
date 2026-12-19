@@ -212,7 +212,9 @@ test "rebuild query: a build of several row groups keeps its row order across th
         "on s.k = b.k group by b.bucket";
     const stats = try expectText(want, sql);
     try testing.expectEqual(@as(u64, 213200), stats.pairs);
-    // Every limit: a refusal or the same answer, with nothing left drawn and the ledger never overdrawn.
+    // Every limit: a refusal or the same answer, with nothing left drawn and the ledger never overdrawn. Some of these
+    // limits refuse the join's index itself, and that too is only ever the CLI's "zpq query: the query needs more
+    // memory than --max-memory allows": never the build's own error name.
     var why: ?Decline = null;
     var limit: usize = 0;
     var refused: usize = 0;
@@ -221,7 +223,7 @@ test "rebuild query: a build of several row groups keeps its row order across th
             defer testing.allocator.free(text);
             try testing.expectEqualStrings(want, text);
         } else |err| {
-            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+            try testing.expectEqual(error.ExceededMemoryBudget, err);
             refused += 1;
         }
         try testing.expectEqual(@as(?Decline, null), why);
@@ -523,7 +525,7 @@ test "rebuild query: every shape at 402 limits is the same rows or a refusal, on
                 try testing.expectEqualStrings(shape.want, text);
             } else |err| {
                 errdefer std.debug.print("limit {d}: {s}, {any}\n", .{ step * sweep, @errorName(err), why });
-                try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+                try testing.expectEqual(error.ExceededMemoryBudget, err);
                 refused += 1;
             }
             try testing.expectEqual(@as(?Decline, null), why);
@@ -562,7 +564,7 @@ test "rebuild query: a thousand groups answer within the limit or refuse, at eve
         while (limit < 401 * step) : (limit += step) {
             const text = planTextWith(many_groups, limit, null, &why, .{ .threads = threads }) catch |err| {
                 errdefer std.debug.print("threads {d} limit {d}: {s}, {any}\n", .{ threads, limit, @errorName(err), why });
-                try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+                try testing.expectEqual(error.ExceededMemoryBudget, err);
                 continue;
             };
             defer testing.allocator.free(text);

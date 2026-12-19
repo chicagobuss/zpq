@@ -1188,6 +1188,9 @@ pub fn runPlanWith(
             decline.* = null;
             return error.ExceededMemoryBudget;
         }
+        // As the shipping join's `failure()` (`sql_join_run.zig`): a build that doesn't fit is no table of the
+        // query's to name, so a join index the ledger refused is the query's refusal like any other.
+        if (err == error.JoinBuildExceedsBudget) return error.ExceededMemoryBudget;
         return err;
     };
     return .{ .keep = keep, .answer = answer, .stats = r.stats };

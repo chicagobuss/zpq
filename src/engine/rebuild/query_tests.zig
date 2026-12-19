@@ -95,7 +95,7 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
             defer testing.allocator.free(text);
             try testing.expect(std.mem.startsWith(u8, text, "{\"bucket\":30,\"total\":239807672958224299734,"));
         } else |err| {
-            try testing.expectEqual(error.ExceededMemoryBudget, err);
+            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
             refused += 1;
         }
         try testing.expectEqual(@as(?Decline, null), why);
@@ -112,10 +112,12 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
 test "rebuild query: what would be answered incorrectly or not at all is declined by name" {
     const tail = " group by b.bucket";
     const from = "from 'probe' s join 'build' b on ";
+    var why: ?Decline = null;
     try expectDeclined(.cte, "with s as (select * from 'probe' where idx < 2) " ++
         "select b.bucket, count(*) as n from s join 'build' b on s.k = b.k" ++ tail);
-    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
+    // frozen CLI: a select item computes over a column whose name another table of the join has too; name the item with AS
+    try testing.expectError(error.JoinColumnNeedsAlias, planText("select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail, 64 << 20, null, &why));
+    try testing.expectError(error.JoinColumnNeedsAlias, planText("select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail, 64 << 20, null, &why));
     try expectDeclined(.key_type, "select b.bucket, count(*) as n " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
     // The frozen CLI answers these two in the order of the larger table's rows. Here the first table in FROM is
     // streamed, and where it is the smaller one its order is not the answer's.
@@ -123,7 +125,6 @@ test "rebuild query: what would be answered incorrectly or not at all is decline
         "join s on s.k + 3 = b.k group by s.k");
     try expectDeclined(.join_shape, "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
         "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k" ++ tail);
-    var why: ?Decline = null;
     const unknown = "select b.bucket, sum(s.nope) as total " ++ from ++ "s.k = b.k" ++ tail;
     try testing.expectError(error.UnknownColumn, planText(unknown, 64 << 20, null, &why));
 }

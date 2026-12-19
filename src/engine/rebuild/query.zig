@@ -525,6 +525,34 @@ const Run = struct {
         if (rows < most) return r.no(.join_shape);
     }
 
+    /// Whether a non-NULL build key appears twice. NULL keys do not collide.
+    fn buildKeysRepeat(r: *Run, join: plan_mod.Join, built: *const Batch) !bool {
+        if (bound_key.storedBits(join.build.sql) == null) return r.no(.key_type);
+        switch (Width.of(join.build.sql)) {
+            inline else => |bw| {
+                const T = if (bw == .i32) i32 else i64;
+                var reader = bound_key.Reader(T).open(join.build) catch return r.no(.key_type);
+                var scratch: bound_key.Reader(T).Scratch = .{ .gpa = r.charged.allocator() };
+                defer scratch.deinit();
+                const keys = reader.next(&scratch, .{ .producer = join.build.producer, .rows = .{ .batch = built } }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.IntegerOverflowAdd, error.IntegerOverflowSub => return err,
+                    else => return error.BadColumn,
+                };
+                const col = @field(keys.key, @tagName(bw));
+                var seen: std.AutoHashMapUnmanaged(T, void) = .empty;
+                defer seen.deinit(r.charged.allocator());
+                for (0..built.num_rows) |i| {
+                    if (col.def_levels) |dl| if (dl[i] < col.max_def) continue;
+                    const v: T = if (col.codes) |codes| col.dict[codes[i]] else col.values[i];
+                    const gop = try seen.getOrPut(r.charged.allocator(), v);
+                    if (gop.found_existing) return true;
+                }
+                return false;
+            },
+        }
+    }
+
     fn openOp(r: *Run, op: *Op, join: plan_mod.Join, built: *const Batch) !void {
         if (bound_key.storedBits(join.probe.sql) == null or bound_key.storedBits(join.build.sql) == null)
             return r.no(.key_type);
@@ -764,6 +792,11 @@ const Run = struct {
             if (std.mem.indexOfScalar(usize, dims[0..k], dim.*) != null) return r.no(.join_shape);
             try r.buildDim(build_arena.allocator(), &rels[dim.*]);
         }
+        // Shipping re-binds with the build as probe when that build repeats a key. The second bind is what
+        // raises JoinColumnNeedsAlias for an unaliased item the first bind still named.
+        if (p.reroot_needs_alias) for (joins) |j| {
+            if (try r.buildKeysRepeat(j, &rels[@backingInt(j.build.producer)].built)) return error.JoinColumnNeedsAlias;
+        };
         // The shipping order of builds (`sql_join_run.zig`, where each step takes the joinable table with the fewest
         // filtered rows, the earlier ON on a tie): a fact row's matches nest in that order, which first-seen groups
         // show when dimension keys repeat. Every dimension here joins the fact, so all are joinable from the start.

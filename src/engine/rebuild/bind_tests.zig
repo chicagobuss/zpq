@@ -783,6 +783,38 @@ test "rebuild bind: a bare DECIMAL leaf widens to the settled arm type" {
     try testing.expect(p.relations[0].arms[1].values[1] == .cast);
 }
 
+fn expectPlanDecline(want: bind.Decline, sql: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const resolved = try resolveSql(arena.allocator(), sql);
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), resolved, files.interface(), &why, &counts));
+    try testing.expectEqual(@as(?bind.Decline, want), why);
+}
+
+// Old bind() declined these by name; bindPlan still does.
+test "rebuild bind: bindPlan declines the old slice's named cases" {
+    const head = "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    try expectPlanDecline(.not_one_select, "select from");
+    try expectPlanDecline(.from, "SELECT dd.d_moy, count(*) FROM 'date_dim.parquet' dd GROUP BY dd.d_moy");
+    try expectPlanDecline(.join_kind, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s LEFT JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.join_kind, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd USING (d_date_sk) GROUP BY dd.d_moy");
+    try expectPlanDecline(.join_condition, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk < dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.join_condition, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = s.ss_item_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk * 2 = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON 1 - s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk + 1 + 1 = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.relation, "SELECT dd.d_moy, count(*) FROM store_sales s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet'), S AS (SELECT * FROM 'date_dim.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet' UNION SELECT * FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.group_by, "SELECT dd.d_year, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectPlanDecline(.column, head ++ "GROUP BY z.d_moy");
+}
+
 test "rebuild bind: returns_netted WHERE stays on date_dim" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

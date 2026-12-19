@@ -9,6 +9,7 @@
 //! This step is schema-independent: names only. `query.zig` opens the files and gives each name its type once.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("liteparser_c");
 const sql_parser = @import("../../core/expr/sql_parser.zig");
 const sql_lower = @import("../../core/expr/sql_lower.zig");
@@ -25,6 +26,7 @@ const schema = @import("../../core/schema.zig");
 const decimal_mod = @import("../../core/parquet/decimal.zig");
 const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
+const hash_join = @import("../../core/join/hash_join.zig");
 
 /// Why a query is not this slice's. The caller reports it; the query is not run another way.
 pub const Decline = enum {
@@ -102,7 +104,7 @@ pub const Query = struct {
 };
 
 pub const Error = error{ RebuildDeclined, OutOfMemory };
-pub const PlanError = Error || error{ UnknownColumn, UnsupportedColumnType, TypeMismatch };
+pub const PlanError = Error || error{ UnknownColumn, UnsupportedColumnType, TypeMismatch, JoinKeyType, JoinKeyTypeMismatch };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -311,7 +313,7 @@ pub fn bindPlan(
     counts: *Counts,
 ) PlanError!plan.Plan {
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    defer c.arena_destroy(lp);
+    defer releaseParser(lp);
     var p: Planner = .{
         .arena = arena,
         .lower = .{ .arena = arena, .lp_arena = lp },
@@ -669,7 +671,8 @@ const Planner = struct {
         if (a.rel == b.rel) return p.no(.join_condition);
         const fact = rels[0].id;
         const probe, const dim = if (a.rel == fact) .{ a, b } else if (b.rel == fact) .{ b, a } else return p.no(.join_shape);
-        if (probe.ty != .int or dim.ty != .int) return error.UnsupportedColumnType;
+        try p.checkJoinKeys(rels, probe, dim);
+        if (probe.ty != .int or dim.ty != .int) return p.no(.key_type);
         // A dimension build is selective: the worked example marks both returns_netted joins so, store unfiltered.
         const selective = dim.rel != fact;
         try list.append(p.arena, .{
@@ -677,6 +680,26 @@ const Planner = struct {
             .build = .{ .producer = plan.bindingId(dim.rel), .col_idx = dim.pos, .sql = dim.ty.int, .op = .column },
             .selective = selective,
         });
+    }
+
+    /// Shipping's join-key rule (`sql_join_run.validateEdges`): `resolvePair`, then `isKeyable`.
+    fn checkJoinKeys(p: *Planner, rels: []plan.Relation, probe: KeyAt, dim: KeyAt) PlanError!void {
+        const l_elem = try p.keyElem(rels, probe);
+        const r_elem = try p.keyElem(rels, dim);
+        _ = hash_join.KeySpec.resolvePair(l_elem, r_elem) catch {
+            if (!hash_join.KeySpec.isKeyable(l_elem)) return error.JoinKeyType;
+            if (!hash_join.KeySpec.isKeyable(r_elem)) return error.JoinKeyType;
+            return error.JoinKeyTypeMismatch;
+        };
+    }
+
+    fn keyElem(p: *Planner, rels: []plan.Relation, at: KeyAt) PlanError!schema.SchemaElement {
+        const rel = rels[plan.relIndex(at.rel)];
+        const arm = rel.arms[0];
+        return switch (arm.values[at.pos]) {
+            .leaf => |leaf| metadata.leafSchemaElement(p.sources.meta(arm.source), leaf) orelse error.UnknownColumn,
+            .cast, .constant => elemOf(rel.names[at.pos], rel.types[at.pos]),
+        };
     }
 
     const KeyAt = struct { rel: plan.Rel, pos: u32, ty: plan.Type };
@@ -1073,7 +1096,7 @@ const Planner = struct {
             } },
             c.LP_EXPR_FUNCTION => blk: {
                 if (!sql_parser.isAggregateCall(node)) return p.no(.select_item);
-                const name = std.mem.span(node.u.function.name orelse return p.no(.select_item));
+                const name = try p.text(node.u.function.name orelse return p.no(.select_item));
                 const mean = std.ascii.eqlIgnoreCase(name, "avg");
                 const at = hidden.items.len;
                 try hidden.append(p.arena, .{ .expr = name, .role = .agg });
@@ -1113,7 +1136,7 @@ const Planner = struct {
         const left = node.u.binary.left orelse return p.no(.clause);
         const right = node.u.binary.right orelse return p.no(.clause);
         const col = try p.havingTerm(left, select_cols);
-        const lit = havingLit(right) orelse return p.no(.clause);
+        const lit = try p.havingLit(right) orelse return p.no(.clause);
         const in = try p.arena.create(ast.Having.Common);
         in.* = .{};
         return .{ .cmp = .{ .column = col, .op = cmp, .literal = lit, .in = in } };
@@ -1147,6 +1170,12 @@ const Planner = struct {
             };
         }
         return keys;
+    }
+
+    fn havingLit(p: *Planner, node: *const c.LpNode) PlanError!?ast.HavingLiteral {
+        if (node.kind == c.LP_EXPR_LITERAL_INT or node.kind == c.LP_EXPR_LITERAL_FLOAT)
+            return .{ .number = try p.text(node.u.literal.value) };
+        return null;
     }
 
     fn orderOutput(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!usize {
@@ -1350,10 +1379,34 @@ fn groupType(t: plan.Type) scan.GroupColType {
     };
 }
 
-fn havingLit(node: *const c.LpNode) ?ast.HavingLiteral {
-    if (node.kind == c.LP_EXPR_LITERAL_INT or node.kind == c.LP_EXPR_LITERAL_FLOAT)
-        return .{ .number = std.mem.span(node.u.literal.value) };
-    return null;
+fn releaseParser(lp: *c.arena_t) void {
+    if (builtin.is_test) poisonParser(lp);
+    c.arena_destroy(lp);
+}
+
+/// liteparser's arena is opaque; the layout is arena.c's, used only to overwrite parser bytes in tests.
+const ParserBlock = extern struct {
+    next: ?*ParserBlock,
+    used: usize,
+    capacity: usize,
+};
+const ParserArena = extern struct {
+    head: ?*ParserBlock,
+    current: ?*ParserBlock,
+    default_cap: usize,
+    limit: usize,
+    charged: usize,
+    exceeded: c_int,
+};
+
+fn poisonParser(lp: *c.arena_t) void {
+    const arena: *ParserArena = @ptrCast(@alignCast(lp));
+    var block = arena.head;
+    while (block) |b| {
+        const data: [*]u8 = @ptrCast(b);
+        @memset(data[@sizeOf(ParserBlock)..][0..b.used], 0xA5);
+        block = b.next;
+    }
 }
 
 const testing = std.testing;

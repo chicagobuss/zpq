@@ -4,7 +4,13 @@
 const std = @import("std");
 const query = @import("query.zig");
 const core_memory = @import("../../core/memory.zig");
+const sql_parser = @import("../../core/expr/sql_parser.zig");
 const testing = std.testing;
+
+var diagnostic_seen = false;
+fn captureDiagnostic(_: []const u8) void {
+    diagnostic_seen = true;
+}
 
 fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     var resolved = sql;
@@ -550,6 +556,78 @@ test "rebuild review: HAVING sum(DISTINCT x) declines clause" {
         \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
         \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy HAVING sum(DISTINCT s.ss_quantity) > 0
     );
+}
+
+// Fixcheck finding 1. frozen CLI:
+// {"d_moy":1,"total":8023}
+// {"d_moy":2,"total":6016}
+test "rebuild review: quoted SELECT alias total answers without delimiters" {
+    try expectAnswer(
+        \\{"d_moy":1,"total":8023}
+        \\{"d_moy":2,"total":6016}
+        \\
+    ,
+        \\SELECT dd.d_moy, sum(s.ss_quantity) AS "total"
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// Fixcheck finding 2. frozen CLI:
+// {"d_moy":1,"count(*) FILTER (WHERE ss_quantity > 10)":141}
+// {"d_moy":2,"count(*) FILTER (WHERE ss_quantity > 10)":113}
+test "rebuild review: FILTER column used only there answers" {
+    try expectAnswer(
+        \\{"d_moy":1,"count(*) FILTER (WHERE ss_quantity > 10)":141}
+        \\{"d_moy":2,"count(*) FILTER (WHERE ss_quantity > 10)":113}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(*) FILTER (WHERE s.ss_quantity > 10)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// Fixcheck finding 3. frozen CLI:
+// {"d_moy":1,"sum(ss_quantity)":8023}
+// {"d_moy":2,"sum(ss_quantity)":6016}
+test "rebuild review: unqualified column inside an aggregate declines column" {
+    try expectDecline(.column,
+        \\SELECT dd.d_moy, sum(ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// Fixcheck finding 4. frozen CLI:
+// zpq query: unknown column `col1`
+test "rebuild review: unaliased CTE CAST declines cte" {
+    try expectDecline(.cte,
+        \\WITH a AS (SELECT d_date_sk, CAST(d_moy AS BIGINT) FROM 'date_dim.parquet' WHERE d_year = 2000)
+        \\SELECT a.d_date_sk, sum(a.col1)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d_date_sk = s.ss_sold_date_sk
+        \\GROUP BY a.d_date_sk ORDER BY a.d_date_sk LIMIT 2
+    );
+}
+
+// Fixcheck finding 6. frozen CLI:
+// sql: HAVING sum(DISTINCT ss_quantity) is not supported yet
+// zpq query: HavingNotSupported
+test "rebuild review: HAVING DISTINCT decline prints no sql diagnostic" {
+    diagnostic_seen = false;
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = captureDiagnostic;
+    defer sql_parser.diagnostic_fn = saved;
+    try expectDecline(.clause,
+        \\SELECT dd.d_moy, count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy HAVING sum(DISTINCT s.ss_quantity) > 0
+    );
+    try testing.expect(!diagnostic_seen);
 }
 
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern

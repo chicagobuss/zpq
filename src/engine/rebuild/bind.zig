@@ -170,6 +170,7 @@ const Planner = struct {
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
         try p.fillFiles(sel, built);
+        try p.refuseUnqualifiedAgg(sel);
         const join_list = try p.bindJoins(sel.from.?, built);
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
@@ -236,12 +237,12 @@ const Planner = struct {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.cte);
             var alias: ?[]const u8 = null;
             if (rc.kind == c.LP_RESULT_COLUMN) {
-                if (rc.u.result_column.alias) |a| alias = try p.text(a);
+                if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(p.arena, std.mem.span(a));
                 rc = rc.u.result_column.expr orelse return p.no(.cte);
             }
             if (rc.kind == c.LP_EXPR_STAR) return p.no(.cte);
             items[i] = rc;
-            aliases[i] = alias orelse try p.defaultAlias(rc, i);
+            aliases[i] = alias orelse try p.defaultAlias(rc, i, out.items.len == 0);
         }
         if (out.items.len != 0 and out.items[0].aliases.len != n) return p.no(.cte);
         const from_node = sel.from orelse return p.no(.cte);
@@ -255,9 +256,11 @@ const Planner = struct {
         try out.append(p.arena, .{ .path = try p.text(t.name), .items = items, .aliases = aliases, .filter = filter });
     }
 
-    fn defaultAlias(p: *Planner, node: *const c.LpNode, i: usize) PlanError![]const u8 {
+    fn defaultAlias(p: *Planner, node: *const c.LpNode, i: usize, publish: bool) PlanError![]const u8 {
         if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null)
             return p.text(node.u.column_ref.column);
+        // The first arm publishes the CTE names. Later UNION ALL arms match by position.
+        if (publish) return p.no(.cte);
         return std.fmt.allocPrint(p.arena, "col{d}", .{i});
     }
 
@@ -441,6 +444,7 @@ const Planner = struct {
             c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.walkCols(x, qualifier, names),
             c.LP_EXPR_FUNCTION => {
                 for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.walkCols(a, qualifier, names);
+                if (nodeOf(node.u.function.filter)) |flt| try p.walkCols(flt, qualifier, names);
             },
             c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.walkCols(e, qualifier, names),
             c.LP_EXPR_BETWEEN => {
@@ -457,6 +461,74 @@ const Planner = struct {
             },
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BLOB, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL, c.LP_EXPR_STAR => {},
             else => return p.no(.clause),
+        }
+    }
+
+    fn refuseUnqualifiedAgg(p: *Planner, sel: anytype) PlanError!void {
+        for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.refuseUnqualifiedInAgg(rc);
+        if (sel.having) |h| try p.refuseUnqualifiedInAgg(h);
+    }
+
+    fn refuseUnqualifiedInAgg(p: *Planner, node: *const c.LpNode) PlanError!void {
+        switch (node.kind) {
+            c.LP_RESULT_COLUMN => if (node.u.result_column.expr) |e| try p.refuseUnqualifiedInAgg(e),
+            c.LP_EXPR_BINARY_OP => {
+                if (node.u.binary.left) |l| try p.refuseUnqualifiedInAgg(l);
+                if (node.u.binary.right) |r| try p.refuseUnqualifiedInAgg(r);
+            },
+            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.refuseUnqualifiedInAgg(x),
+            c.LP_EXPR_FUNCTION => {
+                if (sql_parser.isAggregateCall(node)) {
+                    for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedCol(a);
+                    if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedCol(flt);
+                } else {
+                    for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedInAgg(a);
+                    if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedInAgg(flt);
+                }
+            },
+            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.refuseUnqualifiedInAgg(e),
+            c.LP_EXPR_BETWEEN => {
+                const b = node.u.between;
+                if (b.expr) |e| try p.refuseUnqualifiedInAgg(e);
+                if (b.low) |lo| try p.refuseUnqualifiedInAgg(lo);
+                if (b.high) |hi| try p.refuseUnqualifiedInAgg(hi);
+            },
+            c.LP_EXPR_IN => {
+                const in = node.u.in;
+                if (in.expr) |e| try p.refuseUnqualifiedInAgg(e);
+                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.refuseUnqualifiedInAgg(v);
+            },
+            else => {},
+        }
+    }
+
+    fn refuseUnqualifiedCol(p: *Planner, node: *const c.LpNode) PlanError!void {
+        switch (node.kind) {
+            c.LP_EXPR_COLUMN_REF => {
+                if (node.u.column_ref.table == null and node.u.column_ref.column != null) return p.no(.column);
+            },
+            c.LP_EXPR_BINARY_OP => {
+                if (node.u.binary.left) |l| try p.refuseUnqualifiedCol(l);
+                if (node.u.binary.right) |r| try p.refuseUnqualifiedCol(r);
+            },
+            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.refuseUnqualifiedCol(x),
+            c.LP_EXPR_FUNCTION => {
+                for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedCol(a);
+                if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedCol(flt);
+            },
+            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.refuseUnqualifiedCol(e),
+            c.LP_EXPR_BETWEEN => {
+                const b = node.u.between;
+                if (b.expr) |e| try p.refuseUnqualifiedCol(e);
+                if (b.low) |lo| try p.refuseUnqualifiedCol(lo);
+                if (b.high) |hi| try p.refuseUnqualifiedCol(hi);
+            },
+            c.LP_EXPR_IN => {
+                const in = node.u.in;
+                if (in.expr) |e| try p.refuseUnqualifiedCol(e);
+                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.refuseUnqualifiedCol(v);
+            },
+            else => {},
         }
     }
 
@@ -700,7 +772,7 @@ const Planner = struct {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.select_item);
             var alias: ?[]const u8 = null;
             if (rc.kind == c.LP_RESULT_COLUMN) {
-                if (rc.u.result_column.alias) |a| alias = try p.text(a);
+                if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(p.arena, std.mem.span(a));
                 rc = rc.u.result_column.expr orelse return p.no(.select_item);
             }
             nodes[i] = rc;
@@ -732,6 +804,9 @@ const Planner = struct {
         };
         const post_hidden = hidden.items.len;
         var post: sql_parser.PostArena = .{ .allocator = p.arena };
+        const saved_diag = sql_parser.diagnostic_fn;
+        sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
+        defer sql_parser.diagnostic_fn = saved_diag;
         var result_order = sql_parser.resultOrder(
             p.arena,
             sel,
@@ -960,7 +1035,6 @@ const Planner = struct {
             const build_i = for (rels, 0..) |rel, i| {
                 if (plan.bindingId(rel.id) == j.build.producer) break i;
             } else continue;
-            if (j.probe.col_idx >= rels[probe_i].names.len or j.build.col_idx >= rels[build_i].names.len) continue;
             const probe_name = rels[probe_i].names[j.probe.col_idx];
             const build_name = rels[build_i].names[j.build.col_idx];
             if (std.ascii.eqlIgnoreCase(probe_name, build_name)) continue;

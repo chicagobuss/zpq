@@ -127,6 +127,9 @@ test "rebuild query: what would be answered incorrectly or not at all is decline
         "join s on s.k + 3 = b.k group by s.k");
     try expectDeclined(.join_shape, "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
         "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k" ++ tail);
+    // Without GROUP BY a set of distinct values would be folded off the ledger: the shipping join fold refuses the
+    // shape too (`join_fold.takes`), and the frozen CLI answers it by another path.
+    try expectDeclined(.select_item, "select count(distinct s.idx) as n " ++ from ++ "s.k = b.k");
     const unknown = "select b.bucket, sum(s.nope) as total " ++ from ++ "s.k = b.k" ++ tail;
     try testing.expectError(error.UnknownColumn, planText(unknown, 64 << 20, null, &why));
 }

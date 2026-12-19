@@ -1111,7 +1111,8 @@ const Run = struct {
         r.stats.parses = counts.parses;
         // Binding pushes every WHERE into an arm; nothing here evaluates one over joined rows.
         if (p.aggregate.filter != null) return r.no(.where_scope);
-        if (p.joins.len == 0) return r.no(.from);
+        // A tuple holds one row of every relation: each one but the fact is exactly one join's build (checked below).
+        if (p.joins.len == 0 or p.joins.len + 1 != p.relations.len) return r.no(.from);
         const q: BoundQuery = .{
             .calls = try a.dupe(agg.AggCall, p.aggregate.calls),
             .filter = null,

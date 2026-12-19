@@ -864,7 +864,7 @@ inline fn aggregateScanArgs(
 
 /// A scalar answer as the one-row GROUP BY answer a result program with computed columns reads: the aggregates'
 /// names, types and values, which that program's rows then share.
-fn scalarAsRows(gpa: std.mem.Allocator, r: *scan.MultiAggResult) !void {
+pub fn scalarAsRows(gpa: std.mem.Allocator, r: *scan.MultiAggResult) !void {
     const out = &r.output;
     const aggs = out.aggs;
     std.debug.assert(aggs.len == r.state.agg_calls.len);

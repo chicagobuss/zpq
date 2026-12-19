@@ -1,4 +1,4 @@
-//! Tests of the private SQL entry in query.zig, through `run` and `runWith` alone.
+//! Tests of the private SQL entries in query.zig, through `run`, `runWith` and `runPlan` alone.
 
 const std = @import("std");
 const linux = @import("builtin").os.tag == .linux;
@@ -275,4 +275,244 @@ test "rebuild query: a build of several row groups keeps its row order across th
         try testing.expectEqual(@as(?Decline, null), why);
     }
     try testing.expect(refused > 2 and refused < 40);
+}
+
+// The plan route. `shapes` is the seven-query family and three order cases over testdata/seven (fixtures.sql there):
+// each `want` is what the frozen db97b030 CLI printed, checked against DuckDB 2.0.1 when it was recorded.
+
+const Shape = struct { name: []const u8, sql: []const u8, want: []const u8 };
+const shapes = [_]Shape{
+    .{
+        .name = "ds5_two_arms",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_store_sk AS k, CAST(ss_ext_sales_price AS DECIMAL(12,4)) AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_web_site_sk, CAST(ws_ext_sales_price AS DECIMAL(12,4)) FROM 'web_sales.parquet') SELECT s.k, sum(s.v) AS total, avg(s.v) * 2 AS twice_avg, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2000 AND dd.d_moy = 8 GROUP BY s.k ORDER BY total DESC, s.k LIMIT 20",
+        .want =
+        \\{"k":6,"total":12386.4000,"twice_avg":1032.20000000,"n":24}
+        \\{"k":3,"total":12087.6900,"twice_avg":929.82230770,"n":26}
+        \\{"k":4,"total":11913.3500,"twice_avg":953.06800000,"n":25}
+        \\{"k":8,"total":11503.7100,"twice_avg":920.29680000,"n":25}
+        \\{"k":1,"total":11222.8800,"twice_avg":975.90260870,"n":23}
+        \\{"k":5,"total":11212.5100,"twice_avg":897.00080000,"n":25}
+        \\{"k":7,"total":10514.2800,"twice_avg":1051.42800000,"n":22}
+        \\{"k":9,"total":10246.5600,"twice_avg":975.86285714,"n":21}
+        \\{"k":2,"total":8863.3700,"twice_avg":932.98631578,"n":19}
+        \\{"k":12,"total":4664.7100,"twice_avg":1332.77428572,"n":7}
+        \\{"k":11,"total":3516.4800,"twice_avg":879.12000000,"n":8}
+        \\{"k":10,"total":1489.1300,"twice_avg":425.46571428,"n":7}
+        \\{"k":null,"total":904.1200,"twice_avg":1808.24000000,"n":1}
+        \\
+        ,
+    },
+    .{
+        .name = "empty_arm_sets_type",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_profit AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk AS d, ws_net_profit AS v FROM 'web_sales.parquet' WHERE ws_item_sk < 0) SELECT dd.d_moy, sum(s.v) AS total, avg(s.v) AS mean, min(s.v) AS lo FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy ORDER BY dd.d_moy",
+        .want =
+        \\{"d_moy":1,"total":1617.40,"mean":11.078082,"lo":-89.54}
+        \\{"d_moy":2,"total":1030.49,"mean":8.377967,"lo":-86.25}
+        \\{"d_moy":3,"total":1706.65,"mean":13.653200,"lo":-86.93}
+        \\{"d_moy":4,"total":1248.46,"mean":9.987680,"lo":-86.99}
+        \\{"d_moy":5,"total":978.25,"mean":7.889113,"lo":-87.67}
+        \\{"d_moy":6,"total":1446.22,"mean":11.569760,"lo":-88.38}
+        \\{"d_moy":7,"total":988.03,"mean":7.904240,"lo":-89.06}
+        \\{"d_moy":8,"total":1043.98,"mean":8.351840,"lo":-89.74}
+        \\{"d_moy":9,"total":1118.36,"mean":9.397983,"lo":-89.80}
+        \\{"d_moy":10,"total":970.98,"mean":7.958852,"lo":-85.86}
+        \\{"d_moy":11,"total":1579.27,"mean":12.634160,"lo":-86.57}
+        \\{"d_moy":12,"total":1721.08,"mean":13.768640,"lo":-87.25}
+        \\
+        ,
+    },
+    .{
+        .name = "three_arms_tag",
+        .sql = "WITH s AS (SELECT 'store' AS ch, ss_sold_date_sk AS d, ss_ext_sales_price AS v FROM 'store_sales.parquet' WHERE ss_quantity > 50 UNION ALL SELECT 'web' AS ch, ws_sold_date_sk AS d, ws_ext_sales_price AS v FROM 'web_sales.parquet' WHERE ws_quantity > 50 UNION ALL SELECT 'catalog' AS ch, cs_sold_date_sk AS d, cs_ext_sales_price AS v FROM 'catalog_sales.parquet' WHERE cs_quantity > 50) SELECT s.ch, dd.d_qoy, sum(s.v) AS total, sum(s.v) / count(*) AS per_row FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 1999 GROUP BY s.ch, dd.d_qoy ORDER BY s.ch, dd.d_qoy",
+        .want =
+        \\{"ch":"catalog","d_qoy":1,"total":37634.25,"per_row":376.3425}
+        \\{"ch":"catalog","d_qoy":2,"total":38756.83,"per_row":416.74010752688173}
+        \\{"ch":"catalog","d_qoy":3,"total":35698.54,"per_row":392.29164835164835}
+        \\{"ch":"catalog","d_qoy":4,"total":35016.81,"per_row":372.5192553191489}
+        \\{"ch":"store","d_qoy":1,"total":96867.92,"per_row":504.5204166666667}
+        \\{"ch":"store","d_qoy":2,"total":88025.22,"per_row":486.327182320442}
+        \\{"ch":"store","d_qoy":3,"total":88061.26,"per_row":486.5262983425414}
+        \\{"ch":"store","d_qoy":4,"total":88501.77,"per_row":478.38794594594594}
+        \\{"ch":"web","d_qoy":1,"total":77590.36,"per_row":438.36361581920903}
+        \\{"ch":"web","d_qoy":2,"total":71956.26,"per_row":449.72662499999996}
+        \\{"ch":"web","d_qoy":3,"total":71715.19,"per_row":432.0192168674699}
+        \\{"ch":"web","d_qoy":4,"total":80830.19,"per_row":478.2851479289941}
+        \\
+        ,
+    },
+    .{
+        .name = "two_joins_having",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_item_sk AS i, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_item_sk, ws_net_paid FROM 'web_sales.parquet') SELECT it.i_category, sum(s.v) AS total, avg(s.v) AS mean FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk JOIN 'item.parquet' it ON s.i = it.i_item_sk WHERE dd.d_year = 2000 AND dd.d_moy = 12 AND it.i_current_price > 50 GROUP BY it.i_category HAVING sum(s.v) > 1000 ORDER BY total DESC",
+        .want =
+        \\{"i_category":"cat-1","total":6354.04,"mean":198.563750}
+        \\{"i_category":"cat-2","total":6078.16,"mean":202.605333}
+        \\{"i_category":"cat-3","total":4834.30,"mean":201.429167}
+        \\{"i_category":"cat-0","total":4313.97,"mean":187.563913}
+        \\
+        ,
+    },
+    .{
+        .name = "returns_netted",
+        .sql = "WITH s AS (SELECT ss_store_sk AS k, ss_sold_date_sk AS d, ss_ext_sales_price AS sale, CAST(0 AS DECIMAL(7,2)) AS ret FROM 'store_sales.parquet' UNION ALL SELECT sr_store_sk AS k, sr_returned_date_sk AS d, CAST(0 AS DECIMAL(7,2)) AS sale, sr_return_amt AS ret FROM 'store_returns.parquet') SELECT st.s_store_id, sum(s.sale) AS sales, sum(s.ret) AS returned, sum(s.sale - s.ret) AS net FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk JOIN 'store.parquet' st ON s.k = st.s_store_sk WHERE dd.d_year = 2000 AND dd.d_moy = 8 GROUP BY st.s_store_id ORDER BY st.s_store_id LIMIT 100",
+        .want =
+        \\{"s_store_id":"store-A","sales":7237.44,"returned":964.14,"net":6273.30}
+        \\{"s_store_id":"store-B","sales":6553.56,"returned":585.47,"net":5968.09}
+        \\{"s_store_id":"store-C","sales":7527.99,"returned":758.01,"net":6769.98}
+        \\{"s_store_id":"store-D","sales":7959.84,"returned":890.01,"net":7069.83}
+        \\{"s_store_id":"store-F","sales":6646.07,"returned":983.88,"net":5662.19}
+        \\{"s_store_id":"store-G","sales":6048.30,"returned":901.17,"net":5147.13}
+        \\{"s_store_id":null,"sales":5932.91,"returned":609.02,"net":5323.89}
+        \\
+        ,
+    },
+    .{
+        .name = "no_rows",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) AS total, avg(s.v) + 1 AS mean1, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 1776",
+        .want =
+        \\{"total":null,"mean1":null,"n":0}
+        \\
+        ,
+    },
+    .{
+        .name = "int_widens",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_quantity AS v FROM 'store_sales.parquet' WHERE ss_item_sk < 0 UNION ALL SELECT ws_sold_date_sk, CAST(ws_quantity AS BIGINT) FROM 'web_sales.parquet') SELECT dd.d_moy, sum(s.v) AS total, max(s.v) AS hi, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk WHERE dd.d_year = 2001 GROUP BY dd.d_moy ORDER BY dd.d_moy",
+        .want =
+        \\{"d_moy":1,"total":7040,"hi":100,"n":128}
+        \\{"d_moy":2,"total":5157,"hi":93,"n":110}
+        \\{"d_moy":3,"total":5468,"hi":99,"n":108}
+        \\{"d_moy":4,"total":5356,"hi":96,"n":107}
+        \\{"d_moy":5,"total":5383,"hi":100,"n":106}
+        \\{"d_moy":6,"total":5714,"hi":99,"n":105}
+        \\{"d_moy":7,"total":4963,"hi":92,"n":106}
+        \\{"d_moy":8,"total":5540,"hi":100,"n":105}
+        \\{"d_moy":9,"total":5414,"hi":97,"n":107}
+        \\{"d_moy":10,"total":4894,"hi":99,"n":104}
+        \\{"d_moy":11,"total":5773,"hi":100,"n":106}
+        \\{"d_moy":12,"total":5071,"hi":93,"n":106}
+        \\
+        ,
+    },
+    .{
+        .name = "first_seen",
+        .sql = "WITH s AS (SELECT ss_store_sk AS k, ss_sold_date_sk AS d, ss_ext_sales_price AS sale FROM 'store_sales.parquet' UNION ALL SELECT sr_store_sk, sr_returned_date_sk, sr_return_amt FROM 'store_returns.parquet') SELECT st.s_store_id, count(*) AS n, sum(s.sale) AS sales FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk JOIN 'store.parquet' st ON s.k = st.s_store_sk WHERE dd.d_year = 2000 GROUP BY st.s_store_id",
+        .want =
+        \\{"s_store_id":null,"n":235,"sales":90936.92}
+        \\{"s_store_id":"store-G","n":240,"sales":94006.38}
+        \\{"s_store_id":"store-A","n":240,"sales":95348.10}
+        \\{"s_store_id":"store-C","n":235,"sales":91144.57}
+        \\{"s_store_id":"store-B","n":233,"sales":90525.46}
+        \\{"s_store_id":"store-D","n":236,"sales":87592.44}
+        \\{"s_store_id":"store-F","n":239,"sales":92672.11}
+        \\
+        ,
+    },
+    .{
+        .name = "counted",
+        .sql = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_quantity AS v FROM 'store_sales.parquet' WHERE ss_quantity > 50 UNION ALL SELECT ws_sold_date_sk, CAST(ws_quantity AS BIGINT) FROM 'web_sales.parquet' WHERE ws_quantity > 50) SELECT dd.d_moy, count(*) AS n, max(s.v) AS hi FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy",
+        .want =
+        \\{"d_moy":8,"n":350,"hi":100}
+        \\{"d_moy":4,"n":341,"hi":100}
+        \\{"d_moy":12,"n":355,"hi":100}
+        \\{"d_moy":7,"n":347,"hi":100}
+        \\{"d_moy":3,"n":347,"hi":100}
+        \\{"d_moy":11,"n":344,"hi":100}
+        \\{"d_moy":6,"n":354,"hi":100}
+        \\{"d_moy":2,"n":359,"hi":100}
+        \\{"d_moy":10,"n":349,"hi":100}
+        \\{"d_moy":5,"n":341,"hi":100}
+        \\{"d_moy":1,"n":407,"hi":100}
+        \\{"d_moy":9,"n":355,"hi":100}
+        \\
+        ,
+    },
+    .{
+        .name = "small_fact",
+        .sql = "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st JOIN 'date_dim.parquet' dd ON st.s_store_sk = dd.d_date_sk GROUP BY dd.d_moy ORDER BY dd.d_moy",
+        .want =
+        \\{"d_moy":1,"n":7}
+        \\
+        ,
+    },
+};
+
+fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var resolved = sql;
+    inline for (.{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store" }) |name| {
+        const path = "'src/engine/rebuild/testdata/seven/" ++ name ++ ".parquet'";
+        resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ ".parquet'", path);
+    }
+    return resolved;
+}
+
+fn planText(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline) ![]u8 {
+    var ledger: core_memory.SharedBudget = .{ .limit = limit };
+    const fds = try openFdCount();
+    // Whatever the outcome: everything drawn is given back, the limit held, and no descriptor stays open.
+    defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger not returned");
+    defer testing.expect(ledger.peak.load(.monotonic) <= limit) catch @panic("ledger overdrawn");
+    defer testing.expectEqual(fds, openFdCount() catch 0) catch @panic("descriptor kept");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var res = try query.runPlan(testing.allocator, &ledger, try sevenSql(arena.allocator(), sql), why);
+    defer res.deinit();
+    if (stats) |s| s.* = res.stats;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try res.writeJsonl(&out.writer);
+    return out.toOwnedSlice();
+}
+
+test "rebuild query: the seven shapes and the order cases print what the frozen CLI printed" {
+    for (shapes) |shape| {
+        errdefer std.debug.print("shape {s}\n", .{shape.name});
+        var why: ?Decline = null;
+        var stats: Stats = .{};
+        const text = planText(shape.sql, 64 << 20, &stats, &why) catch |err| {
+            std.debug.print("declined {any}\n", .{why});
+            return err;
+        };
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(shape.want, text);
+        try testing.expectEqual(@as(usize, 1), stats.parses);
+        // One open and one footer per file, however many arms and passes read it.
+        try testing.expectEqual(std.mem.count(u8, shape.sql, ".parquet'"), stats.file_opens);
+        try testing.expectEqual(stats.file_opens, stats.footer_reads);
+        // Only `counted` shows its first-seen order with every fact arm filtered: the footers cannot say the fact is
+        // the larger table, so one pass counts it. Everywhere else the order is the query's, or the footers settle it.
+        const counted: usize = @intFromBool(std.mem.eql(u8, shape.name, "counted"));
+        try testing.expectEqual(counted, stats.count_passes);
+    }
+}
+
+test "rebuild query: every shape at 402 limits is the same rows or a refusal" {
+    for (shapes) |shape| {
+        errdefer std.debug.print("shape {s}\n", .{shape.name});
+        var why: ?Decline = null;
+        var refused: usize = 0;
+        for (0..402) |step| {
+            if (planText(shape.sql, step * sweep_step, null, &why)) |text| {
+                defer testing.allocator.free(text);
+                try testing.expectEqualStrings(shape.want, text);
+            } else |err| {
+                try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+                refused += 1;
+            }
+            try testing.expectEqual(@as(?Decline, null), why);
+        }
+        try testing.expect(refused > 2 and refused < 400);
+    }
+}
+const sweep_step = 5_987;
+
+test "rebuild query: a fact smaller than its dimension declines where first-seen order would show" {
+    var why: ?Decline = null;
+    const sql = "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st JOIN 'date_dim.parquet' dd " ++
+        "ON st.s_store_sk = dd.d_date_sk GROUP BY dd.d_moy";
+    try testing.expectError(error.RebuildDeclined, planText(sql, 64 << 20, null, &why));
+    try testing.expectEqual(@as(?Decline, .join_shape), why);
+    // Counted through its filters, this fact is still the smaller table.
+    const filtered = "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_quantity > 99) " ++
+        "SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy";
+    try testing.expectError(error.RebuildDeclined, planText(filtered, 64 << 20, null, &why));
+    try testing.expectEqual(@as(?Decline, .join_shape), why);
 }

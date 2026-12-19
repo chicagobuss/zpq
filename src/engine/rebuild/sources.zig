@@ -6,9 +6,10 @@ const std = @import("std");
 const local_fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const plan = @import("plan.zig");
 
-/// One file identity of this query: one per file stamp. The plan's `Source` once plan.zig lands.
-pub const Id = enum(u16) { _ };
+/// One file identity of this query: one per file stamp.
+pub const Id = plan.Source;
 
 pub const File = struct { path: []const u8, mapped: local_fs.Mapped, meta: schema.FileMetaData };
 
@@ -59,6 +60,34 @@ pub const Sources = struct {
 
     pub fn meta(s: *const Sources, id: Id) *const schema.FileMetaData {
         return &s.file(id).meta;
+    }
+
+    /// What binding reads through: it asks for identities and footers, and never opens a file itself.
+    pub fn interface(s: *Sources) plan.Sources {
+        const Thunk = struct {
+            fn self(p: *anyopaque) *Sources {
+                return @ptrCast(@alignCast(p));
+            }
+            fn identity(p: *anyopaque, path: []const u8) anyerror!Id {
+                return self(p).identity(path);
+            }
+            fn meta(p: *anyopaque, id: Id) *const schema.FileMetaData {
+                return self(p).meta(id);
+            }
+            fn opens(p: *anyopaque) usize {
+                return self(p).file_opens;
+            }
+            fn footers(p: *anyopaque) usize {
+                return self(p).footer_reads;
+            }
+        };
+        return .{
+            .ptr = s,
+            .identity_fn = Thunk.identity,
+            .meta_fn = Thunk.meta,
+            .opens_fn = Thunk.opens,
+            .footers_fn = Thunk.footers,
+        };
     }
 
     /// `error.InputChanged` if any held file changed under the query.

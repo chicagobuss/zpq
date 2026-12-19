@@ -71,9 +71,6 @@ pub const Plan = struct {
     select: []const ast.SelectColumn,
     result_order: ast.ResultOrder,
     order_total: bool,
-    /// Shipping re-roots a two-file INNER join whose build repeats a key. After that bind, an unaliased
-    /// select item may need AS (`JoinColumnNeedsAlias`). Binding sees only footers, so execution raises it.
-    reroot_needs_alias: bool = false,
 };
 
 /// Runtime implements this. Plan only reads. Tests supply a stand-in of the same shape.

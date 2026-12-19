@@ -501,6 +501,17 @@ test "rebuild review: unaliased sum of the probe column keeps the CLI name" {
     );
 }
 
+// frozen CLI refuses JoinColumnNeedsAlias after re-rooting on repeated build keys; the rebuild answers; recorded difference
+// DuckDB 2.0.1: 0 rows (probe.k and build.k share no values).
+test "rebuild review: testdata unaliased sum(s.idx) answers DuckDB's rows" {
+    try expectAnswer("",
+        \\SELECT b.bucket, sum(s.amount), sum(s.idx)
+        \\FROM 'src/engine/rebuild/testdata/probe.parquet' s
+        \\JOIN 'src/engine/rebuild/testdata/build.parquet' b ON s.k = b.k
+        \\GROUP BY b.bucket
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

@@ -933,9 +933,10 @@ const Planner = struct {
         };
     }
 
-    /// Probe is FROM's first table, the fact this route streams. A build column whose name the probe table
-    /// has, or another build publishes, is renamed by shipping; an unaliased expression that reads it needs AS.
-    /// A join key reads as the probe's key and keeps its name.
+    /// Shipping raises JoinColumnNeedsAlias from its planner's renamed refs: `sql_join.zig:1402` (`moved`) and
+    /// `sql_join_stage.zig:723` (`cols.renamed`). This reuses `columnRefs` and derives that set itself. The two
+    /// agree only because the rebuild's fact is FROM's first table and the largest; otherwise it declines
+    /// `join_shape`. A join key reads as the probe's key and keeps its name.
     fn refuseJoinAlias(p: *Planner, root: *const c.LpNode, rels: []plan.Relation, joins: []const plan.Join, probe_at: usize) PlanError!void {
         if (try p.joinAliasNeeded(root, rels, joins, probe_at)) return error.JoinColumnNeedsAlias;
     }

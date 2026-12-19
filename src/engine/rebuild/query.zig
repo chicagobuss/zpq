@@ -546,31 +546,81 @@ const Run = struct {
         return rows;
     }
 
-    /// docs/output-format.md, "Join order": the largest filtered table is the probe, the earlier in FROM on a tie.
-    /// Whether `l` is that table of the two. The footers settle it when one's unfiltered arms alone outnumber all
-    /// the other could keep; only otherwise are filtered arms counted.
-    fn probes(r: *Run, rels: []const Rel, l: usize, g: usize) !bool {
-        const lf = footerRows(&rels[l]);
-        const gf = footerRows(&rels[g]);
-        if (lf.known > gf.bound or (lf.known == gf.bound and l < g)) return true;
-        if (gf.known > lf.bound or (gf.known == lf.bound and g < l)) return false;
-        const l_rows = try r.keptCount(&rels[l]);
-        const g_rows = try r.keptCount(&rels[g]);
-        return l_rows > g_rows or (l_rows == g_rows and l < g);
-    }
-
-    /// With several dimensions this route streams the fact, so where the join order shows the fact must be the
-    /// largest table. The dimensions are built by now, which gives their rows.
-    fn factIsLargest(r: *Run, rels: []const Rel, fact: usize) !void {
+    /// The relation to stream, by docs/output-format.md, "Join order", and the shipping `orderStage`
+    /// (`sql_join_run.zig`): the table with the most filtered rows, the earlier in FROM on a tie. The footers settle it
+    /// when one relation's unfiltered arms alone outnumber all any other could keep; only otherwise are the
+    /// relations still in the running counted through their filters. Where the order of joined rows does not show
+    /// (`shows`), every choice gives the same answer and nothing is counted: the most rows the footers allow.
+    fn streamed(r: *Run, rels: []const Rel, shows: bool) !usize {
+        var best: usize = 0;
         var most: u64 = 0;
-        for (rels, 0..) |rel, i| if (i != fact) {
-            most = @max(most, rel.built.num_rows + @intFromBool(i < fact));
-        };
-        if (footerRows(&rels[fact]).known >= most) return;
-        if (try r.keptCount(&rels[fact]) < most) return r.no(.join_shape);
+        var floor: u64 = 0;
+        for (rels, 0..) |*rel, i| {
+            const rows = footerRows(rel);
+            floor = @max(floor, rows.known);
+            if (rows.bound > most) {
+                best = i;
+                most = rows.bound;
+            }
+        }
+        if (!shows) return best;
+        const settled = for (rels, 0..) |*rel, i| {
+            if (i == best) continue;
+            const other = footerRows(rel).bound;
+            const known = footerRows(&rels[best]).known;
+            if (other > known or (other == known and i < best)) break false;
+        } else true;
+        if (settled) return best;
+        var largest: ?usize = null;
+        for (rels, 0..) |*rel, i| {
+            if (footerRows(rel).bound < floor) continue;
+            const rows = try r.keptCount(rel);
+            if (largest == null or rows > most) {
+                largest = i;
+                most = rows;
+            }
+        }
+        return largest.?;
     }
 
-    fn openOp(r: *Run, op: *Op, join: plan_mod.Join, built: *const Batch) !void {
+    /// The plan's joins in the order they run, each probed from a relation already in the tuple. As the shipping
+    /// `orderStage`: every step takes, of the relations an unused join ties to one already placed, the one with the
+    /// fewest filtered rows, the earlier ON on a tie. A row's matches nest in that order, which first-seen groups
+    /// show. Every relation but the streamed one is built by now, which gives their rows.
+    fn joinOrder(
+        r: *Run,
+        a: std.mem.Allocator,
+        written: []const plan_mod.Join,
+        rels: []const Rel,
+        stream: usize,
+    ) ![]const key_probe.Plan {
+        const placed = try a.alloc(bool, rels.len);
+        @memset(placed, false);
+        placed[stream] = true;
+        const joins = try a.alloc(key_probe.Plan, written.len);
+        for (joins) |*next| {
+            var new: ?usize = null;
+            for (written) |j| {
+                const left: usize = @backingInt(j.left.producer);
+                const right: usize = @backingInt(j.right.producer);
+                // Both placed is a join already run, or one that would close a cycle; neither is not joinable yet.
+                if (placed[left] == placed[right]) continue;
+                const build = if (placed[left]) right else left;
+                if (new != null and rels[build].built.num_rows >= rels[new.?].built.num_rows) continue;
+                new = build;
+                // A build's unmatched probe rows are not in an INNER JOIN's answer.
+                next.* = if (placed[left])
+                    .{ .probe = j.left, .build = j.right, .selective = true }
+                else
+                    .{ .probe = j.right, .build = j.left, .selective = true };
+            }
+            // A relation no join reaches, or two joins between the same pair: not one row of each per tuple.
+            placed[new orelse return r.no(.join_shape)] = true;
+        }
+        return joins;
+    }
+
+    fn openOp(r: *Run, op: *Op, join: key_probe.Plan, built: *const Batch) !void {
         if (bound_key.storedBits(join.probe.sql) == null or bound_key.storedBits(join.build.sql) == null)
             return r.no(.key_type);
         switch (Width.of(join.probe.sql)) {
@@ -578,13 +628,8 @@ const Run = struct {
                 inline else => |bw| {
                     const name = @tagName(pw) ++ "_" ++ @tagName(bw);
                     op.* = @unionInit(Op, name, undefined);
-                    const plan: key_probe.Plan = .{
-                        .probe = join.probe,
-                        .build = join.build,
-                        .selective = join.selective,
-                    };
                     const src: bound_key.Source = .{ .producer = join.build.producer, .rows = .{ .batch = built } };
-                    @field(op.*, name).init(r.gpa, r.ledger, plan, src, 1) catch |err| switch (err) {
+                    @field(op.*, name).init(r.gpa, r.ledger, join, src, 1) catch |err| switch (err) {
                         error.JoinKeyType => return r.no(.key_type),
                         else => |e| return e,
                     };
@@ -619,10 +664,14 @@ const Run = struct {
                     }
                     const next = x.joins[k + 1].probe;
                     _ = x.keys[k].reset(.retain_capacity);
-                    const ty = x.rels[x.fact].of.types[next.col_idx];
+                    // The next join's key is a column of the streamed row group or of an earlier join's build,
+                    // read at the row each tuple holds of that relation.
+                    const from: usize = @backingInt(next.producer);
+                    const ty = x.rels[from].of.types[next.col_idx];
                     const cols = x.key_cols[k];
-                    const key = x.batch.cols[next.col_idx];
-                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), key, ty, 1, out[x.fact][0..n], false);
+                    const held = if (from == x.fact) x.batch.cols else x.rels[from].built.cols;
+                    const key = held[next.col_idx];
+                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), key, ty, 1, out[from][0..n], false);
                     const reached: Batch = .{ .cols = cols, .num_rows = n };
                     try r.stage(x, k + 1, .{ .producer = next.producer, .rows = .{ .batch = &reached } }, out);
                 }
@@ -791,54 +840,25 @@ const Run = struct {
         const a = own.allocator();
         const reads = try agg_plan.consumedColumns(a, q.calls, q.keys, metadata.leafCount(p.row));
 
-        const fact = plan_mod.relIndex(p.fact);
         const rels = try a.alloc(Rel, p.relations.len);
-        var row: usize = p.relations[fact].names.len;
+        var row: usize = 0;
         for (rels, p.relations, 0..) |*rel, *of, i| {
-            const at = if (i == fact) 0 else row;
-            if (i != fact) row += of.names.len;
-            const need = try a.dupe(bool, reads[at..][0..of.names.len]);
-            for (p.joins) |j| for ([_]bound_key.Binding{ j.probe, j.build }) |key| {
+            const need = try a.dupe(bool, reads[row..][0..of.names.len]);
+            for (p.joins) |j| for ([_]bound_key.Binding{ j.left, j.right }) |key| {
                 if (@backingInt(key.producer) == i) need[key.col_idx] = true;
             };
-            rel.* = try r.bindRel(a, of, at, need, files);
+            rel.* = try r.bindRel(a, of, row, need, files);
+            row += of.names.len;
         }
 
+        const ordered = orderSensitive(q.calls);
+        const stream = try r.streamed(rels, ordered or (q.keys != null and !p.order_total));
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
-        const joins = try a.dupe(plan_mod.Join, p.joins);
+        for (rels, 0..) |*rel, i| if (i != stream) try r.buildDim(build_arena.allocator(), rel);
+        const joins = try r.joinOrder(a, p.joins, rels, stream);
         const dims = try a.alloc(usize, joins.len);
-        for (joins, dims, 0..) |j, *dim, k| {
-            dim.* = @backingInt(j.build.producer);
-            // Every join probes from the fact, and a dimension is one join's build: a tuple holds one row of each.
-            if (@backingInt(j.probe.producer) != fact or dim.* == fact) return r.no(.join_shape);
-            if (std.mem.indexOfScalar(usize, dims[0..k], dim.*) != null) return r.no(.join_shape);
-        }
-        const ordered = orderSensitive(q.calls);
-        const shows = ordered or (q.keys != null and !p.order_total);
-        // The relation whose row groups are streamed. Between two tables the roles are only names: where the order
-        // shows and the plan's dimension is the larger table, it is streamed and the fact is the join's build.
-        var stream = fact;
-        if (shows and joins.len == 1 and !try r.probes(rels, fact, dims[0])) {
-            stream = dims[0];
-            const j = joins[0];
-            joins[0] = .{ .probe = j.build, .build = j.probe, .selective = j.selective };
-            dims[0] = fact;
-        }
-        for (dims) |dim| try r.buildDim(build_arena.allocator(), &rels[dim]);
-        // The shipping order of builds (`sql_join_run.zig`, where each step takes the joinable table with the fewest
-        // filtered rows, the earlier ON on a tie): a fact row's matches nest in that order, which first-seen groups
-        // show when dimension keys repeat. Every dimension here joins the fact, so all are joinable from the start.
-        const Fewest = struct {
-            rels: []const Rel,
-            fn before(c: @This(), l: plan_mod.Join, g: plan_mod.Join) bool {
-                return c.rels[@backingInt(l.build.producer)].built.num_rows <
-                    c.rels[@backingInt(g.build.producer)].built.num_rows;
-            }
-        };
-        std.sort.insertion(plan_mod.Join, joins, Fewest{ .rels = rels }, Fewest.before);
         for (joins, dims) |j, *dim| dim.* = @backingInt(j.build.producer);
-        if (shows and joins.len > 1) try r.factIsLargest(rels, fact);
 
         // A job is one row group of the streamed relation, numbered in arm then row-group order: the order one
         // worker reads them.
@@ -927,11 +947,11 @@ const Job = struct { arm: *const ArmScan, rg: usize };
 
 /// What every worker reads and none writes, but for the cursor and the flags.
 const Shared = struct {
-    /// The plan's joins in the order they run, and each one's build relation.
-    joins: []const plan_mod.Join,
+    /// The plan's joins as they run (`joinOrder`), and each one's build relation.
+    joins: []const key_probe.Plan,
     q: *const BoundQuery,
     rels: []const Rel,
-    /// The streamed relation: the plan's fact, or the other table of a two-table join when that one is larger.
+    /// The streamed relation (`streamed`).
     fact: usize,
     dims: []const usize,
     /// The joined row's columns the keys and calls read.
@@ -1020,11 +1040,13 @@ const Worker = struct {
         defer for (x.keys) |*arena| arena.deinit();
         for (x.lookup, 0..) |*l, i| l.* = i;
         for (x.tuples) |*t| t.* = try a.alloc(u32, fold_rows);
-        for (x.out, x.probe, x.key_cols) |*out, *probe, *cols| {
+        for (x.out, x.probe, x.key_cols, 1..) |*out, *probe, *cols, next| {
             out.* = try a.alloc([]u32, s.rels.len);
             for (out.*) |*o| o.* = try a.alloc(u32, pair_rows);
             probe.* = try a.alloc(u32, pair_rows);
-            cols.* = try a.alloc(Batch.Column, fact.need.len);
+            // The batch join `next` probes: one key column of the relation that produces it.
+            const from = if (next < s.joins.len) &s.rels[@backingInt(s.joins[next].probe.producer)] else fact;
+            cols.* = try a.alloc(Batch.Column, from.need.len);
             @memset(cols.*, unread);
         }
 
@@ -1048,6 +1070,8 @@ const Worker = struct {
             @memset(cols, unread);
             var all: ?[]u32 = null;
             for (s.joins) |j| {
+                // A join probed from an earlier build takes its key there (`stage`).
+                if (@backingInt(j.probe.producer) != s.fact) continue;
                 const pos = j.probe.col_idx;
                 const as_decoded: ?Batch.Column = switch (arm.of.values[pos]) {
                     .constant => null,
@@ -1160,7 +1184,7 @@ const Folded = struct {
 /// One worker's run: nothing here outlives a row group but its join indexes.
 const Exec = struct {
     /// The plan's joins in the order they run.
-    joins: []const plan_mod.Join,
+    joins: []const key_probe.Plan,
     q: *const BoundQuery,
     /// Where this worker folds (`Folded`).
     table: *agg.GroupTable,

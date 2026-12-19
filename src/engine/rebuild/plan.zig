@@ -57,13 +57,14 @@ pub const Relation = struct {
 
 pub const Ref = struct { rel: Rel, pos: u32 };
 
-pub const Join = struct { probe: bound_key.Binding, build: bound_key.Binding, selective: bool };
+/// One ON equality between two relations' keys, its sides as written. The joins are the query's join graph: which
+/// relation is streamed, and so which side of each join is probed and which built, is the runtime's to pick.
+pub const Join = struct { left: bound_key.Binding, right: bound_key.Binding };
 
 pub const Plan = struct {
     relations: []const Relation,
-    fact: Rel,
     joins: []const Join,
-    /// Joined row: fact first, then FROM order. Keys and aggregate arguments index it.
+    /// Joined row: the relations' columns in FROM order. Keys and aggregate arguments index it.
     row: *const schema.FileMetaData,
     keys: []const ast.Expr,
     aggregate: scan.scan_types.BoundAggregate,

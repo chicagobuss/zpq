@@ -658,16 +658,11 @@ const Planner = struct {
         const a = try p.joinKey(rels, on_node.u.binary.left orelse return p.no(.join_condition));
         const b = try p.joinKey(rels, on_node.u.binary.right orelse return p.no(.join_condition));
         if (a.rel == b.rel) return p.no(.join_condition);
-        const fact = rels[0].id;
-        const probe, const dim = if (a.rel == fact) .{ a, b } else if (b.rel == fact) .{ b, a } else return p.no(.join_shape);
-        try p.checkJoinKeys(rels, probe, dim);
-        if (probe.ty != .int or dim.ty != .int) return p.no(.key_type);
-        // A dimension build is selective: the worked example marks both returns_netted joins so, store unfiltered.
-        const selective = dim.rel != fact;
+        try p.checkJoinKeys(rels, a, b);
+        if (a.ty != .int or b.ty != .int) return p.no(.key_type);
         try list.append(p.arena, .{
-            .probe = .{ .producer = plan.bindingId(probe.rel), .col_idx = probe.pos, .sql = probe.ty.int, .op = probe.op },
-            .build = .{ .producer = plan.bindingId(dim.rel), .col_idx = dim.pos, .sql = dim.ty.int, .op = dim.op },
-            .selective = selective,
+            .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
+            .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
         });
     }
 
@@ -1040,7 +1035,6 @@ const Planner = struct {
         }
         return .{
             .relations = rels,
-            .fact = rels[0].id,
             .joins = joins,
             .row = row,
             .keys = keys,
@@ -1150,17 +1144,17 @@ const Planner = struct {
         _ = p;
         const id = rels[at].id;
         for (joins) |j| {
-            const probe_i = for (rels, 0..) |rel, i| {
-                if (plan.bindingId(rel.id) == j.probe.producer) break i;
+            const left_i = for (rels, 0..) |rel, i| {
+                if (plan.bindingId(rel.id) == j.left.producer) break i;
             } else continue;
-            const build_i = for (rels, 0..) |rel, i| {
-                if (plan.bindingId(rel.id) == j.build.producer) break i;
+            const right_i = for (rels, 0..) |rel, i| {
+                if (plan.bindingId(rel.id) == j.right.producer) break i;
             } else continue;
-            const probe_name = rels[probe_i].names[j.probe.col_idx];
-            const build_name = rels[build_i].names[j.build.col_idx];
-            if (std.ascii.eqlIgnoreCase(probe_name, build_name)) continue;
-            if (j.probe.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(probe_name, name)) return true;
-            if (j.build.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(build_name, name)) return true;
+            const left_name = rels[left_i].names[j.left.col_idx];
+            const right_name = rels[right_i].names[j.right.col_idx];
+            if (std.ascii.eqlIgnoreCase(left_name, right_name)) continue;
+            if (j.left.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(left_name, name)) return true;
+            if (j.right.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(right_name, name)) return true;
         }
         return false;
     }

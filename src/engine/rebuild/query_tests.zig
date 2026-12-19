@@ -582,10 +582,16 @@ test "rebuild query: between two tables the larger is streamed, and its rows' or
     , filtered);
     try testing.expectEqual(@as(usize, 1), stats.count_passes);
     try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
-    // With a second dimension the fact is streamed or nothing is: a fact smaller than a dimension still declines.
-    try expectDeclined(.join_shape, "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st " ++
+    // With a second join the rule is the same: `date_dim` is streamed though `store` is written first, and `item`
+    // is probed from `store`, the build it joins. The frozen CLI's row.
+    _ = try expectText("{\"d_moy\":1,\"n\":7}\n", "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st " ++
         "JOIN 'date_dim.parquet' dd ON st.s_store_sk = dd.d_date_sk " ++
         "JOIN 'item.parquet' i ON st.s_store_sk = i.i_item_sk GROUP BY dd.d_moy");
+    // Two joins between the same pair leave `store` joined to nothing: not one row of each relation a tuple. The
+    // frozen CLI answers 12 rows ({"d_moy":1,"n":119} ...).
+    try expectDeclined(.join_shape, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk " ++
+        "JOIN 'store.parquet' st ON s.ss_item_sk = dd.d_moy GROUP BY dd.d_moy ORDER BY dd.d_moy");
 }
 
 const many_groups = "SELECT dd.d_date_sk, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s " ++
@@ -704,4 +710,157 @@ test "rebuild query: a row group whose statistics rule out its arm's filter is n
         "ON s.d = dd.d_date_sk GROUP BY dd.d_moy");
     try testing.expectEqual(@as(usize, 1), stats.count_passes);
     try testing.expectEqual(@as(usize, 6), stats.row_groups_pruned);
+}
+
+test "rebuild query: the largest table is streamed and each join probes from a table already joined" {
+    // Every expectation is the frozen CLI's output at -j1 and -j16 (the same rows). `store_sales` has 5,000 rows,
+    // `date_dim` 1,098, `tag` 90, `item` 25 and `store` 7.
+    // A chain (sales -> date -> store) under a total ORDER BY, then written smallest table first.
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":438,"paid":108392.56}
+        \\{"s_store_id":"store-B","n":371,"paid":91988.23}
+        \\{"s_store_id":"store-C","n":373,"paid":95209.82}
+        \\{"s_store_id":"store-D","n":374,"paid":92019.59}
+        \\{"s_store_id":"store-F","n":371,"paid":95403.13}
+        \\{"s_store_id":"store-G","n":375,"paid":93692.39}
+        \\{"s_store_id":null,"n":368,"paid":89907.88}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk JOIN 'store.parquet' st ON " ++
+        "dd.d_moy = st.s_store_sk GROUP BY st.s_store_id ORDER BY st.s_store_id");
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":438,"paid":108392.56}
+        \\{"s_store_id":"store-B","n":371,"paid":91988.23}
+        \\{"s_store_id":"store-C","n":373,"paid":95209.82}
+        \\{"s_store_id":"store-D","n":374,"paid":92019.59}
+        \\{"s_store_id":"store-F","n":371,"paid":95403.13}
+        \\{"s_store_id":"store-G","n":375,"paid":93692.39}
+        \\{"s_store_id":null,"n":368,"paid":89907.88}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store.parquet' st JOIN " ++
+        "'date_dim.parquet' dd ON dd.d_moy = st.s_store_sk JOIN 'store_sales.parquet' s ON " ++
+        "s.ss_sold_date_sk = dd.d_date_sk GROUP BY st.s_store_id ORDER BY st.s_store_id");
+
+    // The same chain where first-seen order shows: the streamed table's row order, whatever FROM says.
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":438,"paid":108392.56}
+        \\{"s_store_id":"store-D","n":374,"paid":92019.59}
+        \\{"s_store_id":"store-G","n":375,"paid":93692.39}
+        \\{"s_store_id":"store-C","n":373,"paid":95209.82}
+        \\{"s_store_id":"store-F","n":371,"paid":95403.13}
+        \\{"s_store_id":"store-B","n":371,"paid":91988.23}
+        \\{"s_store_id":null,"n":368,"paid":89907.88}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk JOIN 'store.parquet' st ON " ++
+        "dd.d_moy = st.s_store_sk GROUP BY st.s_store_id");
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":438,"paid":108392.56}
+        \\{"s_store_id":"store-D","n":374,"paid":92019.59}
+        \\{"s_store_id":"store-G","n":375,"paid":93692.39}
+        \\{"s_store_id":"store-C","n":373,"paid":95209.82}
+        \\{"s_store_id":"store-F","n":371,"paid":95403.13}
+        \\{"s_store_id":"store-B","n":371,"paid":91988.23}
+        \\{"s_store_id":null,"n":368,"paid":89907.88}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store.parquet' st JOIN " ++
+        "'date_dim.parquet' dd ON dd.d_moy = st.s_store_sk JOIN 'store_sales.parquet' s ON " ++
+        "s.ss_sold_date_sk = dd.d_date_sk GROUP BY st.s_store_id");
+
+    // A chain whose second build repeats keys (three tags an item): a row's matches nest in join order.
+    _ = try expectText(
+        \\{"t_tag":"t3","i_category":"cat-2","n":833}
+        \\{"t_tag":"t1","i_category":"cat-2","n":1666}
+        \\{"t_tag":"t2","i_category":"cat-3","n":1503}
+        \\{"t_tag":"t0","i_category":"cat-3","n":668}
+        \\{"t_tag":"t3","i_category":"cat-0","n":2002}
+        \\{"t_tag":"t1","i_category":"cat-0","n":1001}
+        \\{"t_tag":"t2","i_category":null,"n":334}
+        \\{"t_tag":"t0","i_category":null,"n":167}
+        \\{"t_tag":"t0","i_category":"cat-1","n":2162}
+        \\{"t_tag":"t2","i_category":"cat-1","n":1330}
+        \\
+    , "SELECT t.t_tag, it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it " ++
+        "ON s.ss_item_sk = it.i_item_sk JOIN 'tag.parquet' t ON it.i_item_sk = t.t_sk GROUP BY t.t_tag, " ++
+        "it.i_category");
+    _ = try expectText(
+        \\{"t_tag":"t3","i_category":"cat-2","n":833}
+        \\{"t_tag":"t1","i_category":"cat-2","n":1666}
+        \\{"t_tag":"t2","i_category":"cat-3","n":1503}
+        \\{"t_tag":"t0","i_category":"cat-3","n":668}
+        \\{"t_tag":"t3","i_category":"cat-0","n":2002}
+        \\{"t_tag":"t1","i_category":"cat-0","n":1001}
+        \\{"t_tag":"t2","i_category":null,"n":334}
+        \\{"t_tag":"t0","i_category":null,"n":167}
+        \\{"t_tag":"t0","i_category":"cat-1","n":2162}
+        \\{"t_tag":"t2","i_category":"cat-1","n":1330}
+        \\
+    , "SELECT t.t_tag, it.i_category, count(*) AS n FROM 'tag.parquet' t JOIN 'item.parquet' it ON " ++
+        "it.i_item_sk = t.t_sk JOIN 'store_sales.parquet' s ON s.ss_item_sk = it.i_item_sk GROUP BY " ++
+        "t.t_tag, it.i_category");
+
+    // A star written with a small table first, and an expression summed under ORDER BY and LIMIT.
+    _ = try expectText(
+        \\{"p_name":"p5","t_tag":"t3","n":1344,"paid":334483.06}
+        \\{"p_name":"p0","t_tag":"t3","n":1348,"paid":331880.68}
+        \\{"p_name":"p2","t_tag":"t3","n":1347,"paid":336009.45}
+        \\{"p_name":"p5","t_tag":"t1","n":1329,"paid":331141.51}
+        \\{"p_name":"p0","t_tag":"t1","n":1342,"paid":331994.64}
+        \\{"p_name":"p2","t_tag":"t1","n":1353,"paid":336730.33}
+        \\{"p_name":"p0","t_tag":"t0","n":1336,"paid":334776.30}
+        \\{"p_name":"p4","t_tag":"t0","n":1358,"paid":342688.60}
+        \\{"p_name":"p0","t_tag":"t2","n":1343,"paid":337706.72}
+        \\{"p_name":"p4","t_tag":"t2","n":1356,"paid":339920.94}
+        \\{"p_name":"p2","t_tag":"t2","n":1363,"paid":338910.14}
+        \\{"p_name":"p2","t_tag":"t0","n":1353,"paid":334529.06}
+        \\{"p_name":"p4","t_tag":"t1","n":1362,"paid":337754.64}
+        \\{"p_name":"p6","t_tag":"t1","n":1358,"paid":338369.22}
+        \\{"p_name":"p4","t_tag":"t3","n":1348,"paid":334236.68}
+        \\{"p_name":"p6","t_tag":"t3","n":1357,"paid":341560.55}
+        \\{"p_name":"p6","t_tag":"t2","n":1356,"paid":335768.30}
+        \\{"p_name":"p1","t_tag":"t2","n":1343,"paid":332256.94}
+        \\{"p_name":"p6","t_tag":"t0","n":1356,"paid":338830.12}
+        \\{"p_name":"p1","t_tag":"t0","n":1350,"paid":337387.54}
+        \\{"p_name":"p1","t_tag":"t3","n":1355,"paid":338936.89}
+        \\{"p_name":"p1","t_tag":"t1","n":1351,"paid":338748.39}
+        \\{"p_name":"p3","t_tag":"t3","n":1352,"paid":338155.52}
+        \\{"p_name":"p3","t_tag":"t1","n":1339,"paid":333908.55}
+        \\{"p_name":"p3","t_tag":"t0","n":1350,"paid":338543.52}
+        \\{"p_name":"p5","t_tag":"t0","n":1346,"paid":332286.42}
+        \\{"p_name":"p3","t_tag":"t2","n":1350,"paid":337167.60}
+        \\{"p_name":"p5","t_tag":"t2","n":1352,"paid":336925.22}
+        \\
+    , "SELECT p.p_name, t.t_tag, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'tag.parquet' t JOIN " ++
+        "'store_sales.parquet' s ON s.ss_item_sk = t.t_sk JOIN 'promo.parquet' p ON s.ss_sold_date_sk = " ++
+        "p.p_sk GROUP BY p.p_name, t.t_tag");
+    _ = try expectText(
+        \\{"ss_item_sk":16,"revenue":-798012.7965,"d_qoy":1}
+        \\{"ss_item_sk":6,"revenue":-812656.3855,"d_qoy":4}
+        \\{"ss_item_sk":26,"revenue":-929025.5340,"d_qoy":3}
+        \\{"ss_item_sk":21,"revenue":-955653.9990,"d_qoy":4}
+        \\{"ss_item_sk":10,"revenue":-1004985.8862,"d_qoy":1}
+        \\{"ss_item_sk":5,"revenue":-1008394.4206,"d_qoy":1}
+        \\{"ss_item_sk":18,"revenue":-1015765.9175,"d_qoy":3}
+        \\{"ss_item_sk":30,"revenue":-1018954.3273,"d_qoy":3}
+        \\{"ss_item_sk":17,"revenue":-1022924.7268,"d_qoy":3}
+        \\{"ss_item_sk":28,"revenue":-1075722.7320,"d_qoy":4}
+        \\
+    , "SELECT s.ss_item_sk, sum(s.ss_ext_sales_price * (1 - s.ss_net_paid)) AS revenue, dd.d_qoy FROM " ++
+        "'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE " ++
+        "dd.d_year = 2000 GROUP BY s.ss_item_sk, dd.d_qoy ORDER BY revenue DESC, s.ss_item_sk LIMIT 10");
+
+    // A filtered arm settles the streamed table by count: 50 kept rows against 1,098 make `date_dim` the stream, and
+    // its build (the 50) is probed first because it is the smaller of the two tables that join it.
+    _ = try expectText(
+        \\{"s_store_id":"store-D","n":4}
+        \\{"s_store_id":"store-G","n":5}
+        \\{"s_store_id":"store-B","n":4}
+        \\{"s_store_id":null,"n":4}
+        \\{"s_store_id":"store-C","n":4}
+        \\{"s_store_id":"store-F","n":4}
+        \\{"s_store_id":"store-A","n":4}
+        \\
+    , "WITH f AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' WHERE " ++
+        "ss_quantity > 99) SELECT st.s_store_id, count(*) AS n FROM f JOIN 'date_dim.parquet' dd ON f.d = " ++
+        "dd.d_date_sk JOIN 'store.parquet' st ON dd.d_moy = st.s_store_sk GROUP BY st.s_store_id");
 }

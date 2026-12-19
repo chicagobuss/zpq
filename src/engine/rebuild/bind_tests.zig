@@ -53,14 +53,14 @@ test "rebuild bind: returns_netted prints the A5 plan" {
     const got = buf.written();
     const want =
         \\relations
-        \\  s   (Rel 0, fact)  names k, d, sale, ret   types BIGINT, BIGINT, DECIMAL(7,2), DECIMAL(7,2)
+        \\  s   (Rel 0)  names k, d, sale, ret   types BIGINT, BIGINT, DECIMAL(7,2), DECIMAL(7,2)
         \\      arm 0  store_sales.parquet    leaf ss_store_sk, leaf ss_sold_date_sk, leaf ss_ext_sales_price, constant 0.00
         \\      arm 1  store_returns.parquet    leaf sr_store_sk, leaf sr_returned_date_sk, constant 0.00, leaf sr_return_amt
         \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
         \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 8
         \\  st   (Rel 2)  names s_store_sk, s_store_id   types BIGINT, VARCHAR
         \\      one arm, store.parquet    leaf s_store_sk, leaf s_store_id
-        \\joins  s.d = dd.d_date_sk (selective), s.k = st.s_store_sk (selective); BIGINT, op .column
+        \\joins  s.d = dd.d_date_sk, s.k = st.s_store_sk; BIGINT, op .column
         \\group  st.s_store_id (VARCHAR)
         \\aggs   sum(s.sale), sum(s.ret), sum(s.sale - s.ret)      inner type DECIMAL(8,2)
         \\outputs s_store_id VARCHAR, sales DECIMAL(38,2), returned DECIMAL(38,2), net DECIMAL(38,2)
@@ -81,12 +81,12 @@ const family = [_]struct { name: []const u8, sql: []const u8 }{
 
 const family_want = [_][]const u8{
     \\relations
-    \\  s   (Rel 0, fact)  names d, k, v   types BIGINT, BIGINT, DECIMAL(12,4)
+    \\  s   (Rel 0)  names d, k, v   types BIGINT, BIGINT, DECIMAL(12,4)
     \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_store_sk, cast leaf ss_ext_sales_price to DECIMAL(12,4)
     \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_web_site_sk, cast leaf ws_ext_sales_price to DECIMAL(12,4)
     \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 8
-    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk; BIGINT, op .column
     \\group  s.k (BIGINT)
     \\aggs   sum(s.v), count(*), avg(s.v)
     \\outputs k BIGINT, total DECIMAL(38,4), twice_avg DECIMAL(18,8), n BIGINT
@@ -94,12 +94,12 @@ const family_want = [_][]const u8{
     \\
     ,
     \\relations
-    \\  s   (Rel 0, fact)  names d, v   types BIGINT, DECIMAL(7,2)
+    \\  s   (Rel 0)  names d, v   types BIGINT, DECIMAL(7,2)
     \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_net_profit
     \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_net_profit   filter ws_item_sk < 0
     \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2001
-    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk; BIGINT, op .column
     \\group  dd.d_moy (BIGINT)
     \\aggs   sum(s.v), avg(s.v), min(s.v)
     \\outputs d_moy BIGINT, total DECIMAL(38,2), mean DECIMAL(11,6), lo DECIMAL(7,2)
@@ -107,13 +107,13 @@ const family_want = [_][]const u8{
     \\
     ,
     \\relations
-    \\  s   (Rel 0, fact)  names ch, d, v   types VARCHAR, BIGINT, DECIMAL(7,2)
+    \\  s   (Rel 0)  names ch, d, v   types VARCHAR, BIGINT, DECIMAL(7,2)
     \\      arm 0  store_sales.parquet    constant 'store', leaf ss_sold_date_sk, leaf ss_ext_sales_price   filter ss_quantity > 50
     \\      arm 1  web_sales.parquet    constant 'web', leaf ws_sold_date_sk, leaf ws_ext_sales_price   filter ws_quantity > 50
     \\      arm 2  catalog_sales.parquet    constant 'catalog', leaf cs_sold_date_sk, leaf cs_ext_sales_price   filter cs_quantity > 50
     \\  dd   (Rel 1)  names d_date_sk, d_year, d_qoy   types BIGINT, BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_qoy   filter d_year = 1999
-    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk; BIGINT, op .column
     \\group  s.ch (VARCHAR), dd.d_qoy (BIGINT)
     \\aggs   sum(s.v), sum(s.v), count(*)
     \\outputs ch VARCHAR, d_qoy BIGINT, total DECIMAL(38,2), per_row DOUBLE
@@ -121,14 +121,14 @@ const family_want = [_][]const u8{
     \\
     ,
     \\relations
-    \\  s   (Rel 0, fact)  names d, i, v   types BIGINT, BIGINT, DECIMAL(7,2)
+    \\  s   (Rel 0)  names d, i, v   types BIGINT, BIGINT, DECIMAL(7,2)
     \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_item_sk, leaf ss_net_paid
     \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_item_sk, leaf ws_net_paid
     \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2000 AND d_moy = 12
     \\  it   (Rel 2)  names i_item_sk, i_current_price, i_category   types BIGINT, DECIMAL(7,2), VARCHAR
     \\      one arm, item.parquet    leaf i_item_sk, leaf i_current_price, leaf i_category   filter i_current_price > 5000
-    \\joins  s.d = dd.d_date_sk (selective), s.i = it.i_item_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk, s.i = it.i_item_sk; BIGINT, op .column
     \\group  it.i_category (VARCHAR)
     \\aggs   sum(s.v), avg(s.v)
     \\outputs i_category VARCHAR, total DECIMAL(38,2), mean DECIMAL(11,6)
@@ -137,12 +137,12 @@ const family_want = [_][]const u8{
     \\
     ,
     \\relations
-    \\  s   (Rel 0, fact)  names d, v   types BIGINT, DECIMAL(7,2)
+    \\  s   (Rel 0)  names d, v   types BIGINT, DECIMAL(7,2)
     \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_net_paid
     \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, leaf ws_net_paid
     \\  dd   (Rel 1)  names d_date_sk, d_year   types BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year   filter d_year = 1776
-    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk; BIGINT, op .column
     \\group  (none)
     \\aggs   sum(s.v), count(*), avg(s.v)
     \\outputs total DECIMAL(38,2), mean1 DECIMAL(17,6), n BIGINT
@@ -150,12 +150,12 @@ const family_want = [_][]const u8{
     \\
     ,
     \\relations
-    \\  s   (Rel 0, fact)  names d, v   types BIGINT, BIGINT
+    \\  s   (Rel 0)  names d, v   types BIGINT, BIGINT
     \\      arm 0  store_sales.parquet    leaf ss_sold_date_sk, leaf ss_quantity   filter ss_item_sk < 0
     \\      arm 1  web_sales.parquet    leaf ws_sold_date_sk, cast leaf ws_quantity to BIGINT
     \\  dd   (Rel 1)  names d_date_sk, d_year, d_moy   types BIGINT, BIGINT, BIGINT
     \\      one arm, date_dim.parquet    leaf d_date_sk, leaf d_year, leaf d_moy   filter d_year = 2001
-    \\joins  s.d = dd.d_date_sk (selective); BIGINT, op .column
+    \\joins  s.d = dd.d_date_sk; BIGINT, op .column
     \\group  dd.d_moy (BIGINT)
     \\aggs   sum(s.v), max(s.v), count(*)
     \\outputs d_moy BIGINT, total BIGINT, hi BIGINT, n BIGINT
@@ -229,7 +229,6 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, src: plan.Sources, arena: s
     try w.writeAll("relations\n");
     for (p.relations) |rel| {
         try w.print("  {s}   (Rel {d}", .{ rel.qualifier, plan.relIndex(rel.id) });
-        if (rel.id == p.fact) try w.writeAll(", fact");
         try w.writeAll(")  names ");
         for (rel.names, 0..) |n, i| {
             if (i != 0) try w.writeAll(", ");
@@ -272,14 +271,13 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, src: plan.Sources, arena: s
     try w.writeAll("joins  ");
     for (p.joins, 0..) |j, i| {
         if (i != 0) try w.writeAll(", ");
-        try printBinding(w, p, j.probe);
+        try printBinding(w, p, j.left);
         try w.writeAll(" = ");
-        try printBinding(w, p, j.build);
-        if (j.selective) try w.writeAll(" (selective)");
+        try printBinding(w, p, j.right);
     }
     if (p.joins.len != 0) {
         try w.writeAll("; ");
-        try printType(p.relations[@backingInt(p.joins[0].probe.producer)].types[p.joins[0].probe.col_idx], w);
+        try printType(p.relations[@backingInt(p.joins[0].left.producer)].types[p.joins[0].left.col_idx], w);
         try w.writeAll(", op .column");
     }
     try w.writeByte('\n');
@@ -652,8 +650,8 @@ test "rebuild bind: family k + 1 join shapes bind through bindPlan" {
         var counts: bind.Counts = .{};
         const p = try bindFamily(arena.allocator(), sql, &files, &counts);
         try testing.expectEqual(@as(usize, 1), p.joins.len);
-        try testing.expectEqualDeep(op, p.joins[0].probe.op);
-        try testing.expectEqualDeep(bound_key.Op.column, p.joins[0].build.op);
+        try testing.expectEqualDeep(op, p.joins[0].left.op);
+        try testing.expectEqualDeep(bound_key.Op.column, p.joins[0].right.op);
     }
 }
 

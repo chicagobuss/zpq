@@ -673,6 +673,9 @@ const Run = struct {
         for (q.sources, p.agg_sources) |*to, from| {
             to.* = if (from) |elem| try mem_stage.cloneSchemaElem(a, elem, null) else null;
         }
+        // As `join_fold.takes`: without GROUP BY nothing charges a set of distinct values (the states' sets have no
+        // budget, and the shipping merge of them none either), so the shape is refused before any of it folds.
+        if (q.keys == null) for (q.calls) |call| if (call.func == .count_distinct) return r.no(.select_item);
         var f: Folded = .{ .winners = .{ .ledger = r.ledger } };
         defer f.deinit(r.gpa);
         // The workers' tables share the limit in smaller blocks until the answer is built.
@@ -833,18 +836,25 @@ const Run = struct {
         // A pool that starts no thread leaves the cursor untouched, and this thread takes every job.
         if (n == 1 or !spawn.runTree(Worker, ws, .{ .stack_size = 1 << 20 }, Worker.go)) ws[0].go();
         var failed: ?*const Worker = null;
+        var refused = false;
         for (ws) |*w| {
-            if (w.run.charged.refused.load(.monotonic)) r.charged.refused.store(true, .monotonic);
+            refused = refused or w.run.charged.refused.load(.monotonic);
             r.stats.pairs += w.run.stats.pairs;
             r.stats.kept += w.run.stats.kept;
             r.stats.probed += w.run.stats.probed;
-            // Which worker met which error is a race; the one reported is the earliest job's.
-            if (w.err != null and (failed == null or w.job < failed.?.job)) failed = w;
+            // Which worker met which error is a race, so timing must not pick the one reported: it is the earliest
+            // job's, a failure before any claim only when no job failed, and the lower worker's on a tie.
+            if (w.err == null) continue;
+            const earlier = if (failed) |f0| (w.job orelse jobs.items.len) < (f0.job orelse jobs.items.len) else true;
+            if (earlier) failed = w;
         }
         if (failed) |w| {
+            // Only its own refusal is this error's cause: another worker's must not turn a decline into a refusal.
+            if (w.run.charged.refused.load(.monotonic)) r.charged.refused.store(true, .monotonic);
             r.decline.* = w.decline;
             return w.err.?;
         }
+        if (refused) r.charged.refused.store(true, .monotonic);
         std.debug.assert(shared.done.load(.monotonic) == jobs.items.len);
     }
 };
@@ -884,8 +894,8 @@ const Worker = struct {
     winner: *agg.WinnerCharge,
     decline: ?Decline = null,
     err: ?anyerror = null,
-    /// The job it last claimed: where `err` was met.
-    job: usize = 0,
+    /// The job it last claimed, where `err` was met; none before its first claim.
+    job: ?usize = null,
     claimed: usize = 0,
 
     fn go(w: *Worker) void {
@@ -958,9 +968,10 @@ const Worker = struct {
         defer rg_arena.deinit();
         const first = s.joins[0].probe;
         while (!s.failed.load(.monotonic)) {
-            w.job = w.claim() orelse break;
-            const arm = s.jobs[w.job].arm;
-            const rg_idx = s.jobs[w.job].rg;
+            const job = w.claim() orelse break;
+            w.job = job;
+            const arm = s.jobs[job].arm;
+            const rg_idx = s.jobs[job].rg;
             var pass: Pass = undefined;
             try pass.init(charged, r.ledger, arm.file, arm.leaves, rg_idx);
             defer pass.deinit();
@@ -989,7 +1000,7 @@ const Worker = struct {
             x.arm = arm;
             x.decoded = got.batch.cols;
             x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
-            x.job = w.job;
+            x.job = job;
             x.folded = 0;
             const selected: ?*const selection.SelectionVector = if (got.selected) |*sel| sel else null;
             const rows: @FieldType(bound_key.Source, "rows") = .{ .batch = &x.batch, .selected = selected };

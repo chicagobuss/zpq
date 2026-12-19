@@ -602,6 +602,19 @@ test "rebuild review: unqualified column inside an aggregate declines column" {
     );
 }
 
+// Fixcheck finding 3 CASE form. frozen CLI:
+// {"d_moy":1,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":8023}
+// {"d_moy":2,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":6016}
+// walkCols declines CASE by name before aggCall.
+test "rebuild review: unqualified column inside aggregate CASE declines clause" {
+    try expectDecline(.clause,
+        \\SELECT dd.d_moy, sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
 // Fixcheck finding 4. frozen CLI:
 // zpq query: unknown column `col1`
 test "rebuild review: unaliased CTE CAST declines cte" {

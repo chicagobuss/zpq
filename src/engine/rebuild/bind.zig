@@ -170,7 +170,6 @@ const Planner = struct {
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
         try p.fillFiles(sel, built);
-        try p.refuseUnqualifiedAgg(sel);
         const join_list = try p.bindJoins(sel.from.?, built);
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
@@ -461,74 +460,6 @@ const Planner = struct {
             },
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BLOB, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL, c.LP_EXPR_STAR => {},
             else => return p.no(.clause),
-        }
-    }
-
-    fn refuseUnqualifiedAgg(p: *Planner, sel: anytype) PlanError!void {
-        for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.refuseUnqualifiedInAgg(rc);
-        if (sel.having) |h| try p.refuseUnqualifiedInAgg(h);
-    }
-
-    fn refuseUnqualifiedInAgg(p: *Planner, node: *const c.LpNode) PlanError!void {
-        switch (node.kind) {
-            c.LP_RESULT_COLUMN => if (node.u.result_column.expr) |e| try p.refuseUnqualifiedInAgg(e),
-            c.LP_EXPR_BINARY_OP => {
-                if (node.u.binary.left) |l| try p.refuseUnqualifiedInAgg(l);
-                if (node.u.binary.right) |r| try p.refuseUnqualifiedInAgg(r);
-            },
-            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.refuseUnqualifiedInAgg(x),
-            c.LP_EXPR_FUNCTION => {
-                if (sql_parser.isAggregateCall(node)) {
-                    for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedCol(a);
-                    if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedCol(flt);
-                } else {
-                    for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedInAgg(a);
-                    if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedInAgg(flt);
-                }
-            },
-            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.refuseUnqualifiedInAgg(e),
-            c.LP_EXPR_BETWEEN => {
-                const b = node.u.between;
-                if (b.expr) |e| try p.refuseUnqualifiedInAgg(e);
-                if (b.low) |lo| try p.refuseUnqualifiedInAgg(lo);
-                if (b.high) |hi| try p.refuseUnqualifiedInAgg(hi);
-            },
-            c.LP_EXPR_IN => {
-                const in = node.u.in;
-                if (in.expr) |e| try p.refuseUnqualifiedInAgg(e);
-                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.refuseUnqualifiedInAgg(v);
-            },
-            else => {},
-        }
-    }
-
-    fn refuseUnqualifiedCol(p: *Planner, node: *const c.LpNode) PlanError!void {
-        switch (node.kind) {
-            c.LP_EXPR_COLUMN_REF => {
-                if (node.u.column_ref.table == null and node.u.column_ref.column != null) return p.no(.column);
-            },
-            c.LP_EXPR_BINARY_OP => {
-                if (node.u.binary.left) |l| try p.refuseUnqualifiedCol(l);
-                if (node.u.binary.right) |r| try p.refuseUnqualifiedCol(r);
-            },
-            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.refuseUnqualifiedCol(x),
-            c.LP_EXPR_FUNCTION => {
-                for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.refuseUnqualifiedCol(a);
-                if (nodeOf(node.u.function.filter)) |flt| try p.refuseUnqualifiedCol(flt);
-            },
-            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.refuseUnqualifiedCol(e),
-            c.LP_EXPR_BETWEEN => {
-                const b = node.u.between;
-                if (b.expr) |e| try p.refuseUnqualifiedCol(e);
-                if (b.low) |lo| try p.refuseUnqualifiedCol(lo);
-                if (b.high) |hi| try p.refuseUnqualifiedCol(hi);
-            },
-            c.LP_EXPR_IN => {
-                const in = node.u.in;
-                if (in.expr) |e| try p.refuseUnqualifiedCol(e);
-                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.refuseUnqualifiedCol(v);
-            },
-            else => {},
         }
     }
 
@@ -1085,6 +1016,9 @@ const Planner = struct {
     }
 
     fn aggCall(p: *Planner, node: *const c.LpNode, synth: *const schema.FileMetaData, alias: ?[]const u8, display: []const u8, post: bool) PlanError!agg.AggCall {
+        for (sql_join.columnRefs(@constCast(node), p.arena) catch return error.OutOfMemory) |ref| {
+            if (ref.u.column_ref.table == null) return p.no(.column);
+        }
         var syn = p.lower.aggregate(node, alias, display) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.select_item),

@@ -581,6 +581,7 @@ test "rebuild query: between two tables the larger is streamed, and its rows' or
         \\
     , filtered);
     try testing.expectEqual(@as(usize, 1), stats.count_passes);
+    try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
     // With a second dimension the fact is streamed or nothing is: a fact smaller than a dimension still declines.
     try expectDeclined(.join_shape, "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st " ++
         "JOIN 'date_dim.parquet' dd ON st.s_store_sk = dd.d_date_sk " ++
@@ -668,4 +669,39 @@ test "rebuild query: bytes that are not strings, and a table of several files, a
     const text = try planText("select count(*) as n, max(a.id) as hi" ++ join, 64 << 20, null, &why);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("{\"n\":60,\"hi\":59}\n", text);
+}
+
+test "rebuild query: a row group whose statistics rule out its arm's filter is not read" {
+    // Every expectation is the frozen CLI's output. `store_sales` has three row groups, `ss_item_sk` 1 to 30 in each.
+    const arms = "WITH s AS (SELECT ss_sold_date_sk AS d, ss_quantity AS v FROM 'store_sales.parquet' " ++
+        "WHERE ss_item_sk {s} UNION ALL SELECT ws_sold_date_sk, CAST(ws_quantity AS BIGINT) " ++
+        "FROM 'web_sales.parquet') " ++
+        "SELECT dd.d_moy, sum(s.v) AS total, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk " ++
+        "WHERE dd.d_year = 2001 AND dd.d_moy < 3 GROUP BY dd.d_moy ORDER BY dd.d_moy";
+    // The streamed relation: no row of the arm can pass, so none of its row groups is a job.
+    var stats = try expectText(
+        "{\"d_moy\":1,\"total\":7040,\"n\":128}\n{\"d_moy\":2,\"total\":5157,\"n\":110}\n",
+        std.fmt.comptimePrint(arms, .{"< 0"}),
+    );
+    try testing.expectEqual(@as(usize, 3), stats.row_groups_pruned);
+    // Its counterpart keeps rows of every row group: nothing is pruned.
+    stats = try expectText(
+        "{\"d_moy\":1,\"total\":7245,\"n\":133}\n{\"d_moy\":2,\"total\":5361,\"n\":114}\n",
+        std.fmt.comptimePrint(arms, .{"< 2"}),
+    );
+    try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
+    // A dimension's build: `d_year` is 1999 to 2002 in the one row group of `date_dim`.
+    const dim = "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year {s} AND dd.d_moy = 1 GROUP BY dd.d_moy ORDER BY dd.d_moy";
+    stats = try expectText("", std.fmt.comptimePrint(dim, .{"< 1000"}));
+    try testing.expectEqual(@as(usize, 1), stats.row_groups_pruned);
+    stats = try expectText("{\"d_moy\":1,\"n\":140}\n", std.fmt.comptimePrint(dim, .{"< 2000"}));
+    try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
+    // The pass that only counts (`ss_quantity` is 1 to 100), then the same arm as the build of the swapped join: its
+    // three row groups are passed over twice. The counterpart that keeps 50 rows is the test above.
+    stats = try expectText("", "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' " ++
+        "WHERE ss_quantity > 100) SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd " ++
+        "ON s.d = dd.d_date_sk GROUP BY dd.d_moy");
+    try testing.expectEqual(@as(usize, 1), stats.count_passes);
+    try testing.expectEqual(@as(usize, 6), stats.row_groups_pruned);
 }

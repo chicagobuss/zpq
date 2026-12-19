@@ -28,6 +28,7 @@ const agg_column = @import("../../core/consumer/agg_column.zig");
 const agg_coded = @import("../../core/expr/agg_coded.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
+const filter_prune = @import("../../core/filter/prune.zig");
 const selection = @import("../../core/filter/selection.zig");
 const ast = @import("../../core/expr/ast.zig");
 const core_memory = @import("../../core/memory.zig");
@@ -61,7 +62,17 @@ pub const Stats = struct {
     /// SQL parses, and passes that only counted the fact's filtered rows to settle the join order.
     parses: usize = 0,
     count_passes: usize = 0,
+    /// Row groups a pass did not read because their statistics rule out its arm's filter. A relation that is
+    /// counted and then read is passed twice.
+    row_groups_pruned: usize = 0,
 };
+
+/// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
+/// (`row_auto.zig`), under which such a row group is never read.
+fn pruned(file: *const File, filter: ?filter_ast.Filter, rg: usize) bool {
+    const f = filter orelse return false;
+    return filter_prune.pruneRowGroup(&file.meta.row_groups.items[rg], f, &file.meta) == .skip;
+}
 
 /// One declared pass over a replayable local snapshot, through the shipping row-group gate.
 const Pass = struct {
@@ -78,6 +89,8 @@ const Pass = struct {
         ledger: *core_memory.SharedBudget,
         file: *const File,
         leaves: []const usize,
+        /// The arm's filter: a row group it rules out (`pruned`) is not read.
+        filter: ?filter_ast.Filter,
         /// A worker's job: only this row group is read, and its bytes are the caller's to have drawn.
         only: ?usize,
     ) !void {
@@ -91,7 +104,7 @@ const Pass = struct {
         var largest: usize = 0;
         for (ranges, 0..) |*out, rg| {
             out.* = null;
-            if (only != null and only.? != rg) continue;
+            if ((only != null and only.? != rg) or pruned(file, filter, rg)) continue;
             out.* = try scratch.alloc(local_reader.Range, leaves.len);
             largest = @max(largest, try window(file, leaves, rg, out.*.?));
         }
@@ -437,9 +450,13 @@ const Run = struct {
         for (rel.arms) |*arm| {
             if (arm.of.empty) continue;
             var pass: Pass = undefined;
-            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.leaves, null);
+            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.leaves, arm.of.filter, null);
             defer pass.deinit();
             for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
+                if (pruned(arm.file, arm.of.filter, rg_idx)) {
+                    r.stats.row_groups_pruned += 1;
+                    continue;
+                }
                 _ = rg_arena.reset(.free_all);
                 const ra = rg_arena.allocator();
                 const got = try decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, &pass);
@@ -511,9 +528,13 @@ const Run = struct {
         for (rel.arms) |*arm| {
             if (arm.of.empty or arm.of.filter == null) continue;
             var pass: Pass = undefined;
-            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.filter_leaves, null);
+            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.filter_leaves, arm.of.filter, null);
             defer pass.deinit();
             for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
+                if (pruned(arm.file, arm.of.filter, rg_idx)) {
+                    r.stats.row_groups_pruned += 1;
+                    continue;
+                }
                 _ = arena.reset(.free_all);
                 const a = arena.allocator();
                 const f = arm.of.filter;
@@ -827,6 +848,10 @@ const Run = struct {
             if (arm.of.empty) continue;
             const ranges = try a.alloc(local_reader.Range, arm.leaves.len);
             for (0..arm.file.meta.row_groups.items.len) |rg| {
+                if (pruned(arm.file, arm.of.filter, rg)) {
+                    r.stats.row_groups_pruned += 1;
+                    continue;
+                }
                 try jobs.append(a, .{ .arm = arm, .rg = rg });
                 largest = @max(largest, try Pass.window(arm.file, arm.leaves, rg, ranges));
             }
@@ -1012,7 +1037,7 @@ const Worker = struct {
             const arm = s.jobs[job].arm;
             const rg_idx = s.jobs[job].rg;
             var pass: Pass = undefined;
-            try pass.init(charged, r.ledger, arm.file, arm.leaves, rg_idx);
+            try pass.init(charged, r.ledger, arm.file, arm.leaves, null, rg_idx);
             defer pass.deinit();
             _ = rg_arena.reset(.free_all);
             const ra = rg_arena.allocator();

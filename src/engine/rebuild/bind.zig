@@ -22,6 +22,7 @@ const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
 const hash_join = @import("../../core/join/hash_join.zig");
 const owner_support = @import("../../core/scan/owner_support.zig");
+const TextKind = @import("../text_types.zig").TextKind;
 
 /// Why a query is not this slice's. The caller reports it; the query is not run another way.
 pub const Decline = enum {
@@ -1326,7 +1327,8 @@ fn typeOfElem(p: *Planner, elem: schema.SchemaElement) PlanError!plan.Type {
     };
     const phys = elem.type orelse return error.UnsupportedColumnType;
     return switch (phys) {
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => .text,
+        // Shipping's classifier (`text_types.TextKind.of`): a UUID, BLOB, FLOAT16 or INTERVAL is not a string.
+        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => if (TextKind.of(elem) == .utf8) .text else p.cannotRun(.text),
         .FLOAT, .DOUBLE => .double,
         .BOOLEAN, .INT32, .INT64 => p.cannotRun(heldType(elem)),
         else => error.UnsupportedColumnType,

@@ -908,28 +908,26 @@ const Planner = struct {
                 rc = rc.u.result_column.expr orelse return p.no(.select_item);
             }
             nodes[i] = rc;
-            const written: ?[]const u8 = if (alias != null) blk: {
-                const expr_c = c.lp_ast_to_sql(@constCast(rc), p.lp) orelse return p.no(.select_item);
-                break :blk try p.arena.dupe(u8, std.mem.span(expr_c));
-            } else null;
+            const cli_name = try p.selectName(rc, true);
+            // Aliased items keep the written text so HAVING and ORDER BY match `sum(s.v)`.
+            const written = if (alias == null) cli_name else try p.selectName(rc, false);
             if (sql_parser.isAggregateCall(rc)) {
-                const call = try p.aggCall(rc, row, alias, false);
+                const call = try p.aggCall(rc, row, alias, cli_name, false);
                 try aggs.append(p.arena, call);
-                select_cols[i] = .{ .expr = written orelse call.alias, .alias = alias, .role = .agg };
+                select_cols[i] = .{ .expr = written, .alias = alias, .role = .agg };
             } else if (rc.kind == c.LP_EXPR_COLUMN_REF) {
                 const ref = try p.colRef(rels, rc);
                 const at = for (grouped, 0..) |g, gi| {
                     if (g.rel == ref.rel and g.pos == ref.pos) break gi;
                 } else return p.no(.group_by);
-                const rel = rels[plan.relIndex(ref.rel)];
                 select_cols[i] = .{
-                    .expr = written orelse rel.names[ref.pos],
+                    .expr = written,
                     .alias = alias,
                     .role = .key,
                     .bound_expr = keys[at],
                 };
             } else if (isPostAgg(rc)) {
-                select_cols[i] = .{ .expr = written orelse alias orelse "derived", .alias = alias, .role = .derived };
+                select_cols[i] = .{ .expr = written, .alias = alias, .role = .derived };
             } else return p.no(.select_item);
         }
         for (select_cols, 0..) |*sc, i| if (sc.role == .derived) {
@@ -980,13 +978,13 @@ const Planner = struct {
         result_order.post = any_derived;
         result_order.hidden = hidden.items;
         for (hidden.items[0..post_hidden], hidden_nodes.items) |h, node|
-            try aggs.append(p.arena, try p.aggCall(node, row, h.alias, true));
+            try aggs.append(p.arena, try p.aggCall(node, row, h.alias, h.alias orelse try p.selectName(node, true), true));
         if (p.lower.hidden.items.len != hidden.items.len - post_hidden) return p.no(.clause);
         for (hidden.items[post_hidden..], p.lower.hidden.items, 0..) |*h, node, hi| switch (h.role) {
             .agg => {
                 const alias = h.alias orelse try std.fmt.allocPrint(p.arena, "{s}{d}", .{ sql_parser.hidden_alias, hi });
                 h.alias = alias;
-                try aggs.append(p.arena, try p.aggCall(node, row, alias, true));
+                try aggs.append(p.arena, try p.aggCall(node, row, alias, alias, true));
             },
             .key => {
                 if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.group_by);
@@ -1120,8 +1118,24 @@ const Planner = struct {
         return meta;
     }
 
-    fn aggCall(p: *Planner, node: *const c.LpNode, synth: *const schema.FileMetaData, alias: ?[]const u8, post: bool) PlanError!agg.AggCall {
-        var syn = p.lower.aggregate(node, alias, alias orelse "agg") catch |err| switch (err) {
+    /// Shipping SELECT names an item with `sql_parser.selectColumn`. The join drops table qualifiers first, so
+    /// `sum(s.amount)` is named `sum(amount)`.
+    fn selectName(p: *Planner, node: *const c.LpNode, strip: bool) PlanError![]const u8 {
+        const named: *c.LpNode = if (strip) blk: {
+            const clone: *c.LpNode = c.lp_node_clone(p.lp, @constCast(node)) orelse return error.OutOfMemory;
+            dropQualifiers(clone);
+            break :blk clone;
+        } else @constCast(node);
+        var col: ast.SelectColumn = .{ .expr = "" };
+        sql_parser.selectColumn(named, p.lp, p.arena, &col) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.select_item),
+        };
+        return col.expr;
+    }
+
+    fn aggCall(p: *Planner, node: *const c.LpNode, synth: *const schema.FileMetaData, alias: ?[]const u8, display: []const u8, post: bool) PlanError!agg.AggCall {
+        var syn = p.lower.aggregate(node, alias, display) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.select_item),
         };
@@ -1419,6 +1433,18 @@ fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Li
         .GtEq => ord != .lt,
     };
     return if (holds) .true_ else .false_;
+}
+
+fn dropQualifiers(node: *c.LpNode) void {
+    const Visit = struct {
+        fn enter(_: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+            if (n.*.kind == c.LP_EXPR_COLUMN_REF) n.*.u.column_ref.table = null;
+            if (n.*.kind == c.LP_EXPR_STAR) n.*.u.star.table = null;
+            return 0;
+        }
+    };
+    var visitor: c.LpVisitor = .{ .user_data = null, .enter = Visit.enter, .leave = null };
+    _ = c.lp_ast_walk(node, &visitor);
 }
 
 fn isPostAgg(node: *const c.LpNode) bool {

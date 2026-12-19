@@ -294,6 +294,81 @@ test "rebuild review: a k + 1 join answers" {
     );
 }
 
+// frozen CLI unaliased sum(qualified col):
+// {"d_moy":8,"sum(ss_quantity)":6761}
+test "rebuild review: unaliased sum(qualified col) keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":8,"sum(ss_quantity)":6761}
+        \\
+    ,
+        \\SELECT dd.d_moy, sum(s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI count(*):
+// {"d_moy":8,"count(*)":124}
+test "rebuild review: unaliased count(*) keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":8,"count(*)":124}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI avg(x) * 2 unaliased:
+// {"d_moy":8,"avg(ss_quantity) * 2":109.04838709677419}
+test "rebuild review: unaliased avg(x) * 2 keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":8,"avg(ss_quantity) * 2":109.04838709677419}
+        \\
+    ,
+        \\SELECT dd.d_moy, avg(s.ss_quantity) * 2
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI key column unaliased:
+// {"d_moy":8}
+test "rebuild review: unaliased key column keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":8}
+        \\
+    ,
+        \\SELECT dd.d_moy
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI count(DISTINCT x):
+// {"d_moy":8,"count(DISTINCT ss_item_sk)":30}
+test "rebuild review: unaliased count(DISTINCT x) keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":8,"count(DISTINCT ss_item_sk)":30}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(DISTINCT s.ss_item_sk)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

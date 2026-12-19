@@ -95,7 +95,7 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
             defer testing.allocator.free(text);
             try testing.expect(std.mem.startsWith(u8, text, "{\"bucket\":30,\"total\":239807672958224299734,"));
         } else |err| {
-            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+            try testing.expectEqual(error.ExceededMemoryBudget, err);
             refused += 1;
         }
         try testing.expectEqual(@as(?Decline, null), why);

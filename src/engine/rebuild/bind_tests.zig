@@ -568,6 +568,65 @@ fn resolvePrefixed(a: std.mem.Allocator, sql: []const u8, prefix: []const u8) ![
     return out;
 }
 
+test "rebuild bind: plan strings survive parser destroy" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    const having = try bindFamily(arena.allocator(), family[3].sql, &stand, &counts);
+    const lit = having.result_order.having.?.cmp.literal;
+    try testing.expect(lit == .number);
+    try testing.expectEqualStrings("1000", lit.number);
+    const hidden_avg = try bindFamily(arena.allocator(), family[0].sql, &stand, &counts);
+    try testing.expect(hidden_avg.result_order.hidden.len != 0);
+    try testing.expectEqualStrings("avg", hidden_avg.result_order.hidden[0].expr);
+    const tagged = try bindFamily(arena.allocator(), family[2].sql, &stand, &counts);
+    try testing.expectEqual(@as(usize, 2), tagged.result_order.hidden.len);
+    try testing.expectEqualStrings("sum", tagged.result_order.hidden[0].expr);
+    try testing.expectEqualStrings("count", tagged.result_order.hidden[1].expr);
+    try testing.expect(tagged.relations[0].arms[0].values[0] == .constant);
+    try testing.expectEqualStrings("store", tagged.relations[0].arms[0].values[0].constant.text);
+    try testing.expectEqualStrings("s", tagged.relations[0].qualifier);
+    try testing.expectEqualStrings("total", tagged.select[2].alias.?);
+}
+
+// frozen CLI DATE-key join:
+// {"d_date":11170,"n":4}
+// The rebuild cannot run DATE keys, so it declines by name and the old path answers.
+test "rebuild bind: a DATE-key join declines by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\SELECT dd.d_date, count(*) AS n
+        \\FROM 'store.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date
+        \\GROUP BY dd.d_date
+    );
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+    try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+}
+
+// frozen CLI DATE vs BIGINT:
+// zpq query: the join compares s_rec_start_date with a key of another SQL type; a join's keys must share one
+test "rebuild bind: a DATE key against BIGINT keeps today's mismatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\SELECT count(*) FROM 'store.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date_sk
+    );
+    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+}
+
 test "rebuild bind: a wrong column and a wrong type keep today's error names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -576,9 +635,12 @@ test "rebuild bind: a wrong column and a wrong type keep today's error names" {
     var counts: bind.Counts = .{};
     var why: ?bind.Decline = null;
     const bad_col = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_no_such AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk");
+    // frozen CLI: zpq query: unknown column referenced in expression
     try testing.expectError(error.UnknownColumn, bind.bindPlan(arena.allocator(), bad_col, stand.sources(), &why, &counts));
     const bad_ty = try resolveSql(arena.allocator(), "WITH s AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' UNION ALL SELECT ws_sold_date_sk, ws_net_paid FROM 'web_sales.parquet') SELECT sum(s.v) FROM s JOIN 'store.parquet' st ON s.d = st.s_store_id");
-    try testing.expectError(error.UnsupportedColumnType, bind.bindPlan(arena.allocator(), bad_ty, stand.sources(), &why, &counts));
+    // frozen CLI: zpq query: the join compares d with a key of another SQL type; a join's keys must share one
+    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), bad_ty, stand.sources(), &why, &counts));
+    // Fixture tables have no FLOAT, DOUBLE, BOOLEAN or INT96 column, so there is no unkeyable join key to run.
 }
 
 test "rebuild bind: returns_netted keeps sale and ret on their arms" {

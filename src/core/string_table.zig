@@ -170,7 +170,7 @@ pub const Sink = struct {
             for (rows) |r| maximum = @max(maximum, r);
         }
         _ = std.math.add(u64, view.input_base, maximum) catch return error.BadColumn;
-        var charged: memory.Charged = .{ .child = std.heap.page_allocator, .budget = self.state.ledger };
+        var charged: memory.Charged = .{ .child = self.state.gpa, .budget = self.state.ledger };
         var scratch = std.heap.ArenaAllocator.init(charged.allocator());
         defer scratch.deinit();
         self.windows(view, lookup, ci, &scratch) catch |err| return charged.refusal(err);

@@ -1,108 +1,13 @@
-//! Tests of the private SQL entries in query.zig, through `run`, `runWith` and `runPlan` alone.
+//! Tests of the private SQL entry in query.zig, through `runPlan` and `runPlanWith` alone.
 
 const std = @import("std");
 const linux = @import("builtin").os.tag == .linux;
 const query = @import("query.zig");
 const local_fs = @import("../../local_fs.zig");
 const core_memory = @import("../../core/memory.zig");
-const run = query.run;
-const runWith = query.runWith;
 const Decline = query.Decline;
-const Side = query.Side;
 const Stats = query.Stats;
 const testing = std.testing;
-
-/// Fixture paths in the repository root (the core test runner's working directory).
-fn fixtureSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
-    var resolved = sql;
-    inline for (.{ "probe", "probe_swapped", "build", "big", "build_two_groups" }) |name| {
-        const path = "'src/engine/rebuild/testdata/" ++ name ++ ".parquet'";
-        resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", path);
-    }
-    return resolved;
-}
-
-const Ran = struct { text: []u8, stats: Stats };
-
-fn runText(sql: []const u8, limit: usize, selective: bool, why: *?Decline) !Ran {
-    var ledger: core_memory.SharedBudget = .{ .limit = limit };
-    // Whatever the outcome, the query gives back everything it drew.
-    defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger not returned");
-    defer testing.expect(ledger.peak.load(.monotonic) <= limit) catch @panic("ledger overdrawn");
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const resolved = try fixtureSql(arena.allocator(), sql);
-    var answer = try runWith(testing.allocator, &ledger, resolved, why, .{ .selective = selective });
-    defer answer.deinit();
-    return .{ .text = try answer.json(testing.allocator), .stats = answer.stats };
-}
-
-fn expectAnswer(want: []const u8, probe: Side, sql: []const u8) !Stats {
-    var why: ?Decline = null;
-    const plain = try runText(sql, 64 << 20, false, &why);
-    defer testing.allocator.free(plain.text);
-    try testing.expectEqualStrings(want, plain.text);
-    try testing.expectEqual(probe, plain.stats.probe);
-    // The filter is off unless asked for: every kept row reaches the hash probe.
-    try testing.expectEqual(plain.stats.kept, plain.stats.probed);
-    const filtered = try runText(sql, 64 << 20, true, &why);
-    defer testing.allocator.free(filtered.text);
-    try testing.expectEqualStrings(want, filtered.text);
-    try testing.expectEqual(plain.stats.pairs, filtered.stats.pairs);
-    try testing.expectEqual(plain.stats.kept, filtered.stats.kept);
-    try testing.expect(filtered.stats.probed <= filtered.stats.kept);
-    return filtered.stats;
-}
-
-fn expectDeclined(want: Decline, sql: []const u8) !void {
-    var why: ?Decline = null;
-    try testing.expectError(error.RebuildDeclined, runText(sql, 64 << 20, false, &why));
-    try testing.expectEqual(@as(?Decline, want), why);
-}
-
-const union_arms = "with s as (select * from 'probe' where idx < 2 union all select * from 'probe' where idx > 2) ";
-
-test "rebuild query: union arms in order, a computed key, duplicate builds and a NULL group, through KeyProbe" {
-    const stats = try expectAnswer(
-        "[[30, 27, 3], [20, 14, 2], [null, 19, 2]]",
-        .left,
-        union_arms ++ "select b.bucket, sum(s.amount), count(*) from s join 'build' b on s.k + 3 = b.k " ++
-            "group by b.bucket",
-    );
-    try testing.expectEqual([2]u64{ 7, 5 }, stats.rows);
-    // Seven rows pass the arms' WHERE; the NULL key and the key with no build row never reach the hash probe.
-    try testing.expectEqual(@as(u64, 7), stats.kept);
-    try testing.expectEqual(@as(u64, 5), stats.probed);
-    try testing.expectEqual(@as(u64, 7), stats.pairs);
-}
-
-test "rebuild query: the larger filtered side probes wherever FROM puts it, and the select list keeps its order" {
-    _ = try expectAnswer(
-        "[[4, 4, 4], [2, 9, 2], [1, -3, 4]]",
-        .right,
-        union_arms ++ "select count(*), s.k, sum(b.idx) from 'build' b join s on s.k + 3 = b.k group by s.k",
-    );
-}
-
-test "rebuild query: row groups stream in order and a SUM past 64 bits is exact" {
-    const stats = try expectAnswer(
-        "[[30, 239807672958224299734, 52], [20, 239807672958224299734, 52], [null, 239807672958224299994, 52]]",
-        .left,
-        "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build' b on s.k = b.k - 5 group by b.bucket",
-    );
-    try testing.expectEqual(@as(u64, 5000), stats.kept);
-    try testing.expectEqual(@as(u64, 104), stats.probed);
-    const none = "select b.bucket, count(*) from 'big' s join 'build' b on s.k = b.k + 500 group by b.bucket";
-    _ = try expectAnswer("[]", .left, none);
-}
-
-test "rebuild query: a key that overflows in a kept row is the query's error, and a dropped row's is not" {
-    var why: ?Decline = null;
-    const sql = "select b.bucket, count(*) from 'probe' s join 'build' b on s.k + 3 = b.k group by b.bucket";
-    try testing.expectError(error.IntegerOverflowAdd, runText(sql, 64 << 20, false, &why));
-    try testing.expectError(error.IntegerOverflowAdd, runText(sql, 64 << 20, true, &why));
-    try testing.expectEqual(@as(?Decline, null), why);
-}
 
 fn openFdCount() !usize {
     if (comptime !linux) return 0;
@@ -114,20 +19,81 @@ fn openFdCount() !usize {
     return n;
 }
 
+// The first slice's fixtures (testdata/*.parquet): a UNION ALL fact with a computed key, NULL groups, sums past 64
+// bits. Each text is what the frozen db97b030 CLI printed for the same SQL.
+
+const arm = "select idx, k, amount from 'probe' where idx ";
+const union_arms = "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 2) ";
+const union_sql = union_arms ++ "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b " ++
+    "on s.k + 3 = b.k group by b.bucket";
+const union_want =
+    \\{"bucket":30,"total":27,"n":3}
+    \\{"bucket":20,"total":14,"n":2}
+    \\{"bucket":null,"total":19,"n":2}
+    \\
+;
+
+fn expectText(want: []const u8, sql: []const u8) !Stats {
+    var stats: Stats = .{};
+    for (fanouts) |fanout| {
+        var why: ?Decline = null;
+        const text = try planTextWith(sql, 64 << 20, &stats, &why, fanout);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(want, text);
+    }
+    return stats;
+}
+
+fn expectDeclined(want: Decline, sql: []const u8) !void {
+    var why: ?Decline = null;
+    try testing.expectError(error.RebuildDeclined, planText(sql, 64 << 20, null, &why));
+    try testing.expectEqual(@as(?Decline, want), why);
+}
+
+test "rebuild query: union arms in order, a computed key, duplicate builds and a NULL group, through KeyProbe" {
+    const stats = try expectText(union_want, union_sql);
+    // Seven rows pass the arms' WHERE; the NULL key and the key with no build row never reach the hash probe.
+    try testing.expectEqual(@as(u64, 7), stats.kept);
+    try testing.expectEqual(@as(u64, 5), stats.probed);
+    try testing.expectEqual(@as(u64, 7), stats.pairs);
+}
+
+const big_sql = "select b.bucket, sum(s.amount) as total, count(*) as n from 'big' s join 'build' b " ++
+    "on s.k = b.k - 5 group by b.bucket";
+
+test "rebuild query: row groups stream in order and a SUM past 64 bits is exact" {
+    const stats = try expectText(
+        \\{"bucket":30,"total":239807672958224299734,"n":52}
+        \\{"bucket":20,"total":239807672958224299734,"n":52}
+        \\{"bucket":null,"total":239807672958224299994,"n":52}
+        \\
+    , big_sql);
+    try testing.expectEqual(@as(u64, 5000), stats.kept);
+    try testing.expectEqual(@as(u64, 104), stats.probed);
+    const none = "select b.bucket, count(*) as n from 'big' s join 'build' b on s.k = b.k + 500 group by b.bucket";
+    _ = try expectText("", none);
+}
+
+test "rebuild query: a key that overflows in a kept row is the query's error, and a dropped row's is not" {
+    const sql = "select b.bucket, count(*) as n from 'probe' s join 'build' b on s.k + 3 = b.k group by b.bucket";
+    for (fanouts) |fanout| {
+        var why: ?Decline = null;
+        try testing.expectError(error.IntegerOverflowAdd, planTextWith(sql, 64 << 20, null, &why, fanout));
+        try testing.expectEqual(@as(?Decline, null), why);
+    }
+}
+
 test "rebuild query: the ledger holds the files and refuses cleanly" {
     var why: ?Decline = null;
-    const sql = "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build' b " ++
-        "on s.k = b.k - 5 group by b.bucket";
-    const fds = try openFdCount();
     // Required metadata, bounded input and decoded state are charged.
-    try testing.expectError(error.ExceededMemoryBudget, runText(sql, 40_000, false, &why));
+    try testing.expectError(error.ExceededMemoryBudget, planText(big_sql, 40_000, null, &why));
     // Every limit from nothing to enough: a refusal or the answer, never a decline, and nothing left drawn.
     var limit: usize = 0;
     var refused: usize = 0;
     while (limit < 400_000) : (limit += 997) {
-        if (runText(sql, limit, limit % 2 == 0, &why)) |ran| {
-            defer testing.allocator.free(ran.text);
-            try testing.expect(std.mem.startsWith(u8, ran.text, "[[30, 239807672958224299734, 52], "));
+        if (planText(big_sql, limit, null, &why)) |text| {
+            defer testing.allocator.free(text);
+            try testing.expect(std.mem.startsWith(u8, text, "{\"bucket\":30,\"total\":239807672958224299734,"));
         } else |err| {
             try testing.expectEqual(error.ExceededMemoryBudget, err);
             refused += 1;
@@ -135,29 +101,34 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
         try testing.expectEqual(@as(?Decline, null), why);
     }
     try testing.expect(refused > 40 and refused < 400);
-    try testing.expectEqual(fds, try openFdCount());
     var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var answer = try run(testing.allocator, &ledger, try fixtureSql(arena.allocator(), sql), &why);
-    defer answer.deinit();
+    var res = try query.runPlan(testing.allocator, &ledger, try sevenSql(arena.allocator(), big_sql), &why);
+    defer res.deinit();
     try testing.expect(ledger.peak.load(.monotonic) > @embedFile("testdata/big.parquet").len);
 }
 
 test "rebuild query: what would be answered incorrectly or not at all is declined by name" {
     const tail = " group by b.bucket";
     const from = "from 'probe' s join 'build' b on ";
-    try expectDeclined(.arm_layout, "with s as (select * from 'probe' where idx < 2 " ++
-        "union all select * from 'probe_swapped') " ++
-        "select b.bucket, count(*) from s join 'build' b on s.k = b.k" ++ tail);
+    try expectDeclined(.cte, "with s as (select * from 'probe' where idx < 2) " ++
+        "select b.bucket, count(*) as n from s join 'build' b on s.k = b.k" ++ tail);
     try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail);
     try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.unknown_column, "select b.bucket, sum(s.nope) " ++ from ++ "s.k = b.k" ++ tail);
-    try expectDeclined(.column_type, "select b.name, count(*) " ++ from ++ "s.k = b.k group by b.name");
-    try expectDeclined(.key_type, "select b.bucket, count(*) " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
+    try expectDeclined(.key_type, "select b.bucket, count(*) as n " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
+    // The frozen CLI answers these two in the order of the larger table's rows. Here the first table in FROM is
+    // streamed, and where it is the smaller one its order is not the answer's.
+    try expectDeclined(.join_shape, union_arms ++ "select count(*) as n, s.k, sum(b.idx) as total from 'build' b " ++
+        "join s on s.k + 3 = b.k group by s.k");
+    try expectDeclined(.join_shape, "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
+        "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k" ++ tail);
+    var why: ?Decline = null;
+    const unknown = "select b.bucket, sum(s.nope) as total " ++ from ++ "s.k = b.k" ++ tail;
+    try testing.expectError(error.UnknownColumn, planText(unknown, 64 << 20, null, &why));
 }
 
-test "rebuild query: `run` reads the files the SQL names" {
+test "rebuild query: `runPlan` reads the files the SQL names" {
     var tmp = @import("../../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -169,31 +140,35 @@ test "rebuild query: `run` reads the files the SQL names" {
         try local_fs.writeAll(fd, @embedFile("testdata/" ++ name ++ ".parquet"));
     }
     try tmp.dir.hardLink("probe.parquet", tmp.dir, "alias.parquet", testing.io, .{});
-    const sql = try std.fmt.allocPrint(a, "with s as (select * from '{0s}/probe.parquet' where idx < 2 " ++
-        "union all select * from '{0s}/alias.parquet' where idx > 2) " ++
-        "select b.bucket, sum(s.amount), count(*) from s join '{0s}/build.parquet' b " ++
+    const sql = try std.fmt.allocPrint(a, "with s as (select idx, k, amount from '{0s}/probe.parquet' where idx < 2 " ++
+        "union all select idx, k, amount from '{0s}/alias.parquet' where idx > 2) " ++
+        "select b.bucket, sum(s.amount) as total, count(*) as n from s join '{0s}/build.parquet' b " ++
         "on s.k + 3 = b.k group by b.bucket", .{tmp.path});
     var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
     var why: ?Decline = null;
-    var answer = try run(testing.allocator, &ledger, sql, &why);
-    defer answer.deinit();
-    const text = try answer.json(a);
-    try testing.expectEqualStrings("[[30, 27, 3], [20, 14, 2], [null, 19, 2]]", text);
-    try testing.expectEqual(answer.stats.kept, answer.stats.probed);
-    try testing.expectEqual(@as(usize, 2), answer.stats.file_opens);
-    try testing.expectEqual(@as(usize, 2), answer.stats.footer_reads);
+    var res = try query.runPlan(testing.allocator, &ledger, sql, &why);
+    defer res.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try res.writeJsonl(&out.writer);
+    try testing.expectEqualStrings(union_want, out.written());
+    // Two names of one file are one open and one footer.
+    try testing.expectEqual(@as(usize, 2), res.stats.file_opens);
+    try testing.expectEqual(@as(usize, 2), res.stats.footer_reads);
     try testing.expect(ledger.used.load(.monotonic) > 0);
-    var prefix: [12]u8 = undefined;
-    var failed = std.Io.Writer.fixed(&prefix);
-    try testing.expectError(error.WriteFailed, answer.writeJson(&failed));
-    try testing.expect(std.mem.startsWith(u8, text, failed.buffered()));
-    try testing.expect(failed.buffered().len > 0);
 }
 
-const self_join = "select b.bucket, sum(s.idx), count(*) from 'build' s join 'build' b on s.k=b.k group by b.bucket";
+const self_join = "select b.bucket, sum(s.idx) as total, count(*) as n from 'build' s join 'build' b on s.k=b.k " ++
+    "group by b.bucket";
+const self_want =
+    \\{"bucket":30,"total":6,"n":3}
+    \\{"bucket":20,"total":2,"n":2}
+    \\{"bucket":null,"total":1,"n":1}
+    \\
+;
 
 test "rebuild query: two sides of one file share one snapshot" {
-    const stats = try expectAnswer("[[30, 6, 3], [20, 2, 2], [null, 1, 1]]", .left, self_join);
+    const stats = try expectText(self_want, self_join);
     try testing.expectEqual(@as(usize, 1), stats.file_opens);
     try testing.expectEqual(@as(usize, 1), stats.footer_reads);
 }
@@ -209,65 +184,40 @@ test "rebuild query: a file whose descriptor the process gave back is refused by
     var short = old;
     short.cur = @min(old.cur, 2 * @as(u64, @intCast(next)));
     try std.posix.setrlimit(.NOFILE, short);
-    const refused = runText(self_join, 64 << 20, false, &why);
+    const refused = planText(self_join, 64 << 20, null, &why);
     try std.posix.setrlimit(.NOFILE, old);
     try testing.expectError(error.FileDescriptorsShort, refused);
     try testing.expectEqual(@as(?Decline, null), why);
     try testing.expectEqual(fds, try openFdCount());
     // The file never changed: with descriptors to spare the same SQL answers.
-    const ran = try runText(self_join, 64 << 20, false, &why);
-    defer testing.allocator.free(ran.text);
-    try testing.expectEqualStrings("[[30, 6, 3], [20, 2, 2], [null, 1, 1]]", ran.text);
-}
-
-test "rebuild query: a group key the answer cannot read is an error from both publishers" {
-    var why: ?Decline = null;
-    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var answer = try run(testing.allocator, &ledger, try fixtureSql(arena.allocator(), self_join), &why);
-    defer answer.deinit();
-    // Cut every key to its presence byte: the first group claims a value that is not there.
-    const stride = answer.groups.fixed_stride;
-    answer.groups.fixed_stride = 1;
-    defer answer.groups.fixed_stride = stride;
-    var buf: [64]u8 = undefined;
-    var out = std.Io.Writer.fixed(&buf);
-    try testing.expectError(error.BadGroupKey, answer.writeJson(&out));
-    try testing.expectEqualStrings("[", out.buffered());
-    try testing.expectError(error.BadGroupKey, answer.json(testing.allocator));
-}
-
-test "rebuild query: a filtered union is the build, compacted in arm order, when the other side is larger" {
-    // s keeps probe rows 0, 1 and 7 (keys 7, NULL, 12 after + 3), fewer than build's five, so 'build' probes and
-    // its row order is the groups' first-seen order. The dropped rows of s would have matched or overflowed.
-    const stats = try expectAnswer(
-        "[[30, 3, 1], [null, 19, 1], [20, 3, 1]]",
-        .right,
-        "with s as (select * from 'probe' where idx < 2 union all select * from 'probe' where idx > 6) " ++
-            "select b.bucket, sum(s.amount), count(*) from s join 'build' b on s.k + 3 = b.k group by b.bucket",
-    );
-    try testing.expectEqual([2]u64{ 3, 5 }, stats.rows);
-    try testing.expectEqual(@as(u64, 3), stats.pairs);
+    const text = try planText(self_join, 64 << 20, null, &why);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(self_want, text);
 }
 
 test "rebuild query: a build of several row groups keeps its row order across them" {
-    const want = "[[0, 140527296353519440331200, 30472], [1, 140527296353519440330472, 30472], " ++
-        "[2, 140527296353519440329744, 30472], [3, 140527296353519440329016, 30472], " ++
-        "[4, 140527296353519440328288, 30472], [5, 140287488680561216027930, 30420], " ++
-        "[6, 140287488680561216029750, 30420]]";
-    const sql = "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build_two_groups' b on s.k = b.k " ++
-        "group by b.bucket";
-    const stats = try expectAnswer(want, .left, sql);
-    try testing.expectEqual([2]u64{ 5000, 4100 }, stats.rows);
+    const want =
+        \\{"bucket":0,"total":140527296353519440331200,"n":30472}
+        \\{"bucket":1,"total":140527296353519440330472,"n":30472}
+        \\{"bucket":2,"total":140527296353519440329744,"n":30472}
+        \\{"bucket":3,"total":140527296353519440329016,"n":30472}
+        \\{"bucket":4,"total":140527296353519440328288,"n":30472}
+        \\{"bucket":5,"total":140287488680561216027930,"n":30420}
+        \\{"bucket":6,"total":140287488680561216029750,"n":30420}
+        \\
+    ;
+    const sql = "select b.bucket, sum(s.amount) as total, count(*) as n from 'big' s join 'build_two_groups' b " ++
+        "on s.k = b.k group by b.bucket";
+    const stats = try expectText(want, sql);
+    try testing.expectEqual(@as(u64, 213200), stats.pairs);
     // Every limit: a refusal or the same answer, with nothing left drawn and the ledger never overdrawn.
     var why: ?Decline = null;
     var limit: usize = 0;
     var refused: usize = 0;
     while (limit < 1_200_000) : (limit += 29_989) {
-        if (runText(sql, limit, limit % 2 == 0, &why)) |ran| {
-            defer testing.allocator.free(ran.text);
-            try testing.expectEqualStrings(want, ran.text);
+        if (planText(sql, limit, null, &why)) |text| {
+            defer testing.allocator.free(text);
+            try testing.expectEqualStrings(want, text);
         } else |err| {
             try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
             refused += 1;
@@ -492,6 +442,10 @@ const shapes = [_]Shape{
 
 fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
     var resolved = sql;
+    inline for (.{ "probe", "probe_swapped", "build", "big", "build_two_groups" }) |name| {
+        const path = "'src/engine/rebuild/testdata/" ++ name ++ ".parquet'";
+        resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", path);
+    }
     const names = .{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store", "promo", "tag" };
     inline for (names) |name| {
         const path = "'src/engine/rebuild/testdata/seven/" ++ name ++ ".parquet'";
@@ -501,6 +455,20 @@ fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
 }
 
 fn planText(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline) ![]u8 {
+    return planTextWith(sql, limit, stats, why, .{});
+}
+
+/// Worker counts every plan-route answer must not show: one, two, and more than any fixture has row groups. The
+/// striped claims give the earliest row groups to the last worker.
+const fanouts = [_]query.Options{
+    .{},
+    .{ .threads = 2 },
+    .{ .threads = 16 },
+    .{ .threads = 2, .claim = .reverse },
+    .{ .threads = 16, .claim = .reverse },
+};
+
+fn planTextWith(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline, options: query.Options) ![]u8 {
     var ledger: core_memory.SharedBudget = .{ .limit = limit };
     const fds = try openFdCount();
     // Whatever the outcome: everything drawn is given back, the limit held, and no descriptor stays open.
@@ -509,7 +477,7 @@ fn planText(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline) ![]u8
     defer testing.expectEqual(fds, openFdCount() catch 0) catch @panic("descriptor kept");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var res = try query.runPlan(testing.allocator, &ledger, try sevenSql(arena.allocator(), sql), why);
+    var res = try query.runPlanWith(testing.allocator, &ledger, try sevenSql(arena.allocator(), sql), why, options);
     defer res.deinit();
     if (stats) |s| s.* = res.stats;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -518,12 +486,12 @@ fn planText(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline) ![]u8
     return out.toOwnedSlice();
 }
 
-test "rebuild query: the seven shapes and the order cases print what the frozen CLI printed" {
-    for (shapes) |shape| {
-        errdefer std.debug.print("shape {s}\n", .{shape.name});
+test "rebuild query: the seven shapes and the order cases print what the frozen CLI printed, on any workers" {
+    for (shapes) |shape| for (fanouts) |fanout| {
+        errdefer std.debug.print("shape {s} {any}\n", .{ shape.name, fanout });
         var why: ?Decline = null;
         var stats: Stats = .{};
-        const text = planText(shape.sql, 64 << 20, &stats, &why) catch |err| {
+        const text = planTextWith(shape.sql, 64 << 20, &stats, &why, fanout) catch |err| {
             std.debug.print("declined {any}\n", .{why});
             return err;
         };
@@ -537,26 +505,30 @@ test "rebuild query: the seven shapes and the order cases print what the frozen 
         // the larger table, so one pass counts it. Everywhere else the order is the query's, or the footers settle it.
         const counted: usize = @intFromBool(std.mem.eql(u8, shape.name, "counted"));
         try testing.expectEqual(counted, stats.count_passes);
-    }
+    };
 }
 
-test "rebuild query: every shape at 402 limits is the same rows or a refusal" {
-    for (shapes) |shape| {
-        errdefer std.debug.print("shape {s}\n", .{shape.name});
+test "rebuild query: every shape at 402 limits is the same rows or a refusal, on one worker and on many" {
+    for (shapes) |shape| for ([_]usize{ 1, 16 }) |threads| {
+        errdefer std.debug.print("shape {s} threads {d}\n", .{ shape.name, threads });
         var why: ?Decline = null;
         var refused: usize = 0;
+        // Every worker holds a row group, its join indexes and its buffers: many answer only at a higher limit.
+        const sweep: usize = if (threads == 1) sweep_step else 4 * sweep_step;
         for (0..402) |step| {
-            if (planText(shape.sql, step * sweep_step, null, &why)) |text| {
+            if (planTextWith(shape.sql, step * sweep, null, &why, .{ .threads = threads })) |text| {
                 defer testing.allocator.free(text);
                 try testing.expectEqualStrings(shape.want, text);
             } else |err| {
+                errdefer std.debug.print("limit {d}: {s}, {any}\n", .{ step * sweep, @errorName(err), why });
                 try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
                 refused += 1;
             }
             try testing.expectEqual(@as(?Decline, null), why);
         }
+        errdefer std.debug.print("refused {d}\n", .{refused});
         try testing.expect(refused > 2 and refused < 400);
-    }
+    };
 }
 const sweep_step = 5_987;
 
@@ -580,21 +552,26 @@ test "rebuild query: a thousand groups answer within the limit or refuse, at eve
     // The frozen CLI's 1,098 rows (DuckDB agrees), by their SHA-256.
     const want = "dfb55aab4b683e37f06e09bbccf1cf37c940f2690142d562be36040faf370a9c";
     var why: ?Decline = null;
-    var answered: usize = 0;
-    var limit: usize = 0;
-    // `planText` holds every run to peak <= limit: the answer's rows are drawn after the scan's memory is given back.
-    while (limit < 1_600_000) : (limit += 3_989) {
-        const text = planText(many_groups, limit, null, &why) catch |err| {
-            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
-            continue;
-        };
-        defer testing.allocator.free(text);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-        try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
-        answered += 1;
+    for ([_]usize{ 1, 2, 16 }) |threads| {
+        var answered: usize = 0;
+        var limit: usize = 0;
+        // `planText` holds every run to peak <= limit: the answer's rows are drawn after the scan's memory is given back.
+        const step: usize = if (threads == 1) 3_989 else 4 * 3_989;
+        while (limit < 401 * step) : (limit += step) {
+            const text = planTextWith(many_groups, limit, null, &why, .{ .threads = threads }) catch |err| {
+                errdefer std.debug.print("threads {d} limit {d}: {s}, {any}\n", .{ threads, limit, @errorName(err), why });
+                try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+                continue;
+            };
+            defer testing.allocator.free(text);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+            try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
+            answered += 1;
+        }
+        errdefer std.debug.print("threads {d} answered {d}\n", .{ threads, answered });
+        try testing.expect(answered > 2 and answered < 400);
     }
-    try testing.expect(answered > 2 and answered < 400);
 }
 
 test "rebuild query: an arm's cast that could lose a value is declined, never skipped" {

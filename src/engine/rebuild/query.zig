@@ -486,43 +486,67 @@ const Run = struct {
         rel.built.cols = cols;
     }
 
+    /// A relation's rows by its footers alone: those of its unfiltered arms, and those of every arm.
+    fn footerRows(rel: *const Rel) struct { known: u64, bound: u64 } {
+        var known: u64 = 0;
+        var bound: u64 = 0;
+        for (rel.arms) |arm| {
+            if (arm.of.empty) continue;
+            for (arm.file.meta.row_groups.items) |rg| {
+                bound += @intCast(rg.num_rows);
+                if (arm.of.filter == null) known += @intCast(rg.num_rows);
+            }
+        }
+        return .{ .known = known, .bound = bound };
+    }
+
+    /// The rows a relation gives the join. Only a filtered arm is read, and only its filter's columns.
+    fn keptCount(r: *Run, rel: *const Rel) !u64 {
+        const by_footer = footerRows(rel);
+        var rows = by_footer.known;
+        if (rows == by_footer.bound) return rows;
+        r.stats.count_passes += 1;
+        var arena = std.heap.ArenaAllocator.init(r.charged.allocator());
+        defer arena.deinit();
+        for (rel.arms) |*arm| {
+            if (arm.of.empty or arm.of.filter == null) continue;
+            var pass: Pass = undefined;
+            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.filter_leaves, null);
+            defer pass.deinit();
+            for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
+                _ = arena.reset(.free_all);
+                const a = arena.allocator();
+                const f = arm.of.filter;
+                const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
+                rows += got.selected.?.count();
+                pass.done(rg_idx);
+            }
+        }
+        return rows;
+    }
+
     /// docs/output-format.md, "Join order": the largest filtered table is the probe, the earlier in FROM on a tie.
-    /// This route streams the fact, so where that order shows the fact must be that table. The footers settle it when
-    /// the fact's unfiltered arms alone are large enough; only otherwise is the fact counted through its filters.
+    /// Whether `l` is that table of the two. The footers settle it when one's unfiltered arms alone outnumber all
+    /// the other could keep; only otherwise are filtered arms counted.
+    fn probes(r: *Run, rels: []const Rel, l: usize, g: usize) !bool {
+        const lf = footerRows(&rels[l]);
+        const gf = footerRows(&rels[g]);
+        if (lf.known > gf.bound or (lf.known == gf.bound and l < g)) return true;
+        if (gf.known > lf.bound or (gf.known == lf.bound and g < l)) return false;
+        const l_rows = try r.keptCount(&rels[l]);
+        const g_rows = try r.keptCount(&rels[g]);
+        return l_rows > g_rows or (l_rows == g_rows and l < g);
+    }
+
+    /// With several dimensions this route streams the fact, so where the join order shows the fact must be the
+    /// largest table. The dimensions are built by now, which gives their rows.
     fn factIsLargest(r: *Run, rels: []const Rel, fact: usize) !void {
         var most: u64 = 0;
         for (rels, 0..) |rel, i| if (i != fact) {
             most = @max(most, rel.built.num_rows + @intFromBool(i < fact));
         };
-        var rows: u64 = 0;
-        var filtered = false;
-        for (rels[fact].arms) |arm| {
-            if (arm.of.empty) continue;
-            if (arm.of.filter != null) filtered = true else for (arm.file.meta.row_groups.items) |rg| {
-                rows += @intCast(rg.num_rows);
-            }
-        }
-        if (rows >= most) return;
-        if (filtered) {
-            r.stats.count_passes += 1;
-            var arena = std.heap.ArenaAllocator.init(r.charged.allocator());
-            defer arena.deinit();
-            for (rels[fact].arms) |*arm| {
-                if (arm.of.empty or arm.of.filter == null) continue;
-                var pass: Pass = undefined;
-                try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.filter_leaves, null);
-                defer pass.deinit();
-                for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
-                    _ = arena.reset(.free_all);
-                    const a = arena.allocator();
-                    const f = arm.of.filter;
-                    const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
-                    rows += got.selected.?.count();
-                    pass.done(rg_idx);
-                }
-            }
-        }
-        if (rows < most) return r.no(.join_shape);
+        if (footerRows(&rels[fact]).known >= most) return;
+        if (try r.keptCount(&rels[fact]) < most) return r.no(.join_shape);
     }
 
     fn openOp(r: *Run, op: *Op, join: plan_mod.Join, built: *const Batch) !void {
@@ -765,8 +789,19 @@ const Run = struct {
             // Every join probes from the fact, and a dimension is one join's build: a tuple holds one row of each.
             if (@backingInt(j.probe.producer) != fact or dim.* == fact) return r.no(.join_shape);
             if (std.mem.indexOfScalar(usize, dims[0..k], dim.*) != null) return r.no(.join_shape);
-            try r.buildDim(build_arena.allocator(), &rels[dim.*]);
         }
+        const ordered = orderSensitive(q.calls);
+        const shows = ordered or (q.keys != null and !p.order_total);
+        // The relation whose row groups are streamed. Between two tables the roles are only names: where the order
+        // shows and the plan's dimension is the larger table, it is streamed and the fact is the join's build.
+        var stream = fact;
+        if (shows and joins.len == 1 and !try r.probes(rels, fact, dims[0])) {
+            stream = dims[0];
+            const j = joins[0];
+            joins[0] = .{ .probe = j.build, .build = j.probe, .selective = j.selective };
+            dims[0] = fact;
+        }
+        for (dims) |dim| try r.buildDim(build_arena.allocator(), &rels[dim]);
         // The shipping order of builds (`sql_join_run.zig`, where each step takes the joinable table with the fewest
         // filtered rows, the earlier ON on a tie): a fact row's matches nest in that order, which first-seen groups
         // show when dimension keys repeat. Every dimension here joins the fact, so all are joinable from the start.
@@ -779,13 +814,13 @@ const Run = struct {
         };
         std.sort.insertion(plan_mod.Join, joins, Fewest{ .rels = rels }, Fewest.before);
         for (joins, dims) |j, *dim| dim.* = @backingInt(j.build.producer);
-        const ordered = orderSensitive(q.calls);
-        if (ordered or (q.keys != null and !p.order_total)) try r.factIsLargest(rels, fact);
+        if (shows and joins.len > 1) try r.factIsLargest(rels, fact);
 
-        // A job is one row group of the fact, numbered in arm then row-group order: the order one worker reads them.
+        // A job is one row group of the streamed relation, numbered in arm then row-group order: the order one
+        // worker reads them.
         var jobs: std.ArrayList(Job) = .empty;
         var largest: usize = 0;
-        for (rels[fact].arms) |*arm| {
+        for (rels[stream].arms) |*arm| {
             if (arm.of.empty) continue;
             const ranges = try a.alloc(local_reader.Range, arm.leaves.len);
             for (0..arm.file.meta.row_groups.items.len) |rg| {
@@ -809,7 +844,7 @@ const Run = struct {
             .joins = joins,
             .q = q,
             .rels = rels,
-            .fact = fact,
+            .fact = stream,
             .dims = dims,
             .reads = reads,
             .jobs = jobs.items,
@@ -868,6 +903,7 @@ const Shared = struct {
     joins: []const plan_mod.Join,
     q: *const BoundQuery,
     rels: []const Rel,
+    /// The streamed relation: the plan's fact, or the other table of a two-table join when that one is larger.
     fact: usize,
     dims: []const usize,
     /// The joined row's columns the keys and calls read.

@@ -116,7 +116,18 @@ test "rebuild review: F6 ORDER BY d_moy uses the alias, not the first column nam
 // {"d_moy":1,"m":3}
 // This route declines `.join_shape` when the fact is not the largest table and ORDER BY is not every GROUP BY key.
 test "rebuild review: F6 order_total does not treat min(1) AS d_moy as the GROUP BY key" {
-    try expectDecline(.join_shape,
+    // Every row ties on `min(1)`, so the first six groups come in first-seen order: that of `store_sales`, the larger
+    // table, streamed though it is written second (docs/output-format.md:104, "the largest filtered table overall
+    // ... as the probe"). The frozen CLI printed the same six rows.
+    try expectAnswer(
+        \\{"d_moy":1,"m":1}
+        \\{"d_moy":1,"m":8}
+        \\{"d_moy":1,"m":4}
+        \\{"d_moy":1,"m":12}
+        \\{"d_moy":1,"m":7}
+        \\{"d_moy":1,"m":3}
+        \\
+    ,
         \\SELECT min(1) AS d_moy, dd.d_moy AS m
         \\FROM 'date_dim.parquet' dd
         \\JOIN 'store_sales.parquet' s ON dd.d_date_sk = s.ss_sold_date_sk

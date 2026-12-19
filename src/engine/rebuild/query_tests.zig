@@ -121,17 +121,32 @@ test "rebuild query: what would be answered incorrectly or not at all is decline
     // frozen CLI refuses JoinColumnNeedsAlias; DuckDB 2.0.1 gives 0 rows; the rebuild declines because idx is in both relations.
     try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
     try expectDeclined(.key_type, "select b.bucket, count(*) as n " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
-    // The frozen CLI answers these two in the order of the larger table's rows. Here the first table in FROM is
-    // streamed, and where it is the smaller one its order is not the answer's.
-    try expectDeclined(.join_shape, union_arms ++ "select count(*) as n, s.k, sum(b.idx) as total from 'build' b " ++
-        "join s on s.k + 3 = b.k group by s.k");
-    try expectDeclined(.join_shape, "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
-        "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k" ++ tail);
     // Without GROUP BY a set of distinct values would be folded off the ledger: the shipping join fold refuses the
     // shape too (`join_fold.takes`), and the frozen CLI answers it by another path.
     try expectDeclined(.select_item, "select count(distinct s.idx) as n " ++ from ++ "s.k = b.k");
     const unknown = "select b.bucket, sum(s.nope) as total " ++ from ++ "s.k = b.k" ++ tail;
     try testing.expectError(error.UnknownColumn, planText(unknown, 64 << 20, null, &why));
+}
+
+test "rebuild query: a union that keeps fewer rows than the other table is the build, in arm order" {
+    // The frozen CLI's rows for both. `build` has five rows; the union keeps seven, then three.
+    // Named second in FROM, the larger union is still the table streamed, a computed key and all.
+    _ = try expectText(
+        \\{"n":4,"k":4,"total":4}
+        \\{"n":2,"k":9,"total":2}
+        \\{"n":1,"k":-3,"total":4}
+        \\
+    , union_arms ++ "select count(*) as n, s.k, sum(b.idx) as total from 'build' b join s on s.k + 3 = b.k group by s.k");
+    // s keeps probe rows 0, 1 and 7 (keys 7, NULL, 12 after + 3), so 'build' is streamed and its row order is the
+    // groups'. The computed key is then the build's. The dropped rows of s would have matched or overflowed.
+    const stats = try expectText(
+        \\{"bucket":30,"total":3,"n":1}
+        \\{"bucket":null,"total":19,"n":1}
+        \\{"bucket":20,"total":3,"n":1}
+        \\
+    , "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
+        "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k group by b.bucket");
+    try testing.expectEqual(@as(u64, 3), stats.pairs);
 }
 
 test "rebuild query: `runPlan` reads the files the SQL names" {
@@ -540,17 +555,36 @@ test "rebuild query: every shape at 402 limits is the same rows or a refusal, on
 }
 const sweep_step = 5_987;
 
-test "rebuild query: a fact smaller than its dimension declines where first-seen order would show" {
-    var why: ?Decline = null;
+test "rebuild query: between two tables the larger is streamed, and its rows' order is the groups'" {
+    // The frozen CLI's rows. `date_dim` has more rows than `store`, so its row order is the answer's.
     const sql = "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st JOIN 'date_dim.parquet' dd " ++
         "ON st.s_store_sk = dd.d_date_sk GROUP BY dd.d_moy";
-    try testing.expectError(error.RebuildDeclined, planText(sql, 64 << 20, null, &why));
-    try testing.expectEqual(@as(?Decline, .join_shape), why);
-    // Counted through its filters, this fact is still the smaller table.
+    _ = try expectText("{\"d_moy\":1,\"n\":7}\n", sql);
+    // Counted through its filter (one pass over the filter's column), this fact keeps 50 rows and `date_dim` holds
+    // 1,098: `date_dim` is streamed and the groups come in its row order, as docs/output-format.md:104 promises
+    // ("the largest filtered table overall (ties broken by earlier FROM position) ... as the probe").
+    // The frozen CLI printed d_moy 7, 4, 1, 10, 6, 3, 12, 8, 5, 2 (the same counts): frozen CLI lookup route streams
+    // the written first table, against docs/output-format.md:104.
     const filtered = "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_quantity > 99) " ++
         "SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy";
-    try testing.expectError(error.RebuildDeclined, planText(filtered, 64 << 20, null, &why));
-    try testing.expectEqual(@as(?Decline, .join_shape), why);
+    const stats = try expectText(
+        \\{"d_moy":4,"n":4}
+        \\{"d_moy":7,"n":5}
+        \\{"d_moy":10,"n":8}
+        \\{"d_moy":2,"n":4}
+        \\{"d_moy":5,"n":4}
+        \\{"d_moy":8,"n":4}
+        \\{"d_moy":12,"n":4}
+        \\{"d_moy":3,"n":4}
+        \\{"d_moy":6,"n":4}
+        \\{"d_moy":1,"n":4}
+        \\
+    , filtered);
+    try testing.expectEqual(@as(usize, 1), stats.count_passes);
+    // With a second dimension the fact is streamed or nothing is: a fact smaller than a dimension still declines.
+    try expectDeclined(.join_shape, "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st " ++
+        "JOIN 'date_dim.parquet' dd ON st.s_store_sk = dd.d_date_sk " ++
+        "JOIN 'item.parquet' i ON st.s_store_sk = i.i_item_sk GROUP BY dd.d_moy");
 }
 
 const many_groups = "SELECT dd.d_date_sk, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s " ++

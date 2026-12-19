@@ -237,6 +237,14 @@ pub fn analyzeExpr(root: *const c.LpNode) error{QueryTooDeep}!ExprInfo {
     return analyzeFrom(root, .start());
 }
 
+/// DISTINCT on an aggregate other than COUNT. `count(DISTINCT x)` stays. Shipping `classifyQuery` raises this.
+pub fn refuseFuncDistinct(node: *const c.LpNode) error{ QueryTooDeep, DistinctNotSupported }!void {
+    if ((try analyzeExpr(node)).has_func_distinct) {
+        diagnosticPrint("sql: DISTINCT inside a function is not supported yet\n", .{});
+        return error.DistinctNotSupported;
+    }
+}
+
 fn analyzeFrom(root: *const c.LpNode, guard: stack_guard.Guard) error{QueryTooDeep}!ExprInfo {
     if (!guard.ok()) return stackRefusal();
     var info: ExprInfo = .{};
@@ -819,10 +827,7 @@ fn classifyQuery(
             diagnosticPrint("sql: subqueries are not supported yet\n", .{});
             return error.SubqueryNotSupported;
         }
-        if (info.has_func_distinct) {
-            diagnosticPrint("sql: DISTINCT inside a function is not supported yet\n", .{});
-            return error.DistinctNotSupported;
-        }
+        try refuseFuncDistinct(rc);
         if (info.has_agg) has_agg = true;
         if (info.has_bare_col) has_bare = true;
     }
@@ -1489,10 +1494,7 @@ fn planRoot(
             diagnosticPrint("sql: subqueries are not supported yet\n", .{});
             return error.SubqueryNotSupported;
         }
-        if (wi.has_func_distinct) {
-            diagnosticPrint("sql: DISTINCT inside a function is not supported yet\n", .{});
-            return error.DistinctNotSupported;
-        }
+        try refuseFuncDistinct(w);
         if (wi.has_agg) {
             diagnosticPrint("sql: aggregates are not allowed in WHERE\n", .{});
             return error.AggregateInWhere;

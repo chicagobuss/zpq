@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("liteparser_c");
 const sql_parser = @import("../../core/expr/sql_parser.zig");
+const sql_join = @import("../../core/expr/sql_join.zig");
 const sql_lower = @import("../../core/expr/sql_lower.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const bound_key = @import("../../core/join/bound_key.zig");
@@ -379,6 +380,8 @@ const Planner = struct {
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
         try p.pushWhere(sel.where, built);
+        if (sel.where) |w| try p.refuseDistinct(w);
+        try p.refuseJoinAlias(root, built);
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
         const keys = try p.bindKeys(built, grouped, row);
@@ -895,6 +898,7 @@ const Planner = struct {
     ) PlanError!plan.Plan {
         const n: usize = @intCast(sel.result_columns.count);
         if (n == 0) return p.no(.select_item);
+        for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| try p.refuseDistinct(o);
         var hidden: std.ArrayList(ast.SelectColumn) = .empty;
         var hidden_nodes: std.ArrayList(*const c.LpNode) = .empty;
         var aggs: std.ArrayList(agg.AggCall) = .empty;
@@ -908,6 +912,7 @@ const Planner = struct {
                 rc = rc.u.result_column.expr orelse return p.no(.select_item);
             }
             nodes[i] = rc;
+            try p.refuseDistinct(rc);
             const cli_name = try p.selectName(rc, true);
             // Aliased items keep the written text so HAVING and ORDER BY match `sum(s.v)`.
             const written = if (alias == null) cli_name else try p.selectName(rc, false);
@@ -953,6 +958,7 @@ const Planner = struct {
             else => return p.no(.order_key),
         };
         if (sel.having) |having| {
+            try p.refuseDistinct(having);
             const arena = post.get() catch return error.OutOfMemory;
             var ctx: sql_parser.HavingBuilder(@TypeOf(sel)) = .{
                 .allocator = p.arena,
@@ -1116,6 +1122,77 @@ const Planner = struct {
             .row_groups = .empty,
         };
         return meta;
+    }
+
+    fn refuseDistinct(p: *Planner, node: *const c.LpNode) PlanError!void {
+        const saved = sql_parser.diagnostic_fn;
+        sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
+        defer sql_parser.diagnostic_fn = saved;
+        sql_parser.refuseFuncDistinct(node) catch |err| switch (err) {
+            error.QueryTooDeep => return p.no(.clause),
+            else => return err,
+        };
+    }
+
+    /// Probe is FROM's first table, the fact this route streams. A build column whose name the probe table
+    /// has, or another build publishes, is renamed by shipping; an unaliased expression that reads it needs AS.
+    fn refuseJoinAlias(p: *Planner, root: *const c.LpNode, rels: []plan.Relation) PlanError!void {
+        const refs = sql_join.columnRefs(@constCast(root), p.arena) catch return error.OutOfMemory;
+        var published = try p.arena.alloc(std.ArrayList([]const u8), rels.len);
+        @memset(published, .empty);
+        for (refs) |ref| {
+            const at = p.relOf(rels, ref) orelse continue;
+            if (at == 0) continue;
+            const name = std.mem.span(ref.u.column_ref.column);
+            var seen = false;
+            for (published[at].items) |have| if (std.ascii.eqlIgnoreCase(have, name)) {
+                seen = true;
+            };
+            if (!seen) try published[at].append(p.arena, name);
+        }
+        const sel = root.u.select;
+        for (0..@intCast(sel.result_columns.count)) |i| {
+            var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse continue;
+            var aliased = false;
+            if (rc.kind == c.LP_RESULT_COLUMN) {
+                aliased = rc.u.result_column.alias != null;
+                rc = rc.u.result_column.expr orelse continue;
+            }
+            if (aliased or rc.kind == c.LP_EXPR_COLUMN_REF) continue;
+            for (sql_join.columnRefs(@constCast(rc), p.arena) catch return error.OutOfMemory) |ref| {
+                const at = p.relOf(rels, ref) orelse continue;
+                if (at == 0) continue;
+                const name = std.mem.span(ref.u.column_ref.column);
+                if (try p.relHas(rels[0], name)) return error.JoinColumnNeedsAlias;
+                for (published, 0..) |names, e| if (e != 0 and e != at) {
+                    for (names.items) |y| if (std.ascii.eqlIgnoreCase(name, y)) return error.JoinColumnNeedsAlias;
+                };
+            }
+        }
+    }
+
+    fn relOf(p: *Planner, rels: []plan.Relation, ref: *const c.LpNode) ?usize {
+        _ = p;
+        if (ref.kind != c.LP_EXPR_COLUMN_REF) return null;
+        const table = ref.u.column_ref.table orelse return null;
+        if (ref.u.column_ref.column == null) return null;
+        const q = std.mem.span(table);
+        for (rels, 0..) |rel, i| if (std.ascii.eqlIgnoreCase(rel.qualifier, q)) return i;
+        return null;
+    }
+
+    fn relHas(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {
+        const written = p.rels.items[plan.relIndex(rel.id)];
+        if (written.cte) {
+            for (rel.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+            return false;
+        }
+        const meta = p.sources.meta(rel.arms[0].source);
+        for (0..metadata.leafCount(meta)) |i| {
+            const path = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
+            if (std.ascii.eqlIgnoreCase(path, name)) return true;
+        }
+        return false;
     }
 
     /// Shipping SELECT names an item with `sql_parser.selectColumn`. The join drops table qualifiers first, so

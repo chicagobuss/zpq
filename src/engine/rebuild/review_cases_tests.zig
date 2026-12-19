@@ -44,6 +44,11 @@ fn expectDecline(want: query.Decline, sql: []const u8) !void {
     try testing.expectEqual(@as(?query.Decline, want), why);
 }
 
+fn expectErrorName(want: anyerror, sql: []const u8) !void {
+    var why: ?query.Decline = null;
+    try testing.expectError(want, planText(sql, &why));
+}
+
 // F2. The reviewer's `HAVING avg(s.v) > 200` is kept in shape. On this testdata every group's average is above 200
 // and every sum is too, so `> 200` cannot tell a sum filter from an avg filter. `> 400` can: the null category's
 // average is 374.01 and its sum is 1122.03.
@@ -366,6 +371,133 @@ test "rebuild review: unaliased count(DISTINCT x) keeps the CLI name" {
         \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
         \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
         \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI sum(DISTINCT x):
+// sql: DISTINCT inside a function is not supported yet
+// zpq query: DistinctNotSupported
+test "rebuild review: sum(DISTINCT x) raises DistinctNotSupported" {
+    try expectErrorName(error.DistinctNotSupported,
+        \\SELECT dd.d_moy, sum(DISTINCT s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI min(DISTINCT x):
+// sql: DISTINCT inside a function is not supported yet
+// zpq query: DistinctNotSupported
+test "rebuild review: min(DISTINCT x) raises DistinctNotSupported" {
+    try expectErrorName(error.DistinctNotSupported,
+        \\SELECT dd.d_moy, min(DISTINCT s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
+// frozen CLI self-join unaliased sum of a shared build column:
+// zpq query: a select item computes over a column whose name another table of the join has too;
+//   name the item with AS
+test "rebuild review: unaliased sum of a shared join column raises JoinColumnNeedsAlias" {
+    try expectErrorName(error.JoinColumnNeedsAlias,
+        \\SELECT s.ss_item_sk, sum(t.ss_quantity), count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
+        \\GROUP BY s.ss_item_sk
+    );
+}
+
+// frozen CLI self-join aliased sum of a shared build column:
+// {"ss_item_sk":14,"q":36546,"count(*)":687}
+// {"ss_item_sk":27,"q":35420,"count(*)":694}
+// ... 30 groups
+test "rebuild review: aliased sum of a shared join column answers" {
+    try expectAnswer(
+        \\{"ss_item_sk":14,"q":36546,"count(*)":687}
+        \\{"ss_item_sk":27,"q":35420,"count(*)":694}
+        \\{"ss_item_sk":10,"q":33044,"count(*)":687}
+        \\{"ss_item_sk":23,"q":37544,"count(*)":696}
+        \\{"ss_item_sk":6,"q":35014,"count(*)":689}
+        \\{"ss_item_sk":19,"q":31847,"count(*)":689}
+        \\{"ss_item_sk":2,"q":37760,"count(*)":687}
+        \\{"ss_item_sk":15,"q":36319,"count(*)":687}
+        \\{"ss_item_sk":28,"q":34684,"count(*)":696}
+        \\{"ss_item_sk":11,"q":31139,"count(*)":689}
+        \\{"ss_item_sk":24,"q":36658,"count(*)":696}
+        \\{"ss_item_sk":7,"q":33085,"count(*)":689}
+        \\{"ss_item_sk":20,"q":33118,"count(*)":689}
+        \\{"ss_item_sk":3,"q":37533,"count(*)":687}
+        \\{"ss_item_sk":16,"q":35964,"count(*)":689}
+        \\{"ss_item_sk":29,"q":33098,"count(*)":696}
+        \\{"ss_item_sk":12,"q":37910,"count(*)":689}
+        \\{"ss_item_sk":25,"q":35072,"count(*)":696}
+        \\{"ss_item_sk":8,"q":34356,"count(*)":689}
+        \\{"ss_item_sk":21,"q":31987,"count(*)":687}
+        \\{"ss_item_sk":4,"q":37040,"count(*)":680}
+        \\{"ss_item_sk":17,"q":33720,"count(*)":680}
+        \\{"ss_item_sk":30,"q":31744,"count(*)":687}
+        \\{"ss_item_sk":13,"q":35360,"count(*)":680}
+        \\{"ss_item_sk":26,"q":35160,"count(*)":685}
+        \\{"ss_item_sk":9,"q":33174,"count(*)":678}
+        \\{"ss_item_sk":22,"q":37780,"count(*)":678}
+        \\{"ss_item_sk":5,"q":34940,"count(*)":680}
+        \\{"ss_item_sk":18,"q":33020,"count(*)":680}
+        \\{"ss_item_sk":1,"q":30887,"count(*)":687}
+        \\
+    ,
+        \\SELECT s.ss_item_sk, sum(t.ss_quantity) AS q, count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
+        \\GROUP BY s.ss_item_sk
+    );
+}
+
+// frozen CLI self-join unaliased sum of the probe column (probe names stay):
+// {"ss_item_sk":14,"sum(ss_quantity)":36546,"count(*)":687}
+// ... same groups as the aliased build sum
+test "rebuild review: unaliased sum of the probe column keeps the CLI name" {
+    try expectAnswer(
+        \\{"ss_item_sk":14,"sum(ss_quantity)":36546,"count(*)":687}
+        \\{"ss_item_sk":27,"sum(ss_quantity)":35420,"count(*)":694}
+        \\{"ss_item_sk":10,"sum(ss_quantity)":33044,"count(*)":687}
+        \\{"ss_item_sk":23,"sum(ss_quantity)":37544,"count(*)":696}
+        \\{"ss_item_sk":6,"sum(ss_quantity)":35014,"count(*)":689}
+        \\{"ss_item_sk":19,"sum(ss_quantity)":31847,"count(*)":689}
+        \\{"ss_item_sk":2,"sum(ss_quantity)":37760,"count(*)":687}
+        \\{"ss_item_sk":15,"sum(ss_quantity)":36319,"count(*)":687}
+        \\{"ss_item_sk":28,"sum(ss_quantity)":34684,"count(*)":696}
+        \\{"ss_item_sk":11,"sum(ss_quantity)":31139,"count(*)":689}
+        \\{"ss_item_sk":24,"sum(ss_quantity)":36658,"count(*)":696}
+        \\{"ss_item_sk":7,"sum(ss_quantity)":33085,"count(*)":689}
+        \\{"ss_item_sk":20,"sum(ss_quantity)":33118,"count(*)":689}
+        \\{"ss_item_sk":3,"sum(ss_quantity)":37533,"count(*)":687}
+        \\{"ss_item_sk":16,"sum(ss_quantity)":35964,"count(*)":689}
+        \\{"ss_item_sk":29,"sum(ss_quantity)":33098,"count(*)":696}
+        \\{"ss_item_sk":12,"sum(ss_quantity)":37910,"count(*)":689}
+        \\{"ss_item_sk":25,"sum(ss_quantity)":35072,"count(*)":696}
+        \\{"ss_item_sk":8,"sum(ss_quantity)":34356,"count(*)":689}
+        \\{"ss_item_sk":21,"sum(ss_quantity)":31987,"count(*)":687}
+        \\{"ss_item_sk":4,"sum(ss_quantity)":37040,"count(*)":680}
+        \\{"ss_item_sk":17,"sum(ss_quantity)":33720,"count(*)":680}
+        \\{"ss_item_sk":30,"sum(ss_quantity)":31744,"count(*)":687}
+        \\{"ss_item_sk":13,"sum(ss_quantity)":35360,"count(*)":680}
+        \\{"ss_item_sk":26,"sum(ss_quantity)":35160,"count(*)":685}
+        \\{"ss_item_sk":9,"sum(ss_quantity)":33174,"count(*)":678}
+        \\{"ss_item_sk":22,"sum(ss_quantity)":37780,"count(*)":678}
+        \\{"ss_item_sk":5,"sum(ss_quantity)":34940,"count(*)":680}
+        \\{"ss_item_sk":18,"sum(ss_quantity)":33020,"count(*)":680}
+        \\{"ss_item_sk":1,"sum(ss_quantity)":30887,"count(*)":687}
+        \\
+    ,
+        \\SELECT s.ss_item_sk, sum(s.ss_quantity), count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
+        \\GROUP BY s.ss_item_sk
     );
 }
 

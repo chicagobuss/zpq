@@ -591,6 +591,42 @@ test "rebuild bind: plan strings survive parser destroy" {
     try testing.expectEqualStrings("total", tagged.select[2].alias.?);
 }
 
+// frozen CLI DATE-key join:
+// {"d_date":11170,"n":4}
+// The rebuild cannot run DATE keys, so it declines by name and the old path answers.
+test "rebuild bind: a DATE-key join declines by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\SELECT dd.d_date, count(*) AS n
+        \\FROM 'store.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date
+        \\GROUP BY dd.d_date
+    );
+    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+    try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+}
+
+// frozen CLI DATE vs BIGINT:
+// zpq query: the join compares s_rec_start_date with a key of another SQL type; a join's keys must share one
+test "rebuild bind: a DATE key against BIGINT keeps today's mismatch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stand: StandIn = .{ .arena = arena.allocator() };
+    defer stand.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const sql = try resolveSql(arena.allocator(),
+        \\SELECT count(*) FROM 'store.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date_sk
+    );
+    try testing.expectError(error.JoinKeyTypeMismatch, bind.bindPlan(arena.allocator(), sql, stand.sources(), &why, &counts));
+}
+
 test "rebuild bind: a wrong column and a wrong type keep today's error names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

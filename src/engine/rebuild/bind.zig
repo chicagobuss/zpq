@@ -348,10 +348,22 @@ const Planner = struct {
     lp: *c.arena_t,
     ctes: ?*const c.LpNodeList = null,
     rels: std.ArrayList(RelWrite) = .empty,
+    /// Type DATE and the other shipping-answered types after join keys are checked, so a DATE vs BIGINT
+    /// join still raises JoinKeyTypeMismatch.
+    hold_types: bool = false,
+    held_column_type: bool = false,
 
     fn no(p: *Planner, why: Decline) error{RebuildDeclined} {
         p.decline.* = why;
         return error.RebuildDeclined;
+    }
+
+    fn cannotRun(p: *Planner, dummy: plan.Type) PlanError!plan.Type {
+        if (p.hold_types) {
+            p.held_column_type = true;
+            return dummy;
+        }
+        return p.no(.column_type);
     }
 
     fn text(p: *Planner, raw: [*c]const u8) error{OutOfMemory}![]const u8 {
@@ -383,9 +395,12 @@ const Planner = struct {
         try p.walkFrom(sel.from orelse return p.no(.from));
         if (p.rels.items.len < 2) return p.no(.from);
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
+        p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
         try p.fillFiles(sel, built);
         const join_list = try p.bindJoins(sel.from.?, built);
+        p.hold_types = false;
+        if (p.held_column_type) return p.no(.column_type);
         try p.pushWhere(sel.where, built);
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
@@ -543,8 +558,8 @@ const Planner = struct {
         const expr = parser.bindSyntax(p.arena, syn, meta, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownColumn => return error.UnknownColumn,
-            error.UnsupportedColumnType => return error.UnsupportedColumnType,
-            error.TypeMismatch => return error.TypeMismatch,
+            error.UnsupportedColumnType => return p.no(.column_type),
+            error.TypeMismatch => return p.no(.column_type),
             else => return p.no(.select_item),
         };
         return p.valueOf(expr, meta);
@@ -552,16 +567,16 @@ const Planner = struct {
 
     fn valueOf(p: *Planner, expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!BoundItem {
         switch (expr) {
-            .col_ref => |c_ref| return .{ .value = .{ .leaf = @intCast(c_ref.col_idx) }, .ty = try typeOfBound(expr, meta) },
-            .literal => return .{ .value = .{ .constant = try constOf(expr) }, .ty = try typeOfBound(expr, meta) },
+            .col_ref => |c_ref| return .{ .value = .{ .leaf = @intCast(c_ref.col_idx) }, .ty = try typeOfBound(p, expr, meta) },
+            .literal => return .{ .value = .{ .constant = try constOf(p, expr) }, .ty = try typeOfBound(p, expr, meta) },
             .call => |call| {
                 if (call.lenient) return p.no(.select_item);
                 if (isCast(call.func)) {
                     const arg = call.args[0].*;
-                    if (arg == .literal) return .{ .value = .{ .constant = try constOf(expr) }, .ty = try typeOfBound(expr, meta) };
+                    if (arg == .literal) return .{ .value = .{ .constant = try constOf(p, expr) }, .ty = try typeOfBound(p, expr, meta) };
                     if (arg == .col_ref) {
-                        const from = try typeOfBound(arg, meta);
-                        const to = try typeOfBound(expr, meta);
+                        const from = try typeOfBound(p, arg, meta);
+                        const to = try typeOfBound(p, expr, meta);
                         if (!castWidens(from, to)) return p.no(.column_type);
                         return .{
                             .value = .{ .cast = .{ .leaf = @intCast(arg.col_ref.col_idx), .to = to } },
@@ -569,9 +584,9 @@ const Planner = struct {
                         };
                     }
                 }
-                return error.TypeMismatch;
+                return p.no(.select_item);
             },
-            else => return error.TypeMismatch,
+            else => return p.no(.select_item),
         }
     }
 
@@ -605,7 +620,7 @@ const Planner = struct {
             for (names.items, types, values) |name, *ty, *val| {
                 const leaf = metadata.resolveColumn(meta, name) catch return error.UnknownColumn;
                 const elem = metadata.leafSchemaElement(meta, leaf) orelse return error.UnknownColumn;
-                ty.* = try typeOfElem(elem);
+                ty.* = try typeOfElem(p, elem);
                 val.* = .{ .leaf = @intCast(leaf) };
             }
             const arms = try p.arena.alloc(plan.Arm, 1);
@@ -878,8 +893,8 @@ const Planner = struct {
             k.* = parser.bindSyntax(p.arena, .{ .column = name }, row, null) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnknownColumn => return error.UnknownColumn,
-                error.UnsupportedColumnType => return error.UnsupportedColumnType,
-                else => return error.TypeMismatch,
+                error.UnsupportedColumnType => return p.no(.column_type),
+                else => return p.no(.column_type),
             };
         }
         return keys;
@@ -1013,7 +1028,7 @@ const Planner = struct {
                 sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
                 raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
                 call_i += 1;
-            } else raw_types[raw_i] = groupType(try typeOfBound(sc.bound_expr.?, row));
+            } else raw_types[raw_i] = groupType(try typeOfBound(p, sc.bound_expr.?, row));
             raw_i += 1;
         }
         for (hidden.items) |sc| {
@@ -1022,13 +1037,13 @@ const Planner = struct {
                 sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
                 raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
                 call_i += 1;
-            } else raw_types[raw_i] = groupType(try typeOfBound(sc.bound_expr.?, row));
+            } else raw_types[raw_i] = groupType(try typeOfBound(p, sc.bound_expr.?, row));
             raw_i += 1;
         }
         const bound_outputs = try p.boundOutputs(select_cols, hidden.items, keys);
         _ = result_program.PostPlan.init(p.arena, select_cols, result_order, raw_types[0..raw_i], aggs.items, sources) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TypeMismatch, error.HavingTypeMismatch => return error.TypeMismatch,
+            error.TypeMismatch, error.HavingTypeMismatch => return p.no(.column_type),
             error.DecimalScaleTooLarge, error.AvgDecimalScaleTooLarge => return p.no(.decimal_width),
             else => return p.no(.select_item),
         };
@@ -1130,8 +1145,8 @@ const Planner = struct {
         return parser.bindAggSyntax(p.arena, syn, synth, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownColumn => return error.UnknownColumn,
-            error.UnsupportedColumnType, error.UnsupportedAggType => return error.UnsupportedColumnType,
-            error.TypeMismatch => return error.TypeMismatch,
+            error.UnsupportedAggType => return error.UnsupportedAggType,
+            error.UnsupportedColumnType, error.TypeMismatch => return p.no(.column_type),
             else => return p.no(.select_item),
         };
     }
@@ -1207,32 +1222,48 @@ fn isCast(func: ast.Func) bool {
     };
 }
 
-fn typeOfElem(elem: schema.SchemaElement) PlanError!plan.Type {
+fn heldType(elem: schema.SchemaElement) plan.Type {
+    return switch (elem.type orelse .BYTE_ARRAY) {
+        .INT32 => .{ .int = .i32 },
+        .INT64, .INT96 => .{ .int = .i64 },
+        .FLOAT, .DOUBLE => .double,
+        else => .text,
+    };
+}
+
+fn typeOfElem(p: *Planner, elem: schema.SchemaElement) PlanError!plan.Type {
+    // INT96 is a timestamp the frozen CLI answers; exactKind would otherwise call it DECIMAL(38,0).
+    if (elem.type == .INT96) return p.cannotRun(heldType(elem));
     if (decimal_mod.exactKind(&elem)) |k| {
-        if (!ast.Dec.valid(k.precision, k.scale)) return error.UnsupportedColumnType;
+        if (!ast.Dec.valid(k.precision, k.scale)) return error.InvalidDecimalType;
         return .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } };
     }
     if (ast.IntType.ofElement(elem)) |t| return .{ .int = t };
+    if (elem.effectiveLogicalType()) |lt| switch (lt) {
+        .DATE, .TIME, .TIMESTAMP => return p.cannotRun(heldType(elem)),
+        else => {},
+    };
     const phys = elem.type orelse return error.UnsupportedColumnType;
     return switch (phys) {
         .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => .text,
         .FLOAT, .DOUBLE => .double,
+        .BOOLEAN, .INT32, .INT64 => p.cannotRun(heldType(elem)),
         else => error.UnsupportedColumnType,
     };
 }
 
-fn typeOfBound(expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!plan.Type {
+fn typeOfBound(p: *Planner, expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!plan.Type {
     return switch (expr) {
-        .col_ref => |c_ref| typeOfElem(metadata.leafSchemaElement(meta, c_ref.col_idx) orelse return error.UnknownColumn),
+        .col_ref => |c_ref| typeOfElem(p, metadata.leafSchemaElement(meta, c_ref.col_idx) orelse return error.UnknownColumn),
         .literal => |lit| switch (lit) {
             .i64 => |v| .{ .int = if (std.math.cast(i32, v) != null) .i32 else .i64 },
             .dec => |d| .{ .decimal = d.spec },
             .str => .text,
             .f64 => .double,
-            else => error.TypeMismatch,
+            else => try p.cannotRun(.text),
         },
         .binop, .call, .case_ => switch (expr.typeOf()) {
-            .dec => .{ .decimal = expr.decSpec() orelse return error.TypeMismatch },
+            .dec => .{ .decimal = expr.decSpec() orelse return try p.cannotRun(.text) },
             .f64 => .double,
             .str => .text,
             .i64 => .{ .int = switch (expr) {
@@ -1243,17 +1274,17 @@ fn typeOfBound(expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!plan.
     };
 }
 
-fn constOf(expr: ast.Expr) PlanError!plan.Const {
+fn constOf(p: *Planner, expr: ast.Expr) PlanError!plan.Const {
     const lit: ast.Literal = switch (expr) {
         .literal => |l| l,
-        else => return error.TypeMismatch,
+        else => return p.no(.column_type),
     };
     return switch (lit) {
         .i64 => |v| .{ .int = v },
         .dec => |d| .{ .decimal = .{ .unscaled = d.unscaled, .spec = d.spec } },
         .str => |s| .{ .text = s },
         .null_ => .null,
-        else => error.TypeMismatch,
+        else => p.no(.column_type),
     };
 }
 
@@ -1332,9 +1363,9 @@ fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Li
         .decimal, .text, .null => return p.no(.predicate),
     };
     const right: i128 = switch (lit) {
-        .sql_int => |s| std.fmt.parseInt(i64, s, 10) catch return error.TypeMismatch,
-        .sql_number => |s| std.fmt.parseInt(i128, s, 10) catch return error.TypeMismatch,
-        else => return error.TypeMismatch,
+        .sql_int => |s| std.fmt.parseInt(i64, s, 10) catch return p.no(.predicate),
+        .sql_number => |s| std.fmt.parseInt(i128, s, 10) catch return p.no(.predicate),
+        else => return p.no(.predicate),
     };
     const ord = std.math.order(left, right);
     const holds = switch (op) {

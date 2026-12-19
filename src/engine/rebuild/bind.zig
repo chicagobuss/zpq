@@ -104,6 +104,7 @@ const ArmWrite = struct {
     items: []const *const c.LpNode,
     aliases: []const []const u8,
     filter: ?syntax.Predicate,
+    where: ?*const c.LpNode = null,
 };
 
 const RelWrite = struct {
@@ -130,6 +131,62 @@ const Planner = struct {
         return error.RebuildDeclined;
     }
 
+    /// Window calls are not this slice. Every expression of the parsed tree passes here before binding.
+    fn refuseWindows(p: *Planner, root: *const c.LpNode) PlanError!void {
+        const Visit = struct {
+            hit: bool = false,
+            fn enter(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
+                const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+                if (n.*.kind == c.LP_EXPR_FUNCTION and n.*.u.function.over != null) {
+                    self.hit = true;
+                    return 2;
+                }
+                return 0;
+            }
+        };
+        var state: Visit = .{};
+        var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
+        _ = c.lp_ast_walk(@constCast(root), &visitor);
+        if (state.hit) return p.no(.clause);
+    }
+
+    /// UnknownColumn only when the referenced name, dequoted and case-insensitive, is in no relation.
+    /// A quoted segment, a differently-cased or unknown qualifier, or a qualified CTE-arm column declines `.column`.
+    fn miss(p: *Planner, node: ?*const c.LpNode) PlanError {
+        const n = node orelse return error.UnknownColumn;
+        const refs = sql_join.columnRefs(@constCast(n), p.arena) catch return error.OutOfMemory;
+        if (refs.len == 0) return error.UnknownColumn;
+        for (refs) |ref| {
+            if (ref.u.column_ref.column == null) return error.UnknownColumn;
+            if (ref.u.column_ref.table) |t| {
+                const q = std.mem.span(t);
+                const known = for (p.rels.items) |rel| {
+                    if (std.ascii.eqlIgnoreCase(rel.qualifier, q)) break true;
+                } else false;
+                if (!known) return p.no(.column);
+            }
+            const name = bareName(std.mem.span(ref.u.column_ref.column));
+            if (!try p.nameInQuery(name)) return error.UnknownColumn;
+        }
+        return p.no(.column);
+    }
+
+    fn nameInQuery(p: *Planner, name: []const u8) PlanError!bool {
+        for (p.rels.items) |written| {
+            if (written.cte) {
+                for (written.arms[0].aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return true;
+                continue;
+            }
+            const src = try p.sources.identity(written.arms[0].path);
+            const meta = p.sources.meta(src);
+            for (0..metadata.leafCount(meta)) |i| {
+                const path = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
+                if (std.ascii.eqlIgnoreCase(path, name)) return true;
+            }
+        }
+        return false;
+    }
+
     fn cannotRun(p: *Planner, dummy: plan.Type) PlanError!plan.Type {
         if (p.hold_types) {
             p.held_column_type = true;
@@ -148,6 +205,7 @@ const Planner = struct {
     }
 
     fn build(p: *Planner, root: *const c.LpNode) PlanError!plan.Plan {
+        try p.refuseWindows(root);
         const sel = &root.u.select;
         if (sel.distinct != 0 or sel.window_defs.count != 0) return p.no(.clause);
         if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
@@ -169,6 +227,8 @@ const Planner = struct {
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
+        // Shipping stages CTEs first (`stages.zig:653`); the join route unquotes the outer root after that.
+        try sql_join.unquoteAliases(@constCast(root), p.lp);
         try p.fillFiles(sel, built);
         const join_list = try p.bindJoins(sel.from.?, built);
         p.hold_types = false;
@@ -236,6 +296,7 @@ const Planner = struct {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.cte);
             var alias: ?[]const u8 = null;
             if (rc.kind == c.LP_RESULT_COLUMN) {
+                // Shipping CTE columns take aliasText in `sql_parser.selectColumn` (`sql_parser.zig:748`).
                 if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(p.arena, std.mem.span(a));
                 rc = rc.u.result_column.expr orelse return p.no(.cte);
             }
@@ -252,7 +313,7 @@ const Planner = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.predicate),
         } else null;
-        try out.append(p.arena, .{ .path = try p.text(t.name), .items = items, .aliases = aliases, .filter = filter });
+        try out.append(p.arena, .{ .path = try p.text(t.name), .items = items, .aliases = aliases, .filter = filter, .where = sel.where });
     }
 
     fn defaultAlias(p: *Planner, node: *const c.LpNode, i: usize, publish: bool) PlanError![]const u8 {
@@ -302,7 +363,7 @@ const Planner = struct {
             const filter: ?filter_ast.Filter = if (armw.filter) |pred|
                 filter_parser.bindSyntax(p.arena, pred, meta, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.UnknownColumn => return error.UnknownColumn,
+                    error.UnknownColumn => return p.miss(armw.where),
                     else => return p.no(.predicate),
                 }
             else
@@ -338,7 +399,7 @@ const Planner = struct {
         };
         const expr = parser.bindSyntax(p.arena, syn, meta, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownColumn => return error.UnknownColumn,
+            error.UnknownColumn => return p.miss(node),
             error.UnsupportedColumnType => return p.no(.column_type),
             error.TypeMismatch => return p.no(.column_type),
             else => return p.no(.select_item),
@@ -703,12 +764,16 @@ const Planner = struct {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.select_item);
             var alias: ?[]const u8 = null;
             if (rc.kind == c.LP_RESULT_COLUMN) {
-                if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(p.arena, std.mem.span(a));
+                if (rc.u.result_column.alias) |a| alias = try p.text(a);
                 rc = rc.u.result_column.expr orelse return p.no(.select_item);
             }
             nodes[i] = rc;
             try p.refuseDistinct(rc);
-            const cli_name = try p.selectName(rc, true);
+            // An unaliased key is named by its column text, as the CLI prints `my col` and `` `d` ``, not the quoted SQL.
+            const cli_name = if (rc.kind == c.LP_EXPR_COLUMN_REF and rc.u.column_ref.column != null)
+                try p.text(rc.u.column_ref.column)
+            else
+                try p.selectName(rc, true);
             // Aliased items keep the written text so HAVING and ORDER BY match `sum(s.v)`.
             const written = if (alias == null) cli_name else try p.selectName(rc, false);
             if (sql_parser.isAggregateCall(rc)) {
@@ -1026,7 +1091,7 @@ const Planner = struct {
         if (post and syn.func == .avg) syn.state = true;
         return parser.bindAggSyntax(p.arena, syn, synth, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownColumn => return error.UnknownColumn,
+            error.UnknownColumn => return p.miss(node),
             error.UnsupportedAggType => return error.UnsupportedAggType,
             error.UnsupportedColumnType, error.TypeMismatch => return p.no(.column_type),
             else => return p.no(.select_item),
@@ -1319,10 +1384,23 @@ fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Li
     return if (holds) .true_ else .false_;
 }
 
+fn bareName(raw: []const u8) []const u8 {
+    if (raw.len >= 2) {
+        const a = raw[0];
+        const b = raw[raw.len - 1];
+        if ((a == '"' and b == '"') or (a == '`' and b == '`') or (a == '[' and b == ']') or (a == '\'' and b == '\''))
+            return raw[1 .. raw.len - 1];
+    }
+    return raw;
+}
+
 fn dropQualifiers(node: *c.LpNode) void {
     const Visit = struct {
         fn enter(_: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
-            if (n.*.kind == c.LP_EXPR_COLUMN_REF) n.*.u.column_ref.table = null;
+            if (n.*.kind == c.LP_EXPR_COLUMN_REF) {
+                n.*.u.column_ref.table = null;
+                n.*.u.column_ref.quoted &= ~@as(@TypeOf(n.*.u.column_ref.quoted), c.LP_QUOTED_COLUMN);
+            }
             if (n.*.kind == c.LP_EXPR_STAR) n.*.u.star.table = null;
             return 0;
         }

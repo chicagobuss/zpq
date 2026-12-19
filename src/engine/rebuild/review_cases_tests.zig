@@ -643,6 +643,118 @@ test "rebuild review: HAVING DISTINCT decline prints no sql diagnostic" {
     try testing.expect(!diagnostic_seen);
 }
 
+// FIXCHECK2 finding 1. frozen CLI:
+// {"d_moy":1,"`total`":8023}
+// {"d_moy":2,"`total`":6016}
+test "rebuild review: backticked SELECT alias keeps the CLI key" {
+    try expectAnswer(
+        \\{"d_moy":1,"`total`":8023}
+        \\{"d_moy":2,"`total`":6016}
+        \\
+    ,
+        \\SELECT dd.d_moy, sum(s.ss_quantity) AS `total`
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 1, CTE arm. frozen CLI:
+// {"d":570,"sum(q)":40}
+// {"d":571,"sum(q)":32}
+test "rebuild review: backticked CTE-arm alias matches the CLI name" {
+    try expectAnswer(
+        \\{"d":570,"sum(q)":40}
+        \\{"d":571,"sum(q)":32}
+        \\
+    ,
+        \\WITH a AS (SELECT d_date_sk AS `d`, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8)
+        \\SELECT a.d, sum(a.q)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 1, CTE arm AS "`d`". frozen CLI:
+// {"`d`":570,"sum(q)":40}
+// {"`d`":571,"sum(q)":32}
+// a.d is unknown: zpq query: unknown column `d`
+test "rebuild review: double-quoted CTE alias that holds a backtick keeps the CLI name" {
+    try expectAnswer(
+        \\{"`d`":570,"sum(q)":40}
+        \\{"`d`":571,"sum(q)":32}
+        \\
+    ,
+        \\WITH a AS (SELECT d_date_sk AS "`d`", d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8)
+        \\SELECT a."`d`", sum(a.q)
+        \\FROM a JOIN 'store_sales.parquet' s ON a."`d`" = s.ss_sold_date_sk
+        \\GROUP BY a."`d`" ORDER BY a."`d`" LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 2. frozen CLI:
+// {"w":76519}
+// {"w":76519}
+// {"w":76519}
+test "rebuild review: window aggregate declines clause" {
+    try expectDecline(.clause,
+        \\SELECT sum(s.ss_quantity) OVER () AS w
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 LIMIT 3
+    );
+}
+
+// FIXCHECK2 finding 3. frozen CLI:
+// {"d_moy":1,"sum(ss_quantity)":8023}
+// {"d_moy":2,"sum(ss_quantity)":6016}
+test "rebuild review: unaliased quoted key column keeps the CLI name" {
+    try expectAnswer(
+        \\{"d_moy":1,"sum(ss_quantity)":8023}
+        \\{"d_moy":2,"sum(ss_quantity)":6016}
+        \\
+    ,
+        \\SELECT dd."d_moy", sum(s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 4. frozen CLI:
+// {"d":570,"total":40}
+// {"d":571,"total":32}
+test "rebuild review: quoted CTE aggregate column declines column" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS "my col" FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS r FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(a."my col") AS total FROM a JOIN b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 5. frozen CLI:
+// zpq query: a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it
+test "rebuild review: unknown aggregate qualifier declines column" {
+    try expectDecline(.column,
+        \\SELECT dd.d_moy, sum(bogus.x)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy LIMIT 2
+    );
+}
+
+// FIXCHECK2 finding 6. frozen CLI:
+// {"d_date_sk":570,"sum(d_moy)":40}
+// {"d_date_sk":571,"sum(d_moy)":32}
+test "rebuild review: qualified column inside a CTE arm declines column" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT dd.d_date_sk, dd.d_moy FROM 'date_dim.parquet' dd WHERE dd.d_year = 2000 AND dd.d_moy = 8)
+        \\SELECT a.d_date_sk, sum(a.d_moy)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d_date_sk = s.ss_sold_date_sk
+        \\GROUP BY a.d_date_sk ORDER BY a.d_date_sk LIMIT 2
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

@@ -202,7 +202,7 @@ fn parseAdmit(sql: [:0]const u8, admit: ?sql_parser.Admit) Error!Parsed {
 /// Every alias as the name it spells. The grammar keeps a quoted alias in its quotes (`AS "dup"` is held as `"dup"`),
 /// where it holds a column or a qualifier as its text. Left so, the alias would name nothing a reference could match,
 /// and unparsed (quoted as its text needs) it would come back with its quotes as part of the name.
-fn unquoteAliases(root: *c.LpNode, arena: *c.arena_t) Error!void {
+pub fn unquoteAliases(root: *c.LpNode, arena: *c.arena_t) Error!void {
     const Visit = struct {
         arena: *c.arena_t,
         failed: bool = false,

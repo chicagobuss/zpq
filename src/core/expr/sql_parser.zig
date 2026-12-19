@@ -1845,7 +1845,7 @@ pub const hidden_alias = "__zpq_order_";
 /// stream out as they are read, and an aggregate without GROUP BY is one row, which a LIMIT may keep but not drop.
 /// Under GROUP BY a term no SELECT column gives becomes a hidden result column (`ResultOrder.hidden`): an aggregate,
 /// computed as a call of its own, or an expression of the GROUP BY keys.
-fn resultOrder(
+pub fn resultOrder(
     allocator: std.mem.Allocator,
     sel: anytype,
     lp_arena: *c.arena_t,
@@ -1959,11 +1959,11 @@ pub fn selectExpr(sel: anytype, i: usize) ?*c.LpNode {
 
 /// The arena the post-aggregate expressions (and HAVING) of one query are built in; created when the first is needed.
 /// `ParsedQuery.having_arena` takes it over.
-const PostArena = struct {
+pub const PostArena = struct {
     allocator: std.mem.Allocator,
     owner: ?*std.heap.ArenaAllocator = null,
 
-    fn get(self: *PostArena) !std.mem.Allocator {
+    pub fn get(self: *PostArena) !std.mem.Allocator {
         if (self.owner == null) {
             const created = try self.allocator.create(std.heap.ArenaAllocator);
             created.* = .init(self.allocator);
@@ -1972,7 +1972,7 @@ const PostArena = struct {
         return self.owner.?.allocator();
     }
 
-    fn deinit(self: *PostArena) void {
+    pub fn deinit(self: *PostArena) void {
         if (self.owner) |owner| {
             owner.deinit();
             self.allocator.destroy(owner);
@@ -2195,7 +2195,7 @@ fn isResult(node: *const c.LpNode) error{QueryTooDeep}!bool {
 /// Lowers a HAVING clause, its NOTs already at the leaves (`pushNotsDown`), to an `ast.Having` over result row
 /// columns: each leaf compares one result (a SELECT column by alias or expression, else a hidden term) with a literal.
 /// Chains build in a loop; only grouping recurses, bounded as the filter grammar bounds it.
-fn HavingBuilder(comptime Sel: type) type {
+pub fn HavingBuilder(comptime Sel: type) type {
     return struct {
         allocator: std.mem.Allocator,
         arena: std.mem.Allocator,
@@ -2230,7 +2230,7 @@ fn HavingBuilder(comptime Sel: type) type {
             return error.HavingNotSupported;
         }
 
-        fn build(self: *Self, node: *c.LpNode, depth: u32) Error!ast.Having {
+        pub fn build(self: *Self, node: *c.LpNode, depth: u32) Error!ast.Having {
             if (depth > max_depth) return error.FilterTooDeep;
             switch (node.kind) {
                 c.LP_EXPR_LITERAL_BOOL => return if (std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true"))

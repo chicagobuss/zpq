@@ -27,6 +27,7 @@ const decimal_mod = @import("../../core/parquet/decimal.zig");
 const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
 const hash_join = @import("../../core/join/hash_join.zig");
+const owner_support = @import("../../core/scan/owner_support.zig");
 
 /// Why a query is not this slice's. The caller reports it; the query is not run another way.
 pub const Decline = enum {
@@ -104,7 +105,7 @@ pub const Query = struct {
 };
 
 pub const Error = error{ RebuildDeclined, OutOfMemory };
-pub const PlanError = Error || error{ UnknownColumn, UnsupportedColumnType, TypeMismatch, JoinKeyType, JoinKeyTypeMismatch };
+pub const PlanError = anyerror;
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -476,7 +477,7 @@ const Planner = struct {
         const id: plan.Rel = @fromBackingInt(idx);
         if (!written.cte) {
             const armw = written.arms[0];
-            const src = p.sources.identity(armw.path) catch |err| return p.srcErr(err);
+            const src = try p.sources.identity(armw.path);
             // File relations take names from later uses; filled after the first pass with every leaf the query names.
             return .{
                 .id = id,
@@ -497,7 +498,7 @@ const Planner = struct {
         var settled = try p.arena.alloc(?plan.Type, names.len);
         @memset(settled, null);
         for (written.arms, arms) |armw, *arm| {
-            const src = p.sources.identity(armw.path) catch |err| return p.srcErr(err);
+            const src = try p.sources.identity(armw.path);
             const meta = p.sources.meta(src);
             const values = try p.arena.alloc(plan.Value, names.len);
             for (armw.items, values, 0..) |item, *val, pos| {
@@ -519,17 +520,22 @@ const Planner = struct {
         return .{ .id = id, .qualifier = written.qualifier, .names = names, .types = types, .arms = arms };
     }
 
-    fn srcErr(p: *Planner, err: anyerror) PlanError {
-        _ = p;
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.UnknownColumn,
-        };
-    }
-
     const BoundItem = struct { value: plan.Value, ty: plan.Type };
 
     fn bindArmItem(p: *Planner, node: *const c.LpNode, meta: *const schema.FileMetaData) PlanError!BoundItem {
+        if (node.kind == c.LP_EXPR_CAST and node.u.cast.is_try != 0) return p.no(.select_item);
+        if (node.kind == c.LP_EXPR_LITERAL_INT or node.kind == c.LP_EXPR_LITERAL_FLOAT or
+            node.kind == c.LP_EXPR_LITERAL_STRING or node.kind == c.LP_EXPR_LITERAL_NULL or
+            node.kind == c.LP_EXPR_CAST)
+        {
+            if (p.lower.constant(node)) |folded| {
+                if (node.kind == c.LP_EXPR_CAST) try p.declineScaleNarrow(node);
+                return constItem(p, folded);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => if (node.kind == c.LP_EXPR_CAST and !readsColumn(node)) return p.no(.column_type) else {},
+            }
+        }
         const syn = p.lower.expression(node, 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.select_item),
@@ -545,18 +551,23 @@ const Planner = struct {
     }
 
     fn valueOf(p: *Planner, expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!BoundItem {
-        _ = p;
         switch (expr) {
             .col_ref => |c_ref| return .{ .value = .{ .leaf = @intCast(c_ref.col_idx) }, .ty = try typeOfBound(expr, meta) },
             .literal => return .{ .value = .{ .constant = try constOf(expr) }, .ty = try typeOfBound(expr, meta) },
             .call => |call| {
+                if (call.lenient) return p.no(.select_item);
                 if (isCast(call.func)) {
                     const arg = call.args[0].*;
                     if (arg == .literal) return .{ .value = .{ .constant = try constOf(expr) }, .ty = try typeOfBound(expr, meta) };
-                    if (arg == .col_ref) return .{
-                        .value = .{ .cast = .{ .leaf = @intCast(arg.col_ref.col_idx), .to = try typeOfBound(expr, meta) } },
-                        .ty = try typeOfBound(expr, meta),
-                    };
+                    if (arg == .col_ref) {
+                        const from = try typeOfBound(arg, meta);
+                        const to = try typeOfBound(expr, meta);
+                        if (!castWidens(from, to)) return p.no(.column_type);
+                        return .{
+                            .value = .{ .cast = .{ .leaf = @intCast(arg.col_ref.col_idx), .to = to } },
+                            .ty = to,
+                        };
+                    }
                 }
                 return error.TypeMismatch;
             },
@@ -824,7 +835,7 @@ const Planner = struct {
                         .op = cmp.op,
                         .value = cmp.value,
                     } } },
-                    .constant => |k| foldConst(k, cmp.op, cmp.value),
+                    .constant => |k| foldConst(p, k, cmp.op, cmp.value),
                 };
             },
             else => return p.no(.where_scope),
@@ -898,10 +909,14 @@ const Planner = struct {
                 rc = rc.u.result_column.expr orelse return p.no(.select_item);
             }
             nodes[i] = rc;
+            const written: ?[]const u8 = if (alias != null) blk: {
+                const expr_c = c.lp_ast_to_sql(@constCast(rc), p.lp) orelse return p.no(.select_item);
+                break :blk try p.arena.dupe(u8, std.mem.span(expr_c));
+            } else null;
             if (sql_parser.isAggregateCall(rc)) {
                 const call = try p.aggCall(rc, row, alias, false);
                 try aggs.append(p.arena, call);
-                select_cols[i] = .{ .expr = call.alias, .alias = alias, .role = .agg };
+                select_cols[i] = .{ .expr = written orelse call.alias, .alias = alias, .role = .agg };
             } else if (rc.kind == c.LP_EXPR_COLUMN_REF) {
                 const ref = try p.colRef(rels, rc);
                 const at = for (grouped, 0..) |g, gi| {
@@ -909,52 +924,108 @@ const Planner = struct {
                 } else return p.no(.group_by);
                 const rel = rels[plan.relIndex(ref.rel)];
                 select_cols[i] = .{
-                    .expr = rel.names[ref.pos],
+                    .expr = written orelse rel.names[ref.pos],
                     .alias = alias,
                     .role = .key,
                     .bound_expr = keys[at],
                 };
             } else if (isPostAgg(rc)) {
-                select_cols[i] = .{ .expr = alias orelse "derived", .alias = alias, .role = .derived };
+                select_cols[i] = .{ .expr = written orelse alias orelse "derived", .alias = alias, .role = .derived };
             } else return p.no(.select_item);
         }
         for (select_cols, 0..) |*sc, i| if (sc.role == .derived) {
             sc.post = try p.postExpr(nodes[i], row, &aggs, &hidden, &hidden_nodes, n);
         };
-        for (hidden.items, 0..) |h, hi| try aggs.append(p.arena, try p.aggCall(hidden_nodes.items[hi], row, h.alias, true));
+        const post_hidden = hidden.items.len;
+        var post: sql_parser.PostArena = .{ .allocator = p.arena };
+        var result_order = sql_parser.resultOrder(
+            p.arena,
+            sel,
+            p.lp,
+            select_cols,
+            true,
+            grouped.len != 0,
+            &hidden,
+            &p.lower,
+            &post,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.OrderByNotSupported => return p.no(.order_key),
+            error.LimitNotSupported => return p.no(.clause),
+            error.ColumnMustBeGrouped => return p.no(.group_by),
+            else => return p.no(.order_key),
+        };
+        if (sel.having) |having| {
+            const arena = post.get() catch return error.OutOfMemory;
+            var ctx: sql_parser.HavingBuilder(@TypeOf(sel)) = .{
+                .allocator = p.arena,
+                .arena = arena,
+                .sel = sel,
+                .lp_arena = p.lp,
+                .select_cols = select_cols,
+                .has_group_by = grouped.len != 0,
+                .hidden = &hidden,
+                .lower = &p.lower,
+                .post = &post,
+            };
+            const tree = arena.create(ast.Having) catch return error.OutOfMemory;
+            tree.* = ctx.build(@constCast(having), 0) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.clause),
+            };
+            result_order.having = tree;
+        }
+        var any_derived = false;
+        for (select_cols) |sc| any_derived = any_derived or sc.role == .derived;
+        for (hidden.items) |h| any_derived = any_derived or h.role == .derived;
+        result_order.post = any_derived;
+        result_order.hidden = hidden.items;
+        for (hidden.items[0..post_hidden], hidden_nodes.items) |h, node|
+            try aggs.append(p.arena, try p.aggCall(node, row, h.alias, true));
+        if (p.lower.hidden.items.len != hidden.items.len - post_hidden) return p.no(.clause);
+        for (hidden.items[post_hidden..], p.lower.hidden.items, 0..) |*h, node, hi| switch (h.role) {
+            .agg => {
+                const alias = h.alias orelse try std.fmt.allocPrint(p.arena, "{s}{d}", .{ sql_parser.hidden_alias, hi });
+                h.alias = alias;
+                try aggs.append(p.arena, try p.aggCall(node, row, alias, true));
+            },
+            .key => {
+                if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.group_by);
+                const ref = try p.colRef(rels, node);
+                const at = for (grouped, 0..) |g, gi| {
+                    if (g.rel == ref.rel and g.pos == ref.pos) break gi;
+                } else return p.no(.group_by);
+                h.bound_expr = keys[at];
+            },
+            .derived => {},
+            else => return p.no(.select_item),
+        };
         const sources = try p.arena.alloc(?schema.SchemaElement, aggs.items.len);
-        const raw_types = try p.arena.alloc(scan.GroupColType, aggs.items.len + keys.len);
+        var slots: usize = 0;
+        for (select_cols) |sc| slots += @intFromBool(sc.role != .derived);
+        for (hidden.items) |sc| slots += @intFromBool(sc.role != .derived);
+        const raw_types = try p.arena.alloc(scan.GroupColType, slots);
         var raw_i: usize = 0;
         var call_i: usize = 0;
         for (select_cols) |sc| {
             if (sc.role == .derived) continue;
             if (sc.role == .agg) {
-                sources[call_i] = aggSource(aggs.items[call_i], row);
+                sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
                 raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
                 call_i += 1;
             } else raw_types[raw_i] = groupType(try typeOfBound(sc.bound_expr.?, row));
             raw_i += 1;
         }
-        for (hidden.items) |_| {
-            sources[call_i] = aggSource(aggs.items[call_i], row);
-            raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
-            call_i += 1;
+        for (hidden.items) |sc| {
+            if (sc.role == .derived) continue;
+            if (sc.role == .agg) {
+                sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
+                raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
+                call_i += 1;
+            } else raw_types[raw_i] = groupType(try typeOfBound(sc.bound_expr.?, row));
             raw_i += 1;
         }
         const bound_outputs = try p.boundOutputs(select_cols, hidden.items, keys);
-        var result_order: ast.ResultOrder = .{
-            .hidden = hidden.items,
-            .post = for (select_cols) |sc| {
-                if (sc.role == .derived) break true;
-            } else false,
-            .having = try p.bindHaving(sel, select_cols),
-            .keys = try p.bindOrder(sel, select_cols),
-        };
-        if (sel.limit) |lim| {
-            const lim_n = p.integer(lim.*.u.limit.count orelse return p.no(.clause)) orelse return p.no(.clause);
-            if (lim_n < 0) return p.no(.clause);
-            result_order.limit = @intCast(lim_n);
-        }
         _ = result_program.PostPlan.init(p.arena, select_cols, result_order, raw_types[0..raw_i], aggs.items, sources) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TypeMismatch, error.HavingTypeMismatch => return error.TypeMismatch,
@@ -965,14 +1036,14 @@ const Planner = struct {
         if (order_total) {
             var seen = try p.arena.alloc(bool, grouped.len);
             @memset(seen, false);
-            for (grouped, 0..) |g, gi| {
-                const gname = rels[plan.relIndex(g.rel)].names[g.pos];
-                for (result_order.keys) |k| if (k.column < select_cols.len) {
-                    const sc = select_cols[k.column];
-                    const name = sc.alias orelse sc.expr;
-                    if (std.ascii.eqlIgnoreCase(name, gname) or std.ascii.eqlIgnoreCase(sc.expr, gname)) seen[gi] = true;
+            for (result_order.keys) |k| if (k.column < select_cols.len) {
+                const sc = select_cols[k.column];
+                if (sc.role != .key) continue;
+                const bound = sc.bound_expr orelse continue;
+                for (keys, 0..) |key, ki| if (key.eql(bound)) {
+                    seen[ki] = true;
                 };
-            }
+            };
             for (seen) |s| if (!s) {
                 order_total = false;
             };
@@ -1108,87 +1179,26 @@ const Planner = struct {
         return out;
     }
 
-    fn bindHaving(p: *Planner, sel: anytype, select_cols: []const ast.SelectColumn) PlanError!?*const ast.Having {
-        const node = sel.having orelse return null;
-        const tree = try p.arena.create(ast.Having);
-        tree.* = try p.havingNode(node, select_cols);
-        return tree;
-    }
-
-    fn havingNode(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!ast.Having {
-        if (node.kind != c.LP_EXPR_BINARY_OP) return p.no(.clause);
-        const op = node.u.binary.op;
-        if (op == c.LP_OP_AND or op == c.LP_OP_OR) {
-            const terms = try p.arena.alloc(ast.Having, 2);
-            terms[0] = try p.havingNode(node.u.binary.left orelse return p.no(.clause), select_cols);
-            terms[1] = try p.havingNode(node.u.binary.right orelse return p.no(.clause), select_cols);
-            return if (op == c.LP_OP_AND) .{ .all = terms } else .{ .any = terms };
-        }
-        const cmp: ast.CmpOp = switch (op) {
-            c.LP_OP_EQ => .eq,
-            c.LP_OP_NE => .ne,
-            c.LP_OP_LT => .lt,
-            c.LP_OP_LE => .le,
-            c.LP_OP_GT => .gt,
-            c.LP_OP_GE => .ge,
-            else => return p.no(.clause),
-        };
-        const left = node.u.binary.left orelse return p.no(.clause);
-        const right = node.u.binary.right orelse return p.no(.clause);
-        const col = try p.havingTerm(left, select_cols);
-        const lit = try p.havingLit(right) orelse return p.no(.clause);
-        const in = try p.arena.create(ast.Having.Common);
-        in.* = .{};
-        return .{ .cmp = .{ .column = col, .op = cmp, .literal = lit, .in = in } };
-    }
-
-    fn havingTerm(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!usize {
-        if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null) {
-            const name = std.mem.span(node.u.column_ref.column);
-            for (select_cols, 0..) |sc, i| if (std.ascii.eqlIgnoreCase(sc.alias orelse sc.expr, name)) return i;
-        }
-        if (sql_parser.isAggregateCall(node)) {
-            const fname = std.mem.span(node.u.function.name orelse return p.no(.clause));
-            for (select_cols, 0..) |sc, i| if (sc.role == .agg) {
-                if (std.ascii.eqlIgnoreCase(sc.expr, fname) or node.u.function.args.count == 1) return i;
-            };
-        }
-        return p.no(.clause);
-    }
-
-    fn bindOrder(p: *Planner, sel: anytype, select_cols: []const ast.SelectColumn) PlanError![]const ast.OrderKey {
-        const n: usize = @intCast(sel.order_by.count);
-        if (n == 0) return &.{};
-        const keys = try p.arena.alloc(ast.OrderKey, n);
-        for (keys, 0..) |*k, i| {
-            const term = nodeOf(sel.order_by.items[i]) orelse return p.no(.order_key);
-            if (term.kind != c.LP_ORDER_TERM) return p.no(.order_key);
-            const expr = term.u.order_term.expr orelse return p.no(.order_key);
-            k.* = .{
-                .column = try p.orderOutput(expr, select_cols),
-                .descending = term.u.order_term.direction == c.LP_SORT_DESC,
-            };
-        }
-        return keys;
-    }
-
-    fn havingLit(p: *Planner, node: *const c.LpNode) PlanError!?ast.HavingLiteral {
-        if (node.kind == c.LP_EXPR_LITERAL_INT or node.kind == c.LP_EXPR_LITERAL_FLOAT)
-            return .{ .number = try p.text(node.u.literal.value) };
-        return null;
-    }
-
-    fn orderOutput(p: *Planner, node: *const c.LpNode, select_cols: []const ast.SelectColumn) PlanError!usize {
-        if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null) {
-            const name = std.mem.span(node.u.column_ref.column);
-            for (select_cols, 0..) |sc, i| {
-                if (std.ascii.eqlIgnoreCase(sc.alias orelse sc.expr, name) or std.ascii.eqlIgnoreCase(sc.expr, name)) return i;
-            }
-            return p.no(.order_key);
-        }
-        return p.no(.order_key);
+    fn declineScaleNarrow(p: *Planner, node: *const c.LpNode) PlanError!void {
+        const child = node.u.cast.expr orelse return;
+        const src = p.lower.constant(child) catch return;
+        const dst = p.lower.constant(node) catch return;
+        const src_scale = constScale(src) orelse return;
+        const dst_scale = constScale(dst) orelse return;
+        if (src_scale > dst_scale) return p.no(.column_type);
     }
 };
+
+fn readsColumn(node: *const c.LpNode) bool {
+    if (node.kind == c.LP_EXPR_COLUMN_REF) return true;
+    if (node.kind == c.LP_EXPR_CAST) if (node.u.cast.expr) |x| return readsColumn(x);
+    if (node.kind == c.LP_EXPR_UNARY_OP) if (node.u.unary.operand) |x| return readsColumn(x);
+    if (node.kind == c.LP_EXPR_BINARY_OP) {
+        if (node.u.binary.left) |x| if (readsColumn(x)) return true;
+        if (node.u.binary.right) |x| if (readsColumn(x)) return true;
+    }
+    return false;
+}
 
 fn isCast(func: ast.Func) bool {
     return switch (func) {
@@ -1236,34 +1246,76 @@ fn typeOfBound(expr: ast.Expr, meta: *const schema.FileMetaData) PlanError!plan.
 fn constOf(expr: ast.Expr) PlanError!plan.Const {
     const lit: ast.Literal = switch (expr) {
         .literal => |l| l,
-        .call => |c_all| if (c_all.args.len != 0 and c_all.args[0].* == .literal) c_all.args[0].literal else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
-    // A CAST of a literal keeps the CAST's type: `CAST(0 AS DECIMAL(7,2))` is 0.00.
-    if (expr == .call) {
-        if (expr.decSpec()) |d| {
-            const unscaled: i128 = switch (lit) {
-                .i64 => |v| v,
-                .dec => |x| x.unscaled,
-                else => return error.TypeMismatch,
-            };
-            const scaled = unscaled * ast.pow10(d.scale - switch (lit) {
-                .dec => |x| x.spec.scale,
-                else => 0,
-            });
-            return .{ .decimal = .{ .unscaled = scaled, .spec = d } };
-        }
-        if (expr.typeOf() == .i64) return .{ .int = switch (lit) {
-            .i64 => |v| v,
-            else => return error.TypeMismatch,
-        } };
-    }
     return switch (lit) {
         .i64 => |v| .{ .int = v },
         .dec => |d| .{ .decimal = .{ .unscaled = d.unscaled, .spec = d.spec } },
         .str => |s| .{ .text = s },
         .null_ => .null,
         else => error.TypeMismatch,
+    };
+}
+
+fn constScale(folded: anytype) ?u32 {
+    return switch (folded) {
+        .int, .typed_int => 0,
+        .dec => |d| d.scale,
+        .typed_dec => |d| d.v.scale,
+        else => null,
+    };
+}
+
+fn constItem(p: *Planner, folded: anytype) PlanError!Planner.BoundItem {
+    switch (folded) {
+        .int => |i| {
+            const v = std.math.cast(i64, i.v) orelse return p.no(.column_type);
+            return .{ .value = .{ .constant = .{ .int = v } }, .ty = .{ .int = if (i.width == .i32) .i32 else .i64 } };
+        },
+        .typed_int => |i| {
+            const v = std.math.cast(i64, i.v) orelse return p.no(.column_type);
+            return .{ .value = .{ .constant = .{ .int = v } }, .ty = .{ .int = i.type } };
+        },
+        .dec => |d| return decimalItem(p, d.mant, d.scale, std.math.cast(u8, d.digits()) orelse return p.no(.column_type)),
+        .typed_dec => |d| return decimalItem(p, d.v.mant, d.v.scale, d.precision),
+        .text => |s| return .{ .value = .{ .constant = .{ .text = try p.arena.dupe(u8, s) } }, .ty = .text },
+        else => return p.no(.column_type),
+    }
+}
+
+fn decimalItem(p: *Planner, mant: i256, scale: u32, precision: u8) PlanError!Planner.BoundItem {
+    const unscaled = std.math.cast(i128, mant) orelse return p.no(.column_type);
+    const sc = std.math.cast(u8, scale) orelse return p.no(.column_type);
+    const digits: u8 = if (precision == 0) 1 else precision;
+    if (!ast.Dec.valid(digits, sc)) return p.no(.column_type);
+    return .{
+        .value = .{ .constant = .{ .decimal = .{ .unscaled = unscaled, .spec = .{ .precision = digits, .scale = sc } } } },
+        .ty = .{ .decimal = .{ .precision = digits, .scale = sc } },
+    };
+}
+
+fn castWidens(from: plan.Type, to: plan.Type) bool {
+    if (from.eql(to)) return true;
+    if (from == .int and to == .int) return intBits(to.int) >= intBits(from.int) and intSigned(to.int) == intSigned(from.int);
+    if (from == .decimal and to == .decimal)
+        return to.decimal.precision >= from.decimal.precision and to.decimal.scale >= from.decimal.scale;
+    return false;
+}
+
+fn intBits(t: ast.IntType) u8 {
+    return switch (t) {
+        .i8, .u8 => 8,
+        .i16, .u16 => 16,
+        .i32, .u32 => 32,
+        .i64, .u64 => 64,
+        .i128 => 128,
+    };
+}
+
+fn intSigned(t: ast.IntType) bool {
+    return switch (t) {
+        .i8, .i16, .i32, .i64, .i128 => true,
+        .u8, .u16, .u32, .u64 => false,
     };
 }
 
@@ -1274,11 +1326,10 @@ fn splitAnd(arena: std.mem.Allocator, pred: syntax.Predicate, out: *std.ArrayLis
     }
 }
 
-fn foldConst(k: plan.Const, op: filter_ast.Operator, lit: syntax.Literal) PlanError!Planner.Fold {
+fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Literal) PlanError!Planner.Fold {
     const left: i128 = switch (k) {
         .int => |v| v,
-        .decimal => |d| d.unscaled,
-        else => return error.TypeMismatch,
+        .decimal, .text, .null => return p.no(.predicate),
     };
     const right: i128 = switch (lit) {
         .sql_int => |s| std.fmt.parseInt(i64, s, 10) catch return error.TypeMismatch,
@@ -1318,11 +1369,23 @@ fn containsAgg(node: *const c.LpNode) bool {
 fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
     return switch (ty) {
         .int => |t| .{
-            .type = if (t == .i32 or t == .i16 or t == .i8) .INT32 else .INT64,
+            .type = if (intBits(t) <= 32) .INT32 else .INT64,
             .type_length = null,
             .repetition_type = .OPTIONAL,
             .name = name,
             .num_children = null,
+            .converted_type = switch (t) {
+                .i8 => .INT_8,
+                .i16 => .INT_16,
+                .i32 => .INT_32,
+                .i64 => .INT_64,
+                .u8 => .UINT_8,
+                .u16 => .UINT_16,
+                .u32 => .UINT_32,
+                .u64 => .UINT_64,
+                .i128 => null,
+            },
+            .logical_type = if (intBits(t) <= 64) .{ .INTEGER = .{ .bitWidth = @intCast(intBits(t)), .isSigned = intSigned(t) } } else null,
             .scale = null,
             .precision = null,
             .field_id = null,
@@ -1362,12 +1425,6 @@ fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
             .field_id = null,
         },
     };
-}
-
-fn aggSource(call: agg.AggCall, synth: *const schema.FileMetaData) ?schema.SchemaElement {
-    const arg = call.arg orelse return null;
-    if (arg != .col_ref) return null;
-    return metadata.leafSchemaElement(synth, arg.col_ref.col_idx);
 }
 
 fn groupType(t: plan.Type) scan.GroupColType {
@@ -1473,4 +1530,9 @@ test "rebuild bind: what the slice does not run is declined by name" {
     try expectDecline(.group_by, "select b.g, count(*) from 'x' a join 'y' b on a.k = b.k group by b.g, b.h");
     try expectDecline(.column, "select b.g, sum(v) from 'x' a join 'y' b on a.k = b.k group by b.g");
     try expectDecline(.column, "select b.g, count(*) from 'x' a join 'y' b on a.k = z.k group by b.g");
+}
+
+test "rebuild bind: F12 TINYINT and SMALLINT synth elements keep their integer type" {
+    try testing.expectEqual(ast.IntType.i8, ast.IntType.ofElement(elemOf("t", .{ .int = .i8 })).?);
+    try testing.expectEqual(ast.IntType.i16, ast.IntType.ofElement(elemOf("s", .{ .int = .i16 })).?);
 }

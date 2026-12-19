@@ -11,7 +11,8 @@
 const std = @import("std");
 const linux = @import("builtin").os.tag == .linux;
 const binder = @import("bind.zig");
-const local_fs = @import("../../local_fs.zig");
+const sources = @import("sources.zig");
+const File = sources.File;
 const local_reader = @import("../../io/local_reader.zig");
 const agg = @import("../../core/expr/agg.zig");
 const grouped = @import("../../core/consumer/scan.zig");
@@ -21,6 +22,7 @@ const schema = @import("../../core/schema.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_mod = @import("../../core/parquet/column.zig");
 const agg_column = @import("../../core/consumer/agg_column.zig");
+const agg_coded = @import("../../core/expr/agg_coded.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const filter_parser = @import("../../core/filter/parser.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
@@ -71,8 +73,9 @@ pub const Answer = struct {
     pub fn writeJson(a: *const Answer, out: *std.Io.Writer) (std.Io.Writer.Error || JsonError)!void {
         try out.writeByte('[');
         for (0..a.groups.groupCount()) |g| {
-            try out.writeAll(if (g == 0) "[" else ", [");
+            // Before the group's bracket: a key that cannot be read leaves no half-written row.
             const key = try key_decode.deserializeKeyColumn(a.gpa, a.groups.keyAt(g), 0, &.{.i64});
+            try out.writeAll(if (g == 0) "[" else ", [");
             for (a.items, 0..) |item, i| {
                 if (i != 0) try out.writeAll(", ");
                 const value: ?i128 = switch (item) {
@@ -95,46 +98,6 @@ pub const Answer = struct {
             else => |e| e,
         };
         return out.toOwnedSlice();
-    }
-};
-
-const File = struct { path: []const u8, mapped: local_fs.Mapped, meta: schema.FileMetaData };
-
-/// A descriptor and footer survive every binding and pass over the same immutable local snapshot.
-const Files = struct {
-    arena: std.mem.Allocator,
-    stats: *Stats,
-    list: std.ArrayList(*const File) = .empty,
-    paths: std.StringHashMapUnmanaged(*const File) = .empty,
-
-    fn deinit(f: *Files) void {
-        for (f.list.items) |file| file.mapped.unmap();
-    }
-
-    fn get(f: *Files, path: []const u8) !*const File {
-        if (f.paths.get(path)) |file| return file;
-        const stamp = try local_fs.pathStamp(path);
-        for (f.list.items) |file| if (std.meta.eql(file.mapped.stamp, stamp)) {
-            try f.paths.put(f.arena, path, file);
-            return file;
-        };
-        const mapped = try local_fs.mapFile(path);
-        errdefer mapped.unmap();
-        f.stats.file_opens += 1;
-        if (!std.meta.eql(mapped.stamp, stamp)) return error.InputChanged;
-        // A process short of descriptors maps the file and gives its descriptor back (`local_fs.Mapped.fd`). The
-        // file is as valid as ever; this route reads through the descriptor, so it refuses by name.
-        if (mapped.fd == null) return error.FileDescriptorsShort;
-        const file = try f.arena.create(File);
-        file.* = .{ .path = path, .mapped = mapped, .meta = try metadata.open(f.arena, mapped.bytes) };
-        f.stats.footer_reads += 1;
-        try f.paths.put(f.arena, path, file);
-        try f.list.append(f.arena, file);
-        return file;
-    }
-
-    fn intact(f: *const Files) !void {
-        for (f.list.items) |file| try file.mapped.intact(file.path);
     }
 };
 
@@ -263,9 +226,9 @@ const Width = enum {
     i64,
 
     fn of(t: ast.IntType) Width {
-        return switch (t) {
-            .i8, .i16, .i32 => .i32,
-            .i64 => .i64,
+        return switch (bound_key.storedBits(t).?) {
+            32 => .i32,
+            64 => .i64,
             else => unreachable,
         };
     }
@@ -297,7 +260,7 @@ const Run = struct {
     }
 
     /// Each name of one relation to its leaf and SQL type, in every arm, and each arm's WHERE to a bound filter.
-    fn bindSide(r: *Run, a: std.mem.Allocator, q: *const binder.Query, side: Side, files: *Files) !SidePlan {
+    fn bindSide(r: *Run, a: std.mem.Allocator, q: *const binder.Query, side: Side, files: *sources.Sources) !SidePlan {
         const rel = q.relation(side);
         var names: [slots.len]?[]const u8 = @splat(null);
         names[@backingInt(Slot.key)] = q.keys[@backingInt(side)].column;
@@ -320,7 +283,7 @@ const Run = struct {
             next += 1;
         };
         for (plan.arms, rel.arms) |*arm, written| {
-            const file = try files.get(written.path);
+            const file = files.file(try files.identity(written.path));
             // UNION ALL joins `SELECT *` arms by position, and names here resolve per file: two files could give one
             // name two positions. One file has one layout.
             if (arm != &plan.arms[0] and file != plan.arms[0].file) return r.no(.arm_layout);
@@ -485,6 +448,73 @@ const Run = struct {
         }
     };
 
+    /// The build relation as the one flat batch the join's index takes: every arm's kept rows, in arm, row-group and
+    /// row order, so a build row's position here is its ordinal in the filtered relation. A single unfiltered row
+    /// group is handed over as decoded; anything else is compacted into `a`, one row group resident at a time.
+    fn buildBatch(r: *Run, a: std.mem.Allocator, side: *const SidePlan) !Batch {
+        var parts: std.ArrayList(Batch) = .empty;
+        var rg_arena = std.heap.ArenaAllocator.init(r.charged.allocator());
+        defer rg_arena.deinit();
+        var total: usize = 0;
+        for (side.arms) |*arm| {
+            const n_rgs = arm.file.meta.row_groups.items.len;
+            const whole = side.arms.len == 1 and n_rgs == 1 and arm.filter == null;
+            var pass: Pass = undefined;
+            try pass.init(r.charged.allocator(), r.ledger, arm, arm.leaves);
+            defer pass.deinit();
+            for (0..n_rgs) |rg_idx| {
+                _ = rg_arena.reset(.free_all);
+                // The integer decoder owns its values and definition levels in the arena it is given.
+                const into = if (whole) a else rg_arena.allocator();
+                const got = try decode(into, arm, rg_idx, arm.leaves, arm.lookup, &pass);
+                pass.done(rg_idx);
+                const batch = try r.relationBatch(into, side, arm, &got);
+                if (whole) return batch;
+                var all: selection.SelectionVector = undefined;
+                const kept: *const selection.SelectionVector = if (got.selected) |*s| s else blk: {
+                    all = try selection.SelectionVector.init(rg_arena.allocator(), batch.num_rows);
+                    break :blk &all;
+                };
+                const n = kept.count();
+                if (n == 0) continue;
+                const cols = try a.alloc(Batch.Column, batch.cols.len);
+                for (cols, batch.cols) |*out, col| out.* = try agg_coded.gatherSelected(a, col, kept, n);
+                try parts.append(a, .{ .cols = cols, .num_rows = n });
+                total += n;
+            }
+        }
+        if (parts.items.len == 1) return parts.items[0];
+        var n_slots: usize = 0;
+        for (side.place) |p| n_slots += @intFromBool(p != null);
+        const cols = try a.alloc(Batch.Column, n_slots);
+        for (slots) |slot| {
+            const place = side.place[@backingInt(slot)] orelse continue;
+            switch (Width.of(side.types[@backingInt(slot)].?)) {
+                inline else => |w| {
+                    const values = try a.alloc(w.Int(), total);
+                    const defs = try a.alloc(u32, total);
+                    var at: usize = 0;
+                    for (parts.items) |part| {
+                        const c = @field(part.cols[place], @tagName(w));
+                        @memcpy(values[at..][0..part.num_rows], c.values[0..part.num_rows]);
+                        // Arms may come with different definition depths: present or not is all a flat column says.
+                        for (defs[at..][0..part.num_rows], 0..) |*d, i| {
+                            d.* = @intFromBool(if (c.def_levels) |dl| dl[i] >= c.max_def else true);
+                        }
+                        at += part.num_rows;
+                    }
+                    cols[place] = @unionInit(Batch.Column, @tagName(w), .{
+                        .values = values,
+                        .def_levels = defs,
+                        .max_def = 1,
+                        .has_nulls = true,
+                    });
+                },
+            }
+        }
+        return .{ .cols = cols, .num_rows = total };
+    }
+
     /// Where a select item's value is read: which side's batch, which column of it.
     const Source = struct { side: Side, col: u32 };
 
@@ -500,7 +530,7 @@ const Run = struct {
         if (sums > 1) return r.no(.select_item);
 
         // File identities and footers belong to the query; each pass borrows its descriptor.
-        var files: Files = .{ .arena = a, .stats = &r.stats };
+        var files: sources.Sources = .{ .arena = a };
         defer files.deinit();
         const sides: [2]SidePlan = .{ try r.bindSide(a, &q, .left, &files), try r.bindSide(a, &q, .right, &files) };
 
@@ -508,10 +538,7 @@ const Run = struct {
         r.stats.rows = .{ try r.filteredRows(&sides[0]), try r.filteredRows(&sides[1]) };
         const probe_side: Side = if (r.stats.rows[1] > r.stats.rows[0]) .right else .left;
         r.stats.probe = probe_side;
-        // The build is handed to the hash table as one compacted batch, which only an unfiltered one-row-group file is.
         const build = &sides[1 - @backingInt(probe_side)];
-        if (build.arms.len != 1 or build.arms[0].filter != null) return r.no(.build_needs_compaction);
-        if (build.arms[0].file.meta.row_groups.items.len != 1) return r.no(.build_needs_compaction);
 
         var groups: agg.GroupTable = .init(r.gpa, 0);
         errdefer groups.deinit();
@@ -526,6 +553,8 @@ const Run = struct {
         }
 
         try files.intact();
+        r.stats.file_opens = files.file_opens;
+        r.stats.footer_reads = files.footer_reads;
         const charge = r.ledger.drawExact(q.items.len * @sizeOf(std.meta.Tag(binder.Item))) orelse
             return error.ExceededMemoryBudget;
         errdefer r.ledger.release(charge);
@@ -549,18 +578,7 @@ const Run = struct {
 
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
-        const build_arm = &build.arms[0];
-        const build_rows = decoded: {
-            var pass: Pass = undefined;
-            try pass.init(charged, r.ledger, build_arm, build_arm.leaves);
-            defer pass.deinit();
-            // The integer decoder owns its values and definition levels in build_arena, so the row group's pages go
-            // back as soon as it is decoded.
-            const got = try decode(build_arena.allocator(), build_arm, 0, build_arm.leaves, build_arm.lookup, &pass);
-            pass.done(0);
-            break :decoded got;
-        };
-        const build_batch = try r.relationBatch(build_arena.allocator(), build, build_arm, &build_rows);
+        const build_batch = try r.buildBatch(build_arena.allocator(), build);
 
         const plan: key_probe.Plan = .{
             .probe = probe.keyBinding(),

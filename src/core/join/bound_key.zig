@@ -47,6 +47,16 @@ pub const Keys = struct { key: Batch.Column, selected: ?*const selection.Selecti
 pub const OpenError = error{JoinKeyType};
 pub const Error = error{ WrongProducer, BadColumn, OutOfMemory, IntegerOverflowAdd, IntegerOverflowSub };
 
+/// The decoded integer width a key of SQL type `sql` is stored in, or null where no reader evaluates it exactly
+/// (unsigned and HUGEINT arithmetic). The one rule for which `Reader(T)` a binding opens.
+pub fn storedBits(sql: ast.IntType) ?u16 {
+    return switch (sql) {
+        .i8, .i16, .i32 => 32,
+        .i64 => 64,
+        .i128, .u8, .u16, .u32, .u64 => null,
+    };
+}
+
 /// Specialized by physical layout only: `T` is the decoded integer, i32 or i64.
 pub fn Reader(comptime T: type) type {
     if (T != i32 and T != i64) @compileError("bound key reader: i32 or i64 columns");
@@ -88,11 +98,7 @@ pub fn Reader(comptime T: type) type {
         /// `SMALLINT + 40000` wider than the column (`typeof(x::TINYINT + 200)` is `INTEGER` in DuckDB);
         /// computing in `binding.sql` would turn valid sums like `100::TINYINT + 200` into a false overflow.
         pub fn open(binding: Binding) OpenError!Self {
-            const stored_bits: u16 = switch (binding.sql) {
-                .i8, .i16, .i32 => 32,
-                .i64 => 64,
-                .i128, .u8, .u16, .u32, .u64 => return error.JoinKeyType,
-            };
+            const stored_bits = storedBits(binding.sql) orelse return error.JoinKeyType;
             if (stored_bits != @bitSizeOf(T)) return error.JoinKeyType;
             const lo: T = @intCast(binding.sql.minValue());
             const hi: T = @intCast(binding.sql.maxValue());

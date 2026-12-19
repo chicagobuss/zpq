@@ -760,6 +760,66 @@ fn checkSingleLoopAdd1(control: key_probe.TestControl, selective: bool) !void {
     try testing.expectEqualSlices(u32, ref.unmatched, got.unmatched);
 }
 
+/// The multi-word case on one loop with the filter on: 200 nullable probe rows under a WHERE selection that crosses
+/// four selection words, key + 1 against 40 unique build keys. Draining 1 and 7 pairs at a time resumes the batch many
+/// times; after every refill the filter and the probe must still be reading the same selected, nullable keys, or the
+/// pairs leave the nested loop's. `probed < kept` shows the filter was on and dropped rows.
+fn checkRefillSelective(control: key_probe.TestControl) !void {
+    const gpa = testing.allocator;
+    var p_vals: [200]i64 = undefined;
+    var p_defs: [200]u32 = undefined;
+    for (&p_vals, &p_defs, 0..) |*v, *d, i| {
+        d.* = if (i % 11 == 0) 0 else 1;
+        v.* = if (i % 5 == 0) @as(i64, max32) + 100 else @as(i64, @intCast(i % 45)) - 1;
+    }
+    var b_vals: [40]i32 = undefined;
+    for (&b_vals, 0..) |*v, i| v.* = @intCast(i);
+    var sel_words = [_]u64{ 0, 0, 0, 0 };
+    var sel = Selection.borrowed(&sel_words, p_vals.len);
+    sel.clearAll();
+    for (0..p_vals.len) |i| sel.set(i, i % 3 == 0 or i % 64 == 63 or i % 64 == 0 or i == 199);
+    const p_batch: Batch = .{ .cols = &.{.{ .i64 = .{
+        .values = &p_vals,
+        .def_levels = &p_defs,
+        .max_def = 1,
+        .has_nulls = true,
+    } }}, .num_rows = p_vals.len };
+    const b_batch: Batch = .{ .cols = &.{.{ .i32 = .{ .values = &b_vals } }}, .num_rows = b_vals.len };
+    const plan: key_probe.Plan = .{
+        .probe = .{ .producer = probe_id, .col_idx = 0, .sql = .i64, .op = .{ .add = 1 } },
+        .build = .{ .producer = build_id, .col_idx = 0, .sql = .i32 },
+        .selective = true,
+    };
+    const ref = try nestedLoopRef(i64, i32, gpa, plan, &b_batch, &p_batch, &sel);
+    defer ref.deinit(gpa);
+    try testing.expect(ref.pairs.len > 20 and ref.unmatched.len > 10);
+    for ([_]usize{ 1, 7 }) |refill| {
+        const got = try runOneLoop(i64, i32, gpa, plan, &b_batch, &p_batch, &sel, control, refill, 64 << 20);
+        defer got.deinit(gpa);
+        try testing.expectEqualSlices(Pair, ref.pairs, got.pairs);
+        try testing.expectEqualSlices(u32, ref.unmatched, got.unmatched);
+        try testing.expectEqual(@as(u64, sel.count()), got.kept);
+        try testing.expect(got.probed < got.kept);
+        try testing.expectEqual(@as(key_probe.Loop, if (control.loop == .hash) .hash else .lookup), got.loop);
+    }
+}
+
+test "key probe: per-loop refill — lookup dense, filter on" {
+    try checkRefillSelective(.{ .loop = .lookup, .lookup_hash = false });
+}
+
+test "key probe: per-loop refill — lookup hash, filter on" {
+    try checkRefillSelective(.{ .loop = .lookup, .lookup_hash = true, .bloom = .off });
+}
+
+test "key probe: per-loop refill — lookup hash+bloom, filter on" {
+    try checkRefillSelective(.{ .loop = .lookup, .lookup_hash = true, .bloom = .on });
+}
+
+test "key probe: per-loop refill — hash, filter on" {
+    try checkRefillSelective(.{ .loop = .hash });
+}
+
 test "key probe: per-loop add1 — lookup dense, selective off" {
     try checkSingleLoopAdd1(.{ .loop = .lookup, .lookup_hash = false }, false);
 }

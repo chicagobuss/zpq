@@ -147,12 +147,6 @@ test "rebuild query: the ledger holds the files and refuses cleanly" {
 test "rebuild query: what would be answered incorrectly or not at all is declined by name" {
     const tail = " group by b.bucket";
     const from = "from 'probe' s join 'build' b on ";
-    // The documented order makes the larger side probe; a build that is a filtered union or spans row groups waits.
-    try expectDeclined(.build_needs_compaction, "with s as (select * from 'probe' where idx < 2 union all " ++
-        "select * from 'probe' where idx > 6) " ++
-        "select b.bucket, count(*) from s join 'build' b on s.k + 3 = b.k" ++ tail);
-    try expectDeclined(.build_needs_compaction, "select b.bucket, count(*) " ++
-        "from 'big' s join 'build_two_groups' b on s.k = b.k" ++ tail);
     try expectDeclined(.arm_layout, "with s as (select * from 'probe' where idx < 2 " ++
         "union all select * from 'probe_swapped') " ++
         "select b.bucket, count(*) from s join 'build' b on s.k = b.k" ++ tail);
@@ -240,6 +234,45 @@ test "rebuild query: a group key the answer cannot read is an error from both pu
     var buf: [64]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);
     try testing.expectError(error.BadGroupKey, answer.writeJson(&out));
-    try testing.expectEqualStrings("[[", out.buffered());
+    try testing.expectEqualStrings("[", out.buffered());
     try testing.expectError(error.BadGroupKey, answer.json(testing.allocator));
+}
+
+test "rebuild query: a filtered union is the build, compacted in arm order, when the other side is larger" {
+    // s keeps probe rows 0, 1 and 7 (keys 7, NULL, 12 after + 3), fewer than build's five, so 'build' probes and
+    // its row order is the groups' first-seen order. The dropped rows of s would have matched or overflowed.
+    const stats = try expectAnswer(
+        "[[30, 3, 1], [null, 19, 1], [20, 3, 1]]",
+        .right,
+        "with s as (select * from 'probe' where idx < 2 union all select * from 'probe' where idx > 6) " ++
+            "select b.bucket, sum(s.amount), count(*) from s join 'build' b on s.k + 3 = b.k group by b.bucket",
+    );
+    try testing.expectEqual([2]u64{ 3, 5 }, stats.rows);
+    try testing.expectEqual(@as(u64, 3), stats.pairs);
+}
+
+test "rebuild query: a build of several row groups keeps its row order across them" {
+    const want = "[[0, 140527296353519440331200, 30472], [1, 140527296353519440330472, 30472], " ++
+        "[2, 140527296353519440329744, 30472], [3, 140527296353519440329016, 30472], " ++
+        "[4, 140527296353519440328288, 30472], [5, 140287488680561216027930, 30420], " ++
+        "[6, 140287488680561216029750, 30420]]";
+    const sql = "select b.bucket, sum(s.amount), count(*) from 'big' s join 'build_two_groups' b on s.k = b.k " ++
+        "group by b.bucket";
+    const stats = try expectAnswer(want, .left, sql);
+    try testing.expectEqual([2]u64{ 5000, 4100 }, stats.rows);
+    // Every limit: a refusal or the same answer, with nothing left drawn and the ledger never overdrawn.
+    var why: ?Decline = null;
+    var limit: usize = 0;
+    var refused: usize = 0;
+    while (limit < 1_200_000) : (limit += 29_989) {
+        if (runText(sql, limit, limit % 2 == 0, &why)) |ran| {
+            defer testing.allocator.free(ran.text);
+            try testing.expectEqualStrings(want, ran.text);
+        } else |err| {
+            try testing.expect(err == error.ExceededMemoryBudget or err == error.JoinBuildExceedsBudget);
+            refused += 1;
+        }
+        try testing.expectEqual(@as(?Decline, null), why);
+    }
+    try testing.expect(refused > 2 and refused < 40);
 }

@@ -772,6 +772,286 @@ test "rebuild review: quoted table alias answers" {
     );
 }
 
+// FIXCHECK3 finding 1. frozen CLI exit 0:
+// {"d_date_sk":570,"sum(d_moy)":40}
+// {"d_date_sk":571,"sum(d_moy)":32}
+test "rebuild review: mixed CTE-arm WHERE names decline or answer, never UnknownColumn" {
+    var why: ?query.Decline = null;
+    const sql =
+        \\WITH a AS (
+        \\  SELECT d_date_sk, d_moy
+        \\  FROM 'date_dim.parquet' dd
+        \\  WHERE d_year = 2000 AND dd.d_moy = 8
+        \\)
+        \\SELECT a.d_date_sk, sum(a.d_moy)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d_date_sk = s.ss_sold_date_sk
+        \\GROUP BY a.d_date_sk ORDER BY a.d_date_sk LIMIT 2
+    ;
+    if (planText(sql, &why)) |text| {
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(
+            \\{"d_date_sk":570,"sum(d_moy)":40}
+            \\{"d_date_sk":571,"sum(d_moy)":32}
+            \\
+        , text);
+    } else |err| {
+        try testing.expectEqual(error.RebuildDeclined, err);
+        try testing.expectEqual(@as(?query.Decline, .column), why);
+    }
+}
+
+// FIXCHECK3 finding 1. frozen CLI exit 0:
+// {"id":570,"sum(m)":40}
+// {"id":571,"sum(m)":32}
+test "rebuild review: CTE-arm alias matching the outer qualifier is not UnknownColumn" {
+    var why: ?query.Decline = null;
+    const sql =
+        \\WITH a AS (
+        \\  SELECT a.d_date_sk AS id, a.d_moy AS m
+        \\  FROM 'date_dim.parquet' a
+        \\  WHERE a.d_year = 2000 AND a.d_moy = 8
+        \\)
+        \\SELECT a.id, sum(a.m)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.id = s.ss_sold_date_sk
+        \\GROUP BY a.id ORDER BY a.id LIMIT 2
+    ;
+    if (planText(sql, &why)) |text| {
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(
+            \\{"id":570,"sum(m)":40}
+            \\{"id":571,"sum(m)":32}
+            \\
+        , text);
+    } else |err| {
+        try testing.expectEqual(error.RebuildDeclined, err);
+    }
+}
+
+// FIXCHECK3 finding 1. frozen CLI exit 0:
+// {"d_date_sk":570,"sum(d_moy)":40}
+// {"d_date_sk":571,"sum(d_moy)":32}
+test "rebuild review: CTE-arm file alias matching the CTE name is not UnknownColumn" {
+    var why: ?query.Decline = null;
+    const sql =
+        \\WITH a AS (SELECT d_date_sk, d_moy FROM 'date_dim.parquet' a WHERE a.d_year = 2000 AND a.d_moy = 8)
+        \\SELECT a.d_date_sk, sum(a.d_moy)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d_date_sk = s.ss_sold_date_sk
+        \\GROUP BY a.d_date_sk ORDER BY a.d_date_sk LIMIT 2
+    ;
+    if (planText(sql, &why)) |text| {
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(
+            \\{"d_date_sk":570,"sum(d_moy)":40}
+            \\{"d_date_sk":571,"sum(d_moy)":32}
+            \\
+        , text);
+    } else |err| {
+        try testing.expectEqual(error.RebuildDeclined, err);
+    }
+}
+
+// FIXCHECK3 finding 1. frozen CLI exit 0:
+// {"id":570,"sum(m)":40}
+// {"id":571,"sum(m)":32}
+test "rebuild review: CTE named date_dim with arm qualifier date_dim is not UnknownColumn" {
+    var why: ?query.Decline = null;
+    const sql =
+        \\WITH date_dim AS (SELECT date_dim.d_date_sk AS id, date_dim.d_moy AS m FROM 'date_dim.parquet' WHERE date_dim.d_year = 2000 AND date_dim.d_moy = 8)
+        \\SELECT date_dim.id, sum(date_dim.m)
+        \\FROM date_dim JOIN 'store_sales.parquet' s ON date_dim.id = s.ss_sold_date_sk
+        \\GROUP BY date_dim.id ORDER BY date_dim.id LIMIT 2
+    ;
+    if (planText(sql, &why)) |text| {
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(
+            \\{"id":570,"sum(m)":40}
+            \\{"id":571,"sum(m)":32}
+            \\
+        , text);
+    } else |err| {
+        try testing.expectEqual(error.RebuildDeclined, err);
+    }
+}
+
+// FIXCHECK3 finding 1. frozen CLI exit 2: zpq query: unknown column referenced in expression
+test "rebuild review: CTE unknown column with a missing outer file raises UnknownColumn" {
+    try expectErrorName(error.UnknownColumn,
+        \\WITH a AS (SELECT no_such_col AS x FROM 'date_dim.parquet')
+        \\SELECT a.x, sum(s.ss_quantity)
+        \\FROM a JOIN 'no_such.parquet' s ON a.x = s.ss_sold_date_sk
+        \\GROUP BY a.x LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 2. frozen CLI exit 0:
+// {"d":570,"total":40}
+// {"d":571,"total":32}
+// Rebuild declines `.column` on the quoted aggregate path; it does not raise UnknownColumn.
+test "rebuild review: CTE alias \"`q`\" does not raise UnknownColumn" {
+    try expectDecline(.column,
+        \\WITH a AS (
+        \\  SELECT d_date_sk AS d, d_moy AS "`q`"
+        \\  FROM 'date_dim.parquet'
+        \\  WHERE d_year = 2000 AND d_moy = 8
+        \\)
+        \\SELECT a.d, sum(a."`q`") AS total
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 2. frozen CLI exit 0: {"d":570,"total":40} / {"d":571,"total":32}
+test "rebuild review: CTE alias \"[q]\" does not raise UnknownColumn" {
+    try expectDecline(.column,
+        \\WITH a AS (
+        \\  SELECT d_date_sk AS d, d_moy AS "[q]"
+        \\  FROM 'date_dim.parquet'
+        \\  WHERE d_year = 2000 AND d_moy = 8
+        \\)
+        \\SELECT a.d, sum(a."[q]") AS total
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 2. frozen CLI exit 0: {"d":570,"total":40} / {"d":571,"total":32}
+test "rebuild review: CTE alias \"'q'\" does not raise UnknownColumn" {
+    try expectDecline(.column,
+        \\WITH a AS (
+        \\  SELECT d_date_sk AS d, d_moy AS "'q'"
+        \\  FROM 'date_dim.parquet'
+        \\  WHERE d_year = 2000 AND d_moy = 8
+        \\)
+        \\SELECT a.d, sum(a."'q'") AS total
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 2. frozen CLI exit 0: {"d":570,"total":40} / {"d":571,"total":32}
+test "rebuild review: CTE alias quoted q answers or declines" {
+    try expectDecline(.column,
+        \\WITH a AS (
+        \\  SELECT d_date_sk AS d, d_moy AS """q"""
+        \\  FROM 'date_dim.parquet'
+        \\  WHERE d_year = 2000 AND d_moy = 8
+        \\)
+        \\SELECT a.d, sum(a."""q""") AS total
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 3. frozen CLI exit 1: UnsupportedJoin
+test "rebuild review: unknown column before unknown qualifier declines column" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS r FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(a.no_such + bogus.x)
+        \\FROM a JOIN b ON a.d = b.d GROUP BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 3. frozen CLI exit 1: UnsupportedJoin
+test "rebuild review: FILTER unknown qualifier declines column" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS r FROM 'store_sales.parquet')
+        \\SELECT a.d, count(a.no_such) FILTER (WHERE bogus.x > 0)
+        \\FROM a JOIN b ON a.d = b.d GROUP BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 3. frozen CLI exit 1: JoinNestedColumn
+test "rebuild review: three-part name declines column" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS r FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(bogus.a.no_such)
+        \\FROM a JOIN b ON a.d = b.d GROUP BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 4. frozen CLI exit 2: zpq query: unknown column `D`
+test "rebuild review: wrong-case CTE key raises UnknownColumn" {
+    try expectErrorName(error.UnknownColumn,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8)
+        \\SELECT a.D, sum(a.q)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\GROUP BY a.D ORDER BY a.D LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 4. frozen CLI exit 2: zpq query: unknown column `D`
+test "rebuild review: wrong-case ON key raises UnknownColumn" {
+    try expectErrorName(error.UnknownColumn,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8)
+        \\SELECT a.d, sum(a.q)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.D = s.ss_sold_date_sk
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 4. frozen CLI exit 2: zpq query: unknown column referenced in expression
+test "rebuild review: wrong-case WHERE column raises UnknownColumn" {
+    try expectErrorName(error.UnknownColumn,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8)
+        \\SELECT a.d, sum(a.q)
+        \\FROM a JOIN 'store_sales.parquet' s ON a.d = s.ss_sold_date_sk
+        \\WHERE a.Q = 8
+        \\GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 4. frozen CLI exit 2: zpq query: unknown column `D_MOY`
+test "rebuild review: wrong-case file key raises UnknownColumn" {
+    try expectErrorName(error.UnknownColumn,
+        \\SELECT dd.D_MOY, sum(s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 5. frozen CLI exit 2: ColumnMustBeGrouped
+test "rebuild review: GROUP BY unknown CTE name declines" {
+    try expectDecline(.column,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS r FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(b.r) FROM a JOIN b ON a.d = b.d GROUP BY a.no_such LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 5. frozen CLI exit 2: ColumnMustBeGrouped
+test "rebuild review: ORDER BY unknown file name declines" {
+    try expectDecline(.column,
+        \\SELECT dd.d_moy, sum(s.ss_quantity)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY s.no_such LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 5. frozen CLI exit 1: JoinNestedColumn
+test "rebuild review: file three-part aggregate declines column" {
+    try expectDecline(.column,
+        \\SELECT dd.d_moy, sum(bogus.s.no_such)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy LIMIT 2
+    );
+}
+
+// FIXCHECK3 finding 5. frozen CLI exit 1: UnsupportedJoin
+test "rebuild review: file unknown qualifier beside unknown column declines" {
+    try expectDecline(.column,
+        \\SELECT dd.d_moy, sum(s.no_such + bogus.x)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy LIMIT 2
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

@@ -174,8 +174,7 @@ const Planner = struct {
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
         try p.pushWhere(sel.where, built);
-        if (sel.where) |w| try p.refuseDistinct(w);
-        try p.refuseJoinAlias(root, built);
+        try p.refuseJoinAlias(root, built, join_list);
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
         const keys = try p.bindKeys(built, grouped, row);
@@ -692,7 +691,6 @@ const Planner = struct {
     ) PlanError!plan.Plan {
         const n: usize = @intCast(sel.result_columns.count);
         if (n == 0) return p.no(.select_item);
-        for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| try p.refuseDistinct(o);
         var hidden: std.ArrayList(ast.SelectColumn) = .empty;
         var hidden_nodes: std.ArrayList(*const c.LpNode) = .empty;
         var aggs: std.ArrayList(agg.AggCall) = .empty;
@@ -752,7 +750,6 @@ const Planner = struct {
             else => return p.no(.order_key),
         };
         if (sel.having) |having| {
-            try p.refuseDistinct(having);
             const arena = post.get() catch return error.OutOfMemory;
             var ctx: sql_parser.HavingBuilder(@TypeOf(sel)) = .{
                 .allocator = p.arena,
@@ -928,24 +925,9 @@ const Planner = struct {
         };
     }
 
-    /// Shipping raises JoinColumnNeedsAlias from its planner's renamed refs: `sql_join.zig:1402` (`moved`) and
-    /// `sql_join_stage.zig:723` (`cols.renamed`). This reuses `columnRefs` and derives that set itself. The two
-    /// agree only because the rebuild's fact is FROM's first table and the largest; otherwise it declines
-    /// `join_shape`.
-    fn refuseJoinAlias(p: *Planner, root: *const c.LpNode, rels: []plan.Relation) PlanError!void {
-        const refs = sql_join.columnRefs(@constCast(root), p.arena) catch return error.OutOfMemory;
-        var published = try p.arena.alloc(std.ArrayList([]const u8), rels.len);
-        @memset(published, .empty);
-        for (refs) |ref| {
-            const at = p.relOf(rels, ref) orelse continue;
-            if (at == 0) continue;
-            const name = std.mem.span(ref.u.column_ref.column);
-            var seen = false;
-            for (published[at].items) |have| if (std.ascii.eqlIgnoreCase(have, name)) {
-                seen = true;
-            };
-            if (!seen) try published[at].append(p.arena, name);
-        }
+    /// Shipping's renaming follows its planner's probe choice (`sql_join.zig:1335-1405`). The rebuild doesn't
+    /// copy it; it declines.
+    fn refuseJoinAlias(p: *Planner, root: *const c.LpNode, rels: []plan.Relation, joins: []const plan.Join) PlanError!void {
         const sel = root.u.select;
         for (0..@intCast(sel.result_columns.count)) |i| {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse continue;
@@ -957,14 +939,35 @@ const Planner = struct {
             if (aliased or rc.kind == c.LP_EXPR_COLUMN_REF) continue;
             for (sql_join.columnRefs(@constCast(rc), p.arena) catch return error.OutOfMemory) |ref| {
                 const at = p.relOf(rels, ref) orelse continue;
-                if (at == 0) continue;
                 const name = std.mem.span(ref.u.column_ref.column);
-                if (try p.relHas(rels[0], name)) return error.JoinColumnNeedsAlias;
-                for (published, 0..) |names, e| if (e != 0 and e != at) {
-                    for (names.items) |y| if (std.ascii.eqlIgnoreCase(name, y)) return error.JoinColumnNeedsAlias;
+                var seen: usize = 0;
+                for (rels) |rel| if (try p.relHas(rel, name)) {
+                    seen += 1;
                 };
+                if (seen >= 2) return p.no(.select_item);
+                if (p.differentlyNamedOn(rels, joins, at, name)) return p.no(.select_item);
             }
         }
+    }
+
+    fn differentlyNamedOn(p: *Planner, rels: []plan.Relation, joins: []const plan.Join, at: usize, name: []const u8) bool {
+        _ = p;
+        const id = rels[at].id;
+        for (joins) |j| {
+            const probe_i = for (rels, 0..) |rel, i| {
+                if (plan.bindingId(rel.id) == j.probe.producer) break i;
+            } else continue;
+            const build_i = for (rels, 0..) |rel, i| {
+                if (plan.bindingId(rel.id) == j.build.producer) break i;
+            } else continue;
+            if (j.probe.col_idx >= rels[probe_i].names.len or j.build.col_idx >= rels[build_i].names.len) continue;
+            const probe_name = rels[probe_i].names[j.probe.col_idx];
+            const build_name = rels[build_i].names[j.build.col_idx];
+            if (std.ascii.eqlIgnoreCase(probe_name, build_name)) continue;
+            if (j.probe.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(probe_name, name)) return true;
+            if (j.build.producer == plan.bindingId(id) and std.ascii.eqlIgnoreCase(build_name, name)) return true;
+        }
+        return false;
     }
 
     fn relOf(p: *Planner, rels: []plan.Relation, ref: *const c.LpNode) ?usize {

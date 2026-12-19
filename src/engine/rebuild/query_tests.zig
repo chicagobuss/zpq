@@ -115,10 +115,11 @@ test "rebuild query: what would be answered incorrectly or not at all is decline
     var why: ?Decline = null;
     try expectDeclined(.cte, "with s as (select * from 'probe' where idx < 2) " ++
         "select b.bucket, count(*) as n from s join 'build' b on s.k = b.k" ++ tail);
-    // frozen CLI: a select item computes over a column whose name another table of the join has too; name the item with AS
-    try testing.expectError(error.JoinColumnNeedsAlias, planText("select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail, 64 << 20, null, &why));
-    // DuckDB 2.0.1: 0 rows. The recorded difference is in review_cases_tests: frozen CLI refuses JoinColumnNeedsAlias after re-rooting on repeated build keys; the rebuild answers.
-    _ = try expectText("", "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
+    // frozen CLI: zpq query: a select item computes over a column whose name another table of the join has too;
+    //   name the item with AS
+    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(b.idx) " ++ from ++ "s.k = b.k" ++ tail);
+    // frozen CLI refuses JoinColumnNeedsAlias; DuckDB 2.0.1 gives 0 rows; the rebuild declines because idx is in both relations.
+    try expectDeclined(.select_item, "select b.bucket, sum(s.amount), sum(s.idx) " ++ from ++ "s.k = b.k" ++ tail);
     try expectDeclined(.key_type, "select b.bucket, count(*) as n " ++ from ++ "s.k + 3000000000 = b.k" ++ tail);
     // The frozen CLI answers these two in the order of the larger table's rows. Here the first table in FROM is
     // streamed, and where it is the smaller one its order is not the answer's.

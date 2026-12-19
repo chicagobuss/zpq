@@ -403,8 +403,8 @@ test "rebuild review: min(DISTINCT x) raises DistinctNotSupported" {
 // frozen CLI self-join unaliased sum of a shared build column:
 // zpq query: a select item computes over a column whose name another table of the join has too;
 //   name the item with AS
-test "rebuild review: unaliased sum of a shared join column raises JoinColumnNeedsAlias" {
-    try expectErrorName(error.JoinColumnNeedsAlias,
+test "rebuild review: unaliased sum of a shared join column declines select_item" {
+    try expectDecline(.select_item,
         \\SELECT s.ss_item_sk, sum(t.ss_quantity), count(*)
         \\FROM 'store_sales.parquet' s
         \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
@@ -460,40 +460,9 @@ test "rebuild review: aliased sum of a shared join column answers" {
 // frozen CLI self-join unaliased sum of the probe column (probe names stay):
 // {"ss_item_sk":14,"sum(ss_quantity)":36546,"count(*)":687}
 // ... same groups as the aliased build sum
-test "rebuild review: unaliased sum of the probe column keeps the CLI name" {
-    try expectAnswer(
-        \\{"ss_item_sk":14,"sum(ss_quantity)":36546,"count(*)":687}
-        \\{"ss_item_sk":27,"sum(ss_quantity)":35420,"count(*)":694}
-        \\{"ss_item_sk":10,"sum(ss_quantity)":33044,"count(*)":687}
-        \\{"ss_item_sk":23,"sum(ss_quantity)":37544,"count(*)":696}
-        \\{"ss_item_sk":6,"sum(ss_quantity)":35014,"count(*)":689}
-        \\{"ss_item_sk":19,"sum(ss_quantity)":31847,"count(*)":689}
-        \\{"ss_item_sk":2,"sum(ss_quantity)":37760,"count(*)":687}
-        \\{"ss_item_sk":15,"sum(ss_quantity)":36319,"count(*)":687}
-        \\{"ss_item_sk":28,"sum(ss_quantity)":34684,"count(*)":696}
-        \\{"ss_item_sk":11,"sum(ss_quantity)":31139,"count(*)":689}
-        \\{"ss_item_sk":24,"sum(ss_quantity)":36658,"count(*)":696}
-        \\{"ss_item_sk":7,"sum(ss_quantity)":33085,"count(*)":689}
-        \\{"ss_item_sk":20,"sum(ss_quantity)":33118,"count(*)":689}
-        \\{"ss_item_sk":3,"sum(ss_quantity)":37533,"count(*)":687}
-        \\{"ss_item_sk":16,"sum(ss_quantity)":35964,"count(*)":689}
-        \\{"ss_item_sk":29,"sum(ss_quantity)":33098,"count(*)":696}
-        \\{"ss_item_sk":12,"sum(ss_quantity)":37910,"count(*)":689}
-        \\{"ss_item_sk":25,"sum(ss_quantity)":35072,"count(*)":696}
-        \\{"ss_item_sk":8,"sum(ss_quantity)":34356,"count(*)":689}
-        \\{"ss_item_sk":21,"sum(ss_quantity)":31987,"count(*)":687}
-        \\{"ss_item_sk":4,"sum(ss_quantity)":37040,"count(*)":680}
-        \\{"ss_item_sk":17,"sum(ss_quantity)":33720,"count(*)":680}
-        \\{"ss_item_sk":30,"sum(ss_quantity)":31744,"count(*)":687}
-        \\{"ss_item_sk":13,"sum(ss_quantity)":35360,"count(*)":680}
-        \\{"ss_item_sk":26,"sum(ss_quantity)":35160,"count(*)":685}
-        \\{"ss_item_sk":9,"sum(ss_quantity)":33174,"count(*)":678}
-        \\{"ss_item_sk":22,"sum(ss_quantity)":37780,"count(*)":678}
-        \\{"ss_item_sk":5,"sum(ss_quantity)":34940,"count(*)":680}
-        \\{"ss_item_sk":18,"sum(ss_quantity)":33020,"count(*)":680}
-        \\{"ss_item_sk":1,"sum(ss_quantity)":30887,"count(*)":687}
-        \\
-    ,
+// ss_quantity is on both sides of the self-join, so the rebuild declines .select_item.
+test "rebuild review: unaliased sum of the probe column declines select_item" {
+    try expectDecline(.select_item,
         \\SELECT s.ss_item_sk, sum(s.ss_quantity), count(*)
         \\FROM 'store_sales.parquet' s
         \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
@@ -501,14 +470,85 @@ test "rebuild review: unaliased sum of the probe column keeps the CLI name" {
     );
 }
 
-// frozen CLI refuses JoinColumnNeedsAlias after re-rooting on repeated build keys; the rebuild answers; recorded difference
-// DuckDB 2.0.1: 0 rows (probe.k and build.k share no values).
-test "rebuild review: testdata unaliased sum(s.idx) answers DuckDB's rows" {
-    try expectAnswer("",
+// frozen CLI: zpq query: a select item computes over a column whose name another table of the join has too;
+//   name the item with AS
+// DuckDB 2.0.1: 0 rows. idx is on both probe and build, so the rebuild declines .select_item.
+test "rebuild review: testdata unaliased sum(s.idx) declines select_item" {
+    try expectDecline(.select_item,
         \\SELECT b.bucket, sum(s.amount), sum(s.idx)
         \\FROM 'src/engine/rebuild/testdata/probe.parquet' s
         \\JOIN 'src/engine/rebuild/testdata/build.parquet' b ON s.k = b.k
         \\GROUP BY b.bucket
+    );
+}
+
+// Review finding 1.1. frozen CLI:
+// zpq query: a select item computes over a column whose name another table of the join has too;
+//   name the item with AS
+test "rebuild review: finding 1 unaliased sum(a.q) declines select_item" {
+    try expectDecline(.select_item,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS q FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(a.q) FROM a JOIN b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// Review finding 1.2. frozen CLI:
+// {"d":570,"sum(q)":340}
+// {"d":571,"sum(q)":44}
+test "rebuild review: finding 1 unaliased sum(b.q) declines select_item" {
+    try expectDecline(.select_item,
+        \\WITH a AS (SELECT d_date_sk AS d, d_moy AS q FROM 'date_dim.parquet' WHERE d_year = 2000 AND d_moy = 8),
+        \\     b AS (SELECT ss_sold_date_sk AS d, ss_quantity AS q FROM 'store_sales.parquet')
+        \\SELECT a.d, sum(b.q) FROM a JOIN b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 2
+    );
+}
+
+// Review finding 1.3. frozen CLI:
+// {"ss_store_sk":1,"sum(d_year)":338000}
+// {"ss_store_sk":2,"sum(d_year)":322000}
+test "rebuild review: finding 1 unaliased sum(d2.d_year) declines select_item" {
+    try expectDecline(.select_item,
+        \\SELECT s.ss_store_sk, sum(d2.d_year)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' d1 ON s.ss_sold_date_sk = d1.d_date_sk
+        \\JOIN 'date_dim.parquet' d2 ON s.ss_sold_date_sk = d2.d_date_sk
+        \\WHERE d1.d_year = 2000 GROUP BY s.ss_store_sk ORDER BY s.ss_store_sk LIMIT 2
+    );
+}
+
+// Review finding 1.4. frozen CLI:
+// {"ss_item_sk":1,"sum(ss_sold_date_sk)":429387}
+// {"ss_item_sk":2,"sum(ss_sold_date_sk)":391698}
+test "rebuild review: finding 1 unaliased sum of a same-name join key declines select_item" {
+    try expectDecline(.select_item,
+        \\SELECT s.ss_item_sk, sum(t.ss_sold_date_sk)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'store_sales.parquet' t ON s.ss_sold_date_sk = t.ss_sold_date_sk
+        \\GROUP BY s.ss_item_sk ORDER BY s.ss_item_sk LIMIT 2
+    );
+}
+
+// Review finding 1.5. frozen CLI:
+// {"d_moy":8,"sum(ss_sold_date_sk)":72483}
+test "rebuild review: finding 1 unaliased sum(dd.d_date_sk) declines select_item" {
+    try expectDecline(.select_item,
+        \\SELECT dd.d_moy, sum(dd.d_date_sk)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8 GROUP BY dd.d_moy
+    );
+}
+
+// Review finding 4. frozen CLI:
+// sql: HAVING sum(DISTINCT ss_quantity) is not supported yet
+// zpq query: HavingNotSupported
+test "rebuild review: HAVING sum(DISTINCT x) declines clause" {
+    try expectDecline(.clause,
+        \\SELECT dd.d_moy, count(*)
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy HAVING sum(DISTINCT s.ss_quantity) > 0
     );
 }
 

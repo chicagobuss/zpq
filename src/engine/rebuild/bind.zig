@@ -650,33 +650,39 @@ const Planner = struct {
     }
 
     fn walkCols(p: *Planner, node: *const c.LpNode, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
-        if (node.kind == c.LP_RESULT_COLUMN) {
-            if (node.u.result_column.expr) |e| try p.walkCols(e, qualifier, names);
-            return;
-        }
-        if (node.kind == c.LP_EXPR_COLUMN_REF) {
-            const ref = &node.u.column_ref;
-            if (ref.table == null or ref.column == null) return;
-            if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.table), qualifier)) return;
-            const name = std.mem.span(ref.column);
-            for (names.items) |have| if (std.ascii.eqlIgnoreCase(have, name)) return;
-            try names.append(p.arena, try p.text(ref.column));
-            return;
-        }
-        if (node.kind == c.LP_EXPR_BINARY_OP) {
-            if (node.u.binary.left) |l| try p.walkCols(l, qualifier, names);
-            if (node.u.binary.right) |r| try p.walkCols(r, qualifier, names);
-            return;
-        }
-        if (node.kind == c.LP_EXPR_UNARY_OP) {
-            if (node.u.unary.operand) |x| try p.walkCols(x, qualifier, names);
-            return;
-        }
-        if (node.kind == c.LP_EXPR_FUNCTION) {
-            for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.walkCols(a, qualifier, names);
-        }
-        if (node.kind == c.LP_EXPR_CAST) {
-            if (node.u.cast.expr) |e| try p.walkCols(e, qualifier, names);
+        switch (node.kind) {
+            c.LP_RESULT_COLUMN => if (node.u.result_column.expr) |e| try p.walkCols(e, qualifier, names),
+            c.LP_EXPR_COLUMN_REF => {
+                const ref = &node.u.column_ref;
+                if (ref.table == null or ref.column == null) return;
+                if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.table), qualifier)) return;
+                const name = std.mem.span(ref.column);
+                for (names.items) |have| if (std.ascii.eqlIgnoreCase(have, name)) return;
+                try names.append(p.arena, try p.text(ref.column));
+            },
+            c.LP_EXPR_BINARY_OP => {
+                if (node.u.binary.left) |l| try p.walkCols(l, qualifier, names);
+                if (node.u.binary.right) |r| try p.walkCols(r, qualifier, names);
+            },
+            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.walkCols(x, qualifier, names),
+            c.LP_EXPR_FUNCTION => {
+                for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.walkCols(a, qualifier, names);
+            },
+            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.walkCols(e, qualifier, names),
+            c.LP_EXPR_BETWEEN => {
+                const b = node.u.between;
+                if (b.expr) |e| try p.walkCols(e, qualifier, names);
+                if (b.low) |lo| try p.walkCols(lo, qualifier, names);
+                if (b.high) |hi| try p.walkCols(hi, qualifier, names);
+            },
+            c.LP_EXPR_IN => {
+                const in = node.u.in;
+                if (in.select != null) return p.no(.clause);
+                if (in.expr) |e| try p.walkCols(e, qualifier, names);
+                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.walkCols(v, qualifier, names);
+            },
+            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BLOB, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL, c.LP_EXPR_STAR => {},
+            else => return p.no(.clause),
         }
     }
 
@@ -1328,8 +1334,10 @@ fn decimalItem(p: *Planner, mant: i256, scale: u32, precision: u8) PlanError!Pla
 fn castWidens(from: plan.Type, to: plan.Type) bool {
     if (from.eql(to)) return true;
     if (from == .int and to == .int) return intBits(to.int) >= intBits(from.int) and intSigned(to.int) == intSigned(from.int);
-    if (from == .decimal and to == .decimal)
-        return to.decimal.precision >= from.decimal.precision and to.decimal.scale >= from.decimal.scale;
+    if (from == .decimal and to == .decimal) {
+        if (to.decimal.scale < from.decimal.scale) return false;
+        return to.decimal.precision - to.decimal.scale >= from.decimal.precision - from.decimal.scale;
+    }
     return false;
 }
 

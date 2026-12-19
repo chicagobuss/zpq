@@ -236,6 +236,49 @@ test "rebuild review: F4 scale-narrowing literal CAST declines by name" {
     );
 }
 
+// frozen CLI HAVING BETWEEN, column only in HAVING:
+// {"d_moy":8,"n":124}
+test "rebuild review: HAVING sum BETWEEN answers" {
+    try expectAnswer(
+        \\{"d_moy":8,"n":124}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(*) AS n
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+        \\HAVING sum(s.ss_ext_sales_price) BETWEEN 1000 AND 200000
+    );
+}
+
+// frozen CLI HAVING IN, column only in HAVING:
+// {"d_moy":8,"n":124}
+test "rebuild review: HAVING sum IN answers" {
+    try expectAnswer(
+        \\{"d_moy":8,"n":124}
+        \\
+    ,
+        \\SELECT dd.d_moy, count(*) AS n
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+        \\HAVING sum(s.ss_ext_sales_price) IN (62172.58, 1000)
+    );
+}
+
+// CASE is an expression kind walkCols does not collect. It declines by name rather than missing the column.
+test "rebuild review: walkCols declines an unknown expression kind by name" {
+    try expectDecline(.clause,
+        \\SELECT CASE WHEN dd.d_moy = 8 THEN dd.d_moy ELSE 0 END AS m, count(*) AS n
+        \\FROM 'store_sales.parquet' s
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 AND dd.d_moy = 8
+        \\GROUP BY dd.d_moy
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

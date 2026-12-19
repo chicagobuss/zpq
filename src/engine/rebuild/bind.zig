@@ -101,10 +101,16 @@ pub fn bindPlan(
 
 const ArmWrite = struct {
     path: []const u8,
+    qualifier: []const u8 = "",
     items: []const *const c.LpNode,
     aliases: []const []const u8,
     filter: ?syntax.Predicate,
     where: ?*const c.LpNode = null,
+};
+
+const ArmScope = struct {
+    path: []const u8,
+    qualifier: []const u8,
 };
 
 const RelWrite = struct {
@@ -125,6 +131,8 @@ const Planner = struct {
     /// join still raises JoinKeyTypeMismatch.
     hold_types: bool = false,
     held_column_type: bool = false,
+    /// Set while a CTE arm is bound, so `miss` searches that arm's file.
+    miss_arm: ?ArmScope = null,
 
     fn no(p: *Planner, why: Decline) error{RebuildDeclined} {
         p.decline.* = why;
@@ -146,45 +154,142 @@ const Planner = struct {
         };
         var state: Visit = .{};
         var visitor: c.LpVisitor = .{ .user_data = &state, .enter = Visit.enter, .leave = null };
-        _ = c.lp_ast_walk(@constCast(root), &visitor);
+        if (c.lp_ast_walk(@constCast(root), &visitor) != 0) return error.OutOfMemory;
         if (state.hit) return p.no(.clause);
     }
 
-    /// UnknownColumn only when the referenced name, dequoted and case-insensitive, is in no relation.
-    /// A quoted segment, a differently-cased or unknown qualifier, or a qualified CTE-arm column declines `.column`.
+    /// UnknownColumn only where the frozen CLI raises it. Grammar text is already dequoted
+    /// (`lp_token_dequote`); column names compare exactly, as `metadata.zig` `find` does.
+    /// An unknown qualifier or a three-part name declines `.column` before any name is judged.
     fn miss(p: *Planner, node: ?*const c.LpNode) PlanError {
-        const n = node orelse return error.UnknownColumn;
+        const n = node orelse return p.no(.column);
         const refs = sql_join.columnRefs(@constCast(n), p.arena) catch return error.OutOfMemory;
-        if (refs.len == 0) return error.UnknownColumn;
+        if (refs.len == 0) return p.no(.column);
         for (refs) |ref| {
-            if (ref.u.column_ref.column == null) return error.UnknownColumn;
+            if (ref.u.column_ref.schema != null) return p.no(.column);
+            if (ref.u.column_ref.column == null) return p.no(.column);
             if (ref.u.column_ref.table) |t| {
-                const q = std.mem.span(t);
-                const known = for (p.rels.items) |rel| {
-                    if (std.ascii.eqlIgnoreCase(rel.qualifier, q)) break true;
-                } else false;
-                if (!known) return p.no(.column);
+                if (!p.qualifierKnown(std.mem.span(t))) return p.no(.column);
             }
-            const name = sql_parser.aliasText(p.arena, std.mem.span(ref.u.column_ref.column)) catch return error.OutOfMemory;
-            if (!try p.nameInQuery(name)) return error.UnknownColumn;
+        }
+        for (refs) |ref| {
+            const name = std.mem.span(ref.u.column_ref.column);
+            const found = p.nameInScope(name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.column),
+            };
+            if (!found) return error.UnknownColumn;
         }
         return p.no(.column);
     }
 
-    fn nameInQuery(p: *Planner, name: []const u8) PlanError!bool {
+    fn qualifierKnown(p: *Planner, q: []const u8) bool {
+        if (p.miss_arm) |arm| return std.ascii.eqlIgnoreCase(arm.qualifier, q);
+        for (p.rels.items) |rel| {
+            if (std.ascii.eqlIgnoreCase(rel.qualifier, q)) return true;
+        }
+        return false;
+    }
+
+    fn nameInScope(p: *Planner, name: []const u8) PlanError!bool {
+        if (p.miss_arm) |arm| return p.fileHas(arm.path, name, true);
         for (p.rels.items) |written| {
             if (written.cte) {
-                for (written.arms[0].aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return true;
+                for (written.arms[0].aliases) |a| if (std.mem.eql(u8, a, name)) return true;
                 continue;
             }
-            const src = try p.sources.identity(written.arms[0].path);
-            const meta = p.sources.meta(src);
-            for (0..metadata.leafCount(meta)) |i| {
-                const path = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
-                if (std.ascii.eqlIgnoreCase(path, name)) return true;
+            if (try p.fileHas(written.arms[0].path, name, true)) return true;
+        }
+        return false;
+    }
+
+    fn fileHas(p: *Planner, path: []const u8, name: []const u8, exact: bool) PlanError!bool {
+        const src = try p.sources.identity(path);
+        const meta = p.sources.meta(src);
+        for (0..metadata.leafCount(meta)) |i| {
+            const leaf = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
+            if (exact) {
+                if (std.mem.eql(u8, leaf, name)) return true;
+            } else if (std.ascii.eqlIgnoreCase(leaf, name)) return true;
+        }
+        return false;
+    }
+
+    /// File-column miss after `fillFiles`. Case-wrong names and names used in WHERE, JOIN, HAVING
+    /// or an aggregate raise UnknownColumn, as the CLI does. A missing name only in SELECT,
+    /// GROUP BY or ORDER BY declines: the CLI says ColumnMustBeGrouped there.
+    fn fileMiss(p: *Planner, sel: anytype, written: RelWrite, name: []const u8) PlanError {
+        if (try p.outerBadRef(sel)) return p.no(.column);
+        const folded = p.fileHas(written.arms[0].path, name, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.column),
+        };
+        if (folded) return error.UnknownColumn;
+        if (try p.nameInValueClause(sel, written.qualifier, name)) return error.UnknownColumn;
+        return p.no(.column);
+    }
+
+    fn outerBadRef(p: *Planner, sel: anytype) PlanError!bool {
+        var refs: std.ArrayList(*const c.LpNode) = .empty;
+        try p.collectSelectRefs(sel, &refs);
+        for (refs.items) |ref| {
+            if (ref.u.column_ref.schema != null) return true;
+            if (ref.u.column_ref.table) |t| {
+                if (!p.qualifierKnown(std.mem.span(t))) return true;
             }
         }
         return false;
+    }
+
+    fn nameInValueClause(p: *Planner, sel: anytype, qualifier: []const u8, name: []const u8) PlanError!bool {
+        if (sel.from) |from_node| if (try p.joinHasName(from_node, qualifier, name)) return true;
+        if (sel.where) |w| if (try p.nodeHasName(w, qualifier, name)) return true;
+        if (sel.having) |h| if (try p.nodeHasName(h, qualifier, name)) return true;
+        for (0..@intCast(sel.result_columns.count)) |i| {
+            const rc = nodeOf(sel.result_columns.items[i]) orelse continue;
+            const node = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse continue else rc;
+            if (sql_parser.isAggregateCall(node) and try p.nodeHasName(node, qualifier, name)) return true;
+        }
+        return false;
+    }
+
+    fn joinHasName(p: *Planner, node: *const c.LpNode, qualifier: []const u8, name: []const u8) PlanError!bool {
+        if (node.kind != c.LP_JOIN_CLAUSE) return false;
+        if (try p.joinHasName(node.u.join.left orelse return false, qualifier, name)) return true;
+        if (node.u.join.on_expr) |on| if (try p.nodeHasName(@ptrCast(on), qualifier, name)) return true;
+        return false;
+    }
+
+    fn nodeHasName(p: *Planner, node: *const c.LpNode, qualifier: []const u8, name: []const u8) PlanError!bool {
+        const refs = sql_join.columnRefs(@constCast(node), p.arena) catch return error.OutOfMemory;
+        for (refs) |ref| {
+            if (ref.u.column_ref.column == null or ref.u.column_ref.table == null) continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.u.column_ref.table), qualifier)) continue;
+            if (std.mem.eql(u8, std.mem.span(ref.u.column_ref.column), name)) return true;
+        }
+        return false;
+    }
+
+    fn collectSelectRefs(p: *Planner, sel: anytype, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
+        if (sel.from) |from_node| try p.collectJoinRefs(from_node, out);
+        if (sel.where) |w| try p.appendRefs(w, out);
+        for (0..@intCast(sel.group_by.count)) |i| if (nodeOf(sel.group_by.items[i])) |g| try p.appendRefs(g, out);
+        for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.appendRefs(rc, out);
+        if (sel.having) |h| try p.appendRefs(h, out);
+        for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| {
+            if (o.kind == c.LP_ORDER_TERM) if (o.u.order_term.expr) |e| try p.appendRefs(e, out);
+        };
+    }
+
+    fn collectJoinRefs(p: *Planner, node: *const c.LpNode, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
+        if (node.kind != c.LP_JOIN_CLAUSE) return;
+        try p.collectJoinRefs(node.u.join.left orelse return, out);
+        if (node.u.join.on_expr) |on| try p.appendRefs(@ptrCast(on), out);
+    }
+
+    fn appendRefs(p: *Planner, node: *const c.LpNode, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
+        const refs = sql_join.columnRefs(@constCast(node), p.arena) catch return error.OutOfMemory;
+        try out.appendSlice(p.arena, refs);
     }
 
     fn cannotRun(p: *Planner, dummy: plan.Type) PlanError!plan.Type {
@@ -261,7 +366,7 @@ const Planner = struct {
         const qualifier = if (t.alias != null) try p.text(t.alias) else name;
         if (t.single_quoted != 0) {
             const one = try p.arena.alloc(ArmWrite, 1);
-            one[0] = .{ .path = name, .items = &.{}, .aliases = &.{}, .filter = null };
+            one[0] = .{ .path = name, .qualifier = qualifier, .items = &.{}, .aliases = &.{}, .filter = null };
             return .{ .qualifier = qualifier, .arms = one, .cte = false };
         }
         const ctes = p.ctes orelse return p.no(.relation);
@@ -313,7 +418,15 @@ const Planner = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.predicate),
         } else null;
-        try out.append(p.arena, .{ .path = try p.text(t.name), .items = items, .aliases = aliases, .filter = filter, .where = sel.where });
+        const arm_qual = if (t.alias != null) try p.text(t.alias) else try p.text(t.name);
+        try out.append(p.arena, .{
+            .path = try p.text(t.name),
+            .qualifier = arm_qual,
+            .items = items,
+            .aliases = aliases,
+            .filter = filter,
+            .where = sel.where,
+        });
     }
 
     fn defaultAlias(p: *Planner, node: *const c.LpNode, i: usize, publish: bool) PlanError![]const u8 {
@@ -354,21 +467,25 @@ const Planner = struct {
             const meta = p.sources.meta(src);
             const values = try p.arena.alloc(plan.Value, names.len);
             tys.* = try p.arena.alloc(plan.Type, names.len);
-            for (armw.items, values, tys.*) |item, *val, *ty| {
-                const bound = try p.bindArmItem(item, meta);
-                val.* = bound.value;
-                ty.* = bound.ty;
-            }
-            for (tys.*, 0..) |ty, pos| settled[pos] = try p.meet(settled[pos], ty);
-            const filter: ?filter_ast.Filter = if (armw.filter) |pred|
-                filter_parser.bindSyntax(p.arena, pred, meta, null) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.UnknownColumn => return p.miss(armw.where),
-                    else => return p.no(.predicate),
+            {
+                p.miss_arm = .{ .path = armw.path, .qualifier = armw.qualifier };
+                defer p.miss_arm = null;
+                for (armw.items, values, tys.*) |item, *val, *ty| {
+                    const bound = try p.bindArmItem(item, meta);
+                    val.* = bound.value;
+                    ty.* = bound.ty;
                 }
-            else
-                null;
-            arm.* = .{ .source = src, .path = armw.path, .values = values, .filter = filter };
+                for (tys.*, 0..) |ty, pos| settled[pos] = try p.meet(settled[pos], ty);
+                const filter: ?filter_ast.Filter = if (armw.filter) |pred|
+                    filter_parser.bindSyntax(p.arena, pred, meta, null) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.UnknownColumn => return p.miss(armw.where),
+                        else => return p.no(.predicate),
+                    }
+                else
+                    null;
+                arm.* = .{ .source = src, .path = armw.path, .values = values, .filter = filter };
+            }
         }
         for (settled, types) |s, *t| t.* = s orelse return p.no(.arm_types);
         for (arm_tys) |tys| for (tys, types) |from, to| {
@@ -455,8 +572,8 @@ const Planner = struct {
             const types = try p.arena.alloc(plan.Type, names.items.len);
             const values = try p.arena.alloc(plan.Value, names.items.len);
             for (names.items, types, values) |name, *ty, *val| {
-                const leaf = metadata.resolveColumn(meta, name) catch return error.UnknownColumn;
-                const elem = metadata.leafSchemaElement(meta, leaf) orelse return error.UnknownColumn;
+                const leaf = metadata.resolveColumn(meta, name) catch return p.fileMiss(sel, written, name);
+                const elem = metadata.leafSchemaElement(meta, leaf) orelse return p.fileMiss(sel, written, name);
                 ty.* = try typeOfElem(p, elem);
                 val.* = .{ .leaf = @intCast(leaf) };
             }
@@ -492,9 +609,10 @@ const Planner = struct {
             c.LP_EXPR_COLUMN_REF => {
                 const ref = &node.u.column_ref;
                 if (ref.table == null or ref.column == null) return;
+                if (ref.schema != null) return p.no(.column);
                 if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.table), qualifier)) return;
                 const name = std.mem.span(ref.column);
-                for (names.items) |have| if (std.ascii.eqlIgnoreCase(have, name)) return;
+                for (names.items) |have| if (std.mem.eql(u8, have, name)) return;
                 try names.append(p.arena, try p.text(ref.column));
             },
             c.LP_EXPR_BINARY_OP => {
@@ -576,7 +694,10 @@ const Planner = struct {
 
     fn joinKey(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!KeyAt {
         const parsed = keyOperand(node) orelse return p.no(.key_expression);
-        const ref = try p.colRef(rels, parsed.col);
+        const ref = p.colRef(rels, parsed.col) catch |err| switch (err) {
+            error.RebuildDeclined => return p.miss(parsed.col),
+            else => return err,
+        };
         return .{ .rel = ref.rel, .pos = ref.pos, .ty = rels[plan.relIndex(ref.rel)].types[ref.pos], .op = parsed.op };
     }
 
@@ -588,9 +709,12 @@ const Planner = struct {
         const name = std.mem.span(ref.column);
         for (rels) |rel| {
             if (!std.ascii.eqlIgnoreCase(rel.qualifier, qualifier)) continue;
-            for (rel.names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, name))
+            for (rel.names, 0..) |n, i| if (std.mem.eql(u8, n, name))
                 return .{ .rel = rel.id, .pos = @intCast(i) };
-            return error.UnknownColumn;
+            // GROUP BY / SELECT of a missing name: CLI says ColumnMustBeGrouped. A case-wrong
+            // name is UnknownColumn, as shipping compares exactly.
+            if (try p.relHasFold(rel, name)) return error.UnknownColumn;
+            return p.no(.column);
         }
         return p.no(.column);
     }
@@ -703,7 +827,7 @@ const Planner = struct {
 
     fn relPos(p: *Planner, rel: *const plan.Relation, raw: []const u8) PlanError!usize {
         const name = if (std.mem.indexOfScalar(u8, raw, '.')) |dot| raw[dot + 1 ..] else raw;
-        for (rel.names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, name)) return i;
+        for (rel.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
         _ = p;
         return error.UnknownColumn;
     }
@@ -1050,16 +1174,26 @@ const Planner = struct {
         return null;
     }
 
+    fn relHasFold(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {
+        for (rel.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+        const written = p.rels.items[plan.relIndex(rel.id)];
+        if (written.cte) {
+            for (written.arms[0].aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return true;
+            return false;
+        }
+        return p.fileHas(written.arms[0].path, name, false);
+    }
+
     fn relHas(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {
         const written = p.rels.items[plan.relIndex(rel.id)];
         if (written.cte) {
-            for (rel.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+            for (rel.names) |n| if (std.mem.eql(u8, n, name)) return true;
             return false;
         }
         const meta = p.sources.meta(rel.arms[0].source);
         for (0..metadata.leafCount(meta)) |i| {
             const path = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
-            if (std.ascii.eqlIgnoreCase(path, name)) return true;
+            if (std.mem.eql(u8, path, name)) return true;
         }
         return false;
     }

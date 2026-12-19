@@ -755,6 +755,23 @@ test "rebuild review: qualified column inside a CTE arm declines column" {
     );
 }
 
+// Quoted table alias. frozen CLI:
+// {"d_moy":1,"sum(ss_quantity)":8023}
+// {"d_moy":2,"sum(ss_quantity)":6016}
+// The grammar dequotes the FROM alias in `lp_token_dequote` (`liteparser.c:338`).
+test "rebuild review: quoted table alias answers" {
+    try expectAnswer(
+        \\{"d_moy":1,"sum(ss_quantity)":8023}
+        \\{"d_moy":2,"sum(ss_quantity)":6016}
+        \\
+    ,
+        \\SELECT dd.d_moy, sum(s.ss_quantity)
+        \\FROM 'store_sales.parquet' AS "s"
+        \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
+        \\WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 2
+    );
+}
+
 // F9. frozen CLI: zpq query: Parquet input .../no_such.parquet was not found; check its path or glob pattern
 // Sources.identity on this path returns StatFailed; bind used to rewrite every identity error to UnknownColumn.
 test "rebuild review: F9 a missing file keeps the identity error" {

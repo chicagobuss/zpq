@@ -165,7 +165,7 @@ const Planner = struct {
                 } else false;
                 if (!known) return p.no(.column);
             }
-            const name = bareName(std.mem.span(ref.u.column_ref.column));
+            const name = sql_parser.aliasText(p.arena, std.mem.span(ref.u.column_ref.column)) catch return error.OutOfMemory;
             if (!try p.nameInQuery(name)) return error.UnknownColumn;
         }
         return p.no(.column);
@@ -1382,16 +1382,6 @@ fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Li
         .GtEq => ord != .lt,
     };
     return if (holds) .true_ else .false_;
-}
-
-fn bareName(raw: []const u8) []const u8 {
-    if (raw.len >= 2) {
-        const a = raw[0];
-        const b = raw[raw.len - 1];
-        if ((a == '"' and b == '"') or (a == '`' and b == '`') or (a == '[' and b == ']') or (a == '\'' and b == '\''))
-            return raw[1 .. raw.len - 1];
-    }
-    return raw;
 }
 
 fn dropQualifiers(node: *c.LpNode) void {

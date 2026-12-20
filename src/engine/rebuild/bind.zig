@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const c = @import("liteparser_c");
 const sql_parser = @import("../../core/expr/sql_parser.zig");
 const sql_join = @import("../../core/expr/sql_join.zig");
+const sql_join_stage = @import("../../core/expr/sql_join_stage.zig");
 const sql_lower = @import("../../core/expr/sql_lower.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const bound_key = @import("../../core/join/bound_key.zig");
@@ -688,27 +689,59 @@ const Planner = struct {
         }
     }
 
-    /// The join graph: every conjunct that reads two relations is one key equality between them, wherever it is
-    /// written. Shipping takes the same conjuncts as edges (`sql_join.keyEquality` and `Sides.keyable`, here
-    /// `keyOperand` and `checkJoinKeys`) and runs any other as a residual, which is not this slice.
+    /// The join graph, by shipping's rule for which conjuncts are keys (`sql_join_stage.planWithMetas`). First every
+    /// equality of two columns whose types pair as a key (`sql_join.keyEquality`, `Sides.keyable`), even a second one
+    /// between two relations. Then, of the rest in order, an equality with one relation on each side
+    /// (`exprKeyEquality`) joins them if nothing has yet, and its key types are then checked as `validateEdges`
+    /// checks them. Shipping runs any other conjunct over two relations on the joined rows, which is not this slice.
     fn bindJoins(p: *Planner, s: sql_join.Sides, rels: []plan.Relation) PlanError![]const plan.Join {
         var list: std.ArrayList(plan.Join) = .empty;
+        var rest: std.ArrayList(*c.LpNode) = .empty;
+        // The joined component each relation is in.
+        const part = try p.arena.alloc(usize, rels.len);
+        for (part, 0..) |*slot, i| slot.* = i;
         for (p.conds.items) |n| {
             if (@popCount(try p.reads(s, n)) < 2) continue;
-            if (n.kind != c.LP_EXPR_BINARY_OP or n.u.binary.op != c.LP_OP_EQ) return p.no(.join_condition);
-            const a = try p.joinKey(rels, n.u.binary.left orelse return p.no(.join_condition));
-            const b = try p.joinKey(rels, n.u.binary.right orelse return p.no(.join_condition));
-            if (a.rel == b.rel) return p.no(.join_condition);
+            const eq = sql_join.keyEquality(s, n) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.column),
+            };
+            if (eq) |cols| {
+                const a = try p.joinKey(rels, cols.l_ref);
+                const b = try p.joinKey(rels, cols.x_ref);
+                if (hash_join.KeySpec.resolvePair(try p.keyElem(rels, a), try p.keyElem(rels, b))) |_| {
+                    try p.addJoin(&list, part, a, b);
+                    continue;
+                } else |_| {}
+            }
+            try rest.append(p.arena, n);
+        }
+        for (rest.items) |n| {
+            const eq = sql_join_stage.exprKeyEquality(p.arena, s, n) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.join_condition),
+            } orelse return p.no(.join_condition);
+            if (part[eq.lt] == part[eq.rt]) return p.no(.join_condition);
+            const a = try p.joinKey(rels, eq.l_node);
+            const b = try p.joinKey(rels, eq.r_node);
             try p.checkJoinKeys(rels, a, b);
-            if (a.ty != .int or b.ty != .int) return p.no(.key_type);
-            try list.append(p.arena, .{
-                .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
-                .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
-            });
+            try p.addJoin(&list, part, a, b);
         }
         // One equality for each relation after the first: more is a key of two columns or a cycle, fewer a product.
         if (list.items.len + 1 != rels.len) return p.no(.join_shape);
         return list.items;
+    }
+
+    fn addJoin(p: *Planner, list: *std.ArrayList(plan.Join), part: []usize, a: KeyAt, b: KeyAt) PlanError!void {
+        if (a.ty != .int or b.ty != .int) return p.no(.key_type);
+        try list.append(p.arena, .{
+            .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
+            .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
+        });
+        const from = part[plan.relIndex(b.rel)];
+        for (part) |*slot| {
+            if (slot.* == from) slot.* = part[plan.relIndex(a.rel)];
+        }
     }
 
     /// Shipping's join-key rule (`sql_join_run.validateEdges`): `resolvePair`, then `isKeyable`.

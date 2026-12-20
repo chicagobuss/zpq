@@ -1067,7 +1067,7 @@ const ExprKeyEq = struct {
 
 /// Identifies an equality whose operands each belong to one distinct table without aggregates,
 /// without mutating AST nodes until the caller decides to promote it to a join edge.
-fn exprKeyEquality(a: std.mem.Allocator, sides: join.Sides, node: *c.LpNode) !?ExprKeyEq {
+pub fn exprKeyEquality(a: std.mem.Allocator, sides: join.Sides, node: *c.LpNode) !?ExprKeyEq {
     if (node.kind != c.LP_EXPR_BINARY_OP or node.u.binary.op != c.LP_OP_EQ) return null;
     const l: *c.LpNode = node.u.binary.left orelse return null;
     const r: *c.LpNode = node.u.binary.right orelse return null;

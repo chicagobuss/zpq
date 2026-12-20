@@ -1371,26 +1371,26 @@ test "rebuild query: TPC-H's Q3 and Q10 as they are written, and Q5's joins with
             "\"c_address\":\"a28\",\"c_phone\":\"10-176\",\"c_comment\":\"c76\"}\n" ++
             "{\"c_custkey\":46,\"c_name\":\"C#46\",\"revenue\":77007.6456,\"c_acctbal\":2642.74,\"n_name\":\"N-6\"," ++
             "\"c_address\":\"a68\",\"c_phone\":\"10-146\",\"c_comment\":\"c46\"}\n" ++
-            "{\"c_custkey\":144,\"c_name\":\"C#144\",\"revenue\":76923.0986,\"c_acctbal\":-596.64,\"n_name\":\"N-9\"," ++
-            "\"c_address\":\"a2\",\"c_phone\":\"10-244\",\"c_comment\":\"c144\"}\n" ++
+            "{\"c_custkey\":144,\"c_name\":\"C#144\",\"revenue\":76923.0986,\"c_acctbal\":-596.64," ++
+            "\"n_name\":\"N-9\",\"c_address\":\"a2\",\"c_phone\":\"10-244\",\"c_comment\":\"c144\"}\n" ++
             "{\"c_custkey\":80,\"c_name\":\"C#80\",\"revenue\":75785.0100,\"c_acctbal\":5335.20,\"n_name\":\"N-5\"," ++
             "\"c_address\":\"a55\",\"c_phone\":\"10-180\",\"c_comment\":\"c80\"}\n" ++
-            "{\"c_custkey\":128,\"c_name\":\"C#128\",\"revenue\":75102.5000,\"c_acctbal\":9136.32,\"n_name\":\"N-8\"," ++
-            "\"c_address\":\"a88\",\"c_phone\":\"10-228\",\"c_comment\":\"c128\"}\n" ++
-            "{\"c_custkey\":127,\"c_name\":\"C#127\",\"revenue\":72293.6920,\"c_acctbal\":9057.13,\"n_name\":\"N-22\"," ++
-            "\"c_address\":\"a57\",\"c_phone\":\"10-227\",\"c_comment\":\"c127\"}\n" ++
+            "{\"c_custkey\":128,\"c_name\":\"C#128\",\"revenue\":75102.5000,\"c_acctbal\":9136.32," ++
+            "\"n_name\":\"N-8\",\"c_address\":\"a88\",\"c_phone\":\"10-228\",\"c_comment\":\"c128\"}\n" ++
+            "{\"c_custkey\":127,\"c_name\":\"C#127\",\"revenue\":72293.6920,\"c_acctbal\":9057.13," ++
+            "\"n_name\":\"N-22\",\"c_address\":\"a57\",\"c_phone\":\"10-227\",\"c_comment\":\"c127\"}\n" ++
             "{\"c_custkey\":81,\"c_name\":\"C#81\",\"revenue\":72047.8765,\"c_acctbal\":5414.39,\"n_name\":\"N-16\"," ++
             "\"c_address\":\"a86\",\"c_phone\":\"10-181\",\"c_comment\":\"c81\"}\n" ++
             "{\"c_custkey\":64,\"c_name\":\"C#64\",\"revenue\":70306.3178,\"c_acctbal\":4068.16,\"n_name\":\"N-4\"," ++
             "\"c_address\":\"a44\",\"c_phone\":\"10-164\",\"c_comment\":\"c64\"}\n" ++
-            "{\"c_custkey\":132,\"c_name\":\"C#132\",\"revenue\":68971.7112,\"c_acctbal\":9453.08,\"n_name\":\"N-2\"," ++
-            "\"c_address\":\"a18\",\"c_phone\":\"10-232\",\"c_comment\":\"c132\"}\n" ++
-            "{\"c_custkey\":116,\"c_name\":\"C#116\",\"revenue\":66809.5454,\"c_acctbal\":8186.04,\"n_name\":\"N-1\"," ++
-            "\"c_address\":\"a7\",\"c_phone\":\"10-216\",\"c_comment\":\"c116\"}\n" ++
+            "{\"c_custkey\":132,\"c_name\":\"C#132\",\"revenue\":68971.7112,\"c_acctbal\":9453.08," ++
+            "\"n_name\":\"N-2\",\"c_address\":\"a18\",\"c_phone\":\"10-232\",\"c_comment\":\"c132\"}\n" ++
+            "{\"c_custkey\":116,\"c_name\":\"C#116\",\"revenue\":66809.5454,\"c_acctbal\":8186.04," ++
+            "\"n_name\":\"N-1\",\"c_address\":\"a7\",\"c_phone\":\"10-216\",\"c_comment\":\"c116\"}\n" ++
             "{\"c_custkey\":19,\"c_name\":\"C#19\",\"revenue\":65516.4424,\"c_acctbal\":504.61,\"n_name\":\"N-9\"," ++
             "\"c_address\":\"a7\",\"c_phone\":\"10-119\",\"c_comment\":\"c19\"}\n" ++
-            "{\"c_custkey\":111,\"c_name\":\"C#111\",\"revenue\":65286.4667,\"c_acctbal\":7790.09,\"n_name\":\"N-21\"," ++
-            "\"c_address\":\"a46\",\"c_phone\":\"10-211\",\"c_comment\":\"c111\"}\n",
+            "{\"c_custkey\":111,\"c_name\":\"C#111\",\"revenue\":65286.4667,\"c_acctbal\":7790.09," ++
+            "\"n_name\":\"N-21\",\"c_address\":\"a46\",\"c_phone\":\"10-211\",\"c_comment\":\"c111\"}\n",
         "SELECT c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) AS revenue, c_acctbal, n_name, " ++
             "c_address, c_phone, c_comment FROM 'customer.parquet' customer, 'orders.parquet' orders, " ++
             "'lineitem.parquet' lineitem, 'nation.parquet' nation WHERE c_custkey = o_custkey AND l_orderkey = " ++
@@ -1398,4 +1398,34 @@ test "rebuild query: TPC-H's Q3 and Q10 as they are written, and Q5's joins with
             "AND l_returnflag = 'R' AND c_nationkey = n_nationkey GROUP BY c_custkey, c_name, c_acctbal, c_phone, " ++
             "n_name, c_address, c_comment ORDER BY revenue DESC LIMIT 20",
     );
+}
+
+test "rebuild query: which equalities between two tables are join keys is shipping's rule" {
+    const on = "SELECT count(*) AS n" ++ types_on;
+    const three = "SELECT count(*) AS n FROM 'store_sales.parquet' s, 'date_dim.parquet' dd, 'store.parquet' st " ++
+        "WHERE ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND ";
+    // An equality of two columns whose types do not pair as a key (DOUBLE, or DOUBLE with BIGINT) is no key. Between
+    // tables another equality joins, shipping runs it on the joined rows, in WHERE or in ON, and even written before
+    // the key. That is not this slice: declined. The frozen CLI answers {"n":16}, {"n":16}, {"n":0} and {"n":16}.
+    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.d = b.d");
+    try expectDeclined(.join_condition, on ++ "a.k = b.k AND a.d = b.d");
+    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.d = b.id");
+    try expectDeclined(.join_condition, on ++ "a.d = b.d WHERE a.k = b.k");
+    // The same holds for an expression: joined tables keep it as a condition. The CLI answers {"n":0}.
+    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.id + 1 = b.id");
+    // Alone, the same equality is the join's only key, and the CLI's error: "the join's key d is not an integer,
+    // DATE, TIME or TIMESTAMP column".
+    try expectRaised(error.JoinKeyType, on ++ "a.d = b.d");
+    // A second equality whose types do pair is a second key column, in WHERE or in ON, whatever its type: a key of
+    // two columns, which is not this slice. The CLI answers {"n":20}, {"n":20}, {"n":13} (DATE) and {"n":13} (text).
+    try expectDeclined(.join_shape, on ++ "a.k = b.k WHERE a.id = b.id");
+    try expectDeclined(.join_shape, on ++ "a.k = b.k AND a.id = b.id");
+    try expectDeclined(.join_shape, on ++ "a.k = b.k WHERE a.dt = b.dt");
+    try expectDeclined(.key_type, on ++ "a.k = b.k WHERE a.tx = b.tx");
+    // An equality that closes a cycle over three tables: a third key when its types pair ({"n":295} from the CLI), a
+    // condition on the joined rows when it is an expression ({"n":249}) or its types do not pair (the CLI's error
+    // there is "type mismatch in expression `VARCHAR = BIGINT`", not a join key's).
+    try expectDeclined(.join_shape, three ++ "d_moy = s_store_sk");
+    try expectDeclined(.join_condition, three ++ "d_moy + 1 = s_store_sk");
+    try expectDeclined(.join_condition, three ++ "s_store_id = d_moy");
 }

@@ -2380,3 +2380,18 @@ test "rebuild query: constant arm tags short-circuit nested AND to false and OR 
         \\
     , prefix ++ "u.tag = 1 OR u.id < 5" ++ suffix);
 }
+
+test "rebuild query: unordered row joins merge multi-chunk jobs in (job, seq) order" {
+    // big.parquet has 3 row groups (2048 + 2048 + 904 rows); joining against WHERE b.idx < 400 yields >8000 rows
+    // (>2 chunks of fold_rows = 4096) in job 0 and job 1. OFFSET 4094 straddles chunk 0 -> chunk 1 of job 0;
+    // sorting by (seq, job) would jump to job 1 (idx 2048) at row 4096.
+    // Expected rows verbatim from frozen db97b030 CLI at -j1, -j2 and -j16.
+    const stats = try expectText(
+        \\{"idx":990,"r":214}
+        \\{"idx":990,"r":311}
+        \\{"idx":991,"r":21}
+        \\{"idx":991,"r":118}
+        \\
+    , "SELECT a.idx, b.idx AS r FROM 'big' a JOIN 'big' b ON a.k = b.k WHERE b.idx < 400 LIMIT 4 OFFSET 4094");
+    try testing.expect(stats.pairs > 8192);
+}

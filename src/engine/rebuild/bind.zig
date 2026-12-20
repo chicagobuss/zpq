@@ -622,7 +622,9 @@ const Planner = struct {
     fn meet(p: *Planner, have: ?plan.Type, got: plan.Type) PlanError!plan.Type {
         const a = have orelse return got;
         if (a.eql(got)) return a;
-        if (a == .int and got == .int) return .{ .int = ast.IntType.combine(a.int, got.int) };
+        // Shipping setops only combines signed integers across widths; unsigned types must match exactly.
+        if (a == .int and got == .int and intSigned(a.int) and intSigned(got.int))
+            return .{ .int = ast.IntType.combine(a.int, got.int) };
         if (a == .decimal and got == .decimal) {
             if (a.decimal.scale != got.decimal.scale) return p.no(.arm_types);
             return .{ .decimal = .{
@@ -861,18 +863,12 @@ const Planner = struct {
             },
             .comparison => |cmp| {
                 const pos = try p.relPos(rel, cmp.operand.column);
-                // Only the leaf's name changes. Dropping make_date here turns an invalid
-                // make_date(DATE) into a valid comparison of the stored column.
-                const leaf = switch (arm.values[pos]) {
-                    .leaf => |idx| idx,
-                    .cast => |cast| if (cmp.operand.make_date) return p.no(.predicate) else cast.leaf,
-                    .constant => |k| {
-                        if (cmp.operand.make_date) return p.no(.predicate);
-                        return foldConst(p, k, cmp.op, cmp.value);
-                    },
-                };
+                if (arm.values[pos] == .constant) {
+                    if (cmp.operand.make_date) return p.no(.predicate);
+                    return foldConst(p, arm.values[pos].constant, cmp.op, cmp.value);
+                }
                 var rewritten = cmp;
-                rewritten.operand.column = try p.leafName(arm.source, leaf);
+                rewritten.operand.column = try p.armOperandName(rel, arm, cmp.operand);
                 return .{ .pred = .{ .comparison = rewritten } };
             },
             .null_check => |nc| {
@@ -929,9 +925,16 @@ const Planner = struct {
 
     fn armOperandName(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, op: syntax.Operand) PlanError![]const u8 {
         const pos = try p.relPos(rel, op.column);
+        // Only the leaf's name changes. Dropping make_date turns an invalid make_date(DATE) into a valid comparison
+        // of the stored column, and a cast to DOUBLE changes FLOAT vs literal rounding in filter_parser.
         return switch (arm.values[pos]) {
             .leaf => |idx| p.leafName(arm.source, idx),
-            .cast => |cast| if (op.make_date) p.no(.predicate) else p.leafName(arm.source, cast.leaf),
+            .cast => |cast| if (op.make_date)
+                p.no(.predicate)
+            else if (cast.to == .double)
+                p.no(.where_scope)
+            else
+                p.leafName(arm.source, cast.leaf),
             .constant => p.no(if (op.make_date) .predicate else .where_scope),
         };
     }
@@ -1459,10 +1462,21 @@ fn readsColumn(node: *const c.LpNode) bool {
 
 fn isCast(func: ast.Func) bool {
     return switch (func) {
-        .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_dec, .cast_double => true,
+        .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_dec, .cast_double, .cast_bool => true,
         else => false,
     };
 }
+
+const bool_elem: schema.SchemaElement = .{
+    .type = .BOOLEAN,
+    .type_length = null,
+    .repetition_type = .OPTIONAL,
+    .name = "",
+    .num_children = null,
+    .scale = null,
+    .precision = null,
+    .field_id = null,
+};
 
 // The joined row can outlive the mapped footer. Own any raw annotation, and give the column
 // its qualified name in elemOf just like the other columns of the synthetic row.
@@ -1492,7 +1506,8 @@ fn typeOfElem(p: *Planner, elem: schema.SchemaElement) PlanError!plan.Type {
             .interval, .boolean => p.cannotRun(.text),
         },
         .BOOLEAN => .{ .boolean = try annotation(p, elem) },
-        .FLOAT, .DOUBLE => .double,
+        .FLOAT => .float,
+        .DOUBLE => .double,
         .INT32, .INT64 => p.cannotRun(.text),
         else => error.UnsupportedColumnType,
     };
@@ -1506,16 +1521,20 @@ fn typeOfBound(p: *Planner, expr: ast.Expr, meta: *const schema.FileMetaData) Pl
             .dec => |d| .{ .decimal = d.spec },
             .str => .text,
             .f64 => .double,
+            .bool_ => .{ .boolean = &bool_elem },
             else => try p.cannotRun(.text),
         },
-        .binop, .call, .case_ => switch (expr.typeOf()) {
-            .dec => .{ .decimal = expr.decSpec() orelse return try p.cannotRun(.text) },
-            .f64 => .double,
-            .str => .text,
-            .i64 => .{ .int = switch (expr) {
-                .call => |call| call.int orelse .i64,
-                else => .i64,
-            } },
+        .binop, .call, .case_ => blk: {
+            if (expr == .call and expr.call.func == .cast_bool) break :blk .{ .boolean = &bool_elem };
+            break :blk switch (expr.typeOf()) {
+                .dec => .{ .decimal = expr.decSpec() orelse return try p.cannotRun(.text) },
+                .f64 => .double,
+                .str => .text,
+                .i64 => .{ .int = switch (expr) {
+                    .call => |call| call.int orelse .i64,
+                    else => .i64,
+                } },
+            };
         },
     };
 }
@@ -1529,8 +1548,9 @@ fn constOf(p: *Planner, expr: ast.Expr) PlanError!plan.Const {
         .i64 => |v| .{ .int = v },
         .dec => |d| .{ .decimal = .{ .unscaled = d.unscaled, .spec = d.spec } },
         .str => |s| .{ .text = s },
+        .f64 => |v| .{ .double = v },
+        .bool_ => |v| .{ .boolean = v },
         .null_ => .null,
-        else => p.no(.column_type),
     };
 }
 
@@ -1550,12 +1570,19 @@ fn constItem(p: *Planner, folded: anytype) PlanError!Planner.BoundItem {
             return .{ .value = .{ .constant = .{ .int = v } }, .ty = .{ .int = if (i.width == .i32) .i32 else .i64 } };
         },
         .typed_int => |i| {
+            // Shipping CLI rejects CAST(... AS UINTEGER/UBIGINT) in SELECT with unknown scalar function.
+            if (!intSigned(i.type) or i.type == .i128) return p.no(.column_type);
             const v = std.math.cast(i64, i.v) orelse return p.no(.column_type);
             return .{ .value = .{ .constant = .{ .int = v } }, .ty = .{ .int = i.type } };
         },
         .dec => |d| return decimalItem(p, d.mant, d.scale, std.math.cast(u8, d.digits()) orelse return p.no(.column_type)),
         .typed_dec => |d| return decimalItem(p, d.v.mant, d.v.scale, d.precision),
         .text => |s| return .{ .value = .{ .constant = .{ .text = try p.arena.dupe(u8, s) } }, .ty = .text },
+        .double => |s| return .{
+            .value = .{ .constant = .{ .double = std.fmt.parseFloat(f64, s) catch return p.no(.column_type) } },
+            .ty = .double,
+        },
+        .boolean => |b| return .{ .value = .{ .constant = .{ .boolean = b } }, .ty = .{ .boolean = &bool_elem } },
         else => return p.no(.column_type),
     }
 }
@@ -1598,26 +1625,14 @@ fn keyOperand(node: *const c.LpNode) ?KeyOperand {
     return .{ .col = col_node, .op = op };
 }
 
-fn intDigits(t: ast.IntType) ?u8 {
-    return switch (t) {
-        .i8 => 3,
-        .i16 => 5,
-        .i32 => 10,
-        .i64 => 19,
-        else => null,
-    };
-}
-
-/// Whether every value of `from` is a value of `to`: an integer of no more digits, a DECIMAL of no smaller
-/// scale with room for the digits before the point, an integer whose digits fit those whole digits, text for text.
+/// Whether every value of `from` is a value of `to`: an integer whose range fits, a DECIMAL of no smaller scale with
+/// room for the digits before the point, an integer whose digits fit those whole digits, or an exact widening to DOUBLE.
 fn castWidens(from: plan.Type, to: plan.Type) bool {
     if (from.eql(to)) return true;
     switch (to) {
         .int => |t| {
-            if (from != .int) return false;
-            const fd = intDigits(from.int) orelse return false;
-            const td = intDigits(t) orelse return false;
-            return fd <= td;
+            if (from != .int or from.int == .i128 or t == .i128) return false;
+            return t.minValue() <= from.int.minValue() and from.int.maxValue() <= t.maxValue();
         },
         .decimal => |d| {
             if (d.scale > d.precision) return false;
@@ -1626,13 +1641,15 @@ fn castWidens(from: plan.Type, to: plan.Type) bool {
                 const k = from.decimal;
                 return k.scale >= 0 and k.scale <= d.scale and k.precision - k.scale <= whole;
             }
-            if (from == .int) {
-                const digits = intDigits(from.int) orelse return false;
-                return digits <= whole;
-            }
+            if (from == .int and from.int != .i128) return from.int.digits() <= whole;
             return false;
         },
-        .text, .double, .temporal, .binary, .boolean => return false,
+        .double => return switch (from) {
+            .float => true,
+            .int => |t| intBits(t) <= 32,
+            else => false,
+        },
+        .text, .float, .temporal, .binary, .boolean => return false,
     }
 }
 
@@ -1654,16 +1671,18 @@ fn intSigned(t: ast.IntType) bool {
 }
 
 fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Literal) PlanError!Planner.Fold {
-    const left: i128 = switch (k) {
-        .int => |v| v,
-        .decimal, .text, .null => return p.no(.predicate),
+    const ord: std.math.Order = switch (k) {
+        .int => |left| std.math.order(@as(i128, left), switch (lit) {
+            .sql_int => |s| std.fmt.parseInt(i64, s, 10) catch return p.no(.predicate),
+            .sql_number => |s| std.fmt.parseInt(i128, s, 10) catch return p.no(.predicate),
+            else => return p.no(.predicate),
+        }),
+        .boolean => |left| std.math.order(@intFromBool(left), @intFromBool(switch (lit) {
+            .sql_bool => |b| b,
+            else => return p.no(.predicate),
+        })),
+        .decimal, .text, .double, .null => return p.no(.predicate),
     };
-    const right: i128 = switch (lit) {
-        .sql_int => |s| std.fmt.parseInt(i64, s, 10) catch return p.no(.predicate),
-        .sql_number => |s| std.fmt.parseInt(i128, s, 10) catch return p.no(.predicate),
-        else => return p.no(.predicate),
-    };
-    const ord = std.math.order(left, right);
     const holds = switch (op) {
         .Eq => ord == .eq,
         .NotEq => ord != .eq,
@@ -1761,8 +1780,8 @@ fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
             .precision = null,
             .field_id = null,
         },
-        .double => .{
-            .type = .DOUBLE,
+        .float, .double => .{
+            .type = if (ty == .float) .FLOAT else .DOUBLE,
             .type_length = null,
             .repetition_type = .OPTIONAL,
             .name = name,

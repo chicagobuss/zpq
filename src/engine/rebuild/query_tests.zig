@@ -1917,3 +1917,253 @@ test "rebuild query: unordered GROUP BY on join key keeps first-seen probe order
     , "SELECT ss_store_sk, count(*) AS n FROM 'store_sales.parquet' JOIN 'store.parquet' " ++
         "ON ss_store_sk = s_store_sk WHERE ss_quantity % 3 = 0 GROUP BY ss_store_sk");
 }
+
+// Expected JSONL lines below are verbatim from the frozen db97b030 CLI at -j1/-j2/-j16.
+test "rebuild query: FLOAT and DOUBLE aggregates, groups, ORDER BY, filters and CTEs" {
+    const m = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const o = "'src/engine/rebuild/testdata/types_once.parquet'";
+    _ = try expectText(
+        \\{"lo":"-Infinity","hi":"NaN","n":40,"m":39,"sf":"NaN","af":"NaN"}
+        \\
+    , "select min(a.f) as lo, max(b.f) as hi, count(a.f) as n, count(b.f) as m, sum(a.f) as sf, avg(a.f) as af" ++ types_join);
+    _ = try expectText(
+        \\{"lo":0.4,"hi":"NaN","n":40,"m":39,"sd":"NaN","ad":"NaN"}
+        \\
+    , "select min(a.d) as lo, max(b.d) as hi, count(a.d) as n, count(b.d) as m, sum(a.d) as sd, avg(a.d) as ad" ++ types_join);
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":"NaN","n":6,"lo":1,"hi":51}
+        \\{"g":"-Infinity","n":3,"lo":2,"hi":42}
+        \\{"g":1,"n":3,"lo":4,"hi":44}
+        \\
+    , "select b.f as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++ " group by b.f order by lo limit 4");
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":"NaN","n":6,"lo":1,"hi":51}
+        \\{"g":"Infinity","n":3,"lo":2,"hi":42}
+        \\{"g":0.4,"n":3,"lo":4,"hi":44}
+        \\
+    , "select b.d as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++ " group by b.d order by lo limit 4");
+    _ = try expectText(
+        \\{"g":null,"sd":"Infinity"}
+        \\{"g":"NaN","sd":"NaN"}
+        \\{"g":4.75,"sd":7.800000000000001}
+        \\{"g":4.25,"sd":5.4}
+        \\{"g":4,"sd":7.199999999999999}
+        \\
+    , "select b.f as g, sum(a.d) as sd" ++ types_join ++ " group by b.f order by b.f desc nulls first limit 5");
+    _ = try expectText("{\"n\":20,\"s\":54.6}\n", "select count(*) as n, sum(a.d) as s" ++ types_join ++ " where a.f > 0 and b.d < 10");
+    _ = try expectText("{\"m\":\"NaN\"}\n", "select max(a.d) + 1 as m" ++ types_join);
+    // Frozen CLI: arithmetic on the min or max of an expression or of a FLOAT column is not supported
+    try expectDeclined(.select_item, "select max(a.f) + 1 as m" ++ types_join);
+    _ = try expectText(
+        \\{"d":1.5,"n":60}
+        \\{"d":2.5,"n":20}
+        \\
+    , "with u as (select k, 1.5e0 as d from " ++ m ++ " union all select k, 2.5e0 as d from " ++ o ++
+        ") select u.d, count(*) as n from u join " ++ o ++ " b on u.k = b.k group by u.d order by u.d");
+    _ = try expectText(
+        \\{"lo":-1.5,"hi":-1.5}
+        \\
+    , "with u as (select k, cast(-1.5e0 as double) as d from " ++ m ++
+        ") select min(u.d) as lo, max(u.d) as hi from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText(
+        \\{"lo":"-Infinity","hi":"NaN","n":53}
+        \\
+    , "with u as (select k, f from " ++ m ++ " union all select k, f from " ++ o ++
+        ") select min(u.f) as lo, max(u.f) as hi, count(u.f) as n from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText(
+        \\{"lo":0.4,"hi":"NaN","n":53}
+        \\
+    , "with u as (select k, d from " ++ m ++ " union all select k, d from " ++ o ++
+        ") select min(u.d) as lo, max(u.d) as hi, count(u.d) as n from u join " ++ o ++ " b on u.k = b.k");
+    // Multi-arm dimension merges .f32 and .f64 lanes across arms.
+    _ = try expectText(
+        \\{"lof":"-Infinity","hid":"NaN","n":53}
+        \\
+    , "with u as (select k, f, d from " ++ m ++ " union all select k, f, d from " ++ o ++
+        ") select min(u.f) as lof, max(u.d) as hid, count(u.f) as n from " ++ o ++ " b join u on b.k = u.k");
+    _ = try expectText(
+        \\{"lo":"-Infinity","hi":"NaN"}
+        \\
+    , "with u as (select k, cast(f as double) as x from " ++ m ++
+        ") select min(u.x) as lo, max(u.x) as hi from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText(
+        \\{"s":0}
+        \\
+    , "with u as (select k, cast(i1 as double) as x from " ++ m ++
+        ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
+    // Frozen CLI: {"n":0}. Filter pushdown through CAST(FLOAT AS DOUBLE) is declined.
+    try expectDeclined(.where_scope, "with u as (select k, cast(f as double) as x from " ++ m ++
+        ") select count(*) as n from u join " ++ o ++ " b on u.k = b.k where u.x = 0.1");
+    // Frozen CLI: JoinKeyType for FLOAT and DOUBLE join keys.
+    try expectRaised(error.JoinKeyType, "select count(*) as n" ++ types_on ++ "a.f = b.f");
+    try expectRaised(error.JoinKeyType, "select count(*) as n" ++ types_on ++ "a.d = b.d");
+}
+
+test "rebuild query: UINT8 through UINT64 payloads, groups, aggregates and CTEs" {
+    const m = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const o = "'src/engine/rebuild/testdata/types_once.parquet'";
+    const su = "'ci/fixtures/parquet/sql_uints.parquet'";
+    const uo = "'ci/fixtures/parquet/unsigned_order.parquet'";
+    _ = try expectText(
+        \\{"lo1":191,"hi1":209,"n1":40,"s1":8800,"a1":220,"lo8":18446744073709551556,"hi8":18446744073709551614,"n8":40,"s8":737869762948382063400,"a8":18446744073709552000}
+        \\
+    , "select min(a.u1) as lo1, max(b.u1) as hi1, count(a.u1) as n1, sum(a.u1) as s1, avg(a.u1) as a1, min(a.u8) as lo8, max(b.u8) as hi8, count(a.u8) as n8, sum(a.u8) as s8, avg(a.u8) as a8" ++ types_join);
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":191,"n":3,"lo":1,"hi":41}
+        \\{"g":192,"n":3,"lo":2,"hi":42}
+        \\{"g":194,"n":3,"lo":4,"hi":44}
+        \\
+    , "select b.u1 as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++ " group by b.u1 order by lo limit 4");
+    _ = try expectText(
+        \\{"g":18446744073709551614,"n":3}
+        \\{"g":18446744073709551613,"n":3}
+        \\{"g":18446744073709551611,"n":3}
+        \\{"g":18446744073709551610,"n":3}
+        \\
+    , "select b.u8 as g, count(*) as n" ++ types_join ++ " group by b.u8 order by b.u8 desc nulls last limit 4");
+    _ = try expectText(
+        \\{"n":40,"hi":18446744073709551614}
+        \\
+    , "select count(*) as n, max(a.u8) as hi" ++ types_join ++ " where a.u8 > 10");
+    _ = try expectText(
+        \\{"k":0,"du1":2,"du8":2}
+        \\{"k":1,"du1":2,"du8":2}
+        \\{"k":2,"du1":2,"du8":2}
+        \\
+    , "select b.k, count(distinct a.u1) as du1, count(distinct a.u8) as du8" ++ types_join ++ " group by b.k order by b.k limit 3");
+    _ = try expectText(
+        \\{"u8":null,"u32":null,"n":1}
+        \\{"u8":0,"u32":0,"n":1}
+        \\{"u8":3,"u32":3,"n":1}
+        \\{"u8":127,"u32":127,"n":1}
+        \\{"u8":128,"u32":128,"n":1}
+        \\{"u8":255,"u32":255,"n":1}
+        \\{"u8":1,"u32":2147483648,"n":1}
+        \\{"u8":2,"u32":4294967295,"n":1}
+        \\
+    , "select b.u8, b.u32, count(*) as n from " ++ su ++ " a join " ++ su ++ " b on a.id = b.id group by b.u8, b.u32 order by b.u32 nulls first");
+    _ = try expectText(
+        \\{"u8":251,"u16":65275,"u32":4294967291,"u64":18446744073709551611,"n":1}
+        \\{"u8":252,"u16":65532,"u32":4294967292,"u64":18446744073709551612,"n":1}
+        \\{"u8":253,"u16":253,"u32":4294967293,"u64":18446744073709551613,"n":1}
+        \\{"u8":254,"u16":510,"u32":4294967294,"u64":18446744073709551614,"n":1}
+        \\{"u8":255,"u16":767,"u32":4294967295,"u64":18446744073709551615,"n":1}
+        \\
+    , "select d.u8, d.u16, d.u32, d.u64, count(*) as n from " ++ uo ++ " f join " ++ uo ++ " d on f.i = d.i where d.u32 > 4294967290 group by d.u8, d.u16, d.u32, d.u64 order by d.u32, d.u64 limit 5");
+    _ = try expectText(
+        \\{"i":1019,"u32":4294967291,"n":1}
+        \\{"i":1020,"u32":4294967292,"n":1}
+        \\{"i":1021,"u32":4294967293,"n":1}
+        \\{"i":1022,"u32":4294967294,"n":1}
+        \\
+    , "select f.i, d.u32, count(*) as n from " ++ uo ++ " f join " ++ uo ++ " d on f.i = d.i group by f.i, d.u32 having d.u32 > 4294967290 order by f.i limit 4");
+    _ = try expectText(
+        \\{"lo":191,"hi":249,"n":53}
+        \\
+    , "with u as (select k, u1 from " ++ m ++ " union all select k, u1 from " ++ o ++
+        ") select min(u.u1) as lo, max(u.u1) as hi, count(u.u1) as n from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText(
+        \\{"lo":18446744073709551556,"hi":18446744073709551614,"n":53}
+        \\
+    , "with u as (select k, u8 from " ++ m ++ " union all select k, u8 from " ++ o ++
+        ") select min(u.u8) as lo, max(u.u8) as hi, count(u.u8) as n from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText("{\"s\":8800}\n", "with u as (select k, cast(u1 as smallint) as x from " ++ m ++ ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText("{\"s\":8800}\n", "with u as (select k, cast(u1 as bigint) as x from " ++ m ++ ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
+    _ = try expectText("{\"s\":8800}\n", "with u as (select k, cast(u1 as double) as x from " ++ m ++ ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
+    // CAST(UINT64 AS DECIMAL(20,0)) must zero-extend raw u64 bits into i128, never sign-extend.
+    _ = try expectText("{\"s\":737869762948382063400}\n", "with u as (select k, cast(u8 as decimal(20,0)) as x from " ++ m ++ ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
+}
+
+test "rebuild query: unsigned join keys remain declined by name" {
+    // Frozen CLI:
+    //   a.u8 + 1 = b.u8  -> Unsigned64Operand
+    //   a.u8 - 1 = b.u8  -> Unsigned64Operand
+    //   a.u8 = b.u8      -> {"n":13}
+    //   a.u8 = b.k       -> {"n":0}
+    //   a.u1 = b.u1      -> {"n":13}
+    //   a.u1 + 1 = b.u1  -> {"n":6}
+    // Unsigned join keys belong to a separate lane; keep openOp declining them (including u64 +/- k).
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 + 1 = b.u8");
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 - 1 = b.u8");
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 = b.u8");
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 = b.k");
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u1 = b.u1");
+    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u1 + 1 = b.u1");
+}
+
+test "rebuild query: BOOLEAN constants, casts, folded filters, aggregates and unions" {
+    const m = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const o = "'src/engine/rebuild/testdata/types_once.parquet'";
+    _ = try expectText(
+        \\{"b":false,"n":20}
+        \\{"b":true,"n":60}
+        \\
+    , "with u as (select k, true as b from " ++ m ++ " union all select k, false as b from " ++ o ++
+        ") select u.b, count(*) as n from u join " ++ o ++ " b on u.k = b.k group by u.b order by u.b");
+    _ = try expectText(
+        \\{"b":true,"n":60}
+        \\
+    , "with u as (select k, cast(true as boolean) as b from " ++ m ++
+        ") select u.b, count(*) as n from u join " ++ o ++ " b on u.k = b.k group by u.b");
+    _ = try expectText(
+        \\{"x":false,"n":20}
+        \\{"x":true,"n":20}
+        \\{"x":null,"n":20}
+        \\
+    , "with u as (select k, cast(b as boolean) as x from " ++ m ++
+        ") select u.x, count(*) as n from u join " ++ o ++ " b on u.k = b.k group by u.x order by u.x nulls last");
+    _ = try expectText(
+        \\{"n":60}
+        \\
+    , "with u as (select k, true as b from " ++ m ++ " union all select k, false as b from " ++ o ++
+        ") select count(*) as n from u join " ++ o ++ " b on u.k = b.k where u.b = true");
+    _ = try expectText(
+        \\{"n":60}
+        \\
+    , "with u as (select k, true as b from " ++ m ++ " union all select k, false as b from " ++ o ++
+        ") select count(*) as n from u join " ++ o ++ " b on u.k = b.k where u.b > false");
+    _ = try expectText(
+        \\{"g":null,"sb":6,"db":2}
+        \\{"g":true,"sb":14,"db":1}
+        \\{"g":false,"sb":0,"db":1}
+        \\
+    , "select b.b as g, sum(a.b) as sb, count(distinct a.b) as db" ++ types_join ++ " group by b.b order by b.b desc nulls first");
+    _ = try expectText(
+        \\{"lo":false,"hi":true,"n":53}
+        \\
+    , "with u as (select k, b from " ++ m ++ " union all select k, b from " ++ o ++
+        ") select min(u.b) as lo, max(u.b) as hi, count(u.b) as n from u join " ++ o ++ " b on u.k = b.k");
+    // Frozen CLI: JoinKeyType for BOOLEAN join key.
+    try expectRaised(error.JoinKeyType, "select count(*) as n" ++ types_on ++ "a.b = b.b");
+}
+
+// Expected outputs below are verbatim from the frozen db97b030 CLI at -j1/-j2/-j16:
+//   1. {"n":1,"s":0.14285714285714285,"hi":100000007}
+//   2. {"n":0,"s":null}
+//   3. UnexpectedPage (row group 0, column `i64`, page 1)
+// In v1_def_run_corrupt.parquet, all 3 row groups' i32 min/max span 1 and 123 (no row-group pruning);
+// i32 = 1 appears only in row group 1, while i32 = 123 appears in row group 0 where i64 page 1 is corrupt.
+test "rebuild query: non-filter columns decode gated by arm filter survivors" {
+    const bad = "'ci/fixtures/parquet/v1_def_run_corrupt.parquet'";
+    const dim = "'ci/fixtures/parquet/sql_uints.parquet'";
+    const payload_stats = try expectText(
+        "{\"n\":1,\"s\":0.14285714285714285,\"hi\":100000007}\n",
+        "select count(*) as n, sum(a.f64) as s, max(a.i64) as hi from " ++ bad ++ " a join " ++ dim ++
+            " b on a.i32 = b.id where a.i32 = 1",
+    );
+    try testing.expectEqual(@as(usize, 0), payload_stats.row_groups_pruned);
+    const key_stats = try expectText(
+        "{\"n\":0,\"s\":null}\n",
+        "select count(*) as n, sum(a.f64) as s from " ++ bad ++ " a join " ++ dim ++
+            " b on a.i64 = b.id where a.i32 = 1",
+    );
+    try testing.expectEqual(@as(usize, 0), key_stats.row_groups_pruned);
+    try expectRaised(
+        error.UnexpectedPage,
+        "select count(*) as n, sum(a.f64) as s from " ++ bad ++ " a join " ++ dim ++
+            " b on a.i64 = b.id where a.i32 = 123",
+    );
+}

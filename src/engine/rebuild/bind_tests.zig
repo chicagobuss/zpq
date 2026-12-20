@@ -200,6 +200,7 @@ fn printType(t: plan.Type, w: *std.Io.Writer) !void {
         .temporal => |src| try w.writeAll(@tagName(src.effectiveLogicalType().?)),
         .binary => |src| try w.writeAll(@tagName(@import("../text_types.zig").TextKind.of(src.*))),
         .boolean => try w.writeAll("BOOLEAN"),
+        .float => try w.writeAll("FLOAT"),
         .double => try w.writeAll("DOUBLE"),
     }
 }
@@ -225,6 +226,8 @@ fn printConst(c: plan.Const, w: *std.Io.Writer) !void {
             }
         },
         .text => |t| try w.print("'{s}'", .{t}),
+        .double => |v| try w.print("{d}", .{v}),
+        .boolean => |v| try w.writeAll(if (v) "TRUE" else "FALSE"),
         .null => try w.writeAll("NULL"),
     }
 }
@@ -1020,4 +1023,81 @@ test "rebuild bind: explicit subquery refusals, CTE constant/cast guards, and mi
     );
     try testing.expect(!folded.relations[0].arms[0].empty);
     try testing.expect(folded.relations[0].arms[1].empty);
+}
+
+test "rebuild bind: FLOAT stays distinct from DOUBLE and rejects post-agg arithmetic" {
+    // Frozen CLI: max(a.f) + 1 fails ("arithmetic on the min or max of an expression or of a FLOAT column");
+    // max(a.d) + 1 returns {"m":"NaN"}.
+    const m = testdata ++ "/types_many.parquet";
+    const o = testdata ++ "/types_once.parquet";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    const ok = try bind.bindPlan(
+        arena.allocator(),
+        "select max(a.f) as mf, max(a.d) + 1 as md from '" ++ m ++ "' a join '" ++ o ++ "' b on a.k = b.k",
+        files.interface(),
+        &why,
+        &counts,
+    );
+    try testing.expectEqual(plan.Type.float, ok.relations[0].types[1]);
+    try testing.expectEqual(plan.Type.double, ok.relations[0].types[2]);
+    try testing.expectError(
+        error.RebuildDeclined,
+        bind.bindPlan(
+            arena.allocator(),
+            "select max(a.f) + 1 as m from '" ++ m ++ "' a join '" ++ o ++ "' b on a.k = b.k",
+            files.interface(),
+            &why,
+            &counts,
+        ),
+    );
+    try testing.expectEqual(@as(?bind.Decline, .select_item), why);
+}
+
+test "rebuild bind: numeric and boolean cast widening and UNION ALL rules match shipping" {
+    const m = testdata ++ "/types_many.parquet";
+    const o = testdata ++ "/types_once.parquet";
+    // Frozen CLI answers each widening cast below; rejects u8->i64/double (Unsigned64Operand),
+    // CAST(... AS UINTEGER/UBIGINT) (unknown scalar function), and mismatched UNION ALL (SetOperationTypes).
+    const ok_sqls = [_][]const u8{
+        "with u as (select k, cast(u1 as smallint) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(u1 as bigint) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(u1 as double) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(u8 as decimal(20,0)) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(f as double) as x from '" ++ m ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(i1 as double) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, cast(b as boolean) as x from '" ++ m ++ "') select u.x, count(*) as n from u join '" ++ o ++ "' b on u.k = b.k group by u.x",
+    };
+    const bad_casts = [_]struct { sql: []const u8, want: bind.Decline }{
+        // parser.bindSyntax raises Unsigned64Operand, which bindArmItem declines as .select_item.
+        .{ .sql = "with u as (select k, cast(u8 as bigint) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k", .want = .select_item },
+        .{ .sql = "with u as (select k, cast(u8 as double) as x from '" ++ m ++ "') select sum(u.x) as s from u join '" ++ o ++ "' b on u.k = b.k", .want = .select_item },
+        // constItem declines unsigned typed_int constants as .column_type.
+        .{ .sql = "with u as (select k, cast(18446744073709551615 as ubigint) as x from '" ++ m ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k", .want = .column_type },
+        .{ .sql = "with u as (select k, cast(4000000000 as uinteger) as x from '" ++ m ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k", .want = .column_type },
+    };
+    const bad_unions = [_][]const u8{
+        "with u as (select k, u1 as x from '" ++ m ++ "' union all select k, i1 as x from '" ++ o ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, u1 as x from '" ++ m ++ "' union all select k, u8 as x from '" ++ o ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k",
+        "with u as (select k, f as x from '" ++ m ++ "' union all select k, d as x from '" ++ o ++ "') select min(u.x) as lo from u join '" ++ o ++ "' b on u.k = b.k",
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    for (ok_sqls) |sql| _ = try bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts);
+    for (bad_casts) |case| {
+        try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), case.sql, files.interface(), &why, &counts));
+        try testing.expectEqual(@as(?bind.Decline, case.want), why);
+    }
+    for (bad_unions) |sql| {
+        try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
+        try testing.expectEqual(@as(?bind.Decline, .arm_types), why);
+    }
 }

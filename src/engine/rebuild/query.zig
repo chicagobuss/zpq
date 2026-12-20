@@ -207,7 +207,8 @@ const Run = struct {
     const Decoded = struct { batch: Batch, selected: ?selection.SelectionVector };
 
     /// One row group through the existing decode and filter evaluation: `leaves` as batch columns, and the rows the
-    /// arm's WHERE keeps (null: all of them).
+    /// arm's WHERE keeps (null: all of them). When `filter` is present, its columns decode and narrow first so the
+    /// remaining columns pass through `DecodeOptions.row_gate`, matching shipping (`consumer/plan.zig`).
     fn decode(
         a: std.mem.Allocator,
         file: *const File,
@@ -215,6 +216,7 @@ const Run = struct {
         rg_idx: usize,
         leaves: []const usize,
         lookup: []const ?usize,
+        filter_lookup: []const ?usize,
         pass: *Pass,
     ) !Decoded {
         try pass.wait(rg_idx);
@@ -222,19 +224,37 @@ const Run = struct {
         const n: usize = @intCast(rg.num_rows);
         const cols = try a.alloc(Batch.Column, leaves.len);
         var scratch = column_mod.DecodeScratch.init(a);
-        for (cols, leaves) |*col, leaf| {
-            if (leaf >= rg.columns.items.len) return error.BadColumn;
-            const cm = rg.columns.items[leaf].meta_data orelse return error.BadColumn;
-            const chunk = try lane_load.chunkOf(pass.bytes(), cm);
-            const opts = column_mod.chunkOptions(.{}, &file.meta, cm);
-            col.* = try agg_column.decodeAggColumn(a, chunk, cm, &file.meta, null, opts, &scratch);
-        }
         var out: Decoded = .{ .batch = .{ .cols = cols, .num_rows = n }, .selected = null };
         if (filter) |f| {
+            for (cols, leaves) |*col, leaf| {
+                if (filter_lookup[leaf] == null) continue;
+                col.* = try decodeLeaf(a, file, rg, leaf, pass, .{}, &scratch);
+            }
             out.selected = try selection.SelectionVector.init(a, n);
             try filter_eval.evaluate(f, &out.batch, &out.selected.?, lookup, a);
         }
+        const gate: ?*const selection.SelectionVector = if (out.selected) |*sel| sel else null;
+        for (cols, leaves) |*col, leaf| {
+            if (gate != null and filter_lookup[leaf] != null) continue;
+            col.* = try decodeLeaf(a, file, rg, leaf, pass, .{ .row_gate = gate }, &scratch);
+        }
         return out;
+    }
+
+    fn decodeLeaf(
+        a: std.mem.Allocator,
+        file: *const File,
+        rg: *const schema.RowGroup,
+        leaf: usize,
+        pass: *const Pass,
+        base_opts: column_mod.DecodeOptions,
+        scratch: *column_mod.DecodeScratch,
+    ) !Batch.Column {
+        if (leaf >= rg.columns.items.len) return error.BadColumn;
+        const cm = rg.columns.items[leaf].meta_data orelse return error.BadColumn;
+        const chunk = try lane_load.chunkOf(pass.bytes(), cm);
+        const opts = column_mod.chunkOptions(base_opts, &file.meta, cm);
+        return agg_column.decodeAggColumn(a, chunk, cm, &file.meta, null, opts, scratch);
     }
 
     /// Whether `col` is one decoded integer a row, of the width a key reader of `want` takes.
@@ -249,14 +269,16 @@ const Run = struct {
     /// The lane a relation's type holds in the joined row, as the shipping join's rows hold it.
     fn laneOf(r: *Run, ty: plan_mod.Type) !lane_load.LaneTag {
         return switch (ty) {
-            .int => |t| switch (bound_key.storedBits(t) orelse return r.no(.column_type)) {
-                32 => .i32,
-                else => .i64,
+            .int => |t| switch (t) {
+                .i8, .i16, .i32 => .i32,
+                .i64, .u8, .u16, .u32, .u64 => .i64,
+                .i128 => r.no(.column_type),
             },
             .decimal => .i128,
             .text => .string,
+            .float => .f32,
+            .double => .f64,
             .temporal, .binary, .boolean => |src| lane_load.laneOf(src.type.?),
-            .double => r.no(.column_type),
         };
     }
 
@@ -268,6 +290,7 @@ const Run = struct {
         src: Batch.Column,
         ty: plan_mod.Type,
         mul: i128,
+        u64_src: bool,
         rows: []const u32,
         own: bool,
     ) !Batch.Column {
@@ -282,14 +305,21 @@ const Run = struct {
         // A decoded DECIMAL carries its exact integers beside an approximate view: only those are read.
         const exact = if (ty == .decimal) expr_eval.exactColumn(src) catch src else src;
         switch (try r.laneOf(ty)) {
-            inline .i32, .i64, .i128, .string, .boolean => |tag| {
+            inline else => |tag| {
                 const T = lane_load.LaneType(tag);
                 const out = try a.alloc(T, rows.len);
                 switch (exact) {
                     inline else => |c| {
                         const S = @TypeOf(c.dict[0]);
-                        if (comptime S == T or (S == i32 and (T == i64 or T == i128)) or (S == i64 and T == i128)) {
+                        if (comptime S == T or
+                            (S == i32 and (T == i64 or T == i128 or T == f64)) or
+                            (S == i64 and (T == i32 or T == i128 or T == f64)) or
+                            (S == f32 and T == f64))
+                        {
                             if (c.hist != null or c.levels_only_rows != null) return r.no(.column_shape);
+                            if (comptime S == i64 and (T == f64 or T == i32)) {
+                                if (u64_src) return r.no(.column_type);
+                            }
                             for (rows, defs, out) |row, d, *o| {
                                 if (d == 0) {
                                     o.* = if (T == []const u8) "" else if (T == bool) false else 0;
@@ -298,8 +328,13 @@ const Run = struct {
                                 const v = if (c.codesOnly()) c.dict[c.codes.?[row]] else c.values[row];
                                 o.* = if (T == []const u8)
                                     (if (own) try a.dupe(u8, v) else v)
-                                else if (T == i128)
-                                    try std.math.mul(i128, v, mul)
+                                else if (T == i128) blk: {
+                                    const wide: i128 = if (S == i64 and u64_src) @as(u64, @bitCast(v)) else v;
+                                    break :blk try std.math.mul(i128, wide, mul);
+                                } else if (T == f64)
+                                    (if (S == f64) v else if (S == f32) @as(f64, v) else @as(f64, @floatFromInt(v)))
+                                else if (S == i64 and T == i32)
+                                    std.math.cast(i32, v) orelse return r.no(.column_type)
                                 else
                                     v;
                             }
@@ -313,7 +348,6 @@ const Run = struct {
                     .has_nulls = nulls,
                 });
             },
-            else => unreachable,
         }
     }
 
@@ -322,13 +356,23 @@ const Run = struct {
         const defs: ?[]u32 = if (c == .null) try a.alloc(u32, n) else null;
         if (defs) |d| @memset(d, 0);
         switch (try r.laneOf(ty)) {
-            .boolean => return r.no(.column_type),
-            inline .i32, .i64, .i128, .string => |tag| {
+            inline else => |tag| {
                 const T = lane_load.LaneType(tag);
                 const out = try a.alloc(T, n);
                 const v: T = if (T == []const u8) switch (c) {
                     .text => |t| t,
                     .null => "",
+                    else => return r.no(.column_type),
+                } else if (T == bool) switch (c) {
+                    .boolean => |b| b,
+                    .null => false,
+                    else => return r.no(.column_type),
+                } else if (T == f32) switch (c) {
+                    .null => 0,
+                    else => return r.no(.column_type),
+                } else if (T == f64) switch (c) {
+                    .double => |d| d,
+                    .null => 0,
                     else => return r.no(.column_type),
                 } else blk: {
                     const from: u8 = if (c == .decimal) c.decimal.spec.scale else 0;
@@ -338,9 +382,10 @@ const Run = struct {
                         .int => |i| i,
                         .decimal => |d| d.unscaled,
                         .null => 0,
-                        .text => return r.no(.column_type),
+                        .text, .double, .boolean => return r.no(.column_type),
                     };
                     const at_scale = try std.math.mul(i128, unscaled, ast.pow10(to - from));
+                    if (c != .null and ty == .int and !ty.int.holds(at_scale)) return r.no(.column_type);
                     break :blk std.math.cast(T, at_scale) orelse return r.no(.column_type);
                 };
                 @memset(out, v);
@@ -351,7 +396,6 @@ const Run = struct {
                     .has_nulls = defs != null,
                 });
             },
-            else => unreachable,
         }
     }
 
@@ -372,7 +416,7 @@ const Run = struct {
             .leaf => |l| l,
             .cast => |c| c.leaf,
         };
-        return r.lane(a, decoded[arm.lookup[leaf].?], ty, arm.mul[pos], rows, own);
+        return r.lane(a, decoded[arm.lookup[leaf].?], ty, arm.mul[pos], arm.u64_src[pos], rows, own);
     }
 
     /// The rows a decoded row group keeps, as indices.
@@ -400,7 +444,9 @@ const Run = struct {
             var leaves: std.ArrayList(usize) = .empty;
             const mul = try a.alloc(i128, need.len);
             @memset(mul, 1);
-            for (written.values, of.types, need, mul) |value, ty, wanted, *m| {
+            const u64_src = try a.alloc(bool, need.len);
+            @memset(u64_src, false);
+            for (written.values, of.types, need, mul, u64_src) |value, ty, wanted, *m, *u64_flag| {
                 if (!wanted) continue;
                 _ = try r.laneOf(ty);
                 const leaf: usize = switch (value) {
@@ -411,6 +457,7 @@ const Run = struct {
                 // Binding owns the rule that a stored column widens into the relation's type (`bind.castWidens`):
                 // `lane` and the key readers convert no value that could fail to fit, so none is ever skipped.
                 const elem = metadata.leafSchemaElement(&file.meta, leaf) orelse return r.no(.column_type);
+                u64_flag.* = schema.isUnsignedInt64(elem);
                 if (ty == .decimal) {
                     const from: i32 = if (decimal_mod.kindFromSchema(&elem)) |k| k.scale else 0;
                     std.debug.assert(from >= 0 and from <= ty.decimal.scale);
@@ -437,6 +484,7 @@ const Run = struct {
                 .filter_leaves = filter_leaves.items,
                 .filter_lookup = try lookupOf(a, n_leaves, filter_leaves.items),
                 .mul = mul,
+                .u64_src = u64_src,
             };
         }
         return .{ .of = of, .row = row, .need = need, .arms = arms };
@@ -461,7 +509,7 @@ const Run = struct {
                 }
                 _ = rg_arena.reset(.free_all);
                 const ra = rg_arena.allocator();
-                const got = try decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, &pass);
+                const got = try decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
                 const rows = try keptRows(ra, &got);
                 if (rows.len != 0) {
                     const cols = try a.alloc(Batch.Column, rel.need.len);
@@ -481,7 +529,7 @@ const Run = struct {
         for (cols, rel.need, rel.of.types, 0..) |*col, wanted, ty, pos| {
             col.* = unread;
             if (wanted) switch (try r.laneOf(ty)) {
-                inline .i32, .i64, .i128, .string, .boolean => |tag| {
+                inline else => |tag| {
                     const values = try a.alloc(lane_load.LaneType(tag), total);
                     const defs = try a.alloc(u32, total);
                     var at: usize = 0;
@@ -499,7 +547,6 @@ const Run = struct {
                         .has_nulls = true,
                     });
                 },
-                else => unreachable,
             };
         }
         rel.built.cols = cols;
@@ -540,7 +587,7 @@ const Run = struct {
                 _ = arena.reset(.free_all);
                 const a = arena.allocator();
                 const f = arm.of.filter;
-                const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, &pass);
+                const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, arm.filter_lookup, &pass);
                 rows += got.selected.?.count();
                 pass.done(rg_idx);
             }
@@ -688,7 +735,7 @@ const Run = struct {
                     const cols = x.key_cols[k];
                     const held = if (from == x.fact) x.batch.cols else x.rels[from].built.cols;
                     const key = held[next.col_idx];
-                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), key, ty, 1, out[from][0..n], false);
+                    cols[next.col_idx] = try r.lane(x.keys[k].allocator(), key, ty, 1, false, out[from][0..n], false);
                     const reached: Batch = .{ .cols = cols, .num_rows = n };
                     try r.stage(x, k + 1, .{ .producer = next.producer, .rows = .{ .batch = &reached } }, out);
                 }
@@ -723,7 +770,7 @@ const Run = struct {
             cols[rel.row + pos] = if (i == x.fact)
                 try r.column(a, rel, x.arm, x.decoded, pos, rows, false)
             else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, rows, false);
+                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, rows, false);
         };
         var sel = try selection.SelectionVector.init(a, n);
         defer {
@@ -1080,7 +1127,7 @@ const Worker = struct {
             defer pass.deinit();
             _ = rg_arena.reset(.free_all);
             const ra = rg_arena.allocator();
-            const got = try Run.decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, &pass);
+            const got = try Run.decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
             // The fact's keys where each join's reader looks for them: as decoded when that is the key's own
             // integer, and otherwise in the relation's type (a constant, a widened arm).
             const cols = try ra.alloc(Batch.Column, fact.need.len);
@@ -1143,6 +1190,8 @@ const ArmScan = struct {
     filter_lookup: []const ?usize,
     /// By position: what a leaf's unscaled DECIMAL is multiplied by to reach the relation's scale; 1 elsewhere.
     mul: []const i128,
+    /// By position: true when the leaf is a UINT64 stored as raw bits in an i64 lane.
+    u64_src: []const bool,
 };
 
 const Rel = struct {

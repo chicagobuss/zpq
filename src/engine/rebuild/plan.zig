@@ -14,6 +14,7 @@ pub const Type = union(enum) {
     int: ast.IntType,
     decimal: ast.Dec,
     text,
+    float,
     double,
     // Keep the source annotation, including temporal unit and UTC adjustment or fixed byte length.
     temporal: *const schema.SchemaElement,
@@ -25,6 +26,7 @@ pub const Type = union(enum) {
             .int => |t| b == .int and b.int == t,
             .decimal => |d| b == .decimal and d.precision == b.decimal.precision and d.scale == b.decimal.scale,
             .text => b == .text,
+            .float => b == .float,
             .double => b == .double,
             inline .temporal, .binary, .boolean => |e, tag| blk: {
                 if (b != tag) break :blk false;
@@ -39,6 +41,8 @@ pub const Const = union(enum) {
     int: i64,
     decimal: struct { unscaled: i128, spec: ast.Dec },
     text: []const u8,
+    double: f64,
+    boolean: bool,
     null,
 };
 

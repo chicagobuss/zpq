@@ -40,6 +40,111 @@ pub const Type = union(enum) {
     }
 };
 
+/// Whether every value of `from` is a value of `to`: an integer whose range fits, a DECIMAL of no smaller scale with
+/// room for the digits before the point, an integer whose digits fit those whole digits, or an exact widening to DOUBLE.
+pub fn castWidens(from: Type, to: Type) bool {
+    if (from.eql(to)) return true;
+    switch (to) {
+        .int => |t| {
+            if (from != .int or from.int == .i128 or t == .i128) return false;
+            return t.minValue() <= from.int.minValue() and from.int.maxValue() <= t.maxValue();
+        },
+        .decimal => |d| {
+            if (d.scale > d.precision) return false;
+            const whole: i32 = d.precision - d.scale;
+            if (from == .decimal) {
+                const k = from.decimal;
+                return k.scale >= 0 and k.scale <= d.scale and k.precision - k.scale <= whole;
+            }
+            if (from == .int and from.int != .i128) return from.int.digits() <= whole;
+            return false;
+        },
+        .double => return switch (from) {
+            .float => true,
+            .int => |t| intBits(t) <= 32,
+            else => false,
+        },
+        .text, .float, .temporal, .binary, .boolean => return false,
+    }
+}
+
+fn intBits(t: ast.IntType) u8 {
+    return switch (t) {
+        .i8, .u8 => 8,
+        .i16, .u16 => 16,
+        .i32, .u32 => 32,
+        .i64, .u64 => 64,
+        .i128 => 128,
+    };
+}
+
+/// The schema element of a relation's column of type `ty`: what the joined row's lane of that type holds.
+pub fn elemOf(name: []const u8, ty: Type) schema.SchemaElement {
+    return switch (ty) {
+        .temporal, .binary, .boolean => |src| blk: {
+            var elem = src.*;
+            elem.name = name;
+            break :blk elem;
+        },
+        .int => |t| .{
+            .type = if (intBits(t) <= 32) .INT32 else .INT64,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .name = name,
+            .num_children = null,
+            .converted_type = switch (t) {
+                .i8 => .INT_8,
+                .i16 => .INT_16,
+                .i32 => .INT_32,
+                .i64 => .INT_64,
+                .u8 => .UINT_8,
+                .u16 => .UINT_16,
+                .u32 => .UINT_32,
+                .u64 => .UINT_64,
+                .i128 => null,
+            },
+            .logical_type = if (intBits(t) <= 64) .{ .INTEGER = .{ .bitWidth = @intCast(intBits(t)), .isSigned = t.minValue() < 0 } } else null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        },
+        .decimal => |d| .{
+            .type = d.physical(),
+            .type_length = if (d.physical() == .FIXED_LEN_BYTE_ARRAY) 16 else null,
+            .repetition_type = .OPTIONAL,
+            .name = name,
+            .num_children = null,
+            .converted_type = .DECIMAL,
+            .logical_type = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } },
+            .scale = d.scale,
+            .precision = d.precision,
+            .field_id = null,
+        },
+        .text => .{
+            .type = .BYTE_ARRAY,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .name = name,
+            .num_children = null,
+            .converted_type = .UTF8,
+            .logical_type = .{ .STRING = .{} },
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        },
+        .float, .double => .{
+            .type = if (ty == .float) .FLOAT else .DOUBLE,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .name = name,
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        },
+    };
+}
+
 pub const Const = union(enum) {
     int: i64,
     decimal: struct { unscaled: i128, spec: ast.Dec },
@@ -159,4 +264,10 @@ pub fn relIndex(id: Rel) usize {
 
 pub fn bindingId(id: Rel) bound_key.BindingId {
     return @fromBackingInt(@backingInt(id));
+}
+
+test "rebuild bind: F12 TINYINT and SMALLINT synth elements keep their integer type" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(ast.IntType.i8, ast.IntType.ofElement(elemOf("t", .{ .int = .i8 })).?);
+    try testing.expectEqual(ast.IntType.i16, ast.IntType.ofElement(elemOf("s", .{ .int = .i16 })).?);
 }

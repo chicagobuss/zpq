@@ -5,7 +5,6 @@
 //! `bound_key.Reader` before it is hashed, on either side, so it overflows exactly where the `KeyProbe` path does.
 
 const std = @import("std");
-const binder = @import("bind.zig");
 const plan = @import("plan.zig");
 const bound_key = @import("../../core/join/bound_key.zig");
 const hash_join = @import("../../core/join/hash_join.zig");
@@ -39,8 +38,8 @@ pub const Index = struct {
         const cols = try a.alloc(Batch.Column, pairs.len);
         for (pairs, specs, cols) |pair, *spec, *col| {
             // A lane holds its relation's type, so that type's element is what tells the hash join how to read it.
-            const probe = binder.elemOf("", pair.probe.sql);
-            spec.* = try hash_join.KeySpec.resolvePair(probe, binder.elemOf("", pair.build.sql));
+            const probe = plan.elemOf("", pair.probe.sql);
+            spec.* = try hash_join.KeySpec.resolvePair(probe, plan.elemOf("", pair.build.sql));
             col.* = try operand(a, pair.build, built.cols[pair.build.col_idx], built.num_rows, null);
         }
         const table = try hash_join.Table.build(gpa, ledger, specs, cols, built.num_rows, threads);

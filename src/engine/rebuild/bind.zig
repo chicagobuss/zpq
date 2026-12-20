@@ -549,7 +549,7 @@ const Planner = struct {
         }
         for (settled, types) |s, *t| t.* = s orelse return p.no(.arm_types);
         for (arm_tys) |tys| for (tys, types) |from, to| {
-            if (!castWidens(from, to)) return p.no(.column_type);
+            if (!plan.castWidens(from, to)) return p.no(.column_type);
         };
         return .{ .id = id, .qualifier = written.qualifier, .names = names, .types = types, .arms = arms };
     }
@@ -596,7 +596,7 @@ const Planner = struct {
                     if (arg == .col_ref) {
                         const from = try typeOfBound(p, arg, meta);
                         const to = try typeOfBound(p, expr, meta);
-                        if (!castWidens(from, to)) return p.no(.column_type);
+                        if (!plan.castWidens(from, to)) return p.no(.column_type);
                         return .{
                             .value = .{ .cast = .{ .leaf = @intCast(arg.col_ref.col_idx), .to = to } },
                             .ty = to,
@@ -613,7 +613,7 @@ const Planner = struct {
         const a = have orelse return got;
         if (a.eql(got)) return a;
         // Shipping setops only combines signed integers across widths; unsigned types must match exactly.
-        if (a == .int and got == .int and intSigned(a.int) and intSigned(got.int))
+        if (a == .int and got == .int and a.int.minValue() < 0 and got.int.minValue() < 0)
             return .{ .int = ast.IntType.combine(a.int, got.int) };
         if (a == .decimal and got == .decimal) {
             if (a.decimal.scale != got.decimal.scale) return p.no(.arm_types);
@@ -748,7 +748,7 @@ const Planner = struct {
                     return p.no(.key_type);
                 break :blk elem;
             },
-            .cast, .constant => elemOf(rel.names[at.pos], rel.types[at.pos]),
+            .cast, .constant => plan.elemOf(rel.names[at.pos], rel.types[at.pos]),
         };
     }
 
@@ -1352,7 +1352,7 @@ const Planner = struct {
         };
         var i: usize = 1;
         for (rels) |rel| for (rel.names, rel.types) |name, ty| {
-            elems[i] = elemOf(try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ rel.qualifier, name }), ty);
+            elems[i] = plan.elemOf(try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ rel.qualifier, name }), ty);
             i += 1;
         };
         const meta = try p.arena.create(schema.FileMetaData);
@@ -1571,7 +1571,7 @@ const bool_elem: schema.SchemaElement = .{
 };
 
 // The joined row can outlive the mapped footer. Own any raw annotation, and give the column
-// its qualified name in elemOf just like the other columns of the synthetic row.
+// its qualified name in plan.elemOf just like the other columns of the synthetic row.
 fn annotation(p: *Planner, elem: schema.SchemaElement) !*const schema.SchemaElement {
     const src = try p.arena.create(schema.SchemaElement);
     src.* = try mem_stage.cloneSchemaElem(p.arena, elem, "");
@@ -1663,7 +1663,7 @@ fn constItem(p: *Planner, folded: anytype) PlanError!Planner.BoundItem {
         },
         .typed_int => |i| {
             // Shipping CLI rejects CAST(... AS UINTEGER/UBIGINT) in SELECT with unknown scalar function.
-            if (!intSigned(i.type) or i.type == .i128) return p.no(.column_type);
+            if (i.type.minValue() >= 0 or i.type == .i128) return p.no(.column_type);
             const v = std.math.cast(i64, i.v) orelse return p.no(.column_type);
             return .{ .value = .{ .constant = .{ .int = v } }, .ty = .{ .int = i.type } };
         },
@@ -1715,51 +1715,6 @@ fn keyOperand(node: *const c.LpNode) ?KeyOperand {
         else => return null,
     };
     return .{ .col = col_node, .op = op };
-}
-
-/// Whether every value of `from` is a value of `to`: an integer whose range fits, a DECIMAL of no smaller scale with
-/// room for the digits before the point, an integer whose digits fit those whole digits, or an exact widening to DOUBLE.
-fn castWidens(from: plan.Type, to: plan.Type) bool {
-    if (from.eql(to)) return true;
-    switch (to) {
-        .int => |t| {
-            if (from != .int or from.int == .i128 or t == .i128) return false;
-            return t.minValue() <= from.int.minValue() and from.int.maxValue() <= t.maxValue();
-        },
-        .decimal => |d| {
-            if (d.scale > d.precision) return false;
-            const whole: i32 = d.precision - d.scale;
-            if (from == .decimal) {
-                const k = from.decimal;
-                return k.scale >= 0 and k.scale <= d.scale and k.precision - k.scale <= whole;
-            }
-            if (from == .int and from.int != .i128) return from.int.digits() <= whole;
-            return false;
-        },
-        .double => return switch (from) {
-            .float => true,
-            .int => |t| intBits(t) <= 32,
-            else => false,
-        },
-        .text, .float, .temporal, .binary, .boolean => return false,
-    }
-}
-
-fn intBits(t: ast.IntType) u8 {
-    return switch (t) {
-        .i8, .u8 => 8,
-        .i16, .u16 => 16,
-        .i32, .u32 => 32,
-        .i64, .u64 => 64,
-        .i128 => 128,
-    };
-}
-
-fn intSigned(t: ast.IntType) bool {
-    return switch (t) {
-        .i8, .i16, .i32, .i64, .i128 => true,
-        .u8, .u16, .u32, .u64 => false,
-    };
 }
 
 fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Literal) PlanError!Planner.Fold {
@@ -1819,73 +1774,6 @@ fn containsAgg(node: *const c.LpNode) bool {
     return false;
 }
 
-/// The schema element of a relation's column of type `ty`: what the joined row's lane of that type holds.
-pub fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
-    return switch (ty) {
-        .temporal, .binary, .boolean => |src| blk: {
-            var elem = src.*;
-            elem.name = name;
-            break :blk elem;
-        },
-        .int => |t| .{
-            .type = if (intBits(t) <= 32) .INT32 else .INT64,
-            .type_length = null,
-            .repetition_type = .OPTIONAL,
-            .name = name,
-            .num_children = null,
-            .converted_type = switch (t) {
-                .i8 => .INT_8,
-                .i16 => .INT_16,
-                .i32 => .INT_32,
-                .i64 => .INT_64,
-                .u8 => .UINT_8,
-                .u16 => .UINT_16,
-                .u32 => .UINT_32,
-                .u64 => .UINT_64,
-                .i128 => null,
-            },
-            .logical_type = if (intBits(t) <= 64) .{ .INTEGER = .{ .bitWidth = @intCast(intBits(t)), .isSigned = intSigned(t) } } else null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        },
-        .decimal => |d| .{
-            .type = d.physical(),
-            .type_length = if (d.physical() == .FIXED_LEN_BYTE_ARRAY) 16 else null,
-            .repetition_type = .OPTIONAL,
-            .name = name,
-            .num_children = null,
-            .converted_type = .DECIMAL,
-            .logical_type = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } },
-            .scale = d.scale,
-            .precision = d.precision,
-            .field_id = null,
-        },
-        .text => .{
-            .type = .BYTE_ARRAY,
-            .type_length = null,
-            .repetition_type = .OPTIONAL,
-            .name = name,
-            .num_children = null,
-            .converted_type = .UTF8,
-            .logical_type = .{ .STRING = .{} },
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        },
-        .float, .double => .{
-            .type = if (ty == .float) .FLOAT else .DOUBLE,
-            .type_length = null,
-            .repetition_type = .OPTIONAL,
-            .name = name,
-            .num_children = null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        },
-    };
-}
-
 fn releaseParser(lp: *c.arena_t) void {
     if (builtin.is_test) poisonParser(lp);
     c.arena_destroy(lp);
@@ -1914,11 +1802,4 @@ fn poisonParser(lp: *c.arena_t) void {
         @memset(data[@sizeOf(ParserBlock)..][0..b.used], 0xA5);
         block = b.next;
     }
-}
-
-const testing = std.testing;
-
-test "rebuild bind: F12 TINYINT and SMALLINT synth elements keep their integer type" {
-    try testing.expectEqual(ast.IntType.i8, ast.IntType.ofElement(elemOf("t", .{ .int = .i8 })).?);
-    try testing.expectEqual(ast.IntType.i16, ast.IntType.ofElement(elemOf("s", .{ .int = .i16 })).?);
 }

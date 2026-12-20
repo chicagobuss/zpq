@@ -1889,3 +1889,31 @@ test "rebuild query: CASE/LIKE/IS NULL refs, zero-agg GROUP BY, CTE folding, and
     try expectDeclined(.clause, "WITH u AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_item_sk IN (SELECT i_item_sk FROM 'item.parquet')) SELECT count(*) AS n FROM u JOIN 'date_dim.parquet' dd ON u.d = dd.d_date_sk");
     try expectDeclined(.column, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE dd.d_moy = 1 OR no_such_col = 2");
 }
+
+test "rebuild query: unordered GROUP BY on join key keeps first-seen probe order over GroupJoin slot order" {
+    // Approved under lane rule line 11 (docs-win exception, lead ruling on h48 case 27a2094fd0a481f4).
+    // Frozen db97b030 CLI output (`--explain`: `"group_join":{"slots":7,"bytes":28}`):
+    //   {"ss_store_sk":1,"n":181}
+    //   {"ss_store_sk":2,"n":179}
+    //   {"ss_store_sk":3,"n":182}
+    //   {"ss_store_sk":4,"n":179}
+    //   {"ss_store_sk":5,"n":183}
+    //   {"ss_store_sk":6,"n":182}
+    //   {"ss_store_sk":7,"n":183}
+    // docs/output-format.md:104: "Without `ORDER BY`, a join's rows (and first-seen `GROUP BY` groups over a join)
+    // follow a deterministic stream order that is identical at every `-j` and `--max-memory`: for `INNER` plans
+    // (no `LEFT`), the largest filtered table overall (ties broken by earlier `FROM` position) is read in input
+    // order as the probe".
+    // Why the CLI differs: GroupJoin.rows emits slots 0..n in dense build-key order (lookup.zig GroupJoin.rows).
+    _ = try expectText(
+        \\{"ss_store_sk":5,"n":183}
+        \\{"ss_store_sk":7,"n":183}
+        \\{"ss_store_sk":1,"n":181}
+        \\{"ss_store_sk":3,"n":182}
+        \\{"ss_store_sk":6,"n":182}
+        \\{"ss_store_sk":2,"n":179}
+        \\{"ss_store_sk":4,"n":179}
+        \\
+    , "SELECT ss_store_sk, count(*) AS n FROM 'store_sales.parquet' JOIN 'store.parquet' " ++
+        "ON ss_store_sk = s_store_sk WHERE ss_quantity % 3 = 0 GROUP BY ss_store_sk");
+}

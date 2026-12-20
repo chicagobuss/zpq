@@ -1210,3 +1210,48 @@ test "rebuild bind: rewritePred short-circuits constant AND to false and OR to t
     try testing.expect(!p_or.relations[0].arms[1].empty);
     try testing.expect(p_or.relations[0].arms[1].filter != null);
 }
+
+test "rebuild bind: glob order, settled types and one open for overlapping inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    // Frozen db97b030: {"ss_quantity":10,"profit":3.00,"n":3}
+    //                  {"ss_quantity":11,"profit":3.00,"n":3}
+    const sql = "select s.ss_quantity, sum(s.ss_net_profit) as profit, count(*) as n from '" ++
+        testdata ++ "/*store_sales.parquet' s join '" ++ testdata ++ "/int_widens_store_sales.parquet' d" ++
+        " on s.ss_quantity = d.ss_quantity group by s.ss_quantity";
+    const p = try bindFamily(arena.allocator(), sql, &files, &counts);
+    const s = p.relations[0];
+    const d = p.relations[1];
+    try testing.expectEqual(1, counts.parses);
+    try testing.expectEqual(3, files.file_opens);
+    try testing.expectEqual(3, files.footer_reads);
+    try testing.expectEqual(3, s.arms.len);
+    try testing.expectEqualStrings(testdata ++ "/empty_widen_store_sales.parquet", s.arms[0].path);
+    try testing.expectEqual(d.arms[0].source, s.arms[1].source);
+    try testing.expectEqualStrings(testdata ++ "/store_sales.parquet", s.arms[2].path);
+    try testing.expectEqual(.i64, s.types[0].int);
+    try testing.expectEqual(.i32, d.types[0].int);
+    try testing.expectEqual(2, s.types[1].decimal.scale);
+}
+
+test "rebuild bind: a glob's DECIMAL comparison binds once per arm at the settled scale" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    // Frozen db97b030: {"p":6.00,"n":6}
+    const sql = "select sum(s.ss_net_profit) as p, count(*) as n from '" ++ testdata ++
+        "/*store_sales.parquet' s join '" ++ testdata ++ "/int_widens_store_sales.parquet' d" ++
+        " on s.ss_quantity = d.ss_quantity where s.ss_net_profit > 0.50";
+    const p = try bindFamily(arena.allocator(), sql, &files, &counts);
+    for (p.relations[0].arms) |arm| {
+        const pred = arm.filter orelse return error.TestUnexpectedResult;
+        try testing.expect(pred == .decimal);
+        try testing.expectEqual(50, pred.decimal.value);
+    }
+    try testing.expect(p.relations[1].arms[0].filter == null);
+}

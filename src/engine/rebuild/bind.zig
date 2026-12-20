@@ -11,6 +11,7 @@ const sql_lower = @import("../../core/expr/sql_lower.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const bound_key = @import("../../core/join/bound_key.zig");
 const plan = @import("plan.zig");
+const inputs = @import("sources.zig");
 const ast = @import("../../core/expr/ast.zig");
 const agg = @import("../../core/expr/agg.zig");
 const parser = @import("../../core/expr/parser.zig");
@@ -204,19 +205,18 @@ const Planner = struct {
     }
 
     fn nameInScope(p: *Planner, name: []const u8) PlanError!bool {
-        if (p.miss_arm) |arm| return p.fileHas(arm.path, name, true);
-        for (p.rels.items) |written| {
+        if (p.miss_arm) |arm| return p.fileHas(try p.sources.identity(arm.path), name, true);
+        for (p.rels.items, p.built) |written, rel| {
             if (written.cte) {
                 for (written.arms[0].aliases) |a| if (std.mem.eql(u8, a, name)) return true;
                 continue;
             }
-            if (try p.fileHas(written.arms[0].path, name, true)) return true;
+            if (try p.fileHas(rel.arms[0].source, name, true)) return true;
         }
         return false;
     }
 
-    fn fileHas(p: *Planner, path: []const u8, name: []const u8, exact: bool) PlanError!bool {
-        const src = try p.sources.identity(path);
+    fn fileHas(p: *Planner, src: plan.Source, name: []const u8, exact: bool) PlanError!bool {
         const meta = p.sources.meta(src);
         for (0..metadata.leafCount(meta)) |i| {
             const leaf = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
@@ -230,9 +230,9 @@ const Planner = struct {
     /// File-column miss after `fillFiles`. Case-wrong names and names used in WHERE, JOIN, HAVING
     /// or an aggregate raise UnknownColumn, as the CLI does. A missing name only in SELECT,
     /// GROUP BY or ORDER BY declines: the CLI says ColumnMustBeGrouped there.
-    fn fileMiss(p: *Planner, sel: anytype, written: RelWrite, name: []const u8) PlanError {
+    fn fileMiss(p: *Planner, sel: anytype, written: RelWrite, src: plan.Source, name: []const u8) PlanError {
         if (try p.outerBadRef(sel)) return p.no(.column);
-        const folded = p.fileHas(written.arms[0].path, name, false) catch |err| switch (err) {
+        const folded = p.fileHas(src, name, false) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.column),
         };
@@ -506,20 +506,14 @@ const Planner = struct {
     fn relation(p: *Planner, written: RelWrite, idx: u8) PlanError!plan.Relation {
         const id: plan.Rel = @fromBackingInt(idx);
         if (!written.cte) {
-            const armw = written.arms[0];
-            const src = try p.sources.identity(armw.path);
+            const arms = try inputs.expand(p.arena, p.sources, written.arms[0].path);
             // File relations take names from later uses; filled after the first pass with every leaf the query names.
             return .{
                 .id = id,
                 .qualifier = written.qualifier,
                 .names = &.{},
                 .types = &.{},
-                .arms = try p.arena.dupe(plan.Arm, &.{.{
-                    .source = src,
-                    .path = armw.path,
-                    .values = &.{},
-                    .filter = null,
-                }}),
+                .arms = arms,
             };
         }
         const names = written.arms[0].aliases;
@@ -650,18 +644,25 @@ const Planner = struct {
                 } else false;
                 if (!seen) try names.append(p.arena, try p.text(ref.column));
             }
-            const meta = p.sources.meta(rel.arms[0].source);
+            const first_src = rel.arms[0].source;
+            const first = p.sources.meta(first_src);
             const types = try p.arena.alloc(plan.Type, names.items.len);
             const values = try p.arena.alloc(plan.Value, names.items.len);
-            for (names.items, types, values) |name, *ty, *val| {
-                const leaf = metadata.resolveColumn(meta, name) catch return p.fileMiss(sel, written, name);
-                const elem = metadata.leafSchemaElement(meta, leaf) orelse return p.fileMiss(sel, written, name);
-                ty.* = try typeOfElem(p, elem);
+            for (names.items, values) |name, *val| {
+                const leaf = metadata.resolveColumn(first, name) catch return p.fileMiss(sel, written, first_src, name);
                 val.* = .{ .leaf = @intCast(leaf) };
             }
-            const arms = try p.arena.alloc(plan.Arm, 1);
-            arms[0] = rel.arms[0];
-            arms[0].values = values;
+            const arms = try p.arena.dupe(plan.Arm, rel.arms);
+            const meta = inputs.settledMeta(p.arena, p.sources, arms, values) catch |err| switch (err) {
+                error.IncompatibleLayout => return p.no(.arm_layout),
+                error.SchemaMismatch => return p.no(.arm_types),
+                else => return err,
+            };
+            for (names.items, types, values) |name, *ty, val| {
+                const elem = metadata.leafSchemaElement(meta, val.leaf) orelse return p.fileMiss(sel, written, first_src, name);
+                ty.* = try typeOfElem(p, elem);
+            }
+            for (arms) |*arm| arm.values = values;
             rel.names = names.items;
             rel.types = types;
             rel.arms = arms;
@@ -734,10 +735,19 @@ const Planner = struct {
     }
 
     fn keyElem(p: *Planner, rels: []plan.Relation, at: KeyAt) PlanError!schema.SchemaElement {
-        const rel = rels[plan.relIndex(at.rel)];
+        const idx = plan.relIndex(at.rel);
+        const rel = rels[idx];
         const arm = rel.arms[0];
         return switch (arm.values[at.pos]) {
-            .leaf => |leaf| metadata.leafSchemaElement(p.sources.meta(arm.source), leaf) orelse error.UnknownColumn,
+            .leaf => |leaf| blk: {
+                const meta = arm.settled orelse p.sources.meta(arm.source);
+                const elem = metadata.leafSchemaElement(meta, leaf) orelse return error.UnknownColumn;
+                // For an unkeyable glob (e.g. INTEGER with DOUBLE), shipping's first error
+                // depends on the other key. Leave it to shipping in either file order.
+                if (rel.arms.len > 1 and !p.rels.items[idx].cte and !hash_join.KeySpec.isKeyable(elem))
+                    return p.no(.key_type);
+                break :blk elem;
+            },
             .cast, .constant => elemOf(rel.names[at.pos], rel.types[at.pos]),
         };
     }
@@ -803,7 +813,7 @@ const Planner = struct {
                 .true_ => {},
                 .false_ => arm.empty = true,
                 .pred => |pred| {
-                    const meta = p.sources.meta(arm.source);
+                    const meta = arm.settled orelse p.sources.meta(arm.source);
                     const bound = filter_parser.bindSyntax(p.arena, pred, meta, null) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.UnknownColumn => return error.UnknownColumn,
@@ -1427,7 +1437,7 @@ const Planner = struct {
             for (written.arms[0].aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return true;
             return false;
         }
-        return p.fileHas(written.arms[0].path, name, false);
+        return p.fileHas(rel.arms[0].source, name, false);
     }
 
     fn relHas(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {

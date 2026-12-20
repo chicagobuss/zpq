@@ -56,6 +56,8 @@ pub const Arm = struct {
     source: Source,
     path: []const u8,
     values: []const Value,
+    /// A glob can give this source a different schema than another binding of the same file.
+    settled: ?*const schema.FileMetaData = null,
     filter: ?filter_ast.Filter,
     empty: bool = false,
 };

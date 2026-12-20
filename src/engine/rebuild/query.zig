@@ -442,7 +442,14 @@ const Run = struct {
     ) !Rel {
         const arms = try a.alloc(ArmScan, of.arms.len);
         for (arms, of.arms) |*arm, *written| {
-            const file = files.file(written.source);
+            const held = files.file(written.source);
+            // The pass borrows the one mapping. Pruning and decodeAggColumn see the same
+            // settled schema as the bound filter, including the stored types for widening.
+            const file: *const File = if (written.settled) |meta| view: {
+                const f = try a.create(File);
+                f.* = .{ .path = written.path, .mapped = held.mapped, .meta = meta.* };
+                break :view f;
+            } else held;
             var leaves: std.ArrayList(usize) = .empty;
             const mul = try a.alloc(i128, need.len);
             @memset(mul, 1);
@@ -456,8 +463,7 @@ const Run = struct {
                     .cast => |c| c.leaf,
                     .constant => continue,
                 };
-                // Binding owns the rule that a stored column widens into the relation's type (`bind.castWidens`):
-                // `lane` and the key readers convert no value that could fail to fit, so none is ever skipped.
+                // Glob values arrive at the settled scale. Only a CTE can still need a scale change.
                 const elem = metadata.leafSchemaElement(&file.meta, leaf) orelse return r.no(.column_type);
                 u64_flag.* = schema.isUnsignedInt64(elem);
                 if (ty == .decimal) {

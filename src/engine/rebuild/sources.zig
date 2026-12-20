@@ -6,12 +6,64 @@ const std = @import("std");
 const local_fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const frontend = @import("../../frontend.zig");
+const column_types = @import("../../core/parquet/column_types.zig");
 const plan = @import("plan.zig");
 
 /// One file identity of this query: one per file stamp.
 pub const Id = plan.Source;
 
 pub const File = struct { path: []const u8, mapped: local_fs.Mapped, meta: schema.FileMetaData };
+
+/// A match is a scan arm even if two paths name the same underlying file.
+pub fn expand(a: std.mem.Allocator, files: plan.Sources, pattern: []const u8) ![]plan.Arm {
+    if (std.mem.startsWith(u8, pattern, "s3://")) return error.NotOneLocalFile;
+    const paths: []const []const u8 = if (std.mem.indexOfScalar(u8, pattern, '*') == null)
+        &.{pattern}
+    else listing: {
+        var io: std.Io.Threaded = .init_single_threaded;
+        defer io.deinit();
+        break :listing frontend.expandGlob(a, io.io(), pattern, .empty, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NotOneLocalFile,
+        };
+    };
+    if (paths.len == 0) return error.NotOneLocalFile;
+    const arms = try a.alloc(plan.Arm, paths.len);
+    for (paths, arms) |path, *arm| {
+        arm.* = .{ .path = path, .source = try files.identity(path), .values = &.{}, .filter = null };
+    }
+    return arms;
+}
+
+/// Join inputs line up by position. Settle copies of their footers: another binding of the same identity
+/// can have a different set of peers. As in ParquetSource, only the leaves used here must agree in type.
+pub fn settledMeta(
+    a: std.mem.Allocator,
+    files: plan.Sources,
+    arms: []plan.Arm,
+    values: []const plan.Value,
+) !*const schema.FileMetaData {
+    const first = files.meta(arms[0].source);
+    if (arms.len == 1) return first;
+    const raw = try a.alloc(schema.FileMetaData, arms.len);
+    const paths = try a.alloc(struct { name: []const u8 }, arms.len);
+    for (arms, raw, paths) |arm, *m, *path| {
+        m.* = files.meta(arm.source).*;
+        path.* = .{ .name = arm.path };
+        if (metadata.schemaMismatch(first.schema.items, m.schema.items, .values) != null)
+            return error.IncompatibleLayout;
+    }
+    const metas = try column_types.settle(a, raw);
+    const need = try a.alloc(bool, metadata.leafCount(first));
+    @memset(need, false);
+    for (values) |value| need[value.leaf] = true;
+    try column_types.refuse(metas, .{ .any = need, .values = need }, paths, null);
+    for (arms, raw, metas) |*arm, *from, *m| {
+        if (m.schema.items.ptr != from.schema.items.ptr) arm.settled = m;
+    }
+    return &metas[0];
+}
 
 pub const Sources = struct {
     /// Outlives every `Id` handed out; footers and the path index are allocated here.
@@ -28,8 +80,7 @@ pub const Sources = struct {
 
     /// The identity `path` names now. A second spelling of a file already held opens nothing.
     pub fn identity(s: *Sources, path: []const u8) !Id {
-        // As `frontend.expandGlob` reads a table: a `*` lists files and `s3://` is not this disk. A relation here is
-        // one local file, so the query declines such a table before anything is opened.
+        // A single-file request (including a CTE arm) must never open a pattern as a literal path.
         const listed = std.mem.indexOfScalar(u8, path, '*') != null;
         if (listed or std.mem.startsWith(u8, path, "s3://")) return error.NotOneLocalFile;
         if (s.paths.get(path)) |id| return id;

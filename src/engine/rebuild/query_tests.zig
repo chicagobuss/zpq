@@ -808,7 +808,7 @@ test "rebuild query: BLOB grouped keys and aggregate output" {
     , "select min(a.bl) as lo, max(b.bl) as hi, count(a.bl) as n, count(b.bl) as m" ++ types_join);
 }
 
-test "rebuild query: held kinds and a table of several files are declined by name" {
+test "rebuild query: held kinds are declined by name" {
     const join = types_join;
     // INT96. Frozen CLI: {"lo":1000000000}
     const legacy = "'ci/fixtures/parquet/mixed_int96.parquet'";
@@ -824,10 +824,6 @@ test "rebuild query: held kinds and a table of several files are declined by nam
     const halves = "'ci/fixtures/parquet/float16_rows.parquet'";
     try expectDeclined(.column_type, "select sum(a.h) as s, max(b.h) as hi from " ++ halves ++ " a join " ++ halves ++
         " b on a.id = b.id");
-    // A `*` lists files, as shipping reads a table (`frontend.expandGlob`); a relation here is one file. Frozen CLI
-    // over the one file this pattern names: {"n":208}
-    try expectDeclined(.from, "select count(*) as n from 'src/engine/rebuild/testdata/bi*.parquet' a" ++
-        " join 'src/engine/rebuild/testdata/build.parquet' b on a.k = b.k");
     // The other columns of the same files still answer.
     var why: ?Decline = null;
     const text = try planText("select count(*) as n, max(a.id) as hi" ++ join, 64 << 20, null, &why);
@@ -2715,4 +2711,137 @@ test "rebuild query: every equality between a table and those joined before it i
         \\
     , "SELECT d.u8, f.u4, count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.u8 = d.u8 WHERE f.k < 3 " ++
         "GROUP BY d.u8, f.u4 ORDER BY d.u8");
+}
+
+test "rebuild query: local globs on either side widen the key and the amount before grouping" {
+    const dir = "src/engine/rebuild/testdata/";
+    // Frozen db97b030 over one match: {"n":208}
+    _ = try expectText("{\"n\":208}\n", "select count(*) as n from '" ++ dir ++ "bi*.parquet' a" ++
+        " join '" ++ dir ++ "build.parquet' b on a.k = b.k");
+    const sales = "'" ++ dir ++ "*store_sales.parquet' s";
+    const dim = "'" ++ dir ++ "int_widens_store_sales.parquet' d";
+    const head = "select s.ss_quantity, sum(s.ss_net_profit) as profit, count(*) as n from ";
+    const tail = " on s.ss_quantity = d.ss_quantity group by s.ss_quantity";
+    // Frozen db97b030 for both orders, including the INTEGER arm of the DECIMAL sum:
+    const want =
+        \\{"ss_quantity":10,"profit":3.00,"n":3}
+        \\{"ss_quantity":11,"profit":3.00,"n":3}
+        \\
+    ;
+    _ = try expectText(want, head ++ sales ++ " join " ++ dim ++ tail);
+    _ = try expectText(want, head ++ dim ++ " join " ++ sales ++ tail);
+    // Frozen db97b030 with both bindings of the glob:
+    _ = try expectText(
+        \\{"ss_quantity":10,"profit":9.00,"n":9}
+        \\{"ss_quantity":11,"profit":9.00,"n":9}
+        \\
+    , head ++ sales ++ " join '" ++ dir ++ "*store_sales.parquet' d" ++ tail);
+    // Frozen db97b030: {"n":6}. A single table is outside the join route.
+    try expectDeclined(.from, "select count(*) as n from " ++ sales);
+}
+
+test "rebuild query: globs check layout and only require compatible types on read columns" {
+    const dir = "src/engine/rebuild/testdata/";
+    // Frozen db97b030, swapped k/amount and missing name: zpq query: schema mismatch across inputs
+    try expectDeclined(.arm_layout, "select count(*) as n from '" ++ dir ++ "probe*.parquet' a" ++
+        " join '" ++ dir ++ "build.parquet' b on a.k = b.k");
+    try expectDeclined(.arm_layout, "select count(*) as n from '" ++ dir ++ "probe.parquet' a" ++
+        " join '" ++ dir ++ "build*.parquet' b on a.k = b.k");
+    const mixed = "select count(*) as n from 'ci/fixtures/parquet/mixed_*6.parquet' a" ++
+        " join 'ci/fixtures/parquet/mixed_bigint.parquet' b on ";
+    // Frozen db97b030: zpq query: the join compares h with a key of another SQL type; a join's keys must share one
+    try expectDeclined(.arm_types, mixed ++ "a.h = b.h");
+    // Frozen db97b030 without h: {"n":16}
+    _ = try expectText("{\"n\":16}\n", mixed ++ "a.g = b.g");
+    // Frozen db97b030: zpq query: no files matched FROM table: src/engine/rebuild/testdata/nothing*.parquet
+    try expectDeclined(.from, "select count(*) as n from '" ++ dir ++ "nothing*.parquet' a" ++
+        " join '" ++ dir ++ "build.parquet' b on a.k = b.k");
+    try expectDeclined(.from, "select count(*) as n from 's3://bucket/*.parquet' a join 'build' b on a.k = b.k");
+}
+
+test "rebuild query: a glob filter sees the same widened values as the join and sum" {
+    const sql = "select sum(s.ss_net_profit) as p, count(*) as n" ++
+        " from 'src/engine/rebuild/testdata/*store_sales.parquet' s" ++
+        " join 'src/engine/rebuild/testdata/int_widens_store_sales.parquet' d on s.ss_quantity = d.ss_quantity" ++
+        " where ";
+    // Frozen db97b030 for both: {"p":6.00,"n":6}. One file stores profit as INTEGER, another stores
+    // quantity as INTEGER. The thresholds are DECIMAL and BIGINT in the settled relation.
+    _ = try expectText("{\"p\":6.00,\"n\":6}\n", sql ++ "s.ss_net_profit > 0.50");
+    _ = try expectText("{\"p\":6.00,\"n\":6}\n", sql ++ "s.ss_quantity < 2147483648");
+    // Frozen db97b030: {"p":null,"n":0}
+    _ = try expectText("{\"p\":null,\"n\":0}\n", sql ++ "s.ss_net_profit > 1.00");
+    // Frozen db97b030: {"p":3.00,"n":3}
+    _ = try expectText("{\"p\":3.00,\"n\":3}\n", sql ++ "d.ss_quantity > 10");
+}
+
+test "rebuild query: mixed int/uint and float/double globs widen for joins, filters, rows and unqualified refs" {
+    const engine_write = @import("../write.zig");
+    const consumer = @import("../../core/consumer.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const schema = @import("../../core/schema.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p0 = try std.fmt.allocPrint(a, "{s}/g0.parquet", .{tmp.path});
+    const p1 = try std.fmt.allocPrint(a, "{s}/g1.parquet", .{tmp.path});
+    const pd = try std.fmt.allocPrint(a, "{s}/dim.parquet", .{tmp.path});
+    const int32_s: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = true } };
+    const int32_u: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } };
+    const int64_s: schema.LogicalType = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } };
+    const utf8: schema.LogicalType = .{ .STRING = .{} };
+    const files = [_]struct { path: []const u8, cols: []const expr_agg.OutputCol, rows: i64 }{
+        .{ .path = p0, .rows = 2, .cols = &.{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = @constCast(&[_]i32{ 1, 2 }) } }, .parquet_type = .INT32, .nullable = false, .logical_type = int32_s },
+            .{ .name = "v", .col = .{ .i32 = .{ .values = @constCast(&[_]i32{ 10, -5 }) } }, .parquet_type = .INT32, .nullable = false, .logical_type = int32_s },
+            .{ .name = "f", .col = .{ .f32 = .{ .values = @constCast(&[_]f32{ 1.5, 2.5 }) } }, .parquet_type = .FLOAT, .nullable = false },
+        } },
+        .{ .path = p1, .rows = 2, .cols = &.{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = @constCast(&[_]i32{ @bitCast(@as(u32, 3_000_000_000)), 2 }) } }, .parquet_type = .INT32, .nullable = false, .logical_type = int32_u },
+            .{ .name = "v", .col = .{ .i32 = .{ .values = @constCast(&[_]i32{ @bitCast(@as(u32, 4_000_000_000)), 7 }) } }, .parquet_type = .INT32, .nullable = false, .logical_type = int32_u },
+            .{ .name = "f", .col = .{ .f64 = .{ .values = @constCast(&[_]f64{ 0.25, 3.5 }) } }, .parquet_type = .DOUBLE, .nullable = false },
+        } },
+        .{ .path = pd, .rows = 3, .cols = &.{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = @constCast(&[_]i64{ 1, 2, 3_000_000_000 }) } }, .parquet_type = .INT64, .nullable = false, .logical_type = int64_s },
+            .{ .name = "lbl", .col = .{ .string = .{ .values = @constCast(&[_][]const u8{ "one", "two", "big" }) } }, .parquet_type = .BYTE_ARRAY, .nullable = false, .logical_type = utf8 },
+        } },
+    };
+    for (files) |spec| {
+        const fd = try engine_write.createFile(spec.path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), spec.cols, spec.rows, .SNAPPY, .{}, .{});
+    }
+
+    const from = try std.fmt.allocPrint(a, " FROM '{s}/g*.parquet' g JOIN '{s}' d ON g.k = d.k", .{ tmp.path, pd });
+    // Verbatim frozen db97b030 CLI output at -j1, -j2 and -j16:
+    //   {"lbl":"big","sv":4000000000,"sf":0.25,"n":1}
+    //   {"lbl":"one","sv":10,"sf":1.5,"n":1}
+    //   {"lbl":"two","sv":7,"sf":3.5,"n":1}
+    _ = try expectText(
+        \\{"lbl":"big","sv":4000000000,"sf":0.25,"n":1}
+        \\{"lbl":"one","sv":10,"sf":1.5,"n":1}
+        \\{"lbl":"two","sv":7,"sf":3.5,"n":1}
+        \\
+    , try std.fmt.allocPrint(a, "SELECT d.lbl, sum(g.v) AS sv, sum(g.f) AS sf, count(*) AS n{s} WHERE g.v > 0 AND g.f >= 0.25 GROUP BY d.lbl ORDER BY d.lbl", .{from}));
+
+    // Settled FLOAT+DOUBLE becomes DOUBLE, so P6 row-returning join accepts it.
+    // Verbatim frozen db97b030 CLI output at -j1, -j2 and -j16:
+    _ = try expectText(
+        \\{"lbl":"one","k":1,"v":10,"f":1.5}
+        \\{"lbl":"two","k":2,"v":7,"f":3.5}
+        \\{"lbl":"big","k":3000000000,"v":4000000000,"f":0.25}
+        \\
+    , try std.fmt.allocPrint(a, "SELECT d.lbl, g.k, g.v, g.f{s} WHERE g.v >= 7 ORDER BY g.k", .{from}));
+
+    // Unqualified column resolution and case-wrong UnknownColumn on a glob relation (B1 fileHas fix).
+    // Verbatim frozen db97b030 CLI at -j1, -j2 and -j16: {"lbl":"big","n":1}
+    _ = try expectText(
+        "{\"lbl\":\"big\",\"n\":1}\n",
+        try std.fmt.allocPrint(a, "SELECT lbl, count(*) AS n{s} WHERE v > 2000000000 GROUP BY lbl", .{from}),
+    );
+    // Verbatim frozen db97b030 CLI: zpq query: unknown column referenced in expression
+    try expectRaised(error.UnknownColumn, try std.fmt.allocPrint(a, "SELECT count(*) AS n{s} WHERE g.V > 0", .{from}));
 }

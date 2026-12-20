@@ -2888,7 +2888,7 @@ test "rebuild query: an outer join passes on every probe row WHERE kept, once wh
     // `kf` streams three row groups; its WHERE keeps rows in the middle of each, one of them with a NULL key. Every
     // kept row has its matches in `kd` (three a key) or one row of NULLs: a key `kd` lacks, a NULL key. A row WHERE
     // dropped is not a probe row and gets no padded row. Direct rows, then counts; the frozen CLI's rows throughout.
-    _ = try expectText(
+    const stats = try expectText(
         \\{"v":4,"k":148,"g":"g3"}
         \\{"v":4,"k":148,"g":"g3"}
         \\{"v":25,"k":85,"g":"g0"}
@@ -2922,6 +2922,11 @@ test "rebuild query: an outer join passes on every probe row WHERE kept, once wh
         \\
     , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 4 OR f.v = 25" ++
         " OR f.v = 990");
+    // One signed integer key: the step is `KeyProbe`'s, at every fanout. Its WHERE keeps fifteen rows, in each row
+    // group with dropped rows before the first and after the last, and the rows that cannot match (the NULL key
+    // among them) never reach its hash probe: the hash operator probes every row it keeps.
+    try testing.expectEqual(@as(u64, 15), stats.kept);
+    try testing.expect(stats.probed < stats.kept);
     _ = try expectText("{\"n\":30,\"m\":23,\"v\":11155}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
         "sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 4 OR f.v = 25 OR f.v" ++
         " = 990");

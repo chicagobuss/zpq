@@ -745,10 +745,11 @@ const Run = struct {
             if (pairs.items.len == 0) return r.no(.join_shape);
             placed |= @as(u64, 1) << @intCast(build);
             step.* = .{ .build = build, .pairs = pairs.items };
-            // The integer probe drops a row without a match, which an outer join keeps (`probeOuter`).
-            if (pairs.items.len != 1 or rels[build].of.outer) continue;
+            if (pairs.items.len != 1) continue;
             const only = pairs.items[0];
             if (readerBinding(only.probe)) |probe| if (readerBinding(only.build)) |built| {
+                // No probe row without a match makes a pair: an INNER JOIN has none for it, and an outer join pads
+                // it from the rows that made none (`probeOuter`).
                 step.fast = .{ .probe = probe, .build = built, .selective = true };
             };
         }
@@ -835,30 +836,38 @@ const Run = struct {
         prev: ?[]const []u32,
     ) anyerror!void {
         const step = x.steps[k];
-        const op = &x.ops[k].hash;
-        const prepared = try op.begin(reached.cols, reached.num_rows, selected);
+        const probed: @FieldType(bound_key.Source, "rows") = .{ .batch = reached, .selected = selected };
         var probe_rows: ProbeRows = .{ .selected = if (selected) |s| s.iterator() else null, .len = reached.num_rows };
         // The probe row whose matches are being read, and whether one has gone on.
         var open: ?u32 = null;
         var matched = false;
         var n: usize = 0;
-        var cursor: hash_join.Cursor = .{};
-        var done = false;
-        while (!done) {
-            var pairs: hash_join.Pairs = .{ .probe = x.probe[k], .build = x.matches[k][step.build] };
-            done = try op.drain(&prepared, &cursor, &pairs);
-            const accepted = try r.onResidual(x, k, &pairs, prev);
-            for (pairs.probe[0..pairs.len], pairs.build[0..pairs.len], 0..) |row, match, i| {
-                // Pairs come in probe order: the rows before this one that had none are passed on the way.
-                while (open == null or open.? != row) {
-                    if (open != null and !matched) try r.push(x, k, prev, &n, open.?, hash_join.EMPTY);
-                    open = probe_rows.next();
-                    matched = false;
+        switch (x.ops[k]) {
+            // Either operator gives a batch's pairs in probe order, which is all the padding goes by.
+            inline else => |*op, tag| {
+                const prepared = if (tag == .hash)
+                    try op.begin(reached.cols, reached.num_rows, selected)
+                else
+                    try op.begin(.{ .producer = step.fast.?.probe.producer, .rows = probed });
+                var cursor: hash_join.Cursor = .{};
+                var done = false;
+                while (!done) {
+                    var pairs: hash_join.Pairs = .{ .probe = x.probe[k], .build = x.matches[k][step.build] };
+                    done = try op.drain(&prepared, &cursor, &pairs);
+                    const accepted = try r.onResidual(x, k, &pairs, prev);
+                    for (pairs.probe[0..pairs.len], pairs.build[0..pairs.len], 0..) |row, match, i| {
+                        // The rows before this one that had no pair are passed on the way.
+                        while (open == null or open.? != row) {
+                            if (open != null and !matched) try r.push(x, k, prev, &n, open.?, hash_join.EMPTY);
+                            open = probe_rows.next();
+                            matched = false;
+                        }
+                        if (accepted) |sel| if (!sel.isActive(i)) continue;
+                        matched = true;
+                        try r.push(x, k, prev, &n, row, match);
+                    }
                 }
-                if (accepted) |sel| if (!sel.isActive(i)) continue;
-                matched = true;
-                try r.push(x, k, prev, &n, row, match);
-            }
+            },
         }
         // The last row read, then the rows after it, which had no pair.
         while (true) {

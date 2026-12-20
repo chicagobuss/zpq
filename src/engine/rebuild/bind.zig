@@ -359,6 +359,7 @@ const Planner = struct {
         try p.normalizeFrom(@constCast(root), tables);
         try sql_join.flatten(sel.where, &p.conds, p.arena);
         try p.qualify(@constCast(root), tables);
+        try p.hoistOrs(@constCast(root), tables);
         try p.fillFiles(sel, built);
         const join_list = try p.bindJoins(tables, built);
         p.hold_types = false;
@@ -415,6 +416,22 @@ const Planner = struct {
         }
         p.outers = outers;
         p.on_len = p.conds.items.len;
+    }
+
+    /// An OR whose every branch holds the same key equality is that key, each table's own conditions ORed across
+    /// the branches, and what is left of the OR (`sql_join.hoistOrs`, PDS-H q19's shape): the key joins, the rest
+    /// filters. Only among inner joins: an outer join's rows do not depend on the WHERE, so nothing of it may
+    /// become that join's key or its table's filter.
+    fn hoistOrs(p: *Planner, root: *c.LpNode, s: sql_join.Sides) PlanError!void {
+        if (p.outers.len != 0) return;
+        const parsed: sql_join.Parsed = .{ .arena = p.lp, .root = root };
+        const hoisted = sql_join.hoistOrs(p.arena, parsed, s, p.conds.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.column),
+        } orelse return;
+        p.conds = hoisted;
+        p.inner_len = hoisted.items.len;
+        p.on_len = hoisted.items.len;
     }
 
     fn listFrom(

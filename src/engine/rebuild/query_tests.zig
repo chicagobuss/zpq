@@ -3929,3 +3929,73 @@ test "rebuild query: a UUID key joins a UUID, and with text or bytes is declined
     _ = try expectText("{\"n\":11622}\n", "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN " ++
         "'kd.parquet' d ON f.uu = d.uu");
 }
+
+test "rebuild query: an OR whose branches share a key equality joins on it and keeps the rest as a filter" {
+    // Every branch holds `f.k = d.k`, either way round: it is the join's key. A pair of rows that passes each
+    // table's own conditions, but in different branches (`f.v < 100` with `d.g = 'g2'`), satisfies no branch and is
+    // not in the answer: 404 joined rows, where the key and the two tables' conditions alone would give 810. The
+    // frozen CLI's rows, in WHERE and in ON, counted and direct, beside another join.
+    _ = try expectText(
+        \\{"g":"g1","n":208,"v":10304}
+        \\{"g":"g2","n":196,"v":185621}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f, 'kd.parquet' d WHERE (f.k = d.k AND f.v < " ++
+        "100 AND d.g = 'g1') OR (f.k = d.k AND f.v >= 900 AND d.g = 'g2') GROUP BY d.g");
+    _ = try expectText(
+        \\{"v":53,"k":1,"g":"g1"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":906,"k":2,"g":"g2"}
+        \\{"v":53,"k":1,"g":"g1"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":906,"k":2,"g":"g2"}
+        \\{"v":53,"k":1,"g":"g1"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":906,"k":2,"g":"g2"}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f, 'kd.parquet' d WHERE ((f.k = d.k AND f.v < 100 AND d.g = 'g1')" ++
+        " OR (f.k = d.k AND f.v >= 900 AND d.g = 'g2')) AND f.k < 3");
+    _ = try expectText(
+        \\{"g":"g1","n":208,"v":10304}
+        \\{"g":"g2","n":196,"v":185621}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON (f.k = d.k AND f.v <" ++
+        " 100 AND d.g = 'g1') OR (f.k = d.k AND f.v >= 900 AND d.g = 'g2') GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g4","n":228,"v":112041}
+        \\{"g":"g1","n":410,"v":120175}
+        \\{"g":"g0","n":222,"v":110145}
+        \\{"g":"g2","n":401,"v":277156}
+        \\{"g":"g3","n":223,"v":111407}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f, 'kd.parquet' d WHERE (f.k = d.k AND f.v < " ++
+        "100 AND d.g = 'g1') OR (d.k = f.k AND d.g = 'g2' AND f.v >= 900) OR (f.k = d.k AND f.p = 2 AND d.p = 1) " ++
+        "GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g1","h":"h1","n":30}
+        \\{"g":"g1","h":"h3","n":30}
+        \\{"g":"g1","h":"h2","n":35}
+        \\{"g":"g1","h":"h0","n":35}
+        \\{"g":"g2","h":"h0","n":36}
+        \\{"g":"g2","h":"h2","n":36}
+        \\{"g":"g2","h":"h1","n":31}
+        \\{"g":"g2","h":"h3","n":31}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n FROM 'kf.parquet' f, 'kd.parquet' d, 'kd2.parquet' e WHERE f.k = e.k AND " ++
+        "((f.k = d.k AND f.v < 100 AND d.g = 'g1') OR (f.k = d.k AND f.v >= 900 AND d.g = 'g2')) GROUP BY d.g, " ++
+        "e.h");
+    // A branch that is the key alone makes the OR true wherever the key holds.
+    _ = try expectText("{\"n\":10107}\n", "SELECT count(*) AS n FROM 'kf.parquet' f, 'kd.parquet' d " ++
+        "WHERE (f.k = d.k AND f.v < 100) OR f.k = d.k");
+    // A branch without the key leaves the OR what it was, a condition over two tables no key joins: a product, which
+    // is not this slice. The frozen CLI answers {"n":1625}.
+    try expectDeclined(.join_shape, "SELECT count(*) AS n FROM 'kf.parquet' f, 'kd.parquet' d WHERE (f.k = " ++
+        "d.k AND f.v < 100) OR (d.g = 'g1' AND f.v = 7)");
+    // Beside an outer join nothing is hoisted, so `kd` has no key here either. The frozen CLI answers
+    // {"n":536,"m":264}.
+    try expectDeclined(.join_shape, "SELECT count(*) AS n, count(e.k) AS m FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd2.parquet' e ON f.k = e.k, 'kd.parquet' d WHERE (f.k = d.k AND f.v < 100 AND d.g = 'g1') OR (f.k = " ++
+        "d.k AND f.v >= 900 AND d.g = 'g2')");
+}

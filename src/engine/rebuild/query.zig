@@ -978,6 +978,14 @@ const Run = struct {
             else => return err,
         };
         r.stats.parses = counts.parses;
+        const answer = try r.execPlan(a, &p, &files, false);
+        r.stats.file_opens = files.file_opens;
+        r.stats.footer_reads = files.footer_reads;
+        return answer;
+    }
+
+    fn execPlan(r: *Run, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, as_rows: bool) !folded_answer.Answer {
+        const charged = r.charged.allocator();
         // A tuple holds one row of every relation: each one but the fact is one step's build (`joinOrder`).
         if (p.joins.len == 0) return r.no(.from);
         const q: BoundQuery = .{
@@ -1002,10 +1010,8 @@ const Run = struct {
         defer r.ledger.block = block;
 
         // Everything the scan, the joins and the fold held is given back before the answer's rows are drawn.
-        try r.joinFold(a, &p, &q, &files, &f);
+        try r.joinFold(a, p, &q, files, &f);
         try files.intact();
-        r.stats.file_opens = files.file_opens;
-        r.stats.footer_reads = files.footer_reads;
 
         for (f.charges) |*charge| charge.releaseSlack();
         var scratch = std.heap.ArenaAllocator.init(charged);
@@ -1034,7 +1040,7 @@ const Run = struct {
         const res = &answer.result;
         const post = p.result_order.post;
         if (p.result_order.hidden.len > 0) res.visible_cols = scan.scan_binding.scanColumns(p.select);
-        if (post and res.output.group_rows == null) try engine_aggregate.scalarAsRows(r.gpa, res);
+        if ((post or as_rows) and res.output.group_rows == null) try engine_aggregate.scalarAsRows(r.gpa, res);
         const program: result_program.ResultProgram = .{
             .order = p.result_order,
             .visible = res.visible_cols,
@@ -1636,6 +1642,19 @@ pub fn runPlanWith(
         return err;
     };
     return .{ .keep = keep, .answer = answer, .stats = r.stats };
+}
+
+/// Execute an already bound joined plan against `files` under `ledger`.
+pub fn execBoundPlan(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudget, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, decline: *?Decline, options: Options, as_rows: bool) !folded_answer.Answer {
+    decline.* = null;
+    var r: Run = .{ .gpa = gpa, .ledger = ledger, .charged = .{ .child = gpa, .budget = ledger }, .decline = decline, .options = options };
+    return r.execPlan(a, p, files, as_rows) catch |err| {
+        if (r.charged.refused.load(.monotonic) and (err == error.RebuildDeclined or err == error.OutOfMemory)) {
+            decline.* = null;
+            return error.ExceededMemoryBudget;
+        }
+        return if (err == error.JoinBuildExceedsBudget) error.ExceededMemoryBudget else err;
+    };
 }
 
 pub const Options = struct {

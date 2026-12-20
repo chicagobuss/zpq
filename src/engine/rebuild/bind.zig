@@ -5,6 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("liteparser_c");
 const sql_parser = @import("../../core/expr/sql_parser.zig");
+const sql_cte = @import("../../core/expr/sql_cte.zig");
+const stack_guard = @import("../../core/stack_guard.zig");
 const sql_join = @import("../../core/expr/sql_join.zig");
 const sql_join_stage = @import("../../core/expr/sql_join_stage.zig");
 const sql_lower = @import("../../core/expr/sql_lower.zig");
@@ -83,27 +85,34 @@ pub const PlanError = anyerror;
 
 pub const Counts = struct { parses: usize = 0 };
 
-/// Bind `sql` to a typed plan. Footers come from `sources`. One parse. Everything lives in `arena`.
-pub fn bindPlan(
-    arena: std.mem.Allocator,
-    sql: []const u8,
-    sources: plan.Sources,
-    decline: *?Decline,
-    counts: *Counts,
-) PlanError!plan.Plan {
+pub const Parsed = struct {
+    lp: *c.arena_t,
+    root: *c.LpNode,
+    ilike_escape: []const u8,
+    pub fn deinit(self: *Parsed) void {
+        releaseParser(self.lp);
+        self.* = undefined;
+    }
+};
+
+/// Parse `sql` once into liteparser's AST for `bindPlan` and stage binding.
+pub fn parseSelect(arena: std.mem.Allocator, sql: []const u8, decline: *?Decline, counts: *Counts) PlanError!Parsed {
     const lp = c.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    defer releaseParser(lp);
-    var p: Planner = .{
-        .arena = arena,
-        .lower = .{ .arena = arena, .lp_arena = lp },
-        .decline = decline,
-        .sources = sources,
-        .lp = lp,
-    };
+    errdefer releaseParser(lp);
     counts.parses += 1;
-    const select = try sql_parser.readSelect(arena, lp, sql, .{}) orelse return p.no(.not_one_select);
-    p.lower.ilike_escape = select.markers.ilikeEscape();
-    return p.build(select.root);
+    const select = try sql_parser.readSelect(arena, lp, sql, .{}) orelse {
+        decline.* = .not_one_select;
+        return error.RebuildDeclined;
+    };
+    return .{ .lp = lp, .root = select.root, .ilike_escape = try arena.dupe(u8, select.markers.ilikeEscape()) };
+}
+
+/// Bind `sql` to a typed plan. Footers come from `sources`. One parse. Everything lives in `arena`.
+pub fn bindPlan(arena: std.mem.Allocator, sql: []const u8, sources: plan.Sources, decline: *?Decline, counts: *Counts) PlanError!plan.Plan {
+    var parsed = try parseSelect(arena, sql, decline, counts);
+    defer parsed.deinit();
+    var p: Planner = .{ .arena = arena, .lower = .{ .arena = arena, .lp_arena = parsed.lp, .ilike_escape = parsed.ilike_escape }, .decline = decline, .sources = sources, .lp = parsed.lp };
+    return p.build(parsed.root);
 }
 
 const ArmWrite = struct {
@@ -1992,6 +2001,215 @@ fn containsAgg(node: *const c.LpNode) bool {
         for (0..@intCast(node.u.function.args.count)) |i| if (Planner.nodeOf(node.u.function.args.items[i])) |a| if (containsAgg(a)) return true;
     }
     return false;
+}
+
+pub const max_stage_depth: u16 = 64;
+pub const StageSchema = struct { names: []const []const u8, types: []const plan.Type, meta: *const schema.FileMetaData };
+pub const CteEntry = struct { name: []const u8, node: *const c.LpNode, stage: ?plan.StageId = null, active: bool = false };
+pub const CteScope = struct { entries: []CteEntry, len: usize, parent: ?*const CteScope = null };
+const CteHit = struct { entry: *CteEntry, inner: CteScope };
+
+/// Every relation has exactly one backing (`arms` OR `stage`), including empty-result stages.
+pub fn assertBacking(rel: plan.Relation) void {
+    std.debug.assert((rel.arms.len != 0) != (rel.stage != null));
+}
+
+pub fn stageRelation(id: plan.Rel, qualifier: []const u8, stage_id: plan.StageId, st: StageSchema, filter: ?filter_ast.Filter) plan.Relation {
+    const rel: plan.Relation = .{ .id = id, .qualifier = qualifier, .names = st.names, .types = st.types, .arms = &.{}, .stage = .{ .id = stage_id, .filter = filter } };
+    assertBacking(rel);
+    return rel;
+}
+
+/// Lexical scope visible inside CTE `name` (earlier siblings, itself, and enclosing scopes).
+pub fn cteScopeFor(scope: ?*const CteScope, name: []const u8) ?CteScope {
+    return if (lookupCte(scope, name)) |hit| hit.inner else null;
+}
+
+fn lookupCte(scope: ?*const CteScope, name: []const u8) ?CteHit {
+    var cur = scope;
+    while (cur) |at| : (cur = at.parent) {
+        var k = at.len;
+        while (k > 0) {
+            k -= 1;
+            if (std.ascii.eqlIgnoreCase(at.entries[k].name, name))
+                return .{ .entry = &at.entries[k], .inner = .{ .entries = at.entries, .len = k + 1, .parent = at.parent } };
+        }
+    }
+    return null;
+}
+
+fn checkCycle(entry: *const CteEntry) sql_cte.Error!void {
+    if (entry.active) return sql_cte.Error.CteCircular;
+}
+
+/// Root-owned topological list of deduplicated child stage plans and shared AST/source context.
+pub const StageHub = struct {
+    arena: std.mem.Allocator,
+    lp: *c.arena_t,
+    ilike_escape: []const u8 = "",
+    sources: plan.Sources,
+    decline: *?Decline,
+    stages: std.ArrayList(*const plan.Plan) = .empty,
+    schemas: std.ArrayList(StageSchema) = .empty,
+    depth: u16 = 0,
+    guard: stack_guard.Guard,
+
+    pub fn init(arena: std.mem.Allocator, parsed: Parsed, sources: plan.Sources, decline: *?Decline) StageHub {
+        return .{ .arena = arena, .lp = parsed.lp, .ilike_escape = parsed.ilike_escape, .sources = sources, .decline = decline, .guard = .start() };
+    }
+
+    pub fn schemaOf(h: *const StageHub, id: plan.StageId) StageSchema {
+        return h.schemas.items[@backingInt(id)];
+    }
+
+    fn no(h: *StageHub, why: Decline) error{RebuildDeclined} {
+        h.decline.* = why;
+        return error.RebuildDeclined;
+    }
+
+    /// Push a `WITH` clause onto `parent`, matching shipping duplicate/recursive checks and lexical visibility.
+    pub fn pushWith(h: *StageHub, with_node: ?*const c.LpNode, parent: ?*const CteScope) PlanError!?*const CteScope {
+        const with = with_node orelse return parent;
+        if (with.kind != c.LP_WITH or with.u.with.recursive != 0) return h.no(.cte);
+        const list = &with.u.with.ctes;
+        const count: usize = @intCast(list.count);
+        const entries = try h.arena.alloc(CteEntry, count);
+        for (0..count) |i| {
+            const cte = list.items[i] orelse return h.no(.cte);
+            if (cte.*.kind != c.LP_CTE or cte.*.u.cte.columns.count != 0) return h.no(.cte);
+            const raw_name = cte.*.u.cte.name orelse return h.no(.cte);
+            const body = cte.*.u.cte.select orelse return h.no(.cte);
+            const name = try sql_parser.aliasText(h.arena, std.mem.span(raw_name));
+            for (entries[0..i]) |prev| if (std.ascii.eqlIgnoreCase(prev.name, name)) return h.no(.cte);
+            entries[i] = .{ .name = name, .node = body };
+        }
+        const scope = try h.arena.create(CteScope);
+        scope.* = .{ .entries = entries, .len = count, .parent = parent };
+        return scope;
+    }
+
+    /// Resolve `name` in `scope`, deduplicating each scoped CTE definition into `h.stages`.
+    pub fn resolveCte(h: *StageHub, scope: ?*const CteScope, name: []const u8) PlanError!?plan.StageId {
+        const hit = lookupCte(scope, try sql_parser.aliasText(h.arena, name)) orelse return null;
+        if (hit.entry.stage) |id| return id;
+        try checkCycle(hit.entry);
+        hit.entry.active = true;
+        defer hit.entry.active = false;
+        const id = try h.bindStageNode(&hit.inner, hit.entry.node);
+        hit.entry.stage = id;
+        return id;
+    }
+
+    fn checkScope(h: *StageHub, scope: ?*const CteScope, node: *const c.LpNode) PlanError!void {
+        if (h.depth >= max_stage_depth or !h.guard.ok()) return h.no(.cte);
+        h.depth += 1;
+        defer h.depth -= 1;
+        switch (node.kind) {
+            c.LP_COMPOUND_SELECT => {
+                if (node.u.compound.left) |l| try h.checkScope(scope, l);
+                if (node.u.compound.right) |r| try h.checkScope(scope, r);
+            },
+            c.LP_STMT_SELECT => {
+                const inner = try h.pushWith(node.u.select.with, scope);
+                if (node.u.select.from) |from| try h.checkScope(inner, from);
+            },
+            c.LP_JOIN_CLAUSE => {
+                if (node.u.join.left) |l| try h.checkScope(scope, l);
+                if (node.u.join.right) |r| try h.checkScope(scope, r);
+            },
+            c.LP_FROM_SUBQUERY => try h.checkScope(scope, node.u.from_subquery.select orelse return h.no(.from)),
+            c.LP_FROM_TABLE => {
+                const t = &node.u.from_table;
+                if (t.single_quoted != 0) return;
+                if (t.name == null or t.schema != null or t.func_args.count != 0) return h.no(.relation);
+                const hit = lookupCte(scope, try sql_parser.aliasText(h.arena, std.mem.span(t.name))) orelse return h.no(.relation);
+                try checkCycle(hit.entry);
+                if (hit.entry.stage != null) return;
+                hit.entry.active = true;
+                defer hit.entry.active = false;
+                try h.checkScope(&hit.inner, hit.entry.node);
+            },
+            else => return h.no(.cte),
+        }
+    }
+
+    /// Bind a joined child SELECT AST node into `h.stages` without reparsing SQL.
+    /// Single-relation children decline `.from` through `Planner.build`/`walkFrom` in phase 1.
+    pub fn bindStageNode(h: *StageHub, scope: ?*const CteScope, node: *const c.LpNode) PlanError!plan.StageId {
+        if (h.depth >= max_stage_depth or !h.guard.ok()) return h.no(.cte);
+        h.depth += 1;
+        defer h.depth -= 1;
+        try h.checkScope(scope, node);
+        if (node.kind != c.LP_STMT_SELECT) return h.no(.cte);
+        const cloned: *c.LpNode = c.lp_node_clone(h.lp, @constCast(node)) orelse return error.OutOfMemory;
+        var p: Planner = .{ .arena = h.arena, .lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape }, .decline = h.decline, .sources = h.sources, .lp = h.lp };
+        const child = try p.build(cloned);
+        std.debug.assert(child.stages.len == 0);
+        for (child.relations) |rel| assertBacking(rel);
+        const st_schema = try stageSchemaOf(&p, &child);
+        const idx = std.math.cast(u16, h.stages.items.len) orelse return h.no(.cte);
+        const stored = try h.arena.create(plan.Plan);
+        stored.* = child;
+        try h.stages.append(h.arena, stored);
+        try h.schemas.append(h.arena, st_schema);
+        return @fromBackingInt(idx);
+    }
+
+    /// Bind a single-relation WHERE predicate against a stage binding's output schema.
+    pub fn bindStageFilter(h: *StageHub, qualifier: []const u8, st: StageSchema, where_node: ?*const c.LpNode) PlanError!?filter_ast.Filter {
+        const w = where_node orelse return null;
+        const cloned: *c.LpNode = c.lp_node_clone(h.lp, @constCast(w)) orelse return error.OutOfMemory;
+        try sql_parser.pushNotsDown(cloned, h.lp);
+        var conds: std.ArrayList(*c.LpNode) = .empty;
+        try sql_join.flatten(cloned, &conds, h.arena);
+        var lower: sql_lower.Lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape };
+        var out: ?filter_ast.Filter = null;
+        for (conds.items) |n| {
+            const refs = sql_join.columnRefs(n, h.arena) catch return error.OutOfMemory;
+            if (refs.len == 0) return h.no(.where_scope);
+            for (refs) |ref| {
+                if (ref.u.column_ref.schema != null or ref.u.column_ref.column == null) return h.no(.column);
+                if (ref.u.column_ref.table) |raw_t| {
+                    if (!std.ascii.eqlIgnoreCase(try sql_parser.aliasText(h.arena, std.mem.span(raw_t)), qualifier)) return h.no(.where_scope);
+                    ref.u.column_ref.table = null;
+                }
+            }
+            const pred = lower.predicate(n, 0) catch |err| return if (err == error.OutOfMemory) err else h.no(.predicate);
+            const bound = filter_parser.bindSyntax(h.arena, pred, st.meta, null) catch |err|
+                return if (err == error.OutOfMemory or err == error.UnknownColumn) err else h.no(.predicate);
+            out = if (out) |have| try filter_ast.join(h.arena, true, &.{ have, bound }) else bound;
+        }
+        return out;
+    }
+};
+
+fn stageSchemaOf(p: *Planner, child: *const plan.Plan) PlanError!StageSchema {
+    const n = child.select.len;
+    for (child.select) |sc| if (sc.alias == null and sc.role != .key) return p.no(.select_item);
+    const raw_types = try scan.scan_binding.groupColTypes(p.arena, child.aggregate.outputs orelse return p.no(.select_item), child.keys, child.aggregate.calls, child.agg_sources, child.row);
+    const post_plan = result_program.PostPlan.init(p.arena, child.select, child.result_order, raw_types, child.aggregate.calls, child.agg_sources) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TypeMismatch, error.HavingTypeMismatch => return p.no(.column_type),
+        error.DecimalScaleTooLarge, error.AvgDecimalScaleTooLarge => return p.no(.decimal_width),
+        else => return p.no(.select_item),
+    };
+    const names = try p.arena.alloc([]const u8, n);
+    const types = try p.arena.alloc(plan.Type, n);
+    const elems = try p.arena.alloc(schema.SchemaElement, n);
+    for (child.select, post_plan.types[0..n], names, types, elems) |sc, ct, *name, *ty, *elem| {
+        name.* = sc.alias orelse sc.expr;
+        ty.* = switch (ct.lane) {
+            .i64 => if (ct.source) |src| try typeOfElem(p, src) else .{ .int = .i64 },
+            .f64 => if (ct.source) |src| try typeOfElem(p, src) else .double,
+            .string => if (ct.source) |src| try typeOfElem(p, src) else .text,
+            .dec => .{ .decimal = ct.dec orelse return p.no(.column_type) },
+            .avg, .avg_dec => return p.no(.column_type),
+        };
+        elem.* = plan.elemOf(name.*, ty.*);
+    }
+    const meta = try p.arena.create(schema.FileMetaData);
+    meta.* = try mem_stage.metaOf(p.arena, elems, 0);
+    return .{ .names = names, .types = types, .meta = meta };
 }
 
 fn releaseParser(lp: *c.arena_t) void {

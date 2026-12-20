@@ -1179,3 +1179,34 @@ test "rebuild bind: row-returning joins bridge ORDER BY and pick repeat vs direc
     try expectPlanDecline(.clause, "SELECT count(*) AS n FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k LIMIT 1 OFFSET 0");
     try expectPlanDecline(.clause, "SELECT count(*) AS n FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k LIMIT 1 OFFSET 1");
 }
+
+test "rebuild bind: rewritePred short-circuits constant AND to false and OR to true per arm" {
+    const tmany = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const tonce = "'src/engine/rebuild/testdata/types_once.parquet'";
+    const prefix = "WITH u AS (SELECT k, 1 AS tag, id FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag, id FROM " ++ tonce ++
+        ") SELECT u.tag, count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE ";
+    const suffix = " GROUP BY u.tag ORDER BY u.tag";
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+
+    const p_and = try bindFamily(arena.allocator(), prefix ++ "(u.tag = 2 AND u.id < 5) OR u.id = 10" ++ suffix, &files, &counts);
+    try testing.expect(!p_and.relations[0].arms[0].empty);
+    try testing.expect(p_and.relations[0].arms[0].filter != null);
+    try testing.expect(!p_and.relations[0].arms[1].empty);
+    try testing.expect(p_and.relations[0].arms[1].filter != null);
+
+    const p_and_empty = try bindFamily(arena.allocator(), prefix ++ "(u.tag = 2 AND u.id < 5) OR (u.tag = 3 AND u.id > 10)" ++ suffix, &files, &counts);
+    try testing.expect(p_and_empty.relations[0].arms[0].empty);
+    try testing.expect(!p_and_empty.relations[0].arms[1].empty);
+    try testing.expect(p_and_empty.relations[0].arms[1].filter != null);
+
+    const p_or = try bindFamily(arena.allocator(), prefix ++ "u.tag = 1 OR u.id < 5" ++ suffix, &files, &counts);
+    try testing.expect(!p_or.relations[0].arms[0].empty);
+    try testing.expect(p_or.relations[0].arms[0].filter == null);
+    try testing.expect(!p_or.relations[0].arms[1].empty);
+    try testing.expect(p_or.relations[0].arms[1].filter != null);
+}

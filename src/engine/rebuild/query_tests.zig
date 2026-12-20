@@ -2346,3 +2346,37 @@ test "rebuild query: row-returning joins cover DOUBLE, FLOAT decline, all scalar
     );
     try testing.expectEqual(@as(?Decline, null), why);
 }
+
+test "rebuild query: constant arm tags short-circuit nested AND to false and OR to true" {
+    // Frozen db97b030 CLI outputs recorded in 070-rb-where/fold-cli-expectations.txt.
+    const tmany = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const tonce = "'src/engine/rebuild/testdata/types_once.parquet'";
+    const prefix = "WITH u AS (SELECT k, 1 AS tag, id FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag, id FROM " ++ tonce ++
+        ") SELECT u.tag, count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE ";
+    const suffix = " GROUP BY u.tag ORDER BY u.tag";
+
+    // Frozen CLI:
+    //   {"tag":1,"n":1}
+    //   {"tag":2,"n":6}
+    _ = try expectText(
+        \\{"tag":1,"n":1}
+        \\{"tag":2,"n":6}
+        \\
+    , prefix ++ "(u.tag = 2 AND u.id < 5) OR u.id = 10" ++ suffix);
+
+    // Frozen CLI:
+    //   {"tag":2,"n":5}
+    _ = try expectText(
+        \\{"tag":2,"n":5}
+        \\
+    , prefix ++ "(u.tag = 2 AND u.id < 5) OR (u.tag = 3 AND u.id > 10)" ++ suffix);
+
+    // Frozen CLI:
+    //   {"tag":1,"n":60}
+    //   {"tag":2,"n":5}
+    _ = try expectText(
+        \\{"tag":1,"n":60}
+        \\{"tag":2,"n":5}
+        \\
+    , prefix ++ "u.tag = 1 OR u.id < 5" ++ suffix);
+}

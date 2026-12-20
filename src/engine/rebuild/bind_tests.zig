@@ -11,6 +11,7 @@ const filter_ast = @import("../../core/filter/ast.zig");
 const bound_key = @import("../../core/join/bound_key.zig");
 const scan = @import("../../core/scan.zig");
 const result_program = @import("../../core/result_program.zig");
+const sql_parser = @import("../../core/expr/sql_parser.zig");
 const testing = std.testing;
 
 const testdata = "src/engine/rebuild/testdata";
@@ -822,4 +823,81 @@ test "rebuild bind: returns_netted WHERE stays on date_dim" {
     try testing.expect(p.relations[1].arms[0].filter != null);
     try testing.expect(p.relations[0].arms[0].filter == null);
     try testing.expect(p.relations[2].arms[0].filter == null);
+}
+
+var distinct_diag_seen = false;
+fn captureDistinctDiagnostic(_: []const u8) void {
+    distinct_diag_seen = true;
+}
+
+test "rebuild bind: SELECT DISTINCT binds as zero-agg GROUP BY and deduplicates structurally" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    const p = try bindFamily(
+        arena.allocator(),
+        "SELECT DISTINCT dd.d_year, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY dd.d_year, dd.d_qoy LIMIT 3 OFFSET 2",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(@as(usize, 0), p.aggregate.calls.len);
+    try testing.expectEqual(@as(usize, 2), p.keys.len);
+    try testing.expectEqual(@as(?u64, 3), p.result_order.limit);
+    try testing.expectEqual(@as(u64, 2), p.result_order.offset);
+    try testing.expect(p.order_total);
+
+    inline for (.{
+        "SELECT DISTINCT dd.d_qoy AS a, DD.d_qoy AS b FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY a",
+        "SELECT DISTINCT dd.d_qoy AS a, \"dd\".\"d_qoy\" AS b FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY a",
+        "SELECT DISTINCT d_moy, dd.d_moy AS m2 FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON ss_sold_date_sk = d_date_sk WHERE d_year = 2000 AND d_moy < 4 ORDER BY d_moy",
+    }) |sql| {
+        const dup = try bindFamily(arena.allocator(), sql, &files, &counts);
+        try testing.expectEqual(@as(usize, 0), dup.aggregate.calls.len);
+        try testing.expectEqual(@as(usize, 1), dup.keys.len);
+        try testing.expectEqual(@as(usize, 2), dup.select.len);
+        const outs = dup.aggregate.outputs.?;
+        try testing.expectEqual(@as(usize, 2), outs.len);
+        try testing.expectEqualDeep(scan.scan_types.ColSource{ .key = 0 }, outs[0].source);
+        try testing.expectEqualDeep(scan.scan_types.ColSource{ .key = 0 }, outs[1].source);
+        try testing.expect(dup.order_total);
+    }
+
+    const grouped = try bindFamily(
+        arena.allocator(),
+        "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 3 OFFSET 2",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(@as(?u64, 3), grouped.result_order.limit);
+    try testing.expectEqual(@as(u64, 2), grouped.result_order.offset);
+}
+
+test "rebuild bind: refused DISTINCT shapes and scalar aggregate OFFSET decline without diagnostics" {
+    distinct_diag_seen = false;
+    const saved = sql_parser.diagnostic_fn;
+    sql_parser.diagnostic_fn = captureDistinctDiagnostic;
+    defer sql_parser.diagnostic_fn = saved;
+
+    const from = " FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    try expectPlanDecline(.clause, "SELECT DISTINCT *" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT dd.*" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "GROUP BY dd.d_moy");
+    try expectPlanDecline(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "HAVING count(*) > 0");
+    try expectPlanDecline(.clause, "SELECT DISTINCT count(*) AS n" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT sum(s.ss_net_paid) + 1 AS x" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT row_number() OVER () AS rn" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT EXISTS (SELECT 1 FROM 'store.parquet') AS e" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT dd.d_moy IN (SELECT s_store_sk FROM 'store.parquet') AS b" ++ from);
+    try expectPlanDecline(.clause, "SELECT DISTINCT (SELECT max(d_year) FROM 'date_dim.parquet') AS m" ++ from);
+    try expectPlanDecline(.not_one_select, "SELECT DISTINCT ON (dd.d_moy) dd.d_moy" ++ from);
+    try expectPlanDecline(.select_item, "SELECT DISTINCT dd.d_qoy, dd.d_qoy" ++ from ++ "WHERE dd.d_year = 2000 ORDER BY dd.d_qoy");
+    try expectPlanDecline(.group_by, "SELECT DISTINCT dd.d_moy" ++ from ++ "ORDER BY dd.d_year");
+    try expectPlanDecline(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "ORDER BY dd.d_moy LIMIT 1 OFFSET -1");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "LIMIT 1 OFFSET 1");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "LIMIT 1 OFFSET 0");
+    try expectPlanDecline(.select_item, "SELECT DISTINCT dd.d_moy + 1 AS m" ++ from ++ "ORDER BY m");
+    try expectPlanDecline(.select_item, "SELECT DISTINCT 1 AS one" ++ from);
+    try testing.expect(!distinct_diag_seen);
 }

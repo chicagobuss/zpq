@@ -322,19 +322,16 @@ fn analyzeFrom(root: *const c.LpNode, guard: stack_guard.Guard) error{QueryTooDe
     };
 }
 
-/// `SELECT DISTINCT a, b` is `SELECT a, b ... GROUP BY a, b` with no aggregate: the groups are the distinct rows, and
-/// NULLs fall in one group as DISTINCT puts them. With an aggregate, a star, a GROUP BY or a HAVING the rewrite would
-/// be another query, so those stay refused by name.
-fn distinctAsGroupBy(root: *c.LpNode, lp_arena: *c.arena_t) !void {
-    const sel = &root.*.u.select;
+/// Whether a `SELECT DISTINCT` statement may be rewritten as `GROUP BY` over its select items: refuses GROUP BY or
+/// HAVING, `*`, and aggregates, windows or subqueries. Shipping `distinctAsGroupBy` and the rebuild both call this.
+pub fn checkDistinct(sel: anytype) error{ SqlParseError, QueryTooDeep, DistinctNotSupported }!void {
     if (sel.distinct == 0) return;
     if (sel.group_by.count != 0 or sel.having != null) {
         diagnosticPrint("sql: DISTINCT with GROUP BY or HAVING is not supported yet\n", .{});
         return error.DistinctNotSupported;
     }
-    var i: usize = 0;
-    while (i < @as(usize, @intCast(sel.result_columns.count))) : (i += 1) {
-        const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
+    for (0..@intCast(sel.result_columns.count)) |i| {
+        const expr = selectExpr(sel, i) orelse return error.SqlParseError;
         if (expr.kind == c.LP_EXPR_STAR) {
             diagnosticPrint("sql: SELECT DISTINCT * is not supported yet (name the columns)\n", .{});
             return error.DistinctNotSupported;
@@ -344,6 +341,18 @@ fn distinctAsGroupBy(root: *c.LpNode, lp_arena: *c.arena_t) !void {
             diagnosticPrint("sql: DISTINCT over an aggregate, window or subquery is not supported yet\n", .{});
             return error.DistinctNotSupported;
         }
+    }
+}
+
+/// `SELECT DISTINCT a, b` is `SELECT a, b ... GROUP BY a, b` with no aggregate: the groups are the distinct rows, and
+/// NULLs fall in one group as DISTINCT puts them. With an aggregate, a star, a GROUP BY or a HAVING the rewrite would
+/// be another query, so those stay refused by name.
+fn distinctAsGroupBy(root: *c.LpNode, lp_arena: *c.arena_t) !void {
+    const sel = &root.*.u.select;
+    if (sel.distinct == 0) return;
+    try checkDistinct(sel.*);
+    for (0..@intCast(sel.result_columns.count)) |i| {
+        const expr = selectExpr(sel.*, i) orelse return error.SqlParseError;
         try pushGroupTerm(sel, lp_arena, expr);
     }
     sel.distinct = 0;

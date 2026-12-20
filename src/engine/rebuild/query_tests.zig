@@ -1435,3 +1435,299 @@ test "rebuild query: which equalities between two tables are join keys is shippi
     try expectDeclined(.join_condition, three ++ "d_moy + 1 = s_store_sk");
     try expectDeclined(.join_condition, three ++ "s_store_id = d_moy");
 }
+
+// Expectations below come verbatim from frozen db97b030 CLI runs recorded in
+// ~/code/zpq-out/070-rb-distinct/cli-expectations.txt.
+test "rebuild query: SELECT DISTINCT over one and several columns matches the frozen CLI across workers" {
+    // distinct_single_ordered
+    _ = try expectText(
+        \\{"d_moy":1}
+        \\{"d_moy":2}
+        \\{"d_moy":3}
+        \\{"d_moy":4}
+        \\{"d_moy":5}
+        \\{"d_moy":6}
+        \\{"d_moy":7}
+        \\{"d_moy":8}
+        \\{"d_moy":9}
+        \\{"d_moy":10}
+        \\{"d_moy":11}
+        \\{"d_moy":12}
+        \\
+    , "SELECT DISTINCT dd.d_moy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_moy");
+    // distinct_single_unordered_nulls
+    _ = try expectText(
+        \\{"s_store_id":null}
+        \\{"s_store_id":"store-D"}
+        \\{"s_store_id":"store-C"}
+        \\{"s_store_id":"store-G"}
+        \\{"s_store_id":"store-B"}
+        \\{"s_store_id":"store-F"}
+        \\{"s_store_id":"store-A"}
+        \\
+    , "SELECT DISTINCT st.s_store_id FROM 'store_sales.parquet' s JOIN 'store.parquet' st " ++
+        "ON s.ss_store_sk = st.s_store_sk");
+    // distinct_multi_col
+    _ = try expectText(
+        \\{"d_year":1999,"d_qoy":1}
+        \\{"d_year":1999,"d_qoy":2}
+        \\{"d_year":1999,"d_qoy":3}
+        \\{"d_year":1999,"d_qoy":4}
+        \\{"d_year":2000,"d_qoy":1}
+        \\{"d_year":2000,"d_qoy":2}
+        \\{"d_year":2000,"d_qoy":3}
+        \\{"d_year":2000,"d_qoy":4}
+        \\{"d_year":2001,"d_qoy":1}
+        \\{"d_year":2001,"d_qoy":2}
+        \\{"d_year":2001,"d_qoy":3}
+        \\{"d_year":2001,"d_qoy":4}
+        \\{"d_year":2002,"d_qoy":1}
+        \\
+    , "SELECT DISTINCT dd.d_year, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY dd.d_year, dd.d_qoy");
+    // distinct_multi_table_nulls
+    _ = try expectText(
+        \\{"s_store_id":null,"d_qoy":3}
+        \\{"s_store_id":null,"d_qoy":4}
+        \\{"s_store_id":"store-A","d_qoy":1}
+        \\{"s_store_id":"store-A","d_qoy":2}
+        \\{"s_store_id":"store-A","d_qoy":3}
+        \\
+    , "SELECT DISTINCT st.s_store_id, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk JOIN 'store.parquet' st ON s.ss_store_sk = st.s_store_sk " ++
+        "WHERE dd.d_year = 2000 ORDER BY st.s_store_id NULLS FIRST, dd.d_qoy LIMIT 5 OFFSET 2");
+    // distinct_cte_const
+    _ = try expectText(
+        \\{"ch":"store","d_qoy":3}
+        \\{"ch":"store","d_qoy":4}
+        \\{"ch":"web","d_qoy":1}
+        \\{"ch":"web","d_qoy":2}
+        \\
+    , "WITH s AS (SELECT 'store' AS ch, ss_sold_date_sk AS d, CAST(ss_ext_sales_price AS DECIMAL(12,4)) AS v " ++
+        "FROM 'store_sales.parquet' WHERE ss_quantity > 90 UNION ALL SELECT 'web', ws_sold_date_sk, " ++
+        "CAST(ws_ext_sales_price AS DECIMAL(12,4)) FROM 'web_sales.parquet' WHERE ws_quantity > 90) " ++
+        "SELECT DISTINCT s.ch, dd.d_qoy FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk " ++
+        "WHERE dd.d_year = 2000 ORDER BY s.ch, dd.d_qoy LIMIT 4 OFFSET 2");
+    // distinct_empty
+    _ = try expectText("", "SELECT DISTINCT dd.d_moy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 1776 ORDER BY dd.d_moy");
+}
+
+test "rebuild query: SELECT DISTINCT ORDER BY, aliases, duplicates, and LIMIT OFFSET match the frozen CLI" {
+    // distinct_order_bare_alias
+    _ = try expectText(
+        \\{"sid":"store-B"}
+        \\{"sid":"store-C"}
+        \\{"sid":"store-D"}
+        \\
+    , "SELECT DISTINCT st.s_store_id AS sid FROM 'store_sales.parquet' s JOIN 'store.parquet' st " ++
+        "ON s.ss_store_sk = st.s_store_sk ORDER BY sid LIMIT 3 OFFSET 1");
+    // distinct_order_pos
+    _ = try expectText(
+        \\{"d_year":1999,"d_qoy":3}
+        \\{"d_year":1999,"d_qoy":4}
+        \\{"d_year":2000,"d_qoy":1}
+        \\
+    , "SELECT DISTINCT dd.d_year, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY 1, 2 LIMIT 3 OFFSET 2");
+    // distinct_order_desc_nulls_first
+    _ = try expectText(
+        \\{"s_store_id":"store-G"}
+        \\{"s_store_id":"store-F"}
+        \\{"s_store_id":"store-D"}
+        \\
+    , "SELECT DISTINCT st.s_store_id FROM 'store_sales.parquet' s JOIN 'store.parquet' st " ++
+        "ON s.ss_store_sk = st.s_store_sk ORDER BY 1 DESC NULLS FIRST LIMIT 3 OFFSET 1");
+    // distinct_alias_shadow_bare
+    _ = try expectText(
+        \\{"bucket":0}
+        \\{"bucket":1}
+        \\{"bucket":2}
+        \\{"bucket":4}
+        \\
+    , "SELECT DISTINCT b.idx AS bucket FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY bucket");
+    // distinct_alias_both_tables
+    _ = try expectText(
+        \\{"idx":20}
+        \\{"idx":30}
+        \\{"idx":null}
+        \\
+    , "SELECT DISTINCT b.bucket AS idx FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY idx");
+    // distinct_exact_offset_last
+    _ = try expectText("{\"d_qoy\":4}\n",
+        "SELECT DISTINCT dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+            "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy LIMIT 2 OFFSET 3");
+    // distinct_exact_offset_end, distinct_offset_past_end, distinct_limit_0_offset_5
+    _ = try expectText("", "SELECT DISTINCT dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy LIMIT 2 OFFSET 4");
+    _ = try expectText("", "SELECT DISTINCT dd.d_year, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY dd.d_year, dd.d_qoy LIMIT 3 OFFSET 99");
+    _ = try expectText("", "SELECT DISTINCT dd.d_moy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY dd.d_moy LIMIT 0 OFFSET 5");
+    // distinct_dup_aliased_mixed_case, distinct_dup_aliased_quoted
+    const dup_want =
+        \\{"a":1,"b":1}
+        \\{"a":2,"b":2}
+        \\{"a":3,"b":3}
+        \\{"a":4,"b":4}
+        \\
+    ;
+    _ = try expectText(dup_want, "SELECT DISTINCT dd.d_qoy AS a, DD.d_qoy AS b FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY a");
+    _ = try expectText(dup_want, "SELECT DISTINCT dd.d_qoy AS a, \"dd\".\"d_qoy\" AS b FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY a");
+    // distinct_dup_one_aliased
+    _ = try expectText(
+        \\{"d_qoy":1,"q2":1}
+        \\{"d_qoy":2,"q2":2}
+        \\{"d_qoy":3,"q2":3}
+        \\{"d_qoy":4,"q2":4}
+        \\
+    , "SELECT DISTINCT dd.d_qoy, dd.d_qoy AS q2 FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy");
+}
+
+test "rebuild query: grouped OFFSET matches the frozen CLI across workers" {
+    // grouped_offset
+    _ = try expectText(
+        \\{"d_moy":3,"n":124}
+        \\{"d_moy":4,"n":125}
+        \\{"d_moy":5,"n":119}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 3 OFFSET 2");
+    // grouped_offset_0
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":2,"n":125}
+        \\{"d_moy":3,"n":124}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 3 OFFSET 0");
+    // grouped_offset_past_end
+    _ = try expectText("", "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 3 OFFSET 99");
+    // grouped_having_offset
+    _ = try expectText(
+        \\{"d_moy":3,"n":124}
+        \\{"d_moy":4,"n":125}
+        \\{"d_moy":5,"n":119}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy " ++
+        "HAVING count(*) > 100 ORDER BY dd.d_moy LIMIT 3 OFFSET 2");
+    // grouped_post_agg_offset
+    _ = try expectText(
+        \\{"d_moy":3,"mean":250.6966935483871}
+        \\{"d_moy":4,"mean":228.51256}
+        \\{"d_moy":5,"mean":267.06579831932777}
+        \\
+    , "SELECT dd.d_moy, sum(s.ss_net_paid) / count(*) AS mean FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 GROUP BY dd.d_moy ORDER BY dd.d_moy LIMIT 3 OFFSET 2");
+    // grouped_unordered_offset
+    _ = try expectText(
+        \\{"s_store_id":"store-D","n":550}
+        \\{"s_store_id":"store-C","n":550}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n FROM 'store_sales.parquet' s JOIN 'store.parquet' st " ++
+        "ON s.ss_store_sk = st.s_store_sk GROUP BY st.s_store_id LIMIT 2 OFFSET 1");
+}
+
+test "rebuild query: refused DISTINCT shapes and scalar aggregate OFFSET decline by name" {
+    const from = " FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    // frozen CLI: DistinctNotSupported
+    try expectDeclined(.clause, "SELECT DISTINCT *" ++ from);
+    try expectDeclined(.clause, "SELECT DISTINCT dd.*" ++ from);
+    try expectDeclined(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "GROUP BY dd.d_moy");
+    try expectDeclined(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "HAVING count(*) > 0");
+    try expectDeclined(.clause, "SELECT DISTINCT count(*) AS n" ++ from);
+    try expectDeclined(.clause, "SELECT DISTINCT sum(s.ss_net_paid) + 1 AS x" ++ from);
+    try expectDeclined(.clause, "SELECT DISTINCT EXISTS (SELECT 1 FROM 'store.parquet') AS e" ++ from);
+    try expectDeclined(.clause, "SELECT DISTINCT dd.d_moy IN (SELECT s_store_sk FROM 'store.parquet') AS b" ++ from);
+    try expectDeclined(.not_one_select, "SELECT DISTINCT ON (dd.d_moy) dd.d_moy" ++ from);
+    // frozen CLI: WindowNotSupported
+    try expectDeclined(.clause, "SELECT DISTINCT row_number() OVER () AS rn" ++ from);
+    // frozen CLI answers uncorrelated scalar subqueries; rebuild declines by name.
+    try expectDeclined(.clause, "SELECT DISTINCT (SELECT max(d_year) FROM 'date_dim.parquet') AS m" ++ from);
+    // frozen CLI: DuplicateOutputColumn
+    try expectDeclined(.select_item, "SELECT DISTINCT dd.d_qoy, dd.d_qoy" ++ from ++ "WHERE dd.d_year = 2000 ORDER BY dd.d_qoy");
+    // frozen CLI: ColumnMustBeGrouped
+    try expectDeclined(.group_by, "SELECT DISTINCT dd.d_moy" ++ from ++ "ORDER BY dd.d_year");
+    // distinct_alias_shadow_qual — frozen CLI: ColumnMustBeGrouped
+    try expectDeclined(.group_by, "SELECT DISTINCT b.idx AS bucket FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY b.bucket");
+    // distinct_order_ambig_bare — frozen CLI: a column name is in both tables of the join; qualify it
+    var why: ?Decline = null;
+    try testing.expectError(error.AmbiguousJoinColumn, planText("SELECT DISTINCT s.k, b.bucket FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY k", 64 << 20, null, &why));
+    try testing.expectEqual(@as(?Decline, null), why);
+    // frozen CLI: LimitNotSupported
+    try expectDeclined(.clause, "SELECT DISTINCT dd.d_moy" ++ from ++ "ORDER BY dd.d_moy LIMIT 1 OFFSET -1");
+    // Scalar aggregate OFFSET stays declined (frozen CLI returns empty / {"n":4525}).
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ from ++ "LIMIT 1 OFFSET 1");
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ from ++ "LIMIT 1 OFFSET 0");
+}
+
+test "rebuild query: DISTINCT with ORDER BY LIMIT OFFSET respects the memory ledger" {
+    const sql = "SELECT DISTINCT dd.d_year, dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk ORDER BY dd.d_year, dd.d_qoy LIMIT 3 OFFSET 2";
+    const want =
+        \\{"d_year":1999,"d_qoy":3}
+        \\{"d_year":1999,"d_qoy":4}
+        \\{"d_year":2000,"d_qoy":1}
+        \\
+    ;
+    var why: ?Decline = null;
+    for ([_]usize{ 1, 16 }) |threads| {
+        var answered: usize = 0;
+        var refused: usize = 0;
+        const step: usize = if (threads == 1) sweep_step else 4 * sweep_step;
+        for (0..402) |i| {
+            if (planTextWith(sql, i * step, null, &why, .{ .threads = threads })) |text| {
+                defer testing.allocator.free(text);
+                try testing.expectEqualStrings(want, text);
+                answered += 1;
+            } else |err| {
+                errdefer std.debug.print("threads {d} limit {d}: {s}, {any}\n", .{ threads, i * step, @errorName(err), why });
+                try testing.expectEqual(error.ExceededMemoryBudget, err);
+                refused += 1;
+            }
+            try testing.expectEqual(@as(?Decline, null), why);
+        }
+        errdefer std.debug.print("threads {d} answered {d} refused {d}\n", .{ threads, answered, refused });
+        try testing.expect(answered > 2 and refused > 2);
+    }
+}
+
+test "rebuild query: unqualified DISTINCT, comma-join OFFSET, and DATE DISTINCT match the frozen CLI" {
+    // distinct_unqualified_b1
+    _ = try expectText(
+        \\{"bucket":20}
+        \\{"bucket":30}
+        \\{"bucket":null}
+        \\
+    , "SELECT DISTINCT bucket FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY bucket");
+    // distinct_unqual_qual_dedup_b1
+    _ = try expectText(
+        \\{"d_moy":1,"m2":1}
+        \\{"d_moy":2,"m2":2}
+        \\{"d_moy":3,"m2":3}
+        \\
+    , "SELECT DISTINCT d_moy, dd.d_moy AS m2 FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON ss_sold_date_sk = d_date_sk WHERE d_year = 2000 AND d_moy < 4 ORDER BY d_moy");
+    // comma_join_grouped_offset_b1
+    _ = try expectText(
+        \\{"d_moy":3,"n":124}
+        \\{"d_moy":4,"n":125}
+        \\{"d_moy":5,"n":119}
+        \\
+    , "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, 'date_dim.parquet' dd " ++
+        "WHERE ss_sold_date_sk = d_date_sk AND d_year = 2000 GROUP BY d_moy ORDER BY d_moy LIMIT 3 OFFSET 2");
+    // distinct_date_comma_offset_d2_b1
+    _ = try expectText(
+        \\{"o_orderdate":8045}
+        \\{"o_orderdate":8050}
+        \\{"o_orderdate":8055}
+        \\
+    , "SELECT DISTINCT o_orderdate FROM 'orders.parquet' o, 'customer.parquet' c " ++
+        "WHERE o_custkey = c_custkey AND c_mktsegment = 'BUILDING' ORDER BY o_orderdate LIMIT 3 OFFSET 1");
+}

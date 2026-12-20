@@ -305,8 +305,19 @@ const Planner = struct {
     fn build(p: *Planner, root: *const c.LpNode) PlanError!plan.Plan {
         try p.refuseWindows(root);
         const sel = &root.u.select;
-        if (sel.distinct != 0 or sel.window_defs.count != 0) return p.no(.clause);
-        if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
+        if (sel.window_defs.count != 0) return p.no(.clause);
+        if (sel.distinct != 0) {
+            const saved = sql_parser.diagnostic_fn;
+            sql_parser.diagnostic_fn = sql_parser.muteDiagnostics;
+            defer sql_parser.diagnostic_fn = saved;
+            sql_parser.checkDistinct(sel.*) catch |err| switch (err) {
+                error.SqlParseError, error.QueryTooDeep, error.DistinctNotSupported => return p.no(.clause),
+            };
+        }
+        // Scalar aggregate OFFSET (no GROUP BY and no DISTINCT) stays declined.
+        if (sel.distinct == 0 and sel.group_by.count == 0) {
+            if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
+        }
         if (sel.with) |with| {
             if (with.*.kind != c.LP_WITH or with.*.u.with.recursive != 0) return p.no(.cte);
             p.ctes = &with.*.u.with.ctes;
@@ -882,6 +893,22 @@ const Planner = struct {
     }
 
     fn groups(p: *Planner, sel: anytype, rels: []plan.Relation) PlanError![]const plan.Ref {
+        if (sel.distinct != 0) {
+            const m: usize = @intCast(sel.result_columns.count);
+            if (m == 0) return p.no(.select_item);
+            var out: std.ArrayList(plan.Ref) = .empty;
+            for (0..m) |i| {
+                const rc = nodeOf(sel.result_columns.items[i]) orelse return p.no(.select_item);
+                const node: *const c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse return p.no(.select_item) else rc;
+                if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.select_item);
+                const ref = try p.colRef(rels, node);
+                const dup = for (out.items) |have| {
+                    if (have.rel == ref.rel and have.pos == ref.pos) break true;
+                } else false;
+                if (!dup) try out.append(p.arena, ref);
+            }
+            return out.items;
+        }
         const n: usize = @intCast(sel.group_by.count);
         if (n == 0) {
             // No GROUP BY: every select item must be an aggregate.

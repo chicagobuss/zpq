@@ -39,3 +39,28 @@ COPY (SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE 1 + i % 1500 END::BIGINT AS p_s
 COPY (SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE 1 + i % 30 END::BIGINT AS t_sk, 't' || (i % 4) AS t_tag
         FROM range(1, 91) t(i))
   TO 'tag.parquet' (FORMAT parquet);
+-- TPC-H's tables for Q3, Q5 and Q10, with its column types (DATE, INTEGER nation and region keys, DECIMAL(15,2)
+-- money): `lineitem` is the largest and spans three row groups, and is never written first in those queries.
+COPY (SELECT i::INTEGER AS r_regionkey, ['AFRICA', 'AMERICA', 'ASIA', 'EUROPE', 'MIDDLE EAST'][i + 1] AS r_name
+        FROM range(0, 5) t(i))
+  TO 'region.parquet' (FORMAT parquet);
+COPY (SELECT i::INTEGER AS n_nationkey, 'N-' || i AS n_name, (i % 5)::INTEGER AS n_regionkey FROM range(0, 25) t(i))
+  TO 'nation.parquet' (FORMAT parquet);
+COPY (SELECT i::BIGINT AS s_suppkey, 'Supplier#' || i AS s_name, ((i * 7) % 25)::INTEGER AS s_nationkey
+        FROM range(1, 21) t(i))
+  TO 'supplier.parquet' (FORMAT parquet);
+COPY (SELECT i::BIGINT AS c_custkey, 'C#' || i AS c_name, 'a' || (i * 31) % 97 AS c_address,
+        ((i * 11) % 25)::INTEGER AS c_nationkey, '10-' || (100 + i) AS c_phone,
+        CAST(((i * 7919) % 1100000 - 100000) / 100.0 AS DECIMAL(15,2)) AS c_acctbal,
+        ['AUTOMOBILE', 'BUILDING', 'FURNITURE', 'HOUSEHOLD', 'MACHINERY'][1 + i % 5] AS c_mktsegment,
+        'c' || i AS c_comment FROM range(1, 151) t(i))
+  TO 'customer.parquet' (FORMAT parquet);
+COPY (SELECT i::BIGINT AS o_orderkey, (1 + (i * 37) % 160)::BIGINT AS o_custkey,
+        (DATE '1992-01-01' + ((i * 13) % 2400)::INTEGER) AS o_orderdate, (i % 2)::INTEGER AS o_shippriority
+        FROM range(1, 1501) t(i))
+  TO 'orders.parquet' (FORMAT parquet);
+COPY (SELECT (1 + (i * 7) % 1600)::BIGINT AS l_orderkey, (1 + (i * 3) % 22)::BIGINT AS l_suppkey,
+        CAST((i * 2731) % 9999999 / 100.0 AS DECIMAL(15,2)) AS l_extendedprice,
+        CAST((i % 11) / 100.0 AS DECIMAL(15,2)) AS l_discount, ['A', 'N', 'R'][1 + i % 3] AS l_returnflag,
+        (DATE '1992-01-01' + ((i * 17) % 2500)::INTEGER) AS l_shipdate FROM range(1, 6001) t(i))
+  TO 'lineitem.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);

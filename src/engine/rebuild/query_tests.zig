@@ -50,6 +50,11 @@ fn expectDeclined(want: Decline, sql: []const u8) !void {
     try testing.expectEqual(@as(?Decline, want), why);
 }
 
+fn expectRaised(want: anyerror, sql: []const u8) !void {
+    var why: ?Decline = null;
+    try testing.expectError(want, planText(sql, 64 << 20, null, &why));
+}
+
 test "rebuild query: union arms in order, a computed key, duplicate builds and a NULL group, through KeyProbe" {
     const stats = try expectText(union_want, union_sql);
     // Seven rows pass the arms' WHERE; the NULL key and the key with no build row never reach the hash probe.
@@ -469,7 +474,8 @@ fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
         const path = "'src/engine/rebuild/testdata/" ++ name ++ ".parquet'";
         resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", path);
     }
-    const names = .{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store", "promo", "tag" };
+    const names = .{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store" } ++
+        .{ "promo", "tag", "customer", "orders", "lineitem", "supplier", "nation", "region" };
     inline for (names) |name| {
         const path = "'src/engine/rebuild/testdata/seven/" ++ name ++ ".parquet'";
         resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ ".parquet'", path);
@@ -1009,4 +1015,387 @@ test "rebuild query: the largest table is streamed and each join probes from a t
     , "WITH f AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' WHERE " ++
         "ss_quantity > 99) SELECT st.s_store_id, count(*) AS n FROM f JOIN 'date_dim.parquet' dd ON f.d = " ++
         "dd.d_date_sk JOIN 'store.parquet' st ON dd.d_moy = st.s_store_sk GROUP BY st.s_store_id");
+}
+
+test "rebuild query: a comma join's WHERE equalities are its join keys, as an ON's are" {
+    // A comma is a join with no ON, and the ON and WHERE conjuncts are one list: an equality between two tables is a
+    // join key wherever it is written, and a conjunct that reads one table is that table's filter. A star, then a
+    // chain whose largest table is written last. The frozen CLI's rows, in its first-seen order.
+    _ = try expectText(
+        \\{"d_qoy":1,"i_category":"cat-2","n":74,"paid":18275.42}
+        \\{"d_qoy":2,"i_category":"cat-3","n":63,"paid":14740.44}
+        \\{"d_qoy":4,"i_category":"cat-3","n":63,"paid":15795.96}
+        \\{"d_qoy":4,"i_category":"cat-0","n":78,"paid":19530.44}
+        \\{"d_qoy":2,"i_category":"cat-0","n":73,"paid":17450.09}
+        \\{"d_qoy":2,"i_category":"cat-1","n":83,"paid":20474.08}
+        \\{"d_qoy":4,"i_category":"cat-1","n":85,"paid":21037.24}
+        \\{"d_qoy":2,"i_category":"cat-2","n":73,"paid":17821.69}
+        \\{"d_qoy":4,"i_category":"cat-2","n":73,"paid":18389.93}
+        \\{"d_qoy":1,"i_category":"cat-3","n":66,"paid":15705.74}
+        \\{"d_qoy":1,"i_category":"cat-0","n":76,"paid":18671.90}
+        \\{"d_qoy":1,"i_category":"cat-1","n":99,"paid":25467.16}
+        \\{"d_qoy":3,"i_category":"cat-3","n":63,"paid":15553.06}
+        \\{"d_qoy":3,"i_category":"cat-0","n":78,"paid":20063.04}
+        \\{"d_qoy":3,"i_category":"cat-1","n":85,"paid":20738.12}
+        \\{"d_qoy":3,"i_category":"cat-2","n":74,"paid":18483.60}
+        \\{"d_qoy":4,"i_category":null,"n":12,"paid":2960.72}
+        \\{"d_qoy":3,"i_category":null,"n":12,"paid":3081.12}
+        \\{"d_qoy":2,"i_category":null,"n":12,"paid":3201.52}
+        \\{"d_qoy":1,"i_category":null,"n":12,"paid":2821.92}
+        \\
+    , "SELECT dd.d_qoy, it.i_category, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store_sales.parquet' s, " ++
+        "'date_dim.parquet' dd, 'item.parquet' it WHERE s.ss_sold_date_sk = dd.d_date_sk AND it.i_item_sk = " ++
+        "s.ss_item_sk AND dd.d_year = 2000 GROUP BY dd.d_qoy, it.i_category");
+    _ = try expectText(
+        \\{"s_store_id":"store-D","n":182,"paid":43525.45}
+        \\{"s_store_id":"store-G","n":183,"paid":44528.44}
+        \\{"s_store_id":"store-C","n":186,"paid":47551.89}
+        \\{"s_store_id":"store-F","n":193,"paid":51997.26}
+        \\{"s_store_id":"store-B","n":192,"paid":45470.19}
+        \\{"s_store_id":null,"n":179,"paid":44443.33}
+        \\{"s_store_id":"store-A","n":216,"paid":54287.80}
+        \\
+    , "SELECT st.s_store_id, count(*) AS n, sum(s.ss_net_paid) AS paid FROM 'store.parquet' st, " ++
+        "'date_dim.parquet' dd, 'store_sales.parquet' s WHERE dd.d_moy = st.s_store_sk AND s.ss_sold_date_sk = " ++
+        "dd.d_date_sk AND s.ss_quantity > 50 GROUP BY st.s_store_id");
+    // Two builds of equal rows (`tag` twice, with duplicate keys) are joined in the order of their equalities: the
+    // ON conjuncts in FROM order, then the WHERE's, as shipping lists them. So `t2`, later in FROM but joined by the
+    // ON, is joined before `t1`; with both equalities in the WHERE, `t1` is. The group order shows which.
+    _ = try expectText(
+        \\{"a":"t3","b":"t0","n":2694}
+        \\{"a":"t1","b":"t0","n":2692}
+        \\{"a":"t3","b":"t2","n":3075}
+        \\{"a":"t1","b":"t2","n":3077}
+        \\{"a":"t0","b":"t0","n":2695}
+        \\{"a":"t2","b":"t0","n":2690}
+        \\{"a":"t0","b":"t2","n":3077}
+        \\{"a":"t2","b":"t2","n":3073}
+        \\{"a":"t1","b":"t3","n":2304}
+        \\{"a":"t1","b":"t1","n":1923}
+        \\{"a":"t2","b":"t3","n":2314}
+        \\{"a":"t2","b":"t1","n":1923}
+        \\{"a":"t3","b":"t1","n":1921}
+        \\{"a":"t3","b":"t3","n":2307}
+        \\{"a":"t0","b":"t1","n":1916}
+        \\{"a":"t0","b":"t3","n":2301}
+        \\
+    , "SELECT t1.t_tag AS a, t2.t_tag AS b, count(*) AS n FROM 'store_sales.parquet' s, 'tag.parquet' t1 JOIN " ++
+        "'tag.parquet' t2 ON t2.t_sk = s.ss_store_sk WHERE t1.t_sk = s.ss_item_sk GROUP BY t1.t_tag, t2.t_tag");
+    _ = try expectText(
+        \\{"a":"t3","b":"t0","n":2694}
+        \\{"a":"t3","b":"t2","n":3075}
+        \\{"a":"t1","b":"t0","n":2692}
+        \\{"a":"t1","b":"t2","n":3077}
+        \\{"a":"t0","b":"t0","n":2695}
+        \\{"a":"t0","b":"t2","n":3077}
+        \\{"a":"t2","b":"t0","n":2690}
+        \\{"a":"t2","b":"t2","n":3073}
+        \\{"a":"t1","b":"t3","n":2304}
+        \\{"a":"t1","b":"t1","n":1923}
+        \\{"a":"t2","b":"t3","n":2314}
+        \\{"a":"t2","b":"t1","n":1923}
+        \\{"a":"t3","b":"t1","n":1921}
+        \\{"a":"t3","b":"t3","n":2307}
+        \\{"a":"t0","b":"t1","n":1916}
+        \\{"a":"t0","b":"t3","n":2301}
+        \\
+    , "SELECT t1.t_tag AS a, t2.t_tag AS b, count(*) AS n FROM 'store_sales.parquet' s, 'tag.parquet' t1, " ++
+        "'tag.parquet' t2 WHERE t1.t_sk = s.ss_item_sk AND t2.t_sk = s.ss_store_sk GROUP BY t1.t_tag, t2.t_tag");
+    // One FROM mixing JOIN ... ON and a comma: the ON holds a key and date_dim's filter, the WHERE the other key.
+    _ = try expectText(
+        \\{"s_store_id":null,"d_qoy":1,"n":43}
+        \\{"s_store_id":"store-G","d_qoy":4,"n":42}
+        \\{"s_store_id":"store-A","d_qoy":2,"n":42}
+        \\{"s_store_id":"store-C","d_qoy":2,"n":41}
+        \\{"s_store_id":"store-B","d_qoy":4,"n":41}
+        \\{"s_store_id":null,"d_qoy":2,"n":41}
+        \\{"s_store_id":"store-D","d_qoy":4,"n":41}
+        \\{"s_store_id":"store-G","d_qoy":2,"n":41}
+        \\{"s_store_id":"store-F","d_qoy":4,"n":41}
+        \\{"s_store_id":"store-B","d_qoy":1,"n":43}
+        \\{"s_store_id":"store-A","d_qoy":4,"n":41}
+        \\{"s_store_id":"store-D","d_qoy":1,"n":44}
+        \\{"s_store_id":"store-C","d_qoy":4,"n":41}
+        \\{"s_store_id":"store-F","d_qoy":1,"n":45}
+        \\{"s_store_id":null,"d_qoy":4,"n":40}
+        \\{"s_store_id":"store-A","d_qoy":1,"n":44}
+        \\{"s_store_id":"store-C","d_qoy":1,"n":41}
+        \\{"s_store_id":"store-G","d_qoy":1,"n":44}
+        \\{"s_store_id":"store-G","d_qoy":3,"n":42}
+        \\{"s_store_id":"store-B","d_qoy":3,"n":39}
+        \\{"s_store_id":"store-D","d_qoy":3,"n":41}
+        \\{"s_store_id":"store-F","d_qoy":3,"n":42}
+        \\{"s_store_id":"store-A","d_qoy":3,"n":42}
+        \\{"s_store_id":"store-C","d_qoy":3,"n":41}
+        \\{"s_store_id":null,"d_qoy":3,"n":40}
+        \\{"s_store_id":"store-B","d_qoy":2,"n":38}
+        \\{"s_store_id":"store-D","d_qoy":2,"n":39}
+        \\{"s_store_id":"store-F","d_qoy":2,"n":40}
+        \\
+    , "SELECT s_store_id, d_qoy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON " ++
+        "ss_sold_date_sk = d_date_sk AND d_year = 2000, 'store.parquet' st WHERE s_store_sk = ss_store_sk GROUP " ++
+        "BY s_store_id, d_qoy");
+    // What shipping runs as a residual or a key of two columns is not this slice. The frozen CLI answers each: 11
+    // rows, 12 rows, 12 rows (a product) and 13 rows.
+    try expectDeclined(.join_condition, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
+        "'date_dim.parquet' dd, 'store.parquet' st WHERE ss_sold_date_sk = d_date_sk AND s_store_sk < d_moy GROUP" ++
+        " BY d_moy ORDER BY d_moy");
+    try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
+        "'date_dim.parquet' dd WHERE ss_sold_date_sk = d_date_sk AND ss_item_sk = d_moy GROUP BY d_moy ORDER BY " ++
+        "d_moy");
+    try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
+        "'date_dim.parquet' dd GROUP BY d_moy ORDER BY d_moy");
+    try expectDeclined(.join_kind, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
+        "'date_dim.parquet' dd ON ss_sold_date_sk = d_date_sk GROUP BY d_moy ORDER BY d_moy");
+    // An outer join declines before any WHERE equality becomes a key. The CLI answers 13 rows.
+    try expectDeclined(.join_kind, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
+        "'date_dim.parquet' dd ON ss_sold_date_sk = d_date_sk, 'store.parquet' st WHERE s_store_sk = ss_store_sk " ++
+        "GROUP BY d_moy ORDER BY d_moy");
+    // A key equality of two SQL types is the CLI's error in WHERE as in ON: "the join compares d_moy with a key of
+    // another SQL type".
+    try expectRaised(error.JoinKeyTypeMismatch, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s," ++
+        " 'date_dim.parquet' dd, 'store.parquet' st WHERE ss_sold_date_sk = d_date_sk AND s_store_id = d_moy " ++
+        "GROUP BY d_moy");
+}
+
+test "rebuild query: a name without a qualifier is the one table's that has the column" {
+    // No aliases and no qualifiers: each name resolves to the table that has it, in keys, filters, group keys,
+    // aggregates, HAVING and ORDER BY. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"d_qoy":1,"i_category":"cat-1","n":99,"paid":25467.16}
+        \\{"d_qoy":4,"i_category":"cat-1","n":85,"paid":21037.24}
+        \\{"d_qoy":3,"i_category":"cat-1","n":85,"paid":20738.12}
+        \\{"d_qoy":2,"i_category":"cat-1","n":83,"paid":20474.08}
+        \\{"d_qoy":3,"i_category":"cat-0","n":78,"paid":20063.04}
+        \\{"d_qoy":4,"i_category":"cat-0","n":78,"paid":19530.44}
+        \\{"d_qoy":1,"i_category":"cat-0","n":76,"paid":18671.90}
+        \\{"d_qoy":3,"i_category":"cat-2","n":74,"paid":18483.60}
+        \\{"d_qoy":4,"i_category":"cat-2","n":73,"paid":18389.93}
+        \\{"d_qoy":1,"i_category":"cat-2","n":74,"paid":18275.42}
+        \\{"d_qoy":2,"i_category":"cat-2","n":73,"paid":17821.69}
+        \\{"d_qoy":2,"i_category":"cat-0","n":73,"paid":17450.09}
+        \\{"d_qoy":4,"i_category":"cat-3","n":63,"paid":15795.96}
+        \\{"d_qoy":1,"i_category":"cat-3","n":66,"paid":15705.74}
+        \\{"d_qoy":3,"i_category":"cat-3","n":63,"paid":15553.06}
+        \\{"d_qoy":2,"i_category":"cat-3","n":63,"paid":14740.44}
+        \\{"d_qoy":2,"i_category":null,"n":12,"paid":3201.52}
+        \\{"d_qoy":3,"i_category":null,"n":12,"paid":3081.12}
+        \\{"d_qoy":4,"i_category":null,"n":12,"paid":2960.72}
+        \\{"d_qoy":1,"i_category":null,"n":12,"paid":2821.92}
+        \\
+    , "SELECT d_qoy, i_category, count(*) AS n, sum(ss_net_paid) AS paid FROM 'item.parquet', " ++
+        "'store_sales.parquet', 'date_dim.parquet' WHERE ss_sold_date_sk = d_date_sk AND i_item_sk = ss_item_sk " ++
+        "AND d_year = 2000 GROUP BY d_qoy, i_category ORDER BY paid DESC, d_qoy, i_category");
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":438}
+        \\{"s_store_id":"store-D","n":374}
+        \\{"s_store_id":"store-G","n":375}
+        \\{"s_store_id":"store-C","n":373}
+        \\{"s_store_id":"store-F","n":371}
+        \\{"s_store_id":"store-B","n":371}
+        \\{"s_store_id":null,"n":368}
+        \\
+    , "SELECT s_store_id, count(*) AS n FROM 'store.parquet', 'date_dim.parquet', 'store_sales.parquet' WHERE " ++
+        "d_moy = s_store_sk AND ss_sold_date_sk = d_date_sk GROUP BY s_store_id");
+    _ = try expectText(
+        \\{"d_moy":1,"paid":108392.56}
+        \\
+    , "SELECT d_moy, sum(ss_net_paid) AS paid FROM 'date_dim.parquet', 'store_sales.parquet' WHERE " ++
+        "ss_sold_date_sk = d_date_sk GROUP BY d_moy HAVING sum(ss_quantity) > 20000 ORDER BY paid DESC");
+    // A file without an alias goes by its own name, so `date_dim.d_moy` names a column of 'date_dim.parquet'.
+    _ = try expectText(
+        \\{"d_moy":1,"n":148,"paid":35398.75}
+        \\{"d_moy":2,"n":125,"paid":33649.99}
+        \\{"d_moy":3,"n":124,"paid":31086.39}
+        \\{"d_moy":4,"n":125,"paid":28564.07}
+        \\{"d_moy":5,"n":119,"paid":31780.83}
+        \\{"d_moy":6,"n":122,"paid":28862.57}
+        \\{"d_moy":7,"n":125,"paid":31643.14}
+        \\{"d_moy":8,"n":124,"paid":31984.93}
+        \\{"d_moy":9,"n":125,"paid":28057.22}
+        \\{"d_moy":10,"n":125,"paid":33777.45}
+        \\{"d_moy":11,"n":125,"paid":31471.30}
+        \\{"d_moy":12,"n":124,"paid":28718.48}
+        \\
+    , "SELECT date_dim.d_moy, count(*) AS n, sum(ss_net_paid) AS paid FROM 'store_sales.parquet', " ++
+        "'date_dim.parquet' WHERE store_sales.ss_sold_date_sk = d_date_sk AND d_year = 2000 GROUP BY " ++
+        "date_dim.d_moy ORDER BY d_moy");
+    // `f` and `date_dim` both have d_date_sk and d_year. Unqualified, either name is the CLI's error wherever it is
+    // written ("a column name is in both tables of the join; qualify it"); qualified, both are read.
+    try expectRaised(error.AmbiguousJoinColumn, "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, " ++
+        "ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) AS n FROM f, " ++
+        "'date_dim.parquet' dd WHERE f.d_date_sk = dd.d_date_sk AND d_year = 2000 GROUP BY dd.d_moy");
+    try expectRaised(error.AmbiguousJoinColumn, "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, " ++
+        "ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT d_year, count(*) AS n FROM f, " ++
+        "'date_dim.parquet' dd WHERE f.d_date_sk = dd.d_date_sk GROUP BY d_year");
+    try expectRaised(error.AmbiguousJoinColumn, "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, " ++
+        "ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT dd.d_moy, sum(d_year) AS n FROM f, " ++
+        "'date_dim.parquet' dd WHERE f.d_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectRaised(error.AmbiguousJoinColumn, "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, " ++
+        "ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) AS n FROM f JOIN " ++
+        "'date_dim.parquet' dd ON d_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
+    try expectRaised(error.AmbiguousJoinColumn, "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, " ++
+        "ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) AS n FROM f, " ++
+        "'date_dim.parquet' dd WHERE f.d_date_sk = dd.d_date_sk GROUP BY dd.d_moy ORDER BY d_year");
+    _ = try expectText(
+        \\{"d_year":1999,"n":1501,"paid":375198.65}
+        \\{"d_year":2000,"n":1511,"paid":374995.12}
+        \\{"d_year":2001,"n":1509,"paid":377361.11}
+        \\{"d_year":2002,"n":4,"paid":700.76}
+        \\
+    , "WITH f AS (SELECT ss_sold_date_sk AS d_date_sk, ss_net_paid AS d_year FROM 'store_sales.parquet') SELECT" ++
+        " dd.d_year, count(*) AS n, sum(f.d_year) AS paid FROM f, 'date_dim.parquet' dd WHERE f.d_date_sk = " ++
+        "dd.d_date_sk GROUP BY dd.d_year ORDER BY dd.d_year");
+    // One file twice without aliases is two tables of one name; the CLI raises the same error for it. Declined.
+    try expectDeclined(.relation, "SELECT d_moy, count(*) AS n FROM 'date_dim.parquet', 'date_dim.parquet' " ++
+        "WHERE d_date_sk = d_year GROUP BY d_moy");
+}
+
+test "rebuild query: TPC-H's Q3 and Q10 as they are written, and Q5's joins without its cycle" {
+    // Comma joins, unqualified names, keys in the WHERE, and lineitem, the largest table, never first. Q3's star and
+    // its chain, Q5 without its cycle edge (five joins, a chain and a star mixed), Q10's chain three deep with five
+    // of its group keys, each first without its dates. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"l_orderkey":1488,"revenue":204729.4443,"o_shippriority":0}
+        \\{"l_orderkey":14,"revenue":202758.5777,"o_shippriority":0}
+        \\{"l_orderkey":1334,"revenue":202398.2627,"o_shippriority":0}
+        \\{"l_orderkey":1418,"revenue":201577.2318,"o_shippriority":0}
+        \\{"l_orderkey":1376,"revenue":201297.5850,"o_shippriority":0}
+        \\{"l_orderkey":1460,"revenue":200463.4453,"o_shippriority":0}
+        \\{"l_orderkey":1180,"revenue":200067.0811,"o_shippriority":0}
+        \\{"l_orderkey":1446,"revenue":199722.2405,"o_shippriority":0}
+        \\{"l_orderkey":1264,"revenue":199270.0830,"o_shippriority":0}
+        \\{"l_orderkey":1222,"revenue":198978.4198,"o_shippriority":0}
+        \\
+    , "SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_shippriority FROM " ++
+        "'orders.parquet' orders, 'lineitem.parquet' lineitem WHERE l_orderkey = o_orderkey AND o_shippriority = " ++
+        "0 GROUP BY l_orderkey, o_shippriority ORDER BY revenue DESC, l_orderkey LIMIT 10");
+    _ = try expectText(
+        \\{"l_orderkey":1495,"revenue":202730.8062,"o_shippriority":1}
+        \\{"l_orderkey":1460,"revenue":200463.4453,"o_shippriority":0}
+        \\{"l_orderkey":1180,"revenue":200067.0811,"o_shippriority":0}
+        \\{"l_orderkey":1425,"revenue":199588.4253,"o_shippriority":1}
+        \\{"l_orderkey":1145,"revenue":197818.8372,"o_shippriority":1}
+        \\{"l_orderkey":1390,"revenue":197331.9884,"o_shippriority":0}
+        \\{"l_orderkey":1110,"revenue":196962.9342,"o_shippriority":0}
+        \\{"l_orderkey":1355,"revenue":196467.8924,"o_shippriority":1}
+        \\{"l_orderkey":1075,"revenue":194725.6143,"o_shippriority":1}
+        \\{"l_orderkey":795,"revenue":194239.1271,"o_shippriority":1}
+        \\
+    , "SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_shippriority FROM " ++
+        "'customer.parquet' customer, 'orders.parquet' orders, 'lineitem.parquet' lineitem WHERE c_mktsegment = " ++
+        "'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey GROUP BY l_orderkey, o_shippriority " ++
+        "ORDER BY revenue DESC, l_orderkey LIMIT 10");
+    _ = try expectText(
+        \\{"n_name":"N-7","revenue":10241334.4800}
+        \\{"n_name":"N-12","revenue":9805640.3175}
+        \\{"n_name":"N-17","revenue":9432327.0496}
+        \\{"n_name":"N-2","revenue":9403663.9194}
+        \\
+    , "SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue FROM 'customer.parquet' customer, " ++
+        "'orders.parquet' orders, 'lineitem.parquet' lineitem, 'supplier.parquet' supplier, 'nation.parquet' " ++
+        "nation, 'region.parquet' region WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_suppkey = " ++
+        "s_suppkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'ASIA' GROUP BY " ++
+        "n_name ORDER BY revenue DESC");
+    _ = try expectText(
+        \\{"c_custkey":42,"c_name":"C#42","revenue":576183.9801,"c_acctbal":2325.98,"n_name":"N-12","c_address":"a41"}
+        \\{"c_custkey":65,"c_name":"C#65","revenue":575034.1292,"c_acctbal":4147.35,"n_name":"N-15","c_address":"a75"}
+        \\{"c_custkey":88,"c_name":"C#88","revenue":571544.2804,"c_acctbal":5968.72,"n_name":"N-18","c_address":"a12"}
+        \\{"c_custkey":112,"c_name":"C#112","revenue":566418.1011,"c_acctbal":7869.28,"n_name":"N-7","c_address":"a77"}
+        \\{"c_custkey":89,"c_name":"C#89","revenue":564646.3282,"c_acctbal":6047.91,"n_name":"N-4","c_address":"a43"}
+        \\{"c_custkey":66,"c_name":"C#66","revenue":564594.0700,"c_acctbal":4226.54,"n_name":"N-1","c_address":"a9"}
+        \\{"c_custkey":113,"c_name":"C#113","revenue":561230.6513,"c_acctbal":7948.47,"n_name":"N-18","c_address":"a11"}
+        \\{"c_custkey":67,"c_name":"C#67","revenue":560518.6063,"c_acctbal":4305.73,"n_name":"N-12","c_address":"a40"}
+        \\{"c_custkey":90,"c_name":"C#90","revenue":556544.6283,"c_acctbal":6127.10,"n_name":"N-15","c_address":"a74"}
+        \\{"c_custkey":19,"c_name":"C#19","revenue":554249.2820,"c_acctbal":504.61,"n_name":"N-9","c_address":"a7"}
+        \\{"c_custkey":137,"c_name":"C#137","revenue":553694.0143,"c_acctbal":9849.03,"n_name":"N-7","c_address":"a76"}
+        \\{"c_custkey":91,"c_name":"C#91","revenue":552791.7728,"c_acctbal":6206.29,"n_name":"N-1","c_address":"a8"}
+        \\{"c_custkey":114,"c_name":"C#114","revenue":549392.0470,"c_acctbal":8027.66,"n_name":"N-4","c_address":"a42"}
+        \\{"c_custkey":138,"c_name":"C#138","revenue":544193.7693,"c_acctbal":9928.22,"n_name":"N-18","c_address":"a10"}
+        \\{"c_custkey":115,"c_name":"C#115","revenue":542331.8734,"c_acctbal":8106.85,"n_name":"N-15","c_address":"a73"}
+        \\{"c_custkey":2,"c_name":"C#2","revenue":540385.0244,"c_acctbal":-841.62,"n_name":"N-22","c_address":"a62"}
+        \\{"c_custkey":139,"c_name":"C#139","revenue":539042.3687,"c_acctbal":-992.59,"n_name":"N-4","c_address":"a41"}
+        \\{"c_custkey":39,"c_name":"C#39","revenue":537697.6026,"c_acctbal":2088.41,"n_name":"N-4","c_address":"a45"}
+        \\{"c_custkey":43,"c_name":"C#43","revenue":535046.6247,"c_acctbal":2405.17,"n_name":"N-23","c_address":"a72"}
+        \\{"c_custkey":116,"c_name":"C#116","revenue":534266.2227,"c_acctbal":8186.04,"n_name":"N-1","c_address":"a7"}
+        \\
+    , "SELECT c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) AS revenue, c_acctbal, n_name, " ++
+        "c_address FROM 'customer.parquet' customer, 'orders.parquet' orders, 'lineitem.parquet' lineitem, " ++
+        "'nation.parquet' nation WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_returnflag = 'R' " ++
+        "AND c_nationkey = n_nationkey GROUP BY c_custkey, c_name, c_acctbal, n_name, c_address ORDER BY revenue " ++
+        "DESC LIMIT 20");
+    // Q5 as written has c_nationkey = s_nationkey as well: a second key between tables already joined. The CLI
+    // answers 4 rows.
+    try expectDeclined(.join_shape, "SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue FROM" ++
+        " 'customer.parquet' customer, 'orders.parquet' orders, 'lineitem.parquet' lineitem, 'supplier.parquet' " ++
+        "supplier, 'nation.parquet' nation, 'region.parquet' region WHERE c_custkey = o_custkey AND l_orderkey = " ++
+        "o_orderkey AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND " ++
+        "n_regionkey = r_regionkey AND r_name = 'ASIA' GROUP BY n_name ORDER BY revenue DESC");
+    // Q3 and Q10 as written, DATE filters and Q3's DATE group key included (JSON lines print a DATE as its day
+    // number). The frozen CLI's rows, the same at one, two and sixteen workers.
+    _ = try expectText(
+        \\{"l_orderkey":1355,"revenue":196467.8924,"o_orderdate":8850,"o_shippriority":1}
+        \\{"l_orderkey":1320,"revenue":194222.3795,"o_orderdate":8395,"o_shippriority":0}
+        \\{"l_orderkey":1495,"revenue":190901.2066,"o_orderdate":8270,"o_shippriority":1}
+        \\{"l_orderkey":410,"revenue":188411.1731,"o_orderdate":8565,"o_shippriority":0}
+        \\{"l_orderkey":375,"revenue":186223.0112,"o_orderdate":8110,"o_shippriority":1}
+        \\{"l_orderkey":445,"revenue":184921.0398,"o_orderdate":9020,"o_shippriority":1}
+        \\{"l_orderkey":65,"revenue":182055.2576,"o_orderdate":8880,"o_shippriority":1}
+        \\{"l_orderkey":205,"revenue":181005.3613,"o_orderdate":8300,"o_shippriority":1}
+        \\{"l_orderkey":1135,"revenue":167704.0079,"o_orderdate":8390,"o_shippriority":1}
+        \\{"l_orderkey":995,"revenue":166134.0445,"o_orderdate":8970,"o_shippriority":1}
+        \\
+    , "SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority FROM " ++
+        "'customer.parquet' customer, 'orders.parquet' orders, 'lineitem.parquet' lineitem WHERE c_mktsegment = " ++
+        "'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey AND o_orderdate < CAST('1995-03-15' AS " ++
+        "date) AND l_shipdate > CAST('1995-03-15' AS date) GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER" ++
+        " BY revenue DESC, o_orderdate LIMIT 10");
+    _ = try expectText(
+        "{\"c_custkey\":23,\"c_name\":\"C#23\",\"revenue\":90234.9710,\"c_acctbal\":821.37,\"n_name\":\"N-3\"," ++
+            "\"c_address\":\"a34\",\"c_phone\":\"10-123\",\"c_comment\":\"c23\"}\n" ++
+            "{\"c_custkey\":6,\"c_name\":\"C#6\",\"revenue\":88930.0992,\"c_acctbal\":-524.86,\"n_name\":\"N-16\"," ++
+            "\"c_address\":\"a89\",\"c_phone\":\"10-106\",\"c_comment\":\"c6\"}\n" ++
+            "{\"c_custkey\":58,\"c_name\":\"C#58\",\"revenue\":85469.3760,\"c_acctbal\":3593.02,\"n_name\":\"N-13\"," ++
+            "\"c_address\":\"a52\",\"c_phone\":\"10-158\",\"c_comment\":\"c58\"}\n" ++
+            "{\"c_custkey\":41,\"c_name\":\"C#41\",\"revenue\":83958.0406,\"c_acctbal\":2246.79,\"n_name\":\"N-1\"," ++
+            "\"c_address\":\"a10\",\"c_phone\":\"10-141\",\"c_comment\":\"c41\"}\n" ++
+            "{\"c_custkey\":92,\"c_name\":\"C#92\",\"revenue\":83556.1514,\"c_acctbal\":6285.48,\"n_name\":\"N-12\"," ++
+            "\"c_address\":\"a39\",\"c_phone\":\"10-192\",\"c_comment\":\"c92\"}\n" ++
+            "{\"c_custkey\":97,\"c_name\":\"C#97\",\"revenue\":83425.6172,\"c_acctbal\":6681.43,\"n_name\":\"N-17\"," ++
+            "\"c_address\":\"a0\",\"c_phone\":\"10-197\",\"c_comment\":\"c97\"}\n" ++
+            "{\"c_custkey\":11,\"c_name\":\"C#11\",\"revenue\":81688.8527,\"c_acctbal\":-128.91,\"n_name\":\"N-21\"," ++
+            "\"c_address\":\"a50\",\"c_phone\":\"10-111\",\"c_comment\":\"c11\"}\n" ++
+            "{\"c_custkey\":93,\"c_name\":\"C#93\",\"revenue\":80425.2190,\"c_acctbal\":6364.67,\"n_name\":\"N-23\"," ++
+            "\"c_address\":\"a70\",\"c_phone\":\"10-193\",\"c_comment\":\"c93\"}\n" ++
+            "{\"c_custkey\":76,\"c_name\":\"C#76\",\"revenue\":78707.4200,\"c_acctbal\":5018.44,\"n_name\":\"N-11\"," ++
+            "\"c_address\":\"a28\",\"c_phone\":\"10-176\",\"c_comment\":\"c76\"}\n" ++
+            "{\"c_custkey\":46,\"c_name\":\"C#46\",\"revenue\":77007.6456,\"c_acctbal\":2642.74,\"n_name\":\"N-6\"," ++
+            "\"c_address\":\"a68\",\"c_phone\":\"10-146\",\"c_comment\":\"c46\"}\n" ++
+            "{\"c_custkey\":144,\"c_name\":\"C#144\",\"revenue\":76923.0986,\"c_acctbal\":-596.64,\"n_name\":\"N-9\"," ++
+            "\"c_address\":\"a2\",\"c_phone\":\"10-244\",\"c_comment\":\"c144\"}\n" ++
+            "{\"c_custkey\":80,\"c_name\":\"C#80\",\"revenue\":75785.0100,\"c_acctbal\":5335.20,\"n_name\":\"N-5\"," ++
+            "\"c_address\":\"a55\",\"c_phone\":\"10-180\",\"c_comment\":\"c80\"}\n" ++
+            "{\"c_custkey\":128,\"c_name\":\"C#128\",\"revenue\":75102.5000,\"c_acctbal\":9136.32,\"n_name\":\"N-8\"," ++
+            "\"c_address\":\"a88\",\"c_phone\":\"10-228\",\"c_comment\":\"c128\"}\n" ++
+            "{\"c_custkey\":127,\"c_name\":\"C#127\",\"revenue\":72293.6920,\"c_acctbal\":9057.13,\"n_name\":\"N-22\"," ++
+            "\"c_address\":\"a57\",\"c_phone\":\"10-227\",\"c_comment\":\"c127\"}\n" ++
+            "{\"c_custkey\":81,\"c_name\":\"C#81\",\"revenue\":72047.8765,\"c_acctbal\":5414.39,\"n_name\":\"N-16\"," ++
+            "\"c_address\":\"a86\",\"c_phone\":\"10-181\",\"c_comment\":\"c81\"}\n" ++
+            "{\"c_custkey\":64,\"c_name\":\"C#64\",\"revenue\":70306.3178,\"c_acctbal\":4068.16,\"n_name\":\"N-4\"," ++
+            "\"c_address\":\"a44\",\"c_phone\":\"10-164\",\"c_comment\":\"c64\"}\n" ++
+            "{\"c_custkey\":132,\"c_name\":\"C#132\",\"revenue\":68971.7112,\"c_acctbal\":9453.08,\"n_name\":\"N-2\"," ++
+            "\"c_address\":\"a18\",\"c_phone\":\"10-232\",\"c_comment\":\"c132\"}\n" ++
+            "{\"c_custkey\":116,\"c_name\":\"C#116\",\"revenue\":66809.5454,\"c_acctbal\":8186.04,\"n_name\":\"N-1\"," ++
+            "\"c_address\":\"a7\",\"c_phone\":\"10-216\",\"c_comment\":\"c116\"}\n" ++
+            "{\"c_custkey\":19,\"c_name\":\"C#19\",\"revenue\":65516.4424,\"c_acctbal\":504.61,\"n_name\":\"N-9\"," ++
+            "\"c_address\":\"a7\",\"c_phone\":\"10-119\",\"c_comment\":\"c19\"}\n" ++
+            "{\"c_custkey\":111,\"c_name\":\"C#111\",\"revenue\":65286.4667,\"c_acctbal\":7790.09,\"n_name\":\"N-21\"," ++
+            "\"c_address\":\"a46\",\"c_phone\":\"10-211\",\"c_comment\":\"c111\"}\n",
+        "SELECT c_custkey, c_name, sum(l_extendedprice * (1 - l_discount)) AS revenue, c_acctbal, n_name, " ++
+            "c_address, c_phone, c_comment FROM 'customer.parquet' customer, 'orders.parquet' orders, " ++
+            "'lineitem.parquet' lineitem, 'nation.parquet' nation WHERE c_custkey = o_custkey AND l_orderkey = " ++
+            "o_orderkey AND o_orderdate >= CAST('1993-10-01' AS date) AND o_orderdate < CAST('1994-01-01' AS date) " ++
+            "AND l_returnflag = 'R' AND c_nationkey = n_nationkey GROUP BY c_custkey, c_name, c_acctbal, c_phone, " ++
+            "n_name, c_address, c_comment ORDER BY revenue DESC LIMIT 20",
+    );
 }

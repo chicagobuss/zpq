@@ -604,8 +604,12 @@ test "rebuild review: FILTER column used only there answers" {
 // Fixcheck finding 3. frozen CLI:
 // {"d_moy":1,"sum(ss_quantity)":8023}
 // {"d_moy":2,"sum(ss_quantity)":6016}
-test "rebuild review: unqualified column inside an aggregate declines column" {
-    try expectDecline(.column,
+test "rebuild review: unqualified column inside an aggregate is the one table's that has it" {
+    try expectAnswer(
+        \\{"d_moy":1,"sum(ss_quantity)":8023}
+        \\{"d_moy":2,"sum(ss_quantity)":6016}
+        \\
+    ,
         \\SELECT dd.d_moy, sum(ss_quantity)
         \\FROM 'store_sales.parquet' s
         \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk

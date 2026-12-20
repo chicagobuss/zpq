@@ -799,7 +799,8 @@ test "rebuild bind: bindPlan declines the old slice's named cases" {
     try expectPlanDecline(.join_kind, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s LEFT JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.join_kind, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd USING (d_date_sk) GROUP BY dd.d_moy");
     try expectPlanDecline(.join_condition, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk < dd.d_date_sk GROUP BY dd.d_moy");
-    try expectPlanDecline(.join_condition, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = s.ss_item_sk GROUP BY dd.d_moy");
+    // An ON that reads one table is that table's filter, so this join has no key.
+    try expectPlanDecline(.join_shape, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = s.ss_item_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk * 2 = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON 1 - s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk + 1 + 1 = dd.d_date_sk GROUP BY dd.d_moy");

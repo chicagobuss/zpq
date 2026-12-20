@@ -129,6 +129,12 @@ const Planner = struct {
     lp: *c.arena_t,
     ctes: ?*const c.LpNodeList = null,
     rels: std.ArrayList(RelWrite) = .empty,
+    /// The bound relations, for `tableHas`.
+    built: []const plan.Relation = &.{},
+    /// The ON conjuncts in FROM order, then the WHERE's: one list, as `sql_join_stage.planWithMetas` reads them.
+    conds: std.ArrayList(*c.LpNode) = .empty,
+    /// How many of `conds` are ON conjuncts. Inner joins read both kinds alike; an outer join's ON would not be.
+    on_len: usize = 0,
     /// Defer a held column decline until shipping has checked the join key types.
     hold_types: bool = false,
     held_column_type: bool = false,
@@ -243,21 +249,13 @@ const Planner = struct {
     }
 
     fn nameInValueClause(p: *Planner, sel: anytype, qualifier: []const u8, name: []const u8) PlanError!bool {
-        if (sel.from) |from_node| if (try p.joinHasName(from_node, qualifier, name)) return true;
-        if (sel.where) |w| if (try p.nodeHasName(w, qualifier, name)) return true;
+        for (p.conds.items) |n| if (try p.nodeHasName(n, qualifier, name)) return true;
         if (sel.having) |h| if (try p.nodeHasName(h, qualifier, name)) return true;
         for (0..@intCast(sel.result_columns.count)) |i| {
             const rc = nodeOf(sel.result_columns.items[i]) orelse continue;
             const node = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse continue else rc;
             if (sql_parser.isAggregateCall(node) and try p.nodeHasName(node, qualifier, name)) return true;
         }
-        return false;
-    }
-
-    fn joinHasName(p: *Planner, node: *const c.LpNode, qualifier: []const u8, name: []const u8) PlanError!bool {
-        if (node.kind != c.LP_JOIN_CLAUSE) return false;
-        if (try p.joinHasName(node.u.join.left orelse return false, qualifier, name)) return true;
-        if (node.u.join.on_expr) |on| if (try p.nodeHasName(@ptrCast(on), qualifier, name)) return true;
         return false;
     }
 
@@ -272,20 +270,13 @@ const Planner = struct {
     }
 
     fn collectSelectRefs(p: *Planner, sel: anytype, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
-        if (sel.from) |from_node| try p.collectJoinRefs(from_node, out);
-        if (sel.where) |w| try p.appendRefs(w, out);
+        for (p.conds.items) |n| try p.appendRefs(n, out);
         for (0..@intCast(sel.group_by.count)) |i| if (nodeOf(sel.group_by.items[i])) |g| try p.appendRefs(g, out);
         for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.appendRefs(rc, out);
         if (sel.having) |h| try p.appendRefs(h, out);
         for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| {
             if (o.kind == c.LP_ORDER_TERM) if (o.u.order_term.expr) |e| try p.appendRefs(e, out);
         };
-    }
-
-    fn collectJoinRefs(p: *Planner, node: *const c.LpNode, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
-        if (node.kind != c.LP_JOIN_CLAUSE) return;
-        try p.collectJoinRefs(node.u.join.left orelse return, out);
-        if (node.u.join.on_expr) |on| try p.appendRefs(@ptrCast(on), out);
     }
 
     fn appendRefs(p: *Planner, node: *const c.LpNode, out: *std.ArrayList(*const c.LpNode)) PlanError!void {
@@ -333,13 +324,17 @@ const Planner = struct {
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
+        p.built = built;
         // Shipping stages CTEs first (`stages.zig:653`); the join route unquotes the outer root after that.
         try sql_join.unquoteAliases(@constCast(root), p.lp);
+        try sql_join.flatten(sel.where, &p.conds, p.arena);
+        const tables = try p.sides();
+        try p.qualify(@constCast(root), tables);
         try p.fillFiles(sel, built);
-        const join_list = try p.bindJoins(sel.from.?, built);
+        const join_list = try p.bindJoins(tables, built);
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
-        try p.pushWhere(sel.where, built);
+        try p.pushFilters(tables, built);
         try p.refuseJoinAlias(root, built, join_list);
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
@@ -347,15 +342,70 @@ const Planner = struct {
         return try p.finish(sel, built, join_list, grouped, row, keys);
     }
 
-    fn walkFrom(p: *Planner, node: *const c.LpNode) PlanError!void {
-        if (node.kind == c.LP_JOIN_CLAUSE) {
-            const join = &node.u.join;
-            if (join.join_type != c.LP_JOIN_INNER or join.using_columns.count != 0) return p.no(.join_kind);
-            try p.walkFrom(join.left orelse return p.no(.from));
-            try p.rels.append(p.arena, try p.relWrite(join.right orelse return p.no(.from)));
-            return;
+    /// The FROM's tables and its ON conjuncts as shipping reads them (`sql_join.flattenFrom`): a comma is a join
+    /// with no ON. An outer join, USING and NATURAL are not this slice.
+    fn walkFrom(p: *Planner, from: *c.LpNode) PlanError!void {
+        if (from.kind != c.LP_JOIN_CLAUSE) return p.no(.from);
+        var tables: std.ArrayList(*c.LpNode) = .empty;
+        var outer: std.ArrayList(sql_join.NullSide) = .empty;
+        sql_join.flattenFrom(from, &tables, &p.conds, &outer, p.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.join_kind),
+        };
+        if (outer.items.len != 0) return p.no(.join_kind);
+        p.on_len = p.conds.items.len;
+        for (tables.items) |t| try p.rels.append(p.arena, try p.relWrite(t));
+    }
+
+    /// The relations as `sql_join.Sides` names them, so a name resolves and a conjunct is classified by the shipping
+    /// functions. Two relations of one qualifier would leave a qualified name meaning either.
+    fn sides(p: *Planner) PlanError!sql_join.Sides {
+        const n = p.rels.items.len;
+        const aliases = try p.arena.alloc([]const u8, n);
+        const all = try p.arena.alloc(usize, n);
+        for (p.rels.items, aliases, all, 0..) |rel, *alias, *slot, i| {
+            for (p.rels.items[0..i]) |before| {
+                if (std.ascii.eqlIgnoreCase(before.qualifier, rel.qualifier)) return p.no(.relation);
+            }
+            alias.* = try p.arena.dupeSentinel(u8, rel.qualifier, 0);
+            slot.* = i;
         }
-        try p.rels.append(p.arena, try p.relWrite(node));
+        return .{ .t = .{ .paths = &.{}, .has = tableHas, .rows = &.{}, .ctx = p }, .tables = all, .aliases = aliases };
+    }
+
+    fn tableHas(ctx: *const anyopaque, table: usize, name: []const u8) bool {
+        const p: *const Planner = @ptrCast(@alignCast(ctx));
+        const rel = p.built[table];
+        if (p.rels.items[table].cte) {
+            for (rel.names) |have| if (std.mem.eql(u8, have, name)) return true;
+            return false;
+        }
+        return if (metadata.resolveColumn(p.sources.meta(rel.arms[0].source), name)) |_| true else |_| false;
+    }
+
+    /// A name written without a qualifier gets the qualifier of the one relation that has the column
+    /// (`sql_join.Sides.at`), so every later step reads a qualified name. A name two relations have is the CLI's
+    /// AmbiguousJoinColumn. A name no relation has (a select alias) stays as written.
+    fn qualify(p: *Planner, root: *c.LpNode, s: sql_join.Sides) PlanError!void {
+        var refs: std.ArrayList(*c.LpNode) = .empty;
+        try refs.appendSlice(p.arena, try sql_join.columnRefs(root, p.arena));
+        for (p.conds.items) |n| try refs.appendSlice(p.arena, try sql_join.columnRefs(n, p.arena));
+        for (refs.items) |ref| {
+            if (ref.u.column_ref.table != null or ref.u.column_ref.column == null) continue;
+            const at = s.at(ref) catch |err| switch (err) {
+                error.OutOfMemory, error.AmbiguousJoinColumn => return err,
+                else => return p.no(.column),
+            } orelse continue;
+            ref.u.column_ref.table = @constCast(s.aliases[at].ptr);
+        }
+    }
+
+    /// The relations a conjunct reads, as a bit set (`sql_join.Sides.reads`).
+    fn reads(p: *Planner, s: sql_join.Sides, n: *c.LpNode) PlanError!u64 {
+        return s.reads(n, p.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.column),
+        };
     }
 
     fn relWrite(p: *Planner, node: *const c.LpNode) PlanError!RelWrite {
@@ -364,8 +414,10 @@ const Planner = struct {
         if (t.name == null or t.schema != null or t.indexed_by != null) return p.no(.relation);
         if (t.func_args.count != 0) return p.no(.relation);
         const name = try p.text(t.name);
-        const qualifier = if (t.alias != null) try p.text(t.alias) else name;
+        var qualifier = if (t.alias != null) try p.text(t.alias) else name;
         if (t.single_quoted != 0) {
+            // A file without an alias goes by its own name (`t.k` for 'dir/t.parquet'), as shipping names it.
+            if (t.alias == null) qualifier = (sql_join.FromTable{ .path = name, .alias = null }).name();
             const one = try p.arena.alloc(ArmWrite, 1);
             one[0] = .{ .path = name, .qualifier = qualifier, .items = &.{}, .aliases = &.{}, .filter = null };
             return .{ .qualifier = qualifier, .arms = one, .cte = false };
@@ -588,20 +640,13 @@ const Planner = struct {
     }
 
     fn collectFileNames(p: *Planner, sel: anytype, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
-        if (sel.from) |from_node| try p.walkJoinKeys(from_node, qualifier, names);
-        if (sel.where) |w| try p.walkCols(w, qualifier, names);
+        for (p.conds.items) |n| try p.walkCols(n, qualifier, names);
         for (0..@intCast(sel.group_by.count)) |i| if (nodeOf(sel.group_by.items[i])) |g| try p.walkCols(g, qualifier, names);
         for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.walkCols(rc, qualifier, names);
         if (sel.having) |h| try p.walkCols(h, qualifier, names);
         for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| {
             if (o.kind == c.LP_ORDER_TERM) if (o.u.order_term.expr) |e| try p.walkCols(e, qualifier, names);
         };
-    }
-
-    fn walkJoinKeys(p: *Planner, node: *const c.LpNode, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
-        if (node.kind != c.LP_JOIN_CLAUSE) return;
-        try p.walkJoinKeys(node.u.join.left orelse return, qualifier, names);
-        if (node.u.join.on_expr) |on| try p.walkCols(@ptrCast(on), qualifier, names);
     }
 
     fn walkCols(p: *Planner, node: *const c.LpNode, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
@@ -643,27 +688,27 @@ const Planner = struct {
         }
     }
 
-    fn bindJoins(p: *Planner, from_node: *const c.LpNode, rels: []plan.Relation) PlanError![]const plan.Join {
+    /// The join graph: every conjunct that reads two relations is one key equality between them, wherever it is
+    /// written. Shipping takes the same conjuncts as edges (`sql_join.keyEquality` and `Sides.keyable`, here
+    /// `keyOperand` and `checkJoinKeys`) and runs any other as a residual, which is not this slice.
+    fn bindJoins(p: *Planner, s: sql_join.Sides, rels: []plan.Relation) PlanError![]const plan.Join {
         var list: std.ArrayList(plan.Join) = .empty;
-        try p.collectJoins(from_node, rels, &list);
+        for (p.conds.items) |n| {
+            if (@popCount(try p.reads(s, n)) < 2) continue;
+            if (n.kind != c.LP_EXPR_BINARY_OP or n.u.binary.op != c.LP_OP_EQ) return p.no(.join_condition);
+            const a = try p.joinKey(rels, n.u.binary.left orelse return p.no(.join_condition));
+            const b = try p.joinKey(rels, n.u.binary.right orelse return p.no(.join_condition));
+            if (a.rel == b.rel) return p.no(.join_condition);
+            try p.checkJoinKeys(rels, a, b);
+            if (a.ty != .int or b.ty != .int) return p.no(.key_type);
+            try list.append(p.arena, .{
+                .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
+                .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
+            });
+        }
+        // One equality for each relation after the first: more is a key of two columns or a cycle, fewer a product.
+        if (list.items.len + 1 != rels.len) return p.no(.join_shape);
         return list.items;
-    }
-
-    fn collectJoins(p: *Planner, node: *const c.LpNode, rels: []plan.Relation, list: *std.ArrayList(plan.Join)) PlanError!void {
-        if (node.kind != c.LP_JOIN_CLAUSE) return;
-        try p.collectJoins(node.u.join.left orelse return p.no(.from), rels, list);
-        const on = node.u.join.on_expr orelse return p.no(.join_kind);
-        const on_node: *const c.LpNode = @ptrCast(on);
-        if (on_node.kind != c.LP_EXPR_BINARY_OP or on_node.u.binary.op != c.LP_OP_EQ) return p.no(.join_condition);
-        const a = try p.joinKey(rels, on_node.u.binary.left orelse return p.no(.join_condition));
-        const b = try p.joinKey(rels, on_node.u.binary.right orelse return p.no(.join_condition));
-        if (a.rel == b.rel) return p.no(.join_condition);
-        try p.checkJoinKeys(rels, a, b);
-        if (a.ty != .int or b.ty != .int) return p.no(.key_type);
-        try list.append(p.arena, .{
-            .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
-            .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
-        });
     }
 
     /// Shipping's join-key rule (`sql_join_run.validateEdges`): `resolvePair`, then `isKeyable`.
@@ -732,66 +777,18 @@ const Planner = struct {
         return p.no(.column);
     }
 
-    fn pushWhere(p: *Planner, where: ?*c.LpNode, rels: []plan.Relation) PlanError!void {
-        const w = where orelse return;
-        const pred = p.lower.predicate(w, 0) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return p.no(.predicate),
-        };
-        var conjuncts: std.ArrayList(syntax.Predicate) = .empty;
-        try splitAnd(p.arena, pred, &conjuncts);
-        for (conjuncts.items) |conj| {
-            const rel_i = try p.conjunctRel(rels, conj);
-            try p.pushConjunct(&rels[rel_i], conj);
+    /// A conjunct that reads one relation is that relation's filter, in ON or in WHERE.
+    fn pushFilters(p: *Planner, s: sql_join.Sides, rels: []plan.Relation) PlanError!void {
+        for (p.conds.items) |n| {
+            const set = try p.reads(s, n);
+            if (@popCount(set) > 1) continue;
+            if (set == 0) return p.no(.where_scope);
+            const pred = p.lower.predicate(n, 0) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.predicate),
+            };
+            try p.pushConjunct(&rels[@ctz(set)], pred);
         }
-    }
-
-    fn conjunctRel(p: *Planner, rels: []plan.Relation, pred: syntax.Predicate) PlanError!usize {
-        var seen: ?usize = null;
-        try p.predRels(rels, pred, &seen);
-        return seen orelse p.no(.where_scope);
-    }
-
-    fn predRels(p: *Planner, rels: []plan.Relation, pred: syntax.Predicate, seen: *?usize) PlanError!void {
-        switch (pred) {
-            .and_, .or_ => |terms| for (terms) |t| try p.predRels(rels, t, seen),
-            .not_ => |inner| try p.predRels(rels, inner.*, seen),
-            .comparison => |c_mp| try p.nameRel(rels, c_mp.operand.column, seen),
-            .null_check => |n| try p.nameRel(rels, n.column, seen),
-            .like => |l| try p.nameRel(rels, l.column, seen),
-            .in_list => |l| try p.nameRel(rels, l.operand.column, seen),
-            .between => |b| try p.nameRel(rels, b.operand.column, seen),
-            .boolean => |n| try p.nameRel(rels, n, seen),
-            .expr_compare => |e| {
-                try p.exprRels(rels, e.left.*, seen);
-                try p.exprRels(rels, e.right.*, seen);
-            },
-            else => return p.no(.where_scope),
-        }
-    }
-
-    fn exprRels(p: *Planner, rels: []plan.Relation, expr: syntax.Expr, seen: *?usize) PlanError!void {
-        switch (expr) {
-            .column => |n| try p.nameRel(rels, n, seen),
-            .negate => |x| try p.exprRels(rels, x.*, seen),
-            .plus => |x| try p.exprRels(rels, x.*, seen),
-            .binary => |b| {
-                try p.exprRels(rels, b.left.*, seen);
-                try p.exprRels(rels, b.right.*, seen);
-            },
-            .call => |c_all| for (c_all.args) |a| try p.exprRels(rels, a.*, seen),
-            else => {},
-        }
-    }
-
-    fn nameRel(p: *Planner, rels: []plan.Relation, raw: []const u8, seen: *?usize) PlanError!void {
-        const dot = std.mem.indexOfScalar(u8, raw, '.') orelse return p.no(.column);
-        const qualifier = raw[0..dot];
-        const idx = for (rels, 0..) |rel, i| {
-            if (std.ascii.eqlIgnoreCase(rel.qualifier, qualifier)) break i;
-        } else return p.no(.column);
-        if (seen.*) |s| if (s != idx) return p.no(.where_scope);
-        seen.* = idx;
     }
 
     fn pushConjunct(p: *Planner, rel: *plan.Relation, conj: syntax.Predicate) PlanError!void {
@@ -841,7 +838,8 @@ const Planner = struct {
     fn relPos(p: *Planner, rel: *const plan.Relation, raw: []const u8) PlanError!usize {
         const name = if (std.mem.indexOfScalar(u8, raw, '.')) |dot| raw[dot + 1 ..] else raw;
         for (rel.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
-        _ = p;
+        // A quoted name comes here in its quoted spelling, which this split does not read: no unknown column.
+        if (std.mem.indexOfScalar(u8, raw, '"') != null) return p.no(.column);
         return error.UnknownColumn;
     }
 
@@ -1487,13 +1485,6 @@ fn intSigned(t: ast.IntType) bool {
         .i8, .i16, .i32, .i64, .i128 => true,
         .u8, .u16, .u32, .u64 => false,
     };
-}
-
-fn splitAnd(arena: std.mem.Allocator, pred: syntax.Predicate, out: *std.ArrayList(syntax.Predicate)) PlanError!void {
-    switch (pred) {
-        .and_ => |terms| for (terms) |t| try splitAnd(arena, t, out),
-        else => try out.append(arena, pred),
-    }
 }
 
 fn foldConst(p: *Planner, k: plan.Const, op: filter_ast.Operator, lit: syntax.Literal) PlanError!Planner.Fold {

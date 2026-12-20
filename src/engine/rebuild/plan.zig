@@ -9,6 +9,9 @@ const scan = @import("../../core/scan.zig");
 
 pub const Source = enum(u16) { _ };
 pub const Rel = enum(u8) { _ };
+/// Index into one root-owned, topological `Plan.stages` list: only the root plan's
+/// `stages` is filled, and a child references only earlier entries.
+pub const StageId = enum(u16) { _ };
 
 pub const Type = union(enum) {
     int: ast.IntType,
@@ -62,12 +65,29 @@ pub const Arm = struct {
     empty: bool = false,
 };
 
+/// Materialized child-plan input (CTE or derived table) for one relation binding.
+/// `filter` applies only to this binding, so a self-joined CTE materializes once.
+pub const StageRef = struct {
+    id: StageId,
+    filter: ?filter_ast.Filter = null,
+};
+
 pub const Relation = struct {
     id: Rel,
     qualifier: []const u8,
     names: []const []const u8,
     types: []const Type,
-    arms: []const Arm,
+    /// Parquet or UNION ALL input arms; empty when `stage` is set.
+    arms: []const Arm = &.{},
+    /// Materialized child stage backing this relation instead of `arms`.
+    stage: ?StageRef = null,
+    /// True when this relation is the null-supplying side of a LEFT (or normalized two-table RIGHT) join.
+    outer: bool = false,
+    /// Bitmask of `Rel` indices that must be placed in the tuple before this relation joins.
+    deps: u64 = 0,
+    /// Non-equality or cross-table ON conjuncts for an outer join, bound against `Plan.row`.
+    /// Evaluated per candidate match before deciding whether a probe row is unmatched.
+    on_residual: ?filter_ast.Filter = null,
 };
 
 pub const Ref = struct { rel: Rel, pos: u32 };
@@ -82,15 +102,26 @@ pub const Key = struct {
 
 /// One ON equality between two relations' keys, its sides as written. The joins are the query's join graph: which
 /// relation is streamed, and so which side of each join is probed and which built, is the runtime's to pick.
-pub const Join = struct { left: Key, right: Key };
+pub const Join = struct {
+    left: Key,
+    right: Key,
+    /// Records which ON clause this equality came from (true for a LEFT/outer ON), for the ordering
+    /// helper's dependency direction; never inferred from an endpoint being outer.
+    is_left: bool = false,
+};
 
 pub const Mode = enum { aggregate, rows };
 
 pub const Plan = struct {
     mode: Mode = .aggregate,
+    /// One root-owned, topological list of deduplicated child plans (CTEs and derived tables):
+    /// only the root plan's `stages` is filled, and a child references only earlier entries.
+    stages: []const *const Plan = &.{},
     relations: []const Relation,
     joins: []const Join,
-    /// Joined row: the relations' columns in FROM order. Keys and aggregate arguments index it.
+    /// Joined row: the relations' columns in FROM order. Keys, aggregate arguments,
+    /// `Relation.on_residual`, and `aggregate.filter` (the joined-row predicate in both modes,
+    /// consumed once before row output or aggregation) index it.
     row: *const schema.FileMetaData,
     keys: []const ast.Expr,
     aggregate: scan.scan_types.BoundAggregate,

@@ -64,3 +64,22 @@ COPY (SELECT (1 + (i * 7) % 1600)::BIGINT AS l_orderkey, (1 + (i * 3) % 22)::BIG
         CAST((i % 11) / 100.0 AS DECIMAL(15,2)) AS l_discount, ['A', 'N', 'R'][1 + i % 3] AS l_returnflag,
         (DATE '1992-01-01' + ((i * 17) % 2500)::INTEGER) AS l_shipdate FROM range(1, 6001) t(i))
   TO 'lineitem.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+-- One key in every type a join key takes (hash_op.zig), each a function of `k`: `kf` streams over three row groups,
+-- `kd` has duplicate, NULL and unmatched keys, and `kd2` is the smaller build a second step joins. The unsigned
+-- columns sit above their signed type's range, `w8` and `z0` hold `u4` and `i4` in another type, and `d4` is `de`
+-- at another scale.
+CREATE MACRO key_cols(k, i) AS TABLE SELECT k::BIGINT AS k, (i % 3)::BIGINT AS p, 'key-' || k AS s,
+        ('b' || k)::BLOB AS bl, ('00000000-0000-0000-0000-' || lpad(k::VARCHAR, 12, '0'))::UUID AS uu,
+        CAST(k + 0.25 AS DECIMAL(9,2)) AS de, CAST(k + 0.25 AS DECIMAL(18,4)) AS d4,
+        CAST(k + 0.25 AS DECIMAL(38,4)) AS d38, (k % 200)::UTINYINT AS u1, (40000 + k)::USMALLINT AS u2,
+        (3000000000 + k)::UINTEGER AS u4, (18000000000000000000 + k)::UBIGINT AS u8, k::INTEGER AS i4,
+        (3000000000 + k)::BIGINT AS w8, k::DECIMAL(6,0) AS z0, (DATE '2000-01-01' + k::INTEGER) AS dt,
+        (TIME '00:00:00' + to_seconds(k)) AS t, (TIMESTAMP '2000-01-01 00:00:00' + to_minutes(k)) AS ts;
+COPY (SELECT c.*, (i % 1000)::BIGINT AS v FROM range(1, 5001) t(i),
+        key_cols(CASE WHEN i % 41 = 0 THEN NULL ELSE (i * 37) % 280 END, i) c ORDER BY i)
+  TO 'kf.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+COPY (SELECT c.*, 'g' || (i % 5) AS g FROM range(1, 601) t(i),
+        key_cols(CASE WHEN i % 29 = 0 THEN NULL ELSE i % 200 END, i) c ORDER BY i)
+  TO 'kd.parquet' (FORMAT parquet);
+COPY (SELECT c.*, 'h' || (i % 4) AS h FROM range(1, 301) t(i), key_cols((i * 3) % 450, i) c ORDER BY i)
+  TO 'kd2.parquet' (FORMAT parquet);

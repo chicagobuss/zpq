@@ -706,16 +706,15 @@ const Planner = struct {
             try p.checkJoinKeys(rels, a, b);
             try p.addJoin(&list, part, a, b);
         }
-        // One equality for each relation after the first: more is a key of two columns or a cycle, fewer a product.
-        if (list.items.len + 1 != rels.len) return p.no(.join_shape);
+        // Relations no equality joins are a product, which is not this slice.
+        for (part) |at| if (at != part[0]) return p.no(.join_shape);
         return list.items;
     }
 
     fn addJoin(p: *Planner, list: *std.ArrayList(plan.Join), part: []usize, a: KeyAt, b: KeyAt) PlanError!void {
-        if (a.ty != .int or b.ty != .int) return p.no(.key_type);
         try list.append(p.arena, .{
-            .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty.int, .op = a.op },
-            .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty.int, .op = b.op },
+            .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty, .op = a.op },
+            .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty, .op = b.op },
         });
         const from = part[plan.relIndex(b.rel)];
         for (part) |*slot| {
@@ -743,14 +742,7 @@ const Planner = struct {
         };
     }
 
-    // The probe supports integer lanes. SQL compatibility is checked separately on the original
-    // elements, including for operands the probe cannot take.
-    const KeyAt = struct {
-        rel: plan.Rel,
-        pos: u32,
-        ty: union(enum) { int: plan.Type, unsupported },
-        op: bound_key.Op,
-    };
+    const KeyAt = struct { rel: plan.Rel, pos: u32, ty: plan.Type, op: bound_key.Op };
 
     fn joinKey(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!KeyAt {
         const parsed = keyOperand(node) orelse return p.no(.key_expression);
@@ -759,16 +751,11 @@ const Planner = struct {
             else => return err,
         };
         const ty = rels[plan.relIndex(ref.rel)].types[ref.pos];
-        if (ty != .int and parsed.op != .column) return p.no(.key_expression);
-        return .{
-            .rel = ref.rel,
-            .pos = ref.pos,
-            .ty = switch (ty) {
-                .int, .temporal => .{ .int = ty },
-                else => .unsupported,
-            },
-            .op = parsed.op,
-        };
+        // `column + k` is evaluated by the checked integer reader, which takes signed integers up to BIGINT
+        // (`bound_key.storedBits`): no other type's arithmetic is this slice, unsigned arithmetic included.
+        const adds = ty == .int and bound_key.storedBits(ty.int) != null;
+        if (parsed.op != .column and !adds) return p.no(.key_expression);
+        return .{ .rel = ref.rel, .pos = ref.pos, .ty = ty, .op = parsed.op };
     }
 
     fn findRef(p: *Planner, rels: []plan.Relation, qualifier: []const u8, name: []const u8) PlanError!plan.Ref {
@@ -1822,7 +1809,8 @@ fn containsAgg(node: *const c.LpNode) bool {
     return false;
 }
 
-fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
+/// The schema element of a relation's column of type `ty`: what the joined row's lane of that type holds.
+pub fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
     return switch (ty) {
         .temporal, .binary, .boolean => |src| blk: {
             var elem = src.*;

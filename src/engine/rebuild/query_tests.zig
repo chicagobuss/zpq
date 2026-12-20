@@ -475,7 +475,7 @@ fn sevenSql(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
         resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ "'", path);
     }
     const names = .{ "store_sales", "store_returns", "web_sales", "catalog_sales", "date_dim", "item", "store" } ++
-        .{ "promo", "tag", "customer", "orders", "lineitem", "supplier", "nation", "region" };
+        .{ "promo", "tag", "customer", "orders", "lineitem", "supplier", "nation", "region", "kf", "kd", "kd2" };
     inline for (names) |name| {
         const path = "'src/engine/rebuild/testdata/seven/" ++ name ++ ".parquet'";
         resolved = try std.mem.replaceOwned(u8, a, resolved, "'" ++ name ++ ".parquet'", path);
@@ -1141,12 +1141,27 @@ test "rebuild query: a comma join's WHERE equalities are its join keys, as an ON
     , "SELECT s_store_id, d_qoy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON " ++
         "ss_sold_date_sk = d_date_sk AND d_year = 2000, 'store.parquet' st WHERE s_store_sk = ss_store_sk GROUP " ++
         "BY s_store_id, d_qoy");
-    // What shipping runs as a residual or a key of two columns is not this slice. The frozen CLI answers each: 11
-    // rows, 12 rows, 12 rows (a product) and 13 rows.
+    // What shipping runs as a residual or a product is not this slice. The frozen CLI answers each: 11 rows, 12 rows
+    // (a product) and 13 rows.
     try expectDeclined(.join_condition, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
         "'date_dim.parquet' dd, 'store.parquet' st WHERE ss_sold_date_sk = d_date_sk AND s_store_sk < d_moy GROUP" ++
         " BY d_moy ORDER BY d_moy");
-    try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
+    // Two equalities between the two tables are one key of two columns. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"d_moy":1,"n":17}
+        \\{"d_moy":2,"n":13}
+        \\{"d_moy":3,"n":13}
+        \\{"d_moy":4,"n":12}
+        \\{"d_moy":5,"n":13}
+        \\{"d_moy":6,"n":12}
+        \\{"d_moy":7,"n":13}
+        \\{"d_moy":8,"n":12}
+        \\{"d_moy":9,"n":13}
+        \\{"d_moy":10,"n":12}
+        \\{"d_moy":11,"n":13}
+        \\{"d_moy":12,"n":11}
+        \\
+    , "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
         "'date_dim.parquet' dd WHERE ss_sold_date_sk = d_date_sk AND ss_item_sk = d_moy GROUP BY d_moy ORDER BY " ++
         "d_moy");
     try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
@@ -1330,9 +1345,15 @@ test "rebuild query: TPC-H's Q3 and Q10 as they are written, and Q5's joins with
         "'nation.parquet' nation WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_returnflag = 'R' " ++
         "AND c_nationkey = n_nationkey GROUP BY c_custkey, c_name, c_acctbal, n_name, c_address ORDER BY revenue " ++
         "DESC LIMIT 20");
-    // Q5 as written has c_nationkey = s_nationkey as well: a second key between tables already joined. The CLI
-    // answers 4 rows.
-    try expectDeclined(.join_shape, "SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue FROM" ++
+    // Q5 as written has c_nationkey = s_nationkey as well, which closes a cycle: the table joined last has a key
+    // of two columns, one from each of two tables joined before it. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"n_name":"N-7","revenue":441148.0400}
+        \\{"n_name":"N-12","revenue":437511.2330}
+        \\{"n_name":"N-2","revenue":426818.7849}
+        \\{"n_name":"N-17","revenue":353720.2851}
+        \\
+    , "SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue FROM" ++
         " 'customer.parquet' customer, 'orders.parquet' orders, 'lineitem.parquet' lineitem, 'supplier.parquet' " ++
         "supplier, 'nation.parquet' nation, 'region.parquet' region WHERE c_custkey = o_custkey AND l_orderkey = " ++
         "o_orderkey AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND " ++
@@ -1422,16 +1443,16 @@ test "rebuild query: which equalities between two tables are join keys is shippi
     // Alone, the same equality is the join's only key, and the CLI's error: "the join's key d is not an integer,
     // DATE, TIME or TIMESTAMP column".
     try expectRaised(error.JoinKeyType, on ++ "a.d = b.d");
-    // A second equality whose types do pair is a second key column, in WHERE or in ON, whatever its type: a key of
-    // two columns, which is not this slice. The CLI answers {"n":20}, {"n":20}, {"n":13} (DATE) and {"n":13} (text).
-    try expectDeclined(.join_shape, on ++ "a.k = b.k WHERE a.id = b.id");
-    try expectDeclined(.join_shape, on ++ "a.k = b.k AND a.id = b.id");
-    try expectDeclined(.join_shape, on ++ "a.k = b.k WHERE a.dt = b.dt");
-    try expectDeclined(.key_type, on ++ "a.k = b.k WHERE a.tx = b.tx");
-    // An equality that closes a cycle over three tables: a third key when its types pair ({"n":295} from the CLI), a
+    // A second equality whose types do pair is a second key column, in WHERE or in ON, whatever its type (BIGINT,
+    // DATE, text). The frozen CLI's rows.
+    _ = try expectText("{\"n\":20}\n", on ++ "a.k = b.k WHERE a.id = b.id");
+    _ = try expectText("{\"n\":20}\n", on ++ "a.k = b.k AND a.id = b.id");
+    _ = try expectText("{\"n\":13}\n", on ++ "a.k = b.k WHERE a.dt = b.dt");
+    _ = try expectText("{\"n\":13}\n", on ++ "a.k = b.k WHERE a.tx = b.tx");
+    // An equality that closes a cycle over three tables: a third key when its types pair (the frozen CLI's row), a
     // condition on the joined rows when it is an expression ({"n":249}) or its types do not pair (the CLI's error
     // there is "type mismatch in expression `VARCHAR = BIGINT`", not a join key's).
-    try expectDeclined(.join_shape, three ++ "d_moy = s_store_sk");
+    _ = try expectText("{\"n\":295}\n", three ++ "d_moy = s_store_sk");
     try expectDeclined(.join_condition, three ++ "d_moy + 1 = s_store_sk");
     try expectDeclined(.join_condition, three ++ "s_store_id = d_moy");
 }
@@ -2077,7 +2098,7 @@ test "rebuild query: UINT8 through UINT64 payloads, groups, aggregates and CTEs"
     _ = try expectText("{\"s\":737869762948382063400}\n", "with u as (select k, cast(u8 as decimal(20,0)) as x from " ++ m ++ ") select sum(u.x) as s from u join " ++ o ++ " b on u.k = b.k");
 }
 
-test "rebuild query: unsigned join keys remain declined by name" {
+test "rebuild query: unsigned join keys answer, and arithmetic over one is declined by name" {
     // Frozen CLI:
     //   a.u8 + 1 = b.u8  -> Unsigned64Operand
     //   a.u8 - 1 = b.u8  -> Unsigned64Operand
@@ -2085,13 +2106,14 @@ test "rebuild query: unsigned join keys remain declined by name" {
     //   a.u8 = b.k       -> {"n":0}
     //   a.u1 = b.u1      -> {"n":13}
     //   a.u1 + 1 = b.u1  -> {"n":6}
-    // Unsigned join keys belong to a separate lane; keep openOp declining them (including u64 +/- k).
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 + 1 = b.u8");
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 - 1 = b.u8");
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 = b.u8");
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u8 = b.k");
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u1 = b.u1");
-    try expectDeclined(.key_type, "select count(*) as n" ++ types_on ++ "a.u1 + 1 = b.u1");
+    // An unsigned key is the hash step's. `column + k` is the checked reader's, which reads signed integers only:
+    // binding declines it over an unsigned column, where the reader would wrap or misread the stored bits.
+    try expectDeclined(.key_expression, "select count(*) as n" ++ types_on ++ "a.u8 + 1 = b.u8");
+    try expectDeclined(.key_expression, "select count(*) as n" ++ types_on ++ "a.u8 - 1 = b.u8");
+    _ = try expectText("{\"n\":13}\n", "select count(*) as n" ++ types_on ++ "a.u8 = b.u8");
+    _ = try expectText("{\"n\":0}\n", "select count(*) as n" ++ types_on ++ "a.u8 = b.k");
+    _ = try expectText("{\"n\":13}\n", "select count(*) as n" ++ types_on ++ "a.u1 = b.u1");
+    try expectDeclined(.key_expression, "select count(*) as n" ++ types_on ++ "a.u1 + 1 = b.u1");
 }
 
 test "rebuild query: BOOLEAN constants, casts, folded filters, aggregates and unions" {
@@ -2394,4 +2416,303 @@ test "rebuild query: unordered row joins merge multi-chunk jobs in (job, seq) or
         \\
     , "SELECT a.idx, b.idx AS r FROM 'big' a JOIN 'big' b ON a.k = b.k WHERE b.idx < 400 LIMIT 4 OFFSET 4094");
     try testing.expect(stats.pairs > 8192);
+}
+
+test "rebuild query: a join key of any type the shipping hash join compares" {
+    const on = "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON ";
+    // `kf`, `kd` and `kd2` hold one key `k` in every type a key takes. A key that is not a signed integer is the
+    // shipping hash join's (hash_op.zig): text, bytes, UUID, DECIMAL of one scale or two, unsigned integers above
+    // their signed type's range, an integer with a DECIMAL or with another width or sign, DATE, TIME and TIMESTAMP.
+    // Each is the same join, so the frozen CLI's rows are the same: 10,107 joined rows from three row groups, NULL
+    // keys on both sides matching nothing.
+    inline for (.{
+        .{ "s", "s" },   .{ "bl", "bl" },  .{ "uu", "uu" },  .{ "de", "de" }, .{ "d4", "d4" }, .{ "d38", "d38" },
+        .{ "de", "d4" }, .{ "d4", "d38" }, .{ "d38", "de" }, .{ "u2", "u2" }, .{ "u4", "u4" }, .{ "u8", "u8" },
+        .{ "u4", "w8" }, .{ "w8", "u4" },  .{ "i4", "z0" },  .{ "z0", "i4" }, .{ "k", "u1" },  .{ "dt", "dt" },
+        .{ "t", "t" },   .{ "ts", "ts" },  .{ "k", "i4" },
+    }) |key| {
+        _ = try expectText(
+            \\{"g":"g2","n":2018,"v":998103}
+            \\{"g":"g4","n":2028,"v":1007486}
+            \\{"g":"g1","n":2022,"v":1011191}
+            \\{"g":"g3","n":2025,"v":1021935}
+            \\{"g":"g0","n":2014,"v":1000820}
+            \\
+        , on ++ "f." ++ key[0] ++ " = d." ++ key[1] ++ " GROUP BY d.g");
+    }
+    // UTINYINT holds `k % 200`, so the streamed table's repeats: joined to itself, or to the BIGINT `k` it is taken
+    // from.
+    inline for (.{
+        .{ "u1", "u1" }, .{ "u1", "k" },
+    }) |key| {
+        _ = try expectText(
+            \\{"g":"g2","n":2838,"v":1413508}
+            \\{"g":"g4","n":2825,"v":1408040}
+            \\{"g":"g1","n":2824,"v":1411117}
+            \\{"g":"g3","n":2825,"v":1417230}
+            \\{"g":"g0","n":2839,"v":1412915}
+            \\
+        , on ++ "f." ++ key[0] ++ " = d." ++ key[1] ++ " GROUP BY d.g");
+    }
+    // Types that pair and values that never meet: UBIGINT above 2^63 with a BIGINT, text with bytes of other
+    // content, a DECIMAL with an integer it never equals. The frozen CLI prints no row.
+    inline for (.{
+        .{ "u8", "w8" }, .{ "u8", "k" }, .{ "s", "bl" }, .{ "z0", "de" }, .{ "u2", "d4" },
+    }) |key| {
+        _ = try expectText("", on ++ "f." ++ key[0] ++ " = d." ++ key[1] ++ " GROUP BY d.g");
+    }
+    // Types the join does not pair are the CLI's error, raised here too: "the join compares dt with a key of another
+    // SQL type".
+    try expectRaised(error.JoinKeyTypeMismatch, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.dt = d.ts");
+    try expectRaised(error.JoinKeyTypeMismatch, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.s = d.k");
+    try expectRaised(error.JoinKeyTypeMismatch, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.dt = d.i4");
+    try expectRaised(error.JoinKeyTypeMismatch, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.t = d.w8");
+    // `column + k` is the checked integer reader's, which reads signed integers: over an unsigned column or a
+    // DECIMAL it is declined. The frozen CLI answers {"n":10055} for the first two and raises "integer overflow in
+    // -" for the third.
+    try expectDeclined(.key_expression, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON " ++
+        "f.u4 + 1 = d.u4");
+    try expectDeclined(.key_expression, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON " ++
+        "f.de + 1 = d.de");
+    try expectDeclined(.key_expression, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON " ++
+        "f.u1 - 1 = d.u1");
+}
+
+test "rebuild query: every equality between a table and those joined before it is one key" {
+    // Two equalities between one pair of tables are one key of two columns, in ON or in WHERE; four of four types
+    // likewise. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"g":"g2","n":673,"v":332783}
+        \\{"g":"g4","n":677,"v":336079}
+        \\{"g":"g1","n":673,"v":335914}
+        \\{"g":"g3","n":675,"v":340995}
+        \\{"g":"g0","n":671,"v":333405}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k AND f.p = " ++
+        "d.p GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":673,"v":332783}
+        \\{"g":"g4","n":677,"v":336079}
+        \\{"g":"g1","n":673,"v":335914}
+        \\{"g":"g3","n":675,"v":340995}
+        \\{"g":"g0","n":671,"v":333405}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f, 'kd.parquet' d WHERE f.k = d.k AND f.p = " ++
+        "d.p GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s AND f.dt =" ++
+        " d.dt AND f.u4 = d.u4 AND f.de = d.d4 GROUP BY d.g");
+    // An equality over `column + k` is a key only where it alone joins two tables (shipping's rule); beside another
+    // key it is a condition on the joined rows, which is not this slice. The frozen CLI answers 5 rows.
+    try expectDeclined(.join_condition, "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.k = d.k AND f.p + 1 = d.p GROUP BY d.g");
+    // Alone, and with a type the integer probe does not take on the other side (a DECIMAL, a UINTEGER), `column + k`
+    // is evaluated by the checked reader before it is hashed, on the probe side or the build side. The frozen CLI's
+    // rows.
+    _ = try expectText(
+        \\{"g":"g3","n":2017,"v":998737}
+        \\{"g":"g0","n":1976,"v":982262}
+        \\{"g":"g2","n":2023,"v":1013409}
+        \\{"g":"g4","n":2024,"v":1024011}
+        \\{"g":"g1","n":2015,"v":1002110}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k + 1 = d.z0 GROUP" ++
+        " BY d.g");
+    _ = try expectText(
+        \\{"g":"g3","n":2017,"v":998737}
+        \\{"g":"g0","n":1976,"v":982262}
+        \\{"g":"g2","n":2023,"v":1013409}
+        \\{"g":"g4","n":2024,"v":1024011}
+        \\{"g":"g1","n":2015,"v":1002110}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.z0 = d.k - 1 GROUP" ++
+        " BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k + 3000000000 = " ++
+        "d.u4 GROUP BY d.g");
+    // It overflows as it does in the integer probe: the CLI's "integer overflow in +" for a BIGINT or an INTEGER, on
+    // either side, and only for rows the WHERE keeps.
+    try expectRaised(error.IntegerOverflowAdd, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet'" ++
+        " d ON f.k + 9223372036854775807 = d.z0");
+    try expectRaised(error.IntegerOverflowAdd, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet'" ++
+        " d ON f.z0 = d.k + 9223372036854775807");
+    try expectRaised(error.IntegerOverflowAdd, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet'" ++
+        " d ON f.i4 + 2147483647 = d.z0");
+    _ = try expectText(
+        \\{"n":0}
+        \\
+    , "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k + 9223372036854775802 = d.z0 WHERE " ++
+        "f.k < 5");
+    // Three tables in a cycle. `kd2` is the smaller build and joins first on its one equality with `kf`, an integer
+    // probe; `kd` then joins on both of its equalities, one read from the streamed row group and one from `kd2`'s
+    // rows.
+    _ = try expectText(
+        \\{"h":"h3","g":"g4","n":123,"v":61221}
+        \\{"h":"h1","g":"g4","n":123,"v":61221}
+        \\{"h":"h2","g":"g3","n":123,"v":59862}
+        \\{"h":"h0","g":"g3","n":123,"v":59862}
+        \\{"h":"h2","g":"g1","n":117,"v":60856}
+        \\{"h":"h0","g":"g1","n":117,"v":60856}
+        \\{"h":"h1","g":"g0","n":120,"v":59520}
+        \\{"h":"h3","g":"g0","n":120,"v":59520}
+        \\{"h":"h0","g":"g4","n":102,"v":51104}
+        \\{"h":"h2","g":"g4","n":102,"v":51104}
+        \\{"h":"h0","g":"g2","n":120,"v":58530}
+        \\{"h":"h2","g":"g2","n":120,"v":58530}
+        \\{"h":"h3","g":"g1","n":105,"v":52365}
+        \\{"h":"h1","g":"g1","n":105,"v":52365}
+        \\{"h":"h2","g":"g0","n":108,"v":55920}
+        \\{"h":"h0","g":"g0","n":108,"v":55920}
+        \\{"h":"h1","g":"g2","n":93,"v":46833}
+        \\{"h":"h3","g":"g2","n":93,"v":46833}
+        \\{"h":"h3","g":"g3","n":108,"v":54092}
+        \\{"h":"h1","g":"g3","n":108,"v":54092}
+        \\
+    , "SELECT e.h, d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k JOIN " ++
+        "'kd2.parquet' e ON d.s = e.s AND f.p = e.p GROUP BY e.h, d.g");
+    // A hash step first and an integer probe of its build after; two hash steps; a hash step whose keys are the
+    // streamed table's UINTEGER (against a BIGINT) and an earlier build's TIMESTAMP.
+    _ = try expectText(
+        \\{"h":"h1","g":"g1","n":315,"v":154005}
+        \\{"h":"h3","g":"g1","n":315,"v":154005}
+        \\{"h":"h2","g":"g0","n":333,"v":166910}
+        \\{"h":"h0","g":"g0","n":333,"v":166910}
+        \\{"h":"h3","g":"g4","n":372,"v":185394}
+        \\{"h":"h1","g":"g4","n":372,"v":185394}
+        \\{"h":"h0","g":"g3","n":372,"v":185538}
+        \\{"h":"h2","g":"g3","n":372,"v":185538}
+        \\{"h":"h1","g":"g2","n":280,"v":143800}
+        \\{"h":"h3","g":"g2","n":280,"v":143800}
+        \\{"h":"h2","g":"g1","n":351,"v":179098}
+        \\{"h":"h0","g":"g1","n":351,"v":179098}
+        \\{"h":"h1","g":"g0","n":360,"v":179280}
+        \\{"h":"h3","g":"g0","n":360,"v":179280}
+        \\{"h":"h2","g":"g4","n":293,"v":145506}
+        \\{"h":"h0","g":"g4","n":293,"v":145506}
+        \\{"h":"h3","g":"g3","n":325,"v":167085}
+        \\{"h":"h1","g":"g3","n":325,"v":167085}
+        \\{"h":"h0","g":"g2","n":360,"v":177420}
+        \\{"h":"h2","g":"g2","n":360,"v":177420}
+        \\
+    , "SELECT e.h, d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s JOIN " ++
+        "'kd2.parquet' e ON d.k = e.k GROUP BY e.h, d.g");
+    _ = try expectText(
+        \\{"h":"h1","g":"g1","n":315,"v":154005}
+        \\{"h":"h3","g":"g1","n":315,"v":154005}
+        \\{"h":"h2","g":"g0","n":333,"v":166910}
+        \\{"h":"h0","g":"g0","n":333,"v":166910}
+        \\{"h":"h3","g":"g4","n":372,"v":185394}
+        \\{"h":"h1","g":"g4","n":372,"v":185394}
+        \\{"h":"h0","g":"g3","n":372,"v":185538}
+        \\{"h":"h2","g":"g3","n":372,"v":185538}
+        \\{"h":"h1","g":"g2","n":280,"v":143800}
+        \\{"h":"h3","g":"g2","n":280,"v":143800}
+        \\{"h":"h2","g":"g1","n":351,"v":179098}
+        \\{"h":"h0","g":"g1","n":351,"v":179098}
+        \\{"h":"h1","g":"g0","n":360,"v":179280}
+        \\{"h":"h3","g":"g0","n":360,"v":179280}
+        \\{"h":"h2","g":"g4","n":293,"v":145506}
+        \\{"h":"h0","g":"g4","n":293,"v":145506}
+        \\{"h":"h3","g":"g3","n":325,"v":167085}
+        \\{"h":"h1","g":"g3","n":325,"v":167085}
+        \\{"h":"h0","g":"g2","n":360,"v":177420}
+        \\{"h":"h2","g":"g2","n":360,"v":177420}
+        \\
+    , "SELECT e.h, d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.uu = d.uu " ++
+        "JOIN 'kd2.parquet' e ON d.dt = e.dt AND f.s = e.s GROUP BY e.h, d.g");
+    _ = try expectText(
+        \\{"h":"h1","g":"g1","n":315}
+        \\{"h":"h3","g":"g1","n":315}
+        \\{"h":"h2","g":"g0","n":333}
+        \\{"h":"h0","g":"g0","n":333}
+        \\{"h":"h3","g":"g4","n":372}
+        \\{"h":"h1","g":"g4","n":372}
+        \\{"h":"h0","g":"g3","n":372}
+        \\{"h":"h2","g":"g3","n":372}
+        \\{"h":"h1","g":"g2","n":280}
+        \\{"h":"h3","g":"g2","n":280}
+        \\{"h":"h2","g":"g1","n":351}
+        \\{"h":"h0","g":"g1","n":351}
+        \\{"h":"h1","g":"g0","n":360}
+        \\{"h":"h3","g":"g0","n":360}
+        \\{"h":"h2","g":"g4","n":293}
+        \\{"h":"h0","g":"g4","n":293}
+        \\{"h":"h3","g":"g3","n":325}
+        \\{"h":"h1","g":"g3","n":325}
+        \\{"h":"h0","g":"g2","n":360}
+        \\{"h":"h2","g":"g2","n":360}
+        \\
+    , "SELECT e.h, d.g, count(*) AS n FROM 'kf.parquet' f JOIN 'kd2.parquet' e ON f.k = e.k JOIN 'kd.parquet' d" ++
+        " ON f.u4 = d.w8 AND e.ts = d.ts GROUP BY e.h, d.g");
+    // The streamed table's filter is the rows probed; a build its filter empties joins nothing; a join that returns
+    // rows keeps probe order, then build order; the streamed table is the largest wherever it is written; unsigned
+    // keys print as themselves.
+    _ = try expectText(
+        \\{"g":"g2","n":211,"v":10016}
+        \\{"g":"g4","n":208,"v":9936}
+        \\{"g":"g1","n":208,"v":10304}
+        \\{"g":"g0","n":197,"v":9465}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s WHERE f.v " ++
+        "< 100 AND d.g <> 'g3' GROUP BY d.g");
+    _ = try expectText(
+        \\{"n":0}
+        \\
+    , "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s WHERE d.k < 0");
+    _ = try expectText(
+        \\{"v":53,"s":"key-1","g":"g1"}
+        \\{"v":106,"s":"key-2","g":"g2"}
+        \\{"v":280,"s":"key-0","g":"g0"}
+        \\{"v":333,"s":"key-1","g":"g1"}
+        \\{"v":386,"s":"key-2","g":"g2"}
+        \\{"v":120,"s":"key-0","g":"g0"}
+        \\{"v":173,"s":"key-1","g":"g1"}
+        \\{"v":226,"s":"key-2","g":"g2"}
+        \\{"v":13,"s":"key-1","g":"g1"}
+        \\{"v":66,"s":"key-2","g":"g2"}
+        \\{"v":240,"s":"key-0","g":"g0"}
+        \\{"v":293,"s":"key-1","g":"g1"}
+        \\{"v":346,"s":"key-2","g":"g2"}
+        \\{"v":80,"s":"key-0","g":"g0"}
+        \\{"v":133,"s":"key-1","g":"g1"}
+        \\{"v":186,"s":"key-2","g":"g2"}
+        \\{"v":360,"s":"key-0","g":"g0"}
+        \\{"v":26,"s":"key-2","g":"g2"}
+        \\{"v":200,"s":"key-0","g":"g0"}
+        \\{"v":253,"s":"key-1","g":"g1"}
+        \\{"v":306,"s":"key-2","g":"g2"}
+        \\
+    , "SELECT f.v, d.s, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s AND f.p = d.p WHERE d.k < 3 " ++
+        "AND f.v < 400");
+    _ = try expectText(
+        \\{"h":"h1","n":818}
+        \\{"h":"h3","n":818}
+        \\{"h":"h2","n":819}
+        \\{"h":"h0","n":819}
+        \\
+    , "SELECT e.h, count(*) AS n FROM 'kd2.parquet' e, 'kf.parquet' f WHERE e.uu = f.uu AND e.d38 = f.de GROUP " ++
+        "BY e.h");
+    _ = try expectText(
+        \\{"u8":18000000000000000000,"u4":3000000000,"n":51}
+        \\{"u8":18000000000000000001,"u4":3000000001,"n":54}
+        \\{"u8":18000000000000000002,"u4":3000000002,"n":54}
+        \\
+    , "SELECT d.u8, f.u4, count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.u8 = d.u8 WHERE f.k < 3 " ++
+        "GROUP BY d.u8, f.u4 ORDER BY d.u8");
 }

@@ -63,6 +63,83 @@ pub const StageEdge = struct {
     is_left: bool = false,
 };
 
+/// The two members an equality joins, and whether an outer join's ON wrote it: all the ordering rules read of an edge.
+pub const Link = struct { left_member: usize, right_member: usize, is_left: bool = false };
+
+pub fn linksOf(a: std.mem.Allocator, edges: []const StageEdge) ![]const Link {
+    const links = try a.alloc(Link, edges.len);
+    for (edges, links) |e, *l| {
+        l.* = .{ .left_member = e.left_member, .right_member = e.right_member, .is_left = e.is_left };
+    }
+    return links;
+}
+
+fn memberBit(member: usize) u64 {
+    return @as(u64, 1) << @intCast(member);
+}
+
+/// Adds to `deps` the members each member waits for before it may join. An outer join's member waits for the other
+/// end of each equality its ON wrote (always an earlier member) and for every member its ON's residual reads
+/// (`residual_reads`), or for member 0 when its ON names no other. A plain member that an INNER equality ties to an
+/// outer join's member waits for that member: joined first, it would meet rows the outer join has yet to pad.
+pub fn outerDeps(deps: []u64, left_join: []const bool, links: []const Link, residual_reads: []const u64) void {
+    for (links) |e| if (e.is_left) {
+        deps[@max(e.left_member, e.right_member)] |= memberBit(@min(e.left_member, e.right_member));
+    };
+    for (deps, left_join, residual_reads, 0..) |*waits, left, reads, i| {
+        if (!left) continue;
+        waits.* |= reads & ~memberBit(i);
+        if (waits.* == 0) waits.* = 1;
+    }
+    for (links) |e| if (!e.is_left) {
+        if (left_join[e.left_member] and !left_join[e.right_member]) deps[e.right_member] |= memberBit(e.left_member);
+        if (left_join[e.right_member] and !left_join[e.left_member]) deps[e.left_member] |= memberBit(e.right_member);
+    };
+}
+
+/// The members that may be the probe, whose rows the join streams. `plain[i]`: member `i` is no outer join's, waits
+/// for none and has no residual. All of them when every member is plain; otherwise those an INNER equality chain of
+/// plain members ties to member 0, and none when member 0 is not plain.
+pub fn probeEligible(a: std.mem.Allocator, plain: []const bool, links: []const Link) ![]bool {
+    const eligible = try a.alloc(bool, plain.len);
+    @memset(eligible, std.mem.allEqual(bool, plain, true));
+    if (eligible[0] or !plain[0]) return eligible;
+    eligible[0] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (links) |e| {
+            const l = e.left_member;
+            const r = e.right_member;
+            if (e.is_left or !plain[l] or !plain[r] or eligible[l] == eligible[r]) continue;
+            eligible[l] = true;
+            eligible[r] = true;
+            changed = true;
+        }
+    }
+    return eligible;
+}
+
+/// The member that joins next: of the unplaced members an equality ties to a placed one, and whose `deps` are all
+/// placed, the one with the fewest rows, the earlier equality on a tie. When there is none, the unplaced member with
+/// the fewest rows whose `deps` are placed, the earlier on a tie: a join with no key. Null when nothing is ready.
+pub fn nextMember(placed: u64, deps: []const u64, rows: []const usize, links: []const Link) ?usize {
+    var next: ?usize = null;
+    for (links) |e| {
+        for ([_]usize{ e.left_member, e.right_member }, [_]usize{ e.right_member, e.left_member }) |there, new| {
+            if (placed & memberBit(there) == 0 or placed & memberBit(new) != 0) continue;
+            if (deps[new] & placed != deps[new]) continue;
+            if (next == null or rows[new] < rows[next.?]) next = new;
+        }
+    }
+    if (next != null) return next;
+    for (rows, deps, 0..) |n, waits, i| {
+        if (placed & memberBit(i) != 0 or waits & placed != waits) continue;
+        if (next == null or n < rows[next.?]) next = i;
+    }
+    return next;
+}
+
 pub const StagePlan = struct {
     members: []const StageMember,
     edges: []const StageEdge,
@@ -519,6 +596,9 @@ pub fn planWithMetas(
 
         const st_deps = try a.alloc(u64, m_count);
         @memset(st_deps, 0);
+        // By LEFT member: the members its ON's residual reads.
+        const ns_reads = try a.alloc(u64, m_count);
+        @memset(ns_reads, 0);
         const res_lists = try a.alloc(std.ArrayList(*c.LpNode), m_count);
         @memset(res_lists, .empty);
         var st_edges: std.ArrayList(StageEdge) = .empty;
@@ -596,8 +676,6 @@ pub fn planWithMetas(
                     const lm = member_of[eq.l];
                     const xm = member_of[eq.x];
                     if (lm != xm and (lm == r_mi or xm == r_mi)) {
-                        const other_m = if (lm == r_mi) xm else lm;
-                        st_deps[r_mi] |= @as(u64, 1) << @intCast(other_m);
                         try st_edges.append(a, .{
                             .left_member = lm,
                             .left = try cols.add(eq.l, eq.l_ref),
@@ -619,8 +697,6 @@ pub fn planWithMetas(
                         const l_fill = try probeExprKey(a, p, sides, metas, markers, raw_stages.items, rs, member_of, eq.lt, eq.l_node);
                         const r_fill = try probeExprKey(a, p, sides, metas, markers, raw_stages.items, rs, member_of, eq.rt, eq.r_node);
                         if (l_fill != .err and r_fill != .err) {
-                            const other_m = if (lm == r_mi) xm else lm;
-                            st_deps[r_mi] |= @as(u64, 1) << @intCast(other_m);
                             const l_ref = try exprOperandWithFill(a, p, &cols, eq.lt, eq.l_node, l_fill.fill());
                             const r_ref = try exprOperandWithFill(a, p, &cols, eq.rt, eq.r_node, r_fill.fill());
                             try st_edges.append(a, .{ .left_member = lm, .left = l_ref, .right_member = xm, .right = r_ref, .is_left = true });
@@ -635,11 +711,9 @@ pub fn planWithMetas(
             for (ns_res.items) |node| {
                 const reads = try sides.reads(node, a);
                 for (0..n) |tbl| if ((reads & (@as(u64, 1) << @intCast(tbl))) != 0) {
-                    const om = member_of[tbl];
-                    if (om != r_mi) st_deps[r_mi] |= @as(u64, 1) << @intCast(om);
+                    ns_reads[r_mi] |= @as(u64, 1) << @intCast(member_of[tbl]);
                 };
             }
-            if (st_deps[r_mi] == 0) st_deps[r_mi] = 1;
         }
 
         for (deferred.items) |ic| {
@@ -673,14 +747,9 @@ pub fn planWithMetas(
             }
         }
 
-        for (st_edges.items) |e| if (!e.is_left) {
-            if (rs.members.items[e.left_member].left_join and !rs.members.items[e.right_member].left_join) {
-                st_deps[e.right_member] |= @as(u64, 1) << @intCast(e.left_member);
-            }
-            if (rs.members.items[e.right_member].left_join and !rs.members.items[e.left_member].left_join) {
-                st_deps[e.left_member] |= @as(u64, 1) << @intCast(e.right_member);
-            }
-        };
+        const left_join = try a.alloc(bool, m_count);
+        for (rs.members.items, left_join) |rm, *left| left.* = rm.left_join;
+        outerDeps(st_deps, left_join, try linksOf(a, st_edges.items), ns_reads);
 
         const members_out = try a.alloc(StageMember, m_count);
         for (rs.members.items, members_out, res_lists) |rm, *m_out, rlist| {
@@ -1058,7 +1127,7 @@ fn ufUnite(parent: []usize, a_idx: usize, b_idx: usize) void {
     if (ra != rb) parent[rb] = ra;
 }
 
-const ExprKeyEq = struct {
+pub const ExprKeyEq = struct {
     lt: usize,
     rt: usize,
     l_node: *c.LpNode,

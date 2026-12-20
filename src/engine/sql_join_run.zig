@@ -526,38 +526,16 @@ fn orderStage(
     const m = stage.members.len;
     const step = try a.alloc(?usize, m);
     @memset(step, null);
-    const eligible = try a.alloc(bool, m);
-    @memset(eligible, false);
-    var has_left = false;
-    for (stage.members) |sm| if (sm.left_join or sm.deps != 0 or sm.residual != null) {
-        has_left = true;
-        break;
-    };
-    if (!has_left) {
-        @memset(eligible, true);
-    } else if (!stage.members[0].left_join and stage.members[0].deps == 0 and stage.members[0].residual == null) {
-        eligible[0] = true;
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (stage.edges) |e| if (!e.is_left) {
-                const l = e.left_member;
-                const r = e.right_member;
-                if (!stage.members[l].left_join and !stage.members[r].left_join and
-                    stage.members[l].deps == 0 and stage.members[r].deps == 0 and
-                    stage.members[l].residual == null and stage.members[r].residual == null)
-                {
-                    if (eligible[l] and !eligible[r]) {
-                        eligible[r] = true;
-                        changed = true;
-                    } else if (eligible[r] and !eligible[l]) {
-                        eligible[l] = true;
-                        changed = true;
-                    }
-                }
-            };
-        }
+    const links = try join_sql.linksOf(a, stage.edges);
+    const plain = try a.alloc(bool, m);
+    const deps = try a.alloc(u64, m);
+    const rows = try a.alloc(usize, m);
+    for (stage.members, views, plain, deps, rows) |sm, v, *is_plain, *waits, *n| {
+        is_plain.* = !sm.left_join and sm.deps == 0 and sm.residual == null;
+        waits.* = sm.deps;
+        n.* = v.rows;
     }
+    const eligible = try join_sql.probeEligible(a, plain, links);
     var probe: usize = 0;
     for (views, 0..) |v, i| if (eligible[i] and v.rows > views[probe].rows) {
         probe = i;
@@ -579,20 +557,7 @@ fn orderStage(
 
     const steps = try a.alloc(join_input.StepSpec, m - 1);
     for (steps, 1..) |*spec, at| {
-        var next: ?usize = null;
-        for (stage.edges) |e| for ([_]usize{ e.left_member, e.right_member }, [_]usize{ e.right_member, e.left_member }) |there, new| {
-            if (step[there] == null or step[new] != null) continue;
-            if ((stage.members[new].deps & placed_mask) != stage.members[new].deps) continue;
-            if (next == null or views[new].rows < views[next.?].rows) next = new;
-        };
-        if (next == null) {
-            for (views, 0..) |v, i| {
-                if (step[i] != null) continue;
-                if ((stage.members[i].deps & placed_mask) != stage.members[i].deps) continue;
-                if (next == null or v.rows < views[next.?].rows) next = i;
-            }
-        }
-        const build = next.?;
+        const build = join_sql.nextMember(placed_mask, deps, rows, links).?;
         step[build] = at;
         placed_mask |= @as(u64, 1) << @intCast(build);
         var keys: std.ArrayList(join_input.KeyPair) = .empty;

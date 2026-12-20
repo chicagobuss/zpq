@@ -1137,9 +1137,9 @@ test "rebuild query: a comma join's WHERE equalities are its join keys, as an ON
     , "SELECT s_store_id, d_qoy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON " ++
         "ss_sold_date_sk = d_date_sk AND d_year = 2000, 'store.parquet' st WHERE s_store_sk = ss_store_sk GROUP " ++
         "BY s_store_id, d_qoy");
-    // What shipping runs as a residual or a product is not this slice. The frozen CLI answers each: 11 rows, 12 rows
-    // (a product) and 13 rows.
-    try expectDeclined(.join_condition, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
+    // A table no equality joins is a product, which is not this slice. The frozen CLI answers each: 11 rows and 12
+    // rows.
+    try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
         "'date_dim.parquet' dd, 'store.parquet' st WHERE ss_sold_date_sk = d_date_sk AND s_store_sk < d_moy GROUP" ++
         " BY d_moy ORDER BY d_moy");
     // Two equalities between the two tables are one key of two columns. The frozen CLI's rows.
@@ -1162,10 +1162,40 @@ test "rebuild query: a comma join's WHERE equalities are its join keys, as an ON
         "d_moy");
     try expectDeclined(.join_shape, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s, " ++
         "'date_dim.parquet' dd GROUP BY d_moy ORDER BY d_moy");
-    try expectDeclined(.join_kind, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
+    // An outer join's key is its ON's, and a WHERE equality joins the table after it. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"d_moy":1,"n":438}
+        \\{"d_moy":2,"n":371}
+        \\{"d_moy":3,"n":373}
+        \\{"d_moy":4,"n":374}
+        \\{"d_moy":5,"n":368}
+        \\{"d_moy":6,"n":371}
+        \\{"d_moy":7,"n":375}
+        \\{"d_moy":8,"n":374}
+        \\{"d_moy":9,"n":363}
+        \\{"d_moy":10,"n":369}
+        \\{"d_moy":11,"n":375}
+        \\{"d_moy":12,"n":374}
+        \\{"d_moy":null,"n":475}
+        \\
+    , "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
         "'date_dim.parquet' dd ON ss_sold_date_sk = d_date_sk GROUP BY d_moy ORDER BY d_moy");
-    // An outer join declines before any WHERE equality becomes a key. The CLI answers 13 rows.
-    try expectDeclined(.join_kind, "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
+    _ = try expectText(
+        \\{"d_moy":1,"n":336}
+        \\{"d_moy":2,"n":284}
+        \\{"d_moy":3,"n":288}
+        \\{"d_moy":4,"n":289}
+        \\{"d_moy":5,"n":280}
+        \\{"d_moy":6,"n":289}
+        \\{"d_moy":7,"n":288}
+        \\{"d_moy":8,"n":286}
+        \\{"d_moy":9,"n":280}
+        \\{"d_moy":10,"n":284}
+        \\{"d_moy":11,"n":287}
+        \\{"d_moy":12,"n":287}
+        \\{"d_moy":null,"n":366}
+        \\
+    , "SELECT d_moy, count(*) AS n FROM 'store_sales.parquet' s LEFT JOIN " ++
         "'date_dim.parquet' dd ON ss_sold_date_sk = d_date_sk, 'store.parquet' st WHERE s_store_sk = ss_store_sk " ++
         "GROUP BY d_moy ORDER BY d_moy");
     // A key equality of two SQL types is the CLI's error in WHERE as in ON: "the join compares d_moy with a key of
@@ -1428,14 +1458,14 @@ test "rebuild query: which equalities between two tables are join keys is shippi
     const three = "SELECT count(*) AS n FROM 'store_sales.parquet' s, 'date_dim.parquet' dd, 'store.parquet' st " ++
         "WHERE ss_sold_date_sk = d_date_sk AND ss_store_sk = s_store_sk AND ";
     // An equality of two columns whose types do not pair as a key (DOUBLE, or DOUBLE with BIGINT) is no key. Between
-    // tables another equality joins, shipping runs it on the joined rows, in WHERE or in ON, and even written before
-    // the key. That is not this slice: declined. The frozen CLI answers {"n":16}, {"n":16}, {"n":0} and {"n":16}.
-    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.d = b.d");
-    try expectDeclined(.join_condition, on ++ "a.k = b.k AND a.d = b.d");
-    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.d = b.id");
-    try expectDeclined(.join_condition, on ++ "a.d = b.d WHERE a.k = b.k");
-    // The same holds for an expression: joined tables keep it as a condition. The CLI answers {"n":0}.
-    try expectDeclined(.join_condition, on ++ "a.k = b.k WHERE a.id + 1 = b.id");
+    // tables another equality joins, it is a condition on the joined rows, as shipping runs it: in WHERE or in ON,
+    // and even written before the key. The frozen CLI's rows.
+    _ = try expectText("{\"n\":16}\n", on ++ "a.k = b.k WHERE a.d = b.d");
+    _ = try expectText("{\"n\":16}\n", on ++ "a.k = b.k AND a.d = b.d");
+    _ = try expectText("{\"n\":0}\n", on ++ "a.k = b.k WHERE a.d = b.id");
+    _ = try expectText("{\"n\":16}\n", on ++ "a.d = b.d WHERE a.k = b.k");
+    // The same holds for an expression: joined tables keep it as a condition.
+    _ = try expectText("{\"n\":0}\n", on ++ "a.k = b.k WHERE a.id + 1 = b.id");
     // Alone, the same equality is the join's only key, and the CLI's error: "the join's key d is not an integer,
     // DATE, TIME or TIMESTAMP column".
     try expectRaised(error.JoinKeyType, on ++ "a.d = b.d");
@@ -1445,12 +1475,12 @@ test "rebuild query: which equalities between two tables are join keys is shippi
     _ = try expectText("{\"n\":20}\n", on ++ "a.k = b.k AND a.id = b.id");
     _ = try expectText("{\"n\":13}\n", on ++ "a.k = b.k WHERE a.dt = b.dt");
     _ = try expectText("{\"n\":13}\n", on ++ "a.k = b.k WHERE a.tx = b.tx");
-    // An equality that closes a cycle over three tables: a third key when its types pair (the frozen CLI's row), a
-    // condition on the joined rows when it is an expression ({"n":249}) or its types do not pair (the CLI's error
-    // there is "type mismatch in expression `VARCHAR = BIGINT`", not a join key's).
+    // An equality that closes a cycle over three tables: a third key when its types pair, a condition on the joined
+    // rows when it is an expression (the frozen CLI's rows). When its types do not pair the CLI's error is "type
+    // mismatch in expression `VARCHAR = BIGINT`", not a join key's: declined, as any predicate that does not bind.
     _ = try expectText("{\"n\":295}\n", three ++ "d_moy = s_store_sk");
-    try expectDeclined(.join_condition, three ++ "d_moy + 1 = s_store_sk");
-    try expectDeclined(.join_condition, three ++ "s_store_id = d_moy");
+    _ = try expectText("{\"n\":249}\n", three ++ "d_moy + 1 = s_store_sk");
+    try expectDeclined(.predicate, three ++ "s_store_id = d_moy");
 }
 
 // Expectations below come verbatim from frozen db97b030 CLI runs recorded in
@@ -2509,8 +2539,15 @@ test "rebuild query: every equality between a table and those joined before it i
     , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s AND f.dt =" ++
         " d.dt AND f.u4 = d.u4 AND f.de = d.d4 GROUP BY d.g");
     // An equality over `column + k` is a key only where it alone joins two tables (shipping's rule); beside another
-    // key it is a condition on the joined rows, which is not this slice. The frozen CLI answers 5 rows.
-    try expectDeclined(.join_condition, "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN " ++
+    // key it is a condition on the joined rows. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"g":"g2","n":455,"v":226635}
+        \\{"g":"g1","n":449,"v":226467}
+        \\{"g":"g3","n":447,"v":226503}
+        \\{"g":"g4","n":448,"v":224181}
+        \\{"g":"g0","n":444,"v":220725}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN " ++
         "'kd.parquet' d ON f.k = d.k AND f.p + 1 = d.p GROUP BY d.g");
     // Alone, and with a type the integer probe does not take on the other side (a DECIMAL, a UINTEGER), `column + k`
     // is evaluated by the checked reader before it is hashed, on the probe side or the build side. The frozen CLI's
@@ -2844,4 +2881,1051 @@ test "rebuild query: mixed int/uint and float/double globs widen for joins, filt
     );
     // Verbatim frozen db97b030 CLI: zpq query: unknown column referenced in expression
     try expectRaised(error.UnknownColumn, try std.fmt.allocPrint(a, "SELECT count(*) AS n{s} WHERE g.V > 0", .{from}));
+}
+
+test "rebuild query: an outer join passes on every probe row WHERE kept, once when nothing matches, and no other row" {
+    // `kf` streams three row groups; its WHERE keeps rows in the middle of each, one of them with a NULL key. Every
+    // kept row has its matches in `kd` (three a key) or one row of NULLs: a key `kd` lacks, a NULL key. A row WHERE
+    // dropped is not a probe row and gets no padded row. Direct rows, then counts; the frozen CLI's rows throughout.
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":990,"k":230,"g":null}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":990,"k":270,"g":null}
+        \\{"v":4,"k":228,"g":null}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":4,"k":268,"g":null}
+        \\{"v":25,"k":205,"g":null}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":25,"k":245,"g":null}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 4 OR f.v = 25" ++
+        " OR f.v = 990");
+    _ = try expectText("{\"n\":30,\"m\":23,\"v\":11155}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 4 OR f.v = 25 OR f.v" ++
+        " = 990");
+    // An ON condition on the padded table alone filters its build: here to nothing, so every row is padded.
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":null}
+        \\{"v":4,"k":188,"g":null}
+        \\{"v":4,"k":228,"g":null}
+        \\{"v":4,"k":268,"g":null}
+        \\{"v":4,"k":28,"g":null}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.k < 0 WHERE f.v = 4");
+    _ = try expectText("{\"n\":5,\"m\":0,\"v\":20}\n", "SELECT count(*) AS n, count(d.k) AS m, sum(f.v) " ++
+        "AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.k < 0 WHERE f.v = 4");
+    // NULL keys alone: none matches, each is kept.
+    _ = try expectText(
+        \\{"v":41,"k":null,"g":null}
+        \\{"v":82,"k":null,"g":null}
+        \\{"v":123,"k":null,"g":null}
+        \\{"v":164,"k":null,"g":null}
+        \\{"v":205,"k":null,"g":null}
+        \\{"v":246,"k":null,"g":null}
+        \\{"v":287,"k":null,"g":null}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":66,"k":null,"g":null}
+        \\{"v":107,"k":null,"g":null}
+        \\{"v":148,"k":null,"g":null}
+        \\{"v":189,"k":null,"g":null}
+        \\{"v":230,"k":null,"g":null}
+        \\{"v":271,"k":null,"g":null}
+        \\{"v":9,"k":null,"g":null}
+        \\{"v":50,"k":null,"g":null}
+        \\{"v":91,"k":null,"g":null}
+        \\{"v":132,"k":null,"g":null}
+        \\{"v":173,"k":null,"g":null}
+        \\{"v":214,"k":null,"g":null}
+        \\{"v":255,"k":null,"g":null}
+        \\{"v":296,"k":null,"g":null}
+        \\{"v":34,"k":null,"g":null}
+        \\{"v":75,"k":null,"g":null}
+        \\{"v":116,"k":null,"g":null}
+        \\{"v":157,"k":null,"g":null}
+        \\{"v":198,"k":null,"g":null}
+        \\{"v":239,"k":null,"g":null}
+        \\{"v":280,"k":null,"g":null}
+        \\{"v":18,"k":null,"g":null}
+        \\{"v":59,"k":null,"g":null}
+        \\{"v":100,"k":null,"g":null}
+        \\{"v":141,"k":null,"g":null}
+        \\{"v":182,"k":null,"g":null}
+        \\{"v":223,"k":null,"g":null}
+        \\{"v":264,"k":null,"g":null}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.k IS NULL AND f.v" ++
+        " < 300");
+    _ = try expectText("{\"n\":36,\"m\":0,\"v\":5490}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.k IS NULL AND f.v < 300");
+    // The smaller table preserved, the larger padded: each `kd2` row meets some seventeen `kf` rows, more than one
+    // drain of pairs for the batch, and the ON's other condition accepts the last few of them, or none. A row is
+    // padded once only when every one of its candidates failed, in whichever drain they came.
+    _ = try expectText(
+        \\{"k":3,"h":"h1","v":999}
+        \\{"k":3,"h":"h1","v":959}
+        \\{"k":3,"h":"h1","v":919}
+        \\{"k":15,"h":"h1","v":915}
+        \\{"k":15,"h":"h1","v":995}
+        \\{"k":27,"h":"h1","v":991}
+        \\{"k":27,"h":"h1","v":951}
+        \\{"k":39,"h":"h1","v":947}
+        \\{"k":51,"h":"h1","v":983}
+        \\{"k":51,"h":"h1","v":943}
+        \\{"k":63,"h":"h1","v":null}
+        \\{"k":75,"h":"h1","v":975}
+        \\{"k":87,"h":"h1","v":971}
+        \\{"k":99,"h":"h1","v":null}
+        \\{"k":111,"h":"h1","v":null}
+        \\{"k":123,"h":"h1","v":null}
+        \\{"k":135,"h":"h1","v":null}
+        \\{"k":147,"h":"h1","v":null}
+        \\{"k":9,"h":"h1","v":997}
+        \\{"k":9,"h":"h1","v":957}
+        \\{"k":21,"h":"h1","v":953}
+        \\{"k":21,"h":"h1","v":913}
+        \\{"k":33,"h":"h1","v":989}
+        \\{"k":45,"h":"h1","v":985}
+        \\{"k":45,"h":"h1","v":945}
+        \\{"k":57,"h":"h1","v":981}
+        \\{"k":69,"h":"h1","v":977}
+        \\{"k":81,"h":"h1","v":null}
+        \\{"k":93,"h":"h1","v":null}
+        \\{"k":105,"h":"h1","v":null}
+        \\{"k":117,"h":"h1","v":null}
+        \\{"k":129,"h":"h1","v":null}
+        \\{"k":141,"h":"h1","v":null}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k AND f.v > e.k + 880 " ++
+        "WHERE e.h = 'h1' AND e.k < 150");
+    _ = try expectText("{\"n\":33,\"m\":21,\"v\":20245}\n", "SELECT count(*) AS n, count(f.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k AND f.v > e.k + 880 WHERE e.h =" ++
+        " 'h1' AND e.k < 150");
+    _ = try expectText(
+        \\{"k":3,"h":"h1","v":null}
+        \\{"k":15,"h":"h1","v":null}
+        \\{"k":27,"h":"h1","v":null}
+        \\{"k":39,"h":"h1","v":null}
+        \\{"k":51,"h":"h1","v":null}
+        \\{"k":63,"h":"h1","v":null}
+        \\{"k":75,"h":"h1","v":null}
+        \\{"k":87,"h":"h1","v":null}
+        \\{"k":99,"h":"h1","v":null}
+        \\{"k":111,"h":"h1","v":null}
+        \\{"k":123,"h":"h1","v":null}
+        \\{"k":135,"h":"h1","v":null}
+        \\{"k":147,"h":"h1","v":null}
+        \\{"k":9,"h":"h1","v":null}
+        \\{"k":21,"h":"h1","v":null}
+        \\{"k":33,"h":"h1","v":null}
+        \\{"k":45,"h":"h1","v":null}
+        \\{"k":57,"h":"h1","v":null}
+        \\{"k":69,"h":"h1","v":null}
+        \\{"k":81,"h":"h1","v":null}
+        \\{"k":93,"h":"h1","v":null}
+        \\{"k":105,"h":"h1","v":null}
+        \\{"k":117,"h":"h1","v":null}
+        \\{"k":129,"h":"h1","v":null}
+        \\{"k":141,"h":"h1","v":null}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k AND f.v > e.k + 5000 " ++
+        "WHERE e.h = 'h1' AND e.k < 150");
+    _ = try expectText("{\"n\":25,\"m\":0,\"v\":null}\n", "SELECT count(*) AS n, count(f.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k AND f.v > e.k + 5000 WHERE e.h " ++
+        "= 'h1' AND e.k < 150");
+    _ = try expectText(
+        \\{"k":3,"h":"h1","v":159}
+        \\{"k":3,"h":"h1","v":439}
+        \\{"k":3,"h":"h1","v":719}
+        \\{"k":3,"h":"h1","v":999}
+        \\{"k":3,"h":"h1","v":279}
+        \\{"k":3,"h":"h1","v":559}
+        \\{"k":3,"h":"h1","v":839}
+        \\{"k":3,"h":"h1","v":119}
+        \\{"k":3,"h":"h1","v":399}
+        \\{"k":3,"h":"h1","v":679}
+        \\{"k":3,"h":"h1","v":959}
+        \\{"k":3,"h":"h1","v":519}
+        \\{"k":3,"h":"h1","v":799}
+        \\{"k":3,"h":"h1","v":79}
+        \\{"k":3,"h":"h1","v":359}
+        \\{"k":3,"h":"h1","v":639}
+        \\{"k":3,"h":"h1","v":919}
+        \\{"k":0,"h":"h2","v":280}
+        \\{"k":0,"h":"h2","v":560}
+        \\{"k":0,"h":"h2","v":840}
+        \\{"k":0,"h":"h2","v":120}
+        \\{"k":0,"h":"h2","v":400}
+        \\{"k":0,"h":"h2","v":680}
+        \\{"k":0,"h":"h2","v":960}
+        \\{"k":0,"h":"h2","v":240}
+        \\{"k":0,"h":"h2","v":520}
+        \\{"k":0,"h":"h2","v":800}
+        \\{"k":0,"h":"h2","v":80}
+        \\{"k":0,"h":"h2","v":360}
+        \\{"k":0,"h":"h2","v":640}
+        \\{"k":0,"h":"h2","v":920}
+        \\{"k":0,"h":"h2","v":200}
+        \\{"k":0,"h":"h2","v":480}
+        \\{"k":0,"h":"h2","v":760}
+        \\{"k":3,"h":"h3","v":159}
+        \\{"k":3,"h":"h3","v":439}
+        \\{"k":3,"h":"h3","v":719}
+        \\{"k":3,"h":"h3","v":999}
+        \\{"k":3,"h":"h3","v":279}
+        \\{"k":3,"h":"h3","v":559}
+        \\{"k":3,"h":"h3","v":839}
+        \\{"k":3,"h":"h3","v":119}
+        \\{"k":3,"h":"h3","v":399}
+        \\{"k":3,"h":"h3","v":679}
+        \\{"k":3,"h":"h3","v":959}
+        \\{"k":3,"h":"h3","v":519}
+        \\{"k":3,"h":"h3","v":799}
+        \\{"k":3,"h":"h3","v":79}
+        \\{"k":3,"h":"h3","v":359}
+        \\{"k":3,"h":"h3","v":639}
+        \\{"k":3,"h":"h3","v":919}
+        \\{"k":0,"h":"h0","v":280}
+        \\{"k":0,"h":"h0","v":560}
+        \\{"k":0,"h":"h0","v":840}
+        \\{"k":0,"h":"h0","v":120}
+        \\{"k":0,"h":"h0","v":400}
+        \\{"k":0,"h":"h0","v":680}
+        \\{"k":0,"h":"h0","v":960}
+        \\{"k":0,"h":"h0","v":240}
+        \\{"k":0,"h":"h0","v":520}
+        \\{"k":0,"h":"h0","v":800}
+        \\{"k":0,"h":"h0","v":80}
+        \\{"k":0,"h":"h0","v":360}
+        \\{"k":0,"h":"h0","v":640}
+        \\{"k":0,"h":"h0","v":920}
+        \\{"k":0,"h":"h0","v":200}
+        \\{"k":0,"h":"h0","v":480}
+        \\{"k":0,"h":"h0","v":760}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k WHERE e.k < 4");
+    _ = try expectText("{\"n\":68,\"m\":68,\"v\":36606}\n", "SELECT count(*) AS n, count(f.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k WHERE e.k < 4");
+    // WHERE is met after the join. A matched row it drops is gone, not padded; a padded row it keeps stays. Where it
+    // cannot keep a padded row the join is INNER (`simplifyLeftJoins`).
+    _ = try expectText(
+        \\{"v":2,"k":234,"g":null}
+        \\{"v":0,"k":200,"g":null}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < 3 AND (d.g IS" ++
+        " NULL OR d.g = 'g1')");
+    _ = try expectText("{\"n\":2,\"m\":0,\"v\":2}\n", "SELECT count(*) AS n, count(d.k) AS m, sum(f.v) " ++
+        "AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < 3 AND (d.g IS NULL OR d.g = " ++
+        "'g1')");
+    _ = try expectText("", "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k =" ++
+        " d.k WHERE f.v < 3 AND d.g = 'g1'");
+    _ = try expectText("{\"n\":0,\"m\":0,\"v\":null}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < 3 AND d.g = 'g1'");
+    // No probe row: no row, and the counts of none.
+    _ = try expectText("", "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k =" ++
+        " d.k WHERE f.v < 0");
+    _ = try expectText("{\"n\":0,\"m\":0,\"v\":null}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < 0");
+}
+
+test "rebuild query: a two-table RIGHT JOIN is the LEFT JOIN of its tables the other way round" {
+    // The second table is preserved and streams, whichever is larger; the select list and its names are as written.
+    // The frozen CLI's rows, in its order, direct and counted.
+    _ = try expectText(
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":2,"s_store_id":"store-B"}
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":2,"s_store_id":"store-B"}
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":2,"s_store_id":"store-B"}
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":2,"s_store_id":"store-B"}
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":2,"s_store_id":"store-B"}
+        \\{"ss_quantity":7,"ss_store_sk":5,"s_store_id":null}
+        \\{"ss_quantity":7,"ss_store_sk":8,"s_store_id":null}
+        \\
+    , "SELECT ss.ss_quantity, ss.ss_store_sk, s.s_store_id FROM 'store.parquet' s RIGHT JOIN " ++
+        "'store_sales.parquet' ss ON ss.ss_store_sk = s.s_store_sk WHERE ss.ss_quantity = 7 AND ss.ss_item_sk < 9");
+    _ = try expectText("{\"n\":17,\"m\":11,\"q\":119}\n", "SELECT count(*) AS n, count(s.s_store_sk) AS " ++
+        "m, sum(ss.ss_quantity) AS q FROM 'store.parquet' s RIGHT JOIN 'store_sales.parquet' ss ON ss.ss_store_sk" ++
+        " = s.s_store_sk WHERE ss.ss_quantity = 7 AND ss.ss_item_sk < 9");
+    _ = try expectText(
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-A"}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-B"}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-C"}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-D"}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":null}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-F"}
+        \\{"ss_quantity":null,"ss_store_sk":null,"s_store_id":"store-G"}
+        \\
+    , "SELECT ss.ss_quantity, ss.ss_store_sk, s.s_store_id FROM 'store_sales.parquet' ss RIGHT JOIN " ++
+        "'store.parquet' s ON ss.ss_store_sk = s.s_store_sk AND ss.ss_quantity = 7 AND ss.ss_item_sk < 4");
+    _ = try expectText("{\"n\":7,\"m\":7,\"q\":null}\n", "SELECT count(*) AS n, count(s.s_store_sk) AS " ++
+        "m, sum(ss.ss_quantity) AS q FROM 'store_sales.parquet' ss RIGHT JOIN 'store.parquet' s ON ss.ss_store_sk" ++
+        " = s.s_store_sk AND ss.ss_quantity = 7 AND ss.ss_item_sk < 4");
+    _ = try expectText(
+        \\{"k":3,"h":"h1","v":null}
+        \\{"k":6,"h":"h2","v":null}
+        \\{"k":9,"h":"h3","v":null}
+        \\{"k":12,"h":"h0","v":null}
+        \\{"k":15,"h":"h1","v":null}
+        \\{"k":18,"h":"h2","v":null}
+        \\{"k":21,"h":"h3","v":null}
+        \\{"k":24,"h":"h0","v":null}
+        \\{"k":27,"h":"h1","v":null}
+        \\{"k":0,"h":"h2","v":null}
+        \\{"k":3,"h":"h3","v":null}
+        \\{"k":6,"h":"h0","v":null}
+        \\{"k":9,"h":"h1","v":null}
+        \\{"k":12,"h":"h2","v":null}
+        \\{"k":15,"h":"h3","v":null}
+        \\{"k":18,"h":"h0","v":null}
+        \\{"k":21,"h":"h1","v":null}
+        \\{"k":24,"h":"h2","v":null}
+        \\{"k":27,"h":"h3","v":null}
+        \\{"k":0,"h":"h0","v":null}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kf.parquet' f RIGHT JOIN 'kd2.parquet' e ON f.k = e.k AND f.v < 30 WHERE e.k " ++
+        "< 30");
+    // The CLI's lookup join refuses a RIGHT JOIN whose padded table repeats a key ("holds a key of k twice: this
+    // build joins N:1 only") or whose ON has a condition over both tables ("a LEFT JOIN's ON is one key equality
+    // with the largest table"). The rows here are the frozen CLI's for the same join written LEFT, which its hash
+    // join answers.
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":990,"k":230,"g":null}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":990,"k":270,"g":null}
+        \\{"v":4,"k":228,"g":null}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":4,"k":268,"g":null}
+        \\{"v":25,"k":205,"g":null}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":25,"k":245,"g":null}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kd.parquet' d RIGHT JOIN 'kf.parquet' f ON f.k = d.k WHERE f.v = 4 OR f.v = " ++
+        "25 OR f.v = 990");
+    _ = try expectText("{\"n\":30,\"m\":23,\"v\":11155}\n", "SELECT count(*) AS n, count(d.k) AS m, " ++
+        "sum(f.v) AS v FROM 'kd.parquet' d RIGHT JOIN 'kf.parquet' f ON f.k = d.k WHERE f.v = 4 OR f.v = 25 OR " ++
+        "f.v = 990");
+    _ = try expectText(
+        \\{"v":1,"k":37,"g":null}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":1,"k":77,"g":null}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":1,"k":117,"g":null}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":1,"k":157,"g":null}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":1,"k":197,"g":null}
+        \\{"v":0,"k":200,"g":null}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kd.parquet' d RIGHT JOIN 'kf.parquet' f ON f.k = d.k AND d.g < 'g2' WHERE f.v" ++
+        " < 2");
+    _ = try expectText(
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":8,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":1,"ss_store_sk":1,"s_store_id":"store-A"}
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":8,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":1,"ss_store_sk":1,"s_store_id":"store-A"}
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":8,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":1,"ss_store_sk":1,"s_store_id":"store-A"}
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":8,"ss_store_sk":null,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":1,"s_store_id":"store-A"}
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":8,"ss_store_sk":7,"s_store_id":"store-G"}
+        \\{"ss_quantity":1,"ss_store_sk":1,"s_store_id":"store-A"}
+        \\{"ss_quantity":8,"ss_store_sk":1,"s_store_id":null}
+        \\{"ss_quantity":1,"ss_store_sk":4,"s_store_id":"store-D"}
+        \\{"ss_quantity":8,"ss_store_sk":4,"s_store_id":null}
+        \\
+    , "SELECT ss.ss_quantity, ss.ss_store_sk, s.s_store_id FROM 'store.parquet' s RIGHT JOIN " ++
+        "'store_sales.parquet' ss ON ss.ss_store_sk = s.s_store_sk AND ss.ss_quantity < s.s_store_sk + 3 WHERE " ++
+        "ss.ss_quantity < 9 AND ss.ss_item_sk < 5");
+    _ = try expectText("{\"n\":33,\"m\":20,\"q\":152}\n", "SELECT count(*) AS n, count(s.s_store_sk) AS " ++
+        "m, sum(ss.ss_quantity) AS q FROM 'store.parquet' s RIGHT JOIN 'store_sales.parquet' ss ON ss.ss_store_sk" ++
+        " = s.s_store_sk AND ss.ss_quantity < s.s_store_sk + 3 WHERE ss.ss_quantity < 9 AND ss.ss_item_sk < 5");
+    // RIGHT JOIN ... USING and a RIGHT JOIN among three tables are the CLI's error ("a join is a tree of N:1
+    // tables"): declined.
+    try expectDeclined(.join_kind, "SELECT count(*) AS n FROM 'kf.parquet' f RIGHT JOIN 'kd.parquet' d " ++
+        "USING (k)");
+}
+
+test "rebuild query: outer joins in a chain, beside inner joins, and INNER where the WHERE makes them so" {
+    // A padded table's key is NULL where it was padded, so the next join keyed on it matches nothing there and pads
+    // in turn. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":"g3","h":null}
+        \\{"v":4,"k":148,"g":"g3","h":null}
+        \\{"v":25,"k":85,"g":"g0","h":null}
+        \\{"v":25,"k":85,"g":"g0","h":null}
+        \\{"v":25,"k":85,"g":"g0","h":null}
+        \\{"v":990,"k":230,"g":null,"h":null}
+        \\{"v":4,"k":188,"g":"g3","h":null}
+        \\{"v":4,"k":188,"g":"g3","h":null}
+        \\{"v":4,"k":188,"g":"g3","h":null}
+        \\{"v":25,"k":null,"g":null,"h":null}
+        \\{"v":990,"k":270,"g":null,"h":null}
+        \\{"v":4,"k":228,"g":null,"h":null}
+        \\{"v":25,"k":165,"g":"g0","h":"h3"}
+        \\{"v":25,"k":165,"g":"g0","h":"h1"}
+        \\{"v":25,"k":165,"g":"g0","h":"h3"}
+        \\{"v":25,"k":165,"g":"g0","h":"h1"}
+        \\{"v":25,"k":165,"g":"g0","h":"h3"}
+        \\{"v":25,"k":165,"g":"g0","h":"h1"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":4,"k":268,"g":null,"h":null}
+        \\{"v":25,"k":205,"g":null,"h":null}
+        \\{"v":990,"k":70,"g":"g0","h":null}
+        \\{"v":990,"k":70,"g":"g0","h":null}
+        \\{"v":990,"k":70,"g":"g0","h":null}
+        \\{"v":4,"k":28,"g":"g3","h":null}
+        \\{"v":4,"k":28,"g":"g3","h":null}
+        \\{"v":4,"k":28,"g":"g3","h":null}
+        \\{"v":25,"k":245,"g":null,"h":null}
+        \\{"v":990,"k":110,"g":"g0","h":null}
+        \\{"v":990,"k":110,"g":"g0","h":null}
+        \\{"v":990,"k":110,"g":"g0","h":null}
+        \\
+    , "SELECT f.v, f.k, d.g, e.h FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k LEFT JOIN " ++
+        "'kd2.parquet' e ON d.k = e.k WHERE f.v = 4 OR f.v = 25 OR f.v = 990");
+    _ = try expectText("{\"n\":14983,\"m\":13468,\"o\":6722,\"v\":7481769}\n", "SELECT count(*) AS n, " ++
+        "count(d.k) AS m, count(e.k) AS o, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k LEFT JOIN 'kd2.parquet' e ON d.k = e.k");
+    // Groups come in first-seen order: the streamed table's rows, each with its matches in join order. An outer
+    // join's table never streams, however large; a table joined INNER after it may not be joined before it.
+    _ = try expectText(
+        \\{"g":"g2","h":null,"n":1378,"v":676883}
+        \\{"g":"g4","h":null,"n":1363,"v":676586}
+        \\{"g":"g1","h":"h1","n":315,"v":154005}
+        \\{"g":"g1","h":"h3","n":315,"v":154005}
+        \\{"g":"g3","h":null,"n":1328,"v":669312}
+        \\{"g":"g0","h":null,"n":1321,"v":654630}
+        \\{"g":null,"h":"h2","n":226,"v":114076}
+        \\{"g":null,"h":"h0","n":226,"v":114076}
+        \\{"g":null,"h":null,"n":1045,"v":522472}
+        \\{"g":"g1","h":null,"n":1356,"v":678088}
+        \\{"g":"g0","h":"h2","n":333,"v":166910}
+        \\{"g":"g0","h":"h0","n":333,"v":166910}
+        \\{"g":null,"h":"h3","n":244,"v":121650}
+        \\{"g":null,"h":"h1","n":244,"v":121650}
+        \\{"g":"g4","h":"h3","n":372,"v":185394}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g3","h":"h0","n":372,"v":185538}
+        \\{"g":"g3","h":"h2","n":372,"v":185538}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g2","h":"h3","n":280,"v":143800}
+        \\{"g":"g1","h":"h2","n":351,"v":179098}
+        \\{"g":"g1","h":"h0","n":351,"v":179098}
+        \\{"g":"g0","h":"h1","n":360,"v":179280}
+        \\{"g":"g0","h":"h3","n":360,"v":179280}
+        \\{"g":"g4","h":"h2","n":293,"v":145506}
+        \\{"g":"g4","h":"h0","n":293,"v":145506}
+        \\{"g":"g3","h":"h3","n":325,"v":167085}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\{"g":"g2","h":"h0","n":360,"v":177420}
+        \\{"g":"g2","h":"h2","n":360,"v":177420}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "LEFT JOIN 'kd2.parquet' e ON f.k = e.k GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":"g2","h":null,"n":1378,"v":676883}
+        \\{"g":"g4","h":null,"n":1363,"v":676586}
+        \\{"g":"g1","h":"h1","n":315,"v":154005}
+        \\{"g":"g1","h":"h3","n":315,"v":154005}
+        \\{"g":"g3","h":null,"n":1328,"v":669312}
+        \\{"g":"g0","h":null,"n":1321,"v":654630}
+        \\{"g":"g1","h":null,"n":1356,"v":678088}
+        \\{"g":"g0","h":"h2","n":333,"v":166910}
+        \\{"g":"g0","h":"h0","n":333,"v":166910}
+        \\{"g":"g4","h":"h3","n":372,"v":185394}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g3","h":"h0","n":372,"v":185538}
+        \\{"g":"g3","h":"h2","n":372,"v":185538}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g2","h":"h3","n":280,"v":143800}
+        \\{"g":"g1","h":"h2","n":351,"v":179098}
+        \\{"g":"g1","h":"h0","n":351,"v":179098}
+        \\{"g":"g0","h":"h1","n":360,"v":179280}
+        \\{"g":"g0","h":"h3","n":360,"v":179280}
+        \\{"g":"g4","h":"h2","n":293,"v":145506}
+        \\{"g":"g4","h":"h0","n":293,"v":145506}
+        \\{"g":"g3","h":"h3","n":325,"v":167085}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\{"g":"g2","h":"h0","n":360,"v":177420}
+        \\{"g":"g2","h":"h2","n":360,"v":177420}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k LEFT " ++
+        "JOIN 'kd2.parquet' e ON d.k = e.k GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":"g1","h":"h1","n":315,"v":154005}
+        \\{"g":"g1","h":"h3","n":315,"v":154005}
+        \\{"g":null,"h":"h2","n":226,"v":114076}
+        \\{"g":null,"h":"h0","n":226,"v":114076}
+        \\{"g":"g0","h":"h2","n":333,"v":166910}
+        \\{"g":"g0","h":"h0","n":333,"v":166910}
+        \\{"g":null,"h":"h3","n":244,"v":121650}
+        \\{"g":null,"h":"h1","n":244,"v":121650}
+        \\{"g":"g4","h":"h3","n":372,"v":185394}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g3","h":"h0","n":372,"v":185538}
+        \\{"g":"g3","h":"h2","n":372,"v":185538}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g2","h":"h3","n":280,"v":143800}
+        \\{"g":"g1","h":"h2","n":351,"v":179098}
+        \\{"g":"g1","h":"h0","n":351,"v":179098}
+        \\{"g":"g0","h":"h1","n":360,"v":179280}
+        \\{"g":"g0","h":"h3","n":360,"v":179280}
+        \\{"g":"g4","h":"h2","n":293,"v":145506}
+        \\{"g":"g4","h":"h0","n":293,"v":145506}
+        \\{"g":"g3","h":"h3","n":325,"v":167085}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\{"g":"g2","h":"h0","n":360,"v":177420}
+        \\{"g":"g2","h":"h2","n":360,"v":177420}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "JOIN 'kd2.parquet' e ON f.k = e.k GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":"g2","h":null,"n":1811,"v":894246}
+        \\{"g":"g4","h":null,"n":1801,"v":894402}
+        \\{"g":"g1","h":null,"n":1794,"v":896982}
+        \\{"g":"g1","h":"h1","n":105,"v":51335}
+        \\{"g":"g1","h":"h3","n":105,"v":51335}
+        \\{"g":"g3","h":null,"n":1799,"v":907161}
+        \\{"g":"g0","h":null,"n":1771,"v":879350}
+        \\{"g":"g0","h":"h2","n":123,"v":61710}
+        \\{"g":"g0","h":"h0","n":123,"v":61710}
+        \\{"g":"g4","h":"h3","n":124,"v":61798}
+        \\{"g":"g4","h":"h1","n":124,"v":61798}
+        \\{"g":"g3","h":"h0","n":124,"v":61846}
+        \\{"g":"g3","h":"h2","n":124,"v":61846}
+        \\{"g":"g2","h":"h1","n":87,"v":44717}
+        \\{"g":"g2","h":"h3","n":87,"v":44717}
+        \\{"g":"g1","h":"h2","n":123,"v":62874}
+        \\{"g":"g1","h":"h0","n":123,"v":62874}
+        \\{"g":"g0","h":"h1","n":120,"v":59760}
+        \\{"g":"g0","h":"h3","n":120,"v":59760}
+        \\{"g":"g4","h":"h2","n":103,"v":51286}
+        \\{"g":"g4","h":"h0","n":103,"v":51286}
+        \\{"g":"g3","h":"h3","n":102,"v":52928}
+        \\{"g":"g3","h":"h1","n":102,"v":52928}
+        \\{"g":"g2","h":"h0","n":120,"v":59140}
+        \\{"g":"g2","h":"h2","n":120,"v":59140}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k LEFT " ++
+        "JOIN 'kd2.parquet' e ON f.k = e.k AND d.p = e.p GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"h":"h1","g":"g3","n":325,"v":167085}
+        \\{"h":"h2","g":"g1","n":351,"v":179098}
+        \\{"h":"h3","g":"g4","n":372,"v":185394}
+        \\{"h":"h0","g":"g2","n":360,"v":177420}
+        \\{"h":"h1","g":"g0","n":360,"v":179280}
+        \\{"h":"h2","g":"g3","n":372,"v":185538}
+        \\{"h":"h3","g":"g1","n":315,"v":154005}
+        \\{"h":"h0","g":"g4","n":293,"v":145506}
+        \\{"h":"h1","g":"g2","n":280,"v":143800}
+        \\{"h":"h2","g":"g0","n":333,"v":166910}
+        \\{"h":"h3","g":"g3","n":325,"v":167085}
+        \\{"h":"h0","g":"g1","n":351,"v":179098}
+        \\{"h":"h1","g":"g4","n":372,"v":185394}
+        \\{"h":"h2","g":"g2","n":360,"v":177420}
+        \\{"h":"h3","g":"g0","n":360,"v":179280}
+        \\{"h":"h0","g":"g3","n":372,"v":185538}
+        \\{"h":"h1","g":"g1","n":315,"v":154005}
+        \\{"h":"h2","g":"g4","n":293,"v":145506}
+        \\{"h":"h3","g":"g2","n":280,"v":143800}
+        \\{"h":"h0","g":"g0","n":333,"v":166910}
+        \\{"h":"h3","g":null,"n":272,"v":121650}
+        \\{"h":"h0","g":null,"n":254,"v":114076}
+        \\{"h":"h1","g":null,"n":272,"v":121650}
+        \\{"h":"h2","g":null,"n":254,"v":114076}
+        \\
+    , "SELECT e.h, d.g, count(*) AS n, sum(f.v) AS v FROM 'kd2.parquet' e LEFT JOIN 'kd.parquet' d ON e.k = d.k" ++
+        " LEFT JOIN 'kf.parquet' f ON e.k = f.k GROUP BY e.h, d.g");
+    _ = try expectText(
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":4,"k":228,"g":null,"h":"h0"}
+        \\{"v":990,"k":270,"g":null,"h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":4,"k":228,"g":null,"h":"h2"}
+        \\{"v":990,"k":270,"g":null,"h":"h0"}
+        \\
+    , "SELECT f.v, f.k, d.g, e.h FROM 'kf.parquet' f JOIN 'kd2.parquet' e ON f.k = e.k LEFT JOIN 'kd.parquet' d" ++
+        " ON e.k = d.k AND d.g < 'g2' WHERE f.v = 4 OR f.v = 990");
+    _ = try expectText(
+        \\{"k":37,"n":3,"m":3}
+        \\{"k":74,"n":3,"m":3}
+        \\{"k":111,"n":3,"m":3}
+        \\{"k":148,"n":2,"m":2}
+        \\{"k":40,"n":3,"m":3}
+        \\{"k":77,"n":3,"m":3}
+        \\{"k":114,"n":3,"m":3}
+        \\{"k":151,"n":2,"m":2}
+        \\{"k":188,"n":3,"m":3}
+        \\{"k":80,"n":3,"m":3}
+        \\{"k":117,"n":3,"m":3}
+        \\{"k":154,"n":3,"m":3}
+        \\{"k":191,"n":3,"m":3}
+        \\{"k":228,"n":1,"m":0}
+        \\{"k":120,"n":3,"m":3}
+        \\{"k":157,"n":3,"m":3}
+        \\{"k":194,"n":3,"m":3}
+        \\{"k":231,"n":1,"m":0}
+        \\{"k":268,"n":1,"m":0}
+        \\{"k":160,"n":3,"m":3}
+        \\{"k":197,"n":3,"m":3}
+        \\{"k":234,"n":1,"m":0}
+        \\{"k":271,"n":1,"m":0}
+        \\{"k":28,"n":3,"m":3}
+        \\{"k":200,"n":1,"m":0}
+        \\
+    , "SELECT f.k, count(*) AS n, count(d.k) AS m FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND" ++
+        " f.v < d.k WHERE f.v < 5 GROUP BY f.k");
+    _ = try expectText("{\"n\":3386,\"m\":3274}\n", "SELECT count(*) AS n, count(f.k) AS m FROM " ++
+        "'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k");
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\{"g":null,"n":1515,"v":758198}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k GROUP" ++
+        " BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\{"g":null,"n":1515,"v":758198}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.s = d.s GROUP" ++
+        " BY d.g");
+    _ = try expectText(
+        \\{"g":"g3","n":2017,"v":998737}
+        \\{"g":"g0","n":1976,"v":982262}
+        \\{"g":"g2","n":2023,"v":1013409}
+        \\{"g":"g4","n":2024,"v":1024011}
+        \\{"g":"g1","n":2015,"v":1002110}
+        \\{"g":null,"n":1532,"v":767017}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k + 1 = d.k " ++
+        "GROUP BY d.g");
+    // A WHERE or an inner ON that no padded row can meet makes the LEFT JOIN an INNER one, and then the largest
+    // table streams as in any inner join: the direct rows are in `kf`'s order. Not so when the condition is in the
+    // LEFT JOIN's own ON.
+    _ = try expectText(
+        \\{"g":"g2","h":null,"n":1378,"v":676883}
+        \\{"g":"g4","h":null,"n":1363,"v":676586}
+        \\{"g":"g3","h":null,"n":1328,"v":669312}
+        \\{"g":"g4","h":"h3","n":372,"v":185394}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g3","h":"h0","n":372,"v":185538}
+        \\{"g":"g3","h":"h2","n":372,"v":185538}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g2","h":"h3","n":280,"v":143800}
+        \\{"g":"g4","h":"h2","n":293,"v":145506}
+        \\{"g":"g4","h":"h0","n":293,"v":145506}
+        \\{"g":"g3","h":"h3","n":325,"v":167085}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\{"g":"g2","h":"h0","n":360,"v":177420}
+        \\{"g":"g2","h":"h2","n":360,"v":177420}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "LEFT JOIN 'kd2.parquet' e ON f.k = e.k WHERE d.g > 'g1' GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":"g1","h":"h1","n":315,"v":154005}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g0","h":"h1","n":360,"v":179280}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "LEFT JOIN 'kd2.parquet' e ON d.k = e.k WHERE e.h = 'h1' GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":"g1","h":"h1","n":315,"v":154005}
+        \\{"g":"g1","h":"h3","n":315,"v":154005}
+        \\{"g":"g0","h":"h2","n":333,"v":166910}
+        \\{"g":"g0","h":"h0","n":333,"v":166910}
+        \\{"g":"g4","h":"h3","n":372,"v":185394}
+        \\{"g":"g4","h":"h1","n":372,"v":185394}
+        \\{"g":"g3","h":"h0","n":372,"v":185538}
+        \\{"g":"g3","h":"h2","n":372,"v":185538}
+        \\{"g":"g2","h":"h1","n":280,"v":143800}
+        \\{"g":"g2","h":"h3","n":280,"v":143800}
+        \\{"g":"g1","h":"h2","n":351,"v":179098}
+        \\{"g":"g1","h":"h0","n":351,"v":179098}
+        \\{"g":"g0","h":"h1","n":360,"v":179280}
+        \\{"g":"g0","h":"h3","n":360,"v":179280}
+        \\{"g":"g4","h":"h2","n":293,"v":145506}
+        \\{"g":"g4","h":"h0","n":293,"v":145506}
+        \\{"g":"g3","h":"h3","n":325,"v":167085}
+        \\{"g":"g3","h":"h1","n":325,"v":167085}
+        \\{"g":"g2","h":"h0","n":360,"v":177420}
+        \\{"g":"g2","h":"h2","n":360,"v":177420}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "JOIN 'kd2.parquet' e ON d.k = e.k GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"g":null,"h":"h2","n":226,"v":114076}
+        \\{"g":null,"h":"h0","n":226,"v":114076}
+        \\{"g":null,"h":null,"n":1045,"v":522472}
+        \\{"g":null,"h":"h3","n":244,"v":121650}
+        \\{"g":null,"h":"h1","n":244,"v":121650}
+        \\
+    , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "LEFT JOIN 'kd2.parquet' e ON f.k = e.k WHERE d.g IS NULL GROUP BY d.g, e.h");
+    _ = try expectText(
+        \\{"k":114,"h":"h2","v":2}
+        \\{"k":117,"h":"h3","v":1}
+        \\{"k":120,"h":"h0","v":0}
+        \\{"k":234,"h":"h2","v":2}
+        \\{"k":114,"h":"h0","v":2}
+        \\{"k":117,"h":"h1","v":1}
+        \\{"k":120,"h":"h2","v":0}
+        \\{"k":234,"h":"h0","v":2}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k WHERE f.v < 3");
+    _ = try expectText(
+        \\{"k":3,"h":"h1","v":null}
+        \\{"k":6,"h":"h2","v":null}
+        \\{"k":9,"h":"h3","v":null}
+        \\{"k":12,"h":"h0","v":null}
+        \\{"k":15,"h":"h1","v":null}
+        \\{"k":18,"h":"h2","v":null}
+        \\{"k":21,"h":"h3","v":null}
+        \\{"k":24,"h":"h0","v":null}
+        \\{"k":27,"h":"h1","v":null}
+        \\{"k":30,"h":"h2","v":null}
+        \\{"k":33,"h":"h3","v":null}
+        \\{"k":36,"h":"h0","v":null}
+        \\{"k":39,"h":"h1","v":null}
+        \\{"k":0,"h":"h2","v":null}
+        \\{"k":3,"h":"h3","v":null}
+        \\{"k":6,"h":"h0","v":null}
+        \\{"k":9,"h":"h1","v":null}
+        \\{"k":12,"h":"h2","v":null}
+        \\{"k":15,"h":"h3","v":null}
+        \\{"k":18,"h":"h0","v":null}
+        \\{"k":21,"h":"h1","v":null}
+        \\{"k":24,"h":"h2","v":null}
+        \\{"k":27,"h":"h3","v":null}
+        \\{"k":30,"h":"h0","v":null}
+        \\{"k":33,"h":"h1","v":null}
+        \\{"k":36,"h":"h2","v":null}
+        \\{"k":39,"h":"h3","v":null}
+        \\{"k":0,"h":"h0","v":null}
+        \\
+    , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k AND f.v < 3 WHERE e.k < " ++
+        "40");
+}
+
+test "rebuild query: JOIN ... USING one column of two tables is its ON" {
+    // The column written bare is the first table's. The frozen CLI's rows.
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d USING (k) GROUP BY d.g");
+    _ = try expectText("{\"n\":11622,\"m\":10107,\"v\":5797733}\n", "SELECT count(*) AS n, count(d.g) AS" ++
+        " m, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d USING (k)");
+    _ = try expectText(
+        \\{"k":148,"v":4,"g":"g3"}
+        \\{"k":148,"v":4,"g":"g3"}
+        \\{"k":85,"v":25,"g":"g0"}
+        \\{"k":85,"v":25,"g":"g0"}
+        \\{"k":85,"v":25,"g":"g0"}
+        \\{"k":188,"v":4,"g":"g3"}
+        \\{"k":188,"v":4,"g":"g3"}
+        \\{"k":188,"v":4,"g":"g3"}
+        \\{"k":null,"v":25,"g":null}
+        \\{"k":228,"v":4,"g":null}
+        \\{"k":165,"v":25,"g":"g0"}
+        \\{"k":165,"v":25,"g":"g0"}
+        \\{"k":165,"v":25,"g":"g0"}
+        \\{"k":268,"v":4,"g":null}
+        \\{"k":205,"v":25,"g":null}
+        \\{"k":28,"v":4,"g":"g3"}
+        \\{"k":28,"v":4,"g":"g3"}
+        \\{"k":28,"v":4,"g":"g3"}
+        \\{"k":245,"v":25,"g":null}
+        \\
+    , "SELECT k, f.v, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d USING (k) WHERE f.v = 4 OR f.v = 25");
+    _ = try expectText(
+        \\{"k":1,"n":54}
+        \\{"k":2,"n":54}
+        \\{"k":3,"n":34}
+        \\{"k":0,"n":51}
+        \\
+    , "SELECT k, count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d USING (k) WHERE k < 4 GROUP BY k");
+    // More columns or more tables are the CLI's error ("JOIN USING supports one column between two tables in this
+    // release"), as is a column one table lacks: declined.
+    try expectDeclined(.join_kind, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d USING (k) " ++
+        "JOIN 'kd2.parquet' e USING (k)");
+    try expectDeclined(.join_kind, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d USING (k, " ++
+        "p)");
+    try expectDeclined(.join_kind, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d USING (g)");
+}
+
+test "rebuild query: a condition over two tables is met on the joined rows, or decides an outer join's matches" {
+    // In an outer join's ON, a condition that is not the key decides which build rows match a probe row, never
+    // whether the probe row stays: over both tables, an expression equality beside the key, the probe table alone,
+    // text, DECIMAL of two scales, DATE. On the padded table alone it filters that table's build. The frozen CLI's
+    // rows.
+    _ = try expectText(
+        \\{"g":"g2","n":197,"v":12272}
+        \\{"g":"g4","n":211,"v":13982}
+        \\{"g":"g1","n":208,"v":13559}
+        \\{"g":"g3","n":208,"v":14657}
+        \\{"g":"g0","n":178,"v":10605}
+        \\{"g":null,"n":4656,"v":2475106}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "f.v < d.k GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":673,"v":332783}
+        \\{"g":"g4","n":677,"v":336079}
+        \\{"g":"g1","n":673,"v":335914}
+        \\{"g":"g3","n":675,"v":340995}
+        \\{"g":"g0","n":671,"v":333405}
+        \\{"g":null,"n":1631,"v":818324}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "f.p + 0 = d.p GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":1020,"v":251810}
+        \\{"g":"g4","n":1024,"v":254883}
+        \\{"g":"g1","n":1008,"v":251189}
+        \\{"g":"g3","n":1003,"v":252762}
+        \\{"g":"g0","n":1004,"v":248050}
+        \\{"g":null,"n":3259,"v":2064369}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "f.v < 500 GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":null,"n":2912,"v":1458493}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "d.g < 'g3' GROUP BY d.g");
+    _ = try expectText("{\"g\":null,\"n\":5000,\"v\":2497500}\n", "SELECT d.g, count(*) AS n, sum(f.v) " ++
+        "AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND f.s < d.s GROUP BY d.g");
+    _ = try expectText("{\"g\":null,\"n\":5000,\"v\":2497500}\n", "SELECT d.g, count(*) AS n, sum(f.v) " ++
+        "AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND f.de < d.d4 GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":1020,"v":251810}
+        \\{"g":"g4","n":1024,"v":254883}
+        \\{"g":"g1","n":1008,"v":251189}
+        \\{"g":"g3","n":1003,"v":252762}
+        \\{"g":"g0","n":1004,"v":248050}
+        \\{"g":null,"n":3259,"v":2064369}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.s = d.s AND " ++
+        "f.dt <= d.dt AND f.v < 500 GROUP BY d.g");
+    // In an inner join's ON or in WHERE it filters the joined rows, padded rows included.
+    _ = try expectText(
+        \\{"g":"g2","n":197,"v":12272}
+        \\{"g":"g4","n":211,"v":13982}
+        \\{"g":"g1","n":208,"v":13559}
+        \\{"g":"g3","n":208,"v":14657}
+        \\{"g":"g0","n":178,"v":10605}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k AND f.v < " ++
+        "d.k GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":402,"v":41192}
+        \\{"g":"g4","n":411,"v":43722}
+        \\{"g":"g1","n":405,"v":43305}
+        \\{"g":"g3","n":414,"v":46881}
+        \\{"g":"g0","n":382,"v":39140}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v " ++
+        "< d.k + 100 GROUP BY d.g");
+    _ = try expectText(
+        \\{"v":1,"k":37,"g":"g2"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\{"v":1,"k":37,"g":"g2"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\{"v":1,"k":37,"g":"g2"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\
+    , "SELECT f.v, d.k, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < d.k AND f.v < 3");
+    _ = try expectText(
+        \\{"g":"g2","n":211,"v":10016}
+        \\{"g":"g4","n":208,"v":9936}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":201,"v":10779}
+        \\{"g":"g0","n":197,"v":9465}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v " ++
+        "< 100 OR d.g = 'g1' GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":"g2","n":211,"v":10016}
+        \\{"g":"g4","n":208,"v":9936}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":201,"v":10779}
+        \\{"g":"g0","n":197,"v":9465}
+        \\{"g":null,"n":149,"v":7407}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE" ++
+        " f.v < 100 OR d.g = 'g1' GROUP BY d.g");
+    _ = try expectText("{\"n\":1515,\"v\":758198}\n", "SELECT count(*) AS n, sum(f.v) AS v FROM " ++
+        "'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE d.k IS NULL");
+    _ = try expectText(
+        \\{"g":"g2","n":197,"v":12272}
+        \\{"g":"g4","n":211,"v":13982}
+        \\{"g":"g1","n":208,"v":13559}
+        \\{"g":"g3","n":208,"v":14657}
+        \\{"g":"g0","n":178,"v":10605}
+        \\{"g":null,"n":1515,"v":758198}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE" ++
+        " f.v < d.k OR d.k IS NULL GROUP BY d.g");
+    // An outer join whose ON has no key is a product the CLI filters ({"n":293055}): declined. So is an ON naming a
+    // table joined after it, the CLI's error.
+    try expectDeclined(.join_shape, "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON " ++
+        "f.v < d.k");
+    try expectDeclined(.join_kind, "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON " ++
+        "f.k = e.k JOIN 'kd2.parquet' e ON f.k = e.k");
+    // A comparison the predicate binder refuses is the CLI's error ("type mismatch in expression `UUID < VARCHAR`",
+    // "`BIGINT = VARCHAR`"): declined.
+    try expectDeclined(.predicate, "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON " ++
+        "f.k = d.k AND f.uu < d.s");
+    try expectDeclined(.predicate, "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON " ++
+        "f.k = d.k AND f.v = d.s");
+}
+
+test "rebuild query: a UUID key joins a UUID, and with text or bytes is declined" {
+    // The hash join does not pair a UUID with text or bytes. The CLI words that refusal two ways ("the join's key uu
+    // is not an integer, DATE, TIME or TIMESTAMP column" from its lookup join for an INNER JOIN, "the join compares
+    // uu with a key of another SQL type" for a LEFT JOIN): declined by name, not raised as either.
+    try expectDeclined(.key_type, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.uu = " ++
+        "d.s");
+    try expectDeclined(.key_type, "SELECT count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.uu = " ++
+        "d.bl");
+    try expectDeclined(.key_type, "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON " ++
+        "f.uu = d.s");
+    _ = try expectText("{\"n\":11622}\n", "SELECT count(*) AS n FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd.parquet' d ON f.uu = d.uu");
 }

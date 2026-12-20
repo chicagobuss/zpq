@@ -23,6 +23,7 @@ const decimal_mod = @import("../../core/parquet/decimal.zig");
 const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
 const hash_join = @import("../../core/join/hash_join.zig");
+const lookup = @import("../../core/join/lookup.zig");
 const owner_support = @import("../../core/scan/owner_support.zig");
 const text_types = @import("../text_types.zig");
 const mem_stage = @import("../mem_stage.zig");
@@ -35,7 +36,8 @@ pub const Decline = enum {
     clause,
     /// FROM is not exactly two relations joined once.
     from,
-    /// Not a plain INNER JOIN ... ON.
+    /// A join shipping's FROM walk does not take: FULL, NATURAL, a RIGHT JOIN of more than two tables, a USING that
+    /// is not one column of two tables, an outer ON that names a table joined later, or a subquery in FROM.
     join_kind,
     /// ON is not one equality between the two relations' keys.
     join_condition,
@@ -69,7 +71,7 @@ pub const Decline = enum {
     arm_types,
     /// A DECIMAL result past 38 digits.
     decimal_width,
-    /// A WHERE conjunct that names two relations, or that cannot be pushed into an arm.
+    /// A conjunct that names no relation, or that cannot be pushed into an arm.
     where_scope,
     /// A join that is not fact to dimension.
     join_shape,
@@ -118,6 +120,9 @@ const ArmScope = struct {
     qualifier: []const u8,
 };
 
+/// One outer join's ON: the relation it pads with NULLs, and its conjuncts' place in `Planner.conds`.
+const OuterOn = struct { rel: usize, lo: usize, hi: usize };
+
 const RelWrite = struct {
     qualifier: []const u8,
     arms: []const ArmWrite,
@@ -134,10 +139,20 @@ const Planner = struct {
     rels: std.ArrayList(RelWrite) = .empty,
     /// The bound relations, for `tableHas`.
     built: []const plan.Relation = &.{},
-    /// The ON conjuncts in FROM order, then the WHERE's: one list, as `sql_join_stage.planWithMetas` reads them.
+    /// Every conjunct: the inner joins' ON conjuncts in FROM order, then each outer join's, then the WHERE's.
     conds: std.ArrayList(*c.LpNode) = .empty,
-    /// How many of `conds` are ON conjuncts. Inner joins read both kinds alike; an outer join's ON would not be.
+    /// How many of `conds` are inner ON conjuncts, and how many are ON conjuncts of either kind. An inner ON and
+    /// the WHERE read alike, as `sql_join_stage.planWithMetas` reads them; an outer join's ON stays its own.
+    inner_len: usize = 0,
     on_len: usize = 0,
+    outers: []const OuterOn = &.{},
+    /// The FROM is the two-table `a RIGHT JOIN b`: relation 0 is `b`, the preserved table, and the join is a LEFT
+    /// JOIN from there on. Only the relations' order knows; every name still resolves by its qualifier.
+    swapped: bool = false,
+    /// By relation: the conjuncts of its outer ON that are neither its own filter nor a key.
+    on_rest: []std.ArrayList(*c.LpNode) = &.{},
+    /// The conjuncts that filter joined rows: over several relations and no key, or over one an outer join pads.
+    across: std.ArrayList(*c.LpNode) = .empty,
     /// Defer a held column decline until shipping has checked the join key types.
     hold_types: bool = false,
     held_column_type: bool = false,
@@ -340,8 +355,9 @@ const Planner = struct {
         p.built = built;
         // Shipping stages CTEs first (`stages.zig:653`); the join route unquotes the outer root after that.
         try sql_join.unquoteAliases(@constCast(root), p.lp);
-        try sql_join.flatten(sel.where, &p.conds, p.arena);
         const tables = try p.sides();
+        try p.normalizeFrom(@constCast(root), tables);
+        try sql_join.flatten(sel.where, &p.conds, p.arena);
         try p.qualify(@constCast(root), tables);
         try p.fillFiles(sel, built);
         const join_list = try p.bindJoins(tables, built);
@@ -352,22 +368,67 @@ const Planner = struct {
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
         const keys = try p.bindKeys(built, grouped, row);
-        return try p.finish(sel, built, join_list, grouped, row, keys);
+        try p.bindOuter(tables, built, join_list, row);
+        var bound = try p.finish(sel, built, join_list, grouped, row, keys);
+        bound.aggregate.filter = try p.rowFilter(tables, row, p.across.items);
+        return bound;
     }
 
-    /// The FROM's tables and its ON conjuncts as shipping reads them (`sql_join.flattenFrom`): a comma is a join
-    /// with no ON. An outer join, USING and NATURAL are not this slice.
+    /// The FROM's tables in order, as shipping lists them (`sql_join.flattenFrom`): a comma is a join with no ON.
+    /// Its conjuncts wait for `normalizeFrom`, which needs the relations bound.
     fn walkFrom(p: *Planner, from: *c.LpNode) PlanError!void {
         if (from.kind != c.LP_JOIN_CLAUSE) return p.no(.from);
         var tables: std.ArrayList(*c.LpNode) = .empty;
-        var outer: std.ArrayList(sql_join.NullSide) = .empty;
-        sql_join.flattenFrom(from, &tables, &p.conds, &outer, p.arena) catch |err| switch (err) {
+        var nulls: std.ArrayList(sql_join.NullSide) = .empty;
+        sql_join.flattenFrom(from, &tables, null, &nulls, p.arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.join_kind),
         };
-        if (outer.items.len != 0) return p.no(.join_kind);
-        p.on_len = p.conds.items.len;
+        // Only the two-table RIGHT JOIN pads its first table.
+        p.swapped = nulls.items.len != 0 and nulls.items[0].table == 0;
+        if (p.swapped) std.mem.swap(*c.LpNode, &tables.items[0], &tables.items[1]);
         for (tables.items) |t| try p.rels.append(p.arena, try p.relWrite(t));
+    }
+
+    /// A subquery in FROM. `flattenFrom` refuses one before any leaf is read, so this is where one would be bound.
+    fn derivedLeaf(p: *Planner, node: *const c.LpNode) PlanError!RelWrite {
+        _ = node;
+        return p.no(.join_kind);
+    }
+
+    /// The FROM as shipping's join routes ready it, in their order (`sql_open`): a LEFT JOIN whose padded rows the
+    /// WHERE or an enclosing INNER ON cannot keep becomes INNER (`simplifyLeftJoins`), and a two-table USING becomes
+    /// its ON (`lowerUsing`). Then the conjuncts are listed by the join that wrote them.
+    fn normalizeFrom(p: *Planner, root: *c.LpNode, s: sql_join.Sides) PlanError!void {
+        var tables: std.ArrayList(*c.LpNode) = .empty;
+        var nulls: std.ArrayList(sql_join.NullSide) = .empty;
+        p.listFrom(root, s, &tables, &nulls) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.join_kind),
+        };
+        p.inner_len = p.conds.items.len;
+        const outers = try p.arena.alloc(OuterOn, nulls.items.len);
+        for (nulls.items, outers) |side, *o| {
+            const rel = if (p.swapped) 1 - side.table else side.table;
+            o.* = .{ .rel = rel, .lo = p.conds.items.len, .hi = p.conds.items.len + side.on.items.len };
+            try p.conds.appendSlice(p.arena, side.on.items);
+        }
+        p.outers = outers;
+        p.on_len = p.conds.items.len;
+    }
+
+    fn listFrom(
+        p: *Planner,
+        root: *c.LpNode,
+        s: sql_join.Sides,
+        tables: *std.ArrayList(*c.LpNode),
+        nulls: *std.ArrayList(sql_join.NullSide),
+    ) sql_join.Error!void {
+        if (try sql_join.leftJoinNodes(p.arena, root)) |nodes| {
+            _ = try sql_join.simplifyLeftJoins(p.arena, root, nodes, s.t);
+        }
+        try sql_join.lowerUsing(p.arena, root, s.t);
+        try sql_join.flattenFrom(root.u.select.from.?, tables, &p.conds, nulls, p.arena);
     }
 
     /// The relations as `sql_join.Sides` names them, so a name resolves and a conjunct is classified by the shipping
@@ -376,14 +437,18 @@ const Planner = struct {
         const n = p.rels.items.len;
         const aliases = try p.arena.alloc([]const u8, n);
         const all = try p.arena.alloc(usize, n);
-        for (p.rels.items, aliases, all, 0..) |rel, *alias, *slot, i| {
+        // One name a table: shipping counts the tables by these (`lowerUsing`, `simplifyLeftJoins`).
+        const paths = try p.arena.alloc([]const u8, n);
+        for (p.rels.items, aliases, all, paths, 0..) |rel, *alias, *slot, *path, i| {
             for (p.rels.items[0..i]) |before| {
                 if (std.ascii.eqlIgnoreCase(before.qualifier, rel.qualifier)) return p.no(.relation);
             }
             alias.* = try p.arena.dupeSentinel(u8, rel.qualifier, 0);
             slot.* = i;
+            path.* = rel.arms[0].path;
         }
-        return .{ .t = .{ .paths = &.{}, .has = tableHas, .rows = &.{}, .ctx = p }, .tables = all, .aliases = aliases };
+        const t: sql_join.Tables = .{ .paths = paths, .has = tableHas, .rows = &.{}, .ctx = p };
+        return .{ .t = t, .tables = all, .aliases = aliases };
     }
 
     fn tableHas(ctx: *const anyopaque, table: usize, name: []const u8) bool {
@@ -422,6 +487,7 @@ const Planner = struct {
     }
 
     fn relWrite(p: *Planner, node: *const c.LpNode) PlanError!RelWrite {
+        if (node.kind == c.LP_FROM_SUBQUERY) return p.derivedLeaf(node);
         if (node.kind != c.LP_FROM_TABLE) return p.no(.from);
         const t = &node.u.from_table;
         if (t.name == null or t.schema != null or t.indexed_by != null) return p.no(.relation);
@@ -669,53 +735,165 @@ const Planner = struct {
         }
     }
 
-    /// The join graph, by shipping's rule for which conjuncts are keys (`sql_join_stage.planWithMetas`). First every
-    /// equality of two columns whose types pair as a key (`sql_join.keyEquality`, `Sides.keyable`), even a second one
-    /// between two relations. Then, of the rest in order, an equality with one relation on each side
-    /// (`exprKeyEquality`) joins them if nothing has yet, and its key types are then checked as `validateEdges`
-    /// checks them. Shipping runs any other conjunct over two relations on the joined rows, which is not this slice.
+    /// The join graph and what is left of every conjunct over several relations, by shipping's rules for a join's
+    /// conjuncts (`sql_join_stage.planWithMetas`). Of the inner ON conjuncts and the WHERE's: every equality of two
+    /// columns whose types pair as a key (`sql_join.keyEquality`, `Sides.keyable`) is one, even a second one between
+    /// two relations, unless the later relation is an outer join's, whose key only its own ON gives. Of an outer
+    /// join's ON: such an equality with that join's relation on one side. Then, of what neither took, in the same
+    /// order: an equality with one relation on each side (`exprKeyEquality`) joins them if nothing has yet, its key
+    /// types checked as `validateEdges` checks them. Any other conjunct of an outer ON decides which rows match
+    /// (`on_rest`); any other filters the joined rows (`across`).
     fn bindJoins(p: *Planner, s: sql_join.Sides, rels: []plan.Relation) PlanError![]const plan.Join {
         var list: std.ArrayList(plan.Join) = .empty;
         var rest: std.ArrayList(*c.LpNode) = .empty;
         // The joined component each relation is in.
         const part = try p.arena.alloc(usize, rels.len);
         for (part, 0..) |*slot, i| slot.* = i;
-        for (p.conds.items) |n| {
+        p.on_rest = try p.arena.alloc(std.ArrayList(*c.LpNode), rels.len);
+        @memset(p.on_rest, .empty);
+        for (p.outers) |o| rels[o.rel].outer = true;
+        for (p.conds.items, 0..) |n, i| {
+            if (i >= p.inner_len and i < p.on_len) continue;
             if (@popCount(try p.reads(s, n)) < 2) continue;
-            const eq = sql_join.keyEquality(s, n) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return p.no(.column),
+            if (try p.columnKeys(s, rels, n)) |eq| if (!rels[@max(eq.l, eq.x)].outer) {
+                try p.addJoin(&list, part, eq.a, eq.b, false);
+                continue;
             };
-            if (eq) |cols| {
-                const a = try p.joinKey(rels, cols.l_ref);
-                const b = try p.joinKey(rels, cols.x_ref);
-                if (hash_join.KeySpec.resolvePair(try p.keyElem(rels, a), try p.keyElem(rels, b))) |_| {
-                    try p.addJoin(&list, part, a, b);
-                    continue;
-                } else |_| {}
-            }
             try rest.append(p.arena, n);
         }
+        for (p.outers) |o| {
+            var later: std.ArrayList(*c.LpNode) = .empty;
+            for (p.conds.items[o.lo..o.hi]) |n| {
+                const set = try p.reads(s, n);
+                // An ON reads its own join's tables: one joined later is not there yet.
+                if (set >> @intCast(o.rel + 1) != 0) return p.no(.join_kind);
+                if (set == @as(u64, 1) << @intCast(o.rel)) continue;
+                if (try p.columnKeys(s, rels, n)) |eq| if (eq.l == o.rel or eq.x == o.rel) {
+                    try p.addJoin(&list, part, eq.a, eq.b, true);
+                    continue;
+                };
+                try later.append(p.arena, n);
+            }
+            for (later.items) |n| {
+                if (try p.exprKeys(s, n)) |eq| if ((eq.lt == o.rel or eq.rt == o.rel) and part[eq.lt] != part[eq.rt]) {
+                    try p.addExprJoin(&list, part, rels, eq, true);
+                    continue;
+                };
+                try p.on_rest[o.rel].append(p.arena, n);
+            }
+        }
         for (rest.items) |n| {
-            const eq = sql_join_stage.exprKeyEquality(p.arena, s, n) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return p.no(.join_condition),
-            } orelse return p.no(.join_condition);
-            if (part[eq.lt] == part[eq.rt]) return p.no(.join_condition);
-            const a = try p.joinKey(rels, eq.l_node);
-            const b = try p.joinKey(rels, eq.r_node);
-            try p.checkJoinKeys(rels, a, b);
-            try p.addJoin(&list, part, a, b);
+            if (try p.exprKeys(s, n)) |eq| if (!rels[@max(eq.lt, eq.rt)].outer and part[eq.lt] != part[eq.rt]) {
+                try p.addExprJoin(&list, part, rels, eq, false);
+                continue;
+            };
+            try p.across.append(p.arena, n);
         }
         // Relations no equality joins are a product, which is not this slice.
         for (part) |at| if (at != part[0]) return p.no(.join_shape);
         return list.items;
     }
 
-    fn addJoin(p: *Planner, list: *std.ArrayList(plan.Join), part: []usize, a: KeyAt, b: KeyAt) PlanError!void {
+    const ColumnKeys = struct { l: usize, x: usize, a: KeyAt, b: KeyAt };
+
+    /// `n` as an equality of two relations' columns whose types pair as one key, or null.
+    fn columnKeys(p: *Planner, s: sql_join.Sides, rels: []plan.Relation, n: *c.LpNode) PlanError!?ColumnKeys {
+        const eq = sql_join.keyEquality(s, n) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.column),
+        } orelse return null;
+        const a = try p.joinKey(rels, eq.l_ref);
+        const b = try p.joinKey(rels, eq.x_ref);
+        _ = hash_join.KeySpec.resolvePair(try p.keyElem(rels, a), try p.keyElem(rels, b)) catch return null;
+        return .{ .l = eq.l, .x = eq.x, .a = a, .b = b };
+    }
+
+    fn exprKeys(p: *Planner, s: sql_join.Sides, n: *c.LpNode) PlanError!?sql_join_stage.ExprKeyEq {
+        return sql_join_stage.exprKeyEquality(p.arena, s, n) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return p.no(.join_condition),
+        };
+    }
+
+    fn addExprJoin(
+        p: *Planner,
+        list: *std.ArrayList(plan.Join),
+        part: []usize,
+        rels: []plan.Relation,
+        eq: sql_join_stage.ExprKeyEq,
+        is_left: bool,
+    ) PlanError!void {
+        const a = try p.joinKey(rels, eq.l_node);
+        const b = try p.joinKey(rels, eq.r_node);
+        try p.checkJoinKeys(rels, a, b);
+        try p.addJoin(list, part, a, b, is_left);
+    }
+
+    /// What an outer join's relation waits for and what its ON still decides, once the joined row is known: the
+    /// order rule is shipping's (`sql_join_stage.outerDeps`).
+    fn bindOuter(
+        p: *Planner,
+        s: sql_join.Sides,
+        rels: []plan.Relation,
+        joins: []const plan.Join,
+        row: *const schema.FileMetaData,
+    ) PlanError!void {
+        if (p.outers.len == 0) return;
+        const deps = try p.arena.alloc(u64, rels.len);
+        const outer = try p.arena.alloc(bool, rels.len);
+        const on_reads = try p.arena.alloc(u64, rels.len);
+        @memset(deps, 0);
+        for (rels, p.on_rest, outer, on_reads) |*rel, nodes, *is_outer, *set| {
+            is_outer.* = rel.outer;
+            set.* = 0;
+            for (nodes.items) |n| set.* |= try p.reads(s, n);
+            rel.on_residual = try p.rowFilter(s, row, nodes.items);
+        }
+        sql_join_stage.outerDeps(deps, outer, try linksOf(p.arena, joins), on_reads);
+        for (rels, deps) |*rel, waits| rel.deps = waits;
+    }
+
+    /// `nodes` as one predicate over the joined row, every column named as the row names it; null for none.
+    fn rowFilter(
+        p: *Planner,
+        s: sql_join.Sides,
+        row: *const schema.FileMetaData,
+        nodes: []const *c.LpNode,
+    ) PlanError!?filter_ast.Filter {
+        if (nodes.len == 0) return null;
+        const bound = try p.arena.alloc(filter_ast.Filter, nodes.len);
+        for (nodes, bound) |n, *out| {
+            for (try sql_join.columnRefs(n, p.arena)) |ref| {
+                const at = s.at(ref) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return p.no(.column),
+                } orelse return p.no(.column);
+                ref.u.column_ref.table = @constCast(s.aliases[at].ptr);
+            }
+            const pred = p.lower.predicate(n, 0) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.predicate),
+            };
+            out.* = filter_parser.bindSyntax(p.arena, pred, row, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return p.no(.predicate),
+            };
+        }
+        return if (bound.len == 1) bound[0] else try filter_ast.join(p.arena, true, bound);
+    }
+
+    fn addJoin(
+        p: *Planner,
+        list: *std.ArrayList(plan.Join),
+        part: []usize,
+        a: KeyAt,
+        b: KeyAt,
+        is_left: bool,
+    ) PlanError!void {
         try list.append(p.arena, .{
             .left = .{ .producer = plan.bindingId(a.rel), .col_idx = a.pos, .sql = a.ty, .op = a.op },
             .right = .{ .producer = plan.bindingId(b.rel), .col_idx = b.pos, .sql = b.ty, .op = b.op },
+            .is_left = is_left,
         });
         const from = part[plan.relIndex(b.rel)];
         for (part) |*slot| {
@@ -723,13 +901,16 @@ const Planner = struct {
         }
     }
 
-    /// Shipping's join-key rule (`sql_join_run.validateEdges`): `resolvePair`, then `isKeyable`.
+    /// Shipping's join-key rule (`sql_join_run.validateEdges`): `resolvePair`, then `isKeyable`. The CLI reports that
+    /// refusal only when its lookup join, which it asks first, could have read both keys (`lookup.KeyDomain.of`):
+    /// for a key the lookup join does not read (a UUID) it reports the lookup join's own, which is not this slice's.
     fn checkJoinKeys(p: *Planner, rels: []plan.Relation, probe: KeyAt, dim: KeyAt) PlanError!void {
         const l_elem = try p.keyElem(rels, probe);
         const r_elem = try p.keyElem(rels, dim);
         _ = hash_join.KeySpec.resolvePair(l_elem, r_elem) catch {
             if (!hash_join.KeySpec.isKeyable(l_elem)) return error.JoinKeyType;
             if (!hash_join.KeySpec.isKeyable(r_elem)) return error.JoinKeyType;
+            if (lookup.KeyDomain.of(l_elem) == null or lookup.KeyDomain.of(r_elem) == null) return p.no(.key_type);
             return error.JoinKeyTypeMismatch;
         };
     }
@@ -788,12 +969,23 @@ const Planner = struct {
         return p.findRef(rels, std.mem.span(ref.table), std.mem.span(ref.column));
     }
 
-    /// A conjunct that reads one relation is that relation's filter, in ON or in WHERE.
+    /// A conjunct that reads one relation is that relation's filter: in an outer ON when the relation is that
+    /// join's own, and elsewhere unless an outer join pads the relation, whose padded rows the conjunct must still
+    /// meet (`across`).
     fn pushFilters(p: *Planner, s: sql_join.Sides, rels: []plan.Relation) PlanError!void {
-        for (p.conds.items) |n| {
+        for (p.conds.items, 0..) |n, i| {
             const set = try p.reads(s, n);
             if (@popCount(set) > 1) continue;
             if (set == 0) return p.no(.where_scope);
+            const own_on = for (p.outers) |o| {
+                if (i >= o.lo and i < o.hi) break o.rel == @ctz(set);
+            } else null;
+            // Another relation's column alone in an outer ON is one of `bindJoins`' `on_rest`.
+            if (own_on == false) continue;
+            if (own_on == null and rels[@ctz(set)].outer) {
+                try p.across.append(p.arena, n);
+                continue;
+            }
             for (try sql_join.columnRefs(n, p.arena)) |ref| {
                 if (ref.u.column_ref.table == null) return p.no(.column);
             }
@@ -1540,6 +1732,17 @@ const Planner = struct {
         if (src_scale > dst_scale) return p.no(.column_type);
     }
 };
+
+/// The joins as the shipping order rules read them (`sql_join_stage.Link`), by relation.
+pub fn linksOf(a: std.mem.Allocator, joins: []const plan.Join) ![]const sql_join_stage.Link {
+    const links = try a.alloc(sql_join_stage.Link, joins.len);
+    for (joins, links) |j, *l| l.* = .{
+        .left_member = @backingInt(j.left.producer),
+        .right_member = @backingInt(j.right.producer),
+        .is_left = j.is_left,
+    };
+    return links;
+}
 
 fn readsColumn(node: *const c.LpNode) bool {
     if (node.kind == c.LP_EXPR_COLUMN_REF) return true;

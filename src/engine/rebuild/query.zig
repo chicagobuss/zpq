@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const linux = builtin.os.tag == .linux;
 const spawn = @import("../../core/spawn.zig");
 const binder = @import("bind.zig");
+const sql_join_stage = @import("../../core/expr/sql_join_stage.zig");
 const hash_op = @import("hash_op.zig");
 const plan_mod = @import("plan.zig");
 const row_out = @import("row_out.zig");
@@ -286,6 +287,7 @@ const Run = struct {
 
     /// Rows `rows` of `src` as a flat column of the relation's type `ty`, in `a`. A narrower integer widens and a
     /// DECIMAL of a smaller scale is multiplied up by `mul`; nothing narrows. `own` copies text out of `src`'s memory.
+    /// A row of `hash_join.EMPTY` is one an outer join padded: NULL.
     fn lane(
         r: *Run,
         a: std.mem.Allocator,
@@ -301,7 +303,7 @@ const Run = struct {
         const defs = try a.alloc(u32, rows.len);
         var nulls = false;
         for (rows, defs) |row, *d| {
-            d.* = @intFromBool(if (info.def_levels) |dl| dl[row] >= info.max_def else true);
+            d.* = @intFromBool(row != hash_join.EMPTY and if (info.def_levels) |dl| dl[row] >= info.max_def else true);
             nulls = nulls or d.* == 0;
         }
         // A decoded DECIMAL carries its exact integers beside an approximate view: only those are read.
@@ -604,15 +606,17 @@ const Run = struct {
     }
 
     /// The relation to stream, by docs/output-format.md, "Join order", and the shipping `orderStage`
-    /// (`sql_join_run.zig`): the table with the most filtered rows, the earlier in FROM on a tie. The footers settle it
-    /// when one relation's unfiltered arms alone outnumber all any other could keep; only otherwise are the
-    /// relations still in the running counted through their filters. Where the order of joined rows does not show
-    /// (`shows`), every choice gives the same answer and nothing is counted: the most rows the footers allow.
-    fn streamed(r: *Run, rels: []const Rel, shows: bool) !usize {
+    /// (`sql_join_run.zig`): of the relations that may be the probe (`eligible`, which relation 0 always is), the one
+    /// with the most filtered rows, the earlier in FROM on a tie. The footers settle it when one relation's
+    /// unfiltered arms alone outnumber all any other could keep; only otherwise are the relations still in the
+    /// running counted through their filters. Where the order of joined rows does not show (`shows`), every eligible
+    /// choice gives the same answer and nothing is counted: the most rows the footers allow.
+    fn streamed(r: *Run, rels: []const Rel, eligible: []const bool, shows: bool) !usize {
         var best: usize = 0;
         var most: u64 = 0;
         var floor: u64 = 0;
-        for (rels, 0..) |*rel, i| {
+        for (rels, eligible, 0..) |*rel, may, i| {
+            if (!may) continue;
             const rows = footerRows(rel);
             floor = @max(floor, rows.known);
             if (rows.bound > most) {
@@ -621,16 +625,16 @@ const Run = struct {
             }
         }
         if (!shows) return best;
-        const settled = for (rels, 0..) |*rel, i| {
-            if (i == best) continue;
+        const settled = for (rels, eligible, 0..) |*rel, may, i| {
+            if (i == best or !may) continue;
             const other = footerRows(rel).bound;
             const known = footerRows(&rels[best]).known;
             if (other > known or (other == known and i < best)) break false;
         } else true;
         if (settled) return best;
         var largest: ?usize = null;
-        for (rels, 0..) |*rel, i| {
-            if (footerRows(rel).bound < floor) continue;
+        for (rels, eligible, 0..) |*rel, may, i| {
+            if (!may or footerRows(rel).bound < floor) continue;
             const rows = try r.keptCount(rel);
             if (largest == null or rows > most) {
                 largest = i;
@@ -640,48 +644,43 @@ const Run = struct {
         return largest.?;
     }
 
-    /// The plan's joins as the steps that run, each adding one relation to the tuple. As the shipping `orderStage`:
-    /// every step takes, of the relations an unused equality ties to one already placed, the one with the fewest
-    /// filtered rows, the earlier equality on a tie; its key is then every equality between it and the relations
-    /// placed before it, which is where a second equality between two tables or one closing a cycle goes. A row's
-    /// matches nest in step order, which first-seen groups show. Every relation but the streamed one is built by now,
-    /// which gives their rows.
+    /// The plan's joins as the steps that run, each adding one relation to the tuple, in the shipping order
+    /// (`sql_join_stage.nextMember`): every step takes, of the relations an equality ties to one already placed and
+    /// that wait for none still to come, the one with the fewest filtered rows, the earlier equality on a tie. Its
+    /// key is then every equality between it and the relations placed before it, which is where a second equality
+    /// between two tables or one closing a cycle goes. A row's matches nest in step order, which first-seen groups
+    /// show. Every relation but the streamed one is built by now, which gives their rows.
     fn joinOrder(
         r: *Run,
         a: std.mem.Allocator,
-        written: []const plan_mod.Join,
+        p: *const plan_mod.Plan,
         rels: []const Rel,
         stream: usize,
     ) ![]Step {
-        const placed = try a.alloc(bool, rels.len);
-        @memset(placed, false);
-        placed[stream] = true;
+        const links = try binder.linksOf(a, p.joins);
+        const deps = try a.alloc(u64, rels.len);
+        const rows = try a.alloc(usize, rels.len);
+        for (rels, deps, rows) |*rel, *waits, *n| {
+            waits.* = rel.of.deps;
+            n.* = rel.built.num_rows;
+        }
+        var placed = @as(u64, 1) << @intCast(stream);
         const steps = try a.alloc(Step, rels.len - 1);
         for (steps) |*step| {
-            var new: ?usize = null;
-            for (written) |j| {
-                const left: usize = @backingInt(j.left.producer);
-                const right: usize = @backingInt(j.right.producer);
-                // Both placed is an equality already in a step's key; neither is not joinable yet.
-                if (placed[left] == placed[right]) continue;
-                const build = if (placed[left]) right else left;
-                if (new != null and rels[build].built.num_rows >= rels[new.?].built.num_rows) continue;
-                new = build;
-            }
-            // A relation no equality reaches is a product with the rest.
-            const build = new orelse return r.no(.join_shape);
+            const build = sql_join_stage.nextMember(placed, deps, rows, links) orelse return r.no(.join_shape);
             var pairs: std.ArrayList(hash_op.Pair) = .empty;
-            for (written) |j| {
-                const left: usize = @backingInt(j.left.producer);
-                const right: usize = @backingInt(j.right.producer);
-                if (left == build and placed[right]) try pairs.append(a, .{ .probe = j.right, .build = j.left });
-                if (right == build and placed[left]) try pairs.append(a, .{ .probe = j.left, .build = j.right });
-            }
-            placed[build] = true;
+            for (p.joins) |j| for ([_]plan_mod.Key{ j.left, j.right }, [_]plan_mod.Key{ j.right, j.left }) |mine, other| {
+                const from: usize = @backingInt(other.producer);
+                if (@backingInt(mine.producer) != build or placed >> @intCast(from) & 1 == 0) continue;
+                try pairs.append(a, .{ .probe = other, .build = mine });
+            };
+            // A relation no equality reaches is a product with the rest.
+            if (pairs.items.len == 0) return r.no(.join_shape);
+            placed |= @as(u64, 1) << @intCast(build);
             step.* = .{ .build = build, .pairs = pairs.items };
-            if (pairs.items.len != 1) continue;
+            // The integer probe drops a row without a match, which an outer join keeps (`probeOuter`).
+            if (pairs.items.len != 1 or rels[build].of.outer) continue;
             const only = pairs.items[0];
-            // A build's unmatched probe rows are not in an INNER JOIN's answer.
             if (readerBinding(only.probe)) |probe| if (readerBinding(only.build)) |built| {
                 step.fast = .{ .probe = probe, .build = built, .selective = true };
             };
@@ -728,6 +727,7 @@ const Run = struct {
         prev: ?[]const []u32,
     ) anyerror!void {
         const step = x.steps[k];
+        if (x.rels[step.build].of.outer) return r.probeOuter(x, k, reached, selected, prev);
         const probed: @FieldType(bound_key.Source, "rows") = .{ .batch = reached, .selected = selected };
         switch (x.ops[k]) {
             inline else => |*op, tag| {
@@ -749,27 +749,141 @@ const Run = struct {
                             for (out[before.build][0..n], pairs.probe[0..n]) |*to, i| to.* = rows[before.build][i];
                         }
                     } else @memcpy(out[x.fact][0..n], pairs.probe[0..n]);
-                    if (k + 1 == x.ops.len) {
-                        try r.emit(x, out, n);
-                        continue;
-                    }
-                    const next = x.steps[k + 1];
-                    _ = x.keys[k].reset(.retain_capacity);
-                    // The next step's keys are columns of the streamed row group or of earlier builds, each read at
-                    // the row a tuple holds of its relation.
-                    const cols = x.key_cols[k];
-                    for (next.pairs, 0..) |pair, i| {
-                        const from: usize = @backingInt(pair.probe.producer);
-                        const pos = pair.probe.col_idx;
-                        const held = if (from == x.fact) x.batch.cols else x.rels[from].built.cols;
-                        const ty = x.rels[from].of.types[pos];
-                        const at = if (next.fast == null) i else pos;
-                        cols[at] = try r.lane(x.keys[k].allocator(), held[pos], ty, 1, false, out[from][0..n], false);
-                    }
-                    try r.stage(x, k + 1, &.{ .cols = cols, .num_rows = n }, null, out);
+                    try r.forward(x, k, n);
                 }
             },
         }
+    }
+
+    /// Step `k` when it is an outer join's: every probe row goes on, with each build row its key matches and its
+    /// ON's other conjuncts (`Relation.on_residual`) accept, or once with no build row (`hash_join.EMPTY`) when
+    /// there is none. As the shipping `join_stage.probeLeftOrResidual`, but that only the rows `selected` keeps are
+    /// probe rows: a row WHERE dropped must not come back padded.
+    fn probeOuter(
+        r: *Run,
+        x: *Exec,
+        k: usize,
+        reached: *const Batch,
+        selected: Selected,
+        prev: ?[]const []u32,
+    ) anyerror!void {
+        const step = x.steps[k];
+        const op = &x.ops[k].hash;
+        const prepared = try op.begin(reached.cols, reached.num_rows, selected);
+        var probe_rows: ProbeRows = .{ .selected = if (selected) |s| s.iterator() else null, .len = reached.num_rows };
+        // The probe row whose matches are being read, and whether one has gone on.
+        var open: ?u32 = null;
+        var matched = false;
+        var n: usize = 0;
+        var cursor: hash_join.Cursor = .{};
+        var done = false;
+        while (!done) {
+            var pairs: hash_join.Pairs = .{ .probe = x.probe[k], .build = x.matches[k][step.build] };
+            done = try op.drain(&prepared, &cursor, &pairs);
+            const accepted = try r.onResidual(x, k, &pairs, prev);
+            for (pairs.probe[0..pairs.len], pairs.build[0..pairs.len], 0..) |row, match, i| {
+                // Pairs come in probe order: the rows before this one that had none are passed on the way.
+                while (open == null or open.? != row) {
+                    if (open != null and !matched) try r.push(x, k, prev, &n, open.?, hash_join.EMPTY);
+                    open = probe_rows.next();
+                    matched = false;
+                }
+                if (accepted) |sel| if (!sel.isActive(i)) continue;
+                matched = true;
+                try r.push(x, k, prev, &n, row, match);
+            }
+        }
+        // The last row read, then the rows after it, which had no pair.
+        while (true) {
+            if (open != null and !matched) try r.push(x, k, prev, &n, open.?, hash_join.EMPTY);
+            open = probe_rows.next() orelse break;
+            matched = false;
+        }
+        if (n != 0) try r.forward(x, k, n);
+    }
+
+    /// The pairs of one drain that the step's other ON conjuncts accept, evaluated over the joined row as far as it
+    /// is joined; null when the key is all the ON has.
+    fn onResidual(
+        r: *Run,
+        x: *Exec,
+        k: usize,
+        pairs: *const hash_join.Pairs,
+        prev: ?[]const []u32,
+    ) !?selection.SelectionVector {
+        const step = x.steps[k];
+        const on = x.rels[step.build].of.on_residual orelse return null;
+        if (pairs.len == 0) return null;
+        _ = x.on_arenas[k].reset(.retain_capacity);
+        const a = x.on_arenas[k].allocator();
+        const rows = x.matches[k];
+        for (x.rels, rows, 0..) |*rel, to, i| {
+            const read = std.mem.indexOfScalar(bool, step.on_reads[rel.row..][0..rel.need.len], true) != null;
+            if (i == step.build or !read) continue;
+            for (to[0..pairs.len], pairs.probe[0..pairs.len]) |*row, at| {
+                row.* = if (prev) |tuples| tuples[i][at] else at;
+            }
+        }
+        const cols = try r.gather(a, x, step.on_reads, rows, pairs.len);
+        var sel = try selection.SelectionVector.init(a, pairs.len);
+        try filter_eval.evaluate(on, &.{ .cols = cols, .num_rows = pairs.len }, &sel, x.lookup, a);
+        return sel;
+    }
+
+    /// Adds probe row `row` of step `k` with build row `match` to the step's tuples, which go on when full.
+    fn push(r: *Run, x: *Exec, k: usize, prev: ?[]const []u32, n: *usize, row: u32, match: u32) !void {
+        const out = x.out[k];
+        if (prev) |tuples| {
+            out[x.fact][n.*] = tuples[x.fact][row];
+            for (x.steps[0..k]) |before| out[before.build][n.*] = tuples[before.build][row];
+        } else out[x.fact][n.*] = row;
+        out[x.steps[k].build][n.*] = match;
+        n.* += 1;
+        if (n.* < pair_rows) return;
+        try r.forward(x, k, n.*);
+        n.* = 0;
+    }
+
+    /// The first `n` of step `k`'s tuples go to the next step, or to the fold after the last.
+    fn forward(r: *Run, x: *Exec, k: usize, n: usize) anyerror!void {
+        const out = x.out[k];
+        if (k + 1 == x.ops.len) return r.emit(x, out, n);
+        const next = x.steps[k + 1];
+        _ = x.keys[k].reset(.retain_capacity);
+        // The next step's keys are columns of the streamed row group or of earlier builds, each read at the row a
+        // tuple holds of its relation.
+        const cols = x.key_cols[k];
+        for (next.pairs, 0..) |pair, i| {
+            const from: usize = @backingInt(pair.probe.producer);
+            const pos = pair.probe.col_idx;
+            const held = if (from == x.fact) x.batch.cols else x.rels[from].built.cols;
+            const ty = x.rels[from].of.types[pos];
+            const at = if (next.fast == null) i else pos;
+            cols[at] = try r.lane(x.keys[k].allocator(), held[pos], ty, 1, false, out[from][0..n], false);
+        }
+        try r.stage(x, k + 1, &.{ .cols = cols, .num_rows = n }, null, out);
+    }
+
+    /// The joined row's columns `want` at `n` tuples, `rows[i]` holding each tuple's row of relation `i`: the
+    /// streamed relation's from its decoded row group, a built one's from its build, NULL where it was padded.
+    fn gather(
+        r: *Run,
+        a: std.mem.Allocator,
+        x: *const Exec,
+        want: []const bool,
+        rows: []const []u32,
+        n: usize,
+    ) ![]Batch.Column {
+        const cols = try a.alloc(Batch.Column, want.len);
+        @memset(cols, unread);
+        for (x.rels, rows, 0..) |*rel, at, i| for (0..rel.need.len) |pos| {
+            if (!want[rel.row + pos]) continue;
+            cols[rel.row + pos] = if (i == x.fact)
+                try r.column(a, rel, x.arm, x.decoded, pos, at[0..n], false)
+            else
+                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, at[0..n], false);
+        };
+        return cols;
     }
 
     fn emit(r: *Run, x: *Exec, rows: []const []u32, n: usize) !void {
@@ -783,24 +897,28 @@ const Run = struct {
         }
     }
 
-    /// Folds the joined rows waiting in `x.tuples`: the columns the keys and calls read, gathered in the joined
-    /// row's layout, through the shipping grouped or scalar fold.
+    /// Folds the joined rows waiting in `x.tuples`: those the joined-row predicate keeps, the columns the keys and
+    /// calls read gathered in the joined row's layout, through the shipping grouped or scalar fold or to the rows.
     fn fold(r: *Run, x: *Exec) !void {
-        const n = x.len;
+        var n = x.len;
         if (n == 0) return;
         x.len = 0;
         _ = x.fold_arena.reset(.retain_capacity);
         const a = x.fold_arena.allocator();
-        const cols = try a.alloc(Batch.Column, x.reads.len);
-        @memset(cols, unread);
-        for (x.rels, 0..) |*rel, i| for (0..rel.need.len) |pos| {
-            if (!x.reads[rel.row + pos]) continue;
-            const rows = x.tuples[i][0..n];
-            cols[rel.row + pos] = if (i == x.fact)
-                try r.column(a, rel, x.arm, x.decoded, pos, rows, false)
-            else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, rows, false);
-        };
+        if (x.filter) |filter| {
+            const read = try r.gather(a, x, x.filter_reads, x.tuples, n);
+            var kept = try selection.SelectionVector.init(a, n);
+            try filter_eval.evaluate(filter, &.{ .cols = read, .num_rows = n }, &kept, x.lookup, a);
+            if (kept.count() != n) {
+                n = 0;
+                var it = kept.iterator();
+                while (it.next()) |row| : (n += 1) for (x.tuples) |tuple| {
+                    tuple[n] = tuple[row];
+                };
+                if (n == 0) return;
+            }
+        }
+        const cols = try r.gather(a, x, x.reads, x.tuples, n);
         defer {
             x.folded += n;
             r.stats.pairs += n;
@@ -851,8 +969,6 @@ const Run = struct {
             else => return err,
         };
         r.stats.parses = counts.parses;
-        // Binding pushes every WHERE into an arm; nothing here evaluates one over joined rows.
-        if (p.aggregate.filter != null) return r.no(.where_scope);
         // A tuple holds one row of every relation: each one but the fact is one step's build (`joinOrder`).
         if (p.joins.len == 0) return r.no(.from);
         const q: BoundQuery = .{
@@ -939,10 +1055,22 @@ const Run = struct {
         const a = own.allocator();
         const reads = try agg_plan.consumedColumns(a, q.calls, q.keys, metadata.leafCount(p.row));
 
+        // What a predicate over the joined row reads is read as the fold's columns are, and no further.
+        const filter_reads = try rowReads(a, p.aggregate.filter, reads.len);
+        const on_reads = try a.alloc([]const bool, p.relations.len);
         const rels = try a.alloc(Rel, p.relations.len);
+        const plain = try a.alloc(bool, rels.len);
+        for (p.relations, on_reads, plain) |of, *on, *is_plain| {
+            on.* = try rowReads(a, of.on_residual, reads.len);
+            is_plain.* = !of.outer and of.deps == 0 and of.on_residual == null;
+        }
         var row: usize = 0;
         for (rels, p.relations, 0..) |*rel, *of, i| {
             const need = try a.dupe(bool, reads[row..][0..of.names.len]);
+            for (need, row..) |*wanted, col| {
+                wanted.* = wanted.* or filter_reads[col];
+                for (on_reads) |on| wanted.* = wanted.* or on[col];
+            }
             for (p.joins) |j| for ([_]plan_mod.Key{ j.left, j.right }) |key| {
                 if (@backingInt(key.producer) == i) need[key.col_idx] = true;
             };
@@ -951,11 +1079,14 @@ const Run = struct {
         }
 
         const ordered = orderSensitive(q.calls);
-        const stream = try r.streamed(rels, ordered or p.mode == .rows or (q.keys != null and !p.order_total));
+        const eligible = try sql_join_stage.probeEligible(a, plain, try binder.linksOf(a, p.joins));
+        const shows = ordered or p.mode == .rows or (q.keys != null and !p.order_total);
+        const stream = try r.streamed(rels, eligible, shows);
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
         for (rels, 0..) |*rel, i| if (i != stream) try r.buildDim(build_arena.allocator(), rel);
-        const steps = try r.joinOrder(a, p.joins, rels, stream);
+        const steps = try r.joinOrder(a, p, rels, stream);
+        for (steps) |*step| step.on_reads = on_reads[step.build];
         // A hash step's index is built once and probed by every worker.
         const indexes = try a.alloc(hash_op.Index, steps.len);
         var indexed: usize = 0;
@@ -1006,6 +1137,8 @@ const Run = struct {
             .rels = rels,
             .fact = stream,
             .reads = reads,
+            .filter = p.aggregate.filter,
+            .filter_reads = filter_reads,
             .jobs = jobs.items,
             .stripes = if (comptime builtin.is_test) r.options.claim == .reverse else false,
         };
@@ -1054,6 +1187,30 @@ const Run = struct {
     }
 };
 
+/// The joined row's columns `filter` reads, of `n`; none for no filter.
+fn rowReads(a: std.mem.Allocator, filter: ?filter_ast.Filter, n: usize) ![]const bool {
+    const reads = try a.alloc(bool, n);
+    @memset(reads, false);
+    var cols: std.ArrayList(usize) = .empty;
+    if (filter) |f| try f.collectColumns(&cols, a);
+    for (cols.items) |col| reads[col] = true;
+    return reads;
+}
+
+/// The probe rows of one batch, in order: those its selection keeps, or all of them.
+const ProbeRows = struct {
+    selected: ?selection.SelectionVector.Iterator,
+    len: usize,
+    at: usize = 0,
+
+    fn next(rows: *ProbeRows) ?u32 {
+        if (rows.selected) |*it| return if (it.next()) |row| @intCast(row) else null;
+        if (rows.at == rows.len) return null;
+        defer rows.at += 1;
+        return @intCast(rows.at);
+    }
+};
+
 /// One row group of the fact.
 const Job = struct { arm: *const ArmScan, rg: usize };
 
@@ -1067,6 +1224,9 @@ const Shared = struct {
     fact: usize,
     /// The joined row's columns the keys and calls read.
     reads: []const bool,
+    /// The predicate over joined rows (`Plan.aggregate.filter`), and the columns it reads.
+    filter: ?filter_ast.Filter,
+    filter_reads: []const bool,
     jobs: []const Job,
     next: std.atomic.Value(usize) = .init(0),
     done: std.atomic.Value(usize) = .init(0),
@@ -1142,14 +1302,25 @@ const Worker = struct {
             .probe = try a.alloc([]u32, ops.len),
             .keys = try a.alloc(std.heap.ArenaAllocator, ops.len),
             .key_cols = try a.alloc([]Batch.Column, ops.len),
+            .matches = try a.alloc([][]u32, ops.len),
+            .on_arenas = try a.alloc(std.heap.ArenaAllocator, ops.len),
             .tuples = try a.alloc([]u32, s.rels.len),
             .reads = s.reads,
+            .filter = s.filter,
+            .filter_reads = s.filter_reads,
             .lookup = try a.alloc(?usize, s.reads.len),
             .fold_arena = .init(charged),
         };
         defer x.fold_arena.deinit();
         for (x.keys) |*arena| arena.* = .init(charged);
         defer for (x.keys) |*arena| arena.deinit();
+        for (x.on_arenas) |*arena| arena.* = .init(charged);
+        defer for (x.on_arenas) |*arena| arena.deinit();
+        for (x.matches, s.steps) |*rows, step| {
+            // Only an outer join's step reads candidates before it passes them on.
+            rows.* = try a.alloc([]u32, s.rels.len);
+            for (rows.*) |*row| row.* = if (s.rels[step.build].of.outer) try a.alloc(u32, pair_rows) else &.{};
+        }
         for (x.lookup, 0..) |*l, i| l.* = i;
         for (x.tuples) |*t| t.* = try a.alloc(u32, fold_rows);
         for (x.out, x.probe, x.key_cols, 1..) |*out, *probe, *cols, next| {
@@ -1282,6 +1453,8 @@ const Step = struct {
     /// One equality of signed integers is the integer probe's; any other key is `index`'s, built before the workers.
     fast: ?key_probe.Plan = null,
     index: ?*const hash_op.Index = null,
+    /// The joined row's columns its build's `Relation.on_residual` reads.
+    on_reads: []const bool = &.{},
 };
 
 /// One step's operator: the integer probe by the stored widths of its probe and build keys, or the hash step.
@@ -1356,11 +1529,17 @@ const Exec = struct {
     probe: [][]u32,
     keys: []std.heap.ArenaAllocator,
     key_cols: [][]Batch.Column,
+    /// By outer step: one drain's candidates, a row index for each relation its ON reads, and what evaluating that
+    /// ON over them allocates.
+    matches: [][][]u32,
+    on_arenas: []std.heap.ArenaAllocator,
     /// Joined rows waiting to fold: a row index for each relation.
     tuples: [][]u32,
     len: usize = 0,
     /// The joined row's columns the keys and calls read; `lookup` is the identity over them.
     reads: []const bool,
+    filter: ?filter_ast.Filter,
+    filter_reads: []const bool,
     lookup: []?usize,
     fold_arena: std.heap.ArenaAllocator,
     /// The fact row group being probed: its arm, decoded columns and key batch.

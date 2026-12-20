@@ -14,6 +14,7 @@ const linux = builtin.os.tag == .linux;
 const spawn = @import("../../core/spawn.zig");
 const binder = @import("bind.zig");
 const plan_mod = @import("plan.zig");
+const row_out = @import("row_out.zig");
 const sources = @import("sources.zig");
 const File = sources.File;
 const local_reader = @import("../../io/local_reader.zig");
@@ -772,11 +773,15 @@ const Run = struct {
             else
                 try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, rows, false);
         };
-        var sel = try selection.SelectionVector.init(a, n);
         defer {
             x.folded += n;
             r.stats.pairs += n;
         }
+        if (x.row_sink) |sink| {
+            try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, n, x.job, x.folded);
+            return;
+        }
+        var sel = try selection.SelectionVector.init(a, n);
         if (x.q.keys) |keys| {
             const chunk: grouped.ChunkFold = .{
                 .gpa = r.gpa,
@@ -852,7 +857,9 @@ const Run = struct {
         for (f.charges) |*charge| charge.releaseSlack();
         var scratch = std.heap.ArenaAllocator.init(charged);
         defer scratch.deinit();
-        var answer = if (q.keys == null) scalar: {
+        var answer = if (p.mode == .rows)
+            try row_out.finish(r.gpa, a, scratch.allocator(), r.ledger, f.rows, &q, p.row, r.stats.pairs)
+        else if (q.keys == null) scalar: {
             f.winners.settle(0);
             break :scalar try folded_answer.ofAccumulators(r.gpa, a, r.ledger, f.states, &q, r.stats.pairs);
         } else try folded_answer.ofTables(
@@ -916,7 +923,7 @@ const Run = struct {
         }
 
         const ordered = orderSensitive(q.calls);
-        const stream = try r.streamed(rels, ordered or (q.keys != null and !p.order_total));
+        const stream = try r.streamed(rels, ordered or p.mode == .rows or (q.keys != null and !p.order_total));
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
         for (rels, 0..) |*rel, i| if (i != stream) try r.buildDim(build_arena.allocator(), rel);
@@ -950,7 +957,7 @@ const Run = struct {
         while (n < want) : (n += 1) reserved += r.ledger.drawExact(largest) orelse break;
         if (n == 0) return error.ExceededMemoryBudget;
         if (n > 1) r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, n));
-        try f.init(r.gpa, keep, q, n);
+        try f.init(r.gpa, keep, q, p.mode, n);
 
         var shared: Shared = .{
             .joins = joins,
@@ -975,9 +982,10 @@ const Run = struct {
                 .shared = &shared,
                 .index = i,
                 .of = ws.len,
-                .table = if (q.keys != null) &f.tables[i] else undefined,
-                .states = if (q.keys != null) &.{} else f.states[i * q.calls.len ..][0..q.calls.len],
+                .table = if (p.mode == .aggregate and q.keys != null) &f.tables[i] else undefined,
+                .states = if (p.mode == .aggregate and q.keys == null) f.states[i * q.calls.len ..][0..q.calls.len] else &.{},
                 .winner = &f.charges[i],
+                .row_sink = if (p.mode == .rows) &f.rows[i] else null,
             };
         }
         // A pool that starts no thread leaves the cursor untouched, and this thread takes every job.
@@ -1040,6 +1048,7 @@ const Worker = struct {
     table: *agg.GroupTable,
     states: []agg.Accumulator,
     winner: *agg.WinnerCharge,
+    row_sink: ?*row_out.Collector = null,
     decline: ?Decline = null,
     err: ?anyerror = null,
     /// The job it last claimed, where `err` was met; none before its first claim.
@@ -1086,6 +1095,7 @@ const Worker = struct {
             .table = w.table,
             .states = w.states,
             .winner = w.winner,
+            .row_sink = w.row_sink,
             .rels = s.rels,
             .fact = s.fact,
             .ops = ops,
@@ -1219,12 +1229,20 @@ const Folded = struct {
     tables: []agg.GroupTable = &.{},
     /// Without GROUP BY, instead of `tables`: the states of all calls for one worker, then the next.
     states: []agg.Accumulator = &.{},
+    /// Direct row-returning joins (`plan.Mode.rows`), one collector a worker.
+    rows: []row_out.Collector = &.{},
     winners: agg.WinnerCharge,
     /// Each worker's share of `winners`.
     charges: []agg.WinnerCharge = &.{},
 
-    fn init(f: *Folded, gpa: std.mem.Allocator, a: std.mem.Allocator, q: *const BoundQuery, workers: usize) !void {
+    fn init(f: *Folded, gpa: std.mem.Allocator, a: std.mem.Allocator, q: *const BoundQuery, mode: plan_mod.Mode, workers: usize) !void {
         f.charges = try f.winners.initWorkers(a, workers);
+        if (mode == .rows) {
+            const rows = try a.alloc(row_out.Collector, workers);
+            @memset(rows, .{});
+            f.rows = rows;
+            return;
+        }
         if (q.keys) |keys| {
             const tables = try a.alloc(agg.GroupTable, workers);
             for (tables) |*t| {
@@ -1244,6 +1262,7 @@ const Folded = struct {
         owned_merge.freeOwnedAccumulatorStrings(gpa, f.states);
         f.winners.settle(0);
         for (f.tables) |*t| t.deinit();
+        for (f.rows) |*c| c.deinit(gpa, f.winners.ledger.?);
     }
 };
 
@@ -1256,6 +1275,7 @@ const Exec = struct {
     table: *agg.GroupTable,
     states: []agg.Accumulator,
     winner: *agg.WinnerCharge,
+    row_sink: ?*row_out.Collector = null,
     rels: []const Rel,
     fact: usize,
     /// By join: its operator and its build relation.

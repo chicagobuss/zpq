@@ -82,7 +82,10 @@ pub const Key = struct {
 /// relation is streamed, and so which side of each join is probed and which built, is the runtime's to pick.
 pub const Join = struct { left: Key, right: Key };
 
+pub const Mode = enum { aggregate, rows };
+
 pub const Plan = struct {
+    mode: Mode = .aggregate,
     relations: []const Relation,
     joins: []const Join,
     /// Joined row: the relations' columns in FROM order. Keys and aggregate arguments index it.

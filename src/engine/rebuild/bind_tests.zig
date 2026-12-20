@@ -1101,3 +1101,81 @@ test "rebuild bind: numeric and boolean cast widening and UNION ALL rules match 
         try testing.expectEqual(@as(?bind.Decline, .arm_types), why);
     }
 }
+
+test "rebuild bind: row-returning joins bridge ORDER BY and pick repeat vs direct mode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    const m = testdata ++ "/types_many.parquet";
+    const o = testdata ++ "/types_once.parquet";
+
+    // Unordered row join -> direct mode (.rows), no repeat, no order keys.
+    counts = .{};
+    const unord = try bindFamily(
+        arena.allocator(),
+        "SELECT a.id, b.id AS j FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(plan.Mode.rows, unord.mode);
+    try testing.expectEqual(@as(?usize, null), unord.result_order.repeat);
+    try testing.expectEqual(@as(usize, 0), unord.result_order.keys.len);
+    try testing.expectEqual(@as(usize, 1), counts.parses);
+
+    // Eligible ordered non-float row join -> ResultOrder.repeat semantics with one count(*) and NO second parse.
+    counts = .{};
+    const ord = try bindFamily(
+        arena.allocator(),
+        "SELECT a.b AS flag FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY b.id DESC, flag NULLS FIRST LIMIT 4 OFFSET 1",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(plan.Mode.aggregate, ord.mode);
+    try testing.expectEqual(@as(?usize, 2), ord.result_order.repeat);
+    try testing.expectEqual(@as(usize, 1), ord.aggregate.calls.len);
+    try testing.expectEqual(@import("../../core/expr/agg.zig").AggFunc.count, ord.aggregate.calls[0].func);
+    try testing.expectEqual(@as(usize, 1), counts.parses);
+    try testing.expectEqual(@as(usize, 2), ord.result_order.keys.len);
+    try testing.expectEqual(@as(usize, 1), ord.result_order.keys[0].column);
+    try testing.expect(ord.result_order.keys[0].descending);
+    try testing.expectEqual(@as(usize, 0), ord.result_order.keys[1].column);
+    try testing.expect(ord.result_order.keys[1].nulls_first);
+
+    // Positional and quoted qualified ORDER BY terms bridge through resultOrder(false).
+    const pos_ord = try bindFamily(
+        arena.allocator(),
+        "SELECT a.id, b.u1 FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY 2 DESC, \"a\".\"id\"",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(plan.Mode.aggregate, pos_ord.mode);
+    try testing.expectEqual(@as(usize, 1), pos_ord.result_order.keys[0].column);
+    try testing.expect(pos_ord.result_order.keys[0].descending);
+    try testing.expectEqual(@as(usize, 0), pos_ord.result_order.keys[1].column);
+
+    // DOUBLE in SELECT or FLOAT/DOUBLE in hidden ORDER BY stays on direct mode (.rows).
+    inline for (.{
+        "SELECT a.id, a.d FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY a.id",
+        "SELECT a.id FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY a.d LIMIT 3",
+        "SELECT a.id FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY a.f LIMIT 3",
+    }) |sql| {
+        const flt = try bindFamily(arena.allocator(), sql, &files, &counts);
+        try testing.expectEqual(plan.Mode.rows, flt.mode);
+        try testing.expectEqual(@as(?usize, null), flt.result_order.repeat);
+        try testing.expectEqual(@as(usize, 1), flt.result_order.keys.len);
+    }
+
+    // Visible row-output FLOAT columns decline by name (DOUBLE remains allowed).
+    try expectPlanDecline(.column_type, "SELECT a.id, a.f FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k");
+    try expectPlanDecline(.column_type, "SELECT a.id, a.f FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY a.id");
+
+    // Unsupported row-returning shapes and scalar aggregate OFFSET stay declined by name.
+    try expectPlanDecline(.select_item, "SELECT * FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k");
+    try expectPlanDecline(.select_item, "SELECT a.id + 1 AS x FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k");
+    try expectPlanDecline(.select_item, "SELECT a.id, b.id FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k");
+    try expectPlanDecline(.order_key, "SELECT a.id FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k ORDER BY a.id + b.id");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k LIMIT 1 OFFSET 0");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n FROM '" ++ m ++ "' a JOIN '" ++ o ++ "' b ON a.k = b.k LIMIT 1 OFFSET 1");
+}

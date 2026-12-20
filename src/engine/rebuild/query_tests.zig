@@ -2167,3 +2167,182 @@ test "rebuild query: non-filter columns decode gated by arm filter survivors" {
             " b on a.i64 = b.id where a.i32 = 123",
     );
 }
+
+fn writeAstraPinFile(a: std.mem.Allocator, path: []const u8) !void {
+    const engine_write = @import("../write.zig");
+    const consumer = @import("../../core/consumer.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const fd = try engine_write.createFile(path);
+    defer local_fs.close(fd);
+    var sink: engine_write.FdSink = .{ .fd = fd };
+    var ids: [10]i32 = undefined;
+    var gs: [10]i32 = undefined;
+    var big_ov: [10]i64 = undefined;
+    var neg0: [10]f64 = undefined;
+    for (0..10) |i| {
+        ids[i] = @intCast(i);
+        gs[i] = @intCast(i % 8);
+        big_ov[i] = 100;
+        neg0[i] = -0.0;
+    }
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "id", .col = .{ .i32 = .{ .values = &ids } }, .parquet_type = .INT32, .nullable = false },
+        .{ .name = "g", .col = .{ .i32 = .{ .values = &gs } }, .parquet_type = .INT32, .nullable = false },
+        .{ .name = "big_ov", .col = .{ .i64 = .{ .values = &big_ov } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "neg0", .col = .{ .f64 = .{ .values = &neg0 } }, .parquet_type = .DOUBLE, .nullable = false },
+    };
+    _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, 10, .SNAPPY, .{}, .{});
+}
+
+// Pin 1 (Astra): on expr_speed-expr_speed.parquet rows 0..9 (id=0..9, g=id%8, big_ov=100, neg0=-0),
+// the frozen db97b030 CLI prints verbatim at -j1/-j2/-j16:
+//   SELECT a.g, b.big_ov ... ORDER BY b.big_ov LIMIT 1 OFFSET 1              -> {"g":0,"big_ov":100}   (stable direct would give g=1)
+//   SELECT a.g, a.neg0, b.big_ov ... ORDER BY b.big_ov LIMIT 1 OFFSET 1      -> {"g":1,"neg0":-0,"big_ov":100}
+//   SELECT a.g, b.big_ov ... ORDER BY a.neg0 LIMIT 1 OFFSET 1                -> {"g":1,"big_ov":100}
+// And on repo-local store_sales.parquet JOIN date_dim.parquet:
+//   SELECT dd.d_qoy, dd.d_year ... WHERE dd.d_year = 2000 AND s.ss_item_sk < 5 ORDER BY dd.d_year LIMIT 1 OFFSET 1
+//   -> {"d_qoy":2,"d_year":2000}   (stable direct would give d_qoy=4)
+test "rebuild query: ordered row joins use ResultOrder.repeat semantics (Astra pin) and FLOAT/DOUBLE use direct" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fpath = try std.fmt.bufPrint(&pbuf, "{s}/astra.parquet", .{tmp.path});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try writeAstraPinFile(arena.allocator(), fpath);
+
+    const astra_base = try std.fmt.allocPrint(
+        arena.allocator(),
+        "FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.id < 10 AND b.id < 10",
+        .{ fpath, fpath },
+    );
+    _ = try expectText(
+        "{\"g\":0,\"big_ov\":100}\n",
+        try std.fmt.allocPrint(arena.allocator(), "SELECT a.g, b.big_ov {s} ORDER BY b.big_ov LIMIT 1 OFFSET 1", .{astra_base}),
+    );
+    _ = try expectText(
+        "{\"g\":1,\"neg0\":-0,\"big_ov\":100}\n",
+        try std.fmt.allocPrint(arena.allocator(), "SELECT a.g, a.neg0, b.big_ov {s} ORDER BY b.big_ov LIMIT 1 OFFSET 1", .{astra_base}),
+    );
+    _ = try expectText(
+        "{\"g\":1,\"big_ov\":100}\n",
+        try std.fmt.allocPrint(arena.allocator(), "SELECT a.g, b.big_ov {s} ORDER BY a.neg0 LIMIT 1 OFFSET 1", .{astra_base}),
+    );
+    _ = try expectText(
+        "{\"d_qoy\":2,\"d_year\":2000}\n",
+        "SELECT dd.d_qoy, dd.d_year FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+            "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND s.ss_item_sk < 5 " ++
+            "ORDER BY dd.d_year LIMIT 1 OFFSET 1",
+    );
+}
+
+// Pin 2 (unordered duplicates): without ORDER BY, the frozen db97b030 CLI keeps interleaved duplicates at -j1/-j2/-j16:
+//   expr_speed-expr_speed.parquet (10 rows): g = 0,1,2,3,4,5,6,7,0,1; LIMIT 3 OFFSET 2 -> g = 2,3,4
+//   store_sales JOIN date_dim LIMIT 8:       d_qoy = 2,4,1,4,1,4,1,3
+//   types_many JOIN types_once (a.id < 8):   b = null,true,false,null,true,true,null,false
+test "rebuild query: unordered row joins preserve interleaved duplicates across workers" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fpath = try std.fmt.bufPrint(&pbuf, "{s}/astra.parquet", .{tmp.path});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try writeAstraPinFile(arena.allocator(), fpath);
+
+    const astra_sql = try std.fmt.allocPrint(
+        arena.allocator(),
+        "SELECT a.g, b.big_ov FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.id < 10 AND b.id < 10",
+        .{ fpath, fpath },
+    );
+    _ = try expectText(
+        \\{"g":0,"big_ov":100}
+        \\{"g":1,"big_ov":100}
+        \\{"g":2,"big_ov":100}
+        \\{"g":3,"big_ov":100}
+        \\{"g":4,"big_ov":100}
+        \\{"g":5,"big_ov":100}
+        \\{"g":6,"big_ov":100}
+        \\{"g":7,"big_ov":100}
+        \\{"g":0,"big_ov":100}
+        \\{"g":1,"big_ov":100}
+        \\
+    , astra_sql);
+    _ = try expectText(
+        \\{"g":2,"big_ov":100}
+        \\{"g":3,"big_ov":100}
+        \\{"g":4,"big_ov":100}
+        \\
+    , try std.fmt.allocPrint(arena.allocator(), "{s} LIMIT 3 OFFSET 2", .{astra_sql}));
+    _ = try expectText(
+        \\{"d_qoy":2,"d_year":2000}
+        \\{"d_qoy":4,"d_year":2000}
+        \\{"d_qoy":1,"d_year":2000}
+        \\{"d_qoy":4,"d_year":2000}
+        \\{"d_qoy":1,"d_year":2000}
+        \\{"d_qoy":4,"d_year":2000}
+        \\{"d_qoy":1,"d_year":2000}
+        \\{"d_qoy":3,"d_year":2000}
+        \\
+    , "SELECT dd.d_qoy, dd.d_year FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND s.ss_item_sk < 5 LIMIT 8");
+    _ = try expectText(
+        \\{"b":null,"bb":null}
+        \\{"b":true,"bb":true}
+        \\{"b":false,"bb":false}
+        \\{"b":null,"bb":null}
+        \\{"b":true,"bb":true}
+        \\{"b":true,"bb":true}
+        \\{"b":null,"bb":null}
+        \\{"b":false,"bb":false}
+        \\
+    , "SELECT a.b, b.b AS bb FROM 'src/engine/rebuild/testdata/types_many.parquet' a " ++
+        "JOIN 'src/engine/rebuild/testdata/types_once.parquet' b ON a.k = b.k WHERE a.id < 8");
+}
+
+// Expected JSONL lines below are verbatim from the frozen db97b030 CLI at -j1/-j2/-j16.
+test "rebuild query: row-returning joins cover DOUBLE, FLOAT decline, all scalar types, aliases, hidden ORDER BY, LIMIT 0 and budget" {
+    const nm = "'ci/fixtures/parquet/nullable_mix.parquet'";
+    const m = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const o = "'src/engine/rebuild/testdata/types_once.parquet'";
+    inline for (.{
+        "SELECT a.id, a.f FROM " ++ nm ++ " a JOIN " ++ nm ++ " b ON a.id = b.id",
+        "SELECT a.id, a.f FROM " ++ nm ++ " a JOIN " ++ nm ++ " b ON a.id = b.id ORDER BY a.f, a.id",
+    }) |sql| {
+        var f_why: ?Decline = null;
+        try testing.expectError(error.RebuildDeclined, planText(sql, 1 << 24, null, &f_why));
+        try testing.expectEqual(@as(?Decline, .column_type), f_why);
+    }
+    _ = try expectText(
+        \\{"id":0,"d":null,"u8":null,"b":null,"de":null,"tx":null}
+        \\{"id":1,"d":"NaN","u8":18446744073709551614,"b":true,"de":-2.75,"tx":"é1"}
+        \\{"id":2,"d":"Infinity","u8":18446744073709551613,"b":false,"de":-2.50,"tx":"éé2"}
+        \\{"id":3,"d":null,"u8":null,"b":null,"de":null,"tx":null}
+        \\{"id":4,"d":0.4,"u8":18446744073709551611,"b":true,"de":-2.00,"tx":"éééé4"}
+        \\
+    , "SELECT a.id, a.d, a.u8, a.b, a.de, a.tx FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k ORDER BY a.id LIMIT 5");
+    _ = try expectText(
+        \\{"id":59,"u8":18446744073709551556,"b":false,"de":11.75,"tx":"éééé59"}
+        \\{"id":18,"u8":null,"b":null,"de":null,"tx":null}
+        \\{"id":38,"u8":18446744073709551577,"b":false,"de":6.50,"tx":"ééé38"}
+        \\{"id":58,"u8":18446744073709551557,"b":false,"de":11.50,"tx":"ééé58"}
+        \\
+    , "SELECT a.id, a.u8, a.b, a.de, a.tx FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k ORDER BY b.id DESC, a.id LIMIT 4 OFFSET 2");
+    _ = try expectText(
+        \\{"flag":null}
+        \\{"flag":null}
+        \\{"flag":false}
+        \\{"flag":false}
+        \\
+    , "SELECT a.b AS flag FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k WHERE a.id < 8 ORDER BY flag NULLS FIRST LIMIT 4 OFFSET 1");
+    _ = try expectText("", "SELECT a.id FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k ORDER BY a.id LIMIT 0");
+    _ = try expectText("", "SELECT a.id FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k ORDER BY a.id LIMIT 5 OFFSET 99999");
+    _ = try expectText("", "SELECT a.id FROM " ++ m ++ " a JOIN " ++ o ++ " b ON a.k = b.k WHERE a.id < 0");
+
+    // Charged direct row buffer refuses cleanly under a tight budget with nothing left drawn.
+    var why: ?Decline = null;
+    try testing.expectError(
+        error.ExceededMemoryBudget,
+        planText("SELECT s.amount, b.name FROM 'big' s JOIN 'build' b ON s.k = b.k", 60_000, null, &why),
+    );
+    try testing.expectEqual(@as(?Decline, null), why);
+}

@@ -632,7 +632,7 @@ pub fn unquoteIdent(name: []const u8) []const u8 {
 }
 
 /// The segments the quoted path `name` (`isQuotedPath`) spells, embedded quotes undoubled.
-fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+pub fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var rest = name;
     while (true) {

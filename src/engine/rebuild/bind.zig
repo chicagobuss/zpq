@@ -318,10 +318,6 @@ const Planner = struct {
                 error.SqlParseError, error.QueryTooDeep, error.DistinctNotSupported => return p.no(.clause),
             };
         }
-        // Scalar aggregate OFFSET (no GROUP BY and no DISTINCT) stays declined.
-        if (sel.distinct == 0 and sel.group_by.count == 0) {
-            if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
-        }
         if (sel.with) |with| {
             if (with.*.kind != c.LP_WITH or with.*.u.with.recursive != 0) return p.no(.cte);
             p.ctes = &with.*.u.with.ctes;
@@ -775,12 +771,7 @@ const Planner = struct {
         };
     }
 
-    fn colRef(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!plan.Ref {
-        if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.column);
-        const ref = &node.u.column_ref;
-        if (ref.schema != null or ref.table == null or ref.column == null) return p.no(.column);
-        const qualifier = std.mem.span(ref.table);
-        const name = std.mem.span(ref.column);
+    fn findRef(p: *Planner, rels: []plan.Relation, qualifier: []const u8, name: []const u8) PlanError!plan.Ref {
         for (rels) |rel| {
             if (!std.ascii.eqlIgnoreCase(rel.qualifier, qualifier)) continue;
             for (rel.names, 0..) |n, i| if (std.mem.eql(u8, n, name))
@@ -791,6 +782,13 @@ const Planner = struct {
             return p.no(.column);
         }
         return p.no(.column);
+    }
+
+    fn colRef(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!plan.Ref {
+        if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.column);
+        const ref = &node.u.column_ref;
+        if (ref.schema != null or ref.table == null or ref.column == null) return p.no(.column);
+        return p.findRef(rels, std.mem.span(ref.table), std.mem.span(ref.column));
     }
 
     /// A conjunct that reads one relation is that relation's filter, in ON or in WHERE.
@@ -1001,8 +999,20 @@ const Planner = struct {
         return (try metadata.leafPath(p.arena, meta, leaf)) orelse error.UnknownColumn;
     }
 
+    fn isRowQuery(sel: anytype) bool {
+        if (sel.distinct != 0 or sel.group_by.count != 0 or sel.having != null) return false;
+        const m: usize = @intCast(sel.result_columns.count);
+        if (m == 0) return false;
+        for (0..m) |i| {
+            const rc = nodeOf(sel.result_columns.items[i]) orelse return false;
+            const node: *const c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) rc.u.result_column.expr orelse return false else rc;
+            if (sql_parser.isAggregateCall(node) or isPostAgg(node)) return false;
+        }
+        return true;
+    }
+
     fn groups(p: *Planner, sel: anytype, rels: []plan.Relation) PlanError![]const plan.Ref {
-        if (sel.distinct != 0) {
+        if (sel.distinct != 0 or isRowQuery(sel)) {
             const m: usize = @intCast(sel.result_columns.count);
             if (m == 0) return p.no(.select_item);
             var out: std.ArrayList(plan.Ref) = .empty;
@@ -1033,19 +1043,38 @@ const Planner = struct {
         return out;
     }
 
+    fn bindKey(p: *Planner, rels: []plan.Relation, g: plan.Ref, row: *const schema.FileMetaData) PlanError!ast.Expr {
+        const rel = rels[plan.relIndex(g.rel)];
+        const name = try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ rel.qualifier, rel.names[g.pos] });
+        return parser.bindSyntax(p.arena, .{ .column = name }, row, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownColumn => return error.UnknownColumn,
+            error.UnsupportedColumnType => return p.no(.column_type),
+            else => return p.no(.column_type),
+        };
+    }
+
     fn bindKeys(p: *Planner, rels: []plan.Relation, grouped: []const plan.Ref, row: *const schema.FileMetaData) PlanError![]const ast.Expr {
         const keys = try p.arena.alloc(ast.Expr, grouped.len);
-        for (grouped, keys) |g, *k| {
-            const rel = rels[plan.relIndex(g.rel)];
-            const name = try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ rel.qualifier, rel.names[g.pos] });
-            k.* = parser.bindSyntax(p.arena, .{ .column = name }, row, null) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnknownColumn => return error.UnknownColumn,
-                error.UnsupportedColumnType => return p.no(.column_type),
-                else => return p.no(.column_type),
-            };
-        }
+        for (grouped, keys) |g, *k| k.* = try p.bindKey(rels, g, row);
         return keys;
+    }
+
+    fn rowOrderRef(p: *Planner, rels: []plan.Relation, col: []const u8) PlanError!plan.Ref {
+        if (col.len > 0 and col[0] == '"') {
+            if (!metadata.isQuotedPath(col)) return p.no(.column);
+            const segs = try metadata.quotedPathSegments(p.arena, col);
+            if (segs.len != 2) return p.no(.column);
+            return p.findRef(rels, segs[0], segs[1]);
+        }
+        for (rels) |rel| {
+            if (col.len > rel.qualifier.len + 1 and col[rel.qualifier.len] == '.' and
+                std.ascii.eqlIgnoreCase(col[0..rel.qualifier.len], rel.qualifier))
+            {
+                return p.findRef(rels, rel.qualifier, col[rel.qualifier.len + 1 ..]);
+            }
+        }
+        return p.no(.column);
     }
 
     fn finish(
@@ -1057,12 +1086,18 @@ const Planner = struct {
         row: *const schema.FileMetaData,
         keys: []const ast.Expr,
     ) PlanError!plan.Plan {
+        const is_rows = isRowQuery(sel);
+        if (!is_rows and grouped.len == 0) {
+            if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
+        }
         const n: usize = @intCast(sel.result_columns.count);
         if (n == 0) return p.no(.select_item);
         var hidden: std.ArrayList(ast.SelectColumn) = .empty;
         var hidden_nodes: std.ArrayList(*const c.LpNode) = .empty;
         var aggs: std.ArrayList(agg.AggCall) = .empty;
         const select_cols = try p.arena.alloc(ast.SelectColumn, n);
+        const select_refs = try p.arena.alloc(?plan.Ref, n);
+        @memset(select_refs, null);
         const nodes = try p.arena.alloc(*const c.LpNode, n);
         for (0..n) |i| {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.select_item);
@@ -1089,6 +1124,7 @@ const Planner = struct {
                 const at = for (grouped, 0..) |g, gi| {
                     if (g.rel == ref.rel and g.pos == ref.pos) break gi;
                 } else return p.no(.group_by);
+                select_refs[i] = ref;
                 select_cols[i] = .{
                     .expr = written,
                     .alias = alias,
@@ -1112,8 +1148,8 @@ const Planner = struct {
             sel,
             p.lp,
             select_cols,
-            true,
-            grouped.len != 0,
+            !is_rows,
+            !is_rows and grouped.len != 0,
             &hidden,
             &p.lower,
             &post,
@@ -1124,55 +1160,108 @@ const Planner = struct {
             error.ColumnMustBeGrouped => return p.no(.group_by),
             else => return p.no(.order_key),
         };
-        if (sel.having) |having| {
-            const arena = post.get() catch return error.OutOfMemory;
-            var ctx: sql_parser.HavingBuilder(@TypeOf(sel)) = .{
-                .allocator = p.arena,
-                .arena = arena,
-                .sel = sel,
-                .lp_arena = p.lp,
-                .select_cols = select_cols,
-                .has_group_by = grouped.len != 0,
-                .hidden = &hidden,
-                .lower = &p.lower,
-                .post = &post,
+        var mode: plan.Mode = .aggregate;
+        var final_keys: []const ast.Expr = keys;
+        if (is_rows) {
+            for (select_refs) |sr| if (sr) |r| {
+                if (rels[plan.relIndex(r.rel)].types[r.pos] == .float) return p.no(.column_type);
             };
-            const tree = arena.create(ast.Having) catch return error.OutOfMemory;
-            tree.* = ctx.build(@constCast(having), 0) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return p.no(.clause),
+            var all_refs: std.ArrayList(plan.Ref) = .empty;
+            var all_keys: std.ArrayList(ast.Expr) = .empty;
+            var hidden_refs: std.ArrayList(plan.Ref) = .empty;
+            try all_refs.appendSlice(p.arena, grouped);
+            try all_keys.appendSlice(p.arena, keys);
+            const order_keys = try p.arena.alloc(ast.OrderKey, p.lower.rows.items.len);
+            for (p.lower.rows.items, order_keys) |rk, *ok| {
+                if (rk.expr != .column) return p.no(.order_key);
+                const ref = try p.rowOrderRef(rels, rk.expr.column);
+                const ki = for (all_refs.items, 0..) |r, ri| {
+                    if (r.rel == ref.rel and r.pos == ref.pos) break ri;
+                } else blk: {
+                    const bound = try p.bindKey(rels, ref, row);
+                    try all_refs.append(p.arena, ref);
+                    try all_keys.append(p.arena, bound);
+                    break :blk all_refs.items.len - 1;
+                };
+                const col_idx = for (select_refs, 0..) |sr, j| {
+                    if (sr) |r| if (r.rel == ref.rel and r.pos == ref.pos) break j;
+                } else for (hidden_refs.items, 0..) |hr, hi| {
+                    if (hr.rel == ref.rel and hr.pos == ref.pos) break n + hi;
+                } else blk: {
+                    try hidden_refs.append(p.arena, ref);
+                    try hidden.append(p.arena, .{ .expr = rk.display, .alias = null, .role = .key, .bound_expr = all_keys.items[ki] });
+                    break :blk n + hidden_refs.items.len - 1;
+                };
+                ok.* = .{ .column = col_idx, .descending = rk.descending, .nulls_first = rk.nulls_first };
+            }
+            result_order.keys = order_keys;
+            result_order.rows = &.{};
+            const has_float = for (all_refs.items) |r| {
+                const ty = rels[plan.relIndex(r.rel)].types[r.pos];
+                if (ty == .float or ty == .double) break true;
+            } else false;
+            if (order_keys.len > 0 and !has_float) {
+                try aggs.append(p.arena, .{ .func = .count, .arg = null, .where = null, .result = .i64, .alias = "" });
+                try hidden.append(p.arena, .{ .expr = "count(*)", .alias = null, .role = .agg });
+                result_order.repeat = n + hidden_refs.items.len;
+                mode = .aggregate;
+            } else {
+                mode = .rows;
+            }
+            result_order.post = false;
+            result_order.hidden = hidden.items;
+            final_keys = all_keys.items;
+        } else {
+            if (sel.having) |having| {
+                const arena = post.get() catch return error.OutOfMemory;
+                var ctx: sql_parser.HavingBuilder(@TypeOf(sel)) = .{
+                    .allocator = p.arena,
+                    .arena = arena,
+                    .sel = sel,
+                    .lp_arena = p.lp,
+                    .select_cols = select_cols,
+                    .has_group_by = grouped.len != 0,
+                    .hidden = &hidden,
+                    .lower = &p.lower,
+                    .post = &post,
+                };
+                const tree = arena.create(ast.Having) catch return error.OutOfMemory;
+                tree.* = ctx.build(@constCast(having), 0) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return p.no(.clause),
+                };
+                result_order.having = tree;
+            }
+            var any_derived = false;
+            for (select_cols) |sc| any_derived = any_derived or sc.role == .derived;
+            for (hidden.items) |h| any_derived = any_derived or h.role == .derived;
+            result_order.post = any_derived;
+            result_order.hidden = hidden.items;
+            for (hidden.items[0..post_hidden], hidden_nodes.items) |h, node|
+                try aggs.append(p.arena, try p.aggCall(node, row, h.alias, h.alias orelse try p.selectName(node, true), true));
+            if (p.lower.hidden.items.len != hidden.items.len - post_hidden) return p.no(.clause);
+            for (hidden.items[post_hidden..], p.lower.hidden.items, 0..) |*h, node, hi| switch (h.role) {
+                .agg => {
+                    const alias = h.alias orelse try std.fmt.allocPrint(p.arena, "{s}{d}", .{ sql_parser.hidden_alias, hi });
+                    h.alias = alias;
+                    try aggs.append(p.arena, try p.aggCall(node, row, alias, alias, true));
+                },
+                .key => {
+                    if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.group_by);
+                    const ref = try p.colRef(rels, node);
+                    const at = for (grouped, 0..) |g, gi| {
+                        if (g.rel == ref.rel and g.pos == ref.pos) break gi;
+                    } else return p.no(.group_by);
+                    h.bound_expr = keys[at];
+                },
+                .derived => {},
+                else => return p.no(.select_item),
             };
-            result_order.having = tree;
         }
-        var any_derived = false;
-        for (select_cols) |sc| any_derived = any_derived or sc.role == .derived;
-        for (hidden.items) |h| any_derived = any_derived or h.role == .derived;
-        result_order.post = any_derived;
-        result_order.hidden = hidden.items;
-        for (hidden.items[0..post_hidden], hidden_nodes.items) |h, node|
-            try aggs.append(p.arena, try p.aggCall(node, row, h.alias, h.alias orelse try p.selectName(node, true), true));
-        if (p.lower.hidden.items.len != hidden.items.len - post_hidden) return p.no(.clause);
-        for (hidden.items[post_hidden..], p.lower.hidden.items, 0..) |*h, node, hi| switch (h.role) {
-            .agg => {
-                const alias = h.alias orelse try std.fmt.allocPrint(p.arena, "{s}{d}", .{ sql_parser.hidden_alias, hi });
-                h.alias = alias;
-                try aggs.append(p.arena, try p.aggCall(node, row, alias, alias, true));
-            },
-            .key => {
-                if (node.kind != c.LP_EXPR_COLUMN_REF) return p.no(.group_by);
-                const ref = try p.colRef(rels, node);
-                const at = for (grouped, 0..) |g, gi| {
-                    if (g.rel == ref.rel and g.pos == ref.pos) break gi;
-                } else return p.no(.group_by);
-                h.bound_expr = keys[at];
-            },
-            .derived => {},
-            else => return p.no(.select_item),
-        };
         const sources = try p.arena.alloc(?schema.SchemaElement, aggs.items.len);
         for (aggs.items, sources) |call, *source| source.* = owner_support.passThroughSource(call, row);
-        const bound_outputs = try p.boundOutputs(select_cols, hidden.items, keys);
-        const raw_types = try scan.scan_binding.groupColTypes(p.arena, bound_outputs, keys, aggs.items, sources, row);
+        const bound_outputs = try p.boundOutputs(select_cols, hidden.items, final_keys);
+        const raw_types = try scan.scan_binding.groupColTypes(p.arena, bound_outputs, final_keys, aggs.items, sources, row);
         _ = result_program.PostPlan.init(
             p.arena,
             select_cols,
@@ -1186,30 +1275,36 @@ const Planner = struct {
             error.DecimalScaleTooLarge, error.AvgDecimalScaleTooLarge => return p.no(.decimal_width),
             else => return p.no(.select_item),
         };
-        var order_total = grouped.len != 0 and result_order.keys.len != 0;
+        var order_total = mode == .aggregate and final_keys.len != 0 and result_order.keys.len != 0;
         if (order_total) {
-            var seen = try p.arena.alloc(bool, grouped.len);
+            var seen = try p.arena.alloc(bool, final_keys.len);
             @memset(seen, false);
-            for (result_order.keys) |k| if (k.column < select_cols.len) {
-                const sc = select_cols[k.column];
+            for (result_order.keys) |k| {
+                const sc = if (k.column < select_cols.len)
+                    select_cols[k.column]
+                else if (k.column < select_cols.len + hidden.items.len)
+                    hidden.items[k.column - select_cols.len]
+                else
+                    continue;
                 if (sc.role != .key) continue;
                 const bound = sc.bound_expr orelse continue;
-                for (keys, 0..) |key, ki| if (key.eql(bound)) {
+                for (final_keys, 0..) |key, ki| if (key.eql(bound)) {
                     seen[ki] = true;
                 };
-            };
+            }
             for (seen) |s| if (!s) {
                 order_total = false;
             };
         }
         return .{
+            .mode = mode,
             .relations = rels,
             .joins = joins,
             .row = row,
-            .keys = keys,
+            .keys = final_keys,
             .aggregate = .{
                 .calls = aggs.items,
-                .keys = if (keys.len == 0) null else keys,
+                .keys = if (final_keys.len == 0) null else final_keys,
                 .outputs = bound_outputs,
                 .filter = null,
             },

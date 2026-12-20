@@ -675,6 +675,12 @@ test "rebuild query: DATE values cannot stand in for integers" {
     try expectDeclined(.predicate, "select count(*) as n" ++ types_join ++
         " where make_date(a.dt) < DATE '1969-12-24'");
     try expectDeclined(.predicate, "select count(*) as n" ++ types_join ++ " where a.dt < 0");
+    // The same call over a column an arm gives as a constant: the CLI's error is again "unsupported type in filter".
+    // Without make_date the filter folds to true and the CLI answers {"n":80}; the call must not be dropped.
+    try expectDeclined(.predicate, "with u as (select k, 7 as x from " ++
+        "'src/engine/rebuild/testdata/types_many.parquet' union all select k, 7 as x from " ++
+        "'src/engine/rebuild/testdata/types_once.parquet') select count(*) as n " ++
+        "from u join 'src/engine/rebuild/testdata/types_once.parquet' b on u.k = b.k where make_date(u.x) = 7");
     try expectDeclined(.column_type, "select sum(a.dt) as m" ++ types_join);
     // Frozen CLI: SetOperationTypes (date and int).
     try expectDeclined(.arm_types, "with u as (select dt, k from 'src/engine/rebuild/testdata/types_many.parquet' " ++

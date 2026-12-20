@@ -287,7 +287,8 @@ const Run = struct {
 
     /// Rows `rows` of `src` as a flat column of the relation's type `ty`, in `a`. A narrower integer widens and a
     /// DECIMAL of a smaller scale is multiplied up by `mul`; nothing narrows. `own` copies text out of `src`'s memory.
-    /// A row of `hash_join.EMPTY` is one an outer join padded: NULL.
+    /// With `padded`, the relation is an outer join's and a row of `hash_join.EMPTY` is one it padded: NULL. Only
+    /// then is a row compared with it: every other column is read as it was before there were outer joins.
     fn lane(
         r: *Run,
         a: std.mem.Allocator,
@@ -296,14 +297,21 @@ const Run = struct {
         mul: i128,
         u64_src: bool,
         rows: []const u32,
+        padded: bool,
         own: bool,
     ) !Batch.Column {
         const info = src.nullInfo();
         if (info.max_rep != 0) return r.no(.column_shape);
         const defs = try a.alloc(u32, rows.len);
         var nulls = false;
-        for (rows, defs) |row, *d| {
-            d.* = @intFromBool(row != hash_join.EMPTY and if (info.def_levels) |dl| dl[row] >= info.max_def else true);
+        if (padded) {
+            for (rows, defs) |row, *d| {
+                const there = row != hash_join.EMPTY;
+                d.* = @intFromBool(there and if (info.def_levels) |dl| dl[row] >= info.max_def else true);
+                nulls = nulls or d.* == 0;
+            }
+        } else for (rows, defs) |row, *d| {
+            d.* = @intFromBool(if (info.def_levels) |dl| dl[row] >= info.max_def else true);
             nulls = nulls or d.* == 0;
         }
         // A decoded DECIMAL carries its exact integers beside an approximate view: only those are read.
@@ -420,7 +428,7 @@ const Run = struct {
             .leaf => |l| l,
             .cast => |c| c.leaf,
         };
-        return r.lane(a, decoded[arm.lookup[leaf].?], ty, arm.mul[pos], arm.u64_src[pos], rows, own);
+        return r.lane(a, decoded[arm.lookup[leaf].?], ty, arm.mul[pos], arm.u64_src[pos], rows, false, own);
     }
 
     /// The rows a decoded row group keeps, as indices.
@@ -859,7 +867,8 @@ const Run = struct {
             const held = if (from == x.fact) x.batch.cols else x.rels[from].built.cols;
             const ty = x.rels[from].of.types[pos];
             const at = if (next.fast == null) i else pos;
-            cols[at] = try r.lane(x.keys[k].allocator(), held[pos], ty, 1, false, out[from][0..n], false);
+            const padded = x.rels[from].of.outer;
+            cols[at] = try r.lane(x.keys[k].allocator(), held[pos], ty, 1, false, out[from][0..n], padded, false);
         }
         try r.stage(x, k + 1, &.{ .cols = cols, .num_rows = n }, null, out);
     }
@@ -881,7 +890,7 @@ const Run = struct {
             cols[rel.row + pos] = if (i == x.fact)
                 try r.column(a, rel, x.arm, x.decoded, pos, at[0..n], false)
             else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, at[0..n], false);
+                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, at[0..n], rel.of.outer, false);
         };
         return cols;
     }

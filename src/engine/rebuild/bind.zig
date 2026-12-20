@@ -22,7 +22,8 @@ const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
 const hash_join = @import("../../core/join/hash_join.zig");
 const owner_support = @import("../../core/scan/owner_support.zig");
-const TextKind = @import("../text_types.zig").TextKind;
+const text_types = @import("../text_types.zig");
+const mem_stage = @import("../mem_stage.zig");
 
 /// Why a query is not this slice's. The caller reports it; the query is not run another way.
 pub const Decline = enum {
@@ -52,7 +53,7 @@ pub const Decline = enum {
     column,
     /// A column the file does not have exactly once.
     unknown_column,
-    /// A key, grouped or summed column that is not a signed 32- or 64-bit integer, or arms that disagree on it.
+    /// A column type or conversion the joined row cannot carry exactly.
     column_type,
     /// A key the bound key reader does not evaluate exactly (its constant or type is too wide).
     key_type,
@@ -128,8 +129,7 @@ const Planner = struct {
     lp: *c.arena_t,
     ctes: ?*const c.LpNodeList = null,
     rels: std.ArrayList(RelWrite) = .empty,
-    /// Type DATE and the other shipping-answered types after join keys are checked, so a DATE vs BIGINT
-    /// join still raises JoinKeyTypeMismatch.
+    /// Defer a held column decline until shipping has checked the join key types.
     hold_types: bool = false,
     held_column_type: bool = false,
     /// Set while a CTE arm is bound, so `miss` searches that arm's file.
@@ -686,7 +686,14 @@ const Planner = struct {
         };
     }
 
-    const KeyAt = struct { rel: plan.Rel, pos: u32, ty: plan.Type, op: bound_key.Op };
+    // The probe supports integer lanes. SQL compatibility is checked separately on the original
+    // elements, including for operands the probe cannot take.
+    const KeyAt = struct {
+        rel: plan.Rel,
+        pos: u32,
+        ty: union(enum) { int: plan.Type, unsupported },
+        op: bound_key.Op,
+    };
 
     fn joinKey(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!KeyAt {
         const parsed = keyOperand(node) orelse return p.no(.key_expression);
@@ -694,7 +701,17 @@ const Planner = struct {
             error.RebuildDeclined => return p.miss(parsed.col),
             else => return err,
         };
-        return .{ .rel = ref.rel, .pos = ref.pos, .ty = rels[plan.relIndex(ref.rel)].types[ref.pos], .op = parsed.op };
+        const ty = rels[plan.relIndex(ref.rel)].types[ref.pos];
+        if (ty != .int and parsed.op != .column) return p.no(.key_expression);
+        return .{
+            .rel = ref.rel,
+            .pos = ref.pos,
+            .ty = switch (ty) {
+                .int, .temporal => .{ .int = ty },
+                else => .unsupported,
+            },
+            .op = parsed.op,
+        };
     }
 
     fn colRef(p: *Planner, rels: []plan.Relation, node: *const c.LpNode) PlanError!plan.Ref {
@@ -803,19 +820,19 @@ const Planner = struct {
         switch (pred) {
             .comparison => |cmp| {
                 const pos = try p.relPos(rel, cmp.operand.column);
-                return switch (arm.values[pos]) {
-                    .leaf => |leaf| .{ .pred = .{ .comparison = .{
-                        .operand = .{ .column = try p.leafName(arm.source, leaf) },
-                        .op = cmp.op,
-                        .value = cmp.value,
-                    } } },
-                    .cast => |c_ast| .{ .pred = .{ .comparison = .{
-                        .operand = .{ .column = try p.leafName(arm.source, c_ast.leaf) },
-                        .op = cmp.op,
-                        .value = cmp.value,
-                    } } },
-                    .constant => |k| foldConst(p, k, cmp.op, cmp.value),
+                // Only the leaf's name changes. Dropping make_date here turns an invalid
+                // make_date(DATE) into a valid comparison of the stored column.
+                const leaf = switch (arm.values[pos]) {
+                    .leaf => |idx| idx,
+                    .cast => |cast| cast.leaf,
+                    .constant => |k| {
+                        if (cmp.operand.make_date) return p.no(.predicate);
+                        return foldConst(p, k, cmp.op, cmp.value);
+                    },
                 };
+                var rewritten = cmp;
+                rewritten.operand.column = try p.leafName(arm.source, leaf);
+                return .{ .pred = .{ .comparison = rewritten } };
             },
             else => return p.no(.where_scope),
         }
@@ -986,32 +1003,17 @@ const Planner = struct {
             else => return p.no(.select_item),
         };
         const sources = try p.arena.alloc(?schema.SchemaElement, aggs.items.len);
-        var slots: usize = 0;
-        for (select_cols) |sc| slots += @intFromBool(sc.role != .derived);
-        for (hidden.items) |sc| slots += @intFromBool(sc.role != .derived);
-        const raw_types = try p.arena.alloc(scan.GroupColType, slots);
-        var raw_i: usize = 0;
-        var call_i: usize = 0;
-        for (select_cols) |sc| {
-            if (sc.role == .derived) continue;
-            if (sc.role == .agg) {
-                sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
-                raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
-                call_i += 1;
-            } else raw_types[raw_i] = groupType(try typeOfBound(p, sc.bound_expr.?, row));
-            raw_i += 1;
-        }
-        for (hidden.items) |sc| {
-            if (sc.role == .derived) continue;
-            if (sc.role == .agg) {
-                sources[call_i] = owner_support.passThroughSource(aggs.items[call_i], row);
-                raw_types[raw_i] = scan.GroupColType.ofAgg(aggs.items[call_i], sources[call_i]);
-                call_i += 1;
-            } else raw_types[raw_i] = groupType(try typeOfBound(p, sc.bound_expr.?, row));
-            raw_i += 1;
-        }
+        for (aggs.items, sources) |call, *source| source.* = owner_support.passThroughSource(call, row);
         const bound_outputs = try p.boundOutputs(select_cols, hidden.items, keys);
-        _ = result_program.PostPlan.init(p.arena, select_cols, result_order, raw_types[0..raw_i], aggs.items, sources) catch |err| switch (err) {
+        const raw_types = try scan.scan_binding.groupColTypes(p.arena, bound_outputs, keys, aggs.items, sources, row);
+        _ = result_program.PostPlan.init(
+            p.arena,
+            select_cols,
+            result_order,
+            raw_types,
+            aggs.items,
+            sources,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TypeMismatch, error.HavingTypeMismatch => return p.no(.column_type),
             error.DecimalScaleTooLarge, error.AvgDecimalScaleTooLarge => return p.no(.decimal_width),
@@ -1298,33 +1300,36 @@ fn isCast(func: ast.Func) bool {
     };
 }
 
-fn heldType(elem: schema.SchemaElement) plan.Type {
-    return switch (elem.type orelse .BYTE_ARRAY) {
-        .INT32 => .{ .int = .i32 },
-        .INT64, .INT96 => .{ .int = .i64 },
-        .FLOAT, .DOUBLE => .double,
-        else => .text,
-    };
+// The joined row can outlive the mapped footer. Own any raw annotation, and give the column
+// its qualified name in elemOf just like the other columns of the synthetic row.
+fn annotation(p: *Planner, elem: schema.SchemaElement) !*const schema.SchemaElement {
+    const src = try p.arena.create(schema.SchemaElement);
+    src.* = try mem_stage.cloneSchemaElem(p.arena, elem, "");
+    src.repetition_type = .OPTIONAL;
+    src.field_id = null;
+    return src;
 }
 
 fn typeOfElem(p: *Planner, elem: schema.SchemaElement) PlanError!plan.Type {
     // INT96 is a timestamp the frozen CLI answers; exactKind would otherwise call it DECIMAL(38,0).
-    if (elem.type == .INT96) return p.cannotRun(heldType(elem));
+    if (elem.type == .INT96) return p.cannotRun(.text);
     if (decimal_mod.exactKind(&elem)) |k| {
         if (!ast.Dec.valid(k.precision, k.scale)) return error.InvalidDecimalType;
         return .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } };
     }
     if (ast.IntType.ofElement(elem)) |t| return .{ .int = t };
-    if (elem.effectiveLogicalType()) |lt| switch (lt) {
-        .DATE, .TIME, .TIMESTAMP => return p.cannotRun(heldType(elem)),
-        else => {},
-    };
+    if (text_types.Temporal.of(elem) != null) return .{ .temporal = try annotation(p, elem) };
+    if (schema.isFloat16(elem)) return p.cannotRun(.text);
     const phys = elem.type orelse return error.UnsupportedColumnType;
     return switch (phys) {
-        // Shipping's classifier (`text_types.TextKind.of`): a UUID, BLOB, FLOAT16 or INTERVAL is not a string.
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => if (TextKind.of(elem) == .utf8) .text else p.cannotRun(.text),
+        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY => switch (text_types.TextKind.of(elem)) {
+            .utf8 => .text,
+            .uuid, .bytes, .base64 => .{ .binary = try annotation(p, elem) },
+            .interval, .boolean => p.cannotRun(.text),
+        },
+        .BOOLEAN => .{ .boolean = try annotation(p, elem) },
         .FLOAT, .DOUBLE => .double,
-        .BOOLEAN, .INT32, .INT64 => p.cannotRun(heldType(elem)),
+        .INT32, .INT64 => p.cannotRun(.text),
         else => error.UnsupportedColumnType,
     };
 }
@@ -1463,8 +1468,7 @@ fn castWidens(from: plan.Type, to: plan.Type) bool {
             }
             return false;
         },
-        .text => return from == .text,
-        .double => return false,
+        .text, .double, .temporal, .binary, .boolean => return false,
     }
 }
 
@@ -1549,6 +1553,11 @@ fn containsAgg(node: *const c.LpNode) bool {
 
 fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
     return switch (ty) {
+        .temporal, .binary, .boolean => |src| blk: {
+            var elem = src.*;
+            elem.name = name;
+            break :blk elem;
+        },
         .int => |t| .{
             .type = if (intBits(t) <= 32) .INT32 else .INT64,
             .type_length = null,
@@ -1605,15 +1614,6 @@ fn elemOf(name: []const u8, ty: plan.Type) schema.SchemaElement {
             .precision = null,
             .field_id = null,
         },
-    };
-}
-
-fn groupType(t: plan.Type) scan.GroupColType {
-    return switch (t) {
-        .int => .{ .lane = .i64, .nullable = true },
-        .decimal => |d| .{ .lane = .dec, .dec = d, .nullable = true },
-        .text => .{ .lane = .string, .nullable = true },
-        .double => .{ .lane = .f64, .nullable = true },
     };
 }
 

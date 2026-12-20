@@ -15,6 +15,10 @@ pub const Type = union(enum) {
     decimal: ast.Dec,
     text,
     double,
+    // Keep the source annotation, including temporal unit and UTC adjustment or fixed byte length.
+    temporal: *const schema.SchemaElement,
+    binary: *const schema.SchemaElement,
+    boolean: *const schema.SchemaElement,
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
@@ -22,6 +26,11 @@ pub const Type = union(enum) {
             .decimal => |d| b == .decimal and d.precision == b.decimal.precision and d.scale == b.decimal.scale,
             .text => b == .text,
             .double => b == .double,
+            inline .temporal, .binary, .boolean => |e, tag| blk: {
+                if (b != tag) break :blk false;
+                const other = @field(b, @tagName(tag));
+                break :blk e.type == other.type and e.type_length == other.type_length and e.sameAnnotation(other);
+            },
         };
     }
 };
@@ -57,9 +66,17 @@ pub const Relation = struct {
 
 pub const Ref = struct { rel: Rel, pos: u32 };
 
+/// Keep the SQL type through join ordering. Only the physical reader needs the stored width of a temporal.
+pub const Key = struct {
+    producer: bound_key.BindingId,
+    col_idx: u32,
+    sql: Type,
+    op: bound_key.Op,
+};
+
 /// One ON equality between two relations' keys, its sides as written. The joins are the query's join graph: which
 /// relation is streamed, and so which side of each join is probed and which built, is the runtime's to pick.
-pub const Join = struct { left: bound_key.Binding, right: bound_key.Binding };
+pub const Join = struct { left: Key, right: Key };
 
 pub const Plan = struct {
     relations: []const Relation,

@@ -638,24 +638,170 @@ test "rebuild query: an arm's cast that could lose a value is declined, never sk
     try testing.expectError(error.RebuildDeclined, planText(key, 64 << 20, null, &why));
 }
 
-test "rebuild query: bytes that are not strings, and a table of several files, are declined by name" {
-    const many = "'src/engine/rebuild/testdata/types_many.parquet' a";
-    const join = " from " ++ many ++ " join 'src/engine/rebuild/testdata/types_once.parquet' b on a.k = b.k";
-    // The joined row types every byte column a string, so the answer would print these as text. Frozen CLI:
-    //   {"lo":"00000000-0000-0000-0000-000000000001","hi":"00000000-0000-0000-0000-000000000019","n":40,"m":39}
-    try expectDeclined(.column_type, "select min(a.id_) as lo, max(b.id_) as hi, count(a.id_) as n, count(b.id_) as m" ++
-        join);
-    //   {"g":null,"n":21,"lo":0,"hi":58}
-    //   {"g":"00000000-0000-0000-0000-000000000001","n":3,"lo":1,"hi":41} ...
-    try expectDeclined(.column_type, "select b.id_ as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ join ++
-        " group by b.id_ order by lo");
-    // A BLOB. Frozen CLI: {"lo":{"base64":"/wAw"},"hi":{"base64":"/wA2"},"n":40,"m":39}
-    try expectDeclined(.column_type, "select min(a.bl) as lo, max(b.bl) as hi, count(a.bl) as n, count(b.bl) as m" ++
-        join);
-    //   {"g":null,"n":21,"lo":0,"hi":58}
-    //   {"g":{"base64":"/wAx"},"n":6,"lo":1,"hi":48} ...
-    try expectDeclined(.column_type, "select b.bl as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ join ++
-        " group by b.bl order by lo");
+const types_on = " from 'src/engine/rebuild/testdata/types_many.parquet' a" ++
+    " join 'src/engine/rebuild/testdata/types_once.parquet' b on ";
+const types_join = types_on ++ "a.k = b.k";
+
+// The expected JSON lines below are the frozen db97b030 CLI's output on these files.
+test "rebuild query: DATE literal filters, grouped dates and pass-through aggregates" {
+    _ = try expectText(
+        \\{"g":-11,"n":1,"lo":-11,"hi":-11}
+        \\{"g":-10,"n":1,"lo":-10,"hi":-10}
+        \\
+    , "select a.dt as g, count(*) as n, min(b.dt) as lo, max(b.dt) as hi" ++ types_join ++
+        " where a.dt < DATE '1969-12-24' group by a.dt order by g");
+    _ = try expectText(
+        \\{"n":2}
+        \\
+    , "select count(*) as n" ++ types_join ++ " where a.dt < DATE '1969-09-24' + INTERVAL '3' MONTH");
+    _ = try expectText(
+        \\{"g":-11,"n":2}
+        \\{"g":-10,"n":2}
+        \\{"g":-8,"n":2}
+        \\
+    , "with u as (select dt, k from 'src/engine/rebuild/testdata/types_many.parquet' union all " ++
+        "select dt, k from 'src/engine/rebuild/testdata/types_once.parquet') select u.dt as g, count(*) as n " ++
+        "from u join 'src/engine/rebuild/testdata/types_once.parquet' b on u.k = b.k group by u.dt order by g limit 3");
+}
+
+test "rebuild query: DATE values cannot stand in for integers" {
+    // Frozen CLI: unsupported type in filter, then type mismatches for the comparison and SUM.
+    try expectDeclined(.predicate, "select count(*) as n" ++ types_join ++
+        " where make_date(a.dt) < DATE '1969-12-24'");
+    try expectDeclined(.predicate, "select count(*) as n" ++ types_join ++ " where a.dt < 0");
+    try expectDeclined(.column_type, "select sum(a.dt) as m" ++ types_join);
+    // Frozen CLI: SetOperationTypes (date and int).
+    try expectDeclined(.arm_types, "with u as (select dt, k from 'src/engine/rebuild/testdata/types_many.parquet' " ++
+        "union all select id, k from 'src/engine/rebuild/testdata/types_once.parquet') " ++
+        "select count(*) as n from u join 'src/engine/rebuild/testdata/types_once.parquet' b on u.k = b.k");
+}
+
+test "rebuild query: temporal equality skips NULLs and preserves duplicate matches" {
+    _ = try expectText(
+        \\{"d_date":11170,"n":4}
+        \\
+    , "SELECT dd.d_date, count(*) AS n FROM 'src/engine/rebuild/testdata/store.parquet' s " ++
+        "JOIN 'src/engine/rebuild/testdata/date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date GROUP BY dd.d_date");
+    _ = try expectText(
+        \\{"g":-11,"n":1}
+        \\{"g":-10,"n":1}
+        \\{"g":-8,"n":1}
+        \\{"g":-7,"n":1}
+        \\
+    , "select a.dt as g, count(*) as n" ++ types_on ++ "a.dt = b.dt group by a.dt order by g limit 4");
+    // TIME and TIMESTAMP both print {"n":13}.
+    _ = try expectText("{\"n\":13}\n", "select count(*) as n" ++ types_on ++ "a.t = b.t");
+    _ = try expectText("{\"n\":13}\n", "select count(*) as n" ++ types_on ++ "a.ts = b.ts");
+    // Frozen CLI rejects a.dt + 1 as a key of another SQL type, and min(a.dt) + 1 as a type mismatch.
+    try expectDeclined(.key_expression, "select count(*) as n" ++ types_on ++ "a.dt + 1 = b.dt");
+    try expectDeclined(.column_type, "select min(a.dt) + 1 as m" ++ types_join);
+}
+
+test "rebuild query: TIME grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":86341000000,"n":3,"lo":1,"hi":41}
+        \\{"g":86342000000,"n":3,"lo":2,"hi":42}
+        \\
+    , "select b.t as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.t order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":86341000000,"hi":86359000000,"n":40,"m":39}
+        \\
+    , "select min(a.t) as lo, max(b.t) as hi, count(a.t) as n, count(b.t) as m" ++ types_join);
+}
+
+test "rebuild query: TIMESTAMP grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":-29000000,"n":3,"lo":1,"hi":41}
+        \\{"g":-28000000,"n":3,"lo":2,"hi":42}
+        \\
+    , "select b.ts as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.ts order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":-29000000,"hi":-11000000,"n":40,"m":39}
+        \\
+    , "select min(a.ts) as lo, max(b.ts) as hi, count(a.ts) as n, count(b.ts) as m" ++ types_join);
+}
+
+test "rebuild query: UTC TIMESTAMP grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":1704099600000000,"n":3,"lo":1,"hi":41}
+        \\{"g":1704103200000000,"n":3,"lo":2,"hi":42}
+        \\
+    , "select b.tz as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.tz order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":1704099600000000,"hi":1704164400000000,"n":40,"m":39}
+        \\
+    , "select min(a.tz) as lo, max(b.tz) as hi, count(a.tz) as n, count(b.tz) as m" ++ types_join);
+}
+
+test "rebuild query: nanosecond TIMESTAMP grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":1704067201000000000,"n":3,"lo":1,"hi":41}
+        \\{"g":1704067202000000000,"n":3,"lo":2,"hi":42}
+        \\
+    , "select b.tns as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.tns order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":1704067201000000000,"hi":1704067219000000000,"n":40,"m":39}
+        \\
+    , "select min(a.tns) as lo, max(b.tns) as hi, count(a.tns) as n, count(b.tns) as m" ++ types_join);
+}
+
+test "rebuild query: BOOLEAN grouped keys and aggregate output" {
+    _ = try expectText("{\"n\":20}\n", "select count(*) as n" ++ types_join ++ " where a.b = true");
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":true,"n":21,"lo":1,"hi":57}
+        \\{"g":false,"n":18,"lo":2,"hi":59}
+        \\
+    , "select b.b as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.b order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":false,"hi":true,"n":40,"m":39}
+        \\
+    , "select min(a.b) as lo, max(b.b) as hi, count(a.b) as n, count(b.b) as m" ++ types_join);
+}
+
+test "rebuild query: UUID grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":"00000000-0000-0000-0000-000000000001","n":3,"lo":1,"hi":41}
+        \\{"g":"00000000-0000-0000-0000-000000000002","n":3,"lo":2,"hi":42}
+        \\
+    , "select b.id_ as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.id_ order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":"00000000-0000-0000-0000-000000000001","hi":"00000000-0000-0000-0000-000000000019","n":40,"m":39}
+        \\
+    , "select min(a.id_) as lo, max(b.id_) as hi, count(a.id_) as n, count(b.id_) as m" ++ types_join);
+}
+
+test "rebuild query: BLOB grouped keys and aggregate output" {
+    _ = try expectText(
+        \\{"g":null,"n":21,"lo":0,"hi":58}
+        \\{"g":{"base64":"/wAx"},"n":6,"lo":1,"hi":48}
+        \\{"g":{"base64":"/wAy"},"n":6,"lo":2,"hi":56}
+        \\
+    , "select b.bl as g, count(*) as n, min(b.id) as lo, max(a.id) as hi" ++ types_join ++
+        " group by b.bl order by lo limit 3");
+    _ = try expectText(
+        \\{"lo":{"base64":"/wAw"},"hi":{"base64":"/wA2"},"n":40,"m":39}
+        \\
+    , "select min(a.bl) as lo, max(b.bl) as hi, count(a.bl) as n, count(b.bl) as m" ++ types_join);
+}
+
+test "rebuild query: held kinds and a table of several files are declined by name" {
+    const join = types_join;
+    // INT96. Frozen CLI: {"lo":1000000000}
+    const legacy = "'ci/fixtures/parquet/mixed_int96.parquet'";
+    try expectDeclined(.column_type, "select min(a.h) as lo from " ++ legacy ++ " a join " ++ legacy ++
+        " b on a.g = b.g");
     // An INTERVAL. Frozen CLI, for each of the three: zpq query: this join can show the INTERVAL column iv, count it
     // and test it for NULL, but not compare, sort, group or compute with it, nor hand it to an outer query
     try expectDeclined(.column_type, "select max(b.iv) as v" ++ join);

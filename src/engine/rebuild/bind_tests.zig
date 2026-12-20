@@ -196,6 +196,9 @@ fn printType(t: plan.Type, w: *std.Io.Writer) !void {
         }),
         .decimal => |d| try w.print("DECIMAL({d},{d})", .{ d.precision, d.scale }),
         .text => try w.writeAll("VARCHAR"),
+        .temporal => |src| try w.writeAll(@tagName(src.effectiveLogicalType().?)),
+        .binary => |src| try w.writeAll(@tagName(@import("../text_types.zig").TextKind.of(src.*))),
+        .boolean => try w.writeAll("BOOLEAN"),
         .double => try w.writeAll("DOUBLE"),
     }
 }
@@ -287,12 +290,7 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, src: plan.Sources, arena: s
             if (i != 0) try w.writeAll(", ");
             try printExpr(w, p, k);
             try w.writeAll(" (");
-            try printType(switch (k.typeOf()) {
-                .str => .text,
-                .f64 => .double,
-                .dec => .{ .decimal = k.decSpec().? },
-                .i64 => .{ .int = .i64 },
-            }, w);
+            try printType(keyType(p, k), w);
             try w.writeByte(')');
         }
     }
@@ -334,29 +332,21 @@ fn printPlan(p: *const plan.Plan, w: *std.Io.Writer, src: plan.Sources, arena: s
     }
 }
 
+fn keyType(p: *const plan.Plan, key: ast.Expr) plan.Type {
+    var col = key.col_ref.col_idx;
+    for (p.relations) |rel| {
+        if (col < rel.types.len) return rel.types[col];
+        col -= rel.types.len;
+    }
+    unreachable;
+}
+
 fn outputTypes(p: *const plan.Plan, arena: std.mem.Allocator) ![]plan.Type {
     const out = try arena.alloc(plan.Type, p.select.len);
-    var raw: std.ArrayList(scan.GroupColType) = .empty;
-    var calls: std.ArrayList(agg.AggCall) = .empty;
-    var agg_srcs: std.ArrayList(?schema.SchemaElement) = .empty;
+    const calls = p.aggregate.calls;
+    const raw = try scan.scan_binding.groupColTypes(arena, p.aggregate.outputs.?, p.keys, calls, p.agg_sources, p.row);
+    const pp = try result_program.PostPlan.init(arena, p.select, p.result_order, raw, calls, p.agg_sources);
     var call_i: usize = 0;
-    for (p.select) |sc| {
-        if (sc.role == .derived) continue;
-        if (sc.role == .agg) {
-            try calls.append(arena, p.aggregate.calls[call_i]);
-            try agg_srcs.append(arena, p.agg_sources[call_i]);
-            try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
-            call_i += 1;
-        } else try raw.append(arena, keyLane(sc.bound_expr.?));
-    }
-    for (p.result_order.hidden) |_| {
-        try calls.append(arena, p.aggregate.calls[call_i]);
-        try agg_srcs.append(arena, p.agg_sources[call_i]);
-        try raw.append(arena, scan.GroupColType.ofAgg(p.aggregate.calls[call_i], p.agg_sources[call_i]));
-        call_i += 1;
-    }
-    const pp = try result_program.PostPlan.init(arena, p.select, p.result_order, raw.items, calls.items, agg_srcs.items);
-    call_i = 0;
     for (p.select, out, 0..) |sc, *ty, i| {
         if (sc.role == .derived) {
             ty.* = switch (pp.programs[i].?.ty) {
@@ -373,23 +363,9 @@ fn outputTypes(p: *const plan.Plan, arena: std.mem.Allocator) ![]plan.Type {
                 .i64 => .{ .int = .i64 },
             };
             call_i += 1;
-        } else ty.* = switch (sc.bound_expr.?.typeOf()) {
-            .str => .text,
-            .f64 => .double,
-            .dec => .{ .decimal = sc.bound_expr.?.decSpec().? },
-            .i64 => .{ .int = .i64 },
-        };
+        } else ty.* = keyType(p, sc.bound_expr.?);
     }
     return out;
-}
-
-fn keyLane(e: ast.Expr) scan.GroupColType {
-    return switch (e.typeOf()) {
-        .str => .{ .lane = .string, .nullable = true },
-        .f64 => .{ .lane = .f64, .nullable = true },
-        .dec => .{ .lane = .dec, .dec = e.decSpec(), .nullable = true },
-        .i64 => .{ .lane = .i64, .nullable = true },
-    };
 }
 
 fn printValue(w: *std.Io.Writer, v: plan.Value, meta: *const schema.FileMetaData) !void {
@@ -412,7 +388,7 @@ fn leafName(meta: *const schema.FileMetaData, leaf: u32) []const u8 {
     return got.path[got.path.len - 1];
 }
 
-fn printBinding(w: *std.Io.Writer, p: *const plan.Plan, b: bound_key.Binding) !void {
+fn printBinding(w: *std.Io.Writer, p: *const plan.Plan, b: plan.Key) !void {
     const rel = p.relations[@backingInt(b.producer)];
     try w.print("{s}.{s}", .{ rel.qualifier, rel.names[b.col_idx] });
     switch (b.op) {
@@ -544,8 +520,7 @@ test "rebuild bind: plan strings survive parser destroy" {
 
 // frozen CLI DATE-key join:
 // {"d_date":11170,"n":4}
-// The rebuild cannot run DATE keys, so it declines by name and the old path answers.
-test "rebuild bind: a DATE-key join declines by name" {
+test "rebuild bind: DATE survives both join operands, grouping and output" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var files: sources.Sources = .{ .arena = arena.allocator() };
@@ -558,8 +533,31 @@ test "rebuild bind: a DATE-key join declines by name" {
         \\JOIN 'date_dim.parquet' dd ON s.s_rec_start_date = dd.d_date
         \\GROUP BY dd.d_date
     );
-    try testing.expectError(error.RebuildDeclined, bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts));
-    try testing.expectEqual(@as(?bind.Decline, .column_type), why);
+    const p = try bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts);
+    for ([_]plan.Key{ p.joins[0].left, p.joins[0].right }) |key| {
+        try testing.expect(key.sql == .temporal);
+        try testing.expect(key.sql.temporal.effectiveLogicalType().? == .DATE);
+        try testing.expect(key.sql.eql(p.relations[@backingInt(key.producer)].types[key.col_idx]));
+        try testing.expect(!key.sql.eql(.{ .int = .i32 }));
+    }
+    try testing.expect(p.keys[0].temporal() == .date);
+    try testing.expect(p.select[0].bound_expr.?.temporal() == .date);
+}
+
+test "rebuild bind: TIMESTAMP keys must match in unit and UTC adjustment" {
+    // Frozen CLI for both: the join compares ts with a key of another SQL type; a join's keys must share one
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var why: ?bind.Decline = null;
+    inline for (.{ "tz", "tns" }) |name| {
+        const sql = "select count(*) as n from '" ++ testdata ++ "/types_many.parquet' a join '" ++
+            testdata ++ "/types_once.parquet' b on a.ts = b." ++ name;
+        const result = bind.bindPlan(arena.allocator(), sql, files.interface(), &why, &counts);
+        try testing.expectError(error.JoinKeyTypeMismatch, result);
+    }
 }
 
 // frozen CLI DATE vs BIGINT:

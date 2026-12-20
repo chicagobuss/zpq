@@ -255,6 +255,7 @@ const Run = struct {
             },
             .decimal => .i128,
             .text => .string,
+            .temporal, .binary, .boolean => |src| lane_load.laneOf(src.type.?),
             .double => r.no(.column_type),
         };
     }
@@ -281,17 +282,17 @@ const Run = struct {
         // A decoded DECIMAL carries its exact integers beside an approximate view: only those are read.
         const exact = if (ty == .decimal) expr_eval.exactColumn(src) catch src else src;
         switch (try r.laneOf(ty)) {
-            inline .i32, .i64, .i128, .string => |tag| {
+            inline .i32, .i64, .i128, .string, .boolean => |tag| {
                 const T = lane_load.LaneType(tag);
                 const out = try a.alloc(T, rows.len);
                 switch (exact) {
                     inline else => |c| {
                         const S = @TypeOf(c.dict[0]);
-                        if (comptime S == T or (S == i32 and T != []const u8) or (S == i64 and T == i128)) {
+                        if (comptime S == T or (S == i32 and (T == i64 or T == i128)) or (S == i64 and T == i128)) {
                             if (c.hist != null or c.levels_only_rows != null) return r.no(.column_shape);
                             for (rows, defs, out) |row, d, *o| {
                                 if (d == 0) {
-                                    o.* = if (T == []const u8) "" else 0;
+                                    o.* = if (T == []const u8) "" else if (T == bool) false else 0;
                                     continue;
                                 }
                                 const v = if (c.codesOnly()) c.dict[c.codes.?[row]] else c.values[row];
@@ -321,6 +322,7 @@ const Run = struct {
         const defs: ?[]u32 = if (c == .null) try a.alloc(u32, n) else null;
         if (defs) |d| @memset(d, 0);
         switch (try r.laneOf(ty)) {
+            .boolean => return r.no(.column_type),
             inline .i32, .i64, .i128, .string => |tag| {
                 const T = lane_load.LaneType(tag);
                 const out = try a.alloc(T, n);
@@ -479,7 +481,7 @@ const Run = struct {
         for (cols, rel.need, rel.of.types, 0..) |*col, wanted, ty, pos| {
             col.* = unread;
             if (wanted) switch (try r.laneOf(ty)) {
-                inline .i32, .i64, .i128, .string => |tag| {
+                inline .i32, .i64, .i128, .string, .boolean => |tag| {
                     const values = try a.alloc(lane_load.LaneType(tag), total);
                     const defs = try a.alloc(u32, total);
                     var at: usize = 0;
@@ -609,15 +611,30 @@ const Run = struct {
                 if (new != null and rels[build].built.num_rows >= rels[new.?].built.num_rows) continue;
                 new = build;
                 // A build's unmatched probe rows are not in an INNER JOIN's answer.
-                next.* = if (placed[left])
-                    .{ .probe = j.left, .build = j.right, .selective = true }
-                else
-                    .{ .probe = j.right, .build = j.left, .selective = true };
+                next.* = .{
+                    .probe = readerBinding(if (placed[left]) j.left else j.right),
+                    .build = readerBinding(if (placed[left]) j.right else j.left),
+                    .selective = true,
+                };
             }
             // A relation no join reaches, or two joins between the same pair: not one row of each per tuple.
             placed[new orelse return r.no(.join_shape)] = true;
         }
         return joins;
+    }
+
+    // KeySpec.resolvePair has checked both annotations. A plain temporal equality can borrow
+    // the stored counts unchanged. The integer reader never applies an offset to them.
+    fn readerBinding(key: plan_mod.Key) bound_key.Binding {
+        const sql: ast.IntType = switch (key.sql) {
+            .int => |t| t,
+            .temporal => |src| blk: {
+                std.debug.assert(key.op == .column);
+                break :blk if (src.type == .INT32) .i32 else .i64;
+            },
+            else => unreachable,
+        };
+        return .{ .producer = key.producer, .col_idx = key.col_idx, .sql = sql, .op = key.op };
     }
 
     fn openOp(r: *Run, op: *Op, join: key_probe.Plan, built: *const Batch) !void {
@@ -844,7 +861,7 @@ const Run = struct {
         var row: usize = 0;
         for (rels, p.relations, 0..) |*rel, *of, i| {
             const need = try a.dupe(bool, reads[row..][0..of.names.len]);
-            for (p.joins) |j| for ([_]bound_key.Binding{ j.left, j.right }) |key| {
+            for (p.joins) |j| for ([_]plan_mod.Key{ j.left, j.right }) |key| {
                 if (@backingInt(key.producer) == i) need[key.col_idx] = true;
             };
             rel.* = try r.bindRel(a, of, row, need, files);

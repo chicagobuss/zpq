@@ -1731,3 +1731,161 @@ test "rebuild query: unqualified DISTINCT, comma-join OFFSET, and DATE DISTINCT 
     , "SELECT DISTINCT o_orderdate FROM 'orders.parquet' o, 'customer.parquet' c " ++
         "WHERE o_custkey = c_custkey AND c_mktsegment = 'BUILDING' ORDER BY o_orderdate LIMIT 3 OFFSET 1");
 }
+
+// The expected outputs below are recorded from frozen db97b030 CLI in 070-rb-where/cli-expectations.txt.
+test "rebuild query: single-relation WHERE predicate forms match the frozen CLI" {
+    const ss_dd = " FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    const ss_it = " FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk ";
+
+    // between_int
+    _ = try expectText(
+        \\{"d_moy":2,"n":125}
+        \\{"d_moy":3,"n":124}
+        \\{"d_moy":4,"n":125}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND dd.d_moy BETWEEN 2 AND 2 + 2 GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // not_between
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":12,"n":124}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND dd.d_moy NOT BETWEEN 2 AND 11 GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // between_date
+    _ = try expectText("{\"n\":3}\n", "SELECT count(*) AS n" ++ types_join ++ " WHERE a.dt BETWEEN DATE '1969-12-20' AND DATE '1969-12-24'");
+    // in_list
+    _ = try expectText(
+        \\{"i_category":"cat-1","n":1164}
+        \\{"i_category":"cat-3","n":835}
+        \\
+    , "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category IN ('cat-1', 'cat-3') GROUP BY it.i_category ORDER BY it.i_category");
+    // in_with_null
+    _ = try expectText(
+        \\{"i_category":"cat-1","n":1164}
+        \\
+    , "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category IN ('cat-1', NULL) GROUP BY it.i_category ORDER BY it.i_category");
+    // not_in_null
+    _ = try expectText("", "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category NOT IN ('cat-1', NULL) GROUP BY it.i_category ORDER BY it.i_category");
+    // or_and_nested
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":7,"n":125}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND ((dd.d_moy = 1 AND dd.d_qoy = 1) OR (dd.d_moy = 7 AND dd.d_qoy = 3)) GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // not_or_same
+    _ = try expectText(
+        \\{"d_moy":2,"n":125}
+        \\{"d_moy":3,"n":124}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND NOT (dd.d_moy = 1 OR dd.d_moy > 3) GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // not_and_same
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":3,"n":124}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND dd.d_moy <= 3 AND NOT (dd.d_moy = 2 AND dd.d_qoy = 1) GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // not_or_cross
+    _ = try expectText("{\"n\":149}\n", "SELECT count(*) AS n" ++ ss_dd ++ "WHERE NOT (dd.d_year <> 2000 OR s.ss_quantity <= 90)");
+    // like_ilike
+    _ = try expectText(
+        \\{"i_category":"cat-1","n":1164}
+        \\{"i_category":"cat-3","n":835}
+        \\
+    , "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category LIKE 'cat-1%' OR it.i_category ILIKE 'CAT-3' GROUP BY it.i_category ORDER BY it.i_category");
+    // not_ilike
+    _ = try expectText(
+        \\{"i_category":"cat-0","n":1001}
+        \\{"i_category":"cat-2","n":1000}
+        \\{"i_category":"cat-3","n":835}
+        \\
+    , "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category NOT ILIKE 'CAT-1' GROUP BY it.i_category ORDER BY it.i_category");
+    // is_null
+    _ = try expectText("{\"n\":167}\n", "SELECT count(*) AS n" ++ ss_it ++ "WHERE it.i_category IS NULL");
+    // or_is_null
+    _ = try expectText(
+        \\{"i_category":null,"n":167}
+        \\{"i_category":"cat-0","n":1001}
+        \\
+    , "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE it.i_category IS NULL OR it.i_category = 'cat-0' GROUP BY it.i_category ORDER BY it.i_category NULLS FIRST");
+    // bool_bare, bool_not, bool_or_null
+    _ = try expectText("{\"n\":20}\n", "SELECT count(*) AS n" ++ types_join ++ " WHERE a.b");
+    _ = try expectText("{\"n\":20}\n", "SELECT count(*) AS n" ++ types_join ++ " WHERE NOT a.b");
+    _ = try expectText("{\"n\":40}\n", "SELECT count(*) AS n" ++ types_join ++ " WHERE a.b = TRUE OR a.b IS NULL");
+    // expr_compare, expr_like, expr_in, expr_null_check, expr_compare_case, on_clause_in_between
+    _ = try expectText("{\"n\":231}\n", "SELECT count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND s.ss_net_paid > s.ss_ext_sales_price / 2 AND s.ss_quantity % 3 = 0");
+    _ = try expectText("{\"i_category\":\"cat-2\",\"n\":1000}\n", "SELECT it.i_category, count(*) AS n" ++ ss_it ++ "WHERE upper(it.i_category) LIKE 'CAT-2%' GROUP BY it.i_category ORDER BY it.i_category");
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":3,"n":124}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND (dd.d_moy + 1) IN (2, 4) GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    _ = try expectText("{\"n\":20}\n", "SELECT count(*) AS n" ++ types_join ++ " WHERE (a.de + 1) IS NULL");
+    _ = try expectText("{\"n\":757}\n", "SELECT count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = 2000 AND (CASE WHEN s.ss_quantity > 50 THEN 1 ELSE 0 END) = 1");
+    _ = try expectText(
+        \\{"d_moy":1,"n":148}
+        \\{"d_moy":2,"n":125}
+        \\
+    , "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk AND dd.d_year = 2000 AND dd.d_moy BETWEEN 1 AND 2 GROUP BY dd.d_moy ORDER BY dd.d_moy");
+}
+
+test "rebuild query: CASE/LIKE/IS NULL refs, zero-agg GROUP BY, CTE folding, and subquery refusals" {
+    // walk_case_like_isnull
+    _ = try expectText(
+        \\{"d_moy":1,"c1":10138.90,"cnull":4,"c2":24}
+        \\{"d_moy":2,"c1":8080.68,"cnull":4,"c2":25}
+        \\{"d_moy":3,"c1":7247.58,"cnull":4,"c2":25}
+        \\
+    , "SELECT dd.d_moy, sum(CASE WHEN i_category LIKE 'cat-1%' THEN ss_net_paid ELSE 0 END) AS c1, " ++
+        "sum(CASE WHEN i_category IS NULL THEN 1 ELSE 0 END) AS cnull, " ++
+        "sum(CASE WHEN i_category ILIKE 'CAT-2' THEN 1 ELSE 0 END) AS c2 " ++
+        "FROM 'store_sales.parquet' s, 'date_dim.parquet' dd, 'item.parquet' it " ++
+        "WHERE ss_sold_date_sk = d_date_sk AND ss_item_sk = i_item_sk AND d_year = 2000 AND d_moy <= 3 " ++
+        "GROUP BY dd.d_moy ORDER BY dd.d_moy");
+    // zero_agg_group_by
+    _ = try expectText(
+        \\{"i_category":null,"d_qoy":1}
+        \\{"i_category":null,"d_qoy":2}
+        \\{"i_category":"cat-0","d_qoy":1}
+        \\{"i_category":"cat-0","d_qoy":2}
+        \\{"i_category":"cat-1","d_qoy":1}
+        \\{"i_category":"cat-1","d_qoy":2}
+        \\{"i_category":"cat-2","d_qoy":1}
+        \\{"i_category":"cat-2","d_qoy":2}
+        \\{"i_category":"cat-3","d_qoy":1}
+        \\{"i_category":"cat-3","d_qoy":2}
+        \\
+    , "SELECT it.i_category, dd.d_qoy FROM 'store_sales.parquet' s " ++
+        "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk " ++
+        "JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk " ++
+        "WHERE dd.d_year = 2000 AND dd.d_qoy IN (1, 2) AND it.i_current_price BETWEEN 10 AND 50 " ++
+        "GROUP BY it.i_category, dd.d_qoy ORDER BY it.i_category NULLS FIRST, dd.d_qoy");
+    // cte_const_not_or, cte_const_null_check
+    const tmany = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const tonce = "'src/engine/rebuild/testdata/types_once.parquet'";
+    _ = try expectText("{\"tag\":1,\"n\":5}\n", "WITH u AS (SELECT k, 1 AS tag, id FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag, id FROM " ++ tonce ++
+        ") SELECT u.tag, count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE NOT (u.tag = 2) AND (u.tag = 9 OR u.id < 5) GROUP BY u.tag ORDER BY u.tag");
+    _ = try expectText("{\"n\":80}\n", "WITH u AS (SELECT k, 1 AS tag FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE u.tag IS NOT NULL");
+    _ = try expectText("{\"n\":0}\n", "WITH u AS (SELECT k, 1 AS tag FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE u.tag IS NULL");
+    // CTE make_date and cast-in-expr guards.
+    try expectDeclined(.predicate, "WITH u AS (SELECT k, 7 AS x FROM " ++ tmany ++ " UNION ALL SELECT k, 7 AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) IN (DATE '1970-01-08')");
+    try expectDeclined(.predicate, "WITH u AS (SELECT k, 7 AS x FROM " ++ tmany ++ " UNION ALL SELECT k, 7 AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) BETWEEN DATE '1970-01-01' AND DATE '1970-01-10'");
+    try expectDeclined(.predicate, "WITH u AS (SELECT k, CAST(i1 AS BIGINT) AS x FROM " ++ tmany ++ " UNION ALL SELECT k, CAST(i1 AS BIGINT) AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) < DATE '1970-01-10'");
+    try expectDeclined(.where_scope, "WITH u AS (SELECT k, CAST(i1 AS DECIMAL(12,2)) AS v FROM " ++ tmany ++ " UNION ALL SELECT k, CAST(i1 AS DECIMAL(12,2)) AS v FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE u.v / 2 > 5");
+    // Explicit subquery refusals (all decline .clause).
+    const ss_dd = " FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE s.ss_item_sk IN (SELECT i_item_sk FROM 'item.parquet')");
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE s.ss_item_sk NOT IN (SELECT i_item_sk FROM 'item.parquet')");
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk)");
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE NOT EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk)");
+    try expectDeclined(.clause, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE dd.d_year = (SELECT max(d_year) FROM 'date_dim.parquet')");
+    try expectDeclined(.clause, "SELECT (SELECT max(d_year) FROM 'date_dim.parquet') AS y, count(*) AS n" ++ ss_dd);
+    try expectDeclined(.clause, "SELECT dd.d_year, count(*) AS n" ++ ss_dd ++ "GROUP BY dd.d_year HAVING count(*) > (SELECT count(*) FROM 'item.parquet')");
+    try expectDeclined(.clause, "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk) THEN 1 ELSE 0 END) AS n" ++ ss_dd);
+    try expectDeclined(.clause, "WITH u AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_item_sk IN (SELECT i_item_sk FROM 'item.parquet')) SELECT count(*) AS n FROM u JOIN 'date_dim.parquet' dd ON u.d = dd.d_date_sk");
+    try expectDeclined(.column, "SELECT count(*) AS n" ++ ss_dd ++ "WHERE dd.d_moy = 1 OR no_such_col = 2");
+}

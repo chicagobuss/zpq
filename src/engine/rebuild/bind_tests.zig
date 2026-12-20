@@ -901,3 +901,123 @@ test "rebuild bind: refused DISTINCT shapes and scalar aggregate OFFSET decline 
     try expectPlanDecline(.select_item, "SELECT DISTINCT 1 AS one" ++ from);
     try testing.expect(!distinct_diag_seen);
 }
+
+test "rebuild bind: single-relation predicates, CASE/LIKE/IS NULL refs, and zero-agg GROUP BY" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+
+    // Every single-relation predicate form pushes into the owning relation's arm filter.
+    inline for (.{
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND dd.d_moy BETWEEN 2 AND 2 + 2 GROUP BY dd.d_moy" },
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND dd.d_moy NOT BETWEEN 2 AND 11 GROUP BY dd.d_moy" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category IN ('cat-1', 'cat-3') GROUP BY it.i_category" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category NOT IN ('cat-1', NULL) GROUP BY it.i_category" },
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND ((dd.d_moy = 1 AND dd.d_qoy = 1) OR (dd.d_moy = 7 AND dd.d_qoy = 3)) GROUP BY dd.d_moy" },
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 AND NOT (dd.d_moy = 1 OR dd.d_moy > 3) GROUP BY dd.d_moy" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category LIKE 'cat-1%' OR it.i_category ILIKE 'CAT-3' GROUP BY it.i_category" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category NOT ILIKE 'CAT-1' GROUP BY it.i_category" },
+        .{ 1, "SELECT count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category IS NULL" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE it.i_category IS NOT NULL GROUP BY it.i_category" },
+        .{ 0, "SELECT count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE s.ss_net_paid > s.ss_ext_sales_price / 2" },
+        .{ 1, "SELECT it.i_category, count(*) AS n FROM 'store_sales.parquet' s JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk WHERE upper(it.i_category) LIKE 'CAT-2%' GROUP BY it.i_category" },
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE (dd.d_moy + 1) IN (2, 4) GROUP BY dd.d_moy" },
+        .{ 1, "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk AND dd.d_moy BETWEEN 1 AND 2 GROUP BY dd.d_moy" },
+    }) |case| {
+        const p = try bindFamily(arena.allocator(), case[1], &files, &counts);
+        try testing.expect(p.relations[case[0]].arms[0].filter != null);
+    }
+
+    // Bare boolean and expr_null_check on types_many.parquet.
+    inline for (.{
+        "SELECT count(*) AS n FROM 'src/engine/rebuild/testdata/types_many.parquet' a JOIN 'src/engine/rebuild/testdata/types_once.parquet' b ON a.k = b.k WHERE a.b",
+        "SELECT count(*) AS n FROM 'src/engine/rebuild/testdata/types_many.parquet' a JOIN 'src/engine/rebuild/testdata/types_once.parquet' b ON a.k = b.k WHERE NOT a.b",
+        "SELECT count(*) AS n FROM 'src/engine/rebuild/testdata/types_many.parquet' a JOIN 'src/engine/rebuild/testdata/types_once.parquet' b ON a.k = b.k WHERE (a.de + 1) IS NULL",
+    }) |sql| {
+        const p = try bindFamily(arena.allocator(), sql, &files, &counts);
+        try testing.expect(p.relations[0].arms[0].filter != null);
+    }
+
+    // Cross-table NOT (a OR b) pushes both single-relation conjuncts after De Morgan.
+    const cross = try bindFamily(
+        arena.allocator(),
+        "SELECT count(*) AS n FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE NOT (dd.d_year <> 2000 OR s.ss_quantity <= 90)",
+        &files,
+        &counts,
+    );
+    try testing.expect(cross.relations[0].arms[0].filter != null);
+    try testing.expect(cross.relations[1].arms[0].filter != null);
+
+    // Unqualified column references inside CASE, LIKE, ILIKE, and IS NULL bind through sql_join.columnRefs.
+    const walked = try bindFamily(
+        arena.allocator(),
+        "SELECT dd.d_moy, sum(CASE WHEN i_category LIKE 'cat-1%' THEN ss_net_paid ELSE 0 END) AS c1, " ++
+            "sum(CASE WHEN i_category IS NULL THEN 1 ELSE 0 END) AS cnull, " ++
+            "sum(CASE WHEN i_category ILIKE 'CAT-2' THEN 1 ELSE 0 END) AS c2 " ++
+            "FROM 'store_sales.parquet' s, 'date_dim.parquet' dd, 'item.parquet' it " ++
+            "WHERE ss_sold_date_sk = d_date_sk AND ss_item_sk = i_item_sk GROUP BY dd.d_moy",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(@as(usize, 3), walked.aggregate.calls.len);
+
+    // Zero-aggregate GROUP BY over joins binds with calls.len == 0 and keys.len == 2.
+    const zg = try bindFamily(
+        arena.allocator(),
+        "SELECT it.i_category, dd.d_qoy FROM 'store_sales.parquet' s " ++
+            "JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk " ++
+            "JOIN 'item.parquet' it ON s.ss_item_sk = it.i_item_sk " ++
+            "WHERE dd.d_year = 2000 AND dd.d_qoy IN (1, 2) AND it.i_current_price BETWEEN 10 AND 50 " ++
+            "GROUP BY it.i_category, dd.d_qoy ORDER BY it.i_category NULLS FIRST, dd.d_qoy",
+        &files,
+        &counts,
+    );
+    try testing.expectEqual(@as(usize, 0), zg.aggregate.calls.len);
+    try testing.expectEqual(@as(usize, 2), zg.keys.len);
+}
+
+test "rebuild bind: explicit subquery refusals, CTE constant/cast guards, and missing ref in OR" {
+    const from = " FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk ";
+    // Every subquery shape must decline explicitly as .clause.
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "WHERE s.ss_item_sk IN (SELECT i_item_sk FROM 'item.parquet')");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "WHERE s.ss_item_sk NOT IN (SELECT i_item_sk FROM 'item.parquet')");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "WHERE EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk)");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "WHERE NOT EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk)");
+    try expectPlanDecline(.clause, "SELECT count(*) AS n" ++ from ++ "WHERE dd.d_year = (SELECT max(d_year) FROM 'date_dim.parquet')");
+    try expectPlanDecline(.clause, "SELECT (SELECT max(d_year) FROM 'date_dim.parquet') AS y, count(*) AS n" ++ from);
+    try expectPlanDecline(.clause, "SELECT dd.d_year, count(*) AS n" ++ from ++ "GROUP BY dd.d_year HAVING count(*) > (SELECT count(*) FROM 'item.parquet')");
+    try expectPlanDecline(.clause, "SELECT sum(CASE WHEN EXISTS (SELECT 1 FROM 'item.parquet' it WHERE it.i_item_sk = s.ss_item_sk) THEN 1 ELSE 0 END) AS n" ++ from);
+    try expectPlanDecline(.clause, "WITH u AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_item_sk IN (SELECT i_item_sk FROM 'item.parquet')) SELECT count(*) AS n FROM u JOIN 'date_dim.parquet' dd ON u.d = dd.d_date_sk");
+
+    // Unqualified missing column inside a single-relation OR declines .column.
+    try expectPlanDecline(.column, "SELECT count(*) AS n" ++ from ++ "WHERE dd.d_moy = 1 OR no_such_col = 2");
+
+    // CTE arm constant/cast guards.
+    const tmany = "'src/engine/rebuild/testdata/types_many.parquet'";
+    const tonce = "'src/engine/rebuild/testdata/types_once.parquet'";
+    try expectPlanDecline(.predicate, "WITH u AS (SELECT k, 7 AS x FROM " ++ tmany ++ " UNION ALL SELECT k, 7 AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) IN (DATE '1970-01-08')");
+    try expectPlanDecline(.predicate, "WITH u AS (SELECT k, 7 AS x FROM " ++ tmany ++ " UNION ALL SELECT k, 7 AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) BETWEEN DATE '1970-01-01' AND DATE '1970-01-10'");
+    try expectPlanDecline(.predicate, "WITH u AS (SELECT k, CAST(i1 AS BIGINT) AS x FROM " ++ tmany ++ " UNION ALL SELECT k, CAST(i1 AS BIGINT) AS x FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE make_date(u.x) < DATE '1970-01-10'");
+    try expectPlanDecline(.where_scope, "WITH u AS (SELECT k, CAST(i1 AS DECIMAL(12,2)) AS v FROM " ++ tmany ++ " UNION ALL SELECT k, CAST(i1 AS DECIMAL(12,2)) AS v FROM " ++ tonce ++
+        ") SELECT count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE u.v / 2 > 5");
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var files: sources.Sources = .{ .arena = arena.allocator() };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    const folded = try bindFamily(
+        arena.allocator(),
+        "WITH u AS (SELECT k, 1 AS tag, id FROM " ++ tmany ++ " UNION ALL SELECT k, 2 AS tag, id FROM " ++ tonce ++
+            ") SELECT u.tag, count(*) AS n FROM u JOIN " ++ tonce ++ " b ON u.k = b.k WHERE NOT (u.tag = 2) AND (u.tag = 9 OR u.id < 5) GROUP BY u.tag ORDER BY u.tag",
+        &files,
+        &counts,
+    );
+    try testing.expect(!folded.relations[0].arms[0].empty);
+    try testing.expect(folded.relations[0].arms[1].empty);
+}

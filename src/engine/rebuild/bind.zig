@@ -99,6 +99,7 @@ pub fn bindPlan(
     };
     counts.parses += 1;
     const select = try sql_parser.readSelect(arena, lp, sql, .{}) orelse return p.no(.not_one_select);
+    p.lower.ilike_escape = select.markers.ilikeEscape();
     return p.build(select.root);
 }
 
@@ -147,13 +148,16 @@ const Planner = struct {
         return error.RebuildDeclined;
     }
 
-    /// Window calls are not this slice. Every expression of the parsed tree passes here before binding.
-    fn refuseWindows(p: *Planner, root: *const c.LpNode) PlanError!void {
+    /// Window calls and subqueries are not this slice. Every expression of the parsed tree passes here before binding.
+    fn refuseClauses(p: *Planner, root: *const c.LpNode) PlanError!void {
         const Visit = struct {
             hit: bool = false,
             fn enter(v: [*c]c.LpVisitor, n: [*c]c.LpNode) callconv(.c) c_int {
                 const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
-                if (n.*.kind == c.LP_EXPR_FUNCTION and n.*.u.function.over != null) {
+                const bad = (n.*.kind == c.LP_EXPR_FUNCTION and n.*.u.function.over != null) or
+                    n.*.kind == c.LP_EXPR_EXISTS or n.*.kind == c.LP_EXPR_SUBQUERY or
+                    (n.*.kind == c.LP_EXPR_IN and n.*.u.in.select != null);
+                if (bad) {
                     self.hit = true;
                     return 2;
                 }
@@ -303,7 +307,7 @@ const Planner = struct {
     }
 
     fn build(p: *Planner, root: *const c.LpNode) PlanError!plan.Plan {
-        try p.refuseWindows(root);
+        try p.refuseClauses(root);
         const sel = &root.u.select;
         if (sel.window_defs.count != 0) return p.no(.clause);
         if (sel.distinct != 0) {
@@ -331,6 +335,7 @@ const Planner = struct {
                 if (std.ascii.eqlIgnoreCase(std.mem.span(xn), std.mem.span(yn))) return p.no(.cte);
             };
         }
+        try sql_parser.pushNotsDown(@constCast(root), p.lp);
         try p.walkFrom(sel.from orelse return p.no(.from));
         if (p.rels.items.len < 2) return p.no(.from);
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
@@ -629,10 +634,24 @@ const Planner = struct {
     }
 
     fn fillFiles(p: *Planner, sel: anytype, rels: []plan.Relation) PlanError!void {
+        var refs: std.ArrayList(*const c.LpNode) = .empty;
+        try p.collectSelectRefs(sel, &refs);
+        for (refs.items) |node| {
+            if (node.u.column_ref.schema != null) return p.no(.column);
+        }
         for (p.rels.items, rels) |written, *rel| {
             if (written.cte) continue;
             var names: std.ArrayList([]const u8) = .empty;
-            try p.collectFileNames(sel, written.qualifier, &names);
+            for (refs.items) |node| {
+                const ref = &node.u.column_ref;
+                if (ref.table == null or ref.column == null) continue;
+                if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.table), written.qualifier)) continue;
+                const name = std.mem.span(ref.column);
+                const seen = for (names.items) |have| {
+                    if (std.mem.eql(u8, have, name)) break true;
+                } else false;
+                if (!seen) try names.append(p.arena, try p.text(ref.column));
+            }
             const meta = p.sources.meta(rel.arms[0].source);
             const types = try p.arena.alloc(plan.Type, names.items.len);
             const values = try p.arena.alloc(plan.Value, names.items.len);
@@ -648,55 +667,6 @@ const Planner = struct {
             rel.names = names.items;
             rel.types = types;
             rel.arms = arms;
-        }
-    }
-
-    fn collectFileNames(p: *Planner, sel: anytype, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
-        for (p.conds.items) |n| try p.walkCols(n, qualifier, names);
-        for (0..@intCast(sel.group_by.count)) |i| if (nodeOf(sel.group_by.items[i])) |g| try p.walkCols(g, qualifier, names);
-        for (0..@intCast(sel.result_columns.count)) |i| if (nodeOf(sel.result_columns.items[i])) |rc| try p.walkCols(rc, qualifier, names);
-        if (sel.having) |h| try p.walkCols(h, qualifier, names);
-        for (0..@intCast(sel.order_by.count)) |i| if (nodeOf(sel.order_by.items[i])) |o| {
-            if (o.kind == c.LP_ORDER_TERM) if (o.u.order_term.expr) |e| try p.walkCols(e, qualifier, names);
-        };
-    }
-
-    fn walkCols(p: *Planner, node: *const c.LpNode, qualifier: []const u8, names: *std.ArrayList([]const u8)) PlanError!void {
-        switch (node.kind) {
-            c.LP_RESULT_COLUMN => if (node.u.result_column.expr) |e| try p.walkCols(e, qualifier, names),
-            c.LP_EXPR_COLUMN_REF => {
-                const ref = &node.u.column_ref;
-                if (ref.table == null or ref.column == null) return;
-                if (ref.schema != null) return p.no(.column);
-                if (!std.ascii.eqlIgnoreCase(std.mem.span(ref.table), qualifier)) return;
-                const name = std.mem.span(ref.column);
-                for (names.items) |have| if (std.mem.eql(u8, have, name)) return;
-                try names.append(p.arena, try p.text(ref.column));
-            },
-            c.LP_EXPR_BINARY_OP => {
-                if (node.u.binary.left) |l| try p.walkCols(l, qualifier, names);
-                if (node.u.binary.right) |r| try p.walkCols(r, qualifier, names);
-            },
-            c.LP_EXPR_UNARY_OP => if (node.u.unary.operand) |x| try p.walkCols(x, qualifier, names),
-            c.LP_EXPR_FUNCTION => {
-                for (0..@intCast(node.u.function.args.count)) |i| if (nodeOf(node.u.function.args.items[i])) |a| try p.walkCols(a, qualifier, names);
-                if (nodeOf(node.u.function.filter)) |flt| try p.walkCols(flt, qualifier, names);
-            },
-            c.LP_EXPR_CAST => if (node.u.cast.expr) |e| try p.walkCols(e, qualifier, names),
-            c.LP_EXPR_BETWEEN => {
-                const b = node.u.between;
-                if (b.expr) |e| try p.walkCols(e, qualifier, names);
-                if (b.low) |lo| try p.walkCols(lo, qualifier, names);
-                if (b.high) |hi| try p.walkCols(hi, qualifier, names);
-            },
-            c.LP_EXPR_IN => {
-                const in = node.u.in;
-                if (in.select != null) return p.no(.clause);
-                if (in.expr) |e| try p.walkCols(e, qualifier, names);
-                for (0..@intCast(in.values.count)) |i| if (nodeOf(in.values.items[i])) |v| try p.walkCols(v, qualifier, names);
-            },
-            c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT, c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_BLOB, c.LP_EXPR_LITERAL_NULL, c.LP_EXPR_LITERAL_BOOL, c.LP_EXPR_STAR => {},
-            else => return p.no(.clause),
         }
     }
 
@@ -827,6 +797,9 @@ const Planner = struct {
             const set = try p.reads(s, n);
             if (@popCount(set) > 1) continue;
             if (set == 0) return p.no(.where_scope);
+            for (try sql_join.columnRefs(n, p.arena)) |ref| {
+                if (ref.u.column_ref.table == null) return p.no(.column);
+            }
             const pred = p.lower.predicate(n, 0) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return p.no(.predicate),
@@ -859,13 +832,40 @@ const Planner = struct {
 
     fn rewritePred(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, pred: syntax.Predicate) PlanError!Fold {
         switch (pred) {
+            .and_, .or_ => |terms| {
+                const is_and = pred == .and_;
+                var kept: std.ArrayList(syntax.Predicate) = .empty;
+                var short = false;
+                for (terms) |term| switch (try p.rewritePred(rel, arm, term)) {
+                    .true_ => if (!is_and) {
+                        short = true;
+                    },
+                    .false_ => if (is_and) {
+                        short = true;
+                    },
+                    .pred => |pr| try kept.append(p.arena, pr),
+                };
+                if (short) return if (is_and) .false_ else .true_;
+                if (kept.items.len == 0) return if (is_and) .true_ else .false_;
+                if (kept.items.len == 1) return .{ .pred = kept.items[0] };
+                return .{ .pred = if (is_and) .{ .and_ = kept.items } else .{ .or_ = kept.items } };
+            },
+            .not_ => |inner| return switch (try p.rewritePred(rel, arm, inner.*)) {
+                .true_ => .false_,
+                .false_ => .true_,
+                .pred => |pr| blk: {
+                    const boxed = try p.arena.create(syntax.Predicate);
+                    boxed.* = pr;
+                    break :blk .{ .pred = .{ .not_ = boxed } };
+                },
+            },
             .comparison => |cmp| {
                 const pos = try p.relPos(rel, cmp.operand.column);
                 // Only the leaf's name changes. Dropping make_date here turns an invalid
                 // make_date(DATE) into a valid comparison of the stored column.
                 const leaf = switch (arm.values[pos]) {
                     .leaf => |idx| idx,
-                    .cast => |cast| cast.leaf,
+                    .cast => |cast| if (cmp.operand.make_date) return p.no(.predicate) else cast.leaf,
                     .constant => |k| {
                         if (cmp.operand.make_date) return p.no(.predicate);
                         return foldConst(p, k, cmp.op, cmp.value);
@@ -875,8 +875,114 @@ const Planner = struct {
                 rewritten.operand.column = try p.leafName(arm.source, leaf);
                 return .{ .pred = .{ .comparison = rewritten } };
             },
-            else => return p.no(.where_scope),
+            .null_check => |nc| {
+                const pos = try p.relPos(rel, nc.column);
+                const leaf = switch (arm.values[pos]) {
+                    .leaf => |idx| idx,
+                    .cast => |cast| cast.leaf,
+                    .constant => |k| return if ((k == .null) != nc.is_not) .true_ else .false_,
+                };
+                return .{ .pred = .{ .null_check = .{ .column = try p.leafName(arm.source, leaf), .is_not = nc.is_not } } };
+            },
+            .like => |lk| {
+                var out = lk;
+                out.column = try p.armOperandName(rel, arm, .{ .column = lk.column });
+                return .{ .pred = .{ .like = out } };
+            },
+            .boolean => |col| return .{ .pred = .{ .boolean = try p.armOperandName(rel, arm, .{ .column = col }) } },
+            .in_list => |list| {
+                var out = list;
+                out.operand.column = try p.armOperandName(rel, arm, list.operand);
+                return .{ .pred = .{ .in_list = out } };
+            },
+            .between => |b| {
+                var out = b;
+                out.operand.column = try p.armOperandName(rel, arm, b.operand);
+                return .{ .pred = .{ .between = out } };
+            },
+            .expr_compare => |x| return .{ .pred = .{ .expr_compare = .{
+                .left = try p.rewriteExprPtr(rel, arm, x.left),
+                .op = x.op,
+                .right = try p.rewriteExprPtr(rel, arm, x.right),
+            } } },
+            .expr_like => |lk| return .{ .pred = .{ .expr_like = .{
+                .expr = try p.rewriteExprPtr(rel, arm, lk.expr),
+                .pattern = lk.pattern,
+                .negate = lk.negate,
+                .fold = lk.fold,
+            } } },
+            .expr_in => |list| {
+                const vals = try p.arena.alloc(syntax.Expr, list.values.len);
+                for (list.values, vals) |v, *out| out.* = try p.rewriteExpr(rel, arm, v);
+                return .{ .pred = .{ .expr_in = .{
+                    .expr = try p.rewriteExprPtr(rel, arm, list.expr),
+                    .values = vals,
+                    .negate = list.negate,
+                } } };
+            },
+            .expr_null_check => |nc| return .{ .pred = .{ .expr_null_check = .{
+                .expr = try p.rewriteExprPtr(rel, arm, nc.expr),
+                .is_not = nc.is_not,
+            } } },
         }
+    }
+
+    fn armOperandName(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, op: syntax.Operand) PlanError![]const u8 {
+        const pos = try p.relPos(rel, op.column);
+        return switch (arm.values[pos]) {
+            .leaf => |idx| p.leafName(arm.source, idx),
+            .cast => |cast| if (op.make_date) p.no(.predicate) else p.leafName(arm.source, cast.leaf),
+            .constant => p.no(if (op.make_date) .predicate else .where_scope),
+        };
+    }
+
+    fn rewriteExprPtr(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, expr: *const syntax.Expr) PlanError!*const syntax.Expr {
+        const out = try p.arena.create(syntax.Expr);
+        out.* = try p.rewriteExpr(rel, arm, expr.*);
+        return out;
+    }
+
+    fn rewriteExpr(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, expr: syntax.Expr) PlanError!syntax.Expr {
+        return switch (expr) {
+            .number, .string, .bool_, .null_ => expr,
+            .column => |col| {
+                const pos = try p.relPos(rel, col);
+                return switch (arm.values[pos]) {
+                    .leaf => |idx| .{ .column = try p.leafName(arm.source, idx) },
+                    .cast, .constant => p.no(.where_scope),
+                };
+            },
+            .negate => |inner| .{ .negate = try p.rewriteExprPtr(rel, arm, inner) },
+            .plus => |inner| .{ .plus = try p.rewriteExprPtr(rel, arm, inner) },
+            .cast_text => |inner| .{ .cast_text = try p.rewriteExprPtr(rel, arm, inner) },
+            .binary => |b| .{ .binary = .{
+                .op = b.op,
+                .left = try p.rewriteExprPtr(rel, arm, b.left),
+                .right = try p.rewriteExprPtr(rel, arm, b.right),
+            } },
+            .call => |call| {
+                const args = try p.arena.alloc(*const syntax.Expr, call.args.len);
+                for (call.args, args) |arg, *out| out.* = try p.rewriteExprPtr(rel, arm, arg);
+                return .{ .call = .{ .name = call.name, .args = args } };
+            },
+            .case_ => |cs| {
+                const whens = try p.arena.alloc(syntax.Expr.When, cs.whens.len);
+                for (cs.whens, whens) |w, *out| {
+                    const cond = switch (try p.rewritePred(rel, arm, w.cond)) {
+                        .pred => |pr| pr,
+                        .true_, .false_ => return p.no(.where_scope),
+                    };
+                    out.* = .{
+                        .cond = cond,
+                        .then = if (w.then) |t| try p.rewriteExprPtr(rel, arm, t) else null,
+                    };
+                }
+                return .{ .case_ = .{
+                    .whens = whens,
+                    .else_ = if (cs.else_) |e| try p.rewriteExprPtr(rel, arm, e) else null,
+                } };
+            },
+        };
     }
 
     fn relPos(p: *Planner, rel: *const plan.Relation, raw: []const u8) PlanError!usize {

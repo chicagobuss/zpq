@@ -290,9 +290,9 @@ test "rebuild review: HAVING sum IN answers" {
     );
 }
 
-// CASE is an expression kind walkCols does not collect. It declines by name rather than missing the column.
-test "rebuild review: walkCols declines an unknown expression kind by name" {
-    try expectDecline(.clause,
+// fillFiles collects CASE references via sql_join.columnRefs; a non-aggregate CASE in SELECT declines .select_item.
+test "rebuild review: non-aggregate CASE in SELECT declines select_item" {
+    try expectDecline(.select_item,
         \\SELECT CASE WHEN dd.d_moy = 8 THEN dd.d_moy ELSE 0 END AS m, count(*) AS n
         \\FROM 'store_sales.parquet' s
         \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk
@@ -620,9 +620,13 @@ test "rebuild review: unqualified column inside an aggregate is the one table's 
 // Fixcheck finding 3 CASE form. frozen CLI:
 // {"d_moy":1,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":8023}
 // {"d_moy":2,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":6016}
-// walkCols declines CASE by name before aggCall.
-test "rebuild review: unqualified column inside aggregate CASE declines clause" {
-    try expectDecline(.clause,
+// fillFiles now collects CASE references via sql_join.columnRefs, so this answers.
+test "rebuild review: unqualified column inside aggregate CASE answers" {
+    try expectAnswer(
+        \\{"d_moy":1,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":8023}
+        \\{"d_moy":2,"sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)":6016}
+        \\
+    ,
         \\SELECT dd.d_moy, sum(CASE WHEN ss_quantity > 0 THEN ss_quantity END)
         \\FROM 'store_sales.parquet' s
         \\JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk

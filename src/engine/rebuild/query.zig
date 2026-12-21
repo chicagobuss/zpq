@@ -71,6 +71,10 @@ pub const Stats = struct {
     row_groups_pruned: usize = 0,
     /// Built columns held by value for the fold to read by code (`Run.codeDim`).
     coded: usize = 0,
+    /// Windows joined in place, without pairs (`Run.joinAligned`).
+    windows: u64 = 0,
+    /// The ledger's peak when a GROUP BY's merge began: what the scan, the joins and the fold held at once.
+    fold_peak: usize = 0,
 };
 
 /// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
@@ -455,6 +459,26 @@ const Run = struct {
         return r.column(a, fact, arm.?, decoded, pos, rows, false);
     }
 
+    /// Rows `lo .. lo + len` of each of `cols`, borrowed; `cols` itself when that is all `n` of them.
+    fn windowOf(
+        a: std.mem.Allocator,
+        cols: []const Batch.Column,
+        lo: usize,
+        len: usize,
+        n: usize,
+    ) ![]const Batch.Column {
+        if (len == n) return cols;
+        const out = try a.alloc(Batch.Column, cols.len);
+        for (out, cols) |*to, col| {
+            const held = switch (col) {
+                inline else => |c| c.rowCount() != 0 or c.hist != null,
+            };
+            // A column nothing reads (`unread`) holds no rows to take.
+            to.* = if (held) try col.sliceRows(lo, len) else col;
+        }
+        return out;
+    }
+
     /// The rows a decoded row group keeps, as indices.
     fn keptRows(a: std.mem.Allocator, got: *const Decoded) ![]u32 {
         const rows = try a.alloc(u32, if (got.selected) |s| s.count() else got.batch.num_rows);
@@ -801,6 +825,9 @@ const Run = struct {
                 // it from the rows that made none (`probeOuter`).
                 step.fast = .{ .probe = probe, .build = built, .selective = true };
             };
+            // A build its WHERE cut holds few of the keys the probe brings; one that kept every row, most of them.
+            const cut = footerRows(&rels[build]);
+            step.narrows = !rels[build].of.outer and (cut.known != cut.bound or rels[build].stage_sel != null);
         }
         return steps;
     }
@@ -959,7 +986,9 @@ const Run = struct {
                 row.* = if (prev) |tuples| tuples[i][at] else at;
             }
         }
-        const cols = try r.gather(a, x, step.on_reads, rows, pairs.len);
+        const named = try a.alloc(?[]const u32, rows.len);
+        for (named, rows) |*to, from| to.* = from;
+        const cols = try r.present(a, x, step.on_reads, named, pairs.len);
         var sel = try selection.SelectionVector.init(a, pairs.len);
         try filter_eval.evaluate(on, &.{ .cols = cols, .num_rows = pairs.len }, &sel, x.lookup, a);
         return sel;
@@ -998,26 +1027,55 @@ const Run = struct {
         try r.stage(x, k + 1, &.{ .cols = cols, .num_rows = n }, null, out);
     }
 
-    /// The joined row's columns `want` at `n` tuples, `rows[i]` holding each tuple's row of relation `i`: the
-    /// streamed relation's from its decoded row group, a built one's from its build, NULL where it was padded.
-    fn gather(
+    /// The joined row's columns `want` for `n` joined rows, however they are named (`JoinedBatch.rows`): the one
+    /// place a column is made for the fold, a join's ON or WHERE. The streamed relation's come from its decoded row
+    /// group, a built one's from its build, NULL where it was padded.
+    fn present(
         r: *Run,
         a: std.mem.Allocator,
         x: *const Exec,
         want: []const bool,
-        rows: []const []u32,
+        rows: []const ?[]const u32,
         n: usize,
     ) ![]Batch.Column {
         const cols = try a.alloc(Batch.Column, want.len);
         @memset(cols, unread);
-        for (x.rels, rows, 0..) |*rel, at, i| for (0..rel.need.len) |pos| {
+        for (x.rels, rows, 0..) |*rel, named, i| for (0..rel.need.len) |pos| {
             if (!want[rel.row + pos]) continue;
-            cols[rel.row + pos] = if (i == x.fact)
+            cols[rel.row + pos] = if (i != x.fact)
+                // An aligned batch holds `hash_join.EMPTY` for a row its selection never kept, whatever the join.
+                try r.builtColumn(a, rel, pos, named.?[0..n], rel.of.outer or x.aligned)
+            else if (named) |at|
                 try r.factColumn(a, rel, x.arm, x.decoded, pos, at[0..n])
             else
-                try r.builtColumn(a, rel, pos, at[0..n], rel.of.outer);
+                try r.factWindow(a, x, pos, n);
         };
         return cols;
+    }
+
+    /// Position `pos` of the streamed relation for every row of the window, in row order. The decoded column itself
+    /// where it already is what the joined row holds: one leaf, nothing to widen or rescale, a DECIMAL beside its
+    /// exact integers. The shipping fold reads that as it reads a scan's, in the lane it was stored in. Any other
+    /// is made as a pair's is.
+    fn factWindow(r: *Run, a: std.mem.Allocator, x: *const Exec, pos: usize, n: usize) !Batch.Column {
+        const rel = &x.rels[x.fact];
+        if (rel.staged != null) return x.decoded[pos];
+        const arm = x.arm.?;
+        borrow: {
+            if (arm.of.values[pos] != .leaf or arm.mul[pos] != 1) break :borrow;
+            const src = x.decoded[arm.lookup[arm.of.values[pos].leaf].?];
+            const ty = rel.of.types[pos];
+            const lane_tag = @tagName(try r.laneOf(ty));
+            const same = switch (src) {
+                inline else => |c, tag| c.max_rep == 0 and c.hist == null and c.levels_only_rows == null and
+                    if (ty == .decimal)
+                        c.unscaled != null and !c.codesOnly()
+                    else
+                        std.mem.eql(u8, @tagName(tag), lane_tag),
+            };
+            if (same) return src;
+        }
+        return r.column(a, rel, arm, x.decoded, pos, x.iota[0..n], false);
     }
 
     /// Position `pos` of a built relation at `rows` of its build, NULL at a row of `hash_join.EMPTY` when `padded`.
@@ -1067,41 +1125,142 @@ const Run = struct {
             for (x.tuples, rows) |to, from| @memcpy(to[x.len..][0..take], from[at..][0..take]);
             x.len += take;
             at += take;
-            if (x.len == fold_rows) try r.fold(x);
+            if (x.len == fold_rows) try r.flush(x);
         }
     }
 
-    /// Folds the joined rows waiting in `x.tuples`: those the joined-row predicate keeps, the columns the keys and
-    /// calls read gathered in the joined row's layout, through the shipping grouped or scalar fold or to the rows.
-    fn fold(r: *Run, x: *Exec) !void {
-        var n = x.len;
+    /// Folds the joined rows waiting in `x.tuples`, as one batch named by pairs.
+    fn flush(r: *Run, x: *Exec) !void {
+        const n = x.len;
         if (n == 0) return;
         x.len = 0;
         _ = x.fold_arena.reset(.retain_capacity);
-        const a = x.fold_arena.allocator();
-        if (x.filter) |filter| {
-            const read = try r.gather(a, x, x.filter_reads, x.tuples, n);
-            var kept = try selection.SelectionVector.init(a, n);
-            try filter_eval.evaluate(filter, &.{ .cols = read, .num_rows = n }, &kept, x.lookup, a);
-            if (kept.count() != n) {
-                n = 0;
-                var it = kept.iterator();
-                while (it.next()) |row| : (n += 1) for (x.tuples) |tuple| {
-                    tuple[n] = tuple[row];
-                };
-                if (n == 0) return;
+        var sel = try selection.SelectionVector.init(x.fold_arena.allocator(), n);
+        try r.fold(x, .{ .num_rows = n, .sel = &sel, .rows = x.named, .first = (x.job << 40) + x.folded });
+        x.folded += n;
+    }
+
+    /// One row group, or one chunk of a stage, when every build's keys are unique: a fact row then joins to one
+    /// row or none, so the joined rows are the fact's own, in place, and no pair is made. A window at a time
+    /// (`window_rows`), each step looks the window's keys up once: it drops the rows without a match from the
+    /// selection, or for an outer join keeps them, and names each row's build row where something reads it. With
+    /// no step at all this is the fold of a plain scan.
+    fn joinAligned(r: *Run, x: *Exec, got: *const Decoded) !void {
+        const whole = got.batch.cols;
+        const whole_keys = x.batch.cols;
+        const n = got.batch.num_rows;
+        var lo: usize = 0;
+        while (lo < n) : (lo += window_rows) {
+            const len = @min(window_rows, n - lo);
+            _ = x.fold_arena.reset(.retain_capacity);
+            const a = x.fold_arena.allocator();
+            // Narrowed where it lies: a row group's selection is this job's alone, and a stage's is one binding's
+            // (`bindRel`), counted before the scan and windowed by whole words, each by the one worker that claims it.
+            var sel: selection.SelectionVector = if (got.selected) |kept|
+                try kept.alignedWindow(lo, len)
+            else
+                try .init(a, len);
+            if (!sel.any()) continue;
+            r.stats.windows += 1;
+            x.decoded = try windowOf(a, whole, lo, len, n);
+            x.batch = .{ .cols = try windowOf(a, whole_keys, lo, len, n), .num_rows = len };
+            for (x.steps, 0..) |step, k| {
+                const key = step.fast.?.probe;
+                const from: usize = @backingInt(key.producer);
+                const build = &x.rels[step.build];
+                var keys = x.batch;
+                if (from != x.fact) {
+                    // A key of an earlier build, at each row's row of it: NULL where that build has none.
+                    const ty = x.rels[from].of.types[key.col_idx];
+                    const held = x.rels[from].built.cols[key.col_idx];
+                    const cols = x.key_cols[k - 1];
+                    cols[key.col_idx] = try r.lane(a, held, ty, 1, false, x.rows[from][0..len], true, false);
+                    keys = .{ .cols = cols, .num_rows = len };
+                }
+                const rows: ?[]u32 = if (x.rows[step.build].len != 0) x.rows[step.build][0..len] else null;
+                const probed: @FieldType(bound_key.Source, "rows") = .{ .batch = &keys, .selected = &sel };
+                const src: bound_key.Source = .{ .producer = key.producer, .rows = probed };
+                switch (x.ops[k]) {
+                    .hash => unreachable,
+                    inline else => |*op| try op.probeAligned(src, &sel, build.of.outer, rows, step.narrows),
+                }
+                if (build.of.on_residual) |on| try r.residualAligned(x, k, on, &sel, len);
+                if (!sel.any()) break;
+            } else {
+                const first = (x.job << 40) + lo;
+                const kept = sel.count();
+                if (kept * sparse_share >= len) {
+                    try r.fold(x, .{ .num_rows = len, .sel = &sel, .rows = x.named, .first = first });
+                    continue;
+                }
+                // Few rows of the window are left: they are named as pairs are, each by its row of every relation
+                // something reads, and only they are presented. The batch stands at its first row's place, and
+                // its rows rise no faster than the window's, so no later batch starts before it ends.
+                const named = try a.alloc(?[]const u32, x.rels.len);
+                for (named, 0..) |*to, i| {
+                    to.* = null;
+                    if (i != x.fact and x.rows[i].len == 0) continue;
+                    const of = try a.alloc(u32, kept);
+                    var it = sel.iterator();
+                    for (of) |*row| {
+                        const kept_row = it.next().?;
+                        row.* = if (i == x.fact) @intCast(kept_row) else x.rows[i][kept_row];
+                    }
+                    to.* = of;
+                }
+                var all = try selection.SelectionVector.init(a, kept);
+                const at = first + named[x.fact].?[0];
+                try r.fold(x, .{ .num_rows = kept, .sel = &all, .rows = named, .first = at });
             }
         }
-        const cols = try r.gather(a, x, x.reads, x.tuples, n);
-        defer {
-            x.folded += n;
-            r.stats.pairs += n;
+    }
+
+    /// The rows of an outer step's window that have a match its ON's other conjuncts refuse lose the match and
+    /// stay, padded: those conjuncts never see a row without one.
+    fn residualAligned(
+        r: *Run,
+        x: *Exec,
+        k: usize,
+        on: filter_ast.Filter,
+        sel: *const selection.SelectionVector,
+        n: usize,
+    ) !void {
+        const a = x.fold_arena.allocator();
+        const rows = x.rows[x.steps[k].build][0..n];
+        var matched = try sel.cloneAlloc(a);
+        var it = sel.iterator();
+        while (it.next()) |row| {
+            if (rows[row] == hash_join.EMPTY) matched.mask[row / 64] &= ~(@as(u64, 1) << @intCast(row % 64));
         }
+        if (!matched.any()) return;
+        var accepted = try matched.cloneAlloc(a);
+        const cols = try r.present(a, x, x.steps[k].on_reads, x.named, n);
+        try filter_eval.evaluate(on, &.{ .cols = cols, .num_rows = n }, &accepted, x.lookup, a);
+        for (matched.mask, accepted.mask, 0..) |had, has, word| {
+            var refused = had & ~has;
+            while (refused != 0) : (refused &= refused - 1) rows[word * 64 + @ctz(refused)] = hash_join.EMPTY;
+        }
+    }
+
+    /// Folds one batch of joined rows: those of its selection the joined-row predicate keeps, the columns the keys
+    /// and calls read presented in the joined row's layout, through the shipping grouped or scalar fold or to the
+    /// rows. Everything it allocates is `x.fold_arena`'s, which its caller reset before it made the batch.
+    fn fold(r: *Run, x: *Exec, batch: JoinedBatch) !void {
+        const a = x.fold_arena.allocator();
+        const n = batch.num_rows;
+        const sel = batch.sel;
+        if (x.filter) |filter| {
+            const read = try r.present(a, x, x.filter_reads, batch.rows, n);
+            try filter_eval.evaluate(filter, &.{ .cols = read, .num_rows = n }, sel, x.lookup, a);
+        }
+        const kept = sel.count();
+        if (kept == 0) return;
+        const cols = try r.present(a, x, x.reads, batch.rows, n);
+        r.stats.pairs += kept;
         if (x.row_sink) |sink| {
-            try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, n, x.job, x.folded);
+            try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, sel, x.job, batch.first);
             return;
         }
-        var sel = try selection.SelectionVector.init(a, n);
         if (x.q.keys) |keys| {
             const chunk: grouped.ChunkFold = .{
                 .gpa = r.gpa,
@@ -1114,18 +1273,18 @@ const Run = struct {
                 .context = .{ .winner_charge = x.winner },
                 .try_coded = true,
             };
-            // A row group may join to more rows than it holds: positions rise by joined row within its job, so the
-            // groups of every worker's table merge in the order one worker would have first seen them.
-            _ = try chunk.fold(a, cols, n, &sel, (x.job << 40) + x.folded);
+            // A row's position is its batch's first and its place in it: the groups of every worker's table merge
+            // in the order one worker would have first seen them.
+            _ = try chunk.fold(a, cols, n, sel, batch.first);
             return;
         }
-        const batch: Batch = .{ .cols = cols, .num_rows = n };
+        const joined: Batch = .{ .cols = cols, .num_rows = n };
         const states = x.states;
         const handled = try a.alloc(bool, states.len);
         @memset(handled, false);
-        if (try agg.updateSharedInteger(a, x.q.calls, states, handled, &batch, x.lookup, &sel)) return;
+        if (try agg.updateSharedInteger(a, x.q.calls, states, handled, &joined, x.lookup, sel)) return;
         for (x.q.calls, states) |call, *state| {
-            try agg.updateOneWithCharge(a, r.gpa, state, call, &batch, x.lookup, &sel, x.winner);
+            try agg.updateOneWithCharge(a, r.gpa, state, call, &joined, x.lookup, sel, x.winner);
         }
     }
 
@@ -1192,19 +1351,22 @@ const Run = struct {
         else if (q.keys == null) scalar: {
             f.winners.settle(0);
             break :scalar try folded_answer.ofAccumulators(r.gpa, a, r.ledger, f.states, &q, r.stats.pairs);
-        } else try folded_answer.ofTables(
-            r.gpa,
-            a,
-            scratch.allocator(),
-            charged,
-            r.ledger,
-            f.tables,
-            &q,
-            p.row,
-            f.tables.len,
-            r.stats.pairs,
-            .{},
-        );
+        } else grouped: {
+            r.stats.fold_peak = r.ledger.peak.load(.monotonic);
+            break :grouped try folded_answer.ofTables(
+                r.gpa,
+                a,
+                scratch.allocator(),
+                charged,
+                r.ledger,
+                f.tables,
+                &q,
+                p.row,
+                f.tables.len,
+                r.stats.pairs,
+                .{},
+            );
+        };
         errdefer answer.deinit(r.gpa, r.ledger);
         // From here on as `engine/aggregate.zig` finishes a folded answer: hidden terms, computed columns, HAVING,
         // ORDER BY and LIMIT are the shipping result program's.
@@ -1363,6 +1525,7 @@ const Run = struct {
         for (ws) |*w| {
             refused = refused or w.run.charged.refused.load(.monotonic);
             r.stats.pairs += w.run.stats.pairs;
+            r.stats.windows += w.run.stats.windows;
             r.stats.kept += w.run.stats.kept;
             r.stats.probed += w.run.stats.probed;
             // Which worker met which error is a race, so timing must not pick the one reported: it is the earliest
@@ -1504,6 +1667,8 @@ const Worker = struct {
             .padded = try a.alloc([]u32, ops.len),
             .on_arenas = try a.alloc(std.heap.ArenaAllocator, ops.len),
             .tuples = try a.alloc([]u32, s.rels.len),
+            .named = try a.alloc(?[]const u32, s.rels.len),
+            .rows = try a.alloc([]u32, s.rels.len),
             .reads = s.reads,
             .filter = s.filter,
             .filter_reads = s.filter_reads,
@@ -1523,7 +1688,40 @@ const Worker = struct {
             padded.* = if (outer) try a.alloc(u32, pair_rows) else &.{};
         }
         for (x.lookup, 0..) |*l, i| l.* = i;
-        for (x.tuples) |*t| t.* = try a.alloc(u32, fold_rows);
+        // With no step there is no pair to make either.
+        x.aligned = for (ops) |*op| switch (op.*) {
+            .hash => break false,
+            inline else => |*o| if (!o.unique()) break false,
+        } else true;
+        for (x.named, x.rows, x.tuples, 0..) |*named, *rows, *t, i| {
+            if (!x.aligned) {
+                t.* = try a.alloc(u32, fold_rows);
+                named.* = t.*;
+                rows.* = &.{};
+                continue;
+            }
+            // A window's row of each build something reads after its probe. A row no window has kept yet reads as
+            // padded; one an earlier window kept and this one did not holds that window's row, which nothing reads.
+            var read = false;
+            for ([_][]const bool{ s.reads, s.filter_reads }) |want| {
+                read = read or std.mem.indexOfScalar(bool, want[s.rels[i].row..][0..s.rels[i].need.len], true) != null;
+            }
+            for (s.steps) |step| {
+                const on = step.on_reads[s.rels[i].row..][0..s.rels[i].need.len];
+                read = read or std.mem.indexOfScalar(bool, on, true) != null;
+                read = read or (step.build == i and s.rels[i].of.on_residual != null);
+                for (step.pairs) |pair| read = read or @backingInt(pair.probe.producer) == i;
+            }
+            rows.* = if (read and i != s.fact) try a.alloc(u32, window_rows) else &.{};
+            @memset(rows.*, hash_join.EMPTY);
+            named.* = if (rows.*.len != 0) rows.* else null;
+            t.* = &.{};
+        }
+        if (x.aligned) {
+            const iota = try a.alloc(u32, window_rows);
+            for (iota, 0..) |*to, i| to.* = @intCast(i);
+            x.iota = iota;
+        }
         for (x.out, x.probe, x.key_cols, 1..) |*out, *probe, *cols, next| {
             out.* = try a.alloc([]u32, s.rels.len);
             for (out.*) |*o| o.* = try a.alloc(u32, pair_rows);
@@ -1580,44 +1778,38 @@ const Worker = struct {
             x.decoded = got.batch.cols;
             x.job = job;
             x.folded = 0;
-            if (s.steps.len == 0) {
-                const rows = try Run.keptRows(ra, &got);
-                if (rows.len != 0) {
-                    var one = [1][]u32{rows};
-                    try r.emit(&x, &one, rows.len);
-                    try r.fold(&x);
+            // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
+            // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
+            const cols = try ra.alloc(Batch.Column, fact.need.len);
+            @memset(cols, unread);
+            const filled = try ra.alloc(bool, cols.len);
+            @memset(filled, false);
+            var all: ?[]u32 = null;
+            for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
+                if ((step.fast != null) != fast) continue;
+                for (step.pairs) |pair| {
+                    // A key of an earlier build is read there (`stage`, `joinAligned`).
+                    if (@backingInt(pair.probe.producer) != s.fact) continue;
+                    const pos = pair.probe.col_idx;
+                    if (filled[pos]) continue;
+                    filled[pos] = true;
+                    const as_decoded: ?Batch.Column = if (!fast) null else if (x.arm) |arm| switch (arm.of.values[pos]) {
+                        .constant => null,
+                        .leaf => |l| got.batch.cols[arm.lookup[l].?],
+                        .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
+                    } else got.batch.cols[pos];
+                    if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
+                        cols[pos] = col;
+                        continue;
+                    };
+                    if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
+                    cols[pos] = try r.factColumn(ra, fact, x.arm, got.batch.cols, pos, all.?);
                 }
-            } else {
+            };
+            x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
+            // Text a batch reads points into the row group: its last rows fold before it goes.
+            if (x.aligned) try r.joinAligned(&x, &got) else {
                 const first = s.steps[0];
-                // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
-                // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
-                const cols = try ra.alloc(Batch.Column, fact.need.len);
-                @memset(cols, unread);
-                const filled = try ra.alloc(bool, cols.len);
-                @memset(filled, false);
-                var all: ?[]u32 = null;
-                for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
-                    if ((step.fast != null) != fast) continue;
-                    for (step.pairs) |pair| {
-                        // A key of an earlier build is read there (`stage`).
-                        if (@backingInt(pair.probe.producer) != s.fact) continue;
-                        const pos = pair.probe.col_idx;
-                        if (filled[pos]) continue;
-                        filled[pos] = true;
-                        const as_decoded: ?Batch.Column = if (!fast) null else if (x.arm) |arm| switch (arm.of.values[pos]) {
-                            .constant => null,
-                            .leaf => |l| got.batch.cols[arm.lookup[l].?],
-                            .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
-                        } else got.batch.cols[pos];
-                        if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
-                            cols[pos] = col;
-                            continue;
-                        };
-                        if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
-                        cols[pos] = try r.factColumn(ra, fact, x.arm, got.batch.cols, pos, all.?);
-                    }
-                };
-                x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
                 const selected: Selected = if (got.selected) |*sel| sel else null;
                 // The first step's keys are all the fact's.
                 var reached = x.batch;
@@ -1627,8 +1819,7 @@ const Worker = struct {
                     reached.cols = keys;
                 }
                 try r.stage(&x, 0, &reached, selected, null);
-                // Gathered text points into the row group: its last rows fold before it goes.
-                try r.fold(&x);
+                try r.flush(&x);
             }
             if (active_rg) |rg_idx| pass.done(rg_idx);
             _ = s.done.fetchAdd(1, .monotonic);
@@ -1646,6 +1837,31 @@ const Worker = struct {
 /// here: the old slice drained 256, and the shipping join folds 16,384 on hosts this route has not been timed on.
 const pair_rows = 256;
 const fold_rows = 4096;
+
+/// Rows of a row group joined and folded at once where no pair is made (`Run.joinAligned`), a multiple of 64 so a
+/// window borrows whole words of the row group's selection. A row group whole would hold a build row and a code for
+/// each of its rows at once, in every worker; this many stay in a core's cache with every worker running, where
+/// four times as many made the grouped joins half as slow again. Fewer under test, where a fixture's row group is a
+/// few of these.
+const window_rows: usize = if (builtin.is_test) 1 << 10 else 1 << 14;
+
+/// A window of a join made in place is folded whole while at least one row in this many is left, and by its
+/// remaining rows alone below that: a column is then made for the rows that count, not for every row of the window.
+/// Measured on joins to a filtered dimension: at 8 two of seven still folded their windows whole and ran about a
+/// quarter slower than at 4; 2 and 4 ran alike, and the joins that keep most rows never come near either.
+const sparse_share = 4;
+
+/// Joined rows for the fold. From pairs, `rows[i]` holds each joined row's row of relation `i`. Aligned, joined row
+/// `r` is the window's fact row `r`: the streamed relation's entry is null, and a build's holds each row's row of it
+/// (`hash_join.EMPTY` for none), or is null where nothing reads that build.
+const JoinedBatch = struct {
+    num_rows: usize,
+    /// The joined rows that count. The fold narrows it by the joined-row predicate.
+    sel: *selection.SelectionVector,
+    rows: []const ?[]const u32,
+    /// Where its first row stands among its job's joined rows: rising and never overlapping from batch to batch.
+    first: u64,
+};
 
 /// A column nothing reads.
 const unread: Batch.Column = .{ .i32 = .{ .values = &.{} } };
@@ -1704,6 +1920,9 @@ const Step = struct {
     index: ?*const hash_op.Index = null,
     /// The joined row's columns its build's `Relation.on_residual` reads.
     on_reads: []const bool = &.{},
+    /// A join made in place tests a window's keys against the build's key set before it looks any up
+    /// (`KeyProbe.probeAligned`): an inner step whose build its WHERE cut.
+    narrows: bool = false,
 };
 
 /// One step's operator: the integer probe by the stored widths of its probe and build keys, or the hash step.
@@ -1787,6 +2006,14 @@ const Exec = struct {
     /// Joined rows waiting to fold: a row index for each relation.
     tuples: [][]u32,
     len: usize = 0,
+    /// Whether every build's keys are unique, so a job's joined rows are the fact's own in place (`joinAligned`).
+    aligned: bool = false,
+    /// A batch's rows as the fold reads them (`JoinedBatch.rows`): `tuples` from pairs; aligned, `rows`, by
+    /// relation a window's row of each build something reads.
+    named: []?[]const u32,
+    rows: [][]u32,
+    /// Aligned: a window's rows in order, for a fact column that is made and not borrowed.
+    iota: []const u32 = &.{},
     /// The joined row's columns the keys and calls read; `lookup` is the identity over them.
     reads: []const bool,
     filter: ?filter_ast.Filter,

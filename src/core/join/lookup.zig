@@ -551,6 +551,45 @@ pub const Join = struct {
         }
     }
 
+    /// One pass over an evaluated integer column for a row-returning build (`rowsOf`), with no pairs: each row `sel`
+    /// keeps gets its build row in `out` when that is wanted, `EMPTY` without a match, and unless `keep` a row
+    /// without a match leaves `sel`. A row `sel` does not keep is not looked at. Returns the rows with a match.
+    pub fn scanRows(
+        j: *const Join,
+        comptime P: type,
+        b: ProbeBatch(P),
+        sel: *Selection,
+        keep: bool,
+        out: ?[]u32,
+    ) u64 {
+        const mode: ProbeMode = if (j.n == 0 or b.col.codesOnly())
+            (if (j.n == 0 or b.by_code.len != 0) .by_code else .coded)
+        else if (j.keys == .dense) .dense else .hash;
+        var matched: u64 = 0;
+        switch (mode) {
+            inline else => |m| {
+                const c = b.col;
+                for (sel.mask, 0..) |*word, wi| {
+                    var bits = word.*;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const r = wi * 64 + @ctz(bits);
+                        const present = if (c.def_levels) |dl| dl[r] >= c.max_def else true;
+                        const hit: ?u32 = if (!present or j.n == 0) null else switch (m) {
+                            .by_code => if (b.by_code[c.codes.?[r]] == EMPTY) null else b.by_code[c.codes.?[r]],
+                            .coded => if (j.slot(c.dict[c.codes.?[r]])) |s| j.rowOfSlot(s) else null,
+                            .dense => if (j.keys.dense.slot(c.values[r])) |s| j.rowOfSlot(s) else null,
+                            .hash => if (j.keys.hash.slot(c.values[r])) |s| j.rowOfSlot(s) else null,
+                        };
+                        if (out) |rows| rows[r] = hit orelse EMPTY;
+                        matched += @intFromBool(hit != null);
+                        if (hit == null and !keep) word.* &= ~(bits & (~bits +% 1));
+                    }
+                }
+            },
+        }
+        return matched;
+    }
+
     pub fn slot(j: *const Join, k: i64) ?u32 {
         return switch (j.keys) {
             inline else => |*s| s.slot(k),

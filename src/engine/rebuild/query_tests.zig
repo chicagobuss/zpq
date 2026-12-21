@@ -502,15 +502,23 @@ const fanouts = [_]query.Options{
 fn planTextWith(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline, options: query.Options) ![]u8 {
     var ledger: core_memory.SharedBudget = .{ .limit = limit };
     const fds = try openFdCount();
-    // Whatever the outcome: everything drawn is given back, the limit held, and no descriptor stays open.
+    // Whatever the outcome: everything drawn is given back, the limit held, and no descriptor stays open. Past the
+    // limit there is only what the CLI documents (`src/cli/help.txt` under --max-memory, `docs/capabilities.md` under
+    // the memory ceiling): 16 MiB for a GROUP BY's merge and answer, and never for what came before the merge.
+    const grouped = std.ascii.findIgnoreCase(sql, "group by") != null or
+        std.ascii.findIgnoreCase(sql, "distinct") != null;
+    const slack = if (grouped) core_memory.finalize_allowance else 0;
+    var fold_peak: usize = 0;
     defer testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic)) catch @panic("ledger not returned");
-    defer testing.expect(ledger.peak.load(.monotonic) <= limit) catch @panic("ledger overdrawn");
+    defer testing.expect(ledger.peak.load(.monotonic) <= limit + slack) catch @panic("ledger overdrawn");
+    defer testing.expect(fold_peak <= limit) catch @panic("ledger overdrawn before the answer");
     defer testing.expectEqual(fds, openFdCount() catch 0) catch @panic("descriptor kept");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var res = try query.runPlanWith(testing.allocator, &ledger, try sevenSql(arena.allocator(), sql), why, options);
     defer res.deinit();
     if (stats) |s| s.* = res.stats;
+    fold_peak = res.stats.fold_peak;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try res.writeJsonl(&out.writer);
@@ -612,15 +620,18 @@ test "rebuild query: a thousand groups answer within the limit or refuse, at eve
     for ([_]usize{ 1, 2, 16 }) |threads| {
         var answered: usize = 0;
         var limit: usize = 0;
-        // `planText` holds every run to peak <= limit: the answer's rows are drawn after the scan's memory is given back.
+        // `planText` holds every run's scan, joins and fold to the limit, and its merge and answer to the documented
+        // 16 MiB past it: around the finish a run answers as soon as what comes before the merge fits.
         const step: usize = if (threads == 1) 3_989 else 4 * 3_989;
         while (limit < 401 * step) : (limit += step) {
-            const text = planTextWith(many_groups, limit, null, &why, .{ .threads = threads }) catch |err| {
+            var stats: Stats = .{};
+            const text = planTextWith(many_groups, limit, &stats, &why, .{ .threads = threads }) catch |err| {
                 errdefer std.debug.print("threads {d} limit {d}: {s}, {any}\n", .{ threads, limit, @errorName(err), why });
                 try testing.expectEqual(error.ExceededMemoryBudget, err);
                 continue;
             };
             defer testing.allocator.free(text);
+            try testing.expect(stats.fold_peak != 0 and stats.fold_peak <= limit);
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
             try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
@@ -4122,6 +4133,151 @@ test "rebuild query: a dimension's text and integer columns reach the fold by co
     try testing.expectEqual(@as(usize, 0), wide.coded);
 }
 
+test "rebuild query: a join to unique keys is made in place, without pairs, and reads as the pairs did" {
+    // `kd` at `p = 1` holds each key once, NULL keys among them, in an index whose slots are not its rows. Every
+    // row group of `kf` is a few windows, and each fact row joins to one build row or none: text groups meet across
+    // windows, a NULL key on either side matches nothing, and the frozen CLI's rows come back at every fanout.
+    const inner = try expectText(
+        \\{"g":"g2","n":679,"v":336504,"de":68777.75}
+        \\{"g":"g4","n":681,"v":338297,"de":68799.25}
+        \\{"g":"g1","n":679,"v":339242,"de":68843.75}
+        \\{"g":"g3","n":664,"v":335286,"de":67748.00}
+        \\{"g":"g0","n":660,"v":327740,"de":62345.00}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v, sum(f.de) AS de FROM 'kf.parquet' f JOIN 'kd.parquet' " ++
+        "d ON f.k = d.k WHERE d.p = 1 GROUP BY d.g");
+    try testing.expect(inner.windows != 0);
+    _ = try expectText(
+        \\{"n":3363,"v":1677069,"de":336513.75,"lo":0}
+        \\
+    , "SELECT count(*) AS n, sum(f.v) AS v, sum(f.de) AS de, min(d.k) AS lo FROM 'kf.parquet' f JOIN " ++
+        "'kd.parquet' d ON f.k = d.k WHERE d.p = 1");
+    _ = try expectText(
+        \\{"v":1,"k":37,"de":37.25,"dk":37,"g":"g2"}
+        \\{"v":11,"k":127,"de":127.25,"dk":127,"g":"g2"}
+        \\{"v":26,"k":122,"de":122.25,"dk":122,"g":"g2"}
+        \\{"v":1,"k":77,"de":77.25,"dk":77,"g":"g2"}
+        \\{"v":11,"k":167,"de":167.25,"dk":167,"g":"g2"}
+        \\{"v":16,"k":72,"de":72.25,"dk":72,"g":"g2"}
+        \\{"v":26,"k":162,"de":162.25,"dk":162,"g":"g2"}
+        \\{"v":1,"k":117,"de":117.25,"dk":117,"g":"g2"}
+        \\{"v":6,"k":22,"de":22.25,"dk":22,"g":"g2"}
+        \\{"v":16,"k":112,"de":112.25,"dk":112,"g":"g2"}
+        \\{"v":21,"k":17,"de":17.25,"dk":17,"g":"g2"}
+        \\{"v":1,"k":157,"de":157.25,"dk":157,"g":"g2"}
+        \\{"v":6,"k":62,"de":62.25,"dk":62,"g":"g2"}
+        \\{"v":16,"k":152,"de":152.25,"dk":152,"g":"g2"}
+        \\{"v":21,"k":57,"de":57.25,"dk":57,"g":"g2"}
+        \\{"v":1,"k":197,"de":197.25,"dk":197,"g":"g2"}
+        \\{"v":6,"k":102,"de":102.25,"dk":102,"g":"g2"}
+        \\{"v":11,"k":7,"de":7.25,"dk":7,"g":"g2"}
+        \\{"v":16,"k":192,"de":192.25,"dk":192,"g":"g2"}
+        \\{"v":21,"k":97,"de":97.25,"dk":97,"g":"g2"}
+        \\{"v":26,"k":2,"de":2.25,"dk":2,"g":"g2"}
+        \\
+    , "SELECT f.v, f.k, f.de, d.k AS dk, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE" ++
+        " d.p = 1 AND d.g = 'g2' AND f.v < 30");
+    // LEFT JOIN keeps every row: one without a match reads its build's columns as NULL, coded or not.
+    _ = try expectText(
+        \\{"g":"g2","n":679,"m":679,"v":336504}
+        \\{"g":"g4","n":681,"m":681,"v":338297}
+        \\{"g":"g1","n":679,"m":679,"v":339242}
+        \\{"g":"g3","n":664,"m":664,"v":335286}
+        \\{"g":"g0","n":660,"m":660,"v":327740}
+        \\{"g":null,"n":1637,"m":0,"v":820431}
+        \\
+    , "SELECT d.g, count(*) AS n, count(d.k) AS m, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd.parquet' d ON f.k = d.k AND d.p = 1 GROUP BY d.g");
+    _ = try expectText(
+        \\{"n":5000,"v":2497500}
+        \\
+    , "SELECT count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "AND d.p = 1");
+    _ = try expectText(
+        \\{"v":4,"k":148,"dk":148,"g":"g3"}
+        \\{"v":25,"k":85,"dk":85,"g":"g0"}
+        \\{"v":990,"k":230,"dk":null,"g":null}
+        \\{"v":4,"k":188,"dk":188,"g":"g3"}
+        \\{"v":25,"k":null,"dk":null,"g":null}
+        \\{"v":990,"k":270,"dk":null,"g":null}
+        \\{"v":4,"k":228,"dk":null,"g":null}
+        \\{"v":25,"k":165,"dk":165,"g":"g0"}
+        \\{"v":990,"k":30,"dk":30,"g":"g0"}
+        \\{"v":4,"k":268,"dk":null,"g":null}
+        \\{"v":25,"k":205,"dk":null,"g":null}
+        \\{"v":990,"k":70,"dk":70,"g":"g0"}
+        \\{"v":4,"k":28,"dk":28,"g":"g3"}
+        \\{"v":25,"k":245,"dk":null,"g":null}
+        \\{"v":990,"k":110,"dk":110,"g":"g0"}
+        \\
+    , "SELECT f.v, f.k, d.k AS dk, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "d.p = 1 WHERE f.v = 4 OR f.v = 25 OR f.v = 990");
+    // The ON's other condition sees only rows with a match, and one it refuses stays, padded.
+    _ = try expectText(
+        \\{"n":5000,"m":1335,"v":2497500}
+        \\
+    , "SELECT count(*) AS n, count(d.k) AS m, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' " ++
+        "d ON f.k = d.k AND d.p = 1 AND f.v > d.k + 500");
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":null}
+        \\{"v":990,"k":230,"g":null}
+        \\{"v":4,"k":188,"g":null}
+        \\{"v":990,"k":270,"g":null}
+        \\{"v":4,"k":228,"g":null}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":4,"k":268,"g":null}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":4,"k":28,"g":null}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 AND " ++
+        "f.v > d.k + 500 WHERE f.v = 4 OR f.v = 990");
+    // WHERE on the padded table runs on the joined rows, padded ones included.
+    _ = try expectText(
+        \\{"g":"g1","n":679,"v":339242}
+        \\{"g":null,"n":1637,"v":820431}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k AND d.p = 1 WHERE d.g IS NULL OR d.g = 'g1' GROUP BY d.g");
+    // A second step on the first build's key reads it at each row's build row, NULL where there is none.
+    const chain = try expectText(
+        \\{"g":"g2","i_category":null,"n":608,"v":301418}
+        \\{"g":"g4","i_category":null,"n":593,"v":294161}
+        \\{"g":"g1","i_category":null,"n":610,"v":304680}
+        \\{"g":"g3","i_category":null,"n":576,"v":290699}
+        \\{"g":"g0","i_category":null,"n":575,"v":285805}
+        \\{"g":null,"i_category":null,"n":1637,"v":820431}
+        \\{"g":"g1","i_category":"cat-0","n":17,"v":8016}
+        \\{"g":"g1","i_category":"cat-3","n":17,"v":9031}
+        \\{"g":"g2","i_category":"cat-2","n":36,"v":17416}
+        \\{"g":"g1","i_category":"cat-1","n":35,"v":17515}
+        \\{"g":"g2","i_category":"cat-1","n":18,"v":8938}
+        \\{"g":"g2","i_category":"cat-0","n":17,"v":8732}
+        \\{"g":"g3","i_category":"cat-3","n":35,"v":18085}
+        \\{"g":"g3","i_category":"cat-2","n":18,"v":8892}
+        \\{"g":"g3","i_category":"cat-1","n":18,"v":9162}
+        \\{"g":"g3","i_category":"cat-0","n":17,"v":8448}
+        \\{"g":"g4","i_category":"cat-0","n":34,"v":16788}
+        \\{"g":"g4","i_category":"cat-3","n":18,"v":8846}
+        \\{"g":"g4","i_category":"cat-2","n":18,"v":9116}
+        \\{"g":"g4","i_category":"cat-1","n":18,"v":9386}
+        \\{"g":"g0","i_category":"cat-0","n":17,"v":8340}
+        \\{"g":"g0","i_category":"cat-3","n":17,"v":8355}
+        \\{"g":"g0","i_category":"cat-2","n":17,"v":8330}
+        \\{"g":"g0","i_category":"cat-1","n":34,"v":16910}
+        \\
+    , "SELECT d.g, i.i_category, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd.parquet' d ON f.k = d.k AND d.p = 1 LEFT JOIN 'item.parquet' i ON d.k = i.i_item_sk GROUP BY" ++
+        " d.g, i.i_category");
+    try testing.expect(chain.windows != 0);
+    // Keys a build holds more than once make pairs, as before.
+    const pairs = try expectText(
+        \\{"n":10107,"v":5039535}
+        \\
+    , "SELECT count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k");
+    try testing.expectEqual(@as(u64, 0), pairs.windows);
+}
+
 test "rebuild query: an expression reads a build's column held by code as it reads its values" {
     // Text, a DATE and an integer of `kd` reach the fold by code. Each expression below once read such a column's
     // values, of which it has none: in pairs and padded, over every row and over the few a WHERE keeps.
@@ -4166,4 +4322,146 @@ test "rebuild query: an expression reads a build's column held by code as it rea
         \\
     , "SELECT f.p, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 " ++
         "WHERE coalesce(d.g, 'a') > coalesce(f.s, 'b') GROUP BY f.p");
+}
+
+test "rebuild query: an expression reads the fact's text as decoded, by code, in a join made in place" {
+    // `kf.s` arrives dictionary-coded and the aligned path lends it to the fold as it is, NULLs and all.
+    _ = try expectText(
+        \\{"p":1,"a":"key-0","b":"KEY-0","c":"q","e":7238}
+        \\{"p":2,"a":"key-0","b":"KEY-0","c":"q","e":7244}
+        \\{"p":0,"a":"key-0","b":"KEY-0","c":"q","e":7229}
+        \\
+    , "SELECT f.p, min(coalesce(f.s, 'zz')) AS a, min(upper(f.s)) AS b, max(CASE WHEN f.v > 500 THEN " ++
+        "f.s ELSE 'q' END) AS c, sum(length(f.s)) AS e FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k WHERE d.p = 1 GROUP BY f.p");
+    _ = try expectText(
+        \\{"p":1,"a":"key-0","b":"key-0","c":"key-0x","e":280}
+        \\{"p":2,"a":"key-0","b":"key-0","c":"key-0x","e":280}
+        \\{"p":0,"a":"key-0","b":"key-0","c":"key-0x","e":280}
+        \\
+    , "SELECT f.p, min(coalesce(f.s, 'zz')) AS a, min(coalesce(f.s, d.g)) AS b, min(f.s || 'x') AS c, " ++
+        "count(DISTINCT coalesce(f.s, d.g)) AS e FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k AND d.p = 1 GROUP BY f.p");
+    _ = try expectText(
+        \\{"p":1,"a":"key-102","b":"key-102","c":"KEY-102"}
+        \\{"p":2,"a":"key-127","b":"key-127","c":"KEY-127"}
+        \\{"p":0,"a":"key-111","b":"key-111","c":"KEY-111"}
+        \\
+    , "SELECT f.p, min(coalesce(f.s, 'zz')) AS a, min(coalesce(f.s, d.g)) AS b, min(upper(f.s)) AS c " ++
+        "FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 WHERE f.v < 12 GROUP BY " ++
+        "f.p");
+}
+
+test "rebuild query: a window with few rows left folds those alone, in its place among the windows folded whole" {
+    // The first arm's WHERE leaves a tenth of each window, which is folded by its rows; the second arm's windows are
+    // folded whole. Groups come out as first seen and rows in the order joined, on any workers and either claim
+    // order, and text read by code agrees between the two.
+    const both = try expectText(
+        \\{"g":"g2","n":749,"v":339814,"s":"key-102"}
+        \\{"g":"g4","n":751,"v":341647,"s":"key-104"}
+        \\{"g":"g1","n":749,"v":342727,"s":"key-1"}
+        \\{"g":"g3","n":730,"v":338820,"s":"key-103"}
+        \\{"g":"g0","n":725,"v":330865,"s":"key-0"}
+        \\
+    , "WITH u AS (SELECT k, v, s FROM 'kf.parquet' WHERE v < 100 UNION ALL SELECT k, v, s FROM " ++
+        "'kf.parquet') SELECT d.g, count(*) AS n, sum(u.v) AS v, min(u.s) AS s FROM u JOIN 'kd.parquet' d" ++
+        " ON u.k = d.k WHERE d.p = 1 GROUP BY d.g");
+    try testing.expect(both.windows != 0);
+    _ = try expectText(
+        \\{"v":1,"k":37,"g":"g2"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\{"v":2,"k":234,"g":null}
+        \\{"v":0,"k":200,"g":null}
+        \\{"v":1,"k":37,"g":"g2"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":998,"k":246,"g":null}
+        \\{"v":999,"k":3,"g":"g3"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":998,"k":6,"g":null}
+        \\{"v":999,"k":43,"g":"g3"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":998,"k":46,"g":"g1"}
+        \\{"v":999,"k":83,"g":"g3"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":998,"k":86,"g":"g1"}
+        \\{"v":999,"k":123,"g":"g3"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\{"v":2,"k":234,"g":null}
+        \\{"v":998,"k":126,"g":"g1"}
+        \\{"v":999,"k":163,"g":"g3"}
+        \\{"v":0,"k":200,"g":null}
+        \\
+    , "WITH u AS (SELECT k, v, s FROM 'kf.parquet' WHERE v < 100 UNION ALL SELECT k, v, s FROM " ++
+        "'kf.parquet') SELECT u.v, u.k, d.g FROM u LEFT JOIN 'kd.parquet' d ON u.k = d.k AND d.p = 1 " ++
+        "WHERE u.v < 3 OR u.v > 997");
+    _ = try expectText(
+        \\{"g":"g2","n":749,"m":749,"v":339814}
+        \\{"g":"g4","n":751,"m":751,"v":341647}
+        \\{"g":"g1","n":749,"m":749,"v":342727}
+        \\{"g":"g3","n":730,"m":730,"v":338820}
+        \\{"g":"g0","n":725,"m":725,"v":330865}
+        \\{"g":null,"n":1796,"m":0,"v":828377}
+        \\
+    , "WITH u AS (SELECT k, v, s FROM 'kf.parquet' WHERE v < 100 UNION ALL SELECT k, v, s FROM " ++
+        "'kf.parquet') SELECT d.g, count(*) AS n, count(d.k) AS m, sum(u.v) AS v FROM u LEFT JOIN " ++
+        "'kd.parquet' d ON u.k = d.k AND d.p = 1 GROUP BY d.g");
+    // A build its WHERE cut: an INNER step tests the keys against the build's set first, a LEFT step never.
+    _ = try expectText(
+        \\{"g":"g3","n":664,"v":335286}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k " ++
+        "WHERE d.p = 1 AND d.g = 'g3' GROUP BY d.g");
+    _ = try expectText(
+        \\{"g":null,"n":4336,"v":2162214}
+        \\{"g":"g3","n":664,"v":335286}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k AND d.p = 1 AND d.g = 'g3' GROUP BY d.g");
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":9,"k":53,"g":"g3"}
+        \\{"v":19,"k":143,"g":"g3"}
+        \\{"v":24,"k":48,"g":"g3"}
+        \\{"v":34,"k":138,"g":"g3"}
+        \\{"v":39,"k":43,"g":"g3"}
+        \\{"v":4,"k":188,"g":"g3"}
+        \\{"v":19,"k":183,"g":"g3"}
+        \\{"v":24,"k":88,"g":"g3"}
+        \\{"v":34,"k":178,"g":"g3"}
+        \\{"v":39,"k":83,"g":"g3"}
+        \\{"v":14,"k":38,"g":"g3"}
+        \\{"v":24,"k":128,"g":"g3"}
+        \\{"v":29,"k":33,"g":"g3"}
+        \\{"v":39,"k":123,"g":"g3"}
+        \\{"v":9,"k":173,"g":"g3"}
+        \\{"v":14,"k":78,"g":"g3"}
+        \\{"v":24,"k":168,"g":"g3"}
+        \\{"v":29,"k":73,"g":"g3"}
+        \\{"v":39,"k":163,"g":"g3"}
+        \\{"v":4,"k":28,"g":"g3"}
+        \\{"v":14,"k":118,"g":"g3"}
+        \\{"v":19,"k":23,"g":"g3"}
+        \\{"v":29,"k":113,"g":"g3"}
+        \\{"v":34,"k":18,"g":"g3"}
+        \\
+    , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE d.p = 1 AND d.g " ++
+        "= 'g3' AND f.v < 40");
 }

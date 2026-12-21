@@ -9,6 +9,8 @@ const ast = @import("../../core/expr/ast.zig");
 const scan = @import("../../core/scan.zig");
 const BorrowedSpan = @import("../../core/scan/types.zig").BorrowedSpan;
 const Batch = @import("../../core/filter/eval.zig").Batch;
+const SelectionVector = @import("../../core/filter/selection.zig").SelectionVector;
+const expr_eval = @import("../../core/expr/eval.zig");
 const BoundQuery = @import("../../core/scan/execute.zig").BoundQueryPhase;
 const folded_answer = @import("../folded_answer.zig");
 
@@ -65,6 +67,8 @@ pub const Collector = struct {
         return dst;
     }
 
+    /// Appends the rows of `cols` that `sel` keeps. A column may be the fold's own view of it: codes into a build's
+    /// values, or a decoded DECIMAL beside its exact integers.
     pub fn append(
         c: *Collector,
         gpa: std.mem.Allocator,
@@ -72,10 +76,11 @@ pub const Collector = struct {
         cols: []const Batch.Column,
         outputs: []const scan.scan_types.BoundOutputColumn,
         keys: []const ast.Expr,
-        n: usize,
+        sel: *const SelectionVector,
         job: u64,
         seq: u64,
     ) !void {
+        const n = sel.count();
         if (n == 0) return;
         const width = outputs.len;
         const count = try mulBudget(n, width);
@@ -88,26 +93,37 @@ pub const Collector = struct {
             const k = keys[out.source.key];
             const u64_flag = k.col_ref.unsigned_64;
             const dec_spec = k.decSpec();
-            switch (cols[k.col_ref.col_idx]) {
-                inline else => |col| for (0..n) |ri| {
-                    const present = if (col.def_levels) |dl| dl[ri] >= col.max_def else true;
-                    const dst = &cells[ri * width + ci];
-                    if (!present) {
-                        dst.* = .null_val;
-                        continue;
+            const held = cols[k.col_ref.col_idx];
+            // A decoded DECIMAL is read by its exact integers, at the width it was stored in.
+            const exact: ?Batch.Column = switch (held) {
+                .i128 => null,
+                inline else => |col| if (col.unscaled != null) try expr_eval.exactColumn(held) else null,
+            };
+            switch (exact orelse held) {
+                inline else => |col| {
+                    var rows = sel.iterator();
+                    var at: usize = 0;
+                    while (rows.next()) |ri| : (at += 1) {
+                        const present = if (col.def_levels) |dl| dl[ri] >= col.max_def else true;
+                        const dst = &cells[at * width + ci];
+                        if (!present) {
+                            dst.* = .null_val;
+                            continue;
+                        }
+                        const v = if (col.codesOnly()) col.dict[col.codes.?[ri]] else col.values[ri];
+                        dst.* = switch (@TypeOf(v)) {
+                            i32, i64 => if (exact != null)
+                                .{ .dec = .{ .v = v, .spec = dec_spec.? } }
+                            else
+                                .{ .i = if (@TypeOf(v) == i64 and u64_flag) @as(u64, @bitCast(v)) else v },
+                            i128 => .{ .dec = .{ .v = v, .spec = dec_spec.? } },
+                            f32 => .{ .f = @as(f64, v) },
+                            f64 => .{ .f = v },
+                            bool => .{ .i = @intFromBool(v) },
+                            []const u8 => .{ .s = try c.copyString(gpa, budget, v) },
+                            else => unreachable,
+                        };
                     }
-                    // A built column the fold reads by code (`query.builtColumn`).
-                    const v = if (col.codesOnly()) col.dict[col.codes.?[ri]] else col.values[ri];
-                    dst.* = switch (@TypeOf(v)) {
-                        i32 => .{ .i = v },
-                        i64 => .{ .i = if (u64_flag) @as(u64, @bitCast(v)) else v },
-                        i128 => .{ .dec = .{ .v = v, .spec = dec_spec.? } },
-                        f32 => .{ .f = @as(f64, v) },
-                        f64 => .{ .f = v },
-                        bool => .{ .i = @intFromBool(v) },
-                        []const u8 => .{ .s = try c.copyString(gpa, budget, v) },
-                        else => unreachable,
-                    };
                 },
             }
         }

@@ -326,6 +326,61 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             return prep;
         }
 
+        /// Whether the build holds each key once: a probe row then has one build row or none, and `probeAligned`
+        /// names it without pairs.
+        pub fn unique(op: *const Self) bool {
+            return op.index == .lookup;
+        }
+
+        /// For a `unique` build, the batch's join in place: the key is evaluated once, each row `sel` keeps gets its
+        /// build row in `rows` when that is wanted (`hash_join.EMPTY` without a match), and unless `keep` a row
+        /// without a match leaves `sel`. `src.rows.selected` is `sel` or null. No pairs. With `narrow`, never beside
+        /// `keep`, the selective filter drops the rows whose key the build does not hold before any is looked up,
+        /// as `begin` does: worth its pass where the build holds few of the keys.
+        pub fn probeAligned(
+            op: *Self,
+            src: bound_key.Source,
+            sel: *selection.SelectionVector,
+            keep: bool,
+            rows: ?[]u32,
+            narrow_first: bool,
+        ) Error!void {
+            const j = op.index.lookup;
+            op.charged.refused.store(false, .monotonic);
+            const keys = op.reader.next(&op.scratch, src) catch |err| again: {
+                if (err != error.OutOfMemory or !op.charged.refused.load(.monotonic)) return err;
+                if (!op.hasOptional()) return error.ExceededMemoryBudget;
+                op.yield();
+                break :again op.reader.next(&op.scratch, src) catch |e| return op.charged.refusal(e);
+            };
+            const c = @field(keys.key, @typeName(P));
+            // One lookup per dictionary entry where the ledger has room for the map; per row without it.
+            const by_code: []const u32 = if (keys.rows != 0 and j.n != 0 and c.codesOnly()) map: {
+                const buf = op.grown(u32, &op.by_code, c.dict.len) catch |err| {
+                    if (!op.optional.refused.load(.monotonic)) return err;
+                    op.optional.allocator().free(op.by_code);
+                    op.by_code = &.{};
+                    op.optional.refused.store(false, .monotonic);
+                    break :map &.{};
+                };
+                j.fillCodeMap(P, true, c.dict, buf);
+                break :map buf;
+            } else &.{};
+            op.stats.kept += sel.count();
+            if (narrow_first and !keep) {
+                var all = keys;
+                all.selected = sel;
+                // No room for the mask: the rows go to the lookup unfiltered, as in `begin`.
+                if (op.narrow(all)) |kept| {
+                    if (kept) |s| if (s != @as(*const Selection, sel)) @memcpy(sel.mask, s.mask);
+                } else |err| {
+                    if (!op.optional.refused.load(.monotonic)) return err;
+                    op.clearFilterScratch();
+                }
+            }
+            op.stats.probed += j.scanRows(P, .{ .col = c, .rows = keys.rows, .by_code = by_code }, sel, keep, rows);
+        }
+
         /// `keys.selected` less the rows whose key the build does not hold, or `keys.selected` itself with no filter.
         fn narrow(op: *Self, keys: bound_key.Keys) error{OutOfMemory}!?*const Selection {
             const n = keys.rows;

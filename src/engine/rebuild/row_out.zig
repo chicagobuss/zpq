@@ -1,6 +1,6 @@
 //! Direct row collector for non-aggregate row-returning joins that do not use `ResultOrder.repeat`
 //! (unordered rows and FLOAT/DOUBLE ordered rows). Each worker appends projected rows in charged chunks;
-//! `finish` merges them in `(job, seq)` order into `AggOutput` for `ResultProgram.finish`.
+//! `finish` merges them in `seq` order into `AggOutput` for `ResultProgram.finish`.
 
 const std = @import("std");
 const schema = @import("../../core/schema.zig");
@@ -25,7 +25,6 @@ fn addBudget(a: usize, b: usize) error{ExceededMemoryBudget}!usize {
 }
 
 const Chunk = struct {
-    job: u64,
     seq: u64,
     cells: []scan.AggValue,
     rows: usize,
@@ -77,7 +76,6 @@ pub const Collector = struct {
         outputs: []const scan.scan_types.BoundOutputColumn,
         keys: []const ast.Expr,
         sel: *const SelectionVector,
-        job: u64,
         seq: u64,
     ) !void {
         const n = sel.count();
@@ -127,13 +125,13 @@ pub const Collector = struct {
                 },
             }
         }
-        try c.chunks.append(gpa, .{ .job = job, .seq = seq, .cells = cells, .rows = n });
+        try c.chunks.append(gpa, .{ .seq = seq, .cells = cells, .rows = n });
         c.cell_bytes += bytes;
     }
 };
 
 fn chunkLess(_: void, a: Chunk, b: Chunk) bool {
-    return a.job < b.job or (a.job == b.job and a.seq < b.seq);
+    return a.seq < b.seq;
 }
 
 pub fn finish(

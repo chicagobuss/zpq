@@ -1458,7 +1458,7 @@ const Run = struct {
         if (x.group_code) |by| if (try r.foldByCode(x, by, &batch)) return;
         const cols = try r.present(a, x, x.reads, batch.rows, n);
         if (x.row_sink) |sink| {
-            try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, sel, x.job, batch.first);
+            try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, sel, batch.first);
             return;
         }
         if (x.q.keys) |keys| {

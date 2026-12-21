@@ -1,13 +1,17 @@
 //! Integer/count group records. The scalar union remains the interchange format and owns all non-integer states.
+//! Storage is indexed in aligned `u64` words so 128-bit updates compile to `add`/`adc` rather than byte shuffles.
 const std = @import("std");
 const agg = @import("agg.zig");
 const ast = @import("ast.zig");
 const filter = @import("../filter/ast.zig");
+const filter_eval = @import("../filter/eval.zig");
+const filter_selection = @import("../filter/selection.zig");
 
 pub const max_calls = 16;
 const Kind = enum { count, sum, avg, min, max };
 const Field = struct {
     kind: Kind,
+    /// Offset in `u64` words within each group record.
     off: u16,
     unsigned: bool = false,
     shared_sum: bool = false,
@@ -15,6 +19,7 @@ const Field = struct {
 
 pub const State = struct {
     fields: [max_calls]Field = undefined,
+    /// Words (`u64`) per group record.
     stride: usize = 0,
     words: std.ArrayList(u64) = .empty,
 
@@ -42,7 +47,7 @@ pub const State = struct {
         }
         // Sharing must not delay the first argument evaluation past another call's possible error.
         // A preceding AVG, or the immediately following call, preserves that evaluation order.
-        var off: u16 = if (nullable) 8 else 0;
+        var off: u16 = if (nullable) 1 else 0;
         for (calls, 0..) |c, i| {
             const f = &self.fields[i];
             if (f.kind == .sum and c.offset == 0) for (calls, 0..) |other, j| {
@@ -54,9 +59,9 @@ pub const State = struct {
             if (f.shared_sum) continue;
             f.off = off;
             off += switch (f.kind) {
-                .count, .min, .max => 8,
-                .sum => 16,
-                .avg => 24,
+                .count, .min, .max => 1,
+                .sum => 2,
+                .avg => 3,
             };
         }
         for (calls, 0..) |c, i| if (self.fields[i].shared_sum) {
@@ -67,7 +72,7 @@ pub const State = struct {
                 }
             }
         };
-        self.stride = off / 8;
+        self.stride = off;
     }
 
     fn sameInput(a: agg.AggCall, b: agg.AggCall) bool {
@@ -91,121 +96,219 @@ pub const State = struct {
         self.words.items.len += self.stride;
         @memset(self.words.items[at..], 0);
     }
-    fn bytes(self: *const State, g: usize) []u8 {
-        return std.mem.sliceAsBytes(self.words.items[g * self.stride ..][0..self.stride]);
+
+    inline fn readI128(w: [*]const u64) i128 {
+        return @bitCast((@as(u128, w[1]) << 64) | w[0]);
     }
+    inline fn writeI128(w: [*]u64, v: i128) void {
+        const u: u128 = @bitCast(v);
+        w[0] = @truncate(u);
+        w[1] = @truncate(u >> 64);
+    }
+    inline fn extreme(word: u64, unsigned: bool) i128 {
+        return if (unsigned) word else @as(i64, @bitCast(word));
+    }
+
     pub inline fn count(self: *const State, g: usize, i: usize) u64 {
-        const b = self.bytes(g)[self.fields[i].off..];
-        return std.mem.readInt(u64, b[0..8], .little);
+        return self.words.items[g * self.stride + self.fields[i].off];
     }
 
     pub inline fn addCount(self: *const State, g: usize, i: usize, n: u64) void {
-        const b = self.bytes(g)[self.fields[i].off..];
-        std.mem.writeInt(u64, b[0..8], self.count(g, i) + n, .little);
+        self.words.items[g * self.stride + self.fields[i].off] += n;
     }
 
     pub fn foldRows(
         self: *const State,
         i: usize,
-        values: ?@import("../filter/eval.zig").Batch.Column,
-        sel: *const @import("../filter/selection.zig").SelectionVector,
+        values: ?filter_eval.Batch.Column,
+        sel: *const filter_selection.SelectionVector,
         ids: []const u32,
         rows: ?[]const u32,
         offset: i64,
     ) void {
-        if (self.fields[i].shared_sum) return;
-        switch (self.fields[i].kind) {
-            inline else => |kind| {
-                if (rows) |rs| {
-                    for (rs) |r| if (sel.isActive(r)) self.foldOne(kind, ids[r], i, values, r, offset);
-                } else {
-                    for (0..sel.len) |r| if (sel.isActive(r)) self.foldOne(kind, ids[r], i, values, r, offset);
+        const f = self.fields[i];
+        if (f.shared_sum) return;
+        const words = self.words.items.ptr;
+        const stride = self.stride;
+        const off: usize = f.off;
+        if (f.kind == .count) {
+            if (rows) |rs| {
+                for (rs) |r| if (sel.isActive(r)) {
+                    words[@as(usize, ids[r]) * stride + off] += 1;
+                };
+            } else {
+                const full = sel.len / 64;
+                for (sel.mask[0..full], 0..) |m, wi| {
+                    const base_r = wi * 64;
+                    if (m == std.math.maxInt(u64)) {
+                        for (0..64) |bit| words[@as(usize, ids[base_r + bit]) * stride + off] += 1;
+                    } else {
+                        var bits = m;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            words[@as(usize, ids[base_r + @ctz(bits)]) * stride + off] += 1;
+                        }
+                    }
                 }
+                const tail = sel.len - full * 64;
+                if (tail != 0) {
+                    var bits = sel.mask[full] & ((@as(u64, 1) << @intCast(tail)) - 1);
+                    const base_r = full * 64;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        words[@as(usize, ids[base_r + @ctz(bits)]) * stride + off] += 1;
+                    }
+                }
+            }
+            return;
+        }
+        const mask = @as(u64, 1) << @intCast(i);
+        switch (f.kind) {
+            .count => unreachable,
+            inline else => |kind| switch (values.?) {
+                inline .i32, .i64 => |c| foldTyped(
+                    kind,
+                    @TypeOf(c.values[0]),
+                    words,
+                    stride,
+                    off,
+                    mask,
+                    f.unsigned,
+                    c.values.ptr,
+                    sel,
+                    ids,
+                    rows,
+                    offset,
+                ),
+                else => unreachable,
             },
         }
     }
 
-    inline fn foldOne(
-        self: *const State,
+    fn foldTyped(
         comptime kind: Kind,
-        g: usize,
-        i: usize,
-        values: ?@import("../filter/eval.zig").Batch.Column,
-        r: usize,
+        comptime T: type,
+        words: [*]u64,
+        stride: usize,
+        off: usize,
+        mask: u64,
+        unsigned: bool,
+        vals: [*]const T,
+        sel: *const filter_selection.SelectionVector,
+        ids: []const u32,
+        rows: ?[]const u32,
         offset: i64,
     ) void {
-        const f = self.fields[i];
-        const b = self.bytes(g)[f.off..];
-        if (kind == .count) {
-            std.mem.writeInt(u64, b[0..8], std.mem.readInt(u64, b[0..8], .little) + 1, .little);
+        if (rows) |rs| {
+            for (rs) |r| if (sel.isActive(r)) {
+                foldStep(kind, T, words, stride, off, mask, unsigned, vals[r], ids[r], offset);
+            };
             return;
         }
-        const v: i128 = switch (values.?) {
-            .i32 => |c| c.values[r],
-            .i64 => |c| if (f.unsigned) @as(u64, @bitCast(c.values[r])) else c.values[r],
+        const full = sel.len / 64;
+        for (sel.mask[0..full], 0..) |m, wi| {
+            const base_r = wi * 64;
+            if (m == std.math.maxInt(u64)) {
+                for (0..64) |bit| {
+                    foldStep(kind, T, words, stride, off, mask, unsigned, vals[base_r + bit], ids[base_r + bit], offset);
+                }
+            } else {
+                var bits = m;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const r = base_r + @ctz(bits);
+                    foldStep(kind, T, words, stride, off, mask, unsigned, vals[r], ids[r], offset);
+                }
+            }
+        }
+        const tail = sel.len - full * 64;
+        if (tail != 0) {
+            var bits = sel.mask[full] & ((@as(u64, 1) << @intCast(tail)) - 1);
+            const base_r = full * 64;
+            while (bits != 0) : (bits &= bits - 1) {
+                const r = base_r + @ctz(bits);
+                foldStep(kind, T, words, stride, off, mask, unsigned, vals[r], ids[r], offset);
+            }
+        }
+    }
+
+    inline fn foldStep(
+        comptime kind: Kind,
+        comptime T: type,
+        words: [*]u64,
+        stride: usize,
+        off: usize,
+        mask: u64,
+        unsigned: bool,
+        raw: T,
+        g: u32,
+        offset: i64,
+    ) void {
+        const v: i128 = switch (T) {
+            i32 => raw,
+            i64 => if (unsigned) @as(u64, @bitCast(raw)) else raw,
             else => unreachable,
         };
-        if (kind == .avg) {
-            std.mem.writeInt(i128, b[0..16], std.mem.readInt(i128, b[0..16], .little) + v, .little);
-            std.mem.writeInt(u64, b[16..24], std.mem.readInt(u64, b[16..24], .little) + 1, .little);
-        } else {
-            const flags = &self.words.items[g * self.stride];
-            const mask = @as(u64, 1) << @intCast(i);
-            const present = flags.* & mask != 0;
-            if (kind == .sum) {
-                std.mem.writeInt(i128, b[0..16], std.mem.readInt(i128, b[0..16], .little) + v + offset, .little);
-            } else {
-                const old = extreme(b, f.unsigned);
+        const base = @as(usize, g) * stride;
+        const w = words + base + off;
+        switch (kind) {
+            .count => unreachable,
+            .avg => {
+                writeI128(w, readI128(w) + v);
+                w[2] += 1;
+            },
+            .sum => {
+                const fl = &words[base];
+                writeI128(w, readI128(w) + v + offset);
+                if (fl.* & mask == 0) fl.* |= mask;
+            },
+            .min, .max => {
+                const fl = &words[base];
+                const present = fl.* & mask != 0;
+                const old = extreme(w[0], unsigned);
                 const x = if (!present) v else if (kind == .min) @min(old, v) else @max(old, v);
-                std.mem.writeInt(u64, b[0..8], @truncate(@as(u128, @bitCast(x))), .little);
-            }
-            flags.* |= mask;
+                w[0] = @truncate(@as(u128, @bitCast(x)));
+                if (!present) fl.* |= mask;
+            },
         }
     }
 
     pub inline fn read(self: *const State, g: usize, i: usize) agg.Accumulator {
         const f = self.fields[i];
-        const rec = self.bytes(g);
-        const b = rec[f.off..];
+        const base = g * self.stride;
+        const w = self.words.items.ptr + base + f.off;
         const present = if (f.shared_sum)
-            std.mem.readInt(u64, b[16..24], .little) != 0
+            w[2] != 0
         else
-            self.words.items[g * self.stride] & (@as(u64, 1) << @intCast(i)) != 0;
+            self.words.items[base] & (@as(u64, 1) << @intCast(i)) != 0;
         return switch (f.kind) {
-            .count => .{ .count = std.mem.readInt(u64, b[0..8], .little) },
-            .sum => .{ .sum_i = if (present) std.mem.readInt(i128, b[0..16], .little) else null },
-            .avg => .{ .avg = agg.AvgState.fromInt(
-                std.mem.readInt(i128, b[0..16], .little),
-                std.mem.readInt(u64, b[16..24], .little),
-            ) },
-            .min => .{ .min_i = if (present) extreme(b, f.unsigned) else null },
-            .max => .{ .max_i = if (present) extreme(b, f.unsigned) else null },
+            .count => .{ .count = w[0] },
+            .sum => .{ .sum_i = if (present) readI128(w) else null },
+            .avg => .{ .avg = agg.AvgState.fromInt(readI128(w), w[2]) },
+            .min => .{ .min_i = if (present) extreme(w[0], f.unsigned) else null },
+            .max => .{ .max_i = if (present) extreme(w[0], f.unsigned) else null },
         };
     }
 
     /// Integer output without expanding the record into the scalar accumulator union.
     pub inline fn integer(self: *const State, g: usize, i: usize) ?i128 {
         const f = self.fields[i];
-        const b = self.bytes(g)[f.off..];
-        if (f.kind == .count) return std.mem.readInt(u64, b[0..8], .little);
+        const base = g * self.stride;
+        const w = self.words.items.ptr + base + f.off;
+        if (f.kind == .count) return w[0];
         const present = if (f.shared_sum)
-            std.mem.readInt(u64, b[16..24], .little) != 0
+            w[2] != 0
         else
-            self.words.items[g * self.stride] & (@as(u64, 1) << @intCast(i)) != 0;
+            self.words.items[base] & (@as(u64, 1) << @intCast(i)) != 0;
         if (!present) return null;
         return switch (f.kind) {
-            .sum => std.mem.readInt(i128, b[0..16], .little),
-            .min, .max => extreme(b, f.unsigned),
+            .sum => readI128(w),
+            .min, .max => extreme(w[0], f.unsigned),
             .count, .avg => unreachable,
         };
     }
-    fn extreme(b: []const u8, unsigned: bool) i128 {
-        return if (unsigned) std.mem.readInt(u64, b[0..8], .little) else std.mem.readInt(i64, b[0..8], .little);
-    }
+
     pub fn write(self: *const State, g: usize, i: usize, a: agg.Accumulator) void {
         const f = self.fields[i];
-        const rec = self.bytes(g);
-        const b = rec[f.off..];
+        const base = g * self.stride;
+        const w = self.words.items.ptr + base + f.off;
         const value: ?i128 = switch (f.kind) {
             .sum => a.sum_i,
             .min => a.min_i,
@@ -215,18 +318,18 @@ pub const State = struct {
         if (f.kind == .sum or f.kind == .min or f.kind == .max) {
             if (!f.shared_sum) {
                 const bit = @as(u64, 1) << @intCast(i);
-                const flags = &self.words.items[g * self.stride];
+                const flags = &self.words.items[base];
                 flags.* = if (value != null) flags.* | bit else flags.* & ~bit;
             }
         }
         switch (f.kind) {
-            .count => std.mem.writeInt(u64, b[0..8], a.count, .little),
-            .sum => std.mem.writeInt(i128, b[0..16], value orelse 0, .little),
+            .count => w[0] = a.count,
+            .sum => writeI128(w, value orelse 0),
             .avg => {
-                std.mem.writeInt(i128, b[0..16], a.avg.intSum(), .little);
-                std.mem.writeInt(u64, b[16..24], a.avg.count, .little);
+                writeI128(w, a.avg.intSum());
+                w[2] = a.avg.count;
             },
-            .min, .max => std.mem.writeInt(u64, b[0..8], @truncate(@as(u128, @bitCast(value orelse 0))), .little),
+            .min, .max => w[0] = @truncate(@as(u128, @bitCast(value orelse 0))),
         }
     }
 };

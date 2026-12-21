@@ -553,6 +553,257 @@ test "compact states refuse float tuples and only share identical integer inputs
     try std.testing.expectEqual(@as(usize, 0), state.stride);
 }
 
+test "compact DECIMAL strides, shared_sum, 17-call fallback, overflow, and cancellation" {
+    const State = @import("../agg_state.zig").State;
+    const filter_selection = @import("../../filter/selection.zig");
+    const d72: expr_ast.Dec = .{ .precision = 7, .scale = 2 };
+    const d382: expr_ast.Dec = .{ .precision = 38, .scale = 2 };
+    const qty: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
+    const i32_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .dec, .dec = d72 } };
+    const i32_dec2: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT32, .expr_type = .dec, .dec = d72 } };
+    const flba_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = d382 } };
+
+    // stage_derived_joined shape: 8 B flags + 16 B sum_d128 = 24 B (vs 48 B union).
+    var s: State = .{};
+    s.configure(&.{.{ .func = .sum, .arg = i32_dec, .where = null, .alias = "paid", .result = .dec }});
+    try std.testing.expectEqual(@as(usize, 24), s.stride * 8);
+
+    // stage_cte_multi shape: avg(qty) is at index 4 (not < 0 or == 1), so sum(qty) is unshared:
+    // 8 flags + 16 sum qty + 16 paid + 16 sp + 8 min + 24 avg qty + 8 count = 96 B (vs 288 B).
+    const multi_calls = [_]AggCall{
+        .{ .func = .sum, .arg = qty, .where = null, .alias = "qty", .result = .i64 },
+        .{ .func = .sum, .arg = i32_dec, .where = null, .alias = "paid", .result = .dec },
+        .{ .func = .sum, .arg = i32_dec2, .where = null, .alias = "sp", .result = .dec },
+        .{ .func = .min, .arg = qty, .where = null, .alias = "min_qty", .result = .i64 },
+        .{ .func = .avg, .arg = qty, .where = null, .alias = "avg_qty", .result = .avg_f64 },
+        .{ .func = .count, .arg = null, .where = null, .alias = "n", .result = .i64 },
+    };
+    s.configure(&multi_calls);
+    try std.testing.expectEqual(@as(usize, 96), s.stride * 8);
+
+    // Wide FLBA DECIMAL strides: sum_d192 = 8+24 = 32 B; avg_d192 = 32 B; min_d/max_d = 8+16 = 24 B.
+    s.configure(&.{.{ .func = .sum, .arg = flba_dec, .where = null, .alias = "sw", .result = .dec }});
+    try std.testing.expectEqual(@as(usize, 32), s.stride * 8);
+    s.configure(&.{.{ .func = .avg, .arg = flba_dec, .where = null, .alias = "aw", .result = .avg_dec }});
+    try std.testing.expectEqual(@as(usize, 32), s.stride * 8);
+    s.configure(&.{.{ .func = .avg, .arg = flba_dec, .where = null, .alias = "asw", .result = .avg_dec, .state = true }});
+    try std.testing.expectEqual(@as(usize, 32), s.stride * 8);
+    s.configure(&.{.{ .func = .min, .arg = flba_dec, .where = null, .alias = "mn", .result = .dec }});
+    try std.testing.expectEqual(@as(usize, 24), s.stride * 8);
+    s.configure(&.{.{ .func = .max, .arg = i32_dec, .where = null, .alias = "mx", .result = .dec }});
+    try std.testing.expectEqual(@as(usize, 24), s.stride * 8);
+
+    // 17 calls exceed max_calls (16) and fall back to Accumulator union (stride == 0).
+    var seventeen: [17]AggCall = @splat(.{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 });
+    seventeen[0] = .{ .func = .sum, .arg = i32_dec, .where = null, .alias = "d", .result = .dec };
+    s.configure(&seventeen);
+    try std.testing.expectEqual(@as(usize, 0), s.stride);
+
+    // shared_sum rules for DECIMAL: sum before avg, avg before sum, and no sharing across an intervening call.
+    const d_calls_ab = [_]AggCall{
+        .{ .func = .sum, .arg = flba_dec, .where = null, .alias = "s", .result = .dec },
+        .{ .func = .avg, .arg = flba_dec, .where = null, .alias = "a", .result = .avg_dec },
+    };
+    s.configure(&d_calls_ab);
+    try std.testing.expect(s.fields[0].shared_sum);
+    try std.testing.expectEqual(@as(usize, 40), s.stride * 8);
+    const d_calls_ba = [_]AggCall{
+        .{ .func = .avg, .arg = i32_dec, .where = null, .alias = "a", .result = .avg_dec },
+        .{ .func = .sum, .arg = i32_dec, .where = null, .alias = "s", .result = .dec },
+    };
+    s.configure(&d_calls_ba);
+    try std.testing.expect(s.fields[1].shared_sum);
+    try std.testing.expectEqual(@as(usize, 32), s.stride * 8);
+    const d_calls_gap = [_]AggCall{
+        .{ .func = .sum, .arg = i32_dec, .where = null, .alias = "s", .result = .dec },
+        .{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 },
+        .{ .func = .avg, .arg = i32_dec, .where = null, .alias = "a", .result = .avg_dec },
+    };
+    s.configure(&d_calls_gap);
+    try std.testing.expect(!s.fields[0].shared_sum);
+
+    // Functional foldRows + read + write across all 6 DECIMAL kinds, NULL group, extreme i64, cancellation, and overflow.
+    const gpa = std.testing.allocator;
+    const i64_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 4, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
+    const fold_calls = [_]AggCall{
+        .{ .func = .sum, .arg = i64_dec, .where = null, .alias = "sn", .result = .dec },
+        .{ .func = .avg, .arg = i64_dec, .where = null, .alias = "an", .result = .avg_dec },
+        .{ .func = .sum, .arg = flba_dec, .where = null, .alias = "sw", .result = .dec },
+        .{ .func = .avg, .arg = flba_dec, .where = null, .alias = "aw", .result = .avg_dec },
+        .{ .func = .min, .arg = flba_dec, .where = null, .alias = "mn", .result = .dec },
+        .{ .func = .max, .arg = flba_dec, .where = null, .alias = "mx", .result = .dec },
+    };
+    var st: State = .{};
+    st.configure(&fold_calls);
+    defer st.words.deinit(gpa);
+    try st.reserve(gpa, 3);
+    st.append(); // group 0: stays NULL
+    st.append(); // group 1: cancellation + extreme i64
+    st.append(); // group 2: DecimalOverflow past 38 digits
+
+    const nine37: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+    const wide_vals = [_]i128{ nine37, nine37, -nine37, nine37, nine37 };
+    const narrow_vals = [_]i64{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.minInt(i64), -1, 1 };
+    const ids = [_]u32{ 1, 1, 1, 2, 2 };
+    var sel = try filter_selection.SelectionVector.init(gpa, wide_vals.len);
+    defer sel.deinit();
+    const col_n: filter_eval.Batch.Column = .{ .i64 = .{ .values = &narrow_vals } };
+    const col_w: filter_eval.Batch.Column = .{ .i128 = .{ .values = &wide_vals } };
+    st.foldRows(0, col_n, &sel, &ids, null, 0);
+    st.foldRows(1, col_n, &sel, &ids, null, 0);
+    st.foldRows(2, col_w, &sel, &ids, null, 0);
+    st.foldRows(3, col_w, &sel, &ids, null, 0);
+    st.foldRows(4, col_w, &sel, &ids, null, 0);
+    st.foldRows(5, col_w, &sel, &ids, null, 0);
+
+    // Group 0: all NULL.
+    try std.testing.expectEqual(@as(?i128, null), try st.read(0, 0).sum_d.result());
+    try std.testing.expectEqual(@as(u64, 0), st.read(0, 1).avg_d.n);
+    try std.testing.expectEqual(@as(?i128, null), try st.read(0, 2).sum_d.result());
+    try std.testing.expectEqual(@as(?i128, null), st.read(0, 4).min_d);
+    try std.testing.expectEqual(@as(?i128, null), st.read(0, 5).max_d);
+
+    // Group 1: shared sum_d128/avg_d128 extreme i64 and +9e37 + 9e37 - 9e37 cancellation.
+    const want_n: i192 = @as(i192, std.math.maxInt(i64)) * 2 + std.math.minInt(i64);
+    try std.testing.expectEqual(want_n, st.read(1, 0).sum_d.get());
+    try std.testing.expectEqual(@as(u64, 3), st.read(1, 0).sum_d.n);
+    try std.testing.expectEqual(want_n, st.read(1, 1).avg_d.get());
+    try std.testing.expectEqual(@as(?i128, nine37), try st.read(1, 2).sum_d.result());
+    try std.testing.expectEqual(@as(?i128, 30_000_000_000_000_000_000_000_000_000_000_000_000), try st.read(1, 3).avg_d.meanAt(0));
+    try std.testing.expectEqual(@as(?i128, -nine37), st.read(1, 4).min_d);
+    try std.testing.expectEqual(@as(?i128, nine37), st.read(1, 5).max_d);
+
+    // Group 2: +9e37 + 9e37 overflows DECIMAL(38,2) via DecSum.result().
+    try std.testing.expectError(error.DecimalOverflow, st.read(2, 2).sum_d.result());
+    try std.testing.expectEqual(@as(?i128, nine37), try st.read(2, 3).avg_d.meanAt(0));
+
+    // write -> read roundtrip preserves wide 192-bit sum and clears flags on NULL.
+    var wide_acc: @import("accumulator.zig").Accumulator = .{ .sum_d = .{} };
+    wide_acc.sum_d.add(@as(i192, nine37) * 3, 3);
+    st.write(1, 3, .{ .avg_d = wide_acc.sum_d });
+    try std.testing.expectEqual(@as(i192, nine37) * 3, st.read(1, 2).sum_d.get());
+    st.write(1, 4, .{ .min_d = null });
+    try std.testing.expectEqual(@as(?i128, null), st.read(1, 4).min_d);
+}
+
+test "compact addDecPartials and mergePartials handle all kinds, offset, unsigned, shared_sum, and empty sentinel gids" {
+    const State = @import("../agg_state.zig").State;
+    const DecSum = @import("types.zig").DecSum;
+    const gpa = std.testing.allocator;
+    const sentinel = std.math.maxInt(u32);
+    const i64_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
+    const flba_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = .{ .precision = 38, .scale = 2 } } };
+    const nine37: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+
+    // DECIMAL state: unshared sum_d128 (gap before avg), shared sum_d128/avg_d128, unshared sum_d192, shared sum_d192/avg_d192, min_d, max_d.
+    const dec_calls = [_]AggCall{
+        .{ .func = .sum, .arg = i64_dec, .where = null, .alias = "sn", .result = .dec },
+        .{ .func = .min, .arg = flba_dec, .where = null, .alias = "mn", .result = .dec },
+        .{ .func = .sum, .arg = i64_dec, .where = null, .alias = "sn_sh", .result = .dec },
+        .{ .func = .avg, .arg = i64_dec, .where = null, .alias = "an", .result = .avg_dec },
+        .{ .func = .sum, .arg = flba_dec, .where = null, .alias = "sw", .result = .dec },
+        .{ .func = .max, .arg = flba_dec, .where = null, .alias = "mx", .result = .dec },
+        .{ .func = .sum, .arg = flba_dec, .where = null, .alias = "sw_sh", .result = .dec },
+        .{ .func = .avg, .arg = flba_dec, .where = null, .alias = "aw", .result = .avg_dec },
+    };
+    var ds: State = .{};
+    ds.configure(&dec_calls);
+    defer ds.words.deinit(gpa);
+    try std.testing.expect(!ds.fields[0].shared_sum);
+    try std.testing.expect(ds.fields[2].shared_sum);
+    try std.testing.expect(!ds.fields[4].shared_sum);
+    try std.testing.expect(ds.fields[6].shared_sum);
+    try ds.reserve(gpa, 2);
+    ds.append(); // group 0: stays empty/NULL
+    ds.append(); // group 1: receives merged partials
+
+    const gids = [_]u32{ sentinel, 1, 1 };
+    const seen = [_]u64{ 0, 2, 1 };
+    var p0: DecSum = .{};
+    p0.add(std.math.maxInt(i64), 2);
+    var p1: DecSum = .{};
+    p1.add(std.math.minInt(i64), 1);
+    const dec_parts_n = [_]DecSum{ .{}, p0, p1 };
+    var pw0: DecSum = .{};
+    pw0.add(@as(i192, nine37) * 2, 2);
+    var pw1: DecSum = .{};
+    pw1.add(-@as(i192, nine37), 1);
+    const dec_parts_w = [_]DecSum{ .{}, pw0, pw1 };
+
+    ds.addDecPartials(0, &dec_parts_n, &gids);
+    ds.addDecPartials(2, &dec_parts_n, &gids); // shared_sum: skipped
+    ds.addDecPartials(3, &dec_parts_n, &gids);
+    ds.addDecPartials(4, &dec_parts_w, &gids);
+    ds.addDecPartials(6, &dec_parts_w, &gids); // shared_sum: skipped
+    ds.addDecPartials(7, &dec_parts_w, &gids);
+
+    // Second pass via mergePartials across sum_d128/avg_d128/sum_d192/avg_d192/min_d/max_d.
+    const i128_vals = [_]i128{ 999, 10, -25 };
+    const i192_vals = [_]i192{ 999, nine37, -5 };
+    ds.mergePartials(0, i128, &i128_vals, &seen, &gids, 0);
+    ds.mergePartials(2, i128, &i128_vals, &seen, &gids, 0); // shared_sum: skipped
+    ds.mergePartials(3, i128, &i128_vals, &seen, &gids, 0);
+    ds.mergePartials(1, i128, &i128_vals, &seen, &gids, 0);
+    ds.mergePartials(5, i128, &i128_vals, &seen, &gids, 0);
+    ds.mergePartials(4, i192, &i192_vals, &seen, &gids, 0);
+    ds.mergePartials(6, i192, &i192_vals, &seen, &gids, 0); // shared_sum: skipped
+    ds.mergePartials(7, i192, &i192_vals, &seen, &gids, 0);
+
+    try std.testing.expectEqual(@as(?i128, null), try ds.read(0, 0).sum_d.result());
+    try std.testing.expectEqual(@as(u64, 0), ds.read(0, 3).avg_d.n);
+    const want_dn: i192 = @as(i192, std.math.maxInt(i64)) + std.math.minInt(i64) - 15;
+    try std.testing.expectEqual(want_dn, ds.read(1, 0).sum_d.get());
+    try std.testing.expectEqual(want_dn, ds.read(1, 2).sum_d.get());
+    try std.testing.expectEqual(@as(u64, 6), ds.read(1, 3).avg_d.n);
+    const want_dw: i192 = @as(i192, nine37) * 2 - 5;
+    try std.testing.expectEqual(want_dw, ds.read(1, 4).sum_d.get());
+    try std.testing.expectEqual(want_dw, ds.read(1, 6).sum_d.get());
+    try std.testing.expectEqual(@as(u64, 6), ds.read(1, 7).avg_d.n);
+    try std.testing.expectEqual(@as(?i128, -25), ds.read(1, 1).min_d);
+    try std.testing.expectEqual(@as(?i128, 10), ds.read(1, 5).max_d);
+
+    // Integer state: sum with offset, avg, signed min/max, unsigned u64 min/max, and shared_sum.
+    const si64: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .i64 } };
+    const ui64: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .INT64, .expr_type = .i64, .unsigned_64 = true } };
+    const int_calls = [_]AggCall{
+        .{ .func = .sum, .arg = si64, .where = null, .alias = "s_off", .result = .i64, .offset = 7 },
+        .{ .func = .sum, .arg = si64, .where = null, .alias = "s_sh", .result = .i64 },
+        .{ .func = .avg, .arg = si64, .where = null, .alias = "a", .result = .avg_f64 },
+        .{ .func = .min, .arg = si64, .where = null, .alias = "smin", .result = .i64 },
+        .{ .func = .max, .arg = si64, .where = null, .alias = "smax", .result = .i64 },
+        .{ .func = .min, .arg = ui64, .where = null, .alias = "umin", .result = .i64 },
+        .{ .func = .max, .arg = ui64, .where = null, .alias = "umax", .result = .i64 },
+    };
+    var is: State = .{};
+    is.configure(&int_calls);
+    defer is.words.deinit(gpa);
+    try std.testing.expect(!is.fields[0].shared_sum);
+    try std.testing.expect(is.fields[1].shared_sum);
+    try is.reserve(gpa, 2);
+    is.append();
+    is.append();
+
+    const svals = [_]i128{ 999, -10, 4 };
+    const uvals = [_]i128{ 999, 5, std.math.maxInt(u64) };
+    is.mergePartials(0, i128, &svals, &seen, &gids, 7);
+    is.mergePartials(1, i128, &svals, &seen, &gids, 0); // shared_sum: skipped
+    is.mergePartials(2, i128, &svals, &seen, &gids, 0);
+    is.mergePartials(3, i128, &svals, &seen, &gids, 0);
+    is.mergePartials(4, i128, &svals, &seen, &gids, 0);
+    is.mergePartials(5, i128, &uvals, &seen, &gids, 0);
+    is.mergePartials(6, i128, &uvals, &seen, &gids, 0);
+
+    try std.testing.expectEqual(@as(?i128, null), is.read(0, 0).sum_i);
+    try std.testing.expectEqual(@as(?i128, -6 + 7 * 3), is.read(1, 0).sum_i);
+    try std.testing.expectEqual(@as(?i128, -6), is.read(1, 1).sum_i);
+    try std.testing.expectEqual(@as(u64, 3), is.read(1, 2).avg.count);
+    try std.testing.expectEqual(@as(i128, -6), is.read(1, 2).avg.intSum());
+    try std.testing.expectEqual(@as(?i128, -10), is.read(1, 3).min_i);
+    try std.testing.expectEqual(@as(?i128, 4), is.read(1, 4).max_i);
+    try std.testing.expectEqual(@as(?i128, 5), is.read(1, 5).min_i);
+    try std.testing.expectEqual(@as(?i128, std.math.maxInt(u64)), is.read(1, 6).max_i);
+}
+
 test "compact variable insertion keeps retained capacity charged after allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator) !void {

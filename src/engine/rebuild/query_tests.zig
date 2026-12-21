@@ -5533,3 +5533,71 @@ test "rebuild query: foldByCode range drops optional map under a tight ledger an
     try testing.expect(saw_ok);
     try testing.expect(saw_fallback);
 }
+
+test "rebuild query: 17 mixed DECIMAL and integer aggregates fall back cleanly and match CLI" {
+    // 17 calls > agg_state.max_calls (16), so compact.stride == 0 and GroupTable uses the 48 B Accumulator union.
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const sql =
+        "SELECT dd.d_year, count(*) AS c0, count(s.ss_quantity) AS c1, sum(s.ss_quantity) AS c2, " ++
+        "avg(s.ss_quantity) AS c3, min(s.ss_quantity) AS c4, max(s.ss_quantity) AS c5, " ++
+        "sum(s.ss_net_paid) AS c6, avg(s.ss_net_paid) AS c7, min(s.ss_net_paid) AS c8, max(s.ss_net_paid) AS c9, " ++
+        "sum(s.ss_ext_sales_price) AS c10, avg(s.ss_ext_sales_price) AS c11, min(s.ss_ext_sales_price) AS c12, max(s.ss_ext_sales_price) AS c13, " ++
+        "sum(s.ss_net_profit) AS c14, min(s.ss_net_profit) AS c15, max(s.ss_net_profit) AS c16 " ++
+        "FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk " ++
+        "GROUP BY dd.d_year ORDER BY dd.d_year";
+    const want =
+        \\{"d_year":1999,"c0":1501,"c1":1501,"c2":75086,"c3":50.02398401065956,"c4":1,"c5":100,"c6":375198.65,"c7":249.965789,"c8":0.11,"c9":499.99,"c10":735663.84,"c11":500.451592,"c12":0.98,"c13":999.68,"c14":15451.55,"c15":-89.67,"c16":109.97}
+        \\{"d_year":2000,"c0":1511,"c1":1511,"c2":76519,"c3":50.64129715420251,"c4":1,"c5":100,"c6":374995.12,"c7":248.176784,"c8":0.22,"c9":498.84,"c10":740282.43,"c11":499.178982,"c12":0.36,"c13":999.37,"c14":14384.64,"c15":-89.96,"c16":109.42}
+        \\{"d_year":2001,"c0":1509,"c1":1509,"c2":76708,"c3":50.8336646785951,"c4":1,"c5":100,"c6":377361.11,"c7":250.073632,"c8":1.03,"c9":499.65,"c10":738647.79,"c11":498.749352,"c12":0.05,"c13":999.06,"c14":15449.17,"c15":-89.80,"c16":109.84}
+        \\{"d_year":2002,"c0":4,"c1":4,"c2":288,"c3":72,"c4":72,"c5":72,"c6":700.76,"c7":175.190000,"c8":16.19,"c9":372.19,"c10":1757.23,"c11":439.307500,"c12":30.82,"c13":803.14,"c14":-32.28,"c15":-74.07,"c16":57.93}
+        \\
+    ;
+    _ = try expectText(want, sql);
+}
+
+test "rebuild query: compact DECIMAL sums, avgs, extremes, overflow, and cancellation match CLI" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const nine37: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+    const f_k = [_]i64{ 1, 1, 2, 3, 1, 2, 2, 3 };
+    const f_d32 = [_]i32{ 0, 0, 100, 10, 0, -50, 25, 20 };
+    const f_d64 = [_]i64{ 0, 0, 10_000_000_000_000, 5, 0, -5_000_000_000_000, 2_500_000_000_000, 6 };
+    const f_dw = [_]i128{ 0, 0, nine37, nine37, 0, nine37, -nine37, nine37 };
+    const f_defs = [_]u32{ 0, 0, 1, 1, 0, 1, 1, 1 };
+    const d_k = [_]i64{ 1, 2, 3 };
+
+    const p_f = try std.fmt.allocPrint(a, "{s}/dec_f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/dec_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &f_k } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d32", .col = .{ .i32 = .{ .values = &f_d32, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT32, .nullable = true, .dec = .{ .precision = 7, .scale = 2 } },
+        .{ .name = "d64", .col = .{ .i64 = .{ .values = &f_d64, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true, .dec = .{ .precision = 15, .scale = 2 } },
+        .{ .name = "dw", .col = .{ .i128 = .{ .values = &f_dw, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = true, .dec = .{ .precision = 38, .scale = 2 } },
+    }, f_k.len, 4);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &d_k } }, .parquet_type = .INT64, .nullable = false },
+    }, d_k.len, d_k.len);
+
+    // Group 1 stays all NULL; group 2 verifies INT32/INT64/FLBA shared sum+avg and +9e37 + 9e37 - 9e37 cancellation.
+    const q_ok = try std.fmt.allocPrint(a, "SELECT f.k, sum(f.d32) AS s32, avg(f.d32) AS a32, sum(f.d64) AS s64, avg(f.d64) AS a64, " ++
+        "sum(f.dw) AS sw, avg(f.dw) AS aw, min(f.dw) AS mnw, max(f.dw) AS mxw " ++
+        "FROM '{s}' f JOIN '{s}' d ON f.k = d.k WHERE f.k < 3 GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
+    const want =
+        \\{"k":1,"s32":null,"a32":null,"s64":null,"a64":null,"sw":null,"aw":null,"mnw":null,"mxw":null}
+        \\{"k":2,"s32":0.75,"a32":0.250000,"s64":75000000000.00,"a64":25000000000.000000,"sw":900000000000000000000000000000000000.00,"aw":300000000000000000000000000000000000.00,"mnw":-900000000000000000000000000000000000.00,"mxw":900000000000000000000000000000000000.00}
+        \\
+    ;
+    _ = try expectText(want, q_ok);
+
+    // Group 3 (+9e37 + 9e37) must raise DecimalOverflow on every worker count.
+    const q_ovf = try std.fmt.allocPrint(a, "SELECT f.k, sum(f.dw) AS sw FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
+    var why: ?Decline = null;
+    for (fanouts) |fanout| {
+        try testing.expectError(error.DecimalOverflow, planTextWith(q_ovf, 64 << 20, null, &why, fanout));
+    }
+}

@@ -1,5 +1,5 @@
-//! Integer/count group records. The scalar union remains the interchange format and owns all non-integer states.
-//! Storage is indexed in aligned `u64` words so 128-bit updates compile to `add`/`adc` rather than byte shuffles.
+//! Fixed-width group records for integer, count, and exact DECIMAL states.
+//! Storage is indexed in aligned `u64` words so 128/192-bit updates compile to `add`/`adc` rather than byte shuffles.
 const std = @import("std");
 const agg = @import("agg.zig");
 const ast = @import("ast.zig");
@@ -8,7 +8,7 @@ const filter_eval = @import("../filter/eval.zig");
 const filter_selection = @import("../filter/selection.zig");
 
 pub const max_calls = 16;
-const Kind = enum { count, sum, avg, min, max };
+const Kind = enum { count, sum, avg, min, max, sum_d128, avg_d128, sum_d192, avg_d192, min_d, max_d };
 const Field = struct {
     kind: Kind,
     /// Offset in `u64` words within each group record.
@@ -16,6 +16,20 @@ const Field = struct {
     unsigned: bool = false,
     shared_sum: bool = false,
 };
+
+/// Hardware-backed INT32/INT64 DECIMAL columns satisfy |v| <= 2^63, so |sum| <= (2^63 - 1) * 2^63 < 2^127.
+fn narrowDec(arg: ast.Expr) bool {
+    return arg == .col_ref and (arg.col_ref.physical_type == .INT32 or arg.col_ref.physical_type == .INT64);
+}
+
+fn avgKindForSum(kind: Kind) ?Kind {
+    return switch (kind) {
+        .sum => .avg,
+        .sum_d128 => .avg_d128,
+        .sum_d192 => .avg_d192,
+        else => null,
+    };
+}
 
 pub const State = struct {
     fields: [max_calls]Field = undefined,
@@ -32,10 +46,20 @@ pub const State = struct {
         for (calls, 0..) |c, i| {
             const kind: Kind = switch (c.func) {
                 .count => .count,
-                .sum => if (c.result == .i64) .sum else return,
-                .avg => if (c.arg != null and c.arg.?.typeOf() == .i64) .avg else return,
-                .min => if (c.result == .i64) .min else return,
-                .max => if (c.result == .i64) .max else return,
+                .sum => if (c.result == .i64)
+                    .sum
+                else if (c.result == .dec and c.arg != null and c.offset == 0)
+                    (if (narrowDec(c.arg.?)) .sum_d128 else .sum_d192)
+                else
+                    return,
+                .avg => if (c.arg != null and c.arg.?.typeOf() == .i64)
+                    .avg
+                else if (c.arg != null and c.arg.?.typeOf() == .dec)
+                    (if (narrowDec(c.arg.?)) .avg_d128 else .avg_d192)
+                else
+                    return,
+                .min => if (c.result == .i64) .min else if (c.result == .dec) .min_d else return,
+                .max => if (c.result == .i64) .max else if (c.result == .dec) .max_d else return,
                 .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => return,
             };
             // COUNT may evaluate arbitrary expressions; its state is still only a counter.
@@ -43,15 +67,18 @@ pub const State = struct {
                 a == .col_ref and a.col_ref.unsigned_64
             else
                 false };
-            nullable = nullable or kind == .sum or kind == .min or kind == .max;
+            nullable = nullable or switch (kind) {
+                .sum, .min, .max, .sum_d128, .sum_d192, .min_d, .max_d => true,
+                .count, .avg, .avg_d128, .avg_d192 => false,
+            };
         }
         // Sharing must not delay the first argument evaluation past another call's possible error.
         // A preceding AVG, or the immediately following call, preserves that evaluation order.
         var off: u16 = if (nullable) 1 else 0;
         for (calls, 0..) |c, i| {
             const f = &self.fields[i];
-            if (f.kind == .sum and c.offset == 0) for (calls, 0..) |other, j| {
-                if (self.fields[j].kind == .avg and (j < i or j == i + 1) and sameInput(c, other)) {
+            if (c.offset == 0) if (avgKindForSum(f.kind)) |ak| for (calls, 0..) |other, j| {
+                if (self.fields[j].kind == ak and (j < i or j == i + 1) and sameInput(c, other)) {
                     f.shared_sum = true;
                     break;
                 }
@@ -60,13 +87,15 @@ pub const State = struct {
             f.off = off;
             off += switch (f.kind) {
                 .count, .min, .max => 1,
-                .sum => 2,
-                .avg => 3,
+                .sum, .sum_d128, .min_d, .max_d => 2,
+                .avg, .avg_d128, .sum_d192 => 3,
+                .avg_d192 => 4,
             };
         }
         for (calls, 0..) |c, i| if (self.fields[i].shared_sum) {
+            const ak = avgKindForSum(self.fields[i].kind).?;
             for (calls, 0..) |other, j| {
-                if (self.fields[j].kind == .avg and (j < i or j == i + 1) and sameInput(c, other)) {
+                if (self.fields[j].kind == ak and (j < i or j == i + 1) and sameInput(c, other)) {
                     self.fields[i].off = self.fields[j].off;
                     break;
                 }
@@ -104,6 +133,20 @@ pub const State = struct {
         const u: u128 = @bitCast(v);
         w[0] = @truncate(u);
         w[1] = @truncate(u >> 64);
+    }
+    inline fn readI192(w: [*]const u64) i192 {
+        const hi: i192 = @as(i64, @bitCast(w[2]));
+        const lo: i192 = (@as(u128, w[1]) << 64) | w[0];
+        return (hi << 128) | lo;
+    }
+    inline fn writeI192(w: [*]u64, v: i192) void {
+        const u: u192 = @bitCast(v);
+        w[0] = @truncate(u);
+        w[1] = @truncate(u >> 64);
+        w[2] = @truncate(u >> 128);
+    }
+    inline fn decFromI128(x: i128, n: u64) agg.DecSum {
+        return .{ .lo = @bitCast(x), .hi = if (x < 0) -1 else 0, .n = n };
     }
     inline fn extreme(word: u64, unsigned: bool) i128 {
         return if (unsigned) word else @as(i64, @bitCast(word));
@@ -164,7 +207,7 @@ pub const State = struct {
         switch (f.kind) {
             .count => unreachable,
             inline else => |kind| switch (values.?) {
-                inline .i32, .i64 => |c| foldTyped(
+                inline .i32, .i64, .i128 => |c| foldTyped(
                     kind,
                     @TypeOf(c.values[0]),
                     words,
@@ -243,20 +286,38 @@ pub const State = struct {
     ) void {
         const v: i128 = switch (T) {
             i32 => raw,
-            i64 => if (unsigned) @as(u64, @bitCast(raw)) else raw,
+            i64 => if ((kind == .sum or kind == .avg or kind == .min or kind == .max) and unsigned)
+                @as(u64, @bitCast(raw))
+            else
+                raw,
+            i128 => raw,
             else => unreachable,
         };
         const base = @as(usize, g) * stride;
         const w = words + base + off;
         switch (kind) {
             .count => unreachable,
-            .avg => {
+            .avg, .avg_d128 => {
                 writeI128(w, readI128(w) + v);
                 w[2] += 1;
+            },
+            .avg_d192 => {
+                writeI192(w, readI192(w) + v);
+                w[3] += 1;
             },
             .sum => {
                 const fl = &words[base];
                 writeI128(w, readI128(w) + v + offset);
+                if (fl.* & mask == 0) fl.* |= mask;
+            },
+            .sum_d128 => {
+                const fl = &words[base];
+                writeI128(w, readI128(w) + v);
+                if (fl.* & mask == 0) fl.* |= mask;
+            },
+            .sum_d192 => {
+                const fl = &words[base];
+                writeI192(w, readI192(w) + v);
                 if (fl.* & mask == 0) fl.* |= mask;
             },
             .min, .max => {
@@ -267,6 +328,122 @@ pub const State = struct {
                 w[0] = @truncate(@as(u128, @bitCast(x)));
                 if (!present) fl.* |= mask;
             },
+            .min_d, .max_d => {
+                const fl = &words[base];
+                const present = fl.* & mask != 0;
+                const old = readI128(w);
+                const x = if (!present) v else if (kind == .min_d) @min(old, v) else @max(old, v);
+                writeI128(w, x);
+                if (!present) fl.* |= mask;
+            },
+        }
+    }
+
+    pub fn addDecPartials(self: *const State, i: usize, partials: []const agg.DecSum, gid_of: []const u32) void {
+        const f = self.fields[i];
+        if (f.shared_sum) return;
+        const words = self.words.items.ptr;
+        const stride = self.stride;
+        const off: usize = f.off;
+        const mask = @as(u64, 1) << @intCast(i);
+        switch (f.kind) {
+            inline .sum_d128, .avg_d128, .sum_d192, .avg_d192 => |kind| {
+                for (partials, gid_of) |delta, gid| {
+                    if (delta.n == 0) continue;
+                    const base = @as(usize, gid) * stride;
+                    const w = words + base + off;
+                    switch (kind) {
+                        .sum_d128 => {
+                            writeI128(w, readI128(w) + @as(i128, @intCast(delta.get())));
+                            words[base] |= mask;
+                        },
+                        .avg_d128 => {
+                            writeI128(w, readI128(w) + @as(i128, @intCast(delta.get())));
+                            w[2] += delta.n;
+                        },
+                        .sum_d192 => {
+                            writeI192(w, readI192(w) + delta.get());
+                            words[base] |= mask;
+                        },
+                        .avg_d192 => {
+                            writeI192(w, readI192(w) + delta.get());
+                            w[3] += delta.n;
+                        },
+                        else => unreachable,
+                    }
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn mergePartials(
+        self: *const State,
+        i: usize,
+        comptime T: type,
+        vals: []const T,
+        seen: []const u64,
+        gid_of: []const u32,
+        offset: i64,
+    ) void {
+        const f = self.fields[i];
+        if (f.shared_sum) return;
+        const words = self.words.items.ptr;
+        const stride = self.stride;
+        const off: usize = f.off;
+        const mask = @as(u64, 1) << @intCast(i);
+        switch (f.kind) {
+            .count => unreachable,
+            inline else => |kind| {
+                for (vals, seen, gid_of) |val, n, gid| {
+                    if (n == 0) continue;
+                    const base = @as(usize, gid) * stride;
+                    const w = words + base + off;
+                    switch (kind) {
+                        .count => unreachable,
+                        .sum => if (T == i128) {
+                            writeI128(w, readI128(w) + val + @as(i128, offset) * n);
+                            words[base] |= mask;
+                        } else unreachable,
+                        .avg => if (T == i128) {
+                            writeI128(w, readI128(w) + val);
+                            w[2] += n;
+                        } else unreachable,
+                        .sum_d128 => {
+                            writeI128(w, readI128(w) + @as(i128, @intCast(val)));
+                            words[base] |= mask;
+                        },
+                        .avg_d128 => {
+                            writeI128(w, readI128(w) + @as(i128, @intCast(val)));
+                            w[2] += n;
+                        },
+                        .sum_d192 => {
+                            writeI192(w, readI192(w) + val);
+                            words[base] |= mask;
+                        },
+                        .avg_d192 => {
+                            writeI192(w, readI192(w) + val);
+                            w[3] += n;
+                        },
+                        .min, .max => if (T == i128) {
+                            const fl = &words[base];
+                            const present = fl.* & mask != 0;
+                            const old = extreme(w[0], f.unsigned);
+                            const x = if (!present) val else if (kind == .min) @min(old, val) else @max(old, val);
+                            w[0] = @truncate(@as(u128, @bitCast(x)));
+                            if (!present) fl.* |= mask;
+                        } else unreachable,
+                        .min_d, .max_d => if (T == i128) {
+                            const fl = &words[base];
+                            const present = fl.* & mask != 0;
+                            const old = readI128(w);
+                            const x = if (!present) val else if (kind == .min_d) @min(old, val) else @max(old, val);
+                            writeI128(w, x);
+                            if (!present) fl.* |= mask;
+                        } else unreachable,
+                    }
+                }
+            },
         }
     }
 
@@ -274,8 +451,9 @@ pub const State = struct {
         const f = self.fields[i];
         const base = g * self.stride;
         const w = self.words.items.ptr + base + f.off;
+        const count_w: usize = if (f.kind == .sum_d192) 3 else 2;
         const present = if (f.shared_sum)
-            w[2] != 0
+            w[count_w] != 0
         else
             self.words.items[base] & (@as(u64, 1) << @intCast(i)) != 0;
         return switch (f.kind) {
@@ -284,6 +462,20 @@ pub const State = struct {
             .avg => .{ .avg = agg.AvgState.fromInt(readI128(w), w[2]) },
             .min => .{ .min_i = if (present) extreme(w[0], f.unsigned) else null },
             .max => .{ .max_i = if (present) extreme(w[0], f.unsigned) else null },
+            .sum_d128 => .{ .sum_d = if (present) decFromI128(readI128(w), if (f.shared_sum) w[2] else 1) else .{} },
+            .avg_d128 => .{ .avg_d = decFromI128(readI128(w), w[2]) },
+            .sum_d192 => .{ .sum_d = if (present) .{
+                .lo = (@as(u128, w[1]) << 64) | w[0],
+                .hi = @bitCast(w[2]),
+                .n = if (f.shared_sum) w[3] else 1,
+            } else .{} },
+            .avg_d192 => .{ .avg_d = .{
+                .lo = (@as(u128, w[1]) << 64) | w[0],
+                .hi = @bitCast(w[2]),
+                .n = w[3],
+            } },
+            .min_d => .{ .min_d = if (present) readI128(w) else null },
+            .max_d => .{ .max_d = if (present) readI128(w) else null },
         };
     }
 
@@ -301,7 +493,7 @@ pub const State = struct {
         return switch (f.kind) {
             .sum => readI128(w),
             .min, .max => extreme(w[0], f.unsigned),
-            .count, .avg => unreachable,
+            .count, .avg, .sum_d128, .avg_d128, .sum_d192, .avg_d192, .min_d, .max_d => unreachable,
         };
     }
 
@@ -309,27 +501,41 @@ pub const State = struct {
         const f = self.fields[i];
         const base = g * self.stride;
         const w = self.words.items.ptr + base + f.off;
-        const value: ?i128 = switch (f.kind) {
-            .sum => a.sum_i,
-            .min => a.min_i,
-            .max => a.max_i,
-            else => null,
+        const present: ?bool = switch (f.kind) {
+            .sum => a.sum_i != null,
+            .min => a.min_i != null,
+            .max => a.max_i != null,
+            .sum_d128, .sum_d192 => a.sum_d.n != 0,
+            .min_d => a.min_d != null,
+            .max_d => a.max_d != null,
+            .count, .avg, .avg_d128, .avg_d192 => null,
         };
-        if (f.kind == .sum or f.kind == .min or f.kind == .max) {
-            if (!f.shared_sum) {
-                const bit = @as(u64, 1) << @intCast(i);
-                const flags = &self.words.items[base];
-                flags.* = if (value != null) flags.* | bit else flags.* & ~bit;
-            }
-        }
+        if (present) |p| if (!f.shared_sum) {
+            const bit = @as(u64, 1) << @intCast(i);
+            const flags = &self.words.items[base];
+            flags.* = if (p) flags.* | bit else flags.* & ~bit;
+        };
         switch (f.kind) {
             .count => w[0] = a.count,
-            .sum => writeI128(w, value orelse 0),
+            .sum => writeI128(w, a.sum_i orelse 0),
             .avg => {
                 writeI128(w, a.avg.intSum());
                 w[2] = a.avg.count;
             },
-            .min, .max => w[0] = @truncate(@as(u128, @bitCast(value orelse 0))),
+            .min => w[0] = @truncate(@as(u128, @bitCast(a.min_i orelse 0))),
+            .max => w[0] = @truncate(@as(u128, @bitCast(a.max_i orelse 0))),
+            .sum_d128 => writeI128(w, if (a.sum_d.n != 0) @intCast(a.sum_d.get()) else 0),
+            .avg_d128 => {
+                writeI128(w, @intCast(a.avg_d.get()));
+                w[2] = a.avg_d.n;
+            },
+            .sum_d192 => writeI192(w, if (a.sum_d.n != 0) a.sum_d.get() else 0),
+            .avg_d192 => {
+                writeI192(w, a.avg_d.get());
+                w[3] = a.avg_d.n;
+            },
+            .min_d => writeI128(w, a.min_d orelse 0),
+            .max_d => writeI128(w, a.max_d orelse 0),
         }
     }
 };

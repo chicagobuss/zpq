@@ -1229,7 +1229,6 @@ pub fn foldExactBatch(
     lookup: []const ?usize,
     outer: *const Sel,
 ) !bool {
-    if (table.compact.stride != 0) return false;
     var computed = false;
     for (calls) |call| {
         if (call.where != null or call.offset != 0 or call.func == .count_distinct) return false;
@@ -1259,6 +1258,10 @@ pub fn foldExactBatch(
                     try acc.fold(comp, v, outer);
                     try acc.finish(ra, &present, comp, outer);
                     partials[r] = acc.delta;
+                }
+                if (table.compact.stride != 0) {
+                    table.compact.addDecPartials(ai, partials[r].?, gid_of);
+                    continue;
                 }
                 for (partials[r].?, gid_of) |delta, gid| {
                     if (delta.n == 0) continue;
@@ -2434,6 +2437,10 @@ fn foldGroupedValue(
     if (!is_numeric_sum_like) {
         const gids = try ra.alloc(u32, comp.len);
         for (gids, comp) |*g, cp| g.* = gid_of[cp];
+        if (table) |t| if (t.compact.stride != 0) {
+            t.compact.foldRows(ai, vals_col, sel, gids, null, call.offset);
+            return;
+        };
         try agg.updateOneGroupedValuesWithContext(ra, gpa, accs, gids, ai, agg_len, call, vals_col, sel, unsigned_64, fold_ctx);
         return;
     }
@@ -2513,10 +2520,13 @@ fn foldGroupedNumeric(
                     .count, .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
                 }
             }
+            if (table) |t| if (t.compact.stride != 0) {
+                t.compact.mergePartials(ai, i128, part, seen, gid_of, call.offset);
+                return;
+            };
             for (0..space) |cp| {
                 if (seen[cp] == 0) continue;
-                var local: Accumulator = undefined;
-                const st = statePtr(table, accs, gid_of[cp], ai, agg_len, &local);
+                const st = &accs[gid_of[cp] * agg_len + ai];
                 switch (st.*) {
                     .sum_i => |*s| s.* = (s.* orelse 0) + part[cp] + @as(i128, call.offset) * seen[cp],
                     .avg => |*a| a.addIntSum(part[cp], seen[cp]),
@@ -2528,7 +2538,6 @@ fn foldGroupedNumeric(
                     .max_d => |*m| agg.foldExtremeI(false, m, part[cp]),
                     else => return error.UnsupportedAggType,
                 }
-                if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], ai, agg_len, st.*);
             }
         },
         // Exact DECIMAL: per-composite wide sums (as `agg.DecSum`), or extremes.
@@ -2555,10 +2564,16 @@ fn foldGroupedNumeric(
                     .count, .count_distinct, .var_samp, .var_pop, .stddev_samp, .stddev_pop, .approx_count_distinct, .quantile_cont, .string_agg, .arg_max, .arg_min => unreachable,
                 }
             }
+            if (table) |t| if (t.compact.stride != 0) {
+                if (call.func == .sum or call.func == .avg)
+                    t.compact.mergePartials(ai, i192, sums, seen, gid_of, 0)
+                else
+                    t.compact.mergePartials(ai, i128, ext, seen, gid_of, 0);
+                return;
+            };
             for (0..space) |cp| {
                 if (seen[cp] == 0) continue;
-                var local: Accumulator = undefined;
-                const st = statePtr(table, accs, gid_of[cp], ai, agg_len, &local);
+                const st = &accs[gid_of[cp] * agg_len + ai];
                 switch (st.*) {
                     .sum_d => |*d| d.add(sums[cp], seen[cp]),
                     .avg_d => |*d| d.add(sums[cp], seen[cp]),
@@ -2566,7 +2581,6 @@ fn foldGroupedNumeric(
                     .max_d => |*m| agg.foldExtremeI(false, m, ext[cp]),
                     else => return error.UnsupportedAggType,
                 }
-                if (table) |t| if (t.compact.stride != 0) t.writeAcc(gid_of[cp], ai, agg_len, st.*);
             }
         },
         else => unreachable,

@@ -865,7 +865,7 @@ fn exactTileTarget(in: AggRowGroup, target: AggTarget) bool {
             if (!exact_tiles.admits(g.calls, g.keys)) return false;
             if (g.records != null or g.dense != null) return false;
             if (g.part != null and (g.local == null or g.local.?.abandoned)) return false;
-            if (g.table.discovery != null or g.table.sketch != null or g.table.compact.stride != 0) return false;
+            if (g.table.discovery != null or g.table.sketch != null) return false;
             return !g.table.countOnly();
         },
     }

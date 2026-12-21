@@ -1757,7 +1757,7 @@ const Run = struct {
         var n: usize = 0;
         while (n < want) : (n += 1) reserved += r.ledger.drawExact(largest) orelse break;
         if (n == 0) return error.ExceededMemoryBudget;
-        if (n > 1) r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, n));
+        r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, n));
         const owners = try a.alloc(Op, if (n > 1) steps.len else 0);
         var owned: usize = 0;
         defer for (owners[0..owned]) |*op| switch (op.*) {

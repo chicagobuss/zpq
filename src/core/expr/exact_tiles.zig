@@ -906,8 +906,10 @@ pub const ExactTiles = struct {
         if (self.space == 0) return;
         var scratch: std.ArrayList(u8) = .empty;
         const rows = try ra.alloc(usize, self.keys.len);
+        var group_buf: [16]agg.Accumulator = undefined;
         for (0..self.space) |cp| {
             if (self.first_row[cp] == no_row) continue;
+            var group_gid: ?usize = null;
             const accs: []agg.Accumulator = if (groups) |t| blk: {
                 var rem: usize = cp;
                 var i: usize = self.keys.len;
@@ -918,7 +920,8 @@ pub const ExactTiles = struct {
                 }
                 try agg_coded.serializeKeyAt(&scratch, ra, self.kd_cols, rows);
                 const g = try t.getOrInsert(scratch.items, self.calls, pos_base + self.first_row[cp]);
-                break :blk t.accumulators.items[g * self.calls.len ..][0..self.calls.len];
+                group_gid = g;
+                break :blk t.readGroup(g, self.calls.len, &group_buf);
             } else scalar;
             for (self.calls, accs, self.root_slot) |call, *acc, slot| {
                 if (slot) |ri| {
@@ -933,6 +936,7 @@ pub const ExactTiles = struct {
                     else => return error.UnsupportedAggType,
                 };
             }
+            if (groups) |t| if (t.compact.stride != 0) t.writeGroup(group_gid.?, accs);
         }
     }
 };
@@ -1339,6 +1343,32 @@ test "tiles fold the established exact sums, proven or forced wide, across nulls
         var total: u64 = 0;
         for (0..table.groupCount()) |g| total += table.accumulators.items[g * calls.len + 6].count;
         try testing.expectEqual(@as(u64, sel.count()), total);
+
+        var compact = agg.GroupTable.init(a, 1 << 20);
+        compact.compact.configure(&calls);
+        try testing.expect(compact.compact.stride != 0);
+        try x.finish(a, &compact, &.{}, 1000);
+        try testing.expectEqual(table.groupCount(), compact.groupCount());
+        var ctotal: u64 = 0;
+        for (0..compact.groupCount()) |g| {
+            ctotal += compact.readAcc(g, 6, calls.len).count;
+            for (0..6) |ai| {
+                const want_acc = table.accumulators.items[g * calls.len + ai];
+                const got_acc = compact.readAcc(g, ai, calls.len);
+                switch (want_acc) {
+                    .sum_d => |w| {
+                        try testing.expectEqual(w.get(), got_acc.sum_d.get());
+                        try testing.expectEqual(w.n != 0, got_acc.sum_d.n != 0);
+                    },
+                    .avg_d => |w| {
+                        try testing.expectEqual(w.get(), got_acc.avg_d.get());
+                        try testing.expectEqual(w.n, got_acc.avg_d.n);
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+        try testing.expectEqual(@as(u64, sel.count()), ctotal);
     };
 }
 

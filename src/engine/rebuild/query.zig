@@ -1608,6 +1608,10 @@ const Run = struct {
         for (f.charges) |*charge| charge.releaseSlack();
         var scratch = std.heap.ArenaAllocator.init(charged);
         defer scratch.deinit();
+        const o = p.result_order;
+        const typed_stage = as_rows and p.mode == .aggregate and q.keys != null and
+            !o.post and o.having == null and o.keys.len == 0 and o.limit == null and
+            o.offset == 0 and o.hidden.len == 0 and o.repeat == null;
         var answer = if (p.mode == .rows)
             try row_out.finish(r.gpa, a, scratch.allocator(), r.ledger, f.rows, &q, p.row, r.stats.pairs)
         else if (q.keys == null) scalar: {
@@ -1615,21 +1619,37 @@ const Run = struct {
             break :scalar try folded_answer.ofAccumulators(r.gpa, a, r.ledger, f.states, &q, r.stats.pairs);
         } else grouped: {
             r.stats.fold_peak = r.ledger.peak.load(.monotonic);
-            break :grouped try folded_answer.ofTables(
-                r.gpa,
-                a,
-                scratch.allocator(),
-                charged,
-                r.ledger,
-                f.tables,
-                &q,
-                p.row,
-                f.tables.len,
-                r.stats.pairs,
-                .{},
-            );
+            break :grouped if (typed_stage)
+                try folded_answer.ofTablesTyped(
+                    r.gpa,
+                    a,
+                    scratch.allocator(),
+                    charged,
+                    r.ledger,
+                    f.tables,
+                    &q,
+                    p.row,
+                    f.tables.len,
+                    r.stats.pairs,
+                    .{},
+                )
+            else
+                try folded_answer.ofTables(
+                    r.gpa,
+                    a,
+                    scratch.allocator(),
+                    charged,
+                    r.ledger,
+                    f.tables,
+                    &q,
+                    p.row,
+                    f.tables.len,
+                    r.stats.pairs,
+                    .{},
+                );
         };
         errdefer answer.deinit(r.gpa, r.ledger);
+        if (typed_stage) return answer;
         // From here on as `engine/aggregate.zig` finishes a folded answer: hidden terms, computed columns, HAVING,
         // ORDER BY and LIMIT are the shipping result program's.
         const res = &answer.result;
@@ -2366,7 +2386,26 @@ const Folded = struct {
     fn deinit(f: *Folded, gpa: std.mem.Allocator) void {
         owned_merge.freeOwnedAccumulatorStrings(gpa, f.states);
         f.winners.settle(0);
-        for (f.tables) |*t| t.deinit();
+        if (f.tables.len > 1) {
+            const Task = struct {
+                tables: []agg.GroupTable,
+                cursor: *std.atomic.Value(usize),
+                fn run(t: *@This()) void {
+                    while (true) {
+                        const i = t.cursor.fetchAdd(1, .monotonic);
+                        if (i >= t.tables.len) return;
+                        t.tables[i].deinit();
+                    }
+                }
+            };
+            var cursor: std.atomic.Value(usize) = .init(0);
+            var storage: [64]Task = undefined;
+            const tasks = storage[0..@min(storage.len, f.tables.len)];
+            for (tasks) |*t| t.* = .{ .tables = f.tables, .cursor = &cursor };
+            if (!spawn.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.run)) Task.run(&tasks[0]);
+        } else {
+            for (f.tables) |*t| t.deinit();
+        }
         for (f.rows) |*c| c.deinit(gpa, f.winners.ledger.?);
     }
 };

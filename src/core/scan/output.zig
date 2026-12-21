@@ -228,6 +228,7 @@ pub const AggOutput = struct {
     /// the same at every `-j`. The dropped rows are freed here.
     pub fn applyResultOrder(self: *AggOutput, gpa: std.mem.Allocator, order: expr_ast.ResultOrder) error{OutOfMemory}!void {
         const rows = self.group_rows orelse return;
+        if (order.keys.len == 0 and order.limit == null and order.offset == 0) return;
         if (order.limit) |n| if (n > 0 and order.offset +| n < rows.len / 2) return self.keepFirst(gpa, order, @intCast(order.offset +| n));
         const sorted = try gpa.alloc([]const AggValue, rows.len);
         defer gpa.free(sorted);
@@ -401,6 +402,19 @@ test "applyResultOrder: a short cut keeps the rows and order a full sort would" 
         try testing.expectEqual(want.len, got.len);
         for (want, got) |w, g| try testing.expectEqual(w[0].i, g[0].i);
     };
+}
+
+test "applyResultOrder: empty order returns without allocating" {
+    const gpa = testing.allocator;
+    var out = try testOrderRows(gpa);
+    defer out.deinit(gpa);
+    const before_ptr = out.group_rows.?.ptr;
+    const before_len = out.group_rows.?.len;
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try out.applyResultOrder(failing.allocator(), .{});
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(before_ptr, out.group_rows.?.ptr);
+    try testing.expectEqual(before_len, out.group_rows.?.len);
 }
 
 test "applyResultOrder: a short cut that fails to allocate leaves the rows whole and leaks nothing" {

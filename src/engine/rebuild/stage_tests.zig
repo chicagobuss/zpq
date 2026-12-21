@@ -891,3 +891,344 @@ test "rebuild query: stage footerRows uses kept count for join probe order" {
     const stats = try expectQueryText(want, sql, 2);
     try testing.expectEqual(@as(usize, 0), stats.count_passes);
 }
+
+test "rebuild query: plain grouped stage uses TypedAnswer across all types, NULLs, avg, and empty stages" {
+    const consumer = @import("../../core/consumer.zig");
+    const engine_write = @import("../write.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const local_fs = @import("../../local_fs.zig");
+    const scan = @import("../../core/scan.zig");
+
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const dec_path = try std.fmt.allocPrint(testing.allocator, "{s}/dec_wide.parquet", .{tmp.path});
+    defer testing.allocator.free(dec_path);
+    const null_path = try std.fmt.allocPrint(testing.allocator, "{s}/all_null.parquet", .{tmp.path});
+    defer testing.allocator.free(null_path);
+    var write_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer write_arena.deinit();
+    const wa = write_arena.allocator();
+    {
+        const fd = try engine_write.createFile(dec_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        const big: i128 = 5_000_000_000_000_000_025; // 5e16.25; 3x > maxInt(i64)
+        var ks = [_]i128{ big, big, big };
+        var vs = [_]i128{ big, big, big };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "dk", .col = .{ .i128 = .{ .values = &ks, .max_def = 0 } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = false, .dec = .{ .precision = 21, .scale = 2 } },
+            .{ .name = "dv", .col = .{ .i128 = .{ .values = &vs, .max_def = 0 } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = false, .dec = .{ .precision = 21, .scale = 2 } },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, ks.len, .SNAPPY, .{}, .{});
+    }
+    {
+        const fd = try engine_write.createFile(null_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        var ks = [_]i32{ 0, 0 };
+        var vs = [_]i64{ 0, 0 };
+        var dl = [_]u32{ 0, 0 };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = &ks, .def_levels = &dl, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT32, .nullable = true },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = &vs, .def_levels = &dl, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, ks.len, .SNAPPY, .{}, .{});
+    }
+
+    const sql = try std.fmt.allocPrint(
+        testing.allocator,
+        "WITH t AS (" ++
+            "SELECT a.k, a.i1, a.u1, a.u8, a.b, a.f, a.d, a.de, a.d38, a.dt, a.ts, a.tx, a.id_, a.bl, " ++
+            "avg(a.i1) AS avg_i, avg(a.de) AS avg_d, min(a.tx) AS min_tx, max(a.bl) AS max_bl, count(*) AS n " ++
+            "FROM '" ++ td ++ "/types_many.parquet' a JOIN '" ++ td ++ "/types_once.parquet' o ON a.k = o.k " ++
+            "WHERE a.id < 4 GROUP BY a.k, a.i1, a.u1, a.u8, a.b, a.f, a.d, a.de, a.d38, a.dt, a.ts, a.tx, a.id_, a.bl" ++
+            "), u AS (" ++
+            "SELECT b.u8, b.u32, count(*) AS n FROM '" ++ su ++ "' a JOIN '" ++ su ++ "' b ON a.id = b.id " ++
+            "GROUP BY b.u8, b.u32" ++
+            "), uo AS (" ++
+            "SELECT d.u8, d.u16, d.u32, d.u64, count(*) AS n FROM '" ++ uo ++ "' f JOIN '" ++ uo ++ "' d ON f.i = d.i " ++
+            "WHERE d.u32 > 4294967290 GROUP BY d.u8, d.u16, d.u32, d.u64" ++
+            "), dw AS (" ++
+            "SELECT dk, sum(dv) AS s, avg(dv) AS a, count(*) AS n FROM '{s}' GROUP BY dk" ++
+            "), an AS (" ++
+            "SELECT k, sum(v) AS sv, min(v) AS mv, count(*) AS n FROM '{s}' GROUP BY k" ++
+            "), em AS (" ++
+            "SELECT a.k, sum(a.i1) AS s FROM '" ++ td ++ "/types_many.parquet' a WHERE a.id < 0 GROUP BY a.k" ++
+            ") SELECT u.u32 FROM u JOIN uo ON u.u32 = uo.u32",
+        .{ dec_path, null_path },
+    );
+    defer testing.allocator.free(sql);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var files: sources.Sources = .{ .arena = a };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var decline: ?bind.Decline = null;
+    var parsed = try bind.parseSelect(a, sql, &decline, &counts);
+    defer parsed.deinit();
+    var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
+    const scope = try hub.pushWith(parsed.root.u.select.with, null);
+    const names = [_][]const u8{ "t", "u", "uo", "dw", "an", "em" };
+    var ids: [names.len]plan.StageId = undefined;
+    for (names, &ids) |nm, *id| id.* = try resolveStage(&hub, scope, nm);
+
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var cache = try stage.Cache.init(testing.allocator, &ledger, &files, .{ .threads = 2 }, hub.stages.items.len);
+    defer {
+        cache.deinit();
+        std.debug.assert(ledger.used.load(.monotonic) == 0);
+    }
+
+    var mats: [names.len]*stage.Materialized = undefined;
+    for (ids, &mats) |id, *out| {
+        var plan_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer plan_arena.deinit();
+        var ans = try query.execBoundPlan(testing.allocator, &ledger, plan_arena.allocator(), hub.stages.items[@backingInt(id)], &files, &cache, &decline, .{ .threads = 2 }, true);
+        defer ans.deinit(testing.allocator, &ledger);
+        try testing.expect(ans.result.output.typed != null);
+        try testing.expect(ans.result.output.group_rows == null);
+        const mat = try stage.materializeAnswer(testing.allocator, &ledger, &ans, &decline);
+        try testing.expect(ans.result.output.typed == null);
+        try testing.expectEqual(@as(usize, 0), ans.charge);
+        cache.entries[@backingInt(id)] = mat;
+        out.* = mat;
+    }
+
+    // t: find rows by k since unordered plain grouped stage emits in first-seen order.
+    const mt = mats[0];
+    try testing.expectEqual(@as(usize, 4), mt.rows);
+    const t_col_tags = [_]@typeInfo(filter_eval.Batch.Column).@"union".tag_type.?{
+        .i64, .i32, .i64, .i64, .boolean, .f32, .f64, .i128, .i128, .i32, .i64, .string, .string, .string, .f64, .i128, .string, .string, .i64,
+    };
+    for (t_col_tags, mt.batch.cols) |tag, col| try testing.expectEqual(tag, std.meta.activeTag(col));
+    var t_seen: u8 = 0;
+    for (0..mt.rows) |r| {
+        const kv = mt.batch.cols[0].i64.values[r];
+        t_seen |= @as(u8, 1) << @intCast(kv);
+        switch (kv) {
+            0 => {
+                try expectOptI32(null, mt.batch.cols[1], r);
+                try expectOptI64(null, mt.batch.cols[2], r);
+                try expectOptU64(null, mt.batch.cols[3], r);
+                try expectOptBool(null, mt.batch.cols[4], r);
+                try testing.expect(!cellPresent(mt.batch.cols[5], r));
+                try testing.expect(!cellPresent(mt.batch.cols[6], r));
+                try expectOptI128(null, mt.batch.cols[7], r);
+                try expectOptI128(null, mt.batch.cols[8], r);
+                try expectOptI32(null, mt.batch.cols[9], r);
+                try expectOptI64(null, mt.batch.cols[10], r);
+                try expectOptStr(null, mt.batch.cols[11], r);
+                try expectOptStr(null, mt.batch.cols[12], r);
+                try expectOptStr(null, mt.batch.cols[13], r);
+                try testing.expect(!cellPresent(mt.batch.cols[14], r));
+                try expectOptI128(null, mt.batch.cols[15], r);
+                try expectOptStr(null, mt.batch.cols[16], r);
+                try expectOptStr(null, mt.batch.cols[17], r);
+                try expectOptI64(1, mt.batch.cols[18], r);
+            },
+            1 => {
+                try expectOptI32(-29, mt.batch.cols[1], r);
+                try expectOptI64(191, mt.batch.cols[2], r);
+                try expectOptU64(18446744073709551614, mt.batch.cols[3], r);
+                try expectOptBool(true, mt.batch.cols[4], r);
+                try testing.expect(std.math.isNan(mt.batch.cols[5].f32.values[r]));
+                try testing.expect(std.math.isNan(mt.batch.cols[6].f64.values[r]));
+                try expectOptI128(-275, mt.batch.cols[7], r);
+                try expectOptI128(-60000, mt.batch.cols[8], r);
+                try expectOptI32(-11, mt.batch.cols[9], r);
+                try expectOptI64(-29000000, mt.batch.cols[10], r);
+                try expectOptStr("é1", mt.batch.cols[11], r);
+                try expectOptStr(&[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, mt.batch.cols[12], r);
+                try expectOptStr(&.{ 0xff, 0x00, '1' }, mt.batch.cols[13], r);
+                try testing.expectEqual(@as(f64, -29.0), mt.batch.cols[14].f64.values[r]);
+                try expectOptI128(-2750000, mt.batch.cols[15], r);
+                try expectOptStr("é1", mt.batch.cols[16], r);
+                try expectOptStr(&.{ 0xff, 0x00, '1' }, mt.batch.cols[17], r);
+            },
+            2 => {
+                try expectOptI32(-28, mt.batch.cols[1], r);
+                try expectOptI64(192, mt.batch.cols[2], r);
+                try expectOptU64(18446744073709551613, mt.batch.cols[3], r);
+                try expectOptBool(false, mt.batch.cols[4], r);
+                try testing.expect(std.math.isNegativeInf(mt.batch.cols[5].f32.values[r]));
+                try testing.expect(std.math.isPositiveInf(mt.batch.cols[6].f64.values[r]));
+                try expectOptI128(-250, mt.batch.cols[7], r);
+                try expectOptI128(-50000, mt.batch.cols[8], r);
+                try expectOptI32(-10, mt.batch.cols[9], r);
+                try expectOptI64(-28000000, mt.batch.cols[10], r);
+                try expectOptStr("éé2", mt.batch.cols[11], r);
+                try expectOptStr(&.{ 0xff, 0x00, '2' }, mt.batch.cols[13], r);
+                try testing.expectEqual(@as(f64, -28.0), mt.batch.cols[14].f64.values[r]);
+                try expectOptI128(-2500000, mt.batch.cols[15], r);
+                try expectOptStr("éé2", mt.batch.cols[16], r);
+                try expectOptStr(&.{ 0xff, 0x00, '2' }, mt.batch.cols[17], r);
+            },
+            3 => try expectOptI32(null, mt.batch.cols[1], r),
+            else => unreachable,
+        }
+    }
+    try testing.expectEqual(@as(u8, 0b1111), t_seen);
+
+    // u: UINT_8 and UINT_32 stay zero-extended in .i64 (never narrowed to signed i32).
+    const mu = mats[1];
+    try testing.expectEqual(@as(usize, 8), mu.rows);
+    try testing.expect(mu.batch.cols[0] == .i64 and mu.batch.cols[1] == .i64);
+    var saw_high_u32 = false;
+    for (0..mu.rows) |r| {
+        if (cellPresent(mu.batch.cols[1], r) and mu.batch.cols[1].i64.values[r] == 4294967295) saw_high_u32 = true;
+    }
+    try testing.expect(saw_high_u32);
+
+    // uo: UINT_8, UINT_16, UINT_32, UINT_64 stay in .i64 with max u64 intact.
+    const muo = mats[2];
+    try testing.expectEqual(@as(usize, 5), muo.rows);
+    for (0..4) |ci| try testing.expect(muo.batch.cols[ci] == .i64);
+    var saw_max_u64 = false;
+    for (0..muo.rows) |r| {
+        if (cellPresent(muo.batch.cols[3], r) and @as(u64, @bitCast(muo.batch.cols[3].i64.values[r])) == std.math.maxInt(u64))
+            saw_max_u64 = true;
+    }
+    try testing.expect(saw_max_u64);
+
+    // dw: DECIMAL(21,2) needing >64 bits (key + sum + avg DECIMAL(25,6)).
+    const mdw = mats[3];
+    const big: i128 = 5_000_000_000_000_000_025;
+    try testing.expectEqual(@as(usize, 1), mdw.rows);
+    try testing.expect(mdw.batch.cols[0] == .i128 and mdw.batch.cols[1] == .i128 and mdw.batch.cols[2] == .i128);
+    try expectOptI128(big, mdw.batch.cols[0], 0);
+    try expectOptI128(big * 3, mdw.batch.cols[1], 0);
+    try expectOptI128(big * 10000, mdw.batch.cols[2], 0);
+    try expectOptI64(3, mdw.batch.cols[3], 0);
+
+    // an: all-NULL key and all-NULL aggregate inputs.
+    const man = mats[4];
+    try testing.expectEqual(@as(usize, 1), man.rows);
+    try expectOptI32(null, man.batch.cols[0], 0);
+    try expectOptI64(null, man.batch.cols[1], 0);
+    try expectOptI64(null, man.batch.cols[2], 0);
+    try expectOptI64(2, man.batch.cols[3], 0);
+
+    // em: empty plain grouped stage.
+    const mem = mats[5];
+    try testing.expectEqual(@as(usize, 0), mem.rows);
+    try testing.expectEqual(@as(usize, 0), mem.batch.num_rows);
+    try testing.expectEqual(@as(usize, 2), mem.batch.cols.len);
+    try testing.expect(mem.batch.cols[0] == .i64 and mem.batch.cols[1] == .i64);
+    _ = scan.AggValue;
+}
+
+test "rebuild query: typed stage error parity (DecimalOverflow), peak below AggValue slab, and narrowing refusal" {
+    const consumer = @import("../../core/consumer.zig");
+    const engine_write = @import("../write.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const local_fs = @import("../../local_fs.zig");
+    const scan = @import("../../core/scan.zig");
+
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var write_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer write_arena.deinit();
+    const wa = write_arena.allocator();
+
+    // 1. DecimalOverflow on plain grouped TypedAnswer stage.
+    const ovf_path = try std.fmt.allocPrint(testing.allocator, "{s}/dec_ovf.parquet", .{tmp.path});
+    defer testing.allocator.free(ovf_path);
+    {
+        const fd = try engine_write.createFile(ovf_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        const huge: i128 = 60_000_000_000_000_000_000_000_000_000_000_000_000;
+        var ks = [_]i32{ 1, 1 };
+        var vs = [_]i128{ huge, huge };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = &ks, .max_def = 0 } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "v", .col = .{ .i128 = .{ .values = &vs, .max_def = 0 } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = false, .dec = .{ .precision = 38, .scale = 2 } },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, ks.len, .SNAPPY, .{}, .{});
+    }
+    {
+        const ovf_sql = try std.fmt.allocPrint(testing.allocator, "WITH c AS (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k) SELECT c.k FROM c", .{ovf_path});
+        defer testing.allocator.free(ovf_sql);
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var decline: ?bind.Decline = null;
+        try testing.expectError(error.DecimalOverflow, query.runPlanWith(testing.allocator, &ledger, ovf_sql, &decline, .{ .threads = 2 }));
+        try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    }
+
+    // 2. 4,000-group stage: peak strictly below AggValue slab alone, plus narrowing refusal leaves ledger at 0.
+    const many_path = try std.fmt.allocPrint(testing.allocator, "{s}/many_typed.parquet", .{tmp.path});
+    defer testing.allocator.free(many_path);
+    const n_groups: usize = 4_000;
+    {
+        const ks = try wa.alloc(i32, n_groups);
+        const ss = try wa.alloc([]const u8, n_groups);
+        const vs = try wa.alloc(i64, n_groups);
+        const ds = try wa.alloc(i128, n_groups);
+        for (0..n_groups) |i| {
+            ks[i] = @intCast(i);
+            ss[i] = try std.fmt.allocPrint(wa, "g{d:0>5}", .{i});
+            vs[i] = @intCast(i * 7);
+            ds[i] = @intCast(i * 100);
+        }
+        const fd = try engine_write.createFile(many_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = ks, .max_def = 0 } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "s", .col = .{ .string = .{ .values = ss, .max_def = 0 } }, .parquet_type = .BYTE_ARRAY, .nullable = false, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = vs, .max_def = 0 } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "d", .col = .{ .i128 = .{ .values = ds, .max_def = 0 } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = false, .dec = .{ .precision = 38, .scale = 2 } },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, n_groups, .SNAPPY, .{}, .{});
+    }
+    const many_sql = try std.fmt.allocPrint(testing.allocator, "WITH c AS (SELECT k, s, sum(v) AS sv, sum(d) AS sd FROM '{s}' GROUP BY k, s) SELECT c.k FROM c", .{many_path});
+    defer testing.allocator.free(many_sql);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var files: sources.Sources = .{ .arena = a };
+    defer files.deinit();
+    var counts: bind.Counts = .{};
+    var decline: ?bind.Decline = null;
+    var parsed = try bind.parseSelect(a, many_sql, &decline, &counts);
+    defer parsed.deinit();
+    var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
+    const scope = try hub.pushWith(parsed.root.u.select.with, null);
+    const id_c = try resolveStage(&hub, scope, "c");
+
+    // Peak check: strictly below just the 4,000 * 4 AggValue slab (1,792,000 bytes).
+    {
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var cache = try stage.Cache.init(testing.allocator, &ledger, &files, .{ .threads = 1 }, hub.stages.items.len);
+        const mat = try cache.ensure(id_c, hub.stages.items, &decline);
+        try testing.expectEqual(n_groups, mat.rows);
+        try testing.expect(mat.batch.cols[0] == .i32);
+        const peak = ledger.peak.load(.monotonic);
+        const slab_only = n_groups * 4 * @sizeOf(scan.AggValue);
+        try testing.expect(peak < slab_only);
+        cache.deinit();
+        try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    }
+
+    // Tight-budget narrowing refusal: budget fits TypedAnswer, refuses retypeOutputCol's i32 allocation.
+    {
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var cache = try stage.Cache.init(testing.allocator, &ledger, &files, .{ .threads = 1 }, hub.stages.items.len);
+        defer cache.deinit();
+        var plan_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer plan_arena.deinit();
+        var ans = try query.execBoundPlan(testing.allocator, &ledger, plan_arena.allocator(), hub.stages.items[@backingInt(id_c)], &files, &cache, &decline, .{ .threads = 1 }, true);
+        defer ans.deinit(testing.allocator, &ledger);
+        try testing.expect(ans.result.output.typed != null);
+        // Set limit just above what is currently live (ans.charge + cache entries), too small for the 16 KiB i32 copy.
+        const live = ledger.used.load(.monotonic);
+        const old_limit = ledger.limit;
+        ledger.limit = live + 4096;
+        defer ledger.limit = old_limit;
+        try testing.expectError(error.ExceededMemoryBudget, stage.materializeAnswer(testing.allocator, &ledger, &ans, &decline));
+        try testing.expectEqual(@as(?bind.Decline, null), decline);
+        try testing.expect(ans.result.output.typed != null);
+    }
+}

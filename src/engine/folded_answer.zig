@@ -45,6 +45,40 @@ pub fn ofTables(
     matched: u64,
     order: expr_ast.ResultOrder,
 ) !Answer {
+    return ofTablesWith(gpa, arena, scratch, lists, budget, tables, q, meta, threads, matched, order, false);
+}
+
+/// Same as `ofTables`, but builds typed columns (`AggOutput.typed`) instead of an `AggValue` row slab.
+pub fn ofTablesTyped(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    lists: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    tables: []expr_agg.GroupTable,
+    q: *const BoundQuery,
+    meta: *const schema.FileMetaData,
+    threads: usize,
+    matched: u64,
+    order: expr_ast.ResultOrder,
+) !Answer {
+    return ofTablesWith(gpa, arena, scratch, lists, budget, tables, q, meta, threads, matched, order, true);
+}
+
+fn ofTablesWith(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    lists: std.mem.Allocator,
+    budget: *core_memory.SharedBudget,
+    tables: []expr_agg.GroupTable,
+    q: *const BoundQuery,
+    meta: *const schema.FileMetaData,
+    threads: usize,
+    matched: u64,
+    order: expr_ast.ResultOrder,
+    typed: bool,
+) !Answer {
     for (tables) |*t| t.releaseSlack();
     // As past a scan: an answer of groups the tables admitted may hold the ceiling's slack past the limit.
     budget.limit += core_memory.finalize_allowance;
@@ -124,15 +158,20 @@ pub fn ofTables(
         .single = if (folded) null else &tables[0],
         .fixed_keys = tables[0].fixed_stride != 0,
     };
-    const bytes = scan_rows.answerBytesParallel(slots.items, col_types, key_types, false, threads) +| src.winnerStringBytes();
+    const bytes = scan_rows.answerBytesParallel(slots.items, col_types, key_types, typed, threads) +| src.winnerStringBytes();
     const charge = budget.drawExact(bytes) orelse return error.ExceededMemoryBudget;
     errdefer budget.release(charge);
     var output: scan.AggOutput = .{};
     errdefer output.deinit(gpa);
-    const rows = try gpa.alloc([]const scan.AggValue, slots.items.len);
-    @memset(rows, &.{});
-    output.group_rows = rows;
-    try scan_rows.buildGroupRows(gpa, &output.slab, src, rows, threads, null);
+    if (typed) {
+        output.typed = .{ .rows = 0, .columns = &.{} };
+        try scan_rows.buildGroupColumns(gpa, &output.typed.?, src, col_types, threads);
+    } else {
+        const rows = try gpa.alloc([]const scan.AggValue, slots.items.len);
+        @memset(rows, &.{});
+        output.group_rows = rows;
+        try scan_rows.buildGroupRows(gpa, &output.slab, src, rows, threads, null);
+    }
     const names = try gpa.alloc([]const u8, outputs.len);
     @memset(names, "");
     output.group_cols = names;

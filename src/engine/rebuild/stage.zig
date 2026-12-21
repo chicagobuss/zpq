@@ -1,5 +1,5 @@
 //! Immutable materialized stage batches for CTEs and derived tables, charged to the query's `SharedBudget`.
-//! Reuses `query.execBoundPlan` for joined stages and `write.groupedColumns` for batch conversion; adds no executor.
+//! Reuses `query.execBoundPlan` for joined stages and `write.typedColumns` / `write.groupedColumns` for batch conversion; adds no executor.
 
 const std = @import("std");
 const binder = @import("bind.zig");
@@ -22,6 +22,7 @@ const Batch = filter_eval.Batch;
 pub const Materialized = struct {
     charged: core_memory.Charged,
     arena: std.heap.ArenaAllocator,
+    typed: ?scan.TypedAnswer = null,
     charge: usize,
     batch: Batch,
     rows: usize,
@@ -29,6 +30,7 @@ pub const Materialized = struct {
     pub fn deinit(self: *Materialized) void {
         const gpa = self.charged.child;
         const ledger = self.charged.budget;
+        if (self.typed) |*t| t.deinit(gpa);
         self.arena.deinit();
         ledger.release(self.charge);
         gpa.destroy(self);
@@ -93,12 +95,8 @@ pub fn selectBinding(a: std.mem.Allocator, src: *const Materialized, filter: ?fi
     return sel;
 }
 
-/// Convert a finished row-shaped answer into an owned immutable `Batch` via `write.groupedColumns`.
-pub fn materializeAnswer(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudget, answer: *const folded_answer.Answer, decline: *?binder.Decline) !*Materialized {
-    const rows = answer.result.output.group_rows orelse {
-        decline.* = .column_type;
-        return error.RebuildDeclined;
-    };
+/// Convert a finished typed or row-shaped answer into an owned immutable `Batch` via `write.typedColumns` or `write.groupedColumns`.
+pub fn materializeAnswer(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudget, answer: *folded_answer.Answer, decline: *?binder.Decline) !*Materialized {
     const cols = answer.result.output.group_cols orelse {
         decline.* = .column_type;
         return error.RebuildDeclined;
@@ -113,17 +111,42 @@ pub fn materializeAnswer(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudg
             return error.RebuildDeclined;
         }
     }
+    if (answer.result.output.typed) |typed| {
+        const charge = ledger.drawExact(@sizeOf(Materialized)) orelse return error.ExceededMemoryBudget;
+        errdefer ledger.release(charge);
+        const mat = try gpa.create(Materialized);
+        errdefer gpa.destroy(mat);
+        mat.* = .{
+            .charged = .{ .child = gpa, .budget = ledger },
+            .arena = undefined,
+            .charge = charge,
+            .batch = .{ .cols = &.{}, .num_rows = typed.rows },
+            .rows = typed.rows,
+        };
+        mat.arena = .init(mat.charged.allocator());
+        errdefer mat.arena.deinit();
+        const ma = mat.arena.allocator();
+        const norm_types = normalizeStageTypes(ma, types) catch |err| return mapRefusal(&mat.charged, err);
+        const outs = engine_write.typedColumns(ma, cols, norm_types, typed) catch |err| return mapRefusal(&mat.charged, err);
+        const batch_cols = ma.alloc(Batch.Column, outs.items.len) catch |err| return mapRefusal(&mat.charged, err);
+        for (outs.items, batch_cols) |out, *dst| dst.* = out.col;
+        mat.typed = answer.result.output.typed;
+        answer.result.output.typed = null;
+        mat.charge += answer.charge;
+        answer.charge = 0;
+        mat.batch.cols = batch_cols;
+        releaseUnusedLanes(gpa, ledger, &mat.typed.?, mat.batch.cols, &mat.charge);
+        return mat;
+    }
+    const rows = answer.result.output.group_rows orelse {
+        decline.* = .column_type;
+        return error.RebuildDeclined;
+    };
     var scratch_charged: core_memory.Charged = .{ .child = gpa, .budget = ledger };
     var scratch = std.heap.ArenaAllocator.init(scratch_charged.allocator());
     defer scratch.deinit();
     const sa = scratch.allocator();
-    const norm_types = sa.dupe(scan.GroupColType, types) catch |err| return mapRefusal(&scratch_charged, err);
-    for (types, norm_types) |ty, *nt| {
-        // Keep UINT_8/16/32 in rebuild's zero-extended i64 lane rather than letting retypeOutputCol narrow to raw i32.
-        if (ty.lane == .i64) if (ty.source) |src| if (schema.isUnsignedIntTo32(src)) {
-            nt.source = null;
-        };
-    }
+    const norm_types = normalizeStageTypes(sa, types) catch |err| return mapRefusal(&scratch_charged, err);
     const grouped = engine_write.groupedColumns(sa, cols, norm_types, rows) catch |err| return mapRefusal(&scratch_charged, err);
     const charge = ledger.drawExact(@sizeOf(Materialized)) orelse return error.ExceededMemoryBudget;
     errdefer ledger.release(charge);
@@ -134,6 +157,68 @@ pub fn materializeAnswer(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudg
     errdefer mat.arena.deinit();
     mat.batch.cols = copyCols(mat.arena.allocator(), grouped.items) catch |err| return mapRefusal(&mat.charged, err);
     return mat;
+}
+
+fn normalizeStageTypes(a: std.mem.Allocator, types: []const scan.GroupColType) ![]scan.GroupColType {
+    const norm_types = try a.dupe(scan.GroupColType, types);
+    for (types, norm_types) |ty, *nt| {
+        // Keep UINT_8/16/32 in rebuild's zero-extended i64 lane rather than letting retypeOutputCol narrow to raw i32.
+        if (ty.lane == .i64) if (ty.source) |src| if (schema.isUnsignedIntTo32(src)) {
+            nt.source = null;
+        };
+    }
+    return norm_types;
+}
+
+/// Free wide value lanes replaced by `retypeOutputCol` and unused non-null def slices.
+/// Never frees `.string` defs: `TypedAnswer.deinit` walks `l.values` and `l.defs` together.
+fn releaseUnusedLanes(
+    gpa: std.mem.Allocator,
+    ledger: *core_memory.SharedBudget,
+    typed: *scan.TypedAnswer,
+    cols: []const Batch.Column,
+    charge: *usize,
+) void {
+    var freed: usize = 0;
+    for (typed.columns, cols) |*src, dst| switch (src.*) {
+        .i64 => |*l| {
+            if (dst != .i64) {
+                freed += l.values.len * @sizeOf(i64);
+                gpa.free(l.values);
+                l.values = &.{};
+            }
+            if (!l.nulls) {
+                freed += l.defs.len * @sizeOf(u32);
+                gpa.free(l.defs);
+                l.defs = &.{};
+            }
+        },
+        .f64 => |*l| {
+            if (dst != .f64) {
+                freed += l.values.len * @sizeOf(f64);
+                gpa.free(l.values);
+                l.values = &.{};
+            }
+            if (!l.nulls) {
+                freed += l.defs.len * @sizeOf(u32);
+                gpa.free(l.defs);
+                l.defs = &.{};
+            }
+        },
+        .dec => |*l| {
+            if (!l.nulls) {
+                freed += l.defs.len * @sizeOf(u32);
+                gpa.free(l.defs);
+                l.defs = &.{};
+            }
+        },
+        .string, .avg, .avg_dec => {},
+    };
+    const drop = @min(charge.* -| @sizeOf(Materialized), freed);
+    if (drop > 0) {
+        ledger.release(drop);
+        charge.* -= drop;
+    }
 }
 
 fn mapRefusal(charged: *const core_memory.Charged, err: anyerror) anyerror {

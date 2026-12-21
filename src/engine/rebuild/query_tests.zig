@@ -5101,6 +5101,87 @@ test "rebuild query: foldByCode range handles out-of-range keys, NULLs, and miss
     try testing.expectEqual(@as(u64, 0), s_noall.by_code);
 }
 
+test "rebuild query: foldByCode range keeps key at footer max + 1 separate from NULL" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const schema = @import("../../core/schema.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 4 RGs x 300 rows; footer bounds [10, 409] give values=400 > 300 and fit globalFits, taking the range map.
+    // Key 410 = hi + 1 gives diff == values, the index of the NULL slot; both orders appear.
+    const n = 1200;
+    const ks = try a.alloc(i64, n);
+    const k_defs = try a.alloc(u32, n);
+    const vs = try a.alloc(i64, n);
+    for (0..n) |i| {
+        k_defs[i] = 1;
+        ks[i] = 10 + @as(i64, @intCast(i % 10));
+        vs[i] = 1;
+    }
+    k_defs[0] = 0;
+    ks[0] = 0;
+    vs[0] = 100;
+    ks[1] = 410;
+    vs[1] = 200;
+    ks[300] = 410;
+    vs[300] = 300;
+    k_defs[301] = 0;
+    ks[301] = 0;
+    vs[301] = 400;
+
+    const p_f = try std.fmt.allocPrint(a, "{s}/f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks, .def_levels = k_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+    }, n, 300);
+    const dim_ks = [_]i64{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    const dim_vs = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &dim_ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "dv", .col = .{ .i64 = .{ .values = &dim_vs } }, .parquet_type = .INT64, .nullable = false },
+    }, dim_ks.len, dim_ks.len);
+
+    const patch = struct {
+        var lo: [8]u8 = undefined;
+        var hi: [8]u8 = undefined;
+        fn f(meta: *schema.FileMetaData) void {
+            std.mem.writeInt(i64, &lo, 10, .little);
+            std.mem.writeInt(i64, &hi, 409, .little);
+            for (meta.row_groups.items) |*rg| {
+                const st = &rg.columns.items[0].meta_data.?.statistics.?;
+                st.min_value = &lo;
+                st.max_value = &hi;
+                st.min = &lo;
+                st.max = &hi;
+            }
+        }
+    }.f;
+    try rewriteTestParquet(p_f, patch);
+
+    const sql = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
+    const want =
+        \\{"k":10,"n":118,"sv":118}
+        \\{"k":11,"n":118,"sv":118}
+        \\{"k":12,"n":120,"sv":120}
+        \\{"k":13,"n":120,"sv":120}
+        \\{"k":14,"n":120,"sv":120}
+        \\{"k":15,"n":120,"sv":120}
+        \\{"k":16,"n":120,"sv":120}
+        \\{"k":17,"n":120,"sv":120}
+        \\{"k":18,"n":120,"sv":120}
+        \\{"k":19,"n":120,"sv":120}
+        \\{"k":410,"n":2,"sv":500}
+        \\{"k":null,"n":2,"sv":500}
+        \\
+    ;
+    const stats = try expectText(want, sql);
+    try testing.expectEqual(@as(u64, n), stats.by_code);
+}
+
 test "rebuild query: foldByCode range takes signed INT32/INT64 and skips unsigned and DATE keys" {
     const expr_agg = @import("../../core/expr/agg.zig");
     var tmp = @import("../../test_scratch.zig").tmpDir(.{});

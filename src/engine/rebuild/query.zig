@@ -1619,34 +1619,20 @@ const Run = struct {
             break :scalar try folded_answer.ofAccumulators(r.gpa, a, r.ledger, f.states, &q, r.stats.pairs);
         } else grouped: {
             r.stats.fold_peak = r.ledger.peak.load(.monotonic);
-            break :grouped if (typed_stage)
-                try folded_answer.ofTablesTyped(
-                    r.gpa,
-                    a,
-                    scratch.allocator(),
-                    charged,
-                    r.ledger,
-                    f.tables,
-                    &q,
-                    p.row,
-                    f.tables.len,
-                    r.stats.pairs,
-                    .{},
-                )
-            else
-                try folded_answer.ofTables(
-                    r.gpa,
-                    a,
-                    scratch.allocator(),
-                    charged,
-                    r.ledger,
-                    f.tables,
-                    &q,
-                    p.row,
-                    f.tables.len,
-                    r.stats.pairs,
-                    .{},
-                );
+            break :grouped try folded_answer.ofTables(
+                r.gpa,
+                a,
+                scratch.allocator(),
+                charged,
+                r.ledger,
+                f.tables,
+                &q,
+                p.row,
+                f.tables.len,
+                r.stats.pairs,
+                .{},
+                typed_stage,
+            );
         };
         errdefer answer.deinit(r.gpa, r.ledger);
         if (typed_stage) return answer;

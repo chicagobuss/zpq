@@ -1232,3 +1232,36 @@ test "rebuild query: typed stage error parity (DecimalOverflow), peak below AggV
         try testing.expect(ans.result.output.typed != null);
     }
 }
+
+test "rebuild query: stage with HAVING filters groups and stays off TypedAnswer" {
+    // sum(ss_quantity) is visible so o.hidden is empty; only o.having == null keeps this stage off typed_stage.
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const sql =
+        "WITH c AS (" ++
+        "SELECT ss_item_sk AS k, count(*) AS n, sum(ss_quantity) AS q " ++
+        "FROM '" ++ td ++ "/store_sales.parquet' GROUP BY ss_item_sk HAVING sum(ss_quantity) > 10" ++
+        ") SELECT c.k, c.n, c.q, i.i_brand FROM c " ++
+        "JOIN '" ++ td ++ "/item.parquet' i ON c.k = i.i_item_sk ORDER BY c.k";
+    const want =
+        \\{"k":11,"n":1,"q":11,"i_brand":"r1"}
+        \\
+    ;
+    try expectQueryAllThreads(want, sql);
+}
+
+test "rebuild query: stage with computed post-agg columns matches CLI and stays off TypedAnswer" {
+    // Every .derived select item appends hidden aggregate operands (o.post => o.hidden.len > 0 under bindPlan).
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const sql =
+        "WITH c AS (" ++
+        "SELECT ss_item_sk AS k, sum(ss_quantity) + 1 AS q1, sum(ss_quantity) / count(*) AS r " ++
+        "FROM '" ++ td ++ "/store_sales.parquet' GROUP BY ss_item_sk" ++
+        ") SELECT c.k, c.q1, c.r, i.i_brand FROM c " ++
+        "JOIN '" ++ td ++ "/item.parquet' i ON c.k = i.i_item_sk ORDER BY c.k";
+    const want =
+        \\{"k":10,"q1":11,"r":10,"i_brand":"r0"}
+        \\{"k":11,"q1":12,"r":11,"i_brand":"r1"}
+        \\
+    ;
+    try expectQueryAllThreads(want, sql);
+}

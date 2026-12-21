@@ -31,41 +31,9 @@ pub const Answer = struct {
 };
 
 /// The groups of `tables`, at least one, in the order their first rows came in. The caller still owns the tables, emptied
-/// or not. `arena` outlives the answer, `scratch` only the call, and `lists` is charged to `budget`.
+/// or not. `arena` outlives the answer, `scratch` only the call, and `lists` is charged to `budget`. `typed` builds
+/// typed columns (`AggOutput.typed`) instead of an `AggValue` row slab.
 pub fn ofTables(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
-    lists: std.mem.Allocator,
-    budget: *core_memory.SharedBudget,
-    tables: []expr_agg.GroupTable,
-    q: *const BoundQuery,
-    meta: *const schema.FileMetaData,
-    threads: usize,
-    matched: u64,
-    order: expr_ast.ResultOrder,
-) !Answer {
-    return ofTablesWith(gpa, arena, scratch, lists, budget, tables, q, meta, threads, matched, order, false);
-}
-
-/// Same as `ofTables`, but builds typed columns (`AggOutput.typed`) instead of an `AggValue` row slab.
-pub fn ofTablesTyped(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    scratch: std.mem.Allocator,
-    lists: std.mem.Allocator,
-    budget: *core_memory.SharedBudget,
-    tables: []expr_agg.GroupTable,
-    q: *const BoundQuery,
-    meta: *const schema.FileMetaData,
-    threads: usize,
-    matched: u64,
-    order: expr_ast.ResultOrder,
-) !Answer {
-    return ofTablesWith(gpa, arena, scratch, lists, budget, tables, q, meta, threads, matched, order, true);
-}
-
-fn ofTablesWith(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     scratch: std.mem.Allocator,

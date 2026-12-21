@@ -69,6 +69,8 @@ pub const Stats = struct {
     /// Row groups a pass did not read because their statistics rule out its arm's filter. A relation that is
     /// counted and then read is passed twice.
     row_groups_pruned: usize = 0,
+    /// Built columns held by value for the fold to read by code (`Run.codeDim`).
+    coded: usize = 0,
 };
 
 /// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
@@ -616,23 +618,70 @@ const Run = struct {
                     const values = try a.alloc(lane_load.LaneType(tag), ctx.total);
                     const defs = try a.alloc(u32, ctx.total);
                     var at: usize = 0;
+                    var nulls = false;
                     for (ctx.parts.items) |part| {
                         const c = @field(part.cols[pos], @tagName(tag));
                         @memcpy(values[at..][0..part.num_rows], c.values);
                         const to = defs[at..][0..part.num_rows];
                         if (c.def_levels) |dl| @memcpy(to, dl) else @memset(to, 1);
+                        nulls = nulls or c.def_levels != null;
                         at += part.num_rows;
                     }
                     col.* = @unionInit(Batch.Column, @tagName(tag), .{
                         .values = values,
-                        .def_levels = defs,
-                        .max_def = 1,
-                        .has_nulls = true,
+                        .def_levels = if (nulls) defs else null,
+                        .max_def = @intFromBool(nulls),
+                        .has_nulls = nulls,
                     });
                 },
             };
         }
         rel.built.cols = cols;
+    }
+
+    /// Each text or integer column of a dimension by value (`Coded`), for the fold to read by code. A column of
+    /// more values than the fold groups by code (`dict_cap`) stays as it is, and so does one that is all NULL.
+    fn codeDim(r: *Run, a: std.mem.Allocator, rel: *Rel) !void {
+        const coded = try a.alloc(?Coded, rel.need.len);
+        @memset(coded, null);
+        rel.coded = coded;
+        const n = rel.built.num_rows;
+        var scratch = std.heap.ArenaAllocator.init(r.charged.allocator());
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        for (coded, rel.need, rel.of.types, 0..) |*out, wanted, ty, pos| {
+            // A DECIMAL's lane is the exact i128, which nothing folds by code.
+            if (!wanted or ty == .decimal) continue;
+            switch (rel.built.cols[pos]) {
+                inline .string, .i32, .i64 => |c, tag| {
+                    if (c.values.len != n or c.max_rep != 0) continue;
+                    _ = scratch.reset(.retain_capacity);
+                    const T = @TypeOf(c.values[0]);
+                    const text = T == []const u8;
+                    var seen: if (text) std.StringHashMapUnmanaged(u32) else std.AutoHashMapUnmanaged(T, u32) = .empty;
+                    var dict: std.ArrayList(T) = .empty;
+                    const of_row = try sa.alloc(u32, n);
+                    const past = for (c.values, of_row, 0..) |v, *code, row| {
+                        code.* = hash_join.EMPTY;
+                        if (c.def_levels) |dl| if (dl[row] < c.max_def) continue;
+                        const got = try seen.getOrPut(sa, v);
+                        if (!got.found_existing) {
+                            if (dict.items.len == dict_cap) break true;
+                            got.value_ptr.* = @intCast(dict.items.len);
+                            try dict.append(sa, v);
+                        }
+                        code.* = got.value_ptr.*;
+                    } else false;
+                    if (past or dict.items.len == 0) continue;
+                    r.stats.coded += 1;
+                    out.* = .{
+                        .dict = @unionInit(Batch.Column, @tagName(tag), .{ .values = try a.dupe(T, dict.items) }),
+                        .of_row = try a.dupe(u32, of_row),
+                    };
+                },
+                else => {},
+            }
+        }
     }
 
     /// A relation's rows by its footers alone: those of its unfiltered arms, and those of every arm.
@@ -966,9 +1015,49 @@ const Run = struct {
             cols[rel.row + pos] = if (i == x.fact)
                 try r.factColumn(a, rel, x.arm, x.decoded, pos, at[0..n])
             else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, isU64(rel.of.types[pos]), at[0..n], rel.of.outer, false);
+                try r.builtColumn(a, rel, pos, at[0..n], rel.of.outer);
         };
         return cols;
+    }
+
+    /// Position `pos` of a built relation at `rows` of its build, NULL at a row of `hash_join.EMPTY` when `padded`.
+    /// A column held by value goes as codes into its values, which the fold groups and filters by as it does a
+    /// dictionary-encoded column of a file: no text is copied or hashed for a row. A NULL holds code 0 under its
+    /// level, as a decoded column's does. A batch of fewer rows than values is read plain: the fold's work by code
+    /// grows with the values.
+    fn builtColumn(
+        r: *Run,
+        a: std.mem.Allocator,
+        rel: *const Rel,
+        pos: usize,
+        rows: []const u32,
+        padded: bool,
+    ) !Batch.Column {
+        const ty = rel.of.types[pos];
+        const plain = rel.built.cols[pos];
+        const coded = rel.coded[pos] orelse return r.lane(a, plain, ty, 1, isU64(ty), rows, padded, false);
+        switch (coded.dict) {
+            inline else => |dict, tag| {
+                if (dict.values.len > rows.len) return r.lane(a, plain, ty, 1, isU64(ty), rows, padded, false);
+                const codes = try a.alloc(u32, rows.len);
+                const defs = try a.alloc(u32, rows.len);
+                var nulls = false;
+                for (rows, codes, defs) |row, *code, *d| {
+                    const c = if (padded and row == hash_join.EMPTY) hash_join.EMPTY else coded.of_row[row];
+                    d.* = @intFromBool(c != hash_join.EMPTY);
+                    code.* = if (c == hash_join.EMPTY) 0 else c;
+                    nulls = nulls or c == hash_join.EMPTY;
+                }
+                return @unionInit(Batch.Column, @tagName(tag), .{
+                    .values = &.{},
+                    .codes = codes,
+                    .dict = dict.values,
+                    .def_levels = if (nulls) defs else null,
+                    .max_def = @intFromBool(nulls),
+                    .has_nulls = nulls,
+                });
+            },
+        }
     }
 
     fn emit(r: *Run, x: *Exec, rows: []const []u32, n: usize) !void {
@@ -1182,7 +1271,10 @@ const Run = struct {
         const stream = try r.streamed(rels, eligible, shows);
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
-        for (rels, 0..) |*rel, i| if (i != stream) try r.buildDim(build_arena.allocator(), rel);
+        for (rels, 0..) |*rel, i| if (i != stream) {
+            try r.buildDim(build_arena.allocator(), rel);
+            try r.codeDim(build_arena.allocator(), rel);
+        };
         const steps = try r.joinOrder(a, p, rels, stream);
         for (steps) |*step| step.on_reads = on_reads[step.build];
         // A hash step's index is built once and probed by every worker.
@@ -1582,10 +1674,23 @@ const Rel = struct {
     arms: []ArmScan,
     /// A dimension's kept rows, flat, by position, in the joined row's lanes.
     built: Batch = .{ .cols = &.{}, .num_rows = 0 },
+    /// By position: the column by value, where the fold reads it by code (`codeDim`).
+    coded: []const ?Coded = &.{},
     /// Materialized immutable batch and this binding's selection when `of.stage != null`.
     staged: ?*const stage_mod.Materialized = null,
     stage_sel: ?selection.SelectionVector = null,
 };
+
+/// A built column by value: its distinct values in the order its rows first hold them, and each row's place among
+/// them, `hash_join.EMPTY` for a NULL.
+const Coded = struct {
+    dict: Batch.Column,
+    of_row: []const u32,
+};
+
+/// The most values a built column is held by: past these the shipping fold no longer groups by code alone
+/// (`agg_coded.MAX_COMPOSITE`). Fewer under test, where no fixture holds that many.
+const dict_cap: usize = if (builtin.is_test) 1 << 8 else 1 << 16;
 
 const Selected = ?*const selection.SelectionVector;
 

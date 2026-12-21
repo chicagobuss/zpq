@@ -96,7 +96,8 @@ pub const Collector = struct {
                         dst.* = .null_val;
                         continue;
                     }
-                    const v = col.values[ri];
+                    // A built column the fold reads by code (`query.builtColumn`).
+                    const v = if (col.codesOnly()) col.dict[col.codes.?[ri]] else col.values[ri];
                     dst.* = switch (@TypeOf(v)) {
                         i32 => .{ .i = v },
                         i64 => .{ .i = if (u64_flag) @as(u64, @bitCast(v)) else v },

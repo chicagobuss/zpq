@@ -4005,3 +4005,165 @@ test "rebuild query: an OR whose branches share a key equality joins on it and k
         "'kd2.parquet' e ON f.k = e.k, 'kd.parquet' d WHERE (f.k = d.k AND f.v < 100 AND d.g = 'g1') OR (f.k = " ++
         "d.k AND f.v >= 900 AND d.g = 'g2')");
 }
+
+test "rebuild query: a dimension's text and integer columns reach the fold by code, a NULL for a padded row" {
+    // `kd` holds five texts `g` over 600 rows and 200 keys `k`, three rows a key: each column is held by its values
+    // once, and a joined row reads its code. A row LEFT JOIN padded, and one whose build value is NULL, is NULL.
+    const both = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\{"g":null,"n":1515,"v":758198}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k GROUP BY d.g");
+    try testing.expectEqual(@as(usize, 2), both.coded);
+    _ = try expectText(
+        \\{"g":"g2","k":37,"n":3}
+        \\{"g":"g0","k":40,"n":3}
+        \\{"g":"g4","k":74,"n":3}
+        \\{"g":"g2","k":77,"n":3}
+        \\{"g":"g0","k":80,"n":3}
+        \\{"g":"g1","k":111,"n":3}
+        \\{"g":"g4","k":114,"n":3}
+        \\{"g":"g2","k":117,"n":3}
+        \\{"g":"g0","k":120,"n":3}
+        \\{"g":"g1","k":151,"n":2}
+        \\{"g":"g4","k":154,"n":3}
+        \\{"g":"g2","k":157,"n":3}
+        \\{"g":"g0","k":160,"n":3}
+        \\{"g":"g1","k":191,"n":3}
+        \\{"g":"g4","k":194,"n":3}
+        \\{"g":"g2","k":197,"n":3}
+        \\
+    , "SELECT d.g, d.k, count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < " ++
+        "4 GROUP BY d.g, d.k");
+    // Direct rows read the same codes, and the NULL under them.
+    _ = try expectText(
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":25,"k":85,"g":"g0"}
+        \\{"v":990,"k":null,"g":null}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":990,"k":null,"g":null}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":25,"k":165,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":990,"k":30,"g":"g0"}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":990,"k":70,"g":"g0"}
+        \\{"v":25,"k":null,"g":null}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\{"v":990,"k":110,"g":"g0"}
+        \\
+    , "SELECT f.v, d.k, d.g FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 25 OR" ++
+        " f.v = 990");
+    // Two joined rows are fewer than either column's values: such a batch is read plain, and reads the same.
+    _ = try expectText(
+        \\{"v":4,"k":148,"g":"g3"}
+        \\{"v":4,"k":148,"g":"g3"}
+        \\
+    , "SELECT f.v, d.k, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v = 4 AND f.k " ++
+        "= 148");
+    // A build its ON's own condition empties holds no values: every row is padded.
+    const none = try expectText(
+        \\{"g":null,"n":5000,"v":2497500}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k AND d.k < 0 GROUP BY d.g");
+    try testing.expectEqual(@as(usize, 0), none.coded);
+    // `kf` as the build holds 280 keys and 1,000 values of `v`, past what a column is held by under test: neither
+    // is coded, and the groups are the same.
+    const wide = try expectText(
+        \\{"v":159,"n":2}
+        \\{"v":439,"n":2}
+        \\{"v":719,"n":2}
+        \\{"v":999,"n":2}
+        \\{"v":279,"n":2}
+        \\{"v":559,"n":2}
+        \\{"v":839,"n":2}
+        \\{"v":119,"n":2}
+        \\{"v":399,"n":2}
+        \\{"v":679,"n":2}
+        \\{"v":959,"n":2}
+        \\{"v":519,"n":2}
+        \\{"v":799,"n":2}
+        \\{"v":79,"n":2}
+        \\{"v":359,"n":2}
+        \\{"v":639,"n":2}
+        \\{"v":919,"n":2}
+        \\{"v":280,"n":2}
+        \\{"v":560,"n":2}
+        \\{"v":840,"n":2}
+        \\{"v":120,"n":2}
+        \\{"v":400,"n":2}
+        \\{"v":680,"n":2}
+        \\{"v":960,"n":2}
+        \\{"v":240,"n":2}
+        \\{"v":520,"n":2}
+        \\{"v":800,"n":2}
+        \\{"v":80,"n":2}
+        \\{"v":360,"n":2}
+        \\{"v":640,"n":2}
+        \\{"v":920,"n":2}
+        \\{"v":200,"n":2}
+        \\{"v":480,"n":2}
+        \\{"v":760,"n":2}
+        \\
+    , "SELECT f.v, count(*) AS n FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k WHERE e.k <" ++
+        " 4 GROUP BY f.v");
+    try testing.expectEqual(@as(usize, 0), wide.coded);
+}
+
+test "rebuild query: an expression reads a build's column held by code as it reads its values" {
+    // Text, a DATE and an integer of `kd` reach the fold by code. Each expression below once read such a column's
+    // values, of which it has none: in pairs and padded, over every row and over the few a WHERE keeps.
+    _ = try expectText(
+        \\{"p":1,"a":"g0","b":"g0key-0","c":6750,"e":"q"}
+        \\{"p":2,"a":"g0","b":"g0key-0","c":6738,"e":"q"}
+        \\{"p":0,"a":"g0","b":"g0key-0","c":6726,"e":"q"}
+        \\
+    , "SELECT f.p, min(coalesce(d.g, 'zz')) AS a, min(d.g || f.s) AS b, sum(length(d.g)) AS c, max(CASE" ++
+        " WHEN f.v > 500 THEN d.g ELSE 'q' END) AS e FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k" ++
+        " GROUP BY f.p");
+    _ = try expectText(
+        \\{"p":1,"a":"g0","b":"key-0","c":10957,"e":115500,"h":226686.75}
+        \\{"p":2,"a":"g0","b":"key-0","c":10957,"e":115784,"h":227088.50}
+        \\{"p":0,"a":"g0","b":"key-0","c":10957,"e":115848,"h":228087.50}
+        \\
+    , "SELECT f.p, min(coalesce(d.g, 'zz')) AS a, min(coalesce(d.s, f.s)) AS b, min(coalesce(d.dt, " ++
+        "f.dt)) AS c, sum(coalesce(d.i4, 7)) AS e, sum(coalesce(d.de, f.de)) AS h FROM 'kf.parquet' f " ++
+        "LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 GROUP BY f.p");
+    _ = try expectText(
+        \\{"p":1,"a":92,"b":11236}
+        \\{"p":2,"a":92,"b":11236}
+        \\{"p":0,"a":92,"b":11236}
+        \\
+    , "SELECT f.p, count(DISTINCT coalesce(d.g, f.s)) AS a, max(CASE WHEN f.v > 500 THEN d.dt ELSE f.dt" ++
+        " END) AS b FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 GROUP BY f.p");
+    // Few rows of a batch are gathered before the expression runs, most are not (`evalSelected`).
+    _ = try expectText(
+        \\{"p":1,"a":"g0","b":"key-102","c":10994,"e":"g0key-160"}
+        \\{"p":2,"a":"g0","b":"key-127","c":10973,"e":"g0key-130"}
+        \\{"p":0,"a":"g0","b":"key-111","c":10964,"e":"g0key-120"}
+        \\
+    , "SELECT f.p, min(coalesce(d.g, 'zz')) AS a, min(coalesce(d.s, f.s)) AS b, min(coalesce(d.dt, " ++
+        "f.dt)) AS c, min(d.g || f.s) AS e FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND " ++
+        "d.p = 1 WHERE f.v < 12 GROUP BY f.p");
+    _ = try expectText(
+        \\{"a":"g0","b":"key-0","c":10957}
+        \\
+    , "SELECT min(coalesce(d.g, 'zz')) AS a, min(coalesce(d.s, f.s)) AS b, min(coalesce(d.dt, f.dt)) AS" ++
+        " c FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1");
+    _ = try expectText(
+        \\
+    , "SELECT f.p, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k AND d.p = 1 " ++
+        "WHERE coalesce(d.g, 'a') > coalesce(f.s, 'b') GROUP BY f.p");
+}

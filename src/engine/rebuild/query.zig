@@ -811,16 +811,24 @@ const Run = struct {
                     done = try op.drain(&prepared, &cursor, &pairs);
                     const n = pairs.len;
                     if (n == 0) continue;
-                    if (prev) |rows| {
-                        for (out[x.fact][0..n], pairs.probe[0..n]) |*to, i| to.* = rows[x.fact][i];
-                        for (x.steps[0..k]) |before| {
-                            for (out[before.build][0..n], pairs.probe[0..n]) |*to, i| to.* = rows[before.build][i];
-                        }
-                    } else @memcpy(out[x.fact][0..n], pairs.probe[0..n]);
+                    carry(x, k, prev, pairs.probe[0..n]);
                     try r.forward(x, k, n);
                 }
             },
         }
+    }
+
+    /// Step `k`'s tuples for the probe rows `probe`, but for its build's rows: the fact's row and each earlier
+    /// build's, which a tuple of `prev` holds, or the probe row itself in the first step.
+    inline fn carry(x: *Exec, k: usize, prev: ?[]const []u32, probe: []const u32) void {
+        const out = x.out[k];
+        const n = probe.len;
+        if (prev) |rows| {
+            for (out[x.fact][0..n], probe) |*to, i| to.* = rows[x.fact][i];
+            for (x.steps[0..k]) |before| {
+                for (out[before.build][0..n], probe) |*to, i| to.* = rows[before.build][i];
+            }
+        } else @memcpy(out[x.fact][0..n], probe);
     }
 
     /// Step `k` when it is an outer join's: every probe row goes on, with each build row its key matches and its
@@ -875,7 +883,9 @@ const Run = struct {
             open = probe_rows.next() orelse break;
             matched = false;
         }
-        if (n != 0) try r.forward(x, k, n);
+        if (n == 0) return;
+        carry(x, k, prev, x.padded[k][0..n]);
+        try r.forward(x, k, n);
     }
 
     /// The pairs of one drain that the step's other ON conjuncts accept, evaluated over the joined row as far as it
@@ -906,17 +916,15 @@ const Run = struct {
         return sel;
     }
 
-    /// Adds probe row `row` of step `k` with build row `match` to the step's tuples, which go on when full.
-    fn push(r: *Run, x: *Exec, k: usize, prev: ?[]const []u32, n: *usize, row: u32, match: u32) !void {
-        const out = x.out[k];
-        if (prev) |tuples| {
-            out[x.fact][n.*] = tuples[x.fact][row];
-            for (x.steps[0..k]) |before| out[before.build][n.*] = tuples[before.build][row];
-        } else out[x.fact][n.*] = row;
-        out[x.steps[k].build][n.*] = match;
+    /// Adds probe row `row` of outer step `k` with build row `match` to the pairs that go on, which they do as one
+    /// batch when full: as an inner step's drain does.
+    inline fn push(r: *Run, x: *Exec, k: usize, prev: ?[]const []u32, n: *usize, row: u32, match: u32) !void {
+        x.padded[k][n.*] = row;
+        x.out[k][x.steps[k].build][n.*] = match;
         n.* += 1;
         if (n.* < pair_rows) return;
-        try r.forward(x, k, n.*);
+        carry(x, k, prev, x.padded[k]);
+        try r.forward(x, k, pair_rows);
         n.* = 0;
     }
 
@@ -1401,6 +1409,7 @@ const Worker = struct {
             .keys = try a.alloc(std.heap.ArenaAllocator, ops.len),
             .key_cols = try a.alloc([]Batch.Column, ops.len),
             .matches = try a.alloc([][]u32, ops.len),
+            .padded = try a.alloc([]u32, ops.len),
             .on_arenas = try a.alloc(std.heap.ArenaAllocator, ops.len),
             .tuples = try a.alloc([]u32, s.rels.len),
             .reads = s.reads,
@@ -1414,10 +1423,12 @@ const Worker = struct {
         defer for (x.keys) |*arena| arena.deinit();
         for (x.on_arenas) |*arena| arena.* = .init(charged);
         defer for (x.on_arenas) |*arena| arena.deinit();
-        for (x.matches, s.steps) |*rows, step| {
+        for (x.matches, x.padded, s.steps) |*rows, *padded, step| {
             // Only an outer join's step reads candidates before it passes them on.
+            const outer = s.rels[step.build].of.outer;
             rows.* = try a.alloc([]u32, s.rels.len);
-            for (rows.*) |*row| row.* = if (s.rels[step.build].of.outer) try a.alloc(u32, pair_rows) else &.{};
+            for (rows.*) |*row| row.* = if (outer) try a.alloc(u32, pair_rows) else &.{};
+            padded.* = if (outer) try a.alloc(u32, pair_rows) else &.{};
         }
         for (x.lookup, 0..) |*l, i| l.* = i;
         for (x.tuples) |*t| t.* = try a.alloc(u32, fold_rows);
@@ -1664,6 +1675,8 @@ const Exec = struct {
     /// By outer step: one drain's candidates, a row index for each relation its ON reads, and what evaluating that
     /// ON over them allocates.
     matches: [][][]u32,
+    /// By outer step: the probe half of the pairs waiting to go on, its padded rows among them.
+    padded: [][]u32,
     on_arenas: []std.heap.ArenaAllocator,
     /// Joined rows waiting to fold: a row index for each relation.
     tuples: [][]u32,

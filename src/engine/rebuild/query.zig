@@ -731,8 +731,9 @@ const Run = struct {
         rel.built.cols = cols;
     }
 
-    /// Each text or integer column of a dimension by value (`Coded`), for the fold to read by code. A column of
-    /// more values than the fold groups by code (`dict_cap`) stays as it is, and so does one that is all NULL.
+    /// Each text or integer column of a dimension the joined row's readers take (`Rel.read`) by value (`Coded`),
+    /// for the fold to read by code. A column of more values than the fold groups by code (`dict_cap`) stays as it
+    /// is, and so does one that is all NULL. A key only its probe reads is left alone: nothing would read its codes.
     fn codeDim(r: *Run, a: std.mem.Allocator, rel: *Rel) !void {
         const coded = try a.alloc(?Coded, rel.need.len);
         @memset(coded, null);
@@ -741,7 +742,7 @@ const Run = struct {
         var scratch = std.heap.ArenaAllocator.init(r.charged.allocator());
         defer scratch.deinit();
         const sa = scratch.allocator();
-        for (coded, rel.need, rel.of.types, 0..) |*out, wanted, ty, pos| {
+        for (coded, rel.read, rel.of.types, 0..) |*out, wanted, ty, pos| {
             // A DECIMAL's lane is the exact i128, which nothing folds by code.
             if (!wanted or ty == .decimal) continue;
             switch (rel.built.cols[pos]) {
@@ -906,23 +907,60 @@ const Run = struct {
         return .{ .producer = key.producer, .col_idx = key.col_idx, .sql = key.sql.int, .op = key.op };
     }
 
-    fn openOp(r: *Run, op: *Op, step: Step, built: *const Batch) !void {
-        const join = step.fast orelse {
+    /// Opens step `step`'s operator in `op`. An integer probe reads and indexes its build here, on `threads`
+    /// threads, unless `of` holds one already opened over it, whose index it then shares (`KeyProbe.share`). It
+    /// builds the selective filter's set only for a step that narrows; `openOps` adds the others' where pairs are
+    /// made.
+    fn openOp(r: *Run, op: *Op, step: Step, built: *const Batch, threads: usize, of: ?*const Op) !void {
+        var join = step.fast orelse {
             op.* = .{ .hash = .init(r.gpa, r.ledger, r.charged.allocator(), step.index.?) };
             return;
         };
+        join.selective = step.narrows;
         switch (Width.of(join.probe.sql)) {
             inline else => |pw| switch (Width.of(join.build.sql)) {
                 inline else => |bw| {
                     const name = @tagName(pw) ++ "_" ++ @tagName(bw);
                     op.* = @unionInit(Op, name, undefined);
+                    if (of) |owner| return @field(op.*, name).share(r.gpa, r.ledger, &@field(owner.*, name));
                     const src: bound_key.Source = .{ .producer = join.build.producer, .rows = .{ .batch = built } };
-                    @field(op.*, name).init(r.gpa, r.ledger, join, src, 1) catch |err| switch (err) {
+                    @field(op.*, name).init(r.gpa, r.ledger, join, src, threads) catch |err| switch (err) {
                         error.JoinKeyType => return r.no(.key_type),
                         else => |e| return e,
                     };
                 },
             },
+        }
+    }
+
+    /// Whether every step's build holds each key once, so the joins are made in place (`joinAligned`).
+    fn inPlace(ops: []const Op) bool {
+        return for (ops) |*op| switch (op.*) {
+            .hash => break false,
+            inline else => |*o| if (!o.unique()) break false,
+        } else true;
+    }
+
+    /// Opens every step's operator from its build, and returns how many it opened when it fails. A join made in
+    /// place tests keys against a build's set only where its step narrows, and no other set is built: a set over a
+    /// large build nothing cut costs as much as its index. Where pairs are made every integer probe drops the keys
+    /// its build lacks before it probes, as before, so each gets its set.
+    fn openOps(r: *Run, ops: []Op, opened: *usize, steps: []const Step, rels: []const Rel, threads: usize) !void {
+        for (steps, ops) |step, *op| {
+            try r.openOp(op, step, &rels[step.build].built, threads, null);
+            opened.* += 1;
+        }
+        if (inPlace(ops)) return;
+        for (steps, ops) |step, *op| {
+            const join = step.fast orelse continue;
+            const src: bound_key.Source = .{
+                .producer = join.build.producer,
+                .rows = .{ .batch = &rels[step.build].built },
+            };
+            switch (op.*) {
+                .hash => unreachable,
+                inline else => |*o| try o.attachFilter(join, src),
+            }
         }
     }
 
@@ -1488,10 +1526,12 @@ const Run = struct {
                 wanted.* = wanted.* or filter_reads[col];
                 for (on_reads) |on| wanted.* = wanted.* or on[col];
             }
+            const read = try a.dupe(bool, need);
             for (p.joins) |j| for ([_]plan_mod.Key{ j.left, j.right }) |key| {
                 if (@backingInt(key.producer) == i) need[key.col_idx] = true;
             };
             rel.* = try r.bindRel(a, of, row, need, files, cache);
+            rel.read = read;
             row += of.names.len;
         }
         try r.chooseReads(a, rels);
@@ -1556,6 +1596,12 @@ const Run = struct {
         while (n < want) : (n += 1) reserved += r.ledger.drawExact(largest) orelse break;
         if (n == 0) return error.ExceededMemoryBudget;
         if (n > 1) r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, n));
+        const owners = try a.alloc(Op, if (n > 1) steps.len else 0);
+        var owned: usize = 0;
+        defer for (owners[0..owned]) |*op| switch (op.*) {
+            inline else => |*o| o.deinit(),
+        };
+        if (n > 1) try r.openOps(owners, &owned, steps, rels, r.options.threads);
         try f.init(r.gpa, keep, q, p.mode, n);
 
         var shared: Shared = .{
@@ -1567,6 +1613,7 @@ const Run = struct {
             .filter = p.aggregate.filter,
             .filter_reads = filter_reads,
             .jobs = jobs.items,
+            .owners = owners,
             .stripes = if (comptime builtin.is_test) r.options.claim == .reverse else false,
         };
         const ws = try a.alloc(Worker, n);
@@ -1661,6 +1708,9 @@ const Shared = struct {
     filter: ?filter_ast.Filter,
     filter_reads: []const bool,
     jobs: []const Job,
+    /// With several workers: every step's operator, opened once over its build. A worker's integer probes share
+    /// their indexes and sets and never write to them; a hash step's entry only keeps the steps' places.
+    owners: []const Op = &.{},
     next: std.atomic.Value(usize) = .init(0),
     done: std.atomic.Value(usize) = .init(0),
     /// A worker failed: the rest stop at their next job.
@@ -1716,9 +1766,13 @@ const Worker = struct {
         defer for (ops[0..opened]) |*op| switch (op.*) {
             inline else => |*o| o.deinit(),
         };
-        for (s.steps, ops) |step, *op| {
-            try r.openOp(op, step, &s.rels[step.build].built);
-            opened += 1;
+        // One worker opens its own: nobody else reads them, so a step short of memory can still take back what the
+        // probes can run without. Several share what the plan opened once (`Shared.owners`).
+        if (s.owners.len == 0) try r.openOps(ops, &opened, s.steps, s.rels, 1) else {
+            for (s.steps, ops, s.owners) |step, *op, *owner| {
+                try r.openOp(op, step, &s.rels[step.build].built, 1, if (step.fast != null) owner else null);
+                opened += 1;
+            }
         }
         const fact = &s.rels[s.fact];
         var x: Exec = .{
@@ -1761,10 +1815,7 @@ const Worker = struct {
         }
         for (x.lookup, 0..) |*l, i| l.* = i;
         // With no step there is no pair to make either.
-        x.aligned = for (ops) |*op| switch (op.*) {
-            .hash => break false,
-            inline else => |*o| if (!o.unique()) break false,
-        } else true;
+        x.aligned = Run.inPlace(ops);
         for (x.named, x.rows, x.tuples, 0..) |*named, *rows, *t, i| {
             if (!x.aligned) {
                 t.* = try a.alloc(u32, fold_rows);
@@ -1971,6 +2022,9 @@ const Rel = struct {
     row: usize,
     /// The positions something reads: a join key, a group key or an aggregate's argument.
     need: []const bool,
+    /// Those of `need` a fold, a predicate over the joined row or the row output reads: a key only its probe reads
+    /// is not among them.
+    read: []const bool = &.{},
     arms: []ArmScan,
     /// A dimension's kept rows, flat, by position, in the joined row's lanes.
     built: Batch = .{ .cols = &.{}, .num_rows = 0 },

@@ -74,6 +74,8 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         /// The decoded row group whose key dictionary `by_code` holds, entry by entry, as build rows
         /// (`probeAligned`). Its caller names the group: a dictionary's address or length says nothing of whose it is.
         mapped: ?u64 = null,
+        /// The index and the filter's set are another operation's (`share`): read, never changed or freed here.
+        borrowed: bool = false,
         narrowed: selection.SelectionVector = undefined,
         stats: Stats = .{},
 
@@ -198,18 +200,65 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
 
         fn deinitIndex(op: *Self) void {
             switch (op.index) {
-                .lookup => |j| j.dropBloom(op.optional.allocator()),
+                .lookup => |j| if (!op.borrowed) j.dropBloom(op.optional.allocator()),
                 .hash => |*h| {
                     h.probe_scratch.deinit();
-                    h.table.deinit();
+                    if (!op.borrowed) h.table.deinit();
                 },
             }
+        }
+
+        /// A further operation over `of`'s build, for another worker, so the build is read and indexed once however
+        /// many workers probe it. `of` outlives it, and is not probed, given a filter set or made to yield once it
+        /// is shared.
+        ///
+        /// A borrower only reads what it shares: the index (its keys, rows and Bloom filter) and the filter set.
+        /// Probing either takes a const pointer and writes nowhere inside it. All a borrower writes is its own: the
+        /// probe scratch, the masks, the code map, the counts in `stats`, and the `refused` flags of its two
+        /// allocators. So `yield` on a borrower gives back its masks and code map only, and the shared optional parts
+        /// stay charged to `of` until `of` is closed; whether they are built at all is settled before it is shared.
+        pub fn share(op: *Self, gpa: A, ledger: *Budget, of: *const Self) void {
+            op.* = .{
+                .charged = .{ .child = gpa, .budget = ledger },
+                .optional = .{ .child = gpa, .budget = ledger },
+                .reader = of.reader,
+                .borrowed = true,
+            };
+            op.lookup_arena = .init(op.charged.allocator());
+            op.arena = .init(op.optional.allocator());
+            op.index = switch (of.index) {
+                .lookup => |j| .{ .lookup = j },
+                .hash => |h| .{ .hash = .{ .table = h.table, .probe_scratch = .init(gpa, ledger) } },
+            };
+            op.filter = of.filter;
+            op.scratch = .{ .gpa = op.charged.allocator() };
+        }
+
+        /// The selective filter's set for an operation opened without one (`Plan.selective` false), from the same
+        /// build: for a plan that finds only after its indexes are built that a step will want it.
+        pub fn attachFilter(op: *Self, plan: Plan, build: Src) InitError!void {
+            if (op.filter != .off) return;
+            const build_reader = try BuildReader.open(plan.build);
+            var build_scratch: BuildReader.Scratch = .{ .gpa = op.charged.allocator() };
+            defer build_scratch.deinit();
+            const keys = build_reader.next(&build_scratch, build) catch |err| {
+                const refused = err == error.OutOfMemory and op.charged.refused.load(.monotonic);
+                return if (refused) error.JoinBuildExceedsBudget else err;
+            };
+            op.filter = setOf(op.arena.allocator(), keys) catch |err| off: {
+                if (!op.optional.refused.load(.monotonic)) return err;
+                op.optional.refused.store(false, .monotonic);
+                _ = op.arena.reset(.free_all);
+                break :off .off;
+            };
         }
 
         fn hasOptional(op: *const Self) bool {
             const bloomed = op.index == .lookup and op.index.lookup.keys == .hash and
                 op.index.lookup.keys.hash.bloom.len != 0;
-            return op.filter != .off or op.mask.len != 0 or op.match.len != 0 or op.by_code.len != 0 or bloomed;
+            // A borrowed set or Bloom filter holds no byte of this operation's to give back.
+            const held = !op.borrowed and (op.filter != .off or bloomed);
+            return held or op.mask.len != 0 or op.match.len != 0 or op.by_code.len != 0;
         }
 
         fn clearFilterScratch(op: *Self) void {
@@ -230,7 +279,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             op.mapped = null;
             _ = op.arena.reset(.free_all);
             op.filter = .off;
-            if (op.index == .lookup) op.index.lookup.dropBloom(a);
+            if (op.index == .lookup and !op.borrowed) op.index.lookup.dropBloom(a);
         }
 
         pub fn deinit(op: *Self) void {
@@ -631,6 +680,57 @@ test "key probe: every set shape and mixed widths agree with the unfiltered prob
         try testing.expectEqualSlices(Pair, &.{ .{ 1, 0 }, .{ 1, 2 } }, got.pairs[0..got.len]);
         try testing.expectEqual(@as(u64, if (selective) 1 else 3), got.probed);
     }
+}
+
+test "key probe: operations that share one build probe as their owner would, and give back only their own" {
+    // A build of single keys takes the lookup; one that repeats a key, the hash table. Either is read and indexed
+    // once, with its set from the start or attached later, and two more operations probe it.
+    const single: Batch = .{ .cols = &.{nullable(&.{ 5, 7, 9, 0 }, &.{ 1, 1, 1, 0 })}, .num_rows = 4 };
+    const repeated: Batch = .{ .cols = &.{nullable(&.{ 5, 7, 5, 0 }, &.{ 1, 1, 1, 0 })}, .num_rows = 4 };
+    const probe: Batch = .{ .cols = &.{nullable(&.{ 4, 6, 8, 4, 1, 6 }, &.{ 1, 1, 1, 1, 0, 1 })}, .num_rows = 6 };
+    const src = [_]bound_key.Source{.{ .producer = fact, .rows = .{ .batch = &probe } }};
+    for ([_]*const Batch{ &single, &repeated }) |build| for ([_]bool{ true, false }) |from_start| {
+        const p = planOf(true, .{ .add = 1 });
+        const want = try run(i32, i32, testing.allocator, p, build, &src, 3);
+        try testing.expect(want.len != 0 and want.probed < want.kept);
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var owner: KeyProbe(i32, i32) = undefined;
+        const built: bound_key.Source = .{ .producer = dim, .rows = .{ .batch = build } };
+        try owner.init(testing.allocator, &ledger, planOf(from_start, .{ .add = 1 }), built, 2);
+        try owner.attachFilter(p, built);
+        try testing.expectEqual(build == &single, owner.unique());
+        const owned = ledger.used.load(.monotonic);
+        var ops: [2]KeyProbe(i32, i32) = undefined;
+        for (&ops) |*op| op.share(testing.allocator, &ledger, &owner);
+        for (&ops) |*op| {
+            try testing.expectEqual(owner.unique(), op.unique());
+            var got: Ran = .{};
+            const prepared = try op.begin(src[0]);
+            var cursor: hash_join.Cursor = .{};
+            var done = false;
+            while (!done) {
+                var probe_rows: [3]u32 = undefined;
+                var build_rows: [3]u32 = undefined;
+                var pairs: hash_join.Pairs = .{ .probe = &probe_rows, .build = &build_rows };
+                done = try op.drain(&prepared, &cursor, &pairs);
+                for (probe_rows[0..pairs.len], build_rows[0..pairs.len]) |pr, br| {
+                    got.pairs[got.len] = .{ pr, br };
+                    got.len += 1;
+                }
+            }
+            try testing.expectEqualSlices(Pair, want.pairs[0..want.len], got.pairs[0..got.len]);
+            try testing.expectEqual(want.kept, op.stats.kept);
+            try testing.expectEqual(want.probed, op.stats.probed);
+            // What it can run without is not its own to give: the owner's set and index stay whole.
+            op.yield();
+        }
+        try testing.expect(ledger.used.load(.monotonic) >= owned);
+        for (&ops) |*op| op.deinit();
+        try testing.expectEqual(owned, ledger.used.load(.monotonic));
+        try testing.expect(owner.filter != .off);
+        owner.deinit();
+        try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+    };
 }
 
 test "key probe: a build with a selection is refused, and no allocation failure leaks or changes the pairs" {

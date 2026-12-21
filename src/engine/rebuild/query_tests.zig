@@ -661,26 +661,32 @@ test "rebuild query: a file read from its mapping answers and refuses as one rea
         try testing.expectEqual(@as(usize, 0), mapped.readers);
         try testing.expect(read.readers >= 2);
     }
-    // The ledger is drawn the same either way, so on one worker each limit answers both ways or neither.
-    var answered: usize = 0;
-    var refused: usize = 0;
+    // A pass draws the same from the ledger either way; only the reader's own few records differ. So on one worker
+    // the two ways answer from the same limit, to within a step or two of this walk: right at the limit either may
+    // be the one that still fits, and away from it each limit answers both ways or neither.
+    const step = 15_991;
+    var lowest: [2]usize = @splat(std.math.maxInt(usize));
+    var highest_refused: [2]usize = @splat(0);
     var limit: usize = 0;
-    while (limit < 100 * 15_991) : (limit += 15_991) {
-        var ok: [2]bool = undefined;
-        for (&ok, [_]query.Options.Read{ .mmap, .pread }) |*fits, way| {
+    while (limit < 100 * step) : (limit += step) {
+        for (&lowest, &highest_refused, [_]query.Options.Read{ .mmap, .pread }) |*fits, *refused, way| {
             const text = planTextWith(many_groups, limit, null, &why, .{ .read = way }) catch |err| {
                 try testing.expectEqual(error.ExceededMemoryBudget, err);
-                fits.* = false;
+                refused.* = limit;
                 continue;
             };
             testing.allocator.free(text);
-            fits.* = true;
+            fits.* = @min(fits.*, limit);
         }
-        errdefer std.debug.print("limit {d}: mapped {}, reader {}\n", .{ limit, ok[0], ok[1] });
-        try testing.expectEqual(ok[0], ok[1]);
-        if (ok[0]) answered += 1 else refused += 1;
     }
-    try testing.expect(answered > 2 and refused > 2);
+    errdefer std.debug.print("lowest {any}, highest refused {any}\n", .{ lowest, highest_refused });
+    for (lowest, highest_refused) |fits, refused| {
+        try testing.expect(fits > 2 * step and fits < 97 * step);
+        try testing.expect(refused < fits + 2 * step);
+    }
+    try testing.expect(@max(lowest[0], lowest[1]) - @min(lowest[0], lowest[1]) <= 2 * step);
+    const top = @max(highest_refused[0], highest_refused[1]);
+    try testing.expect(top - @min(highest_refused[0], highest_refused[1]) <= 2 * step);
 }
 
 test "rebuild query: an arm's cast that could lose a value is declined, never skipped" {
@@ -4071,7 +4077,20 @@ test "rebuild query: a dimension's text and integer columns reach the fold by co
         \\
     , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
         "d.k GROUP BY d.g");
-    try testing.expectEqual(@as(usize, 2), both.coded);
+    // The key `k` is read by the probe alone here, and so is not held by value: only `g` is.
+    try testing.expectEqual(@as(usize, 1), both.coded);
+    // Once the fold reads the key too, both are.
+    const keyed = try expectText(
+        \\{"g":"g2","m":197,"n":2018}
+        \\{"g":"g4","m":199,"n":2028}
+        \\{"g":"g1","m":196,"n":2022}
+        \\{"g":"g3","m":198,"n":2025}
+        \\{"g":"g0","m":195,"n":2014}
+        \\{"g":null,"m":null,"n":1515}
+        \\
+    , "SELECT d.g, max(d.k) AS m, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
+        "d.k GROUP BY d.g");
+    try testing.expectEqual(@as(usize, 2), keyed.coded);
     _ = try expectText(
         \\{"g":"g2","k":37,"n":3}
         \\{"g":"g0","k":40,"n":3}

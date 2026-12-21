@@ -165,7 +165,9 @@ pub const GroupKeyResolver = struct {
         return self.resolveAt(allocator, table, key_cols, row, agg_calls, pos_base + row);
     }
 
-    fn resolveAt(
+    /// `resolve` for a row whose place in the input, `at`, is not its row past a base: one row of a dictionary, asked
+    /// for by the first input row that holds it.
+    pub fn resolveAt(
         self: *GroupKeyResolver,
         allocator: std.mem.Allocator,
         table: *GroupTable,

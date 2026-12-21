@@ -4729,3 +4729,90 @@ test "rebuild query: a window with few rows left puts its groups before those th
         "o.o_custkey = c.c_custkey WHERE o.o_orderkey > 1000 GROUP BY c.c_nationkey");
     try testing.expectEqual(@as(u64, 2), order.windows);
 }
+
+test "rebuild query: one key held by more of a build's values than a batch has rows groups by its code" {
+    // `kd` holds 200 keys `k`, three rows each, and a text `s` for each key; the few rows of `kf` its WHERE keeps
+    // make batches of fewer joined rows than that, over three row groups. Each worker asks its table for a value's
+    // group once and every later row reads it by its code; the rows `kd` has no key for are padded and share the
+    // NULL slot. The frozen CLI's rows, in the order it first meets each group, whichever worker met it; a call
+    // that reads the key folds beside it.
+    const text = try expectText(
+        \\{"s":"key-37","n":3,"lo":"key-37","v":3}
+        \\{"s":"key-74","n":3,"lo":"key-74","v":6}
+        \\{"s":"key-40","n":3,"lo":"key-40","v":0}
+        \\{"s":"key-77","n":3,"lo":"key-77","v":3}
+        \\{"s":"key-114","n":3,"lo":"key-114","v":6}
+        \\{"s":"key-80","n":3,"lo":"key-80","v":0}
+        \\{"s":"key-117","n":3,"lo":"key-117","v":3}
+        \\{"s":"key-154","n":3,"lo":"key-154","v":6}
+        \\{"s":"key-120","n":3,"lo":"key-120","v":0}
+        \\{"s":"key-157","n":3,"lo":"key-157","v":3}
+        \\{"s":"key-194","n":3,"lo":"key-194","v":6}
+        \\{"s":"key-160","n":3,"lo":"key-160","v":0}
+        \\{"s":"key-197","n":3,"lo":"key-197","v":3}
+        \\{"s":null,"n":2,"lo":null,"v":2}
+        \\
+    , "SELECT d.s, count(*) AS n, min(d.s) AS lo, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd.parquet' d ON f.k = d.k WHERE f.v < 3 GROUP BY d.s");
+    try testing.expectEqual(@as(u64, 41), text.by_code);
+    // An integer key, the join's own.
+    const int = try expectText(
+        \\{"k":37,"n":3}
+        \\{"k":74,"n":3}
+        \\{"k":40,"n":3}
+        \\{"k":77,"n":3}
+        \\{"k":114,"n":3}
+        \\{"k":80,"n":3}
+        \\{"k":117,"n":3}
+        \\{"k":154,"n":3}
+        \\{"k":120,"n":3}
+        \\{"k":157,"n":3}
+        \\{"k":194,"n":3}
+        \\{"k":160,"n":3}
+        \\{"k":197,"n":3}
+        \\{"k":null,"n":2}
+        \\
+    , "SELECT d.k, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < " ++
+        "3 GROUP BY d.k");
+    try testing.expectEqual(@as(u64, 41), int.by_code);
+    // No call at all: the groups are all there is.
+    const bare = try expectText(
+        \\{"s":"key-37"}
+        \\{"s":"key-74"}
+        \\{"s":"key-40"}
+        \\{"s":"key-77"}
+        \\{"s":"key-114"}
+        \\{"s":"key-80"}
+        \\{"s":"key-117"}
+        \\{"s":"key-154"}
+        \\{"s":"key-120"}
+        \\{"s":"key-157"}
+        \\{"s":"key-194"}
+        \\{"s":"key-160"}
+        \\{"s":"key-197"}
+        \\{"s":null}
+        \\
+    , "SELECT d.s FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < 3 GROUP BY d.s");
+    try testing.expectEqual(@as(u64, 41), bare.by_code);
+    // Fewer values than a batch's rows fold by code a window at a time, as they did, and so do two keys.
+    const few = try expectText(
+        \\{"i_category":"cat-2","n":1000,"q":51596,"top":"cat-2"}
+        \\{"i_category":null,"n":1000,"q":49117,"top":null}
+        \\{"i_category":"cat-3","n":835,"q":42523,"top":"cat-3"}
+        \\{"i_category":"cat-0","n":1001,"q":51488,"top":"cat-0"}
+        \\{"i_category":"cat-1","n":1164,"q":57776,"top":"cat-1"}
+        \\
+    , "SELECT i.i_category, count(*) AS n, sum(ss.ss_quantity) AS q, max(i.i_category) AS top FROM " ++
+        "'store_sales.parquet' ss LEFT JOIN 'item.parquet' i ON ss.ss_item_sk = i.i_item_sk GROUP BY " ++
+        "i.i_category");
+    try testing.expectEqual(@as(u64, 0), few.by_code);
+    const two = try expectText(
+        \\{"i_category":"cat-0","i_item_sk":12,"n":17}
+        \\{"i_category":"cat-2","i_item_sk":22,"n":17}
+        \\{"i_category":"cat-2","i_item_sk":2,"n":16}
+        \\
+    , "SELECT i.i_category, i.i_item_sk, count(*) AS n FROM 'store_sales.parquet' ss LEFT JOIN " ++
+        "'item.parquet' i ON ss.ss_item_sk = i.i_item_sk WHERE ss.ss_quantity > 99 GROUP BY i.i_category," ++
+        " i.i_item_sk");
+    try testing.expectEqual(@as(u64, 0), two.by_code);
+}

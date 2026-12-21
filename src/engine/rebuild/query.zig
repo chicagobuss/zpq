@@ -79,6 +79,8 @@ pub const Stats = struct {
     readers: usize = 0,
     /// Row groups' join keys that arrived as the codes of their dictionary (`Run.codedKeys`).
     keys_coded: usize = 0,
+    /// Joined rows that took their group from their key's code (`Run.foldByCode`).
+    by_code: u64 = 0,
 };
 
 /// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
@@ -1348,6 +1350,92 @@ const Run = struct {
         }
     }
 
+    /// GROUP BY one column of a build that is held by more values than the batch has rows (`Coded`), which
+    /// `builtColumn` would hand over plain, to be hashed row by row: a joined row's group is its code's, asked of
+    /// the table once for each value this worker meets and kept in `x.group_of`. No row's key is made, hashed or
+    /// compared, however many values the column holds, and the calls fold as they do after any key. The last slot
+    /// is NULL's: a padded row and a NULL value read it, and need no path of their own.
+    ///
+    /// A kept id is as good as asking the table again, for two reasons. A table numbers its groups in the order it
+    /// makes them and renumbers none while it grows, and no worker's is cleared before the merge. And a table keeps
+    /// the least position a group was asked from (`GroupTable.getOrInsert`), which here is the position of the one
+    /// row that asks: a worker's positions only rise, row by row in a batch, batch by batch in a job
+    /// (`JoinedBatch.first`) and job by job (`Worker.claim`), so the first row to hold a value is the least.
+    ///
+    /// False leaves the batch to the path every other key takes: this batch when it has rows enough, and every
+    /// later one too when the ledger has no room for the map or the table's ids are not groups (a sketch, a
+    /// discovery).
+    fn foldByCode(r: *Run, x: *Exec, by: GroupCode, batch: *const JoinedBatch) !bool {
+        const none = std.math.maxInt(u32);
+        const table = x.table;
+        const coded = x.rels[by.rel].coded[by.pos].?;
+        const values = switch (coded.dict) {
+            inline else => |d| d.values.len,
+        };
+        if (table.sketch != null or table.discovery != null) x.group_code = null;
+        // With no more values than rows the shipping fold groups the window by code itself (`builtColumn`), and
+        // folds its calls by code too, which measured faster than by row for a small dictionary.
+        if (values <= batch.num_rows) return false;
+        if (x.group_code != null and x.group_of.len == 0) {
+            if (x.optional.allocator().alloc(u32, values + 1)) |map| {
+                @memset(map, none);
+                x.group_of = map;
+            } else |_| x.group_code = null;
+        }
+        if (x.group_code == null) return false;
+
+        const a = x.fold_arena.allocator();
+        const n = batch.num_rows;
+        const at = batch.rows[by.rel].?[0..n];
+        const ids = try a.alloc(u32, n);
+        @memset(ids, 0);
+        var resolver = agg.GroupKeyResolver.init(&.{coded.dict});
+        defer resolver.deinit(a);
+        // The resolver's own memo is by a text's address, which this map already stands in for.
+        resolver.memo_on = false;
+        var it = batch.sel.iterator();
+        while (it.next()) |row| {
+            const code = if (at[row] == hash_join.EMPTY) hash_join.EMPTY else coded.of_row[at[row]];
+            const slot = @min(code, values);
+            if (x.group_of[slot] == none) {
+                const pos = batch.first + row;
+                x.group_of[slot] = if (slot < values)
+                    try resolver.resolveAt(a, table, &.{coded.dict}, slot, x.q.calls, pos)
+                else
+                    try resolver.resolveAt(a, table, &.{try nullOf(a, coded.dict)}, 0, x.q.calls, pos);
+            }
+            ids[row] = x.group_of[slot];
+        }
+        r.stats.by_code += batch.sel.count();
+        // The calls fold by row here, which reads a column's values: one that came as codes is given them, as the
+        // shipping fold gives them (`ChunkFold.fold`) wherever it does not group by code.
+        const cols = try r.present(a, x, by.reads, batch.rows, n);
+        for (cols, by.reads) |*col, read| if (read) {
+            col.* = try agg_coded.materialize(a, col.*);
+        };
+        const joined: Batch = .{ .cols = cols, .num_rows = n };
+        for (0..x.q.calls.len) |k| {
+            try agg.updateTableGroupedWithContext(a, r.gpa, table, ids, k, x.q.calls, &joined, x.lookup, batch.sel, .{
+                .winner_charge = x.winner,
+            });
+        }
+        return true;
+    }
+
+    /// One NULL row of `dict`'s type.
+    fn nullOf(a: std.mem.Allocator, dict: Batch.Column) !Batch.Column {
+        const absent = try a.alloc(u32, 1);
+        absent[0] = 0;
+        return switch (dict) {
+            inline else => |d, tag| @unionInit(Batch.Column, @tagName(tag), .{
+                .values = d.values[0..1],
+                .def_levels = absent,
+                .max_def = 1,
+                .has_nulls = true,
+            }),
+        };
+    }
+
     /// Folds one batch of joined rows: those of its selection the joined-row predicate keeps, the columns the keys
     /// and calls read presented in the joined row's layout, through the shipping grouped or scalar fold or to the
     /// rows. Everything it allocates is `x.fold_arena`'s, which its caller reset before it made the batch.
@@ -1361,8 +1449,9 @@ const Run = struct {
         }
         const kept = sel.count();
         if (kept == 0) return;
-        const cols = try r.present(a, x, x.reads, batch.rows, n);
         r.stats.pairs += kept;
+        if (x.group_code) |by| if (try r.foldByCode(x, by, &batch)) return;
+        const cols = try r.present(a, x, x.reads, batch.rows, n);
         if (x.row_sink) |sink| {
             try sink.append(r.gpa, r.ledger, cols, x.q.outputs.?, x.q.keys.?, sel, x.job, batch.first);
             return;
@@ -1612,6 +1701,7 @@ const Run = struct {
             .reads = reads,
             .filter = p.aggregate.filter,
             .filter_reads = filter_reads,
+            .group_code = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, reads.len) else null,
             .jobs = jobs.items,
             .owners = owners,
             .stripes = if (comptime builtin.is_test) r.options.claim == .reverse else false,
@@ -1645,6 +1735,7 @@ const Run = struct {
             r.stats.windows += w.run.stats.windows;
             r.stats.readers += w.run.stats.readers;
             r.stats.keys_coded += w.run.stats.keys_coded;
+            r.stats.by_code += w.run.stats.by_code;
             r.stats.kept += w.run.stats.kept;
             r.stats.probed += w.run.stats.probed;
             // Which worker met which error is a race, so timing must not pick the one reported: it is the earliest
@@ -1707,6 +1798,7 @@ const Shared = struct {
     /// The predicate over joined rows (`Plan.aggregate.filter`), and the columns it reads.
     filter: ?filter_ast.Filter,
     filter_reads: []const bool,
+    group_code: ?GroupCode = null,
     jobs: []const Job,
     /// With several workers: every step's operator, opened once over its build. A worker's integer probes share
     /// their indexes and sets and never write to them; a hash step's entry only keeps the steps' places.
@@ -1799,9 +1891,12 @@ const Worker = struct {
             .filter = s.filter,
             .filter_reads = s.filter_reads,
             .lookup = try a.alloc(?usize, s.reads.len),
+            .group_code = if (w.row_sink == null) s.group_code else null,
+            .optional = .{ .child = r.gpa, .budget = r.ledger },
             .fold_arena = .init(charged),
         };
         defer x.fold_arena.deinit();
+        defer x.optional.allocator().free(x.group_of);
         for (x.keys) |*arena| arena.* = .init(charged);
         defer for (x.keys) |*arena| arena.deinit();
         for (x.on_arenas) |*arena| arena.* = .init(charged);
@@ -2042,6 +2137,26 @@ const Coded = struct {
     of_row: []const u32,
 };
 
+/// GROUP BY one column of a build that is held by value: where it is, and the joined row's columns the calls read,
+/// which the key is among only if a call reads it too (`Run.foldByCode`).
+const GroupCode = struct {
+    rel: usize,
+    pos: usize,
+    reads: []const bool,
+};
+
+fn groupCode(a: std.mem.Allocator, q: *const BoundQuery, rels: []const Rel, stream: usize, leaves: usize) !?GroupCode {
+    const keys = q.keys orelse return null;
+    if (keys.len != 1 or keys[0] != .col_ref) return null;
+    const col = keys[0].col_ref.col_idx;
+    for (rels, 0..) |*rel, i| {
+        if (i == stream or col < rel.row or col >= rel.row + rel.need.len) continue;
+        if (rel.coded[col - rel.row] == null) return null;
+        return .{ .rel = i, .pos = col - rel.row, .reads = try agg_plan.consumedColumns(a, q.calls, null, leaves) };
+    }
+    return null;
+}
+
 /// The most values a built column is held by: past these the shipping fold no longer groups by code alone
 /// (`agg_coded.MAX_COMPOSITE`). Fewer under test, where no fixture holds that many.
 const dict_cap: usize = if (builtin.is_test) 1 << 8 else 1 << 16;
@@ -2157,6 +2272,11 @@ const Exec = struct {
     filter: ?filter_ast.Filter,
     filter_reads: []const bool,
     lookup: []?usize,
+    /// `Run.foldByCode`: the key it groups by, until it has to give the way up; this worker's group of each of the
+    /// key's values and, last, of NULL; and what charges that map, which the query can answer without.
+    group_code: ?GroupCode = null,
+    group_of: []u32 = &.{},
+    optional: core_memory.Charged,
     fold_arena: std.heap.ArenaAllocator,
     /// The fact row group being probed: its arm, decoded columns and key batch.
     arm: ?*const ArmScan = null,

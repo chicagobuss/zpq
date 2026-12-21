@@ -983,6 +983,11 @@ const Run = struct {
         const probed: @FieldType(bound_key.Source, "rows") = .{ .batch = reached, .selected = selected };
         switch (x.ops[k]) {
             inline else => |*op, tag| {
+                // An inner join against an empty build keeps no row, whatever its key (matching the CLI).
+                if (if (tag == .hash) x.rels[step.build].built.num_rows == 0 else op.empty()) {
+                    op.stats.kept += if (selected) |s| s.count() else reached.num_rows;
+                    return;
+                }
                 const prepared = if (tag == .hash)
                     try op.begin(reached.cols, reached.num_rows, selected)
                 else

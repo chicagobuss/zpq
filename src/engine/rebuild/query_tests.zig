@@ -4775,6 +4775,27 @@ test "rebuild query: one key held by more of a build's values than a batch has r
     , "SELECT d.k, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < " ++
         "3 GROUP BY d.k");
     try testing.expectEqual(@as(u64, 41), int.by_code);
+    // A call reading a coded build column (d.g has 5 values <= 41 rows) must materialize before updateTableGroupedWithContext.
+    // Verbatim frozen db97b030 CLI output at -j1:
+    const coded_call = try expectText(
+        \\{"k":37,"n":3,"lo":"g2","hi":"g2"}
+        \\{"k":74,"n":3,"lo":"g4","hi":"g4"}
+        \\{"k":40,"n":3,"lo":"g0","hi":"g0"}
+        \\{"k":77,"n":3,"lo":"g2","hi":"g2"}
+        \\{"k":114,"n":3,"lo":"g4","hi":"g4"}
+        \\{"k":80,"n":3,"lo":"g0","hi":"g0"}
+        \\{"k":117,"n":3,"lo":"g2","hi":"g2"}
+        \\{"k":154,"n":3,"lo":"g4","hi":"g4"}
+        \\{"k":120,"n":3,"lo":"g0","hi":"g0"}
+        \\{"k":157,"n":3,"lo":"g2","hi":"g2"}
+        \\{"k":194,"n":3,"lo":"g4","hi":"g4"}
+        \\{"k":160,"n":3,"lo":"g0","hi":"g0"}
+        \\{"k":197,"n":3,"lo":"g2","hi":"g2"}
+        \\{"k":null,"n":2,"lo":null,"hi":null}
+        \\
+    , "SELECT d.k, count(*) AS n, min(d.g) AS lo, max(d.g) AS hi FROM 'kf.parquet' f LEFT JOIN " ++
+        "'kd.parquet' d ON f.k = d.k WHERE f.v < 3 GROUP BY d.k");
+    try testing.expectEqual(@as(u64, 41), coded_call.by_code);
     // No call at all: the groups are all there is.
     const bare = try expectText(
         \\{"s":"key-37"}
@@ -4829,25 +4850,47 @@ test "rebuild query: empty build with computed key returns 0 rows on INNER and o
 
     const pf = try std.fmt.allocPrint(a, "{s}/f.parquet", .{tmp.path});
     const pd = try std.fmt.allocPrint(a, "{s}/d.parquet", .{tmp.path});
-    const specs = [_]struct { path: []const u8, name: []const u8, vals: [2]i64 }{
-        .{ .path = pf, .name = "id", .vals = .{ 1, 2 } },
-        .{ .path = pd, .name = "i8", .vals = .{ 10, 20 } },
-    };
-    for (specs) |spec| {
-        var vals = spec.vals;
+    const pr = try std.fmt.allocPrint(a, "{s}/r.parquet", .{tmp.path});
+    {
+        var ids = [_]i64{ 1, 2 };
+        var ks = [_]i64{ 10, 10 };
         const cols = [_]expr_agg.OutputCol{
-            .{ .name = spec.name, .col = .{ .i64 = .{ .values = &vals } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "id", .col = .{ .i64 = .{ .values = &ids } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "k", .col = .{ .i64 = .{ .values = &ks } }, .parquet_type = .INT64, .nullable = false },
         };
-        const fd = try engine_write.createFile(spec.path);
+        const fd = try engine_write.createFile(pf);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, ids.len, .SNAPPY, .{}, .{});
+    }
+    {
+        var vals = [_]i64{ 10, 20 };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "i8", .col = .{ .i64 = .{ .values = &vals } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd = try engine_write.createFile(pd);
         defer local_fs.close(fd);
         var sink: engine_write.FdSink = .{ .fd = fd };
         _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, vals.len, .SNAPPY, .{}, .{});
     }
+    {
+        var ks = [_]i64{ 10, 10 };
+        var vs = [_]i64{ 1, 2 };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i64 = .{ .values = &ks } }, .parquet_type = .INT64, .nullable = false },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = &vs } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd = try engine_write.createFile(pr);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, ks.len, .SNAPPY, .{}, .{});
+    }
 
     // Verbatim frozen db97b030 CLI output at -j1:
-    //   INNER count: {"n":0}
-    //   INNER rows:  (empty)
-    //   LEFT CTE:    zpq query: integer overflow in +
+    //   INNER count / rows:          {"n":0} / (empty)
+    //   LEFT CTE:                    zpq query: integer overflow in +
+    //   INNER pair (empty 2nd/1st):  {"n":0} / {"n":0}
+    //   LEFT pair CTE:               zpq query: integer overflow in +
     const inner_count = try std.fmt.allocPrint(
         a,
         "SELECT count(*) AS n FROM '{s}' f JOIN '{s}' d ON f.id + 9223372036854775807 = d.i8 WHERE d.i8 < 0",
@@ -4863,10 +4906,34 @@ test "rebuild query: empty build with computed key returns 0 rows on INNER and o
         "WITH d AS (SELECT i8 FROM '{s}' WHERE i8 < 0) SELECT count(*) AS n FROM '{s}' f LEFT JOIN d ON f.id + 9223372036854775807 = d.i8",
         .{ pd, pf },
     );
+    const pair_inner_2nd = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS n FROM '{s}' f JOIN '{s}' r ON f.k = r.k JOIN '{s}' d ON f.id + 9223372036854775807 = d.i8 WHERE d.i8 < 0",
+        .{ pf, pr, pd },
+    );
+    const pair_inner_1st = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS n FROM '{s}' f JOIN '{s}' d ON f.id + 9223372036854775807 = d.i8 JOIN '{s}' r ON f.k = r.k WHERE d.i8 < 0",
+        .{ pf, pd, pr },
+    );
+    const pair_left = try std.fmt.allocPrint(
+        a,
+        "WITH d AS (SELECT i8 FROM '{s}' WHERE i8 < 0) SELECT count(*) AS n FROM '{s}' f JOIN '{s}' r ON f.k = r.k LEFT JOIN d ON f.id + 9223372036854775807 = d.i8",
+        .{ pd, pf, pr },
+    );
     _ = try expectText(
         \\{"n":0}
         \\
     , inner_count);
     _ = try expectText("", inner_rows);
     try expectRaised(error.IntegerOverflowAdd, left_cte);
+    _ = try expectText(
+        \\{"n":0}
+        \\
+    , pair_inner_2nd);
+    _ = try expectText(
+        \\{"n":0}
+        \\
+    , pair_inner_1st);
+    try expectRaised(error.IntegerOverflowAdd, pair_left);
 }

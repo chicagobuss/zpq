@@ -386,6 +386,11 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             return op.index == .lookup;
         }
 
+        /// Whether the build holds no non-null key: an inner join keeps no row without reading the probe key.
+        pub fn empty(op: *const Self) bool {
+            return op.index == .lookup and op.index.lookup.n == 0;
+        }
+
         /// For a `unique` build, the batch's join in place: the key is evaluated once, each row `sel` keeps gets its
         /// build row in `rows` when that is wanted (`hash_join.EMPTY` without a match), and unless `keep` a row
         /// without a match leaves `sel`. `src.rows.selected` is `sel` or null. No pairs. `group` names the decoded

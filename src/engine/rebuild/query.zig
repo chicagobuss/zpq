@@ -22,11 +22,13 @@ const stage_mod = @import("stage.zig");
 const File = sources.File;
 const local_reader = @import("../../io/local_reader.zig");
 const agg = @import("../../core/expr/agg.zig");
+const agg_dense = @import("../../core/expr/agg_dense.zig");
 const grouped = @import("../../core/consumer/scan.zig");
 const key_decode = @import("../../core/scan/key_decode.zig");
 const lane_load = @import("../lane_load.zig");
 const schema = @import("../../core/schema.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const statistics = @import("../../core/parquet/statistics.zig");
 const column_mod = @import("../../core/parquet/column.zig");
 const agg_column = @import("../../core/consumer/agg_column.zig");
 const agg_coded = @import("../../core/expr/agg_coded.zig");
@@ -1355,31 +1357,36 @@ const Run = struct {
         }
     }
 
-    /// GROUP BY one column of a build that is held by more values than the batch has rows (`Coded`), which
-    /// `builtColumn` would hand over plain, to be hashed row by row: a joined row's group is its code's, asked of
-    /// the table once for each value this worker meets and kept in `x.group_of`. No row's key is made, hashed or
-    /// compared, however many values the column holds, and the calls fold as they do after any key. The last slot
-    /// is NULL's: a padded row and a NULL value read it, and need no path of their own.
+    /// GROUP BY one column that maps each row to a small code: either a build's value code (`Coded`), which
+    /// `builtColumn` would hand over plain when there are more values than rows, or `value - lo` for a lone signed
+    /// integer (`INT8`–`INT64`) of the scanned table bounded by its footers (`IntRange`). A row's group is its slot's,
+    /// asked of the table once for each value this worker meets and kept in `x.group_of`. The last slot is NULL's: a
+    /// padded row and a NULL value read it, and need no path of their own. A range key outside the footers' bounds
+    /// asks the table directly, so correctness never depends on statistics.
     ///
-    /// A kept id is as good as asking the table again, for two reasons. A table numbers its groups in the order it
+    /// A kept id is as good as asking the table again, for two reasons. Every slot stands for one fixed key value
+    /// distinct from every other slot and from every out-of-range value; a table numbers its groups in the order it
     /// makes them and renumbers none while it grows, and no worker's is cleared before the merge. And a table keeps
     /// the least position a group was asked from (`GroupTable.getOrInsert`), which here is the position of the one
     /// row that asks: a worker's positions only rise, row by row in a batch, batch by batch in a job
     /// (`JoinedBatch.first`) and job by job (`Worker.claim`), so the first row to hold a value is the least.
     ///
-    /// False leaves the batch to the path every other key takes: this batch when it has rows enough, and every
-    /// later one too when the ledger has no room for the map or the table's ids are not groups (a sketch, a
-    /// discovery).
+    /// False leaves the batch to the path every other key takes: this batch when it has rows enough (`values <=
+    /// batch.num_rows`), and every later one too when the ledger has no room for the map or the table's ids are not
+    /// groups (a sketch, a discovery).
     fn foldByCode(r: *Run, x: *Exec, by: GroupCode, batch: *const JoinedBatch) !bool {
         const none = std.math.maxInt(u32);
         const table = x.table;
-        const coded = x.rels[by.rel].coded[by.pos].?;
-        const values = switch (coded.dict) {
-            inline else => |d| d.values.len,
+        const values: usize = switch (by.source) {
+            .coded => switch (x.rels[by.rel].coded[by.pos].?.dict) {
+                inline else => |d| d.values.len,
+            },
+            .range => |rg| rg.values,
         };
         if (table.sketch != null or table.discovery != null) x.group_code = null;
-        // With no more values than rows the shipping fold groups the window by code itself (`builtColumn`), and
-        // folds its calls by code too, which measured faster than by row for a small dictionary.
+        // With no more values than rows the shipping fold groups the window by code itself (`builtColumn`,
+        // `codePlainKeys`) and folds its calls by entry too, which measured faster than per-row folding for a small
+        // dictionary or small integer range.
         if (values <= batch.num_rows) return false;
         if (x.group_code != null and x.group_of.len == 0) {
             if (x.optional.allocator().alloc(u32, values + 1)) |map| {
@@ -1391,25 +1398,80 @@ const Run = struct {
 
         const a = x.fold_arena.allocator();
         const n = batch.num_rows;
-        const at = batch.rows[by.rel].?[0..n];
         const ids = try a.alloc(u32, n);
         @memset(ids, 0);
-        var resolver = agg.GroupKeyResolver.init(&.{coded.dict});
-        defer resolver.deinit(a);
-        // The resolver's own memo is by a text's address, which this map already stands in for.
-        resolver.memo_on = false;
-        var it = batch.sel.iterator();
-        while (it.next()) |row| {
-            const code = if (at[row] == hash_join.EMPTY) hash_join.EMPTY else coded.of_row[at[row]];
-            const slot = @min(code, values);
-            if (x.group_of[slot] == none) {
-                const pos = batch.first + row;
-                x.group_of[slot] = if (slot < values)
-                    try resolver.resolveAt(a, table, &.{coded.dict}, slot, x.q.calls, pos)
+        switch (by.source) {
+            .coded => {
+                const coded = x.rels[by.rel].coded[by.pos].?;
+                const at = batch.rows[by.rel].?[0..n];
+                var resolver = agg.GroupKeyResolver.init(&.{coded.dict});
+                defer resolver.deinit(a);
+                // The resolver's own memo is by a text's address, which this map already stands in for.
+                resolver.memo_on = false;
+                var it = batch.sel.iterator();
+                while (it.next()) |row| {
+                    const code = if (at[row] == hash_join.EMPTY) hash_join.EMPTY else coded.of_row[at[row]];
+                    const slot = @min(code, values);
+                    if (x.group_of[slot] == none) {
+                        const pos = batch.first + row;
+                        x.group_of[slot] = if (slot < values)
+                            try resolver.resolveAt(a, table, &.{coded.dict}, slot, x.q.calls, pos)
+                        else
+                            try resolver.resolveAt(a, table, &.{try nullOf(a, coded.dict)}, 0, x.q.calls, pos);
+                    }
+                    ids[row] = x.group_of[slot];
+                }
+            },
+            .range => |rg| {
+                const key_col = if (batch.rows[by.rel]) |at|
+                    try r.factColumn(a, &x.rels[by.rel], x.arm, x.decoded, by.pos, at[0..n])
                 else
-                    try resolver.resolveAt(a, table, &.{try nullOf(a, coded.dict)}, 0, x.q.calls, pos);
-            }
-            ids[row] = x.group_of[slot];
+                    try r.factWindow(a, x, by.pos, n);
+                var resolver = agg.GroupKeyResolver.init(&.{key_col});
+                defer resolver.deinit(a);
+                resolver.memo_on = false;
+                const null_def = [_]u32{0};
+                switch (key_col) {
+                    inline .i32, .i64 => |c, tag| {
+                        const T = @TypeOf(c.dict[0]);
+                        const is_coded = c.codesOnly();
+                        var one = [1]T{0};
+                        const val_col: Batch.Column = @unionInit(Batch.Column, @tagName(tag), .{ .values = &one });
+                        const null_col: Batch.Column = @unionInit(Batch.Column, @tagName(tag), .{
+                            .values = &one,
+                            .def_levels = &null_def,
+                            .max_def = 1,
+                            .has_nulls = true,
+                        });
+                        var it = batch.sel.iterator();
+                        while (it.next()) |row| {
+                            const pos = batch.first + row;
+                            if (c.def_levels) |dl| if (dl[row] < c.max_def) {
+                                if (x.group_of[values] == none) {
+                                    one[0] = 0;
+                                    x.group_of[values] = try resolver.resolveAt(a, table, &.{null_col}, 0, x.q.calls, pos);
+                                }
+                                ids[row] = x.group_of[values];
+                                continue;
+                            };
+                            const v: T = if (is_coded) c.dict[c.codes.?[row]] else c.values[row];
+                            const diff: u64 = @as(u64, @bitCast(@as(i64, v))) -% @as(u64, @bitCast(rg.lo));
+                            if (diff < values) {
+                                const slot: usize = @intCast(diff);
+                                if (x.group_of[slot] == none) {
+                                    one[0] = v;
+                                    x.group_of[slot] = try resolver.resolveAt(a, table, &.{val_col}, 0, x.q.calls, pos);
+                                }
+                                ids[row] = x.group_of[slot];
+                            } else {
+                                one[0] = v;
+                                ids[row] = try resolver.resolveAt(a, table, &.{val_col}, 0, x.q.calls, pos);
+                            }
+                        }
+                    },
+                    else => unreachable,
+                }
+            },
         }
         r.stats.by_code += batch.sel.count();
         // The calls fold by row here, which reads a column's values: one that came as codes is given them, as the
@@ -1706,7 +1768,7 @@ const Run = struct {
             .reads = reads,
             .filter = p.aggregate.filter,
             .filter_reads = filter_reads,
-            .group_code = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, reads.len) else null,
+            .group_code = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, n, reads.len) else null,
             .jobs = jobs.items,
             .owners = owners,
             .stripes = if (comptime builtin.is_test) r.options.claim == .reverse else false,
@@ -2142,22 +2204,96 @@ const Coded = struct {
     of_row: []const u32,
 };
 
-/// GROUP BY one column of a build that is held by value: where it is, and the joined row's columns the calls read,
-/// which the key is among only if a call reads it too (`Run.foldByCode`).
+const IntRange = struct { lo: i64, values: usize };
+
+/// GROUP BY one column that maps each row to a small code: either a build's value code (`Coded`) or `value - lo`
+/// for a lone signed integer (`INT8`–`INT64`) of the scanned table bounded by its footers (`range`). `reads` are
+/// the joined row's columns the calls read, which the key is among only if a call reads it too (`Run.foldByCode`).
 const GroupCode = struct {
     rel: usize,
     pos: usize,
+    source: union(enum) { coded, range: IntRange },
     reads: []const bool,
 };
 
-fn groupCode(a: std.mem.Allocator, q: *const BoundQuery, rels: []const Rel, stream: usize, leaves: usize) !?GroupCode {
+fn factIntRange(rel: *const Rel, pos: usize, workers: usize) ?IntRange {
+    if (rel.staged != null or rel.arms.len == 0) return null;
+    // Taken: signed integers (INT8–INT64). Not taken: unsigned integers (UINT8–UINT64) and temporal keys (DATE, TIME, TIMESTAMP).
+    const ty = rel.of.types[pos];
+    if (ty != .int or bound_key.storedBits(ty.int) == null) return null;
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    var rows: u64 = 0;
+    var have = false;
+    for (rel.arms) |arm| {
+        if (arm.of.empty) continue;
+        const leaf = switch (arm.of.values[pos]) {
+            .leaf => |l| l,
+            .cast, .constant => return null,
+        };
+        const elem = metadata.leafSchemaElement(&arm.file.meta, leaf) orelse return null;
+        if (!statistics.signedIntOrder(elem)) return null;
+        for (arm.file.meta.row_groups.items, 0..) |*rg, rg_idx| {
+            if (pruned(arm.file, arm.of.filter, rg_idx) or rg.num_rows <= 0) continue;
+            if (leaf >= rg.columns.items.len) return null;
+            rows +|= @intCast(rg.num_rows);
+            const cm = rg.columns.items[leaf].meta_data orelse return null;
+            if (elem.type == null or cm.type != elem.type.?) return null;
+            const cs = statistics.chunkStats(rg, leaf, &arm.file.meta, .corroborated);
+            if (cs.bounds) |b| {
+                const r_lo: i64, const r_hi: i64 = switch (cm.type) {
+                    .INT32 => if (b.min.len == 4 and b.max.len == 4)
+                        .{ std.mem.readInt(i32, b.min[0..4], .little), std.mem.readInt(i32, b.max[0..4], .little) }
+                    else
+                        return null,
+                    .INT64 => if (b.min.len == 8 and b.max.len == 8)
+                        .{ std.mem.readInt(i64, b.min[0..8], .little), std.mem.readInt(i64, b.max[0..8], .little) }
+                    else
+                        return null,
+                    else => return null,
+                };
+                lo = @min(lo, r_lo);
+                hi = @max(hi, r_hi);
+                have = true;
+            } else if (cs.null_count != null and cs.null_count.? == rg.num_rows) {
+                continue;
+            } else {
+                return null;
+            }
+        }
+    }
+    if (!have) return null;
+    const span: u128 = @intCast(@as(i128, hi) - @as(i128, lo) + 1);
+    if (span >= agg_dense.max_ids) return null;
+    var axes = [_]agg_dense.Axis{.{
+        .values = .{ .int_range = .{ .lo = lo, .len = @intCast(span) } },
+        .trans = &.{},
+        .file_base = &.{},
+        .bytes = 0,
+    }};
+    // Reuses shipping's sweep-verified range gate (`agg_dense.Domain.globalFits`), priced at one u32 slot per worker map.
+    const domain: agg_dense.Domain = .{
+        .axes = &axes,
+        .bytes = 0,
+        .range_rows = rows,
+        .range_slot_bytes = @sizeOf(u32),
+    };
+    if (!domain.globalFits(workers)) return null;
+    return .{ .lo = lo, .values = @intCast(span) };
+}
+
+fn groupCode(a: std.mem.Allocator, q: *const BoundQuery, rels: []const Rel, stream: usize, workers: usize, leaves: usize) !?GroupCode {
     const keys = q.keys orelse return null;
     if (keys.len != 1 or keys[0] != .col_ref) return null;
     const col = keys[0].col_ref.col_idx;
     for (rels, 0..) |*rel, i| {
-        if (i == stream or col < rel.row or col >= rel.row + rel.need.len) continue;
-        if (rel.coded[col - rel.row] == null) return null;
-        return .{ .rel = i, .pos = col - rel.row, .reads = try agg_plan.consumedColumns(a, q.calls, null, leaves) };
+        if (col < rel.row or col >= rel.row + rel.need.len) continue;
+        const pos = col - rel.row;
+        const source: @FieldType(GroupCode, "source") = if (i != stream) blk: {
+            if (rel.coded[pos] == null) return null;
+            break :blk .coded;
+        } else .{ .range = factIntRange(rel, pos, workers) orelse return null };
+        return .{ .rel = i, .pos = pos, .source = source, .reads = try agg_plan.consumedColumns(a, q.calls, null, leaves) };
     }
     return null;
 }

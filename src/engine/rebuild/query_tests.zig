@@ -4937,3 +4937,518 @@ test "rebuild query: empty build with computed key returns 0 rows on INNER and o
     , pair_inner_1st);
     try expectRaised(error.IntegerOverflowAdd, pair_left);
 }
+
+fn writeTestParquet(
+    a: std.mem.Allocator,
+    path: []const u8,
+    cols: []const @import("../../core/expr/agg.zig").OutputCol,
+    rows: i64,
+    rg_rows: usize,
+) !void {
+    const engine_write = @import("../write.zig");
+    const encode = @import("../../core/consumer/encode.zig");
+    const fd = try engine_write.createFile(path);
+    defer local_fs.close(fd);
+    var sink: engine_write.FdSink = .{ .fd = fd };
+    _ = try encode.writeAggregateRowsEncoded(a, sink.sink(), cols, rows, rg_rows, .SNAPPY, .{}, .{});
+}
+
+fn rewriteTestParquet(path: []const u8, footer_fn: *const fn (*@import("../../core/schema.zig").FileMetaData) void) !void {
+    const integration_support = @import("../../core/scan/integration_support.zig");
+    const raw = try local_fs.readFile(testing.allocator, path);
+    defer testing.allocator.free(raw);
+    const patched = try integration_support.rewritten(raw, .{ .footer = footer_fn });
+    defer testing.allocator.free(patched);
+    const fd = try local_fs.createFile(path);
+    defer local_fs.close(fd);
+    try local_fs.writeAll(fd, patched);
+}
+
+test "rebuild query: foldByCode range handles out-of-range keys, NULLs, and missing statistics" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const schema = @import("../../core/schema.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const n = 1200;
+    const ks = try a.alloc(i64, n);
+    const k_defs = try a.alloc(u32, n);
+    const vs = try a.alloc(i64, n);
+    const ds = try a.alloc(f64, n);
+    for (0..n) |i| {
+        k_defs[i] = 1;
+        ks[i] = 10 + @as(i64, @intCast(i % 10));
+        vs[i] = @as(i64, @intCast(i % 17)) - 3;
+        ds[i] = @as(f64, @floatFromInt(i % 11)) * 0.5;
+    }
+    k_defs[0] = 0;
+    ks[0] = 0;
+    ks[1] = -500;
+    ks[2] = 5000;
+    ks[3] = std.math.minInt(i64);
+    ks[4] = std.math.maxInt(i64);
+    k_defs[250] = 0;
+    ks[250] = 0;
+    ks[251] = -500;
+    ks[252] = 9999;
+
+    const p_raw = try std.fmt.allocPrint(a, "{s}/raw.parquet", .{tmp.path});
+    const p_poison = try std.fmt.allocPrint(a, "{s}/poisoned.parquet", .{tmp.path});
+    const p_no1 = try std.fmt.allocPrint(a, "{s}/nostats_one.parquet", .{tmp.path});
+    const p_noall = try std.fmt.allocPrint(a, "{s}/nostats_all.parquet", .{tmp.path});
+    const p_dim = try std.fmt.allocPrint(a, "{s}/dim.parquet", .{tmp.path});
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks, .def_levels = k_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+    };
+    // 4 RGs x 300 rows; poisoned bounds [10, 409] give values=400 > 300 so foldByCode takes the range map.
+    try writeTestParquet(a, p_raw, &cols, n, 300);
+    for ([_][]const u8{ p_poison, p_no1, p_noall }) |dst| {
+        const bytes = try local_fs.readFile(a, p_raw);
+        const fd = try local_fs.createFile(dst);
+        defer local_fs.close(fd);
+        try local_fs.writeAll(fd, bytes);
+    }
+    const dim_ks = [_]i64{ -500, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 5000 };
+    const dim_vs = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    try writeTestParquet(a, p_dim, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &dim_ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "dv", .col = .{ .i64 = .{ .values = &dim_vs } }, .parquet_type = .INT64, .nullable = false },
+    }, dim_ks.len, dim_ks.len);
+
+    const poison = struct {
+        var lo: [8]u8 = undefined;
+        var hi: [8]u8 = undefined;
+        fn f(meta: *schema.FileMetaData) void {
+            std.mem.writeInt(i64, &lo, 10, .little);
+            std.mem.writeInt(i64, &hi, 409, .little);
+            for (meta.row_groups.items) |*rg| {
+                const st = &rg.columns.items[0].meta_data.?.statistics.?;
+                st.min_value = &lo;
+                st.max_value = &hi;
+                st.min = &lo;
+                st.max = &hi;
+            }
+        }
+    }.f;
+    const strip_one = struct {
+        fn f(meta: *schema.FileMetaData) void {
+            meta.row_groups.items[1].columns.items[0].meta_data.?.statistics = null;
+        }
+    }.f;
+    const strip_all = struct {
+        fn f(meta: *schema.FileMetaData) void {
+            for (meta.row_groups.items) |*rg| {
+                rg.columns.items[0].meta_data.?.statistics = null;
+            }
+        }
+    }.f;
+    try rewriteTestParquet(p_poison, poison);
+    try rewriteTestParquet(p_no1, strip_one);
+    try rewriteTestParquet(p_noall, strip_all);
+
+    const q_poison = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv, min(f.v) AS mn, avg(f.d) AS ad FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p_poison, p_dim });
+    const q_no1 = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv, min(f.v) AS mn, avg(f.d) AS ad FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p_no1, p_dim });
+    const q_noall = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv, min(f.v) AS mn, avg(f.d) AS ad FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p_noall, p_dim });
+    const q_join = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(d.dv) AS sdv FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k", .{ p_poison, p_dim });
+
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want_scan =
+        \\{"k":null,"n":2,"sv":6,"mn":-3,"ad":2}
+        \\{"k":-500,"n":2,"sv":8,"mn":-2,"ad":2.5}
+        \\{"k":5000,"n":1,"sv":-1,"mn":-1,"ad":1}
+        \\{"k":-9223372036854775808,"n":1,"sv":0,"mn":0,"ad":1.5}
+        \\{"k":9223372036854775807,"n":1,"sv":1,"mn":1,"ad":2}
+        \\{"k":15,"n":120,"sv":597,"mn":-3,"ad":2.495833333333333}
+        \\{"k":16,"n":120,"sv":598,"mn":-3,"ad":2.4916666666666667}
+        \\{"k":17,"n":120,"sv":599,"mn":-3,"ad":2.4875}
+        \\{"k":18,"n":120,"sv":600,"mn":-3,"ad":2.4833333333333334}
+        \\{"k":19,"n":120,"sv":601,"mn":-3,"ad":2.4791666666666665}
+        \\{"k":10,"n":118,"sv":586,"mn":-3,"ad":2.5254237288135593}
+        \\{"k":11,"n":118,"sv":585,"mn":-3,"ad":2.51271186440678}
+        \\{"k":12,"n":118,"sv":584,"mn":-3,"ad":2.5}
+        \\{"k":13,"n":119,"sv":595,"mn":-3,"ad":2.5126050420168067}
+        \\{"k":14,"n":119,"sv":595,"mn":-3,"ad":2.504201680672269}
+        \\{"k":9999,"n":1,"sv":11,"mn":11,"ad":5}
+        \\
+    ;
+    const want_join =
+        \\{"k":-500,"n":2,"sdv":2}
+        \\{"k":10,"n":118,"sdv":236}
+        \\{"k":11,"n":118,"sdv":354}
+        \\{"k":12,"n":118,"sdv":472}
+        \\{"k":13,"n":119,"sdv":595}
+        \\{"k":14,"n":119,"sdv":714}
+        \\{"k":15,"n":120,"sdv":840}
+        \\{"k":16,"n":120,"sdv":960}
+        \\{"k":17,"n":120,"sdv":1080}
+        \\{"k":18,"n":120,"sdv":1200}
+        \\{"k":19,"n":120,"sdv":1320}
+        \\{"k":5000,"n":1,"sdv":12}
+        \\
+    ;
+    const s_poison = try expectText(want_scan, q_poison);
+    try testing.expectEqual(@as(u64, n), s_poison.by_code);
+    const s_join = try expectText(want_join, q_join);
+    try testing.expect(s_join.by_code > 0);
+    const s_no1 = try expectText(want_scan, q_no1);
+    try testing.expectEqual(@as(u64, 0), s_no1.by_code);
+    const s_noall = try expectText(want_scan, q_noall);
+    try testing.expectEqual(@as(u64, 0), s_noall.by_code);
+}
+
+test "rebuild query: foldByCode range takes signed INT32/INT64 and skips unsigned and DATE keys" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 4 RGs x 300 rows; every key spans 400 values (> 300) and fits globalFits(4) so type alone decides.
+    const n = 1200;
+    const jk = try a.alloc(i32, n);
+    const si32 = try a.alloc(i32, n);
+    const si64 = try a.alloc(i64, n);
+    const u32k = try a.alloc(i32, n);
+    const u64k = try a.alloc(i64, n);
+    const dtk = try a.alloc(i32, n);
+    const vs = try a.alloc(i64, n);
+    for (0..n) |i| {
+        const m: i64 = @intCast(i % 10);
+        const off: i64 = if (i == 0) 0 else if (i == 1) 399 else m;
+        jk[i] = @intCast(1 + m);
+        si32[i] = @intCast(1 + off);
+        si64[i] = 1 + off;
+        u32k[i] = @bitCast(@as(u32, @intCast(3_000_000_000 + off)));
+        u64k[i] = @bitCast(@as(u64, @intCast(10_000_000_000_000_000_000 + @as(u64, @intCast(off)))));
+        dtk[i] = @intCast(18000 + off);
+        vs[i] = @intCast((i % 5) + 1);
+    }
+    const path = try std.fmt.allocPrint(a, "{s}/types.parquet", .{tmp.path});
+    const p_tdim = try std.fmt.allocPrint(a, "{s}/tdim.parquet", .{tmp.path});
+    try writeTestParquet(a, path, &[_]expr_agg.OutputCol{
+        .{ .name = "jk", .col = .{ .i32 = .{ .values = jk } }, .parquet_type = .INT32, .nullable = false },
+        .{ .name = "si32", .col = .{ .i32 = .{ .values = si32 } }, .parquet_type = .INT32, .nullable = false },
+        .{ .name = "si64", .col = .{ .i64 = .{ .values = si64 } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "u32k", .col = .{ .i32 = .{ .values = u32k } }, .parquet_type = .INT32, .nullable = false, .converted_type = .UINT_32, .logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } } },
+        .{ .name = "u64k", .col = .{ .i64 = .{ .values = u64k } }, .parquet_type = .INT64, .nullable = false, .converted_type = .UINT_64, .logical_type = .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } } },
+        .{ .name = "dtk", .col = .{ .i32 = .{ .values = dtk } }, .parquet_type = .INT32, .nullable = false, .converted_type = .DATE, .logical_type = .{ .DATE = .{} } },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+    }, n, 300);
+    const tdim_k = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    try writeTestParquet(a, p_tdim, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i32 = .{ .values = &tdim_k } }, .parquet_type = .INT32, .nullable = false },
+    }, tdim_k.len, tdim_k.len);
+
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want_s =
+        \\{"k":1,"n":120,"sv":120}
+        \\{"k":400,"n":1,"sv":2}
+        \\{"k":3,"n":120,"sv":360}
+        \\{"k":4,"n":120,"sv":480}
+        \\{"k":5,"n":120,"sv":600}
+        \\{"k":6,"n":120,"sv":120}
+        \\{"k":7,"n":120,"sv":240}
+        \\{"k":8,"n":120,"sv":360}
+        \\{"k":9,"n":120,"sv":480}
+        \\{"k":10,"n":120,"sv":600}
+        \\{"k":2,"n":119,"sv":238}
+        \\
+    ;
+    const want_u32 =
+        \\{"k":3000000000,"n":120,"sv":120}
+        \\{"k":3000000399,"n":1,"sv":2}
+        \\{"k":3000000002,"n":120,"sv":360}
+        \\{"k":3000000003,"n":120,"sv":480}
+        \\{"k":3000000004,"n":120,"sv":600}
+        \\{"k":3000000005,"n":120,"sv":120}
+        \\{"k":3000000006,"n":120,"sv":240}
+        \\{"k":3000000007,"n":120,"sv":360}
+        \\{"k":3000000008,"n":120,"sv":480}
+        \\{"k":3000000009,"n":120,"sv":600}
+        \\{"k":3000000001,"n":119,"sv":238}
+        \\
+    ;
+    const want_u64 =
+        \\{"k":10000000000000000000,"n":120,"sv":120}
+        \\{"k":10000000000000000399,"n":1,"sv":2}
+        \\{"k":10000000000000000002,"n":120,"sv":360}
+        \\{"k":10000000000000000003,"n":120,"sv":480}
+        \\{"k":10000000000000000004,"n":120,"sv":600}
+        \\{"k":10000000000000000005,"n":120,"sv":120}
+        \\{"k":10000000000000000006,"n":120,"sv":240}
+        \\{"k":10000000000000000007,"n":120,"sv":360}
+        \\{"k":10000000000000000008,"n":120,"sv":480}
+        \\{"k":10000000000000000009,"n":120,"sv":600}
+        \\{"k":10000000000000000001,"n":119,"sv":238}
+        \\
+    ;
+    const want_dt =
+        \\{"k":18000,"n":120,"sv":120}
+        \\{"k":18399,"n":1,"sv":2}
+        \\{"k":18002,"n":120,"sv":360}
+        \\{"k":18003,"n":120,"sv":480}
+        \\{"k":18004,"n":120,"sv":600}
+        \\{"k":18005,"n":120,"sv":120}
+        \\{"k":18006,"n":120,"sv":240}
+        \\{"k":18007,"n":120,"sv":360}
+        \\{"k":18008,"n":120,"sv":480}
+        \\{"k":18009,"n":120,"sv":600}
+        \\{"k":18001,"n":119,"sv":238}
+        \\
+    ;
+    const Case = struct { col: []const u8, taken: bool, want: []const u8 };
+    const cases = [_]Case{
+        .{ .col = "si32", .taken = true, .want = want_s },
+        .{ .col = "si64", .taken = true, .want = want_s },
+        .{ .col = "u32k", .taken = false, .want = want_u32 },
+        .{ .col = "u64k", .taken = false, .want = want_u64 },
+        .{ .col = "dtk", .taken = false, .want = want_dt },
+    };
+    for (cases) |c| {
+        const sql = try std.fmt.allocPrint(a, "SELECT f.{s} AS k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f JOIN '{s}' d ON f.jk = d.k GROUP BY f.{s}", .{ c.col, path, p_tdim, c.col });
+        const stats = try expectText(c.want, sql);
+        try testing.expectEqual(@as(u64, if (c.taken) n else 0), stats.by_code);
+    }
+}
+
+test "rebuild query: foldByCode range profitability rule counts workers and row density" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 16 RGs x 125 rows = 2,000 rows, span [0, 800] (ids = 802):
+    //   2 * 802 = 1,604 <= 2,000
+    //   -j1:  1 * 802 * 4 = 3,208  <= 2,000 * 24 = 48,000 -> taken
+    //   -j16: 16 * 802 * 4 = 51,328 > 2,000 * 24 = 48,000 -> skipped
+    const n1 = 2000;
+    const k1 = try a.alloc(i64, n1);
+    const v1 = try a.alloc(i64, n1);
+    for (0..n1) |i| {
+        k1[i] = if (i == 0) 0 else if (i == 1) 800 else @intCast(i % 8);
+        v1[i] = @intCast((i % 7) + 1);
+    }
+    const p1 = try std.fmt.allocPrint(a, "{s}/workers.parquet", .{tmp.path});
+    const p_tiny = try std.fmt.allocPrint(a, "{s}/tiny_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p1, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = k1 } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = v1 } }, .parquet_type = .INT64, .nullable = false },
+    }, n1, 125);
+    const tiny_k = [_]i64{ 1, 2 };
+    try writeTestParquet(a, p_tiny, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &tiny_k } }, .parquet_type = .INT64, .nullable = false },
+    }, tiny_k.len, tiny_k.len);
+
+    const q1 = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p1, p_tiny });
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want1 =
+        \\{"k":0,"n":250,"sv":995}
+        \\{"k":800,"n":1,"sv":2}
+        \\{"k":2,"n":250,"sv":1005}
+        \\{"k":3,"n":250,"sv":1003}
+        \\{"k":4,"n":250,"sv":1001}
+        \\{"k":5,"n":250,"sv":999}
+        \\{"k":6,"n":250,"sv":997}
+        \\{"k":7,"n":250,"sv":995}
+        \\{"k":1,"n":249,"sv":998}
+        \\
+    ;
+    var s1: Stats = .{};
+    var why: ?Decline = null;
+    {
+        const text = try planTextWith(q1, 64 << 20, &s1, &why, .{ .threads = 1 });
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(want1, text);
+        try testing.expectEqual(@as(u64, n1), s1.by_code);
+    }
+    {
+        const text = try planTextWith(q1, 64 << 20, &s1, &why, .{ .threads = 16 });
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(want1, text);
+        try testing.expectEqual(@as(u64, 0), s1.by_code);
+    }
+
+    // 200 rows, span [0, 199] (ids = 201): 2 * 201 = 402 > 200 -> skipped even at -j1.
+    const n2 = 200;
+    const k2 = try a.alloc(i64, n2);
+    const v2 = try a.alloc(i64, n2);
+    for (0..n2) |i| {
+        k2[i] = if (i == 0) 0 else if (i == 1) 199 else @intCast(i % 5);
+        v2[i] = @intCast((i % 3) + 1);
+    }
+    const p2 = try std.fmt.allocPrint(a, "{s}/dense_fail.parquet", .{tmp.path});
+    try writeTestParquet(a, p2, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = k2 } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = v2 } }, .parquet_type = .INT64, .nullable = false },
+    }, n2, n2);
+    const q2 = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p2, p_tiny });
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want2 =
+        \\{"k":0,"n":40,"sv":79}
+        \\{"k":199,"n":1,"sv":2}
+        \\{"k":2,"n":40,"sv":81}
+        \\{"k":3,"n":40,"sv":79}
+        \\{"k":4,"n":40,"sv":80}
+        \\{"k":1,"n":39,"sv":78}
+        \\
+    ;
+    const s2 = try expectText(want2, q2);
+    try testing.expectEqual(@as(u64, 0), s2.by_code);
+
+    // 4 RGs x 300 rows, span [0, 9] (values = 10 <= 300 = batch.num_rows): skipped by the shared size rule even though globalFits is true.
+    const n3 = 1200;
+    const k3 = try a.alloc(i64, n3);
+    const v3 = try a.alloc(i64, n3);
+    for (0..n3) |i| {
+        k3[i] = @intCast(i % 10);
+        v3[i] = @intCast((i % 3) + 1);
+    }
+    const p3 = try std.fmt.allocPrint(a, "{s}/small_range.parquet", .{tmp.path});
+    try writeTestParquet(a, p3, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = k3 } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = v3 } }, .parquet_type = .INT64, .nullable = false },
+    }, n3, 300);
+    const q3 = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ p3, p_tiny });
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want3 =
+        \\{"k":0,"n":120,"sv":240}
+        \\{"k":1,"n":120,"sv":240}
+        \\{"k":2,"n":120,"sv":240}
+        \\{"k":3,"n":120,"sv":240}
+        \\{"k":4,"n":120,"sv":240}
+        \\{"k":5,"n":120,"sv":240}
+        \\{"k":6,"n":120,"sv":240}
+        \\{"k":7,"n":120,"sv":240}
+        \\{"k":8,"n":120,"sv":240}
+        \\{"k":9,"n":120,"sv":240}
+        \\
+    ;
+    const s3 = try expectText(want3, q3);
+    try testing.expectEqual(@as(u64, 0), s3.by_code);
+}
+
+test "rebuild query: foldByCode range keeps order with sparse selection and coded join key across workers" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 16 RGs x 1024 rows = 16,384 rows, 10 distinct keys spanning [150, 1500] (values=1351 > 1024, dictionary-coded on join key), sparse WHERE keeps ~11 rows/window (< 1024/4).
+    const n = 16 * 1024;
+    const fk = try a.alloc(i64, n);
+    const fw = try a.alloc(i64, n);
+    const fv = try a.alloc(i64, n);
+    for (0..n) |i| {
+        const rg = i / 1024;
+        const row = i % 1024;
+        fk[i] = (1 + @as(i64, @intCast((i * 7 + rg * 3) % 10))) * 150;
+        fw[i] = if (row % 101 == 0) 0 else 1;
+        fv[i] = @intCast((i % 13) + 1);
+    }
+    const pf = try std.fmt.allocPrint(a, "{s}/f.parquet", .{tmp.path});
+    const pd = try std.fmt.allocPrint(a, "{s}/d.parquet", .{tmp.path});
+    try writeTestParquet(a, pf, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = fk } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "w", .col = .{ .i64 = .{ .values = fw } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = fv } }, .parquet_type = .INT64, .nullable = false },
+    }, n, 1024);
+    const dk = [_]i64{ 150, 300, 450, 600, 750, 900, 1050, 1200, 1350, 1500 };
+    const dl = [_]i64{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    try writeTestParquet(a, pd, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &dk } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "lbl", .col = .{ .i64 = .{ .values = &dl } }, .parquet_type = .INT64, .nullable = false },
+    }, dk.len, dk.len);
+
+    // LEFT JOIN preserves docs/output-format.md probe first-seen order in the frozen CLI too (INNER uses GroupJoin).
+    const sql = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv, min(f.v) AS mn FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k WHERE f.w = 0 GROUP BY f.k", .{ pf, pd });
+    // Verbatim frozen db97b030 CLI output (identical at -j1, -j2, -j16):
+    const want =
+        \\{"k":150,"n":18,"sv":125,"mn":1}
+        \\{"k":1200,"n":17,"sv":119,"mn":1}
+        \\{"k":750,"n":18,"sv":134,"mn":2}
+        \\{"k":300,"n":18,"sv":125,"mn":1}
+        \\{"k":1350,"n":17,"sv":122,"mn":2}
+        \\{"k":900,"n":18,"sv":121,"mn":1}
+        \\{"k":450,"n":18,"sv":138,"mn":2}
+        \\{"k":1500,"n":17,"sv":112,"mn":1}
+        \\{"k":1050,"n":17,"sv":129,"mn":2}
+        \\{"k":600,"n":18,"sv":121,"mn":1}
+        \\
+    ;
+    const stats = try expectText(want, sql);
+    try testing.expect(stats.keys_coded > 0);
+    try testing.expect(stats.by_code > 0);
+}
+
+test "rebuild query: foldByCode range drops optional map under a tight ledger and still answers" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 25,000 rows, span [0, 10000] (ids = 10,002 -> group_of = 40,008 bytes).
+    const n = 25_000;
+    const ks = try a.alloc(i64, n);
+    const vs = try a.alloc(i64, n);
+    for (0..n) |i| {
+        ks[i] = if (i == 0) 0 else if (i == 1) 10_000 else @intCast(i % 20);
+        vs[i] = @intCast((i % 7) + 1);
+    }
+    const path = try std.fmt.allocPrint(a, "{s}/tight.parquet", .{tmp.path});
+    const p_tiny = try std.fmt.allocPrint(a, "{s}/tiny_d.parquet", .{tmp.path});
+    try writeTestParquet(a, path, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+    }, n, n);
+    const tiny_k = [_]i64{ 1, 2 };
+    try writeTestParquet(a, p_tiny, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &tiny_k } }, .parquet_type = .INT64, .nullable = false },
+    }, tiny_k.len, tiny_k.len);
+    const sql = try std.fmt.allocPrint(a, "SELECT f.k, count(*) AS n, sum(f.v) AS sv FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.k", .{ path, p_tiny });
+    var why: ?Decline = null;
+    var roomy: Stats = .{};
+    const want = try planTextWith(sql, 64 << 20, &roomy, &why, .{ .threads = 1 });
+    defer testing.allocator.free(want);
+    try testing.expectEqual(@as(u64, n), roomy.by_code);
+
+    var saw_fallback = false;
+    var saw_ok = false;
+    var lo: usize = 0;
+    var hi: usize = 4 << 20;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (planTextWith(sql, mid, null, &why, .{ .threads = 1 })) |text| {
+            testing.allocator.free(text);
+            hi = mid;
+        } else |err| {
+            try testing.expectEqual(error.ExceededMemoryBudget, err);
+            lo = mid + 1;
+        }
+    }
+    var limit = lo;
+    while (limit <= lo + 96 * 1024) : (limit += 4096) {
+        var s: Stats = .{};
+        const text = planTextWith(sql, limit, &s, &why, .{ .threads = 1 }) catch |err| {
+            try testing.expectEqual(error.ExceededMemoryBudget, err);
+            continue;
+        };
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(want, text);
+        saw_ok = true;
+        if (s.by_code == 0) saw_fallback = true;
+    }
+    try testing.expect(saw_ok);
+    try testing.expect(saw_fallback);
+}

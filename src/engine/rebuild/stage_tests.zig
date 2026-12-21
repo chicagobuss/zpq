@@ -871,3 +871,23 @@ test "rebuild query: derived tables, quoted simplifyLeftJoins, outer stage wrapp
     );
     try expectPlanDeclined(.from, "select idx from '" ++ td ++ "/probe.parquet'");
 }
+
+// Catches footerRows returning mat.rows instead of stage_sel.count() on a filtered stage:
+// unfiltered big has 8 rows (> build's 5), filtered big keeps 4 (< 5), so build must be probed.
+// Frozen db97b030 CLI output verified verbatim at -j1, -j2, -j16.
+test "rebuild query: stage footerRows uses kept count for join probe order" {
+    const sql =
+        "with big as (select * from '" ++ td ++ "/probe.parquet' where idx >= 0) " ++
+        "select big.idx, b.bucket from big join '" ++ td ++ "/build.parquet' b on big.k + 3 = b.k " ++
+        "where big.idx >= 4";
+    const want =
+        \\{"idx":4,"bucket":30}
+        \\{"idx":7,"bucket":null}
+        \\{"idx":4,"bucket":20}
+        \\{"idx":5,"bucket":30}
+        \\
+    ;
+    try expectQueryAllThreads(want, sql);
+    const stats = try expectQueryText(want, sql, 2);
+    try testing.expectEqual(@as(usize, 0), stats.count_passes);
+}

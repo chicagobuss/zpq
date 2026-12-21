@@ -432,6 +432,27 @@ const Run = struct {
         return r.lane(a, decoded[arm.lookup[leaf].?], ty, arm.mul[pos], arm.u64_src[pos], rows, false, own);
     }
 
+    fn isU64(ty: plan_mod.Type) bool {
+        return ty == .int and ty.int == .u64;
+    }
+
+    /// Position `pos` of the streamed fact at `rows`, whether backed by a stage chunk or a decoded Parquet arm.
+    fn factColumn(
+        r: *Run,
+        a: std.mem.Allocator,
+        fact: *const Rel,
+        arm: ?*const ArmScan,
+        decoded: []const Batch.Column,
+        pos: usize,
+        rows: []const u32,
+    ) !Batch.Column {
+        if (fact.staged != null) {
+            const ty = fact.of.types[pos];
+            return r.lane(a, decoded[pos], ty, 1, isU64(ty), rows, false, false);
+        }
+        return r.column(a, fact, arm.?, decoded, pos, rows, false);
+    }
+
     /// The rows a decoded row group keeps, as indices.
     fn keptRows(a: std.mem.Allocator, got: *const Decoded) ![]u32 {
         const rows = try a.alloc(u32, if (got.selected) |s| s.count() else got.batch.num_rows);
@@ -554,8 +575,7 @@ const Run = struct {
             if (rel.stage_sel) |sel| {
                 const rows = try keptRows(a, &.{ .batch = mat.batch, .selected = sel });
                 for (cols, rel.need, rel.of.types, mat.batch.cols) |*col, wanted, ty, src| {
-                    const u64_src = ty == .int and ty.int == .u64;
-                    col.* = if (wanted) try r.lane(a, src, ty, 1, u64_src, rows, false, false) else unread;
+                    col.* = if (wanted) try r.lane(a, src, ty, 1, isU64(ty), rows, false, false) else unread;
                 }
                 rel.built = .{ .cols = cols, .num_rows = rows.len };
             } else {
@@ -927,12 +947,9 @@ const Run = struct {
         for (x.rels, rows, 0..) |*rel, at, i| for (0..rel.need.len) |pos| {
             if (!want[rel.row + pos]) continue;
             cols[rel.row + pos] = if (i == x.fact)
-                if (rel.staged != null)
-                    try r.lane(a, x.decoded[pos], rel.of.types[pos], 1, rel.of.types[pos] == .int and rel.of.types[pos].int == .u64, at[0..n], false, false)
-                else
-                    try r.column(a, rel, x.arm, x.decoded, pos, at[0..n], false)
+                try r.factColumn(a, rel, x.arm, x.decoded, pos, at[0..n])
             else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, rel.of.types[pos] == .int and rel.of.types[pos].int == .u64, at[0..n], rel.of.outer, false);
+                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, isU64(rel.of.types[pos]), at[0..n], rel.of.outer, false);
         };
         return cols;
     }
@@ -1416,128 +1433,91 @@ const Worker = struct {
         while (!s.failed.load(.monotonic)) {
             const job = w.claim() orelse break;
             w.job = job;
-            _ = rg_arena.reset(.free_all);
-            const ra = rg_arena.allocator();
-            x.job = job;
-            x.folded = 0;
-            switch (s.jobs[job]) {
-                .rg => |rg_job| {
-                    const arm = rg_job.arm;
-                    const rg_idx = rg_job.rg;
-                    var pass: Pass = undefined;
-                    try pass.init(charged, r.ledger, arm.file, arm.leaves, null, rg_idx);
-                    defer pass.deinit();
-                    const got = try Run.decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
-                    x.arm = arm;
-                    x.decoded = got.batch.cols;
-                    if (s.steps.len == 0) {
-                        const rows = try Run.keptRows(ra, &got);
-                        if (rows.len != 0) {
-                            var one = [1][]u32{rows};
-                            try r.emit(&x, &one, rows.len);
-                            try r.fold(&x);
-                        }
-                    } else {
-                        const first = s.steps[0];
-                        // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
-                        // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
-                        const cols = try ra.alloc(Batch.Column, fact.need.len);
-                        @memset(cols, unread);
-                        const filled = try ra.alloc(bool, cols.len);
-                        @memset(filled, false);
-                        var all: ?[]u32 = null;
-                        for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
-                            if ((step.fast != null) != fast) continue;
-                            for (step.pairs) |pair| {
-                                // A key of an earlier build is read there (`stage`).
-                                if (@backingInt(pair.probe.producer) != s.fact) continue;
-                                const pos = pair.probe.col_idx;
-                                if (filled[pos]) continue;
-                                filled[pos] = true;
-                                const as_decoded: ?Batch.Column = if (!fast) null else switch (arm.of.values[pos]) {
-                                    .constant => null,
-                                    .leaf => |l| got.batch.cols[arm.lookup[l].?],
-                                    .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
-                                };
-                                if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
-                                    cols[pos] = col;
-                                    continue;
-                                };
-                                if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
-                                cols[pos] = try r.column(ra, fact, arm, got.batch.cols, pos, all.?, false);
-                            }
-                        };
-                        x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
-                        const selected: Selected = if (got.selected) |*sel| sel else null;
-                        // The first step's keys are all the fact's.
-                        var reached = x.batch;
-                        if (first.fast == null) {
-                            const keys = try ra.alloc(Batch.Column, first.pairs.len);
-                            for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
-                            reached.cols = keys;
-                        }
-                        try r.stage(&x, 0, &reached, selected, null);
-                        // Gathered text points into the row group: its last rows fold before it goes.
-                        try r.fold(&x);
-                    }
-                    pass.done(rg_idx);
+            var pass: Pass = undefined;
+            var active_rg: ?usize = null;
+            defer if (active_rg != null) pass.deinit();
+            const got: Run.Decoded = switch (s.jobs[job]) {
+                .rg => |rg_job| blk: {
+                    // Start the reader's background thread before resetting the previous row group's arena
+                    // (a large munmap), so the next row group's I/O overlaps with freeing the old one.
+                    try pass.init(charged, r.ledger, rg_job.arm.file, rg_job.arm.leaves, null, rg_job.rg);
+                    active_rg = rg_job.rg;
+                    _ = rg_arena.reset(.free_all);
+                    x.arm = rg_job.arm;
+                    break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, &pass);
                 },
-                .stage_chunk => |ch| {
+                .stage_chunk => |ch| blk: {
+                    _ = rg_arena.reset(.free_all);
+                    const ra = rg_arena.allocator();
                     const mat = fact.staged.?;
                     const chunk_len = ch.hi - ch.lo;
                     const sliced = try ra.alloc(Batch.Column, fact.need.len);
                     for (sliced, fact.need, mat.batch.cols) |*dst, wanted, src| {
                         dst.* = if (wanted) mem_stage.sliceColumn(src, ch.lo, ch.hi) else unread;
                     }
-                    x.decoded = sliced;
                     const chunk_sel: ?selection.SelectionVector = if (fact.stage_sel) |full|
                         try full.alignedWindow(ch.lo, chunk_len)
                     else
                         null;
-                    if (s.steps.len == 0) {
-                        const rows = try Run.keptRows(ra, &.{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = chunk_sel });
-                        if (rows.len != 0) {
-                            var one = [1][]u32{rows};
-                            try r.emit(&x, &one, rows.len);
-                            try r.fold(&x);
-                        }
-                    } else {
-                        const first = s.steps[0];
-                        const cols = try ra.alloc(Batch.Column, fact.need.len);
-                        @memset(cols, unread);
-                        const filled = try ra.alloc(bool, cols.len);
-                        @memset(filled, false);
-                        var all: ?[]u32 = null;
-                        for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
-                            if ((step.fast != null) != fast) continue;
-                            for (step.pairs) |pair| {
-                                if (@backingInt(pair.probe.producer) != s.fact) continue;
-                                const pos = pair.probe.col_idx;
-                                if (filled[pos]) continue;
-                                filled[pos] = true;
-                                if (fast and Run.flat(sliced[pos], .of(step.fast.?.probe.sql))) {
-                                    cols[pos] = sliced[pos];
-                                    continue;
-                                }
-                                if (all == null) all = try Run.keptRows(ra, &.{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = null });
-                                const ty = fact.of.types[pos];
-                                const u64_src = ty == .int and ty.int == .u64;
-                                cols[pos] = try r.lane(ra, sliced[pos], ty, 1, u64_src, all.?, false, false);
-                            }
-                        };
-                        x.batch = .{ .cols = cols, .num_rows = chunk_len };
-                        const selected: Selected = if (chunk_sel) |*sel| sel else null;
-                        var reached = x.batch;
-                        if (first.fast == null) {
-                            const keys = try ra.alloc(Batch.Column, first.pairs.len);
-                            for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
-                            reached.cols = keys;
-                        }
-                        try r.stage(&x, 0, &reached, selected, null);
-                        try r.fold(&x);
-                    }
+                    x.arm = null;
+                    break :blk .{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = chunk_sel };
                 },
+            };
+            const ra = rg_arena.allocator();
+            x.decoded = got.batch.cols;
+            x.job = job;
+            x.folded = 0;
+            if (s.steps.len == 0) {
+                const rows = try Run.keptRows(ra, &got);
+                if (rows.len != 0) {
+                    var one = [1][]u32{rows};
+                    try r.emit(&x, &one, rows.len);
+                    try r.fold(&x);
+                }
+            } else {
+                const first = s.steps[0];
+                // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
+                // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
+                const cols = try ra.alloc(Batch.Column, fact.need.len);
+                @memset(cols, unread);
+                const filled = try ra.alloc(bool, cols.len);
+                @memset(filled, false);
+                var all: ?[]u32 = null;
+                for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
+                    if ((step.fast != null) != fast) continue;
+                    for (step.pairs) |pair| {
+                        // A key of an earlier build is read there (`stage`).
+                        if (@backingInt(pair.probe.producer) != s.fact) continue;
+                        const pos = pair.probe.col_idx;
+                        if (filled[pos]) continue;
+                        filled[pos] = true;
+                        const as_decoded: ?Batch.Column = if (!fast) null else if (x.arm) |arm| switch (arm.of.values[pos]) {
+                            .constant => null,
+                            .leaf => |l| got.batch.cols[arm.lookup[l].?],
+                            .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
+                        } else got.batch.cols[pos];
+                        if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
+                            cols[pos] = col;
+                            continue;
+                        };
+                        if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
+                        cols[pos] = try r.factColumn(ra, fact, x.arm, got.batch.cols, pos, all.?);
+                    }
+                };
+                x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
+                const selected: Selected = if (got.selected) |*sel| sel else null;
+                // The first step's keys are all the fact's.
+                var reached = x.batch;
+                if (first.fast == null) {
+                    const keys = try ra.alloc(Batch.Column, first.pairs.len);
+                    for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
+                    reached.cols = keys;
+                }
+                try r.stage(&x, 0, &reached, selected, null);
+                // Gathered text points into the row group: its last rows fold before it goes.
+                try r.fold(&x);
             }
+            if (active_rg) |rg_idx| pass.done(rg_idx);
             _ = s.done.fetchAdd(1, .monotonic);
         }
         if (ops.len > 0) switch (ops[0]) {
@@ -1686,7 +1666,7 @@ const Exec = struct {
     lookup: []?usize,
     fold_arena: std.heap.ArenaAllocator,
     /// The fact row group being probed: its arm, decoded columns and key batch.
-    arm: *const ArmScan = undefined,
+    arm: ?*const ArmScan = null,
     decoded: []const Batch.Column = &.{},
     batch: Batch = .{ .cols = &.{}, .num_rows = 0 },
     /// The job being probed and its joined rows folded so far: the order groups first appear.

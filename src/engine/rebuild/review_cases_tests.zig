@@ -636,8 +636,8 @@ test "rebuild review: unqualified column inside aggregate CASE answers" {
 
 // Fixcheck finding 4. frozen CLI:
 // zpq query: unknown column `col1`
-test "rebuild review: unaliased CTE CAST declines cte" {
-    try expectDecline(.cte,
+test "rebuild review: unaliased CTE CAST declines select_item" {
+    try expectDecline(.select_item,
         \\WITH a AS (SELECT d_date_sk, CAST(d_moy AS BIGINT) FROM 'date_dim.parquet' WHERE d_year = 2000)
         \\SELECT a.d_date_sk, sum(a.col1)
         \\FROM a JOIN 'store_sales.parquet' s ON a.d_date_sk = s.ss_sold_date_sk

@@ -203,7 +203,7 @@ fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {
     const folded_z = try open.arena.dupeSentinel(u8, folded, 0);
     const parsed = (sql_join.parseRaw(folded_z, open.admit) catch return null) orelse return null;
     defer parsed.deinit();
-    const nodes = (sql_join.leftJoinNodes(open.arena, parsed.root) catch return null) orelse return null;
+    const nodes = (sql_join.leftJoinNodes(open.arena, parsed.root, null) catch return null) orelse return null;
     const paths = try open.arena.alloc([]const u8, nodes.len);
     for (nodes, paths) |nd, *p| p.* = sql_join.fromTable(nd).?.path;
     var schemas = open.schemas();
@@ -214,7 +214,7 @@ fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {
     if (schemas.local.ctx != null) JoinSchemas.prefetch(&schemas, paths) catch return null;
     for (paths, metas) |path, *m| m.* = JoinSchemas.footer(&schemas, path) catch return null;
     const owners: sql_parser.Owners = .{ .metas = metas };
-    if (!(sql_join.simplifyLeftJoins(open.arena, parsed.root, nodes, .{ .paths = paths, .has = sql_parser.Owners.has, .rows = &.{}, .ctx = &owners }) catch return null))
+    if (!(sql_join.simplifyLeftJoins(open.arena, parsed.root, nodes, .{ .paths = paths, .has = sql_parser.Owners.has, .rows = &.{}, .ctx = &owners }, null) catch return null))
         return null;
     const unparsed = try sql_join.toSql(open.arena, parsed, parsed.root);
     return try zpq.core.expr.sql_unnest.restoreMarkers(open.arena, unparsed, report.markers);

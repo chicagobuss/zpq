@@ -3533,7 +3533,7 @@ fn bindInnerSource(
     var nodes: std.ArrayList(*c.LpNode) = .empty;
     var ons: std.ArrayList(*c.LpNode) = .empty;
     var nulls: std.ArrayList(sql_join.NullSide) = .empty;
-    sql_join.flattenFrom(from, &nodes, &ons, &nulls, arena) catch return null;
+    sql_join.flattenFrom(from, &nodes, &ons, &nulls, null, arena) catch return null;
     if (nulls.items.len != 0 or nodes.items.len < 2) return null;
     var cols: std.ArrayList(BoundCol) = .empty;
     var quals: std.ArrayList([]const u8) = .empty;

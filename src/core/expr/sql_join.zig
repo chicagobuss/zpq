@@ -253,9 +253,35 @@ pub const FromTable = struct {
     }
 };
 
+/// Optional callback letting a caller treat non-table FROM leaves (such as derived subqueries) as `FromTable`s
+/// without mutating the parsed AST. Shipping callers pass `null`.
+pub const Leaf = struct {
+    ctx: *const anyopaque,
+    resolve: *const fn (*const anyopaque, *const c.LpNode) ?FromTable,
+};
+
+/// Unquote a double-quoted SQL alias (doubled `""` becomes `"`); returns a dupe of `raw` otherwise.
+pub fn unquoteDouble(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return a.dupe(u8, raw);
+    const out = try a.alloc(u8, raw.len - 2);
+    var n: usize = 0;
+    var i: usize = 1;
+    while (i < raw.len - 1) : (i += 1) {
+        if (raw[i] == '"' and i + 2 < raw.len and raw[i + 1] == '"') i += 1;
+        out[n] = raw[i];
+        n += 1;
+    }
+    return out[0..n];
+}
+
 pub fn fromTable(n: *c.LpNode) ?FromTable {
     if (n.kind != c.LP_FROM_TABLE or n.u.from_table.name == null) return null;
     return .{ .path = stripQuotes(span(n.u.from_table.name)), .alias = if (n.u.from_table.alias) |a| span(a) else null };
+}
+
+fn fromLeaf(n: *c.LpNode, leaf: ?Leaf) ?FromTable {
+    if (fromTable(n)) |t| return t;
+    return if (leaf) |l| l.resolve(l.ctx, n) else null;
 }
 
 /// The two tables' paths when `sql` is a join this binder may take, so the caller can read their footers; else null
@@ -280,7 +306,7 @@ pub fn tablesAdmit(a: std.mem.Allocator, sql: [:0]const u8, admit: ?sql_parser.A
     if (from.*.kind == c.LP_JOIN_CLAUSE) {
         var nodes: std.ArrayList(*c.LpNode) = .empty;
         defer nodes.deinit(a);
-        try flattenFrom(from, &nodes, null, null, a);
+        try flattenFrom(from, &nodes, null, null, null, a);
         for (nodes.items) |n| try list.append(a, fromTable(n).?.path);
     } else {
         const t0 = fromTable(from) orelse return null;
@@ -305,7 +331,7 @@ pub const NullSide = struct { table: usize, on: std.ArrayList(*c.LpNode) = .empt
 
 /// Whether `n` is the bounded two-table `a RIGHT [OUTER] JOIN b ON ...` shape: two base tables, no USING or NATURAL,
 /// and no enclosing join. Normalized in `flattenFrom` to `b` preserved (probe) and `a` null-supplying (LEFT build).
-fn isBoundedRightJoin(n: *c.LpNode) bool {
+fn isBoundedRightJoin(n: *c.LpNode, leaf: ?Leaf) bool {
     if (n.kind != c.LP_JOIN_CLAUSE) return false;
     const j = n.u.join;
     const allowed: c_int = c.LP_JOIN_RIGHT | c.LP_JOIN_OUTER;
@@ -313,14 +339,14 @@ fn isBoundedRightJoin(n: *c.LpNode) bool {
     if (j.using_columns.count != 0) return false;
     const left = j.left orelse return false;
     const right = j.right orelse return false;
-    return fromTable(left) != null and fromTable(right) != null;
+    return fromLeaf(left, leaf) != null and fromLeaf(right, leaf) != null;
 }
 
 /// The FROM tables of a join tree in order, the INNER ON conditions into `on` and each outer join's into `nulls`.
 /// Comma, INNER and LEFT joins (a LEFT JOIN's right side one table), plus a standalone two-table RIGHT [OUTER] JOIN
 /// ... ON (its left side the null-supplying table): NATURAL, RIGHT USING, multi-table RIGHT and FULL joins refuse.
-pub fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), a: std.mem.Allocator) Error!void {
-    if (isBoundedRightJoin(n)) {
+pub fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), leaf: ?Leaf, a: std.mem.Allocator) Error!void {
+    if (isBoundedRightJoin(n, leaf)) {
         const j = n.u.join;
         try out.append(a, j.left.?);
         try out.append(a, j.right.?);
@@ -332,14 +358,14 @@ pub fn flattenFrom(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.Array
         return;
     }
     var seen: usize = 1; // the leftmost table; every join below adds the one on its right
-    return flattenTree(n, out, on, nulls, &seen, a);
+    return flattenTree(n, out, on, nulls, &seen, leaf, a);
 }
 
 /// `flattenFrom` over one subtree. `seen` counts the tables found so far in the whole FROM, across left and right
 /// subtrees, as they are discovered: a tree of J joins binds J + 1 tables, so the join that finds the table past
 /// `limits.default.join_tables` is refused as `JoinTooManyTables` before anything else about it, and the walk goes no
 /// deeper. The joins above it, within the limit, are checked first as a recursion would check them.
-fn flattenTree(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), seen: *usize, a: std.mem.Allocator) Error!void {
+fn flattenTree(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList(*c.LpNode), nulls: ?*std.ArrayList(NullSide), seen: *usize, leaf: ?Leaf, a: std.mem.Allocator) Error!void {
     // The join tree is left-deep, as long as the query writes it: its left spine is walked down in a loop (each join's own
     // checks first, as a recursion makes them), then back up for the right sides, in order. Only a right side that is a
     // parenthesized join recurses, and the shared count bounds that.
@@ -357,13 +383,13 @@ fn flattenTree(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList
         try joins.append(a, node);
         node = j.left orelse return error.UnsupportedJoin;
     }
-    _ = fromTable(node) orelse return error.UnsupportedJoin;
+    _ = fromLeaf(node, leaf) orelse return error.UnsupportedJoin;
     try out.append(a, node);
     while (joins.pop()) |join| {
         const j = join.u.join;
         if (j.join_type & c.LP_JOIN_LEFT != 0) {
             const right = j.right orelse return error.UnsupportedJoin;
-            _ = fromTable(right) orelse return error.UnsupportedJoin;
+            _ = fromLeaf(right, leaf) orelse return error.UnsupportedJoin;
             try out.append(a, right);
             if (nulls) |list| {
                 var side: NullSide = .{ .table = out.items.len - 1 };
@@ -372,7 +398,7 @@ fn flattenTree(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), on: ?*std.ArrayList
             }
             continue;
         }
-        try flattenTree(j.right orelse return error.UnsupportedJoin, out, on, nulls, seen, a);
+        try flattenTree(j.right orelse return error.UnsupportedJoin, out, on, nulls, seen, leaf, a);
         if (on) |list| try flatten(j.on_expr, list, a);
     }
 }
@@ -992,38 +1018,38 @@ pub fn isNullRejecting(node_opt: ?*c.LpNode, ctx: anytype, comptime is_target: f
     };
 }
 
-fn collectLeftTables(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), has_left: *bool, a: std.mem.Allocator) Error!bool {
+fn collectLeftTables(n: *c.LpNode, out: *std.ArrayList(*c.LpNode), has_left: *bool, leaf: ?Leaf, a: std.mem.Allocator) Error!bool {
     if (n.kind == c.LP_JOIN_CLAUSE) {
         const j = n.u.join;
         if (j.join_type & (c.LP_JOIN_RIGHT | c.LP_JOIN_FULL | c.LP_JOIN_NATURAL) != 0) return false;
         if (j.join_type & c.LP_JOIN_LEFT != 0) has_left.* = true;
-        return (try collectLeftTables(j.left orelse return false, out, has_left, a)) and
-            (try collectLeftTables(j.right orelse return false, out, has_left, a));
+        return (try collectLeftTables(j.left orelse return false, out, has_left, leaf, a)) and
+            (try collectLeftTables(j.right orelse return false, out, has_left, leaf, a));
     }
-    if (fromTable(n) == null or out.items.len >= 64) return false;
+    if (fromLeaf(n, leaf) == null or out.items.len >= 64) return false;
     try out.append(a, n);
     return true;
 }
 
 /// Base table nodes of `root` when its FROM is a plain join tree with a LEFT JOIN and a WHERE; else null.
 /// RIGHT, FULL, NATURAL, subqueries and parenthesized joins return null so they stay on today's path.
-pub fn leftJoinNodes(a: std.mem.Allocator, root: *c.LpNode) Error!?[]const *c.LpNode {
+pub fn leftJoinNodes(a: std.mem.Allocator, root: *c.LpNode, leaf: ?Leaf) Error!?[]const *c.LpNode {
     const from: *c.LpNode = root.u.select.from orelse return null;
     if (root.u.select.where == null or from.kind != c.LP_JOIN_CLAUSE) return null;
     var nodes: std.ArrayList(*c.LpNode) = .empty;
     var has_left = false;
-    return if ((try collectLeftTables(from, &nodes, &has_left, a)) and has_left) nodes.items else null;
+    return if ((try collectLeftTables(from, &nodes, &has_left, leaf, a)) and has_left) nodes.items else null;
 }
 
 /// Turn LEFT JOINs in `root` into INNER when a top-level WHERE or enclosing INNER ON predicate cannot be true
 /// for a NULL-padded right row; repeats to a fixed point so chains simplify too. Returns true when any join changed.
-pub fn simplifyLeftJoins(a: std.mem.Allocator, root: *c.LpNode, nodes: []const *c.LpNode, t: Tables) Error!bool {
+pub fn simplifyLeftJoins(a: std.mem.Allocator, root: *c.LpNode, nodes: []const *c.LpNode, t: Tables, leaf: ?Leaf) Error!bool {
     if (nodes.len != t.paths.len) return false;
     const indices = try a.alloc(usize, nodes.len);
     const aliases = try a.alloc([]const u8, nodes.len);
     for (nodes, 0..) |nd, i| {
         indices[i] = i;
-        aliases[i] = fromTable(nd).?.name();
+        aliases[i] = fromLeaf(nd, leaf).?.name();
     }
     const S = struct {
         a: std.mem.Allocator,
@@ -1099,7 +1125,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     var conjuncts: std.ArrayList(*c.LpNode) = .empty;
     var list: std.ArrayList(*c.LpNode) = .empty;
     var nulls: std.ArrayList(NullSide) = .empty;
-    try flattenFrom(from, &list, &conjuncts, &nulls, a);
+    try flattenFrom(from, &list, &conjuncts, &nulls, null, a);
     const inner_on_len = conjuncts.items.len;
     try flatten(sel.where, &conjuncts, a);
     if (list.items.len > limits.default.join_tables) return error.JoinTooManyTables;
@@ -1125,7 +1151,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     // refusal); top-level WHERE conjuncts on LEFT build columns stay on the probe as post-lookup residuals.
     if (null_set != 0) {
         const all: Sides = .{ .t = t, .tables = live.items, .aliases = aliases };
-        const refused_conjuncts = if (isBoundedRightJoin(from)) conjuncts.items else conjuncts.items[0..inner_on_len];
+        const refused_conjuncts = if (isBoundedRightJoin(from, null)) conjuncts.items else conjuncts.items[0..inner_on_len];
         for (refused_conjuncts) |node| if ((try all.reads(node, a)) & null_set != 0) return error.LeftJoinWhere;
         for (lowered) |x| if (try all.at(x.fks[0])) |i| {
             if (null_set & (@as(u64, 1) << @intCast(i)) != 0) return error.LeftJoinWhere;
@@ -1251,7 +1277,7 @@ pub fn plan(a: std.mem.Allocator, sql: [:0]const u8, t: Tables) Error!Plan {
     // duplicate keys on the right need no uniqueness check.
     const anti = try a.alloc(bool, n);
     @memset(anti, false);
-    if (t.left_anti and null_live != 0 and !isBoundedRightJoin(from)) {
+    if (t.left_anti and null_live != 0 and !isBoundedRightJoin(from, null)) {
         var has_star = false;
         for (0..@intCast(sel.result_columns.count)) |i| if (sel.result_columns.items[i]) |rc| {
             const e: ?*c.LpNode = if (rc.*.kind == c.LP_RESULT_COLUMN) rc.*.u.result_column.expr else rc;
@@ -1990,7 +2016,7 @@ test "a join list flattens left to right, each join's checks made from the outsi
     var tables_: std.ArrayList(*c.LpNode) = .empty;
     var on: std.ArrayList(*c.LpNode) = .empty;
     var nulls: std.ArrayList(NullSide) = .empty;
-    try flattenFrom(p.root.u.select.from.?, &tables_, &on, &nulls, a);
+    try flattenFrom(p.root.u.select.from.?, &tables_, &on, &nulls, null, a);
     var names: std.ArrayList(u8) = .empty;
     for (tables_.items) |n| try names.print(a, "{s} ", .{fromTable(n).?.path});
     try std.testing.expectEqualStrings("a.parquet b.parquet c.parquet d.parquet ", names.items);
@@ -2002,10 +2028,10 @@ test "a join list flattens left to right, each join's checks made from the outsi
     // The outermost join is checked first: a USING above a RIGHT join answers for the USING, and the other way round.
     const using_first = try parse("SELECT 1 FROM 'a.parquet' a RIGHT JOIN 'b.parquet' b ON a.k = b.k JOIN 'c.parquet' c USING (k)");
     defer using_first.deinit();
-    try std.testing.expectError(error.UsingJoinNotSupported, flattenFrom(using_first.root.u.select.from.?, &tables_, &on, &nulls, a));
+    try std.testing.expectError(error.UsingJoinNotSupported, flattenFrom(using_first.root.u.select.from.?, &tables_, &on, &nulls, null, a));
     const right_first = try parse("SELECT 1 FROM 'a.parquet' a JOIN 'b.parquet' b USING (k) RIGHT JOIN 'c.parquet' c ON a.k = c.k");
     defer right_first.deinit();
-    try std.testing.expectError(error.UnsupportedJoin, flattenFrom(right_first.root.u.select.from.?, &tables_, &on, &nulls, a));
+    try std.testing.expectError(error.UnsupportedJoin, flattenFrom(right_first.root.u.select.from.?, &tables_, &on, &nulls, null, a));
 
     // 64 tables bind; the 65th is refused, and so is a list of thousands, without reading it all.
     for ([_]usize{ 64, 65, 5_000 }) |n| {
@@ -2073,7 +2099,7 @@ test "the table budget is one count across left and right subtrees, and the 65th
         defer p.deinit();
         var out: std.ArrayList(*c.LpNode) = .empty;
         var on: std.ArrayList(*c.LpNode) = .empty;
-        try std.testing.expectError(spec.want, flattenFrom(p.root.u.select.from.?, &out, &on, null, a));
+        try std.testing.expectError(spec.want, flattenFrom(p.root.u.select.from.?, &out, &on, null, null, a));
     }
 }
 
@@ -2265,10 +2291,10 @@ test "simplifyLeftJoins flips null-rejecting LEFT JOINs and chains while preserv
         fn run(alloc: std.mem.Allocator, sql: [:0]const u8) !?[]const u8 {
             const p = (try parseRaw(sql, null)) orelse return null;
             defer p.deinit();
-            const nodes = (try leftJoinNodes(alloc, p.root)) orelse return null;
+            const nodes = (try leftJoinNodes(alloc, p.root, null)) orelse return null;
             const paths = try alloc.alloc([]const u8, nodes.len);
             for (nodes, paths) |nd, *dst| dst.* = fromTable(nd).?.path;
-            if (!(try simplifyLeftJoins(alloc, p.root, nodes, .{ .paths = paths, .has = has, .rows = &.{}, .ctx = undefined }))) return null;
+            if (!(try simplifyLeftJoins(alloc, p.root, nodes, .{ .paths = paths, .has = has, .rows = &.{}, .ctx = undefined }, null))) return null;
             return try toSql(alloc, p, p.root);
         }
     };

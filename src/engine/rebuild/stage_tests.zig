@@ -764,3 +764,110 @@ test "rebuild query: stage multi-chunk streamed probe (>65,536 rows) uses chunk-
     );
     try testing.expectEqual(@as(usize, 0), f_stats.count_passes);
 }
+
+fn expectPlanDeclined(want: bind.Decline, sql: []const u8) !void {
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var decline: ?bind.Decline = null;
+    try testing.expectError(error.RebuildDeclined, query.runPlanWith(testing.allocator, &ledger, sql, &decline, .{}));
+    try testing.expectEqual(@as(?bind.Decline, want), decline);
+}
+
+// Checkpoint B end-to-end expectations verbatim from frozen db97b030 CLI at -j1, -j2, -j16.
+test "rebuild query: derived tables, quoted simplifyLeftJoins, outer stage wrapper, and DS64/DS65 shapes" {
+    // simplifyLeftJoins over a derived-table leaf with a quoted alias (AST stays immutable).
+    try expectQueryAllThreads(
+        \\{"idx":0,"bucket":20}
+        \\{"idx":4,"bucket":20}
+        \\
+    ,
+        "select \"my s\".idx, b.bucket from " ++
+            "(select idx, k from '" ++ td ++ "/probe.parquet' where idx >= 0 and k < 100) \"my s\" " ++
+            "left join '" ++ td ++ "/build.parquet' b on \"my s\".k + 3 = b.k " ++
+            "where b.bucket = 20 order by \"my s\".idx",
+    );
+    // Single-stage outer wrappers: SELECT *, SELECT q.*, and unaliased derived table.
+    const wrapper_want =
+        \\{"bucket":20,"n":2}
+        \\{"bucket":30,"n":3}
+        \\{"bucket":null,"n":2}
+        \\
+    ;
+    try expectQueryAllThreads(
+        wrapper_want,
+        "select * from (select b.bucket, count(*) as n from '" ++ td ++ "/probe.parquet' s " ++
+            "join '" ++ td ++ "/build.parquet' b on s.k + 3 = b.k where s.idx <> 2 group by b.bucket) q " ++
+            "order by q.bucket nulls last",
+    );
+    try expectQueryAllThreads(
+        wrapper_want,
+        "select q.* from (select b.bucket, count(*) as n from '" ++ td ++ "/probe.parquet' s " ++
+            "join '" ++ td ++ "/build.parquet' b on s.k + 3 = b.k where s.idx <> 2 group by b.bucket) q " ++
+            "where q.n >= 2 order by q.bucket nulls last",
+    );
+    try expectQueryAllThreads(
+        wrapper_want,
+        "select bucket, n from (select b.bucket, count(*) as n from '" ++ td ++ "/probe.parquet' s " ++
+            "join '" ++ td ++ "/build.parquet' b on s.k + 3 = b.k where s.idx <> 2 group by b.bucket) " ++
+            "order by bucket nulls last",
+    );
+    // Joined CTE reused with distinct non-key binding filters.
+    try expectQueryAllThreads(
+        \\{"ai":0,"bi":4,"bucket":20}
+        \\{"ai":0,"bi":4,"bucket":20}
+        \\{"ai":0,"bi":4,"bucket":30}
+        \\{"ai":0,"bi":4,"bucket":30}
+        \\
+    ,
+        "with j as (select s.idx, s.k, b.bucket from '" ++ td ++ "/probe.parquet' s " ++
+            "join '" ++ td ++ "/build.parquet' b on s.k + 3 = b.k where s.idx <> 2) " ++
+            "select a.idx as ai, b.idx as bi, a.bucket from j a join j b on a.k = b.k " ++
+            "where a.idx <= 0 and b.idx >= 4 order by a.idx, b.idx, a.bucket",
+    );
+    // Nonempty DS65-shaped counterpart: nested derived tables with residual comparison.
+    try expectQueryAllThreads(
+        \\{"k":-3,"avg_amt":13,"tot":13}
+        \\{"k":4,"avg_amt":7,"tot":14}
+        \\{"k":6,"avg_amt":17,"tot":17}
+        \\{"k":9,"avg_amt":19,"tot":19}
+        \\{"k":2147483647,"avg_amt":7,"tot":7}
+        \\
+    ,
+        "select s.k, s.avg_amt, t.tot from " ++
+            "(select k, avg(tot) as avg_amt from " ++
+            "(select k, idx, sum(amount) as tot from '" ++ td ++ "/probe.parquet' where k is not null group by k, idx) sa " ++
+            "group by k) s " ++
+            "join (select k, sum(amount) as tot from '" ++ td ++ "/probe.parquet' where k is not null group by k) t " ++
+            "on s.k = t.k where t.tot >= s.avg_amt order by s.k",
+    );
+    // Nonempty DS64-shaped counterpart: chained joined CTEs with HAVING and self-join.
+    try expectQueryAllThreads(
+        "{\"k\":4,\"s1\":28,\"c2\":4}\n",
+        "with cs_ui as (select s.k, sum(s.amount) as sale, count(*) as cnt from '" ++ td ++ "/probe.parquet' s " ++
+            "join '" ++ td ++ "/build.parquet' b on s.k + 3 = b.k where s.idx <> 2 " ++
+            "group by s.k having sum(s.amount) > 5), " ++
+            "cross_s as (select cs_ui.k, cs_ui.sale, cs_ui.cnt from cs_ui " ++
+            "join '" ++ td ++ "/build.parquet' b2 on cs_ui.k + 3 = b2.k where b2.bucket = 20) " ++
+            "select c1.k, c1.sale as s1, c2.cnt as c2 from cross_s c1 join cross_s c2 on c1.k = c2.k order by c1.k",
+    );
+    // Declined derived forms keep .join_kind; multi-table SELECT * stays .select_item; plain 1-table file stays .from.
+    try expectPlanDeclined(
+        .join_kind,
+        "select b.bucket from (select k from '" ++ td ++ "/probe.parquet' where idx >= 0) " ++
+            "join '" ++ td ++ "/build.parquet' b on k = b.k",
+    );
+    try expectPlanDeclined(
+        .join_kind,
+        "select s.k from (select k from '" ++ td ++ "/probe.parquet' where idx >= 0) s " ++
+            "join '" ++ td ++ "/build.parquet' b using (k)",
+    );
+    try expectPlanDeclined(
+        .join_kind,
+        "select a.k from '" ++ td ++ "/probe.parquet' a " ++
+            "left join ('" ++ td ++ "/build.parquet' b join '" ++ td ++ "/build.parquet' c on b.k = c.k) on a.k = b.k",
+    );
+    try expectPlanDeclined(
+        .select_item,
+        "select * from '" ++ td ++ "/probe.parquet' a join '" ++ td ++ "/build.parquet' b on a.k = b.k",
+    );
+    try expectPlanDeclined(.from, "select idx from '" ++ td ++ "/probe.parquet'");
+}

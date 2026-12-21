@@ -144,6 +144,8 @@ const RelWrite = struct {
     },
 };
 
+const DerivedEntry = struct { stage: plan.StageId, alias: []const u8 };
+
 const Planner = struct {
     arena: std.mem.Allocator,
     lower: sql_lower.Lower,
@@ -153,6 +155,7 @@ const Planner = struct {
     hub: *StageHub,
     cte_scope: ?*const CteScope = null,
     is_child: bool = false,
+    derived: std.AutoHashMapUnmanaged(*const c.LpNode, DerivedEntry) = .empty,
     rels: std.ArrayList(RelWrite) = .empty,
     /// The bound relations, for `tableHas`.
     built: []const plan.Relation = &.{},
@@ -349,7 +352,8 @@ const Planner = struct {
         p.cte_scope = try p.hub.pushWith(sel.with, p.cte_scope);
         try sql_parser.pushNotsDown(@constCast(root), p.lp);
         try p.walkFrom(sel.from orelse return p.no(.from));
-        if (p.rels.items.len < 2 and !p.is_child) return p.no(.from);
+        if (p.rels.items.len == 0) return p.no(.from);
+        if (p.rels.items.len < 2 and !p.is_child and p.rels.items[0].backing != .stage) return p.no(.from);
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
@@ -376,16 +380,54 @@ const Planner = struct {
         return bound;
     }
 
+    fn leafCallback(p: *const Planner) sql_join.Leaf {
+        return .{
+            .ctx = p,
+            .resolve = struct {
+                fn f(ctx: *const anyopaque, node: *const c.LpNode) ?sql_join.FromTable {
+                    const self: *const Planner = @ptrCast(@alignCast(ctx));
+                    const entry = self.derived.get(node) orelse return null;
+                    return .{ .path = "", .alias = entry.alias };
+                }
+            }.f,
+        };
+    }
+
+    fn bindDerived(p: *Planner, node: *const c.LpNode, is_sole: bool) PlanError!void {
+        switch (node.kind) {
+            c.LP_JOIN_CLAUSE => {
+                if (node.u.join.left) |l| try p.bindDerived(l, false);
+                if (node.u.join.right) |r| try p.bindDerived(r, false);
+            },
+            c.LP_FROM_TABLE => {},
+            c.LP_FROM_SUBQUERY => {
+                const sub = node.u.from_subquery.select orelse return p.no(.join_kind);
+                // Non-SELECT subqueries (e.g. parenthesized joins) stay unrecorded so `flattenFrom` declines `.join_kind`.
+                if (sub.*.kind != c.LP_STMT_SELECT) return;
+                const alias = if (node.u.from_subquery.alias) |raw|
+                    try sql_join.unquoteDouble(p.arena, std.mem.span(raw))
+                else if (is_sole)
+                    "__sub"
+                else
+                    return p.no(.join_kind);
+                const id = try p.hub.bindStageNode(p.cte_scope, sub);
+                try p.derived.put(p.arena, node, .{ .stage = id, .alias = alias });
+            },
+            else => {},
+        }
+    }
+
     /// The FROM's tables in order, as shipping lists them (`sql_join.flattenFrom`): a comma is a join with no ON.
     /// Its conjuncts wait for `normalizeFrom`, which needs the relations bound.
     fn walkFrom(p: *Planner, from: *c.LpNode) PlanError!void {
+        try p.bindDerived(from, from.kind != c.LP_JOIN_CLAUSE);
         if (from.kind != c.LP_JOIN_CLAUSE) {
             try p.rels.append(p.arena, try p.relWrite(from));
             return;
         }
         var tables: std.ArrayList(*c.LpNode) = .empty;
         var nulls: std.ArrayList(sql_join.NullSide) = .empty;
-        sql_join.flattenFrom(from, &tables, null, &nulls, p.arena) catch |err| switch (err) {
+        sql_join.flattenFrom(from, &tables, null, &nulls, p.leafCallback(), p.arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return p.no(.join_kind),
         };
@@ -395,10 +437,10 @@ const Planner = struct {
         for (tables.items) |t| try p.rels.append(p.arena, try p.relWrite(t));
     }
 
-    /// A subquery in FROM. `flattenFrom` refuses one before any leaf is read, so this is where one would be bound.
+    /// A subquery in FROM, bound read-only into `p.derived` by `bindDerived`.
     fn derivedLeaf(p: *Planner, node: *const c.LpNode) PlanError!RelWrite {
-        _ = node;
-        return p.no(.join_kind);
+        const entry = p.derived.get(node) orelse return p.no(.join_kind);
+        return .{ .qualifier = entry.alias, .backing = .{ .stage = entry.stage } };
     }
 
     /// The FROM as shipping's join routes ready it, in their order (`sql_open`): a LEFT JOIN whose padded rows the
@@ -445,11 +487,12 @@ const Planner = struct {
         tables: *std.ArrayList(*c.LpNode),
         nulls: *std.ArrayList(sql_join.NullSide),
     ) sql_join.Error!void {
-        if (try sql_join.leftJoinNodes(p.arena, root)) |nodes| {
-            _ = try sql_join.simplifyLeftJoins(p.arena, root, nodes, s.t);
+        const leaf = p.leafCallback();
+        if (try sql_join.leftJoinNodes(p.arena, root, leaf)) |nodes| {
+            _ = try sql_join.simplifyLeftJoins(p.arena, root, nodes, s.t, leaf);
         }
         try sql_join.lowerUsing(p.arena, root, s.t);
-        try sql_join.flattenFrom(root.u.select.from.?, tables, &p.conds, nulls, p.arena);
+        try sql_join.flattenFrom(root.u.select.from.?, tables, &p.conds, nulls, leaf, p.arena);
     }
 
     /// The relations as `sql_join.Sides` names them, so a name resolves and a conjunct is classified by the shipping

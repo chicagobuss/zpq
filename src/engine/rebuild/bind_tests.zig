@@ -810,7 +810,6 @@ test "rebuild bind: bindPlan declines the old slice's named cases" {
     try expectPlanDecline(.key_expression, "SELECT dd.d_moy, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk + 1 + 1 = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.relation, "SELECT dd.d_moy, count(*) FROM store_sales s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet'), S AS (SELECT * FROM 'date_dim.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
-    try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.cte, "WITH s AS (SELECT * FROM 'store_sales.parquet' UNION SELECT * FROM 'store_sales.parquet') SELECT dd.d_moy, count(*) FROM s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.group_by, "SELECT dd.d_year, count(*) FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk GROUP BY dd.d_moy");
     try expectPlanDecline(.column, head ++ "GROUP BY z.d_moy");

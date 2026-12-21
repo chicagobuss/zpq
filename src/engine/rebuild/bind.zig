@@ -111,11 +111,14 @@ pub fn parseSelect(arena: std.mem.Allocator, sql: []const u8, decline: *?Decline
 pub fn bindPlan(arena: std.mem.Allocator, sql: []const u8, sources: plan.Sources, decline: *?Decline, counts: *Counts) PlanError!plan.Plan {
     var parsed = try parseSelect(arena, sql, decline, counts);
     defer parsed.deinit();
-    var p: Planner = .{ .arena = arena, .lower = .{ .arena = arena, .lp_arena = parsed.lp, .ilike_escape = parsed.ilike_escape }, .decline = decline, .sources = sources, .lp = parsed.lp };
-    return p.build(parsed.root);
+    var hub = StageHub.init(arena, parsed, sources, decline);
+    var p: Planner = .{ .arena = arena, .lower = .{ .arena = arena, .lp_arena = parsed.lp, .ilike_escape = parsed.ilike_escape }, .decline = decline, .sources = sources, .lp = parsed.lp, .hub = &hub };
+    var out = try p.build(parsed.root);
+    out.stages = hub.stages.items;
+    return out;
 }
 
-const ArmWrite = struct {
+pub const ArmWrite = struct {
     path: []const u8,
     qualifier: []const u8 = "",
     items: []const *const c.LpNode,
@@ -134,8 +137,11 @@ const OuterOn = struct { rel: usize, lo: usize, hi: usize };
 
 const RelWrite = struct {
     qualifier: []const u8,
-    arms: []const ArmWrite,
-    cte: bool,
+    backing: union(enum) {
+        file: []const u8,
+        cte_arms: []const ArmWrite,
+        stage: plan.StageId,
+    },
 };
 
 const Planner = struct {
@@ -144,7 +150,9 @@ const Planner = struct {
     decline: *?Decline,
     sources: plan.Sources,
     lp: *c.arena_t,
-    ctes: ?*const c.LpNodeList = null,
+    hub: *StageHub,
+    cte_scope: ?*const CteScope = null,
+    is_child: bool = false,
     rels: std.ArrayList(RelWrite) = .empty,
     /// The bound relations, for `tableHas`.
     built: []const plan.Relation = &.{},
@@ -230,12 +238,8 @@ const Planner = struct {
 
     fn nameInScope(p: *Planner, name: []const u8) PlanError!bool {
         if (p.miss_arm) |arm| return p.fileHas(try p.sources.identity(arm.path), name, true);
-        for (p.rels.items, p.built) |written, rel| {
-            if (written.cte) {
-                for (written.arms[0].aliases) |a| if (std.mem.eql(u8, a, name)) return true;
-                continue;
-            }
-            if (try p.fileHas(rel.arms[0].source, name, true)) return true;
+        for (0..p.built.len) |i| {
+            if (p.relHasNameExact(i, name)) return true;
         }
         return false;
     }
@@ -342,22 +346,10 @@ const Planner = struct {
                 error.SqlParseError, error.QueryTooDeep, error.DistinctNotSupported => return p.no(.clause),
             };
         }
-        if (sel.with) |with| {
-            if (with.*.kind != c.LP_WITH or with.*.u.with.recursive != 0) return p.no(.cte);
-            p.ctes = &with.*.u.with.ctes;
-            const ctes = p.ctes.?;
-            for (0..@intCast(ctes.count)) |i| for (0..i) |j| {
-                const x = ctes.items[i] orelse return p.no(.cte);
-                const y = ctes.items[j] orelse return p.no(.cte);
-                if (x.*.kind != c.LP_CTE or y.*.kind != c.LP_CTE) return p.no(.cte);
-                const xn = x.*.u.cte.name orelse return p.no(.cte);
-                const yn = y.*.u.cte.name orelse return p.no(.cte);
-                if (std.ascii.eqlIgnoreCase(std.mem.span(xn), std.mem.span(yn))) return p.no(.cte);
-            };
-        }
+        p.cte_scope = try p.hub.pushWith(sel.with, p.cte_scope);
         try sql_parser.pushNotsDown(@constCast(root), p.lp);
         try p.walkFrom(sel.from orelse return p.no(.from));
-        if (p.rels.items.len < 2) return p.no(.from);
+        if (p.rels.items.len < 2 and !p.is_child) return p.no(.from);
         const built = try p.arena.alloc(plan.Relation, p.rels.items.len);
         p.hold_types = true;
         for (p.rels.items, built, 0..) |written, *rel, i| rel.* = try p.relation(written, @intCast(i));
@@ -365,20 +357,20 @@ const Planner = struct {
         // Shipping stages CTEs first (`stages.zig:653`); the join route unquotes the outer root after that.
         try sql_join.unquoteAliases(@constCast(root), p.lp);
         const tables = try p.sides();
-        try p.normalizeFrom(@constCast(root), tables);
+        if (built.len > 1) try p.normalizeFrom(@constCast(root), tables);
         try sql_join.flatten(sel.where, &p.conds, p.arena);
         try p.qualify(@constCast(root), tables);
-        try p.hoistOrs(@constCast(root), tables);
+        if (built.len > 1) try p.hoistOrs(@constCast(root), tables);
         try p.fillFiles(sel, built);
-        const join_list = try p.bindJoins(tables, built);
+        const join_list: []const plan.Join = if (built.len == 1) &.{} else try p.bindJoins(tables, built);
         p.hold_types = false;
         if (p.held_column_type) return p.no(.column_type);
         try p.pushFilters(tables, built);
-        try p.refuseJoinAlias(root, built, join_list);
+        if (built.len > 1) try p.refuseJoinAlias(root, built, join_list);
         const grouped = try p.groups(sel, built);
         const row = try p.synthMeta(built);
         const keys = try p.bindKeys(built, grouped, row);
-        try p.bindOuter(tables, built, join_list, row);
+        if (built.len > 1) try p.bindOuter(tables, built, join_list, row);
         var bound = try p.finish(sel, built, join_list, grouped, row, keys);
         bound.aggregate.filter = try p.rowFilter(tables, row, p.across.items);
         return bound;
@@ -387,7 +379,10 @@ const Planner = struct {
     /// The FROM's tables in order, as shipping lists them (`sql_join.flattenFrom`): a comma is a join with no ON.
     /// Its conjuncts wait for `normalizeFrom`, which needs the relations bound.
     fn walkFrom(p: *Planner, from: *c.LpNode) PlanError!void {
-        if (from.kind != c.LP_JOIN_CLAUSE) return p.no(.from);
+        if (from.kind != c.LP_JOIN_CLAUSE) {
+            try p.rels.append(p.arena, try p.relWrite(from));
+            return;
+        }
         var tables: std.ArrayList(*c.LpNode) = .empty;
         var nulls: std.ArrayList(sql_join.NullSide) = .empty;
         sql_join.flattenFrom(from, &tables, null, &nulls, p.arena) catch |err| switch (err) {
@@ -471,20 +466,28 @@ const Planner = struct {
             }
             alias.* = try p.arena.dupeSentinel(u8, rel.qualifier, 0);
             slot.* = i;
-            path.* = rel.arms[0].path;
+            path.* = switch (rel.backing) {
+                .file => |fp| fp,
+                .cte_arms => |arms| arms[0].path,
+                .stage => rel.qualifier,
+            };
         }
         const t: sql_join.Tables = .{ .paths = paths, .has = tableHas, .rows = &.{}, .ctx = p };
         return .{ .t = t, .tables = all, .aliases = aliases };
     }
 
-    fn tableHas(ctx: *const anyopaque, table: usize, name: []const u8) bool {
-        const p: *const Planner = @ptrCast(@alignCast(ctx));
+    fn relHasNameExact(p: *const Planner, table: usize, name: []const u8) bool {
         const rel = p.built[table];
-        if (p.rels.items[table].cte) {
+        if (p.rels.items[table].backing != .file) {
             for (rel.names) |have| if (std.mem.eql(u8, have, name)) return true;
             return false;
         }
         return if (metadata.resolveColumn(p.sources.meta(rel.arms[0].source), name)) |_| true else |_| false;
+    }
+
+    fn tableHas(ctx: *const anyopaque, table: usize, name: []const u8) bool {
+        const p: *const Planner = @ptrCast(@alignCast(ctx));
+        return p.relHasNameExact(table, name);
     }
 
     /// A name written without a qualifier gets the qualifier of the one relation that has the column
@@ -523,98 +526,44 @@ const Planner = struct {
         if (t.single_quoted != 0) {
             // A file without an alias goes by its own name (`t.k` for 'dir/t.parquet'), as shipping names it.
             if (t.alias == null) qualifier = (sql_join.FromTable{ .path = name, .alias = null }).name();
-            const one = try p.arena.alloc(ArmWrite, 1);
-            one[0] = .{ .path = name, .qualifier = qualifier, .items = &.{}, .aliases = &.{}, .filter = null };
-            return .{ .qualifier = qualifier, .arms = one, .cte = false };
+            return .{ .qualifier = qualifier, .backing = .{ .file = name } };
         }
-        const ctes = p.ctes orelse return p.no(.relation);
-        for (0..@intCast(ctes.count)) |i| {
-            const cte = ctes.items[i] orelse continue;
-            if (cte.*.kind != c.LP_CTE or cte.*.u.cte.name == null) return p.no(.cte);
-            if (!std.ascii.eqlIgnoreCase(std.mem.span(cte.*.u.cte.name), name)) continue;
-            if (cte.*.u.cte.columns.count != 0) return p.no(.cte);
-            var arms: std.ArrayList(ArmWrite) = .empty;
-            try p.cteArms(&arms, cte.*.u.cte.select orelse return p.no(.cte), 0);
-            return .{ .qualifier = qualifier, .arms = arms.items, .cte = true };
-        }
-        return p.no(.relation);
-    }
-
-    fn cteArms(p: *Planner, out: *std.ArrayList(ArmWrite), node: *const c.LpNode, depth: u32) PlanError!void {
-        if (depth > 64) return p.no(.cte);
-        if (node.kind == c.LP_COMPOUND_SELECT) {
-            if (node.u.compound.op != c.LP_COMPOUND_UNION_ALL) return p.no(.cte);
-            try p.cteArms(out, node.u.compound.left orelse return p.no(.cte), depth + 1);
-            return p.cteArms(out, node.u.compound.right orelse return p.no(.cte), depth + 1);
-        }
-        if (node.kind != c.LP_STMT_SELECT) return p.no(.cte);
-        const sel = &node.u.select;
-        if (sel.distinct != 0 or sel.having != null or sel.limit != null or sel.with != null) return p.no(.cte);
-        if (sel.group_by.count != 0 or sel.order_by.count != 0 or sel.window_defs.count != 0) return p.no(.cte);
-        const n: usize = @intCast(sel.result_columns.count);
-        if (n == 0) return p.no(.cte);
-        const items = try p.arena.alloc(*const c.LpNode, n);
-        const aliases = try p.arena.alloc([]const u8, n);
-        for (0..n) |i| {
-            var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.cte);
-            var alias: ?[]const u8 = null;
-            if (rc.kind == c.LP_RESULT_COLUMN) {
-                // Shipping CTE columns take aliasText in `sql_parser.selectColumn` (`sql_parser.zig:748`).
-                if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(p.arena, std.mem.span(a));
-                rc = rc.u.result_column.expr orelse return p.no(.cte);
-            }
-            if (rc.kind == c.LP_EXPR_STAR) return p.no(.cte);
-            items[i] = rc;
-            aliases[i] = alias orelse try p.defaultAlias(rc, i, out.items.len == 0);
-        }
-        if (out.items.len != 0 and out.items[0].aliases.len != n) return p.no(.cte);
-        const from_node = sel.from orelse return p.no(.cte);
-        if (from_node.*.kind != c.LP_FROM_TABLE) return p.no(.cte);
-        const t = &from_node.*.u.from_table;
-        if (t.single_quoted == 0 or t.name == null or t.func_args.count != 0) return p.no(.cte);
-        const filter: ?syntax.Predicate = if (sel.where) |w| p.lower.predicate(w, 0) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return p.no(.predicate),
-        } else null;
-        const arm_qual = if (t.alias != null) try p.text(t.alias) else try p.text(t.name);
-        try out.append(p.arena, .{
-            .path = try p.text(t.name),
-            .qualifier = arm_qual,
-            .items = items,
-            .aliases = aliases,
-            .filter = filter,
-            .where = sel.where,
-        });
-    }
-
-    fn defaultAlias(p: *Planner, node: *const c.LpNode, i: usize, publish: bool) PlanError![]const u8 {
-        if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null)
-            return p.text(node.u.column_ref.column);
-        // The first arm publishes the CTE names. Later UNION ALL arms match by position.
-        if (publish) return p.no(.cte);
-        return std.fmt.allocPrint(p.arena, "col{d}", .{i});
+        const resolved = (try p.hub.resolveCte(p.cte_scope, name)) orelse return p.no(.relation);
+        return .{
+            .qualifier = qualifier,
+            .backing = switch (resolved) {
+                .arms => |arms| .{ .cte_arms = arms },
+                .stage => |sid| .{ .stage = sid },
+            },
+        };
     }
 
     fn relation(p: *Planner, written: RelWrite, idx: u8) PlanError!plan.Relation {
         const id: plan.Rel = @fromBackingInt(idx);
-        if (!written.cte) {
-            const arms = try inputs.expand(p.arena, p.sources, written.arms[0].path);
-            // File relations take names from later uses; filled after the first pass with every leaf the query names.
-            return .{
-                .id = id,
-                .qualifier = written.qualifier,
-                .names = &.{},
-                .types = &.{},
-                .arms = arms,
-            };
-        }
-        const names = written.arms[0].aliases;
-        const arms = try p.arena.alloc(plan.Arm, written.arms.len);
+        const arm_writes = switch (written.backing) {
+            .file => |fp| {
+                const arms = try inputs.expand(p.arena, p.sources, fp);
+                // File relations take names from later uses; filled after the first pass with every leaf the query names.
+                const rel: plan.Relation = .{
+                    .id = id,
+                    .qualifier = written.qualifier,
+                    .names = &.{},
+                    .types = &.{},
+                    .arms = arms,
+                };
+                assertBacking(rel);
+                return rel;
+            },
+            .stage => |sid| return stageRelation(id, written.qualifier, sid, p.hub.schemaOf(sid), null),
+            .cte_arms => |arms| arms,
+        };
+        const names = arm_writes[0].aliases;
+        const arms = try p.arena.alloc(plan.Arm, arm_writes.len);
         const types = try p.arena.alloc(plan.Type, names.len);
         var settled = try p.arena.alloc(?plan.Type, names.len);
         @memset(settled, null);
-        const arm_tys = try p.arena.alloc([]plan.Type, written.arms.len);
-        for (written.arms, arms, arm_tys) |armw, *arm, *tys| {
+        const arm_tys = try p.arena.alloc([]plan.Type, arm_writes.len);
+        for (arm_writes, arms, arm_tys) |armw, *arm, *tys| {
             const src = try p.sources.identity(armw.path);
             const meta = p.sources.meta(src);
             const values = try p.arena.alloc(plan.Value, names.len);
@@ -643,7 +592,9 @@ const Planner = struct {
         for (arm_tys) |tys| for (tys, types) |from, to| {
             if (!plan.castWidens(from, to)) return p.no(.column_type);
         };
-        return .{ .id = id, .qualifier = written.qualifier, .names = names, .types = types, .arms = arms };
+        const rel: plan.Relation = .{ .id = id, .qualifier = written.qualifier, .names = names, .types = types, .arms = arms };
+        assertBacking(rel);
+        return rel;
     }
 
     const BoundItem = struct { value: plan.Value, ty: plan.Type };
@@ -723,9 +674,22 @@ const Planner = struct {
         for (refs.items) |node| {
             if (node.u.column_ref.schema != null) return p.no(.column);
         }
+        const expand_star = try p.singleStar(sel, rels);
         for (p.rels.items, rels) |written, *rel| {
-            if (written.cte) continue;
+            if (written.backing != .file) continue;
             var names: std.ArrayList([]const u8) = .empty;
+            const first_src = rel.arms[0].source;
+            const first = p.sources.meta(first_src);
+            if (expand_star) {
+                for (0..metadata.leafCount(first)) |li| {
+                    const elem = metadata.leafSchemaElement(first, li) orelse return p.no(.column_shape);
+                    if (elem.repetition_type == .REPEATED) return p.no(.column_shape);
+                    const leaf_name = (try metadata.leafPath(p.arena, first, li)) orelse return p.no(.column_shape);
+                    if (std.mem.indexOfScalar(u8, leaf_name, '.') != null) return p.no(.column_shape);
+                    for (names.items) |have| if (std.mem.eql(u8, have, leaf_name)) return p.no(.column_shape);
+                    try names.append(p.arena, leaf_name);
+                }
+            }
             for (refs.items) |node| {
                 const ref = &node.u.column_ref;
                 if (ref.table == null or ref.column == null) continue;
@@ -736,8 +700,6 @@ const Planner = struct {
                 } else false;
                 if (!seen) try names.append(p.arena, try p.text(ref.column));
             }
-            const first_src = rel.arms[0].source;
-            const first = p.sources.meta(first_src);
             const types = try p.arena.alloc(plan.Type, names.items.len);
             const values = try p.arena.alloc(plan.Value, names.items.len);
             for (names.items, values) |name, *val| {
@@ -944,6 +906,7 @@ const Planner = struct {
     fn keyElem(p: *Planner, rels: []plan.Relation, at: KeyAt) PlanError!schema.SchemaElement {
         const idx = plan.relIndex(at.rel);
         const rel = rels[idx];
+        if (rel.stage != null) return plan.elemOf(rel.names[at.pos], rel.types[at.pos]);
         const arm = rel.arms[0];
         return switch (arm.values[at.pos]) {
             .leaf => |leaf| blk: {
@@ -951,7 +914,7 @@ const Planner = struct {
                 const elem = metadata.leafSchemaElement(meta, leaf) orelse return error.UnknownColumn;
                 // For an unkeyable glob (e.g. INTEGER with DOUBLE), shipping's first error
                 // depends on the other key. Leave it to shipping in either file order.
-                if (rel.arms.len > 1 and !p.rels.items[idx].cte and !hash_join.KeySpec.isKeyable(elem))
+                if (rel.arms.len > 1 and p.rels.items[idx].backing == .file and !hash_join.KeySpec.isKeyable(elem))
                     return p.no(.key_type);
                 break :blk elem;
             },
@@ -1024,6 +987,22 @@ const Planner = struct {
     }
 
     fn pushConjunct(p: *Planner, rel: *plan.Relation, conj: syntax.Predicate) PlanError!void {
+        if (rel.stage) |*sr| {
+            const st = p.hub.schemaOf(sr.id);
+            switch (try p.rewritePred(rel, null, conj)) {
+                .true_ => {},
+                .false_ => return p.no(.predicate),
+                .pred => |pred| {
+                    const bound = filter_parser.bindSyntax(p.arena, pred, st.meta, null) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.UnknownColumn => return error.UnknownColumn,
+                        else => return p.no(.predicate),
+                    };
+                    sr.filter = if (sr.filter) |have| try filter_ast.join(p.arena, true, &.{ have, bound }) else bound;
+                },
+            }
+            return;
+        }
         const arms = @constCast(rel.arms);
         for (arms) |*arm| {
             const rewritten = try p.rewritePred(rel, arm, conj);
@@ -1045,7 +1024,7 @@ const Planner = struct {
 
     const Fold = union(enum) { true_, false_, pred: syntax.Predicate };
 
-    fn rewritePred(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, pred: syntax.Predicate) PlanError!Fold {
+    fn rewritePred(p: *Planner, rel: *const plan.Relation, arm: ?*const plan.Arm, pred: syntax.Predicate) PlanError!Fold {
         switch (pred) {
             .and_, .or_ => |terms| {
                 const is_and = pred == .and_;
@@ -1076,22 +1055,23 @@ const Planner = struct {
             },
             .comparison => |cmp| {
                 const pos = try p.relPos(rel, cmp.operand.column);
-                if (arm.values[pos] == .constant) {
+                if (arm) |a| if (a.values[pos] == .constant) {
                     if (cmp.operand.make_date) return p.no(.predicate);
-                    return foldConst(p, arm.values[pos].constant, cmp.op, cmp.value);
-                }
+                    return foldConst(p, a.values[pos].constant, cmp.op, cmp.value);
+                };
                 var rewritten = cmp;
                 rewritten.operand.column = try p.armOperandName(rel, arm, cmp.operand);
                 return .{ .pred = .{ .comparison = rewritten } };
             },
             .null_check => |nc| {
                 const pos = try p.relPos(rel, nc.column);
-                const leaf = switch (arm.values[pos]) {
+                const a = arm orelse return .{ .pred = .{ .null_check = .{ .column = rel.names[pos], .is_not = nc.is_not } } };
+                const leaf = switch (a.values[pos]) {
                     .leaf => |idx| idx,
                     .cast => |cast| cast.leaf,
                     .constant => |k| return if ((k == .null) != nc.is_not) .true_ else .false_,
                 };
-                return .{ .pred = .{ .null_check = .{ .column = try p.leafName(arm.source, leaf), .is_not = nc.is_not } } };
+                return .{ .pred = .{ .null_check = .{ .column = try p.leafName(a.source, leaf), .is_not = nc.is_not } } };
             },
             .like => |lk| {
                 var out = lk;
@@ -1136,35 +1116,37 @@ const Planner = struct {
         }
     }
 
-    fn armOperandName(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, op: syntax.Operand) PlanError![]const u8 {
+    fn armOperandName(p: *Planner, rel: *const plan.Relation, arm: ?*const plan.Arm, op: syntax.Operand) PlanError![]const u8 {
         const pos = try p.relPos(rel, op.column);
+        const a = arm orelse return rel.names[pos];
         // Only the leaf's name changes. Dropping make_date turns an invalid make_date(DATE) into a valid comparison
         // of the stored column, and a cast to DOUBLE changes FLOAT vs literal rounding in filter_parser.
-        return switch (arm.values[pos]) {
-            .leaf => |idx| p.leafName(arm.source, idx),
+        return switch (a.values[pos]) {
+            .leaf => |idx| p.leafName(a.source, idx),
             .cast => |cast| if (op.make_date)
                 p.no(.predicate)
             else if (cast.to == .double)
                 p.no(.where_scope)
             else
-                p.leafName(arm.source, cast.leaf),
+                p.leafName(a.source, cast.leaf),
             .constant => p.no(if (op.make_date) .predicate else .where_scope),
         };
     }
 
-    fn rewriteExprPtr(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, expr: *const syntax.Expr) PlanError!*const syntax.Expr {
+    fn rewriteExprPtr(p: *Planner, rel: *const plan.Relation, arm: ?*const plan.Arm, expr: *const syntax.Expr) PlanError!*const syntax.Expr {
         const out = try p.arena.create(syntax.Expr);
         out.* = try p.rewriteExpr(rel, arm, expr.*);
         return out;
     }
 
-    fn rewriteExpr(p: *Planner, rel: *const plan.Relation, arm: *const plan.Arm, expr: syntax.Expr) PlanError!syntax.Expr {
+    fn rewriteExpr(p: *Planner, rel: *const plan.Relation, arm: ?*const plan.Arm, expr: syntax.Expr) PlanError!syntax.Expr {
         return switch (expr) {
             .number, .string, .bool_, .null_ => expr,
             .column => |col| {
                 const pos = try p.relPos(rel, col);
-                return switch (arm.values[pos]) {
-                    .leaf => |idx| .{ .column = try p.leafName(arm.source, idx) },
+                const a = arm orelse return .{ .column = rel.names[pos] };
+                return switch (a.values[pos]) {
+                    .leaf => |idx| .{ .column = try p.leafName(a.source, idx) },
                     .cast, .constant => p.no(.where_scope),
                 };
             },
@@ -1214,6 +1196,20 @@ const Planner = struct {
         return (try metadata.leafPath(p.arena, meta, leaf)) orelse error.UnknownColumn;
     }
 
+    fn singleStar(p: *Planner, sel: anytype, rels: []const plan.Relation) PlanError!bool {
+        if (rels.len != 1 or sel.group_by.count != 0 or sel.having != null or sel.result_columns.count != 1) return false;
+        const rc = nodeOf(sel.result_columns.items[0]) orelse return false;
+        const expr: *const c.LpNode = if (rc.kind == c.LP_RESULT_COLUMN) blk: {
+            if (rc.u.result_column.alias != null) return false;
+            break :blk rc.u.result_column.expr orelse return false;
+        } else rc;
+        if (expr.kind != c.LP_EXPR_STAR) return false;
+        if (expr.u.star.table) |raw_t| {
+            if (!std.ascii.eqlIgnoreCase(std.mem.span(raw_t), rels[0].qualifier)) return p.no(.column);
+        }
+        return true;
+    }
+
     fn isRowQuery(sel: anytype) bool {
         if (sel.distinct != 0 or sel.group_by.count != 0 or sel.having != null) return false;
         const m: usize = @intCast(sel.result_columns.count);
@@ -1227,6 +1223,16 @@ const Planner = struct {
     }
 
     fn groups(p: *Planner, sel: anytype, rels: []plan.Relation) PlanError![]const plan.Ref {
+        if (try p.singleStar(sel, rels)) {
+            const names = rels[0].names;
+            if (names.len == 0) return p.no(.column_shape);
+            const out = try p.arena.alloc(plan.Ref, names.len);
+            for (names, out, 0..) |name, *ref, i| {
+                for (names[0..i]) |prev| if (std.mem.eql(u8, prev, name)) return p.no(.column_shape);
+                ref.* = .{ .rel = rels[0].id, .pos = @intCast(i) };
+            }
+            return out;
+        }
         if (sel.distinct != 0 or isRowQuery(sel)) {
             const m: usize = @intCast(sel.result_columns.count);
             if (m == 0) return p.no(.select_item);
@@ -1302,10 +1308,11 @@ const Planner = struct {
         keys: []const ast.Expr,
     ) PlanError!plan.Plan {
         const is_rows = isRowQuery(sel);
+        const expand_star = try p.singleStar(sel, rels);
         if (!is_rows and grouped.len == 0) {
             if (sel.limit) |lim| if (lim.*.u.limit.offset != null) return p.no(.clause);
         }
-        const n: usize = @intCast(sel.result_columns.count);
+        const n: usize = if (expand_star) grouped.len else @intCast(sel.result_columns.count);
         if (n == 0) return p.no(.select_item);
         var hidden: std.ArrayList(ast.SelectColumn) = .empty;
         var hidden_nodes: std.ArrayList(*const c.LpNode) = .empty;
@@ -1314,7 +1321,12 @@ const Planner = struct {
         const select_refs = try p.arena.alloc(?plan.Ref, n);
         @memset(select_refs, null);
         const nodes = try p.arena.alloc(*const c.LpNode, n);
-        for (0..n) |i| {
+        if (expand_star) {
+            for (grouped, rels[0].names, keys, select_cols, select_refs) |ref, name, key, *sc, *sr| {
+                sr.* = ref;
+                sc.* = .{ .expr = name, .alias = null, .role = .key, .bound_expr = key };
+            }
+        } else for (0..n) |i| {
             var rc: *const c.LpNode = nodeOf(sel.result_columns.items[i]) orelse return p.no(.select_item);
             var alias: ?[]const u8 = null;
             if (rc.kind == c.LP_RESULT_COLUMN) {
@@ -1610,7 +1622,7 @@ const Planner = struct {
                 const at = p.relOf(rels, ref) orelse continue;
                 const name = std.mem.span(ref.u.column_ref.column);
                 var seen: usize = 0;
-                for (rels) |rel| if (try p.relHas(rel, name)) {
+                for (rels, 0..) |_, ri| if (p.relHasNameExact(ri, name)) {
                     seen += 1;
                 };
                 if (seen >= 2) return p.no(.select_item);
@@ -1650,26 +1662,8 @@ const Planner = struct {
 
     fn relHasFold(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {
         for (rel.names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
-        const written = p.rels.items[plan.relIndex(rel.id)];
-        if (written.cte) {
-            for (written.arms[0].aliases) |a| if (std.ascii.eqlIgnoreCase(a, name)) return true;
-            return false;
-        }
+        if (p.rels.items[plan.relIndex(rel.id)].backing != .file) return false;
         return p.fileHas(rel.arms[0].source, name, false);
-    }
-
-    fn relHas(p: *Planner, rel: plan.Relation, name: []const u8) PlanError!bool {
-        const written = p.rels.items[plan.relIndex(rel.id)];
-        if (written.cte) {
-            for (rel.names) |n| if (std.mem.eql(u8, n, name)) return true;
-            return false;
-        }
-        const meta = p.sources.meta(rel.arms[0].source);
-        for (0..metadata.leafCount(meta)) |i| {
-            const path = (try metadata.leafPath(p.arena, meta, i)) orelse continue;
-            if (std.mem.eql(u8, path, name)) return true;
-        }
-        return false;
     }
 
     /// Shipping SELECT names an item with `sql_parser.selectColumn`. The join drops table qualifiers first, so
@@ -2005,7 +1999,8 @@ fn containsAgg(node: *const c.LpNode) bool {
 
 pub const max_stage_depth: u16 = 64;
 pub const StageSchema = struct { names: []const []const u8, types: []const plan.Type, meta: *const schema.FileMetaData };
-pub const CteEntry = struct { name: []const u8, node: *const c.LpNode, stage: ?plan.StageId = null, active: bool = false };
+pub const CteResolved = union(enum) { arms: []const ArmWrite, stage: plan.StageId };
+pub const CteEntry = struct { name: []const u8, node: *const c.LpNode, resolved: ?CteResolved = null, active: bool = false };
 pub const CteScope = struct { entries: []CteEntry, len: usize, parent: ?*const CteScope = null };
 const CteHit = struct { entry: *CteEntry, inner: CteScope };
 
@@ -2088,16 +2083,81 @@ pub const StageHub = struct {
         return scope;
     }
 
-    /// Resolve `name` in `scope`, deduplicating each scoped CTE definition into `h.stages`.
-    pub fn resolveCte(h: *StageHub, scope: ?*const CteScope, name: []const u8) PlanError!?plan.StageId {
+    /// Resolve `name` in `scope`: try the zero-materialization `cteArms` fast path first, else bind a stage once.
+    pub fn resolveCte(h: *StageHub, scope: ?*const CteScope, name: []const u8) PlanError!?CteResolved {
         const hit = lookupCte(scope, try sql_parser.aliasText(h.arena, name)) orelse return null;
-        if (hit.entry.stage) |id| return id;
+        if (hit.entry.resolved) |res| return res;
         try checkCycle(hit.entry);
         hit.entry.active = true;
         defer hit.entry.active = false;
+        var arms: std.ArrayList(ArmWrite) = .empty;
+        if (h.tryCteArms(&arms, hit.entry.node, 0)) |_| {
+            const res: CteResolved = .{ .arms = arms.items };
+            hit.entry.resolved = res;
+            return res;
+        } else |err| switch (err) {
+            error.RebuildDeclined => h.decline.* = null,
+            else => return err,
+        }
         const id = try h.bindStageNode(&hit.inner, hit.entry.node);
-        hit.entry.stage = id;
-        return id;
+        const res: CteResolved = .{ .stage = id };
+        hit.entry.resolved = res;
+        return res;
+    }
+
+    fn tryCteArms(h: *StageHub, out: *std.ArrayList(ArmWrite), node: *const c.LpNode, depth: u32) PlanError!void {
+        if (depth > max_stage_depth) return h.no(.cte);
+        if (node.kind == c.LP_COMPOUND_SELECT) {
+            if (node.u.compound.op != c.LP_COMPOUND_UNION_ALL) return h.no(.cte);
+            try h.tryCteArms(out, node.u.compound.left orelse return h.no(.cte), depth + 1);
+            return h.tryCteArms(out, node.u.compound.right orelse return h.no(.cte), depth + 1);
+        }
+        if (node.kind != c.LP_STMT_SELECT) return h.no(.cte);
+        const sel = &node.u.select;
+        if (sel.distinct != 0 or sel.having != null or sel.limit != null or sel.with != null) return h.no(.cte);
+        if (sel.group_by.count != 0 or sel.order_by.count != 0 or sel.window_defs.count != 0) return h.no(.cte);
+        const n: usize = @intCast(sel.result_columns.count);
+        if (n == 0) return h.no(.cte);
+        const items = try h.arena.alloc(*const c.LpNode, n);
+        const aliases = try h.arena.alloc([]const u8, n);
+        for (0..n) |i| {
+            var rc: *const c.LpNode = Planner.nodeOf(sel.result_columns.items[i]) orelse return h.no(.cte);
+            var alias: ?[]const u8 = null;
+            if (rc.kind == c.LP_RESULT_COLUMN) {
+                if (rc.u.result_column.alias) |a| alias = try sql_parser.aliasText(h.arena, std.mem.span(a));
+                rc = rc.u.result_column.expr orelse return h.no(.cte);
+            }
+            if (rc.kind == c.LP_EXPR_STAR or containsAgg(rc)) return h.no(.cte);
+            items[i] = rc;
+            aliases[i] = alias orelse try h.defaultAlias(rc, i, out.items.len == 0);
+        }
+        if (out.items.len != 0 and out.items[0].aliases.len != n) return h.no(.cte);
+        const from_node = sel.from orelse return h.no(.cte);
+        if (from_node.*.kind != c.LP_FROM_TABLE) return h.no(.cte);
+        const t = &from_node.*.u.from_table;
+        if (t.single_quoted == 0 or t.name == null or t.func_args.count != 0) return h.no(.cte);
+        var lower: sql_lower.Lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape };
+        const filter: ?syntax.Predicate = if (sel.where) |w| lower.predicate(w, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return h.no(.predicate),
+        } else null;
+        const arm_qual = try h.arena.dupe(u8, std.mem.span(if (t.alias != null) t.alias else t.name));
+        try out.append(h.arena, .{
+            .path = try h.arena.dupe(u8, std.mem.span(t.name)),
+            .qualifier = arm_qual,
+            .items = items,
+            .aliases = aliases,
+            .filter = filter,
+            .where = sel.where,
+        });
+    }
+
+    fn defaultAlias(h: *StageHub, node: *const c.LpNode, i: usize, publish: bool) PlanError![]const u8 {
+        if (node.kind == c.LP_EXPR_COLUMN_REF and node.u.column_ref.column != null)
+            return h.arena.dupe(u8, std.mem.span(node.u.column_ref.column));
+        // The first arm publishes the CTE names. Later UNION ALL arms match by position.
+        if (publish) return h.no(.cte);
+        return std.fmt.allocPrint(h.arena, "col{d}", .{i});
     }
 
     fn checkScope(h: *StageHub, scope: ?*const CteScope, node: *const c.LpNode) PlanError!void {
@@ -2124,7 +2184,7 @@ pub const StageHub = struct {
                 if (t.name == null or t.schema != null or t.func_args.count != 0) return h.no(.relation);
                 const hit = lookupCte(scope, try sql_parser.aliasText(h.arena, std.mem.span(t.name))) orelse return h.no(.relation);
                 try checkCycle(hit.entry);
-                if (hit.entry.stage != null) return;
+                if (hit.entry.resolved != null) return;
                 hit.entry.active = true;
                 defer hit.entry.active = false;
                 try h.checkScope(&hit.inner, hit.entry.node);
@@ -2133,8 +2193,7 @@ pub const StageHub = struct {
         }
     }
 
-    /// Bind a joined child SELECT AST node into `h.stages` without reparsing SQL.
-    /// Single-relation children decline `.from` through `Planner.build`/`walkFrom` in phase 1.
+    /// Bind a child SELECT AST node into `h.stages` without reparsing SQL.
     pub fn bindStageNode(h: *StageHub, scope: ?*const CteScope, node: *const c.LpNode) PlanError!plan.StageId {
         if (h.depth >= max_stage_depth or !h.guard.ok()) return h.no(.cte);
         h.depth += 1;
@@ -2142,7 +2201,7 @@ pub const StageHub = struct {
         try h.checkScope(scope, node);
         if (node.kind != c.LP_STMT_SELECT) return h.no(.cte);
         const cloned: *c.LpNode = c.lp_node_clone(h.lp, @constCast(node)) orelse return error.OutOfMemory;
-        var p: Planner = .{ .arena = h.arena, .lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape }, .decline = h.decline, .sources = h.sources, .lp = h.lp };
+        var p: Planner = .{ .arena = h.arena, .lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape }, .decline = h.decline, .sources = h.sources, .lp = h.lp, .hub = h, .cte_scope = scope, .is_child = true };
         const child = try p.build(cloned);
         std.debug.assert(child.stages.len == 0);
         for (child.relations) |rel| assertBacking(rel);
@@ -2153,33 +2212,6 @@ pub const StageHub = struct {
         try h.stages.append(h.arena, stored);
         try h.schemas.append(h.arena, st_schema);
         return @fromBackingInt(idx);
-    }
-
-    /// Bind a single-relation WHERE predicate against a stage binding's output schema.
-    pub fn bindStageFilter(h: *StageHub, qualifier: []const u8, st: StageSchema, where_node: ?*const c.LpNode) PlanError!?filter_ast.Filter {
-        const w = where_node orelse return null;
-        const cloned: *c.LpNode = c.lp_node_clone(h.lp, @constCast(w)) orelse return error.OutOfMemory;
-        try sql_parser.pushNotsDown(cloned, h.lp);
-        var conds: std.ArrayList(*c.LpNode) = .empty;
-        try sql_join.flatten(cloned, &conds, h.arena);
-        var lower: sql_lower.Lower = .{ .arena = h.arena, .lp_arena = h.lp, .ilike_escape = h.ilike_escape };
-        var out: ?filter_ast.Filter = null;
-        for (conds.items) |n| {
-            const refs = sql_join.columnRefs(n, h.arena) catch return error.OutOfMemory;
-            if (refs.len == 0) return h.no(.where_scope);
-            for (refs) |ref| {
-                if (ref.u.column_ref.schema != null or ref.u.column_ref.column == null) return h.no(.column);
-                if (ref.u.column_ref.table) |raw_t| {
-                    if (!std.ascii.eqlIgnoreCase(try sql_parser.aliasText(h.arena, std.mem.span(raw_t)), qualifier)) return h.no(.where_scope);
-                    ref.u.column_ref.table = null;
-                }
-            }
-            const pred = lower.predicate(n, 0) catch |err| return if (err == error.OutOfMemory) err else h.no(.predicate);
-            const bound = filter_parser.bindSyntax(h.arena, pred, st.meta, null) catch |err|
-                return if (err == error.OutOfMemory or err == error.UnknownColumn) err else h.no(.predicate);
-            out = if (out) |have| try filter_ast.join(h.arena, true, &.{ have, bound }) else bound;
-        }
-        return out;
     }
 };
 

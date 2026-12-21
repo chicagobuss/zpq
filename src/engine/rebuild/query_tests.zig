@@ -118,7 +118,9 @@ test "rebuild query: what would be answered incorrectly or not at all is decline
     const tail = " group by b.bucket";
     const from = "from 'probe' s join 'build' b on ";
     var why: ?Decline = null;
-    try expectDeclined(.cte, "with s as (select * from 'probe' where idx < 2) " ++
+    try expectDeclined(.cte, "with recursive s as (select idx from 'probe') select * from s");
+    // answered with 0 rows (probe.idx < 2 has k=4,NULL; build.k has 7,12,0,NULL)
+    _ = try expectText("", "with s as (select * from 'probe' where idx < 2) " ++
         "select b.bucket, count(*) as n from s join 'build' b on s.k = b.k" ++ tail);
     // frozen CLI: zpq query: a select item computes over a column whose name another table of the join has too;
     //   name the item with AS
@@ -1602,9 +1604,8 @@ test "rebuild query: SELECT DISTINCT ORDER BY, aliases, duplicates, and LIMIT OF
         \\
     , "SELECT DISTINCT b.bucket AS idx FROM 'big' s JOIN 'build' b ON s.k = b.k ORDER BY idx");
     // distinct_exact_offset_last
-    _ = try expectText("{\"d_qoy\":4}\n",
-        "SELECT DISTINCT dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
-            "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy LIMIT 2 OFFSET 3");
+    _ = try expectText("{\"d_qoy\":4}\n", "SELECT DISTINCT dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
+        "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy LIMIT 2 OFFSET 3");
     // distinct_exact_offset_end, distinct_offset_past_end, distinct_limit_0_offset_5
     _ = try expectText("", "SELECT DISTINCT dd.d_qoy FROM 'store_sales.parquet' s JOIN 'date_dim.parquet' dd " ++
         "ON s.ss_sold_date_sk = dd.d_date_sk WHERE dd.d_year = 2000 ORDER BY dd.d_qoy LIMIT 2 OFFSET 4");

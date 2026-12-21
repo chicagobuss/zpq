@@ -9,9 +9,55 @@ const query = @import("query.zig");
 const sources = @import("sources.zig");
 const stage = @import("stage.zig");
 const core_memory = @import("../../core/memory.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
+const filter_parser = @import("../../core/filter/parser.zig");
 const selection = @import("../../core/filter/selection.zig");
+const sql_join = @import("../../core/expr/sql_join.zig");
+const sql_lower = @import("../../core/expr/sql_lower.zig");
+const sql_parser = @import("../../core/expr/sql_parser.zig");
 const testing = std.testing;
+
+fn resolveStage(hub: *bind.StageHub, scope: ?*const bind.CteScope, name: []const u8) !plan.StageId {
+    return (try hub.resolveCte(scope, name)).?.stage;
+}
+
+fn bindTestFilter(a: std.mem.Allocator, lp: *c.arena_t, qualifier: []const u8, st: bind.StageSchema, where_node: ?*const c.LpNode) !?filter_ast.Filter {
+    const w = where_node orelse return null;
+    const cloned: *c.LpNode = c.lp_node_clone(lp, @constCast(w)) orelse return error.OutOfMemory;
+    try sql_parser.pushNotsDown(cloned, lp);
+    var conds: std.ArrayList(*c.LpNode) = .empty;
+    try sql_join.flatten(cloned, &conds, a);
+    var lower: sql_lower.Lower = .{ .arena = a, .lp_arena = lp };
+    var out: ?filter_ast.Filter = null;
+    for (conds.items) |n| {
+        for (try sql_join.columnRefs(n, a)) |ref| {
+            if (ref.u.column_ref.table) |raw_t| {
+                if (!std.ascii.eqlIgnoreCase(try sql_parser.aliasText(a, std.mem.span(raw_t)), qualifier)) return error.UnexpectedQualifier;
+                ref.u.column_ref.table = null;
+            }
+        }
+        const bound = try filter_parser.bindSyntax(a, try lower.predicate(n, 0), st.meta, null);
+        out = if (out) |have| try filter_ast.join(a, true, &.{ have, bound }) else bound;
+    }
+    return out;
+}
+
+fn expectQueryText(want: []const u8, sql: []const u8, threads: usize) !query.Stats {
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var decline: ?bind.Decline = null;
+    var res = try query.runPlanWith(testing.allocator, &ledger, sql, &decline, .{ .threads = threads });
+    defer res.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try res.writeJsonl(&out.writer);
+    try testing.expectEqualStrings(want, out.written());
+    return res.stats;
+}
+
+fn expectQueryAllThreads(want: []const u8, sql: []const u8) !void {
+    for ([_]usize{ 1, 2, 16 }) |j| _ = try expectQueryText(want, sql, j);
+}
 
 const td = "src/engine/rebuild/testdata";
 const su = "ci/fixtures/parquet/sql_uints.parquet";
@@ -99,9 +145,9 @@ test "rebuild query: stage joined CTE and derived table materialize into exact b
     defer parsed.deinit();
     var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
     const scope = try hub.pushWith(parsed.root.u.select.with, null);
-    const id_g = (try hub.resolveCte(scope, "g")).?;
-    const id_r = (try hub.resolveCte(scope, "r")).?;
-    const id_sc = (try hub.resolveCte(scope, "sc")).?;
+    const id_g = try resolveStage(&hub, scope, "g");
+    const id_r = try resolveStage(&hub, scope, "r");
+    const id_sc = try resolveStage(&hub, scope, "sc");
     const sub_node = firstSubquery(parsed.root.u.select.from).?;
     const id_sub = try hub.bindStageNode(scope, sub_node);
     try testing.expectEqual(@as(usize, 1), counts.parses);
@@ -186,9 +232,9 @@ test "rebuild query: stage UINT_32 above 2^31 and all column types through group
     defer parsed.deinit();
     var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
     const scope = try hub.pushWith(parsed.root.u.select.with, null);
-    const id_u = (try hub.resolveCte(scope, "u")).?;
-    const id_uo = (try hub.resolveCte(scope, "uo")).?;
-    const id_t = (try hub.resolveCte(scope, "t")).?;
+    const id_u = try resolveStage(&hub, scope, "u");
+    const id_uo = try resolveStage(&hub, scope, "uo");
+    const id_t = try resolveStage(&hub, scope, "t");
 
     var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
     var cache = try stage.Cache.init(testing.allocator, &ledger, &files, .{ .threads = 2 }, hub.stages.items.len);
@@ -201,7 +247,7 @@ test "rebuild query: stage UINT_32 above 2^31 and all column types through group
     const want_u32 = [_]?i64{ null, 0, 3, 127, 128, 255, 2147483648, 4294967295 };
     try testing.expectEqual(want_u32.len, mu.rows);
     for (want_u32, 0..) |w, i| try expectOptI64(w, mu.batch.cols[1], i);
-    const f_u = try hub.bindStageFilter("u", hub.schemaOf(id_u), parsed.root.u.select.where.*.u.binary.left);
+    const f_u = try bindTestFilter(a, parsed.lp, "u", hub.schemaOf(id_u), parsed.root.u.select.where.*.u.binary.left);
     const sel_u = try stage.selectBinding(a, mu, f_u);
     const kept_u = try keptIndices(a, mu, sel_u);
     try testing.expectEqualSlices(usize, &.{ 6, 7 }, kept_u);
@@ -218,7 +264,7 @@ test "rebuild query: stage UINT_32 above 2^31 and all column types through group
     try expectOptI64(767, muo.batch.cols[1], 4);
     try expectOptI64(4294967295, muo.batch.cols[2], 4);
     try expectOptU64(18446744073709551615, muo.batch.cols[3], 4);
-    const f_uo = try hub.bindStageFilter("uo", hub.schemaOf(id_uo), parsed.root.u.select.where.*.u.binary.right);
+    const f_uo = try bindTestFilter(a, parsed.lp, "uo", hub.schemaOf(id_uo), parsed.root.u.select.where.*.u.binary.right);
     const kept_uo = try keptIndices(a, muo, try stage.selectBinding(a, muo, f_uo));
     try testing.expectEqualSlices(usize, &.{ 3, 4 }, kept_uo);
 
@@ -290,15 +336,15 @@ test "rebuild query: stage CTE used directly and through a child with different 
     defer parsed.deinit();
     var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
     const scope = try hub.pushWith(parsed.root.u.select.with, null);
-    const id_direct = (try hub.resolveCte(scope, "c")).?;
+    const id_direct = try resolveStage(&hub, scope, "c");
     const d_scope = bind.cteScopeFor(scope, "d").?;
-    const id_child = (try hub.resolveCte(&d_scope, "c")).?;
+    const id_child = try resolveStage(&hub, &d_scope, "c");
     try testing.expectEqual(id_direct, id_child);
     try testing.expectEqual(@as(usize, 1), hub.stages.items.len);
 
     const d_sel = parsed.root.u.select.with.*.u.with.ctes.items[1].*.u.cte.select;
-    const f_le5 = try hub.bindStageFilter("c", hub.schemaOf(id_direct), parsed.root.u.select.where);
-    const f_gt5 = try hub.bindStageFilter("c", hub.schemaOf(id_child), d_sel.*.u.select.where);
+    const f_le5 = try bindTestFilter(a, parsed.lp, "c", hub.schemaOf(id_direct), parsed.root.u.select.where);
+    const f_gt5 = try bindTestFilter(a, parsed.lp, "c", hub.schemaOf(id_child), d_sel.*.u.select.where);
     const rel_direct = bind.stageRelation(@fromBackingInt(0), "c", id_direct, hub.schemaOf(id_direct), f_le5);
     const rel_child = bind.stageRelation(@fromBackingInt(0), "c", id_child, hub.schemaOf(id_child), f_gt5);
     try testing.expectEqual(@as(usize, 0), rel_direct.arms.len);
@@ -357,8 +403,8 @@ test "rebuild query: stage empty-result stage keeps stage backing and 0-row type
     defer parsed.deinit();
     var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
     const scope = try hub.pushWith(parsed.root.u.select.with, null);
-    const id_eg = (try hub.resolveCte(scope, "eg")).?;
-    const id_es = (try hub.resolveCte(scope, "es")).?;
+    const id_eg = try resolveStage(&hub, scope, "eg");
+    const id_es = try resolveStage(&hub, scope, "es");
     const rel_eg = bind.stageRelation(@fromBackingInt(0), "eg", id_eg, hub.schemaOf(id_eg), null);
     const rel_es = bind.stageRelation(@fromBackingInt(1), "es", id_es, hub.schemaOf(id_es), null);
     try testing.expectEqual(@as(usize, 0), rel_eg.arms.len);
@@ -414,8 +460,6 @@ test "rebuild bind: stage CTE cycles raise CteCircular and visibility matches fr
     try expectCteError("WITH a AS (WITH b AS (SELECT k FROM a) SELECT k FROM b) SELECT * FROM a", "a", error.CteCircular, null);
     // Forward reference declines .relation, never CteCircular.
     try expectCteError("WITH a AS (SELECT k FROM b), b AS (SELECT k FROM '" ++ td ++ "/probe.parquet') SELECT * FROM a", "a", error.RebuildDeclined, .relation);
-    // Single-relation child declines .from via walkFrom in phase 1.
-    try expectCteError("WITH c AS (SELECT k FROM '" ++ td ++ "/probe.parquet') SELECT * FROM c", "c", error.RebuildDeclined, .from);
     // Recursive, duplicate, column list, staged UNION ALL, and unaliased aggregate declines.
     try expectCteError("WITH RECURSIVE c AS (SELECT k FROM '" ++ td ++ "/probe.parquet') SELECT * FROM c", "c", error.RebuildDeclined, .cte);
     try expectCteError("WITH c AS (SELECT k FROM '" ++ td ++ "/probe.parquet'), C AS (SELECT k FROM '" ++ td ++ "/build.parquet') SELECT * FROM c", "c", error.RebuildDeclined, .cte);
@@ -453,10 +497,10 @@ test "rebuild bind: stage CTE cycles raise CteCircular and visibility matches fr
         defer parsed.deinit();
         var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
         const outer = try hub.pushWith(parsed.root.u.select.with, null);
-        const id_outer = (try hub.resolveCte(outer, "ok")).?;
+        const id_outer = try resolveStage(&hub, outer, "ok");
         const sub_node = firstSubquery(parsed.root.u.select.from).?;
         const inner = try hub.pushWith(sub_node.u.select.with, outer);
-        const id_inner = (try hub.resolveCte(inner, "ok")).?;
+        const id_inner = try resolveStage(&hub, inner, "ok");
         try testing.expect(id_outer != id_inner);
     }
 
@@ -489,7 +533,7 @@ test "rebuild query: stage budget charged once, tight budget refuses cleanly, an
     defer parsed.deinit();
     var hub = bind.StageHub.init(a, parsed, files.interface(), &decline);
     const scope = try hub.pushWith(parsed.root.u.select.with, null);
-    const id_g = (try hub.resolveCte(scope, "g")).?;
+    const id_g = try resolveStage(&hub, scope, "g");
 
     var limit: usize = 0;
     var refused: usize = 0;
@@ -531,9 +575,192 @@ test "rebuild query: stage budget charged once, tight budget refuses cleanly, an
     defer w_parsed.deinit();
     var w_hub = bind.StageHub.init(a, w_parsed, files.interface(), &decline);
     const w_scope = try w_hub.pushWith(w_parsed.root.u.select.with, null);
-    const w_id = (try w_hub.resolveCte(w_scope, "c")).?;
+    const w_id = try resolveStage(&w_hub, w_scope, "c");
     var w_ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
     var w_cache = try stage.Cache.init(testing.allocator, &w_ledger, &files, .{}, w_hub.stages.items.len);
     defer w_cache.deinit();
     try testing.expectError(error.AggIntTooWide, w_cache.ensure(w_id, w_hub.stages.items, &decline));
+}
+
+// Checkpoint A end-to-end expectations verbatim from frozen db97b030 CLI at -j1, -j2, -j16.
+test "rebuild query: stage CTEs end-to-end reuse, filtered LEFT probe, empty stages, and UINT_32" {
+    // Reused stage CTE with distinct non-key binding filters (both aliases hit one materialized batch).
+    try expectQueryAllThreads(
+        "{\"ai\":0,\"bi\":4,\"am\":3,\"bm\":11}\n",
+        "with c as (select idx, k, max(amount) as m from '" ++ td ++ "/probe.parquet' group by idx, k) " ++
+            "select a.idx as ai, b.idx as bi, a.m as am, b.m as bm from c a join c b on a.k = b.k " ++
+            "where a.idx <= 2 and b.idx >= 4 order by a.idx, b.idx",
+    );
+    // Filtered staged probe on a LEFT JOIN (SELECT * forces materialization, not cte_arms; idx 0..3 must not pad back).
+    try expectQueryAllThreads(
+        \\{"idx":4,"k":4,"bucket":30}
+        \\{"idx":4,"k":4,"bucket":20}
+        \\{"idx":5,"k":-3,"bucket":30}
+        \\{"idx":6,"k":6,"bucket":null}
+        \\{"idx":7,"k":9,"bucket":null}
+        \\
+    ,
+        "with c as (select * from '" ++ td ++ "/probe.parquet' where idx >= 0) " ++
+            "select c.idx, c.k, b.bucket from c left join '" ++ td ++ "/build.parquet' b on c.k + 3 = b.k " ++
+            "where c.amount > 10 order by c.idx nulls last",
+    );
+    // Filtered staged dimension compacted before index build.
+    try expectQueryAllThreads(
+        "{\"n\":2,\"s\":40}\n",
+        "with d as (select k, bucket from '" ++ td ++ "/build.parquet' where k >= 0 group by k, bucket) " ++
+            "select count(*) as n, sum(d.bucket) as s from '" ++ td ++ "/probe.parquet' p join d on p.k = d.k - 3 " ++
+            "where d.bucket = 20 and p.idx < 6",
+    );
+    // Empty stage as build (LEFT keeps probe rows with NULLs; INNER emits 0) and as probe (LEFT emits 0).
+    try expectQueryAllThreads(
+        "{\"n\":8,\"m\":0}\n",
+        "with e as (select k, bucket from '" ++ td ++ "/build.parquet' where k < -999 group by k, bucket) " ++
+            "select count(*) as n, count(e.bucket) as m from '" ++ td ++ "/probe.parquet' p left join e on p.k = e.k",
+    );
+    try expectQueryAllThreads(
+        "{\"n\":0}\n",
+        "with e as (select k, bucket from '" ++ td ++ "/build.parquet' where k < -999 group by k, bucket) " ++
+            "select count(*) as n from '" ++ td ++ "/probe.parquet' p join e on p.k = e.k",
+    );
+    try expectQueryAllThreads(
+        "{\"n\":0}\n",
+        "with e as (select * from '" ++ td ++ "/probe.parquet' where idx < 0) " ++
+            "select count(*) as n from e left join '" ++ td ++ "/build.parquet' b on e.k = b.k",
+    );
+    // UINT_32 above 2^31 carried end-to-end through both streamed and built stages.
+    try expectQueryAllThreads(
+        \\{"id":5,"u32":2147483648,"bucket":null}
+        \\{"id":6,"u32":4294967295,"bucket":null}
+        \\
+    ,
+        "with u as (select * from '" ++ su ++ "' where id >= 0) " ++
+            "select u.id, u.u32, b.bucket from u left join '" ++ td ++ "/build.parquet' b on u.id = b.k " ++
+            "where u.u32 >= 2147483648 order by u.id",
+    );
+    try expectQueryAllThreads(
+        \\{"idx":3,"u32":2147483648}
+        \\{"idx":4,"u32":4294967295}
+        \\
+    ,
+        "with u as (select id, u32 from '" ++ su ++ "' group by id, u32) " ++
+            "select b.idx, u.u32 from '" ++ td ++ "/build.parquet' b join u on b.idx = u.id - 2 " ++
+            "where u.u32 >= 2147483648 order by b.idx",
+    );
+    // 1-table GROUP BY CTE on a LEFT JOIN.
+    try expectQueryAllThreads(
+        \\{"k":-3,"n":1,"bucket":30}
+        \\{"k":4,"n":2,"bucket":30}
+        \\{"k":4,"n":2,"bucket":20}
+        \\{"k":6,"n":1,"bucket":null}
+        \\{"k":9,"n":2,"bucket":null}
+        \\
+    ,
+        "with c as (select k, count(*) as n from '" ++ td ++ "/probe.parquet' where k < 100 group by k) " ++
+            "select a.k, a.n, b.bucket from c a left join '" ++ td ++ "/build.parquet' b on a.k + 3 = b.k " ++
+            "order by a.k nulls last",
+    );
+    // Filtered stage stream order (`footerRows` reports exact `stage_sel.count()`, zero count passes).
+    const order_stats = try expectQueryText(
+        \\{"idx":4,"bucket":30}
+        \\{"idx":4,"bucket":20}
+        \\{"idx":5,"bucket":30}
+        \\
+    ,
+        "with big as (select k, idx from '" ++ td ++ "/probe.parquet' where idx >= 0 group by k, idx), " ++
+            "sm as (select k, bucket from '" ++ td ++ "/build.parquet' group by k, bucket) " ++
+            "select big.idx, sm.bucket from big join sm on big.k = sm.k - 3 where big.idx >= 4 and sm.bucket is not null",
+        2,
+    );
+    try testing.expectEqual(@as(usize, 0), order_stats.count_passes);
+}
+
+test "rebuild query: stage multi-chunk streamed probe (>65,536 rows) uses chunk-local indices" {
+    const engine_write = @import("../write.zig");
+    const consumer = @import("../../core/consumer.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    const local_fs = @import("../../local_fs.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const big_path = try std.fmt.allocPrint(testing.allocator, "{s}/big_stage.parquet", .{tmp.path});
+    defer testing.allocator.free(big_path);
+    const dim_path = try std.fmt.allocPrint(testing.allocator, "{s}/dim_stage.parquet", .{tmp.path});
+    defer testing.allocator.free(dim_path);
+
+    const n_rows: usize = 70_000;
+    const ids = try testing.allocator.alloc(i32, n_rows);
+    defer testing.allocator.free(ids);
+    const ks = try testing.allocator.alloc(i32, n_rows);
+    defer testing.allocator.free(ks);
+    const vs = try testing.allocator.alloc(i64, n_rows);
+    defer testing.allocator.free(vs);
+    for (0..n_rows) |i| {
+        ids[i] = @intCast(i);
+        ks[i] = @intCast(i % 10);
+        vs[i] = @intCast(i * 3);
+    }
+    var write_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer write_arena.deinit();
+    const wa = write_arena.allocator();
+    {
+        const fd = try engine_write.createFile(big_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "id", .col = .{ .i32 = .{ .values = ids } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "k", .col = .{ .i32 = .{ .values = ks } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, n_rows, .SNAPPY, .{}, .{});
+    }
+    {
+        const fd = try engine_write.createFile(dim_path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        var dks = [_]i32{ 0, 1, 2, 4, 5, 6, 7, 8, 9 };
+        var dws = [_]i64{ 100, 101, 102, 104, 105, 106, 107, 108, 109 };
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = "k", .col = .{ .i32 = .{ .values = &dks } }, .parquet_type = .INT32, .nullable = false },
+            .{ .name = "w", .col = .{ .i64 = .{ .values = &dws } }, .parquet_type = .INT64, .nullable = false },
+        };
+        _ = try consumer.writeAggregateRows(wa, sink.sink(), &cols, dks.len, .SNAPPY, .{}, .{});
+    }
+
+    // Spans chunk 0 ([0..65_536)) and chunk 1 ([65_536..70_000)); k=3 is absent from dim so id=65543 pads NULL.
+    const sql = try std.fmt.allocPrint(
+        testing.allocator,
+        "with s as (select * from '{s}' where id >= 0) " ++
+            "select s.id, s.v, d.w from s left join '{s}' d on s.k = d.k " ++
+            "where s.id >= 65532 and s.id < 65546 order by s.id",
+        .{ big_path, dim_path },
+    );
+    defer testing.allocator.free(sql);
+    var want_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer want_buf.deinit();
+    for (65532..65546) |i| {
+        if (i % 10 == 3) {
+            try want_buf.writer.print("{{\"id\":{d},\"v\":{d},\"w\":null}}\n", .{ i, i * 3 });
+        } else {
+            try want_buf.writer.print("{{\"id\":{d},\"v\":{d},\"w\":{d}}}\n", .{ i, i * 3, 100 + (i % 10) });
+        }
+    }
+    try expectQueryAllThreads(want_buf.written(), sql);
+    // Also test a stage with >65,536 rows shrunk by its binding filter so footerRows picks the smaller stage cleanly.
+    const f_sql = try std.fmt.allocPrint(
+        testing.allocator,
+        "with s as (select * from '{s}' where id >= 0) " ++
+            "select s.id, s.v, d.w from s join '{s}' d on s.k = d.k " ++
+            "where s.id >= 69997 order by s.id",
+        .{ big_path, dim_path },
+    );
+    defer testing.allocator.free(f_sql);
+    const f_stats = try expectQueryText(
+        \\{"id":69997,"v":209991,"w":107}
+        \\{"id":69998,"v":209994,"w":108}
+        \\{"id":69999,"v":209997,"w":109}
+        \\
+    ,
+        f_sql,
+        2,
+    );
+    try testing.expectEqual(@as(usize, 0), f_stats.count_passes);
 }

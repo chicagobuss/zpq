@@ -18,6 +18,7 @@ const hash_op = @import("hash_op.zig");
 const plan_mod = @import("plan.zig");
 const row_out = @import("row_out.zig");
 const sources = @import("sources.zig");
+const stage_mod = @import("stage.zig");
 const File = sources.File;
 const local_reader = @import("../../io/local_reader.zig");
 const agg = @import("../../core/expr/agg.zig");
@@ -449,7 +450,16 @@ const Run = struct {
         row: usize,
         need: []bool,
         files: *const sources.Sources,
+        cache: ?*const stage_mod.Cache,
     ) !Rel {
+        if (of.stage) |sr| {
+            const mat = cache.?.get(sr.id);
+            for (of.types, need) |ty, wanted| if (wanted) {
+                _ = try r.laneOf(ty);
+            };
+            const sel = try stage_mod.selectBinding(a, mat, sr.filter);
+            return .{ .of = of, .row = row, .need = need, .arms = &.{}, .staged = mat, .stage_sel = sel };
+        }
         const arms = try a.alloc(ArmScan, of.arms.len);
         for (arms, of.arms) |*arm, *written| {
             const held = files.file(written.source);
@@ -508,50 +518,85 @@ const Run = struct {
         return .{ .of = of, .row = row, .need = need, .arms = arms };
     }
 
+    /// Iterate decoded row groups of one arm (skipping pruned row groups).
+    fn forEachDecodedRg(
+        r: *Run,
+        arm: *const ArmScan,
+        leaves: []const usize,
+        lookup: []const ?usize,
+        filter_lookup: []const ?usize,
+        ctx: anytype,
+        comptime body: fn (@TypeOf(ctx), std.mem.Allocator, *const ArmScan, *const Decoded) anyerror!void,
+    ) !void {
+        var rg_arena = std.heap.ArenaAllocator.init(r.charged.allocator());
+        defer rg_arena.deinit();
+        var pass: Pass = undefined;
+        try pass.init(r.charged.allocator(), r.ledger, arm.file, leaves, arm.of.filter, null);
+        defer pass.deinit();
+        for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
+            if (pruned(arm.file, arm.of.filter, rg_idx)) {
+                r.stats.row_groups_pruned += 1;
+                continue;
+            }
+            _ = rg_arena.reset(.free_all);
+            const ra = rg_arena.allocator();
+            const got = try decode(ra, arm.file, arm.of.filter, rg_idx, leaves, lookup, filter_lookup, &pass);
+            try body(ctx, ra, arm, &got);
+            pass.done(rg_idx);
+        }
+    }
+
     /// A dimension as the one flat batch a join's index takes: every arm's kept rows, in arm, row-group and row
     /// order, compacted into `a` in the joined row's lanes, one row group resident at a time.
     fn buildDim(r: *Run, a: std.mem.Allocator, rel: *Rel) !void {
-        var parts: std.ArrayList(Batch) = .empty;
-        var rg_arena = std.heap.ArenaAllocator.init(r.charged.allocator());
-        defer rg_arena.deinit();
-        var total: usize = 0;
+        if (rel.staged) |mat| {
+            const cols = try a.alloc(Batch.Column, rel.need.len);
+            if (rel.stage_sel) |sel| {
+                const rows = try keptRows(a, &.{ .batch = mat.batch, .selected = sel });
+                for (cols, rel.need, rel.of.types, mat.batch.cols) |*col, wanted, ty, src| {
+                    const u64_src = ty == .int and ty.int == .u64;
+                    col.* = if (wanted) try r.lane(a, src, ty, 1, u64_src, rows, false, false) else unread;
+                }
+                rel.built = .{ .cols = cols, .num_rows = rows.len };
+            } else {
+                for (cols, rel.need, mat.batch.cols) |*col, wanted, src| col.* = if (wanted) src else unread;
+                rel.built = .{ .cols = cols, .num_rows = mat.rows };
+            }
+            return;
+        }
+        const Ctx = struct {
+            r: *Run,
+            a: std.mem.Allocator,
+            rel: *const Rel,
+            parts: std.ArrayList(Batch) = .empty,
+            total: usize = 0,
+            fn step(self: *@This(), ra: std.mem.Allocator, arm: *const ArmScan, got: *const Decoded) anyerror!void {
+                const rows = try keptRows(ra, got);
+                if (rows.len == 0) return;
+                const cols = try self.a.alloc(Batch.Column, self.rel.need.len);
+                for (cols, self.rel.need, 0..) |*col, wanted, pos| {
+                    col.* = if (wanted) try self.r.column(self.a, self.rel, arm, got.batch.cols, pos, rows, true) else unread;
+                }
+                try self.parts.append(self.a, .{ .cols = cols, .num_rows = rows.len });
+                self.total += rows.len;
+            }
+        };
+        var ctx: Ctx = .{ .r = r, .a = a, .rel = rel };
         for (rel.arms) |*arm| {
             if (arm.of.empty) continue;
-            var pass: Pass = undefined;
-            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.leaves, arm.of.filter, null);
-            defer pass.deinit();
-            for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
-                if (pruned(arm.file, arm.of.filter, rg_idx)) {
-                    r.stats.row_groups_pruned += 1;
-                    continue;
-                }
-                _ = rg_arena.reset(.free_all);
-                const ra = rg_arena.allocator();
-                const got = try decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
-                const rows = try keptRows(ra, &got);
-                if (rows.len != 0) {
-                    const cols = try a.alloc(Batch.Column, rel.need.len);
-                    for (cols, rel.need, 0..) |*col, wanted, pos| {
-                        col.* = if (wanted) try r.column(a, rel, arm, got.batch.cols, pos, rows, true) else unread;
-                    }
-                    try parts.append(a, .{ .cols = cols, .num_rows = rows.len });
-                    total += rows.len;
-                }
-                // Text is copied out before the row group's bytes go.
-                pass.done(rg_idx);
-            }
+            try r.forEachDecodedRg(arm, arm.leaves, arm.lookup, arm.filter_lookup, &ctx, Ctx.step);
         }
-        rel.built = if (parts.items.len == 1) parts.items[0] else .{ .cols = &.{}, .num_rows = total };
-        if (parts.items.len == 1) return;
+        rel.built = if (ctx.parts.items.len == 1) ctx.parts.items[0] else .{ .cols = &.{}, .num_rows = ctx.total };
+        if (ctx.parts.items.len == 1) return;
         const cols = try a.alloc(Batch.Column, rel.need.len);
         for (cols, rel.need, rel.of.types, 0..) |*col, wanted, ty, pos| {
             col.* = unread;
             if (wanted) switch (try r.laneOf(ty)) {
                 inline else => |tag| {
-                    const values = try a.alloc(lane_load.LaneType(tag), total);
-                    const defs = try a.alloc(u32, total);
+                    const values = try a.alloc(lane_load.LaneType(tag), ctx.total);
+                    const defs = try a.alloc(u32, ctx.total);
                     var at: usize = 0;
-                    for (parts.items) |part| {
+                    for (ctx.parts.items) |part| {
                         const c = @field(part.cols[pos], @tagName(tag));
                         @memcpy(values[at..][0..part.num_rows], c.values);
                         const to = defs[at..][0..part.num_rows];
@@ -572,6 +617,10 @@ const Run = struct {
 
     /// A relation's rows by its footers alone: those of its unfiltered arms, and those of every arm.
     fn footerRows(rel: *const Rel) struct { known: u64, bound: u64 } {
+        if (rel.staged) |mat| {
+            const exact: u64 = if (rel.stage_sel) |sv| sv.count() else mat.rows;
+            return .{ .known = exact, .bound = exact };
+        }
         var known: u64 = 0;
         var bound: u64 = 0;
         for (rel.arms) |arm| {
@@ -587,30 +636,20 @@ const Run = struct {
     /// The rows a relation gives the join. Only a filtered arm is read, and only its filter's columns.
     fn keptCount(r: *Run, rel: *const Rel) !u64 {
         const by_footer = footerRows(rel);
-        var rows = by_footer.known;
-        if (rows == by_footer.bound) return rows;
+        if (by_footer.known == by_footer.bound) return by_footer.known;
         r.stats.count_passes += 1;
-        var arena = std.heap.ArenaAllocator.init(r.charged.allocator());
-        defer arena.deinit();
+        const Ctx = struct {
+            rows: u64,
+            fn step(self: *@This(), _: std.mem.Allocator, _: *const ArmScan, got: *const Decoded) anyerror!void {
+                self.rows += got.selected.?.count();
+            }
+        };
+        var ctx: Ctx = .{ .rows = by_footer.known };
         for (rel.arms) |*arm| {
             if (arm.of.empty or arm.of.filter == null) continue;
-            var pass: Pass = undefined;
-            try pass.init(r.charged.allocator(), r.ledger, arm.file, arm.filter_leaves, arm.of.filter, null);
-            defer pass.deinit();
-            for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
-                if (pruned(arm.file, arm.of.filter, rg_idx)) {
-                    r.stats.row_groups_pruned += 1;
-                    continue;
-                }
-                _ = arena.reset(.free_all);
-                const a = arena.allocator();
-                const f = arm.of.filter;
-                const got = try decode(a, arm.file, f, rg_idx, arm.filter_leaves, arm.filter_lookup, arm.filter_lookup, &pass);
-                rows += got.selected.?.count();
-                pass.done(rg_idx);
-            }
+            try r.forEachDecodedRg(arm, arm.filter_leaves, arm.filter_lookup, arm.filter_lookup, &ctx, Ctx.step);
         }
-        return rows;
+        return ctx.rows;
     }
 
     /// The relation to stream, by docs/output-format.md, "Join order", and the shipping `orderStage`
@@ -888,9 +927,12 @@ const Run = struct {
         for (x.rels, rows, 0..) |*rel, at, i| for (0..rel.need.len) |pos| {
             if (!want[rel.row + pos]) continue;
             cols[rel.row + pos] = if (i == x.fact)
-                try r.column(a, rel, x.arm, x.decoded, pos, at[0..n], false)
+                if (rel.staged != null)
+                    try r.lane(a, x.decoded[pos], rel.of.types[pos], 1, rel.of.types[pos] == .int and rel.of.types[pos].int == .u64, at[0..n], false, false)
+                else
+                    try r.column(a, rel, x.arm, x.decoded, pos, at[0..n], false)
             else
-                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, false, at[0..n], rel.of.outer, false);
+                try r.lane(a, rel.built.cols[pos], rel.of.types[pos], 1, rel.of.types[pos] == .int and rel.of.types[pos].int == .u64, at[0..n], rel.of.outer, false);
         };
         return cols;
     }
@@ -978,16 +1020,22 @@ const Run = struct {
             else => return err,
         };
         r.stats.parses = counts.parses;
-        const answer = try r.execPlan(a, &p, &files, false);
+        var stage_cache: ?stage_mod.Cache = if (p.stages.len > 0)
+            try stage_mod.Cache.init(r.gpa, r.ledger, &files, r.options, p.stages.len)
+        else
+            null;
+        defer if (stage_cache) |*sc| sc.deinit();
+        if (stage_cache) |*sc| try sc.materializeAll(p.stages, r.decline);
+        const answer = try r.execPlan(a, &p, &files, if (stage_cache) |*sc| sc else null, false);
         r.stats.file_opens = files.file_opens;
         r.stats.footer_reads = files.footer_reads;
         return answer;
     }
 
-    fn execPlan(r: *Run, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, as_rows: bool) !folded_answer.Answer {
+    fn execPlan(r: *Run, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, cache: ?*const stage_mod.Cache, as_rows: bool) !folded_answer.Answer {
         const charged = r.charged.allocator();
         // A tuple holds one row of every relation: each one but the fact is one step's build (`joinOrder`).
-        if (p.joins.len == 0) return r.no(.from);
+        if (p.joins.len == 0 and p.relations.len != 1) return r.no(.from);
         const q: BoundQuery = .{
             .calls = try a.dupe(agg.AggCall, p.aggregate.calls),
             .filter = null,
@@ -1010,7 +1058,7 @@ const Run = struct {
         defer r.ledger.block = block;
 
         // Everything the scan, the joins and the fold held is given back before the answer's rows are drawn.
-        try r.joinFold(a, p, &q, files, &f);
+        try r.joinFold(a, p, &q, files, cache, &f);
         try files.intact();
 
         for (f.charges) |*charge| charge.releaseSlack();
@@ -1062,6 +1110,7 @@ const Run = struct {
         p: *const plan_mod.Plan,
         q: *const BoundQuery,
         files: *const sources.Sources,
+        cache: ?*const stage_mod.Cache,
         f: *Folded,
     ) !void {
         const charged = r.charged.allocator();
@@ -1089,7 +1138,7 @@ const Run = struct {
             for (p.joins) |j| for ([_]plan_mod.Key{ j.left, j.right }) |key| {
                 if (@backingInt(key.producer) == i) need[key.col_idx] = true;
             };
-            rel.* = try r.bindRel(a, of, row, need, files);
+            rel.* = try r.bindRel(a, of, row, need, files, cache);
             row += of.names.len;
         }
 
@@ -1122,7 +1171,12 @@ const Run = struct {
         // worker reads them.
         var jobs: std.ArrayList(Job) = .empty;
         var largest: usize = 0;
-        for (rels[stream].arms) |*arm| {
+        if (rels[stream].staged) |mat| {
+            var lo: usize = 0;
+            while (lo < mat.rows) : (lo += mem_stage.CHUNK_ROWS) {
+                try jobs.append(a, .{ .stage_chunk = .{ .lo = lo, .hi = @min(mat.rows, lo + mem_stage.CHUNK_ROWS) } });
+            }
+        } else for (rels[stream].arms) |*arm| {
             if (arm.of.empty) continue;
             const ranges = try a.alloc(local_reader.Range, arm.leaves.len);
             for (0..arm.file.meta.row_groups.items.len) |rg| {
@@ -1130,7 +1184,7 @@ const Run = struct {
                     r.stats.row_groups_pruned += 1;
                     continue;
                 }
-                try jobs.append(a, .{ .arm = arm, .rg = rg });
+                try jobs.append(a, .{ .rg = .{ .arm = arm, .rg = rg } });
                 largest = @max(largest, try Pass.window(arm.file, arm.leaves, rg, ranges));
             }
         }
@@ -1226,8 +1280,11 @@ const ProbeRows = struct {
     }
 };
 
-/// One row group of the fact.
-const Job = struct { arm: *const ArmScan, rg: usize };
+/// One row group of a file fact, or one chunk of a materialized stage.
+const Job = union(enum) {
+    rg: struct { arm: *const ArmScan, rg: usize },
+    stage_chunk: struct { lo: usize, hi: usize },
+};
 
 /// What every worker reads and none writes, but for the cursor and the flags.
 const Shared = struct {
@@ -1356,71 +1413,139 @@ const Worker = struct {
 
         var rg_arena = std.heap.ArenaAllocator.init(charged);
         defer rg_arena.deinit();
-        const first = s.steps[0];
         while (!s.failed.load(.monotonic)) {
             const job = w.claim() orelse break;
             w.job = job;
-            const arm = s.jobs[job].arm;
-            const rg_idx = s.jobs[job].rg;
-            var pass: Pass = undefined;
-            try pass.init(charged, r.ledger, arm.file, arm.leaves, null, rg_idx);
-            defer pass.deinit();
             _ = rg_arena.reset(.free_all);
             const ra = rg_arena.allocator();
-            const got = try Run.decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
-            // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
-            // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
-            const cols = try ra.alloc(Batch.Column, fact.need.len);
-            @memset(cols, unread);
-            const filled = try ra.alloc(bool, cols.len);
-            @memset(filled, false);
-            var all: ?[]u32 = null;
-            for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
-                if ((step.fast != null) != fast) continue;
-                for (step.pairs) |pair| {
-                    // A key of an earlier build is read there (`stage`).
-                    if (@backingInt(pair.probe.producer) != s.fact) continue;
-                    const pos = pair.probe.col_idx;
-                    if (filled[pos]) continue;
-                    filled[pos] = true;
-                    const as_decoded: ?Batch.Column = if (!fast) null else switch (arm.of.values[pos]) {
-                        .constant => null,
-                        .leaf => |l| got.batch.cols[arm.lookup[l].?],
-                        .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
-                    };
-                    if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
-                        cols[pos] = col;
-                        continue;
-                    };
-                    if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
-                    cols[pos] = try r.column(ra, fact, arm, got.batch.cols, pos, all.?, false);
-                }
-            };
-            x.arm = arm;
-            x.decoded = got.batch.cols;
-            x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
             x.job = job;
             x.folded = 0;
-            const selected: Selected = if (got.selected) |*sel| sel else null;
-            // The first step's keys are all the fact's.
-            var reached = x.batch;
-            if (first.fast == null) {
-                const keys = try ra.alloc(Batch.Column, first.pairs.len);
-                for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
-                reached.cols = keys;
+            switch (s.jobs[job]) {
+                .rg => |rg_job| {
+                    const arm = rg_job.arm;
+                    const rg_idx = rg_job.rg;
+                    var pass: Pass = undefined;
+                    try pass.init(charged, r.ledger, arm.file, arm.leaves, null, rg_idx);
+                    defer pass.deinit();
+                    const got = try Run.decode(ra, arm.file, arm.of.filter, rg_idx, arm.leaves, arm.lookup, arm.filter_lookup, &pass);
+                    x.arm = arm;
+                    x.decoded = got.batch.cols;
+                    if (s.steps.len == 0) {
+                        const rows = try Run.keptRows(ra, &got);
+                        if (rows.len != 0) {
+                            var one = [1][]u32{rows};
+                            try r.emit(&x, &one, rows.len);
+                            try r.fold(&x);
+                        }
+                    } else {
+                        const first = s.steps[0];
+                        // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
+                        // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
+                        const cols = try ra.alloc(Batch.Column, fact.need.len);
+                        @memset(cols, unread);
+                        const filled = try ra.alloc(bool, cols.len);
+                        @memset(filled, false);
+                        var all: ?[]u32 = null;
+                        for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
+                            if ((step.fast != null) != fast) continue;
+                            for (step.pairs) |pair| {
+                                // A key of an earlier build is read there (`stage`).
+                                if (@backingInt(pair.probe.producer) != s.fact) continue;
+                                const pos = pair.probe.col_idx;
+                                if (filled[pos]) continue;
+                                filled[pos] = true;
+                                const as_decoded: ?Batch.Column = if (!fast) null else switch (arm.of.values[pos]) {
+                                    .constant => null,
+                                    .leaf => |l| got.batch.cols[arm.lookup[l].?],
+                                    .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
+                                };
+                                if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
+                                    cols[pos] = col;
+                                    continue;
+                                };
+                                if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
+                                cols[pos] = try r.column(ra, fact, arm, got.batch.cols, pos, all.?, false);
+                            }
+                        };
+                        x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
+                        const selected: Selected = if (got.selected) |*sel| sel else null;
+                        // The first step's keys are all the fact's.
+                        var reached = x.batch;
+                        if (first.fast == null) {
+                            const keys = try ra.alloc(Batch.Column, first.pairs.len);
+                            for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
+                            reached.cols = keys;
+                        }
+                        try r.stage(&x, 0, &reached, selected, null);
+                        // Gathered text points into the row group: its last rows fold before it goes.
+                        try r.fold(&x);
+                    }
+                    pass.done(rg_idx);
+                },
+                .stage_chunk => |ch| {
+                    const mat = fact.staged.?;
+                    const chunk_len = ch.hi - ch.lo;
+                    const sliced = try ra.alloc(Batch.Column, fact.need.len);
+                    for (sliced, fact.need, mat.batch.cols) |*dst, wanted, src| {
+                        dst.* = if (wanted) mem_stage.sliceColumn(src, ch.lo, ch.hi) else unread;
+                    }
+                    x.decoded = sliced;
+                    const chunk_sel: ?selection.SelectionVector = if (fact.stage_sel) |full|
+                        try full.alignedWindow(ch.lo, chunk_len)
+                    else
+                        null;
+                    if (s.steps.len == 0) {
+                        const rows = try Run.keptRows(ra, &.{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = chunk_sel });
+                        if (rows.len != 0) {
+                            var one = [1][]u32{rows};
+                            try r.emit(&x, &one, rows.len);
+                            try r.fold(&x);
+                        }
+                    } else {
+                        const first = s.steps[0];
+                        const cols = try ra.alloc(Batch.Column, fact.need.len);
+                        @memset(cols, unread);
+                        const filled = try ra.alloc(bool, cols.len);
+                        @memset(filled, false);
+                        var all: ?[]u32 = null;
+                        for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
+                            if ((step.fast != null) != fast) continue;
+                            for (step.pairs) |pair| {
+                                if (@backingInt(pair.probe.producer) != s.fact) continue;
+                                const pos = pair.probe.col_idx;
+                                if (filled[pos]) continue;
+                                filled[pos] = true;
+                                if (fast and Run.flat(sliced[pos], .of(step.fast.?.probe.sql))) {
+                                    cols[pos] = sliced[pos];
+                                    continue;
+                                }
+                                if (all == null) all = try Run.keptRows(ra, &.{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = null });
+                                const ty = fact.of.types[pos];
+                                const u64_src = ty == .int and ty.int == .u64;
+                                cols[pos] = try r.lane(ra, sliced[pos], ty, 1, u64_src, all.?, false, false);
+                            }
+                        };
+                        x.batch = .{ .cols = cols, .num_rows = chunk_len };
+                        const selected: Selected = if (chunk_sel) |*sel| sel else null;
+                        var reached = x.batch;
+                        if (first.fast == null) {
+                            const keys = try ra.alloc(Batch.Column, first.pairs.len);
+                            for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
+                            reached.cols = keys;
+                        }
+                        try r.stage(&x, 0, &reached, selected, null);
+                        try r.fold(&x);
+                    }
+                },
             }
-            try r.stage(&x, 0, &reached, selected, null);
-            // Gathered text points into the row group: its last rows fold before it goes.
-            try r.fold(&x);
-            pass.done(rg_idx);
             _ = s.done.fetchAdd(1, .monotonic);
         }
-        switch (ops[0]) {
+        if (ops.len > 0) switch (ops[0]) {
             inline else => |*o| {
                 r.stats.kept = o.stats.kept;
                 r.stats.probed = o.stats.probed;
             },
-        }
+        };
     }
 };
 
@@ -1456,6 +1581,9 @@ const Rel = struct {
     arms: []ArmScan,
     /// A dimension's kept rows, flat, by position, in the joined row's lanes.
     built: Batch = .{ .cols = &.{}, .num_rows = 0 },
+    /// Materialized immutable batch and this binding's selection when `of.stage != null`.
+    staged: ?*const stage_mod.Materialized = null,
+    stage_sel: ?selection.SelectionVector = null,
 };
 
 const Selected = ?*const selection.SelectionVector;
@@ -1630,31 +1758,26 @@ pub fn runPlanWith(
         .decline = decline,
         .options = options,
     };
-    const answer = r.goPlan(keep, sql) catch |err| {
-        const refused = r.charged.refused.load(.monotonic) or keep.charged.refused.load(.monotonic);
-        if (refused and (err == error.RebuildDeclined or err == error.OutOfMemory)) {
-            decline.* = null;
-            return error.ExceededMemoryBudget;
-        }
-        // As the shipping join's `failure()` (`sql_join_run.zig`): a build that doesn't fit is no table of the
-        // query's to name, so a join index the ledger refused is the query's refusal like any other.
-        if (err == error.JoinBuildExceedsBudget) return error.ExceededMemoryBudget;
-        return err;
-    };
+    const answer = r.goPlan(keep, sql) catch |err| return mapRunError(&r, keep, decline, err);
     return .{ .keep = keep, .answer = answer, .stats = r.stats };
 }
 
-/// Execute an already bound joined plan against `files` under `ledger`.
-pub fn execBoundPlan(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudget, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, decline: *?Decline, options: Options, as_rows: bool) !folded_answer.Answer {
+fn mapRunError(r: *const Run, keep: ?*const Keep, decline: *?Decline, err: anyerror) anyerror {
+    const refused = r.charged.refused.load(.monotonic) or if (keep) |k| k.charged.refused.load(.monotonic) else false;
+    if (refused and (err == error.RebuildDeclined or err == error.OutOfMemory)) {
+        decline.* = null;
+        return error.ExceededMemoryBudget;
+    }
+    // As the shipping join's `failure()` (`sql_join_run.zig`): a build that doesn't fit is no table of the
+    // query's to name, so a join index the ledger refused is the query's refusal like any other.
+    return if (err == error.JoinBuildExceedsBudget) error.ExceededMemoryBudget else err;
+}
+
+/// Execute an already bound plan against `files` under `ledger`.
+pub fn execBoundPlan(gpa: std.mem.Allocator, ledger: *core_memory.SharedBudget, a: std.mem.Allocator, p: *const plan_mod.Plan, files: *const sources.Sources, cache: ?*const stage_mod.Cache, decline: *?Decline, options: Options, as_rows: bool) !folded_answer.Answer {
     decline.* = null;
     var r: Run = .{ .gpa = gpa, .ledger = ledger, .charged = .{ .child = gpa, .budget = ledger }, .decline = decline, .options = options };
-    return r.execPlan(a, p, files, as_rows) catch |err| {
-        if (r.charged.refused.load(.monotonic) and (err == error.RebuildDeclined or err == error.OutOfMemory)) {
-            decline.* = null;
-            return error.ExceededMemoryBudget;
-        }
-        return if (err == error.JoinBuildExceedsBudget) error.ExceededMemoryBudget else err;
-    };
+    return r.execPlan(a, p, files, cache, as_rows) catch |err| return mapRunError(&r, null, decline, err);
 }
 
 pub const Options = struct {

@@ -69,7 +69,7 @@ pub const Cache = struct {
         var plan_charged: core_memory.Charged = .{ .child = self.gpa, .budget = self.ledger };
         var plan_arena = std.heap.ArenaAllocator.init(plan_charged.allocator());
         defer plan_arena.deinit();
-        var ans = query.execBoundPlan(self.gpa, self.ledger, plan_arena.allocator(), stages[@backingInt(id)], self.files, decline, self.options, true) catch |err|
+        var ans = query.execBoundPlan(self.gpa, self.ledger, plan_arena.allocator(), stages[@backingInt(id)], self.files, self, decline, self.options, true) catch |err|
             return mapRefusal(&plan_charged, err);
         defer ans.deinit(self.gpa, self.ledger);
         const mat = try materializeAnswer(self.gpa, self.ledger, &ans, decline);

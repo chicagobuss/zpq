@@ -4506,3 +4506,170 @@ test "rebuild query: a window with few rows left folds those alone, in its place
     , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE d.p = 1 AND d.g " ++
         "= 'g3' AND f.v < 40");
 }
+
+test "rebuild query: a join key read by its dictionary's codes joins and reads as one read by value" {
+    // `ss_store_sk` has nine values and NULLs, two of them no store's, and each of the three row groups lists them
+    // in its own order under a dictionary of the same length: a row group read through another's lookups would
+    // name the wrong stores. The key is grouped by, computed on, cast, filtered before and after the join, and
+    // written as a row, beside a second key of the same fact; the frozen CLI's rows come back at every fanout.
+    const by_key = try expectText(
+        \\{"ss_store_sk":5,"n":550,"paid":137748.27}
+        \\{"ss_store_sk":4,"n":550,"paid":137111.67}
+        \\{"ss_store_sk":3,"n":550,"paid":137475.07}
+        \\{"ss_store_sk":7,"n":549,"paid":136500.64}
+        \\{"ss_store_sk":2,"n":548,"paid":136124.29}
+        \\{"ss_store_sk":6,"n":548,"paid":136345.43}
+        \\{"ss_store_sk":1,"n":549,"paid":137566.57}
+        \\
+    , "SELECT ss.ss_store_sk, count(*) AS n, sum(ss.ss_net_paid) AS paid FROM 'store_sales.parquet' ss " ++
+        "JOIN 'store.parquet' s ON ss.ss_store_sk = s.s_store_sk GROUP BY ss.ss_store_sk");
+    _ = try expectText(
+        \\{"s_store_id":null,"ss_store_sk":5,"n":550}
+        \\{"s_store_id":null,"ss_store_sk":9,"n":550}
+        \\{"s_store_id":"store-D","ss_store_sk":4,"n":550}
+        \\{"s_store_id":null,"ss_store_sk":8,"n":550}
+        \\{"s_store_id":"store-C","ss_store_sk":3,"n":550}
+        \\{"s_store_id":"store-G","ss_store_sk":7,"n":549}
+        \\{"s_store_id":"store-B","ss_store_sk":2,"n":548}
+        \\{"s_store_id":"store-F","ss_store_sk":6,"n":548}
+        \\{"s_store_id":"store-A","ss_store_sk":1,"n":549}
+        \\{"s_store_id":null,"ss_store_sk":null,"n":56}
+        \\
+    , "SELECT s.s_store_id, ss.ss_store_sk, count(*) AS n FROM 'store_sales.parquet' ss LEFT JOIN " ++
+        "'store.parquet' s ON ss.ss_store_sk = s.s_store_sk GROUP BY s.s_store_id, ss.ss_store_sk");
+    _ = try expectText(
+        \\{"s_store_id":null,"e":25850,"d":12100,"t":"9","n":1650}
+        \\{"s_store_id":"store-D","e":4950,"d":2200,"t":"4","n":550}
+        \\{"s_store_id":"store-C","e":3850,"d":1650,"t":"3","n":550}
+        \\{"s_store_id":"store-G","e":8235,"d":3843,"t":"7","n":549}
+        \\{"s_store_id":"store-B","e":2740,"d":1096,"t":"2","n":548}
+        \\{"s_store_id":"store-F","e":7124,"d":3288,"t":"6","n":548}
+        \\{"s_store_id":"store-A","e":1647,"d":549,"t":"1","n":549}
+        \\
+    , "SELECT s.s_store_id, sum(ss.ss_store_sk * 2 + 1) AS e, sum(CAST(ss.ss_store_sk AS DOUBLE)) AS d," ++
+        " max(CAST(ss.ss_store_sk AS VARCHAR)) AS t, count(ss.ss_store_sk) AS n FROM " ++
+        "'store_sales.parquet' ss LEFT JOIN 'store.parquet' s ON ss.ss_store_sk = s.s_store_sk GROUP BY " ++
+        "s.s_store_id");
+    _ = try expectText(
+        \\{"s_store_id":null,"n":550,"k":2750}
+        \\{"s_store_id":"store-D","n":550,"k":2200}
+        \\{"s_store_id":"store-F","n":548,"k":3288}
+        \\
+    , "SELECT s.s_store_id, count(*) AS n, sum(ss.ss_store_sk) AS k FROM 'store_sales.parquet' ss JOIN " ++
+        "'store.parquet' s ON ss.ss_store_sk = s.s_store_sk WHERE ss.ss_store_sk > 3 AND ss.ss_store_sk +" ++
+        " s.s_store_sk < 14 GROUP BY s.s_store_id");
+    _ = try expectText(
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":2,"s_store_id":"store-B","ss_item_sk":5}
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":2,"s_store_id":"store-B","ss_item_sk":5}
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":2,"s_store_id":"store-B","ss_item_sk":5}
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":2,"s_store_id":"store-B","ss_item_sk":5}
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":2,"s_store_id":"store-B","ss_item_sk":5}
+        \\{"ss_store_sk":5,"s_store_id":null,"ss_item_sk":5}
+        \\{"ss_store_sk":8,"s_store_id":null,"ss_item_sk":5}
+        \\
+    , "SELECT ss.ss_store_sk, s.s_store_id, ss.ss_item_sk FROM 'store_sales.parquet' ss LEFT JOIN " ++
+        "'store.parquet' s ON ss.ss_store_sk = s.s_store_sk WHERE ss.ss_quantity = 7 AND ss.ss_item_sk < " ++
+        "6");
+    _ = try expectText(
+        \\{"s_store_id":"store-A","n":105,"paid":26112.16}
+        \\{"s_store_id":"store-C","n":104,"paid":25442.38}
+        \\{"s_store_id":"store-B","n":103,"paid":25371.25}
+        \\
+    , "SELECT s.s_store_id, count(*) AS n, sum(ss.ss_net_paid) AS paid FROM 'store_sales.parquet' ss " ++
+        "JOIN 'store.parquet' s ON ss.ss_store_sk = s.s_store_sk WHERE s.s_store_id < 'store-D' AND " ++
+        "ss.ss_quantity < 20 GROUP BY s.s_store_id");
+    _ = try expectText(
+        \\{"i_category":"cat-2","s_store_id":null,"n":111}
+        \\{"i_category":"cat-2","s_store_id":"store-D","n":110}
+        \\{"i_category":"cat-2","s_store_id":"store-C","n":110}
+        \\{"i_category":"cat-3","s_store_id":"store-G","n":56}
+        \\{"i_category":"cat-2","s_store_id":"store-B","n":110}
+        \\{"i_category":"cat-3","s_store_id":"store-F","n":111}
+        \\{"i_category":"cat-3","s_store_id":null,"n":110}
+        \\{"i_category":null,"s_store_id":"store-D","n":56}
+        \\{"i_category":"cat-3","s_store_id":"store-C","n":110}
+        \\{"i_category":"cat-0","s_store_id":"store-G","n":110}
+        \\{"i_category":"cat-0","s_store_id":"store-F","n":110}
+        \\{"i_category":"cat-1","s_store_id":"store-A","n":165}
+        \\{"i_category":"cat-0","s_store_id":null,"n":110}
+        \\{"i_category":"cat-0","s_store_id":"store-D","n":110}
+        \\{"i_category":"cat-1","s_store_id":"store-G","n":164}
+        \\{"i_category":"cat-1","s_store_id":"store-F","n":110}
+        \\{"i_category":"cat-2","s_store_id":"store-A","n":110}
+        \\{"i_category":"cat-1","s_store_id":null,"n":110}
+        \\{"i_category":"cat-1","s_store_id":"store-D","n":165}
+        \\{"i_category":"cat-2","s_store_id":"store-G","n":110}
+        \\{"i_category":"cat-3","s_store_id":"store-B","n":109}
+        \\{"i_category":"cat-2","s_store_id":"store-F","n":109}
+        \\{"i_category":"cat-3","s_store_id":"store-A","n":55}
+        \\{"i_category":"cat-0","s_store_id":"store-C","n":109}
+        \\{"i_category":null,"s_store_id":"store-G","n":55}
+        \\{"i_category":"cat-0","s_store_id":"store-B","n":109}
+        \\{"i_category":"cat-0","s_store_id":"store-A","n":109}
+        \\{"i_category":"cat-1","s_store_id":"store-C","n":109}
+        \\{"i_category":"cat-1","s_store_id":"store-B","n":108}
+        \\{"i_category":"cat-3","s_store_id":"store-D","n":54}
+        \\{"i_category":null,"s_store_id":"store-A","n":54}
+        \\
+    , "SELECT i.i_category, s.s_store_id, count(*) AS n FROM 'store_sales.parquet' ss JOIN " ++
+        "'store.parquet' s ON ss.ss_store_sk = s.s_store_sk JOIN 'item.parquet' i ON ss.ss_item_sk = " ++
+        "i.i_item_sk GROUP BY i.i_category, s.s_store_id");
+    try testing.expectEqual(@as(usize, 3), by_key.keys_coded);
+    try testing.expect(by_key.windows != 0);
+    // A four-byte key against an eight-byte build's.
+    const narrow = try expectText(
+        \\{"o_shippriority":1,"s_store_id":"store-A","n":750}
+        \\{"o_shippriority":0,"s_store_id":null,"n":750}
+        \\
+    , "SELECT o.o_shippriority, s.s_store_id, count(*) AS n FROM 'orders.parquet' o LEFT JOIN " ++
+        "'store.parquet' s ON o.o_shippriority = s.s_store_sk GROUP BY o.o_shippriority, s.s_store_id");
+    try testing.expectEqual(@as(usize, 1), narrow.keys_coded);
+}
+
+test "rebuild query: a join key read by code meets a build of repeated keys and a key of two columns" {
+    // `tag` holds a key many times and NULL: the pairs come from one lookup per dictionary entry. A key of two
+    // columns reads the same leaves by value, whatever the one-column step beside it would take.
+    const pairs = try expectText(
+        \\{"t_tag":"t3","n":3501,"q":179322}
+        \\{"t_tag":"t1","n":3498,"q":177996}
+        \\{"t_tag":"t0","n":3498,"q":174168}
+        \\{"t_tag":"t2","n":3501,"q":175433}
+        \\
+    , "SELECT t.t_tag, count(*) AS n, sum(ss.ss_quantity) AS q FROM 'store_sales.parquet' ss JOIN " ++
+        "'tag.parquet' t ON ss.ss_item_sk = t.t_sk GROUP BY t.t_tag");
+    _ = try expectText(
+        \\{"t_tag":"t0","ss_item_sk":27,"n":167}
+        \\{"t_tag":"t2","ss_item_sk":27,"n":167}
+        \\{"t_tag":"t3","ss_item_sk":28,"n":334}
+        \\{"t_tag":"t1","ss_item_sk":28,"n":167}
+        \\{"t_tag":"t0","ss_item_sk":29,"n":334}
+        \\{"t_tag":"t2","ss_item_sk":29,"n":167}
+        \\{"t_tag":"t0","ss_item_sk":25,"n":334}
+        \\{"t_tag":"t2","ss_item_sk":25,"n":167}
+        \\{"t_tag":"t1","ss_item_sk":30,"n":332}
+        \\{"t_tag":"t3","ss_item_sk":30,"n":166}
+        \\{"t_tag":"t1","ss_item_sk":26,"n":332}
+        \\{"t_tag":"t3","ss_item_sk":26,"n":166}
+        \\
+    , "SELECT t.t_tag, ss.ss_item_sk, count(*) AS n FROM 'store_sales.parquet' ss LEFT JOIN " ++
+        "'tag.parquet' t ON ss.ss_item_sk = t.t_sk WHERE ss.ss_item_sk > 24 GROUP BY t.t_tag, " ++
+        "ss.ss_item_sk");
+    try testing.expectEqual(@as(usize, 3), pairs.keys_coded);
+    try testing.expectEqual(@as(u64, 0), pairs.windows);
+    const both = try expectText(
+        \\
+    , "SELECT s.s_store_id, e.h, count(*) AS n FROM 'store_sales.parquet' ss JOIN 'store.parquet' s ON " ++
+        "ss.ss_store_sk = s.s_store_sk JOIN 'kd2.parquet' e ON ss.ss_store_sk = e.k AND ss.ss_item_sk = " ++
+        "e.p GROUP BY s.s_store_id, e.h");
+    _ = both;
+}

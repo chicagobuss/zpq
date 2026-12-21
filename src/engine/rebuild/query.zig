@@ -77,6 +77,8 @@ pub const Stats = struct {
     fold_peak: usize = 0,
     /// Passes that read through a reader of their own; the others decoded from the mapping (`Run.chooseReads`).
     readers: usize = 0,
+    /// Row groups' join keys that arrived as the codes of their dictionary (`Run.codedKeys`).
+    keys_coded: usize = 0,
 };
 
 /// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
@@ -235,6 +237,7 @@ const Run = struct {
         leaves: []const usize,
         lookup: []const ?usize,
         filter_lookup: []const ?usize,
+        coded: []const bool,
         pass: *Pass,
     ) !Decoded {
         try pass.wait(rg_idx);
@@ -244,17 +247,19 @@ const Run = struct {
         var scratch = column_mod.DecodeScratch.init(a);
         var out: Decoded = .{ .batch = .{ .cols = cols, .num_rows = n }, .selected = null };
         if (filter) |f| {
-            for (cols, leaves) |*col, leaf| {
+            for (cols, leaves, 0..) |*col, leaf, at| {
                 if (filter_lookup[leaf] == null) continue;
-                col.* = try decodeLeaf(a, file, rg, leaf, pass, .{}, &scratch);
+                const as_codes = at < coded.len and coded[at];
+                col.* = try decodeLeaf(a, file, rg, leaf, pass, .{}, as_codes, &scratch);
             }
             out.selected = try selection.SelectionVector.init(a, n);
             try filter_eval.evaluate(f, &out.batch, &out.selected.?, lookup, a);
         }
         const gate: ?*const selection.SelectionVector = if (out.selected) |*sel| sel else null;
-        for (cols, leaves) |*col, leaf| {
+        for (cols, leaves, 0..) |*col, leaf, at| {
             if (gate != null and filter_lookup[leaf] != null) continue;
-            col.* = try decodeLeaf(a, file, rg, leaf, pass, .{ .row_gate = gate }, &scratch);
+            const as_codes = at < coded.len and coded[at];
+            col.* = try decodeLeaf(a, file, rg, leaf, pass, .{ .row_gate = gate }, as_codes, &scratch);
         }
         return out;
     }
@@ -266,13 +271,33 @@ const Run = struct {
         leaf: usize,
         pass: *const Pass,
         base_opts: column_mod.DecodeOptions,
+        as_codes: bool,
         scratch: *column_mod.DecodeScratch,
     ) !Batch.Column {
         if (leaf >= rg.columns.items.len) return error.BadColumn;
         const cm = rg.columns.items[leaf].meta_data orelse return error.BadColumn;
         const chunk = try lane_load.chunkOf(pass.bytes(), cm);
         const opts = column_mod.chunkOptions(base_opts, &file.meta, cm);
+        // A join key read by code is looked up once per dictionary entry (`KeyProbe.probeAligned`). The shipping
+        // decode decides which dictionary is worth that (`column.dictionary_rows_per_entry`); any other chunk, and
+        // any type with no coded form, is read by value.
+        if (as_codes) {
+            if (try agg_column.decodeAggColumnCoded(a, chunk, cm, &file.meta, opts, scratch)) |col| return col;
+        }
         return agg_column.decodeAggColumn(a, chunk, cm, &file.meta, null, opts, scratch);
+    }
+
+    /// Marks the streamed relation's leaves that are an integer probe's key as they are stored: those decode as codes
+    /// (`decodeLeaf`). Every reader of a joined row already takes an integer by code, as a build's columns arrive.
+    fn codedKeys(fact: *Rel, steps: []const Step, stream: usize) void {
+        for (steps) |step| {
+            const key = (step.fast orelse continue).probe;
+            if (@backingInt(key.producer) != stream) continue;
+            for (fact.arms) |*arm| switch (arm.of.values[key.col_idx]) {
+                .leaf => |leaf| arm.coded[arm.lookup[leaf].?] = true,
+                .cast, .constant => {},
+            };
+        }
     }
 
     /// Whether `col` is one decoded integer a row, of the width a key reader of `want` takes.
@@ -568,7 +593,9 @@ const Run = struct {
                 .filter_lookup = try lookupOf(a, n_leaves, filter_leaves.items),
                 .mul = mul,
                 .u64_src = u64_src,
+                .coded = try a.alloc(bool, leaves.items.len),
             };
+            @memset(arm.coded, false);
         }
         return .{ .of = of, .row = row, .need = need, .arms = arms };
     }
@@ -628,7 +655,7 @@ const Run = struct {
             }
             _ = rg_arena.reset(.free_all);
             const ra = rg_arena.allocator();
-            const got = try decode(ra, arm.file, arm.of.filter, rg_idx, leaves, lookup, filter_lookup, &pass);
+            const got = try decode(ra, arm.file, arm.of.filter, rg_idx, leaves, lookup, filter_lookup, &.{}, &pass);
             try body(ctx, ra, arm, &got);
             pass.done(rg_idx);
         }
@@ -1223,7 +1250,7 @@ const Run = struct {
                 const src: bound_key.Source = .{ .producer = key.producer, .rows = probed };
                 switch (x.ops[k]) {
                     .hash => unreachable,
-                    inline else => |*op| try op.probeAligned(src, &sel, build.of.outer, rows, step.narrows),
+                    inline else => |*op| try op.probeAligned(src, x.job, &sel, build.of.outer, rows, step.narrows),
                 }
                 if (build.of.on_residual) |on| try r.residualAligned(x, k, on, &sel, len);
                 if (!sel.any()) break;
@@ -1480,6 +1507,7 @@ const Run = struct {
             try r.codeDim(build_arena.allocator(), rel);
         };
         const steps = try r.joinOrder(a, p, rels, stream);
+        codedKeys(&rels[stream], steps, stream);
         for (steps) |*step| step.on_reads = on_reads[step.build];
         // A hash step's index is built once and probed by every worker.
         const indexes = try a.alloc(hash_op.Index, steps.len);
@@ -1569,6 +1597,7 @@ const Run = struct {
             r.stats.pairs += w.run.stats.pairs;
             r.stats.windows += w.run.stats.windows;
             r.stats.readers += w.run.stats.readers;
+            r.stats.keys_coded += w.run.stats.keys_coded;
             r.stats.kept += w.run.stats.kept;
             r.stats.probed += w.run.stats.probed;
             // Which worker met which error is a race, so timing must not pick the one reported: it is the earliest
@@ -1800,7 +1829,7 @@ const Worker = struct {
                     // system and every page of the next row group's columns faults in again.
                     _ = rg_arena.reset(.retain_capacity);
                     x.arm = rg_job.arm;
-                    break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, &pass);
+                    break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, rg_job.arm.coded, &pass);
                 },
                 .stage_chunk => |ch| blk: {
                     _ = rg_arena.reset(.free_all);
@@ -1820,6 +1849,9 @@ const Worker = struct {
                 },
             };
             const ra = rg_arena.allocator();
+            if (x.arm) |arm| for (arm.coded, got.batch.cols) |asked, col| {
+                r.stats.keys_coded += @intFromBool(asked and col.codes() != null);
+            };
             x.decoded = got.batch.cols;
             x.job = job;
             x.folded = 0;
@@ -1886,8 +1918,10 @@ const fold_rows = 4096;
 /// Rows of a row group joined and folded at once where no pair is made (`Run.joinAligned`), a multiple of 64 so a
 /// window borrows whole words of the row group's selection. A row group whole would hold a build row and a code for
 /// each of its rows at once, in every worker; this many stay in a core's cache with every worker running, where
-/// four times as many made the grouped joins half as slow again. Fewer under test, where a fixture's row group is a
-/// few of these.
+/// four times as many made the grouped joins half as slow again. One size on every host, not one taken from its
+/// cache: a window with few rows left packs them before they fold (`sparse_share`), so the size decides which rows
+/// share a block of a float sum, and hardware may not change that (`hw.l2BytesPerWorker`). Fewer under test, where
+/// a fixture's row group is a few of these.
 const window_rows: usize = if (builtin.is_test) 1 << 10 else 1 << 14;
 
 /// A window of a join made in place is folded whole while at least one row in this many is left, and by its
@@ -1926,6 +1960,9 @@ const ArmScan = struct {
     u64_src: []const bool,
     /// Every pass over the file decodes from its mapping (`Run.chooseReads`).
     direct: bool = false,
+    /// By place in `leaves`: an integer join key of the streamed relation (`Run.codedKeys`), which decodes as the
+    /// codes of its dictionary where the chunk has one worth keeping.
+    coded: []bool = &.{},
 };
 
 const Rel = struct {

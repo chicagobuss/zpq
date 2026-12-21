@@ -71,6 +71,9 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         mask: []u64 = &.{},
         match: []u8 = &.{},
         by_code: []u32 = &.{},
+        /// The decoded row group whose key dictionary `by_code` holds, entry by entry, as build rows
+        /// (`probeAligned`). Its caller names the group: a dictionary's address or length says nothing of whose it is.
+        mapped: ?u64 = null,
         narrowed: selection.SelectionVector = undefined,
         stats: Stats = .{},
 
@@ -224,6 +227,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             op.clearFilterScratch();
             a.free(op.by_code);
             op.by_code = &.{};
+            op.mapped = null;
             _ = op.arena.reset(.free_all);
             op.filter = .off;
             if (op.index == .lookup) op.index.lookup.dropBloom(a);
@@ -300,6 +304,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
                 } },
                 .lookup => |j| blk: {
                     const c = @field(keys.key, @typeName(P));
+                    op.mapped = null;
                     const by_code: []const u32 = if (n != 0 and j.n != 0 and c.codesOnly()) bc: {
                         const buf = op.grown(u32, &op.by_code, c.dict.len) catch |err| {
                             if (!op.optional.refused.load(.monotonic)) return err;
@@ -334,18 +339,29 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
 
         /// For a `unique` build, the batch's join in place: the key is evaluated once, each row `sel` keeps gets its
         /// build row in `rows` when that is wanted (`hash_join.EMPTY` without a match), and unless `keep` a row
-        /// without a match leaves `sel`. `src.rows.selected` is `sel` or null. No pairs. With `narrow`, never beside
-        /// `keep`, the selective filter drops the rows whose key the build does not hold before any is looked up,
-        /// as `begin` does: worth its pass where the build holds few of the keys.
+        /// without a match leaves `sel`. `src.rows.selected` is `sel` or null. No pairs. `group` names the decoded
+        /// row group the batch is a window of: a key that arrives as codes is looked up once per entry of its
+        /// dictionary for the whole group, not once per window, and the rows read the answer by code. With
+        /// `narrow_first`, never beside `keep`, and no such map, the selective filter drops the rows whose key the
+        /// build does not hold before any is looked up, as `begin` does: worth its pass where the build holds few of
+        /// the keys. The map already answers that for every row it serves.
         pub fn probeAligned(
             op: *Self,
             src: bound_key.Source,
+            group: u64,
             sel: *selection.SelectionVector,
             keep: bool,
             rows: ?[]u32,
             narrow_first: bool,
         ) Error!void {
             const j = op.index.lookup;
+            // A build that holds no key keeps no row, whatever its key: a stored key is not read. A computed one is
+            // still evaluated, for the error a kept row's may raise.
+            if (j.n == 0 and !keep and op.reader.step == .column) {
+                op.stats.kept += sel.count();
+                sel.clearAll();
+                return;
+            }
             op.charged.refused.store(false, .monotonic);
             const keys = op.reader.next(&op.scratch, src) catch |err| again: {
                 if (err != error.OutOfMemory or !op.charged.refused.load(.monotonic)) return err;
@@ -356,6 +372,8 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             const c = @field(keys.key, @typeName(P));
             // One lookup per dictionary entry where the ledger has room for the map; per row without it.
             const by_code: []const u32 = if (keys.rows != 0 and j.n != 0 and c.codesOnly()) map: {
+                if (op.mapped == group and op.by_code.len >= c.dict.len) break :map op.by_code[0..c.dict.len];
+                op.mapped = null;
                 const buf = op.grown(u32, &op.by_code, c.dict.len) catch |err| {
                     if (!op.optional.refused.load(.monotonic)) return err;
                     op.optional.allocator().free(op.by_code);
@@ -364,10 +382,11 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
                     break :map &.{};
                 };
                 j.fillCodeMap(P, true, c.dict, buf);
+                op.mapped = group;
                 break :map buf;
             } else &.{};
             op.stats.kept += sel.count();
-            if (narrow_first and !keep) {
+            if (narrow_first and !keep and by_code.len == 0) {
                 var all = keys;
                 all.selected = sel;
                 // No room for the mask: the rows go to the lookup unfiltered, as in `begin`.

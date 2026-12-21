@@ -1458,11 +1458,12 @@ const Worker = struct {
             defer if (active_rg != null) pass.deinit();
             const got: Run.Decoded = switch (s.jobs[job]) {
                 .rg => |rg_job| blk: {
-                    // Start the reader's background thread before resetting the previous row group's arena
-                    // (a large munmap), so the next row group's I/O overlaps with freeing the old one.
+                    // Start the reader's background thread first, so the next row group's I/O overlaps the reset.
                     try pass.init(charged, r.ledger, rg_job.arm.file, rg_job.arm.leaves, null, rg_job.rg);
                     active_rg = rg_job.rg;
-                    _ = rg_arena.reset(.free_all);
+                    // The last row group's memory decodes this one: given back, the allocator returns it to the
+                    // system and every page of the next row group's columns faults in again.
+                    _ = rg_arena.reset(.retain_capacity);
                     x.arm = rg_job.arm;
                     break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, &pass);
                 },

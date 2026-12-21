@@ -75,6 +75,8 @@ pub const Stats = struct {
     windows: u64 = 0,
     /// The ledger's peak when a GROUP BY's merge began: what the scan, the joins and the fold held at once.
     fold_peak: usize = 0,
+    /// Passes that read through a reader of their own; the others decoded from the mapping (`Run.chooseReads`).
+    readers: usize = 0,
 };
 
 /// Whether the footer's statistics alone say no row of row group `rg` passes `filter`: the shipping scan's rule
@@ -87,7 +89,8 @@ fn pruned(file: *const File, filter: ?filter_ast.Filter, rg: usize) bool {
 /// One declared pass over a replayable local snapshot, through the shipping row-group gate.
 const Pass = struct {
     arena: std.heap.ArenaAllocator,
-    reader: *local_reader.Reader,
+    /// Null when the pass decodes from the mapping (`Run.chooseReads`).
+    reader: ?*local_reader.Reader,
     file: *local_reader.File,
     mapped: []const u8,
     ledger: *core_memory.SharedBudget,
@@ -103,6 +106,8 @@ const Pass = struct {
         filter: ?filter_ast.Filter,
         /// A worker's job: only this row group is read, and its bytes are the caller's to have drawn.
         only: ?usize,
+        /// The file's pages are in the page cache (`ArmScan.direct`): no reader copies them.
+        direct: bool,
     ) !void {
         p.arena = .init(a);
         errdefer p.arena.deinit();
@@ -126,14 +131,17 @@ const Pass = struct {
         p.read_charge = if (only != null) 0 else ledger.drawExact(largest) orelse return error.ExceededMemoryBudget;
         errdefer ledger.release(p.read_charge);
         // The shipping scan maps local inputs on platforms without the Linux row-group reader.
+        p.reader = null;
         if (comptime !linux) return;
+        if (direct) return;
         // Only one row group is resident at a time. Counting and probing each have their own gates.
-        p.reader = try .create(scratch, .{ .threads = 1, .window = 0 });
-        errdefer p.reader.destroy();
-        p.file = try p.reader.borrowFile(mapped.fd.?, mapped.bytes.len);
+        const reader: *local_reader.Reader = try .create(scratch, .{ .threads = 1, .window = 0 });
+        errdefer reader.destroy();
+        p.file = try reader.borrowFile(mapped.fd.?, mapped.bytes.len);
         p.file.name = file.path;
-        try p.reader.planFile(p.file, ranges, 0);
-        try p.reader.start();
+        try reader.planFile(p.file, ranges, 0);
+        try reader.start();
+        p.reader = reader;
     }
 
     /// Row group `rg`'s chunks of `leaves` into `out`, and the bytes a reader holds for them, page-rounded.
@@ -155,25 +163,25 @@ const Pass = struct {
     }
 
     fn bytes(p: *const Pass) []const u8 {
-        return if (comptime linux) p.file.bytes() else p.mapped;
+        return if (p.reader != null) p.file.bytes() else p.mapped;
     }
 
     fn wait(p: *Pass, rg: usize) !void {
-        if (comptime linux) {
+        if (p.reader != null) {
             const gate = p.file.gate();
             try gate.wait(gate.ctx, rg);
         }
     }
 
     fn done(p: *Pass, rg: usize) void {
-        if (comptime linux) {
+        if (p.reader != null) {
             const gate = p.file.gate();
             gate.done(gate.ctx, rg, 1);
         }
     }
 
     fn deinit(p: *Pass) void {
-        if (comptime linux) p.reader.destroy();
+        if (p.reader) |reader| reader.destroy();
         p.ledger.release(p.read_charge);
         p.arena.deinit();
     }
@@ -565,6 +573,38 @@ const Run = struct {
         return .{ .of = of, .row = row, .need = need, .arms = arms };
     }
 
+    /// How each file's bytes arrive, asked once of the shipping policy (`local_reader.Policy.choose`) over the chunks
+    /// this plan reads of it: a file the page cache holds is decoded from its mapping, as the shipping scan does, and
+    /// any other keeps a reader per pass. What a pass draws from the ledger is the same either way (`Pass.init`).
+    fn chooseReads(r: *Run, a: std.mem.Allocator, rels: []Rel) !void {
+        if (comptime !linux) return;
+        const policy: local_reader.Policy = .{ .profile = if (builtin.is_test) r.options.read else .auto };
+        var asked: std.ArrayList(struct { at: [*]const u8, direct: bool }) = .empty;
+        for (rels) |*rel| for (rel.arms) |*arm| {
+            if (arm.of.empty) continue;
+            const mapped = arm.file.mapped.bytes;
+            arm.direct = for (asked.items) |known| {
+                if (known.at == mapped.ptr) break known.direct;
+            } else first: {
+                var ranges: std.ArrayList(local_reader.Range) = .empty;
+                var planned: u64 = 0;
+                for (rels) |other| for (other.arms) |same| {
+                    if (same.of.empty or same.file.mapped.bytes.ptr != mapped.ptr) continue;
+                    for (0..same.file.meta.row_groups.items.len) |rg| {
+                        if (pruned(same.file, same.of.filter, rg)) continue;
+                        const chunks = try ranges.addManyAsSlice(a, same.leaves.len);
+                        planned += try Pass.window(same.file, same.leaves, rg, chunks);
+                    }
+                };
+                const resident = local_reader.sampleRanges(a, mapped, ranges.items);
+                const coverage = @as(f64, @floatFromInt(planned)) / @as(f64, @floatFromInt(@max(1, mapped.len)));
+                const direct = policy.choose(resident.share, @min(1, coverage)).mode == .mmap;
+                try asked.append(a, .{ .at = mapped.ptr, .direct = direct });
+                break :first direct;
+            };
+        };
+    }
+
     /// Iterate decoded row groups of one arm (skipping pruned row groups).
     fn forEachDecodedRg(
         r: *Run,
@@ -578,7 +618,8 @@ const Run = struct {
         var rg_arena = std.heap.ArenaAllocator.init(r.charged.allocator());
         defer rg_arena.deinit();
         var pass: Pass = undefined;
-        try pass.init(r.charged.allocator(), r.ledger, arm.file, leaves, arm.of.filter, null);
+        try pass.init(r.charged.allocator(), r.ledger, arm.file, leaves, arm.of.filter, null, arm.direct);
+        r.stats.readers += @intFromBool(pass.reader != null);
         defer pass.deinit();
         for (0..arm.file.meta.row_groups.items.len) |rg_idx| {
             if (pruned(arm.file, arm.of.filter, rg_idx)) {
@@ -1426,6 +1467,7 @@ const Run = struct {
             rel.* = try r.bindRel(a, of, row, need, files, cache);
             row += of.names.len;
         }
+        try r.chooseReads(a, rels);
 
         const ordered = orderSensitive(q.calls);
         const eligible = try sql_join_stage.probeEligible(a, plain, try binder.linksOf(a, p.joins));
@@ -1526,6 +1568,7 @@ const Run = struct {
             refused = refused or w.run.charged.refused.load(.monotonic);
             r.stats.pairs += w.run.stats.pairs;
             r.stats.windows += w.run.stats.windows;
+            r.stats.readers += w.run.stats.readers;
             r.stats.kept += w.run.stats.kept;
             r.stats.probed += w.run.stats.probed;
             // Which worker met which error is a race, so timing must not pick the one reported: it is the earliest
@@ -1749,7 +1792,9 @@ const Worker = struct {
             const got: Run.Decoded = switch (s.jobs[job]) {
                 .rg => |rg_job| blk: {
                     // Start the reader's background thread first, so the next row group's I/O overlaps the reset.
-                    try pass.init(charged, r.ledger, rg_job.arm.file, rg_job.arm.leaves, null, rg_job.rg);
+                    const read = rg_job.arm;
+                    try pass.init(charged, r.ledger, read.file, read.leaves, null, rg_job.rg, read.direct);
+                    r.stats.readers += @intFromBool(pass.reader != null);
                     active_rg = rg_job.rg;
                     // The last row group's memory decodes this one: given back, the allocator returns it to the
                     // system and every page of the next row group's columns faults in again.
@@ -1879,6 +1924,8 @@ const ArmScan = struct {
     mul: []const i128,
     /// By position: true when the leaf is a UINT64 stored as raw bits in an i64 lane.
     u64_src: []const bool,
+    /// Every pass over the file decodes from its mapping (`Run.chooseReads`).
+    direct: bool = false,
 };
 
 const Rel = struct {
@@ -2122,5 +2169,10 @@ pub const Options = struct {
     /// earliest to the last worker, so a merge in worker order would show.
     claim: Claim = if (builtin.is_test) .forward else {},
 
+    /// Tests only: `.mmap` or `.pread` settles how every file is read whatever the page cache holds, so both ways are
+    /// run on files that are always warm.
+    read: Read = if (builtin.is_test) .auto else {},
+
     pub const Claim = if (builtin.is_test) enum { forward, reverse } else void;
+    pub const Read = if (builtin.is_test) local_reader.Policy.Profile else void;
 };

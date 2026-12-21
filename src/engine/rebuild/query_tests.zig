@@ -642,6 +642,47 @@ test "rebuild query: a thousand groups answer within the limit or refuse, at eve
     }
 }
 
+test "rebuild query: a file read from its mapping answers and refuses as one read through a reader" {
+    // Test files are always in the page cache, so the policy alone would never take the reader: each way is forced.
+    const want = "dfb55aab4b683e37f06e09bbccf1cf37c940f2690142d562be36040faf370a9c";
+    var why: ?Decline = null;
+    for ([_]usize{ 1, 16 }) |threads| {
+        var mapped: Stats = .{};
+        var read: Stats = .{};
+        const a = try planTextWith(many_groups, 64 << 20, &mapped, &why, .{ .threads = threads, .read = .mmap });
+        defer testing.allocator.free(a);
+        const b = try planTextWith(many_groups, 64 << 20, &read, &why, .{ .threads = threads, .read = .pread });
+        defer testing.allocator.free(b);
+        try testing.expectEqualStrings(a, b);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(a, &digest, .{});
+        try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
+        // Every pass had a reader of its own, or none had.
+        try testing.expectEqual(@as(usize, 0), mapped.readers);
+        try testing.expect(read.readers >= 2);
+    }
+    // The ledger is drawn the same either way, so on one worker each limit answers both ways or neither.
+    var answered: usize = 0;
+    var refused: usize = 0;
+    var limit: usize = 0;
+    while (limit < 100 * 15_991) : (limit += 15_991) {
+        var ok: [2]bool = undefined;
+        for (&ok, [_]query.Options.Read{ .mmap, .pread }) |*fits, way| {
+            const text = planTextWith(many_groups, limit, null, &why, .{ .read = way }) catch |err| {
+                try testing.expectEqual(error.ExceededMemoryBudget, err);
+                fits.* = false;
+                continue;
+            };
+            testing.allocator.free(text);
+            fits.* = true;
+        }
+        errdefer std.debug.print("limit {d}: mapped {}, reader {}\n", .{ limit, ok[0], ok[1] });
+        try testing.expectEqual(ok[0], ok[1]);
+        if (ok[0]) answered += 1 else refused += 1;
+    }
+    try testing.expect(answered > 2 and refused > 2);
+}
+
 test "rebuild query: an arm's cast that could lose a value is declined, never skipped" {
     var why: ?Decline = null;
     inline for (.{ "CAST(ss_ext_sales_price AS DECIMAL(4,2))", "CAST(ss_quantity AS INTEGER)", "CAST(ss_quantity AS DECIMAL(7,2))" }) |cast| {

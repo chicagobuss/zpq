@@ -786,11 +786,12 @@ pub fn updateOneWithCharge(
         return forEachArgRow(arena, call, batch, column_lookup, outer_sel, &visit);
     }
     if (try agg_coded.updateOneCoded(arena, persist, state, call, batch, column_lookup, outer_sel, charge)) return;
-    // The functions only the generic fold runs read values; a column the decoder left as codes and a dictionary is
-    // expanded first (its nulls stay where they were).
+    // The generic fold reads values: the functions only it runs, and a dictionary of more entries than a fold by
+    // entry pays for (`agg_coded.countersPay`). A column the decoder left as codes and a dictionary is expanded first
+    // (its nulls stay where they were).
     var flat_batch: filter_eval.Batch = batch.*;
     var batch_in = batch;
-    if (call.func.extended()) if (call.arg) |arg| if (arg == .col_ref) {
+    if (call.arg) |arg| if (arg == .col_ref) {
         const pos = column_lookup[arg.col_ref.col_idx] orelse return error.BadColumn;
         if (switch (batch.cols[pos]) {
             inline else => |c| c.codesOnly(),

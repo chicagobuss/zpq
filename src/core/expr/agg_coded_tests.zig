@@ -2050,3 +2050,77 @@ test "M3 GROUP BY: single-column expressions take entry_keys, preserve colliding
         try testing.expect(!try ac.groupedCodedWithContext(a, testing.allocator, &calls, &.{key_coal}, &table, 0, &b, &lookup, &sel, null, null, .{}));
     }
 }
+
+test "a dictionary of more than two entries a row folds by row, and either side of that reads as the values do" {
+    const testing = std.testing;
+    try testing.expect(ac.countersPay(600, 300));
+    try testing.expect(!ac.countersPay(601, 300));
+    try testing.expect(ac.countersPay(0, 0));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 300 rows in four groups, NULLs among them, every third row dropped. The argument's dictionary holds 150
+    // entries (600 counters for four groups: by entry), 151 (by row), 600 (one group's limit) and 601.
+    const n = 300;
+    const keys = [_][]const u8{ "a", "b", "c", "d" };
+    var key_codes: [n]u32 = undefined;
+    for (&key_codes, 0..) |*k, i| k.* = @intCast((i * 5 + i / 7) % keys.len);
+    var sel = try Sel.init(a, n);
+    for (0..n) |i| if (i % 3 == 0) sel.set(i, false);
+    const lookup = [_]?usize{ 0, 1 };
+    const key: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const arg: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64 } };
+    const calls = [_]AggCall{
+        .{ .func = .sum, .arg = arg, .result = .i64, .where = null, .alias = "s" },
+        .{ .func = .min, .arg = arg, .result = .i64, .where = null, .alias = "lo" },
+        .{ .func = .max, .arg = arg, .result = .i64, .where = null, .alias = "hi" },
+        .{ .func = .count, .arg = arg, .result = .i64, .where = null, .alias = "n" },
+        .{ .func = .avg, .arg = arg, .result = .avg_f64, .where = null, .alias = "m" },
+    };
+    for ([_]usize{ 150, 151, 600, 601 }) |entries| {
+        const dict = try a.alloc(i64, entries);
+        for (dict, 0..) |*d, i| d.* = @as(i64, @intCast(i * 7919 % 1009)) - 500;
+        const codes = try a.alloc(u32, n);
+        const defs = try a.alloc(u32, n);
+        const vals = try a.alloc(i64, n);
+        for (codes, defs, vals, 0..) |*c, *d, *v, i| {
+            d.* = @intFromBool(i % 11 != 4);
+            c.* = if (d.* == 1) @intCast((i * 131 + i / 13) % entries) else 0;
+            v.* = if (d.* == 1) dict[c.*] else 0;
+        }
+        const coded: Column = .{ .i64 = .{
+            .values = &.{},
+            .codes = codes,
+            .dict = dict,
+            .def_levels = defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } };
+        const plain: Column = .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = 1, .has_nulls = true } };
+        const key_col: Column = .{ .string = .{ .values = &.{}, .codes = &key_codes, .dict = &keys } };
+
+        var tables: [2]agg.GroupTable = undefined;
+        for (&tables, [_]Column{ plain, coded }) |*table, col| {
+            table.* = agg.GroupTable.init(testing.allocator, 1 << 20);
+            errdefer table.deinit();
+            const cols = [_]Column{ key_col, col };
+            var kept = try sel.cloneAlloc(a);
+            const batch: filter_eval.Batch = .{ .cols = &cols, .num_rows = n };
+            const gpa = testing.allocator;
+            try testing.expect(try groupedCoded(a, gpa, &calls, &.{key}, table, 0, &batch, &lookup, &kept, null, null));
+        }
+        defer for (&tables) |*table| table.deinit();
+        try testing.expectEqualDeep(tables[0].accumulators.items, tables[1].accumulators.items);
+
+        for (calls) |call| {
+            var want = Accumulator.init(call);
+            var got = Accumulator.init(call);
+            for ([_]*Accumulator{ &want, &got }, [_]Column{ plain, coded }) |state, col| {
+                const cols = [_]Column{ key_col, col };
+                try agg.updateOne(a, a, state, call, &.{ .cols = &cols, .num_rows = n }, &lookup, &sel);
+            }
+            try testing.expectEqualDeep(want, got);
+        }
+    }
+}

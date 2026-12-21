@@ -303,6 +303,8 @@ pub fn updateOneCoded(
         return foldColumnTerms(arena, persist, state, call, cols, batch, lookup, outer_sel, charge);
     const computed = entrySource(call, batch, lookup, outer_sel.count());
     const col = computed orelse codedArg(call, batch, lookup) orelse return false;
+    // A dictionary of many more entries than the batch has rows: the row fold reads its values (`scalar.zig`).
+    if (computed == null and !countersPay(col.dictLen(), batch.num_rows)) return false;
     // The entries first: a fallback to the rows must leave nothing done.
     const dict = if (computed != null)
         try entryValues(arena, col, call.arg.?, lookup.len) orelse return false
@@ -558,6 +560,14 @@ fn chargedScratch(space: usize, calls: []const AggCall) usize {
 }
 /// Per-call (composite × code) histograms above this fall back to the per-row typed fold.
 pub const MAX_HIST: usize = 1 << 20;
+
+/// Whether a fold that makes and walks `cells` counters for a batch of `rows` rows beats one that reads each row:
+/// at most two cells a row, the bound a large composite space is held to (`MAX_CHARGED_COMPOSITE`). A batch may be
+/// a few thousand rows of a row group whose dictionary holds as many entries, and its counters are zeroed and
+/// walked for every one.
+pub fn countersPay(cells: usize, rows: usize) bool {
+    return cells <= rows *| 2;
+}
 
 /// Distinct values past which a plain string key is left as it is.
 pub const max_coded_plain = 256;
@@ -2360,7 +2370,8 @@ fn foldGroupedValue(
         }
     }
     if (!call.func.extended() and call.arg.? == .col_ref and arg_col.?.codes() != null and
-        space * arg_col.?.dictLen() <= MAX_HIST and !float_sum and !to_pairs)
+        space * arg_col.?.dictLen() <= MAX_HIST and countersPay(space * arg_col.?.dictLen(), comp.len) and
+        !float_sum and !to_pairs)
     {
         // (composite, code) histogram, then fold each entry once per group.
         const col = arg_col.?;

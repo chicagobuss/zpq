@@ -2299,7 +2299,8 @@ test "dense selected floats reject reordered gathers and callback overlap before
 test "dense numeric scratch covers tracked capped coded histograms and INT32 dictionary widening" {
     const a = testing.allocator;
     const ids = 16;
-    const rows = 129;
+    // The fewest rows whose fold by entry still takes a histogram of `MAX_HIST` counters (`agg_coded.countersPay`).
+    const rows = agg_coded.MAX_HIST / 2;
     inline for (.{ i32, i64 }) |T| {
         var setup: std.heap.ArenaAllocator = .init(a);
         defer setup.deinit();
@@ -2316,11 +2317,11 @@ test "dense numeric scratch covers tracked capped coded histograms and INT32 dic
             Fixture.calls[0],
         };
         try testing.expect(numericFits(ids, &calls));
-        var codes: [rows]u32 = undefined;
-        var comp: [rows]u32 = undefined;
+        const codes = try setup.allocator().alloc(u32, rows);
+        const comp = try setup.allocator().alloc(u32, rows);
         var gids: [ids]u32 = undefined;
         var accs: [ids * calls.len]Accumulator = undefined;
-        for (&codes, &comp, 0..) |*code, *cp, r| {
+        for (codes, comp, 0..) |*code, *cp, r| {
             code.* = @intCast((r * 101) % dict.len);
             cp.* = @intCast(r % ids);
         }
@@ -2329,15 +2330,15 @@ test "dense numeric scratch covers tracked capped coded histograms and INT32 dic
             for (calls, accs[i * calls.len ..][0..calls.len]) |call, *acc| acc.* = .init(call);
         }
         const col: Column = if (T == i32)
-            .{ .i32 = .{ .values = &.{}, .dict = dict, .codes = &codes } }
+            .{ .i32 = .{ .values = &.{}, .dict = dict, .codes = codes } }
         else
-            .{ .i64 = .{ .values = &.{}, .dict = dict, .codes = &codes } };
+            .{ .i64 = .{ .values = &.{}, .dict = dict, .codes = codes } };
         const batch: filter_eval.Batch = .{ .num_rows = rows, .cols = &.{col} };
         var sel = try Sel.init(setup.allocator(), rows);
         var scratch: std.heap.ArenaAllocator = .init(a);
         defer scratch.deinit();
         var tracked = testing.FailingAllocator.init(scratch.allocator(), .{});
-        try agg_coded.foldDenseCalls(tracked.allocator(), a, &accs, &gids, &comp, &calls, &batch, &.{0}, &sel);
+        try agg_coded.foldDenseCalls(tracked.allocator(), a, &accs, &gids, comp, &calls, &batch, &.{0}, &sel);
         try testing.expect(tracked.allocated_bytes >= 2 * agg_coded.MAX_HIST * @sizeOf(u64));
         try testing.expect(tracked.allocated_bytes <= numericScratchBytes(ids, &calls));
         for (0..ids) |id| {

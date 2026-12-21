@@ -726,7 +726,7 @@ fn colRefAsGroupKeyColumn(
             },
         } },
         .str => .{ .string = .{
-            .values = try borrowStr(col),
+            .values = try strValues(arena, col),
             .def_levels = nulls.def_levels,
             .max_def = nulls.max_def,
             .rep_levels = switch (col) {
@@ -1190,7 +1190,7 @@ fn colRefAsColumn(
     return withNullsOf(switch (c.expr_type) {
         .i64 => .{ .i64 = .{ .values = try widenColRefToI64(arena, col, c) } },
         .f64 => .{ .f64 = .{ .values = try widenToF64(arena, col) } },
-        .str => .{ .string = .{ .values = try borrowStr(col) } },
+        .str => .{ .string = .{ .values = try strValues(arena, col) } },
         .dec => .{ .i128 = .{ .values = (try unscaledView(arena, col)).values } },
     }, col);
 }
@@ -4248,7 +4248,7 @@ fn evalCoalesceColLit(
             .values = try firstPresent(f64, arena, col, try coalesceF64(arena, col, col_ref), &.{try defaultF64(lit)}),
         } },
         .str => .{ .string = .{
-            .values = try firstPresent([]const u8, arena, col, try coalesceStr(col), &.{try defaultStr(lit)}),
+            .values = try firstPresent([]const u8, arena, col, try strValues(arena, col), &.{try defaultStr(lit)}),
         } },
         .dec => blk: {
             const spec = c_dec.?;
@@ -4328,7 +4328,13 @@ fn evalCoalesceColCol(
             .has_nulls = has_nulls,
         } },
         .str => .{ .string = .{
-            .values = try firstPresent([]const u8, arena, col_a, try coalesceStr(col_a), try coalesceStr(col_b)),
+            .values = try firstPresent(
+                []const u8,
+                arena,
+                col_a,
+                try strValues(arena, col_a),
+                try strValues(arena, col_b),
+            ),
             .def_levels = levels,
             .max_def = 1,
             .has_nulls = has_nulls,
@@ -4379,9 +4385,10 @@ fn presentRows(
     return out;
 }
 
+/// A column's rows, however it holds them: one held by its codes alone has no values to count.
 fn colLen(col: Batch.Column) usize {
     return switch (col) {
-        inline else => |c| c.values.len,
+        inline else => |c| c.rowCount(),
     };
 }
 
@@ -4432,13 +4439,6 @@ fn coalesceF64(arena: std.mem.Allocator, col: Batch.Column, ref: ast.ColRef) Err
             break :blk out;
         },
         .f64 => |c| c.values,
-        else => error.TypeMismatch,
-    };
-}
-
-fn coalesceStr(col: Batch.Column) Error![]const []const u8 {
-    return switch (col) {
-        .string => |c| c.values,
         else => error.TypeMismatch,
     };
 }
@@ -4606,15 +4606,18 @@ pub fn widenToI64(arena: std.mem.Allocator, col: Batch.Column) Error![]i64 {
     };
 }
 
-/// String column borrow — no widening needed (BYTE_ARRAY is the only
-/// physical type that maps to `Type.str`). Returns the input slice
-/// directly; the caller's arena owns the backing storage and outlives
-/// the encode step.
-fn borrowStr(col: Batch.Column) Error![]const []const u8 {
-    return switch (col) {
-        .string => |c| c.values,
+/// A text column's values by row: borrowed where the column holds them (BYTE_ARRAY is the only physical type that
+/// maps to `Type.str`, so nothing widens), and gathered by code where it holds only codes, as the number lanes are
+/// (`widenToI64`, `widenToF64`). A code past the dictionary is a NULL row's and reads as empty.
+fn strValues(arena: std.mem.Allocator, col: Batch.Column) Error![]const []const u8 {
+    const c = switch (col) {
+        .string => |c| c,
         else => return error.TypeMismatch,
     };
+    if (!c.codesOnly()) return c.values;
+    const out = try arena.alloc([]const u8, c.codes.?.len);
+    for (c.codes.?, out) |k, *o| o.* = if (k < c.dict.len) c.dict[k] else "";
+    return out;
 }
 
 pub fn widenToF64(arena: std.mem.Allocator, col: Batch.Column) Error![]f64 {
@@ -4903,6 +4906,36 @@ test "left, right, trim, replace and the pads match DuckDB's answers" {
     try std.testing.expectEqual(@as(usize, 11), charCount("héllo wörld"));
     try std.testing.expectEqual(@as(usize, 2), charCount("a\u{301}"));
     try std.testing.expectEqual(@as(usize, 5), charCount("👨‍👩‍👧"));
+}
+
+test "a text column held by its codes alone reads in an expression as one that holds its values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // The second row is NULL: its code is past the dictionary, as a join's padded row's is.
+    const dict = [_][]const u8{ "hello", "wörld" };
+    const codes = [_]u32{ 1, 2, 0, 1 };
+    const vals = [_][]const u8{ "wörld", "", "hello", "wörld" };
+    const defs = [_]u32{ 1, 0, 1, 1 };
+    const cr: ast.ColRef = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str, .nullable = true };
+    var args = [_]ast.Expr{ .{ .col_ref = cr }, intArg(2), intArg(3) };
+    const ptrs = [_]*ast.Expr{ &args[0], &args[1], &args[2] };
+    const expr: ast.Expr = .{ .call = .{ .func = .substring, .args = &ptrs, .result_type = .str, .depth = 1 } };
+    var got: [2][]const []const u8 = undefined;
+    const whole: Batch.Column = .{
+        .string = .{ .values = &vals, .def_levels = &defs, .max_def = 1, .has_nulls = true },
+    };
+    var by_code = whole;
+    by_code.string.values = &.{};
+    by_code.string.codes = &codes;
+    by_code.string.dict = &dict;
+    for (&got, [_]Batch.Column{ whole, by_code }) |*out, col| {
+        var cols = [_]Batch.Column{col};
+        const batch: Batch = .{ .cols = &cols, .num_rows = 4 };
+        out.* = (try evalGroupKeyExpr(arena.allocator(), &batch, &.{0}, expr)).string.values;
+    }
+    try std.testing.expectEqual(@as(usize, 4), got[1].len);
+    for (got[0], got[1], defs) |held, coded, def| if (def == 1) try std.testing.expectEqualStrings(held, coded);
+    try std.testing.expectEqualStrings("örl", got[1][0]);
 }
 
 test "ascii and chr: the first code point of a text, and the text of a code point" {

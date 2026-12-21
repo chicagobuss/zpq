@@ -2124,3 +2124,48 @@ test "a dictionary of more than two entries a row folds by row, and either side 
         }
     }
 }
+
+test "scalar fold expands a coded string column with more than two entries a row" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 16 rows, 33 dictionary entries (> 2 entries/row so updateOneCoded declines), NULLs and unselected rows included.
+    const n = 16;
+    const entries = 33;
+    try testing.expect(!ac.countersPay(entries, n));
+    var dict: [entries][]const u8 = undefined;
+    for (&dict, 0..) |*d, i| d.* = try std.fmt.allocPrint(a, "v{d:0>2}", .{i});
+    var codes: [n]u32 = undefined;
+    var defs: [n]u32 = undefined;
+    var vals: [n][]const u8 = undefined;
+    for (&codes, &defs, &vals, 0..) |*c, *d, *v, i| {
+        d.* = @intFromBool(i % 5 != 2);
+        c.* = if (d.* == 1) @intCast((i * 7 + 3) % entries) else 0;
+        v.* = if (d.* == 1) dict[c.*] else "";
+    }
+    var sel = try Sel.init(a, n);
+    sel.set(0, false);
+    sel.set(15, false);
+    const lookup = [_]?usize{0};
+    const arg: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .BYTE_ARRAY, .expr_type = .str } };
+    const coded: Column = .{ .string = .{
+        .values = &.{},
+        .codes = &codes,
+        .dict = &dict,
+        .def_levels = &defs,
+        .max_def = 1,
+        .has_nulls = true,
+    } };
+    const plain: Column = .{ .string = .{ .values = &vals, .def_levels = &defs, .max_def = 1, .has_nulls = true } };
+    try testing.expect(coded.string.codesOnly());
+    for ([_]agg.AggFunc{ .min, .max }) |func| {
+        const call: AggCall = .{ .func = func, .arg = arg, .result = .bytes, .where = null, .alias = "m" };
+        var want = Accumulator.init(call);
+        var got = Accumulator.init(call);
+        try agg.updateOne(a, a, &want, call, &.{ .cols = &.{plain}, .num_rows = n }, &lookup, &sel);
+        try agg.updateOne(a, a, &got, call, &.{ .cols = &.{coded}, .num_rows = n }, &lookup, &sel);
+        try testing.expectEqualDeep(want, got);
+    }
+}

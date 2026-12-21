@@ -4816,3 +4816,57 @@ test "rebuild query: one key held by more of a build's values than a batch has r
         " i.i_item_sk");
     try testing.expectEqual(@as(u64, 0), two.by_code);
 }
+
+test "rebuild query: empty build with computed key returns 0 rows on INNER and overflows on LEFT" {
+    const engine_write = @import("../write.zig");
+    const consumer = @import("../../core/consumer.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const pf = try std.fmt.allocPrint(a, "{s}/f.parquet", .{tmp.path});
+    const pd = try std.fmt.allocPrint(a, "{s}/d.parquet", .{tmp.path});
+    const specs = [_]struct { path: []const u8, name: []const u8, vals: [2]i64 }{
+        .{ .path = pf, .name = "id", .vals = .{ 1, 2 } },
+        .{ .path = pd, .name = "i8", .vals = .{ 10, 20 } },
+    };
+    for (specs) |spec| {
+        var vals = spec.vals;
+        const cols = [_]expr_agg.OutputCol{
+            .{ .name = spec.name, .col = .{ .i64 = .{ .values = &vals } }, .parquet_type = .INT64, .nullable = false },
+        };
+        const fd = try engine_write.createFile(spec.path);
+        defer local_fs.close(fd);
+        var sink: engine_write.FdSink = .{ .fd = fd };
+        _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, vals.len, .SNAPPY, .{}, .{});
+    }
+
+    // Verbatim frozen db97b030 CLI output at -j1:
+    //   INNER count: {"n":0}
+    //   INNER rows:  (empty)
+    //   LEFT CTE:    zpq query: integer overflow in +
+    const inner_count = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS n FROM '{s}' f JOIN '{s}' d ON f.id + 9223372036854775807 = d.i8 WHERE d.i8 < 0",
+        .{ pf, pd },
+    );
+    const inner_rows = try std.fmt.allocPrint(
+        a,
+        "SELECT f.id FROM '{s}' f JOIN '{s}' d ON f.id + 9223372036854775807 = d.i8 WHERE d.i8 < 0",
+        .{ pf, pd },
+    );
+    const left_cte = try std.fmt.allocPrint(
+        a,
+        "WITH d AS (SELECT i8 FROM '{s}' WHERE i8 < 0) SELECT count(*) AS n FROM '{s}' f LEFT JOIN d ON f.id + 9223372036854775807 = d.i8",
+        .{ pd, pf },
+    );
+    _ = try expectText(
+        \\{"n":0}
+        \\
+    , inner_count);
+    _ = try expectText("", inner_rows);
+    try expectRaised(error.IntegerOverflowAdd, left_cte);
+}

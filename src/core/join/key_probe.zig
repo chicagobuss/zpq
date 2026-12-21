@@ -404,9 +404,9 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             narrow_first: bool,
         ) Error!void {
             const j = op.index.lookup;
-            // A build that holds no key keeps no row, whatever its key: a stored key is not read. A computed one is
-            // still evaluated, for the error a kept row's may raise.
-            if (j.n == 0 and !keep and op.reader.step == .column) {
+            // A build that holds no key keeps no row in an inner join, stored or computed key (matching the CLI).
+            // An outer join (`keep`) still evaluates a computed key, for the error a kept row's may raise.
+            if (j.n == 0 and !keep) {
                 op.stats.kept += sel.count();
                 sel.clearAll();
                 return;
@@ -811,4 +811,22 @@ test "key probe: at any ledger the unfiltered join fits, the filter yields inste
     if (runAt(i32, i64, testing.allocator, p, &build, &probes, 8, 64)) |_| {
         return error.TestUnexpectedResult;
     } else |err| try testing.expectEqual(error.JoinBuildExceedsBudget, err);
+}
+
+test "key probe: probeAligned skips an empty build on inner joins and still checks overflow on outer joins" {
+    const empty: Batch = .{ .cols = &.{nullable(&.{0}, &.{0})}, .num_rows = 1 };
+    const bad: Batch = .{ .cols = &.{nullable(&.{ 4, max32 }, &.{ 1, 1 })}, .num_rows = 2 };
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var op: KeyProbe(i32, i32) = undefined;
+    try op.init(testing.allocator, &ledger, planOf(false, .{ .add = 1 }), .{ .producer = dim, .rows = .{ .batch = &empty } }, 1);
+    defer op.deinit();
+    const src: bound_key.Source = .{ .producer = fact, .rows = .{ .batch = &bad } };
+    var sel = try selection.SelectionVector.init(testing.allocator, 2);
+    defer sel.deinit();
+    try op.probeAligned(src, 0, &sel, false, null, false);
+    try testing.expectEqual(@as(usize, 0), sel.count());
+    try testing.expectEqual(@as(u64, 2), op.stats.kept);
+    var outer_sel = try selection.SelectionVector.init(testing.allocator, 2);
+    defer outer_sel.deinit();
+    try testing.expectError(error.IntegerOverflowAdd, op.probeAligned(src, 0, &outer_sel, true, null, false));
 }

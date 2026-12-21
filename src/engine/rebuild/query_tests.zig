@@ -4673,3 +4673,40 @@ test "rebuild query: a join key read by code meets a build of repeated keys and 
         "e.p GROUP BY s.s_store_id, e.h");
     _ = both;
 }
+
+test "rebuild query: a window with few rows left puts its groups before those the next window brings" {
+    // `orders` is one row group of two windows. Its WHERE leaves the first window its last twenty-four rows, which
+    // fold alone, and the second every row. Nations first met late among the twenty-four still come before the
+    // nations the second window's first rows bring: a row keeps its own place in the row group, whichever way its
+    // window folds. The frozen CLI's rows, in the order it first meets each group.
+    const order = try expectText(
+        \\{"c_nationkey":8,"n":21}
+        \\{"c_nationkey":15,"n":20}
+        \\{"c_nationkey":19,"n":22}
+        \\{"c_nationkey":1,"n":22}
+        \\{"c_nationkey":12,"n":21}
+        \\{"c_nationkey":5,"n":20}
+        \\{"c_nationkey":23,"n":18}
+        \\{"c_nationkey":16,"n":18}
+        \\{"c_nationkey":9,"n":18}
+        \\{"c_nationkey":2,"n":18}
+        \\{"c_nationkey":20,"n":18}
+        \\{"c_nationkey":13,"n":18}
+        \\{"c_nationkey":6,"n":18}
+        \\{"c_nationkey":24,"n":18}
+        \\{"c_nationkey":17,"n":18}
+        \\{"c_nationkey":10,"n":18}
+        \\{"c_nationkey":3,"n":18}
+        \\{"c_nationkey":21,"n":18}
+        \\{"c_nationkey":14,"n":18}
+        \\{"c_nationkey":7,"n":18}
+        \\{"c_nationkey":0,"n":18}
+        \\{"c_nationkey":18,"n":18}
+        \\{"c_nationkey":11,"n":18}
+        \\{"c_nationkey":4,"n":18}
+        \\{"c_nationkey":22,"n":18}
+        \\
+    , "SELECT c.c_nationkey, count(*) AS n FROM 'orders.parquet' o JOIN 'customer.parquet' c ON " ++
+        "o.o_custkey = c.c_custkey WHERE o.o_orderkey > 1000 GROUP BY c.c_nationkey");
+    try testing.expectEqual(@as(u64, 2), order.windows);
+}

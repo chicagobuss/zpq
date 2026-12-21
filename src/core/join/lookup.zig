@@ -562,28 +562,52 @@ pub const Join = struct {
         keep: bool,
         out: ?[]u32,
     ) u64 {
-        const mode: ProbeMode = if (j.n == 0 or b.col.codesOnly())
-            (if (j.n == 0 or b.by_code.len != 0) .by_code else .coded)
+        if (j.n == 0) {
+            if (out) |rows| {
+                var it = sel.iterator();
+                while (it.next()) |r| rows[r] = EMPTY;
+            }
+            if (!keep) sel.clearAll();
+            return 0;
+        }
+        const mode: ProbeMode = if (b.col.codesOnly())
+            (if (b.by_code.len != 0) .by_code else .coded)
         else if (j.keys == .dense) .dense else .hash;
         var matched: u64 = 0;
         switch (mode) {
             inline else => |m| {
                 const c = b.col;
-                for (sel.mask, 0..) |*word, wi| {
-                    var bits = word.*;
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const r = wi * 64 + @ctz(bits);
-                        const present = if (c.def_levels) |dl| dl[r] >= c.max_def else true;
-                        const hit: ?u32 = if (!present or j.n == 0) null else switch (m) {
-                            .by_code => if (b.by_code[c.codes.?[r]] == EMPTY) null else b.by_code[c.codes.?[r]],
-                            .coded => if (j.slot(c.dict[c.codes.?[r]])) |s| j.rowOfSlot(s) else null,
-                            .dense => if (j.keys.dense.slot(c.values[r])) |s| j.rowOfSlot(s) else null,
-                            .hash => if (j.keys.hash.slot(c.values[r])) |s| j.rowOfSlot(s) else null,
+                const at = struct {
+                    inline fn row(jn: *const Join, col: @TypeOf(c), map: []const u32, r: usize) u32 {
+                        if (col.def_levels) |dl| if (dl[r] < col.max_def) return EMPTY;
+                        return switch (m) {
+                            .by_code => map[col.codes.?[r]],
+                            .coded => if (jn.slot(col.dict[col.codes.?[r]])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .dense => if (jn.keys.dense.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .hash => if (jn.keys.hash.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
                         };
-                        if (out) |rows| rows[r] = hit orelse EMPTY;
-                        matched += @intFromBool(hit != null);
-                        if (hit == null and !keep) word.* &= ~(bits & (~bits +% 1));
                     }
+                };
+                for (sel.mask, 0..) |*word, wi| {
+                    var missed: u64 = 0;
+                    if (word.* == std.math.maxInt(u64)) {
+                        // Every row of the word is kept: sixty-four lookups with no bit to find between them.
+                        for (0..64) |bit| {
+                            const hit = at.row(j, c, b.by_code, wi * 64 + bit);
+                            if (out) |rows| rows[wi * 64 + bit] = hit;
+                            missed |= @as(u64, @intFromBool(hit == EMPTY)) << @intCast(bit);
+                        }
+                    } else {
+                        var bits = word.*;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const r = wi * 64 + @ctz(bits);
+                            const hit = at.row(j, c, b.by_code, r);
+                            if (out) |rows| rows[r] = hit;
+                            missed |= @as(u64, @intFromBool(hit == EMPTY)) << @intCast(r & 63);
+                        }
+                    }
+                    matched += @popCount(word.* & ~missed);
+                    if (!keep) word.* &= ~missed;
                 }
             },
         }

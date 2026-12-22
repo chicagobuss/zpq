@@ -1,4 +1,5 @@
 const std = @import("std");
+const expr_ast = @import("../ast.zig");
 const filter_selection = @import("../../filter/selection.zig");
 const core_memory = @import("../../memory.zig");
 const core_bytes = @import("../../bytes.zig");
@@ -944,6 +945,27 @@ pub const GroupTable = struct {
         const cells = std.ArrayList(Accumulator).growCapacity(groups * calls);
         return @sizeOf(KeyArena) +| data +| 2 *| (blocks *| @sizeOf(KeyArena.Block) +| chunks *| @sizeOf([*]u8)) +|
             slots *| @sizeOf(FixedSlot) +| rows *| (@sizeOf(u32) + @sizeOf(u64)) +| cells *| @sizeOf(Accumulator);
+    }
+
+    /// Whole group-table quote (fixed-width or variable-key) for `groups` groups and `calls` accumulators.
+    pub fn tableBytes(keys: []const expr_ast.Expr, calls: usize, groups: usize) usize {
+        if (groups == 0) return 0;
+        const stride = keys_mod.fixedGroupStride(keys) orelse 0;
+        if (stride == 0) {
+            var key_len: usize = 0;
+            for (keys) |k| key_len +|= switch (k.typeOf()) {
+                .str, .dec => 16,
+                .i64, .f64 => 8,
+            };
+            return variableTableBytes(groups, @max(1, key_len), calls);
+        }
+        const need_slots = groups *| 4 / 3 +| 1;
+        const slots = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), need_slots)) catch return std.math.maxInt(usize);
+        const rows = std.ArrayList(u64).growCapacity(groups);
+        const cells = std.ArrayList(Accumulator).growCapacity(groups *| calls);
+        return slots *| @sizeOf(FixedSlot) +|
+            rows *| (stride + @sizeOf(u64)) +|
+            cells *| @sizeOf(Accumulator);
     }
 
     pub fn admit(self: *GroupTable, entry_size: usize) !void {

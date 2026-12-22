@@ -622,6 +622,24 @@ test "compact DECIMAL strides, shared_sum, 17-call fallback, overflow, and cance
     s.configure(&d_calls_gap);
     try std.testing.expect(!s.fields[0].shared_sum);
 
+    // shared-ignores-filter: a FILTERed DECIMAL SUM must never share an unfiltered AVG (either order).
+    const filter_ast = @import("../../filter/ast.zig");
+    const pos_x: filter_ast.Filter = .{ .int64 = .{ .col_idx = 0, .op = .Gt, .value = 0 } };
+    const d_filter_sa = [_]AggCall{
+        .{ .func = .sum, .arg = i32_dec, .where = pos_x, .alias = "sf", .result = .dec },
+        .{ .func = .avg, .arg = i32_dec, .where = null, .alias = "a", .result = .avg_dec },
+    };
+    s.configure(&d_filter_sa);
+    try std.testing.expect(!s.fields[0].shared_sum);
+    try std.testing.expectEqual(@as(usize, 48), s.stride * 8);
+    const d_filter_as = [_]AggCall{
+        .{ .func = .avg, .arg = i32_dec, .where = null, .alias = "a", .result = .avg_dec },
+        .{ .func = .sum, .arg = i32_dec, .where = pos_x, .alias = "sf", .result = .dec },
+    };
+    s.configure(&d_filter_as);
+    try std.testing.expect(!s.fields[1].shared_sum);
+    try std.testing.expectEqual(@as(usize, 48), s.stride * 8);
+
     // Functional foldRows + read + write across all 6 DECIMAL kinds, NULL group, extreme i64, cancellation, and overflow.
     const gpa = std.testing.allocator;
     const i64_dec: expr_ast.Expr = .{ .col_ref = .{ .col_idx = 4, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
@@ -636,15 +654,16 @@ test "compact DECIMAL strides, shared_sum, 17-call fallback, overflow, and cance
     var st: State = .{};
     st.configure(&fold_calls);
     defer st.words.deinit(gpa);
-    try st.reserve(gpa, 3);
+    try st.reserve(gpa, 4);
     st.append(); // group 0: stays NULL
     st.append(); // group 1: cancellation + extreme i64
     st.append(); // group 2: DecimalOverflow past 38 digits
+    st.append(); // group 3: negative wide-decimal sum/avg crossing -2^127
 
     const nine37: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
-    const wide_vals = [_]i128{ nine37, nine37, -nine37, nine37, nine37 };
-    const narrow_vals = [_]i64{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.minInt(i64), -1, 1 };
-    const ids = [_]u32{ 1, 1, 1, 2, 2 };
+    const wide_vals = [_]i128{ nine37, nine37, -nine37, nine37, nine37, -nine37, -nine37, nine37 };
+    const narrow_vals = [_]i64{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.minInt(i64), -1, 1, -10, -20, 3 };
+    const ids = [_]u32{ 1, 1, 1, 2, 2, 3, 3, 3 };
     var sel = try filter_selection.SelectionVector.init(gpa, wide_vals.len);
     defer sel.deinit();
     const col_n: filter_eval.Batch.Column = .{ .i64 = .{ .values = &narrow_vals } };
@@ -676,6 +695,10 @@ test "compact DECIMAL strides, shared_sum, 17-call fallback, overflow, and cance
     // Group 2: +9e37 + 9e37 overflows DECIMAL(38,2) via DecSum.result().
     try std.testing.expectError(error.DecimalOverflow, st.read(2, 2).sum_d.result());
     try std.testing.expectEqual(@as(?i128, nine37), try st.read(2, 3).avg_d.meanAt(0));
+
+    // Group 3: -9e37 - 9e37 + 9e37 crosses -2^127 and keeps exact negative sum_d192/avg_d192.
+    try std.testing.expectEqual(@as(?i128, -nine37), try st.read(3, 2).sum_d.result());
+    try std.testing.expectEqual(@as(?i128, -30_000_000_000_000_000_000_000_000_000_000_000_000), try st.read(3, 3).avg_d.meanAt(0));
 
     // write -> read roundtrip preserves wide 192-bit sum and clears flags on NULL.
     var wide_acc: @import("accumulator.zig").Accumulator = .{ .sum_d = .{} };

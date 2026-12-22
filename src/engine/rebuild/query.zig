@@ -67,9 +67,8 @@ pub const Stats = struct {
     /// One open and one footer per file identity, however many paths and bindings name it.
     file_opens: usize = 0,
     footer_reads: usize = 0,
-    /// SQL parses, and passes that only counted the fact's filtered rows (always 0 under ledger v2022; kept for runner.zig).
+    /// SQL parses.
     parses: usize = 0,
-    count_passes: usize = 0,
     /// Settled worker count in `joinFold`.
     workers: usize = 0,
     /// Row groups a pass did not read because their statistics rule out its arm's filter. A relation that is
@@ -1736,7 +1735,7 @@ const Run = struct {
         const block_table_bytes: usize = if (use_merge) blk: {
             const block_rows: usize = @intCast((job_rows + blocks - 1) / blocks);
             const cap_groups = if (group_values) |v| @min(block_rows, v + 1) else block_rows;
-            break :blk blockTableBytes(q.keys.?, q.calls.len, cap_groups);
+            break :blk agg.GroupTable.tableBytes(q.keys.?, q.calls.len, cap_groups);
         } else 0;
         const worker_extra = group_of_bytes +| block_table_bytes;
         const parts_fixed: usize = if (use_merge and want > 1)
@@ -1747,29 +1746,34 @@ const Run = struct {
         defer r.ledger.release(reserved);
         var sizing: usize = 0;
         defer r.ledger.release(sizing);
-        const parts_fit = if (parts_fixed == 0) true else if (r.ledger.drawExact(parts_fixed)) |got| blk: {
-            sizing += got;
-            break :blk true;
-        } else false;
         var n: usize = 0;
-        while (n < want) {
-            const read_got = r.ledger.drawExact(largest) orelse break;
-            if (n == 0) {
-                reserved += read_got;
-                n = 1;
-                if (!parts_fit) break;
-                if (worker_extra != 0) {
-                    sizing += r.ledger.drawExact(worker_extra) orelse break;
+        // Draw worker 0's read window first so `-jN` never refuses at a limit where `-j1` answers by construction.
+        // Only when going past one worker do we draw `parts_fixed` (plus the merged answer table) and worker 0's
+        // `worker_extra`, then admit workers 1..want-1 with `largest + worker_extra` each.
+        if (r.ledger.drawExact(largest)) |read0| {
+            reserved += read0;
+            n = 1;
+            const more_fit = want > 1 and blk: {
+                if (parts_fixed != 0) {
+                    const got = r.ledger.drawExact(parts_fixed) orelse break :blk false;
+                    sizing += got;
                 }
-                continue;
-            }
-            const extra_got = if (worker_extra == 0) 0 else r.ledger.drawExact(worker_extra) orelse {
-                r.ledger.release(read_got);
-                break;
+                if (worker_extra != 0) {
+                    const got = r.ledger.drawExact(worker_extra) orelse break :blk false;
+                    sizing += got;
+                }
+                break :blk true;
             };
-            reserved += read_got;
-            sizing += extra_got;
-            n += 1;
+            if (more_fit) while (n < want) {
+                const read_got = r.ledger.drawExact(largest) orelse break;
+                const extra_got = if (worker_extra == 0) 0 else r.ledger.drawExact(worker_extra) orelse {
+                    r.ledger.release(read_got);
+                    break;
+                };
+                reserved += read_got;
+                sizing += extra_got;
+                n += 1;
+            };
         }
         r.ledger.release(sizing);
         sizing = 0;
@@ -2361,26 +2365,6 @@ fn factIntRange(rel: *const Rel, pos: usize, workers: usize) ?IntRange {
     };
     if (!domain.globalFits(workers)) return null;
     return .{ .lo = lo, .values = @intCast(span) };
-}
-
-fn blockTableBytes(keys: []const ast.Expr, calls: usize, groups: usize) usize {
-    if (groups == 0) return 0;
-    const stride = agg.fixedGroupStride(keys) orelse 0;
-    if (stride == 0) {
-        var key_len: usize = 0;
-        for (keys) |k| key_len +|= switch (k.typeOf()) {
-            .str, .dec => 16,
-            .i64, .f64 => 8,
-        };
-        return agg.GroupTable.variableTableBytes(groups, @max(1, key_len), calls);
-    }
-    const need_slots = groups *| 4 / 3 +| 1;
-    const slots = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), need_slots)) catch return std.math.maxInt(usize);
-    const rows = std.ArrayList(u64).growCapacity(groups);
-    const cells = std.ArrayList(agg.Accumulator).growCapacity(groups *| calls);
-    return slots *| @sizeOf(agg.GroupTable.FixedSlot) +|
-        rows *| (stride + @sizeOf(u64)) +|
-        cells *| @sizeOf(agg.Accumulator);
 }
 
 fn groupCode(a: std.mem.Allocator, q: *const BoundQuery, rels: []const Rel, stream: usize, workers: usize, leaves: usize) !?GroupCode {

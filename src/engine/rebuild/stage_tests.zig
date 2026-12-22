@@ -660,7 +660,7 @@ test "rebuild query: stage CTEs end-to-end reuse, filtered LEFT probe, empty sta
             "order by a.k nulls last",
     );
     // Filtered stage stream order (`footerRows` reports exact `stage_sel.count()`, zero count passes).
-    const order_stats = try expectQueryText(
+    _ = try expectQueryText(
         \\{"idx":4,"bucket":30}
         \\{"idx":4,"bucket":20}
         \\{"idx":5,"bucket":30}
@@ -671,7 +671,6 @@ test "rebuild query: stage CTEs end-to-end reuse, filtered LEFT probe, empty sta
             "select big.idx, sm.bucket from big join sm on big.k = sm.k - 3 where big.idx >= 4 and sm.bucket is not null",
         2,
     );
-    try testing.expectEqual(@as(usize, 0), order_stats.count_passes);
 }
 
 test "rebuild query: stage multi-chunk streamed probe (>65,536 rows) uses chunk-local indices" {
@@ -753,7 +752,7 @@ test "rebuild query: stage multi-chunk streamed probe (>65,536 rows) uses chunk-
         .{ big_path, dim_path },
     );
     defer testing.allocator.free(f_sql);
-    const f_stats = try expectQueryText(
+    _ = try expectQueryText(
         \\{"id":69997,"v":209991,"w":107}
         \\{"id":69998,"v":209994,"w":108}
         \\{"id":69999,"v":209997,"w":109}
@@ -762,7 +761,6 @@ test "rebuild query: stage multi-chunk streamed probe (>65,536 rows) uses chunk-
         f_sql,
         2,
     );
-    try testing.expectEqual(@as(usize, 0), f_stats.count_passes);
 }
 
 fn expectPlanDeclined(want: bind.Decline, sql: []const u8) !void {
@@ -888,8 +886,7 @@ test "rebuild query: stage footerRows uses kept count for join probe order" {
         \\
     ;
     try expectQueryAllThreads(want, sql);
-    const stats = try expectQueryText(want, sql, 2);
-    try testing.expectEqual(@as(usize, 0), stats.count_passes);
+    _ = try expectQueryText(want, sql, 2);
 }
 
 test "rebuild query: plain grouped stage uses TypedAnswer across all types, NULLs, avg, and empty stages" {

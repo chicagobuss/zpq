@@ -541,8 +541,6 @@ test "rebuild query: the seven shapes and the order cases print what the frozen 
         // One open and one footer per file, however many arms and passes read it.
         try testing.expectEqual(std.mem.count(u8, shape.sql, ".parquet'"), stats.file_opens);
         try testing.expectEqual(stats.file_opens, stats.footer_reads);
-        // Footer rows settle join order without a counting pass (ledger v2022).
-        try testing.expectEqual(@as(usize, 0), stats.count_passes);
     };
 }
 
@@ -592,7 +590,6 @@ test "rebuild query: between two tables the larger is streamed, and its rows' or
         \\{"d_moy":2,"n":4}
         \\
     , filtered);
-    try testing.expectEqual(@as(usize, 0), stats.count_passes);
     try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
     // With a second join the rule is the same: `date_dim` is streamed though `store` is written first, and `item`
     // is probed from `store`, the build it joins. The frozen CLI's row.
@@ -917,7 +914,6 @@ test "rebuild query: a row group whose statistics rule out its arm's filter is n
     stats = try expectText("", "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' " ++
         "WHERE ss_quantity > 100) SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd " ++
         "ON s.d = dd.d_date_sk GROUP BY dd.d_moy");
-    try testing.expectEqual(@as(usize, 0), stats.count_passes);
     try testing.expectEqual(@as(usize, 3), stats.row_groups_pruned);
 }
 
@@ -5564,17 +5560,19 @@ test "rebuild query: compact DECIMAL sums, avgs, extremes, overflow, and cancell
     const a = arena.allocator();
 
     const nine37: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
-    const f_k = [_]i64{ 1, 1, 2, 3, 1, 2, 2, 3 };
-    const f_d32 = [_]i32{ 0, 0, 100, 10, 0, -50, 25, 20 };
-    const f_d64 = [_]i64{ 0, 0, 10_000_000_000_000, 5, 0, -5_000_000_000_000, 2_500_000_000_000, 6 };
-    const f_dw = [_]i128{ 0, 0, nine37, nine37, 0, nine37, -nine37, nine37 };
-    const f_defs = [_]u32{ 0, 0, 1, 1, 0, 1, 1, 1 };
-    const d_k = [_]i64{ 1, 2, 3 };
+    const f_k = [_]i64{ 1, 1, 2, 3, 1, 2, 2, 3, 4, 4, 4 };
+    const f_x = [_]i64{ 0, 0, 1, 1, 0, -1, 1, 1, -1, 1, -1 };
+    const f_d32 = [_]i32{ 0, 0, 100, 10, 0, -50, 25, 20, -100, 50, -25 };
+    const f_d64 = [_]i64{ 0, 0, 10_000_000_000_000, 5, 0, -5_000_000_000_000, 2_500_000_000_000, 6, -900, 300, -300 };
+    const f_dw = [_]i128{ 0, 0, nine37, nine37, 0, nine37, -nine37, nine37, -nine37, -nine37, nine37 };
+    const f_defs = [_]u32{ 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1 };
+    const d_k = [_]i64{ 1, 2, 3, 4 };
 
     const p_f = try std.fmt.allocPrint(a, "{s}/dec_f.parquet", .{tmp.path});
     const p_d = try std.fmt.allocPrint(a, "{s}/dec_d.parquet", .{tmp.path});
     try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
         .{ .name = "k", .col = .{ .i64 = .{ .values = &f_k } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "x", .col = .{ .i64 = .{ .values = &f_x } }, .parquet_type = .INT64, .nullable = false },
         .{ .name = "d32", .col = .{ .i32 = .{ .values = &f_d32, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT32, .nullable = true, .dec = .{ .precision = 7, .scale = 2 } },
         .{ .name = "d64", .col = .{ .i64 = .{ .values = &f_d64, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .INT64, .nullable = true, .dec = .{ .precision = 15, .scale = 2 } },
         .{ .name = "dw", .col = .{ .i128 = .{ .values = &f_dw, .def_levels = &f_defs, .max_def = 1, .has_nulls = true } }, .parquet_type = .FIXED_LEN_BYTE_ARRAY, .nullable = true, .dec = .{ .precision = 38, .scale = 2 } },
@@ -5583,16 +5581,30 @@ test "rebuild query: compact DECIMAL sums, avgs, extremes, overflow, and cancell
         .{ .name = "k", .col = .{ .i64 = .{ .values = &d_k } }, .parquet_type = .INT64, .nullable = false },
     }, d_k.len, d_k.len);
 
-    // Group 1 stays all NULL; group 2 verifies INT32/INT64/FLBA shared sum+avg and +9e37 + 9e37 - 9e37 cancellation.
+    // Group 1 stays all NULL; group 2 verifies INT32/INT64/FLBA shared sum+avg and +9e37 + 9e37 - 9e37 cancellation;
+    // group 4 verifies negative totals including wide FLBA -9e37 - 9e37 + 9e37 crossing -2^127.
     const q_ok = try std.fmt.allocPrint(a, "SELECT f.k, sum(f.d32) AS s32, avg(f.d32) AS a32, sum(f.d64) AS s64, avg(f.d64) AS a64, " ++
         "sum(f.dw) AS sw, avg(f.dw) AS aw, min(f.dw) AS mnw, max(f.dw) AS mxw " ++
-        "FROM '{s}' f JOIN '{s}' d ON f.k = d.k WHERE f.k < 3 GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
+        "FROM '{s}' f JOIN '{s}' d ON f.k = d.k WHERE f.k != 3 GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
     const want =
         \\{"k":1,"s32":null,"a32":null,"s64":null,"a64":null,"sw":null,"aw":null,"mnw":null,"mxw":null}
         \\{"k":2,"s32":0.75,"a32":0.250000,"s64":75000000000.00,"a64":25000000000.000000,"sw":900000000000000000000000000000000000.00,"aw":300000000000000000000000000000000000.00,"mnw":-900000000000000000000000000000000000.00,"mxw":900000000000000000000000000000000000.00}
+        \\{"k":4,"s32":-0.75,"a32":-0.250000,"s64":-9.00,"a64":-3.000000,"sw":-900000000000000000000000000000000000.00,"aw":-300000000000000000000000000000000000.00,"mnw":-900000000000000000000000000000000000.00,"mxw":900000000000000000000000000000000000.00}
         \\
     ;
     _ = try expectText(want, q_ok);
+
+    // FILTERed DECIMAL SUM beside unfiltered AVG (both orders) must not share state.
+    const q_filt = try std.fmt.allocPrint(a, "SELECT f.k, sum(f.d32) FILTER (WHERE f.x > 0) AS sp32, avg(f.d32) AS a32, " ++
+        "avg(f.d64) AS a64, sum(f.d64) FILTER (WHERE f.x > 0) AS sp64 " ++
+        "FROM '{s}' f JOIN '{s}' d ON f.k = d.k WHERE f.k != 3 GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
+    const want_filt =
+        \\{"k":1,"sp32":null,"a32":null,"a64":null,"sp64":null}
+        \\{"k":2,"sp32":1.25,"a32":0.250000,"a64":25000000000.000000,"sp64":125000000000.00}
+        \\{"k":4,"sp32":0.50,"a32":-0.250000,"a64":-3.000000,"sp64":3.00}
+        \\
+    ;
+    _ = try expectText(want_filt, q_filt);
 
     // Group 3 (+9e37 + 9e37) must raise DecimalOverflow on every worker count.
     const q_ovf = try std.fmt.allocPrint(a, "SELECT f.k, sum(f.dw) AS sw FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k", .{ p_f, p_d });
@@ -5817,6 +5829,56 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     try testing.expectEqualStrings(ref_d, tight_d);
 }
 
+test "rebuild query: multi-worker ordered join answers whenever -j1 fits (draw order)" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 2 row groups x 64,000 rows with incompressible f64 values (~650-800 KiB/RG) and 30,000-key range
+    // (parts_fixed ~5,525 KiB). At 5,900 KiB, `parts_fixed < limit < largest + parts_fixed` and `-j1` (~3 MiB) fits:
+    // drawing worker 0's read window first guarantees -j8 settles to 1 worker and answers instead of refusing.
+    const n = 128_000;
+    const ks = try a.alloc(i64, n);
+    const ds = try a.alloc(f64, n);
+    var seed: u64 = 0x9e3779b97f4a7c15;
+    for (0..n) |i| {
+        ks[i] = @intCast(i % 30_000);
+        seed +%= 0x9e3779b97f4a7c15;
+        var z = seed;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        z = z ^ (z >> 31);
+        ds[i] = @as(f64, @floatFromInt(z >> 11)) / @as(f64, 1 << 52) - 1.0;
+    }
+    const dk = [_]i64{ 0, 1, 2, 3 };
+    const p_f = try std.fmt.allocPrint(a, "{s}/order_f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/order_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+    }, n, 64_000);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &dk } }, .parquet_type = .INT64, .nullable = false },
+    }, dk.len, dk.len);
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT f.k, sum(f.d) AS sd, stddev_samp(f.d) AS sds FROM '{s}' f JOIN '{s}' d ON f.k = d.k WHERE f.k < 4 GROUP BY f.k ORDER BY f.k",
+        .{ p_f, p_d },
+    );
+    var why: ?Decline = null;
+    const ref1 = try planTextWith(sql, 5900 * 1024, null, &why, .{ .threads = 1 });
+    defer testing.allocator.free(ref1);
+    var st8: Stats = .{};
+    const got8 = try planTextWith(sql, 5900 * 1024, &st8, &why, .{ .threads = 8 });
+    defer testing.allocator.free(got8);
+    try testing.expectEqual(@as(usize, 1), st8.workers);
+    try testing.expectEqualStrings(ref1, got8);
+}
+
 test "rebuild query: footer rule streams filtered fact on order-showing joins" {
     // store_sales has 5,000 footer rows > date_dim's 1,098, while ss_quantity > 99 keeps only 50 rows.
     // Under ledger v2022, store_sales is streamed with zero count passes; expectations come verbatim from the
@@ -5857,11 +5919,9 @@ test "rebuild query: footer rule streams filtered fact on order-showing joins" {
         const t1 = try planTextWith(sql_stragg, 64 << 20, &st1, &why, fanout);
         defer testing.allocator.free(t1);
         try testing.expectEqualStrings(want_stragg, t1);
-        try testing.expectEqual(@as(usize, 0), st1.count_passes);
         var st2: Stats = .{};
         const t2 = try planTextWith(sql_unord, 64 << 20, &st2, &why, fanout);
         defer testing.allocator.free(t2);
         try testing.expectEqualStrings(want_unord, t2);
-        try testing.expectEqual(@as(usize, 0), st2.count_passes);
     }
 }

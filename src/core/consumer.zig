@@ -134,6 +134,7 @@ pub const AggRowGroup = types.AggRowGroup;
 pub const selectedWindow = types.selectedWindow;
 
 const target_module = @import("consumer/target.zig");
+pub const Numbered = target_module.Numbered;
 pub const PackedCount = target_module.PackedCount;
 pub const IntegerCountSink = target_module.IntegerCountSink;
 pub const SelectedRecords = target_module.SelectedRecords;

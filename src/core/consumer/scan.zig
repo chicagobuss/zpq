@@ -1582,20 +1582,29 @@ fn foldWholeGrouped(c: WholeGrouped) !bool {
         profile.record(prof, .aggregate, t_eval_end, t_agg_end, profile.args(.{ selected, calls.len }));
         return true;
     }
-    const dense = if (g.dense) |d| decode_options.encoded and
-        try d.foldKeysWithFallback(
-            ra,
-            gpa,
-            g.keys,
-            in.file_index,
-            in.rg_index,
-            g.pos_base,
-            &batch,
-            lookup,
-            sel,
-            g.table,
-        ) else false;
-    if (dense) ws.timings.paths.mark(.dense_fold);
+    const dense = if (g.dense) |d| switch (d) {
+        .tiles => |t| taken: {
+            try t.take(ra, g.keys, in.file_index, in.rg_index, g.pos_base, &batch, lookup, sel);
+            ws.timings.paths.mark(.numbered_tiles);
+            break :taken true;
+        },
+        .lanes => |l| folded: {
+            const all = decode_options.encoded and try l.foldKeysWithFallback(
+                ra,
+                gpa,
+                g.keys,
+                in.file_index,
+                in.rg_index,
+                g.pos_base,
+                &batch,
+                lookup,
+                sel,
+                g.table,
+            );
+            if (all) ws.timings.paths.mark(.dense_fold);
+            break :folded all;
+        },
+    } else false;
     if (dense or (decode_options.encoded and
         try agg_coded.groupedCodedWithContext(ra, gpa, g.calls, g.keys, g.table, g.pos_base, &batch, lookup, sel, ws.budget, ws.region, ws.fold_context)))
     {
@@ -2612,8 +2621,13 @@ fn scanRGSlicedExact(
                     );
                     continue;
                 }
-                if (!discovering and decode_options.encoded) if (g.dense) |d| {
-                    if (try d.foldKeysWithFallback(
+                if (g.dense) |d| switch (d) {
+                    .tiles => |t| {
+                        try t.take(sa, g.keys, in.file_index, in.rg_index, g.pos_base + done, window.batch, lookup, &sel);
+                        ws.timings.paths.mark(.numbered_tiles);
+                        continue;
+                    },
+                    .lanes => |l| if (!discovering and decode_options.encoded and try l.foldKeysWithFallback(
                         sa,
                         gpa,
                         g.keys,
@@ -2627,7 +2641,7 @@ fn scanRGSlicedExact(
                     )) {
                         ws.timings.paths.mark(.dense_fold);
                         continue;
-                    }
+                    },
                 };
                 const try_coded = !discovering and decode_options.encoded and (rewrite_ci != null or
                     (ws.decode_batch_rows != 0 and cacheExpressionsSafe(target)));

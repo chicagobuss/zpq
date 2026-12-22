@@ -6,6 +6,7 @@ const expr_ast = @import("../expr/ast.zig");
 const plan_facts = @import("../expr/plan_facts.zig");
 const expr_agg = @import("../expr/agg.zig");
 const agg_dense = @import("../expr/agg_dense.zig");
+const Tiles = @import("../group/tiles.zig").Tiles;
 const partagg = @import("../partagg.zig");
 const filter_eval = @import("../filter/eval.zig");
 const filter_selection = @import("../filter/selection.zig");
@@ -227,6 +228,14 @@ fn strictlyAscending(rows: []const u32) bool {
     return true;
 }
 
+/// Where rows go whose keys have numbers from a retained domain. Either wants the keys as codes.
+pub const Numbered = union(enum) {
+    /// A row group whose dictionaries are not those the domain translated folds into the target's table.
+    lanes: *agg_dense.Lanes,
+    /// A plan's (`group/plan.zig`): such a row group ends the attempt, so nothing ever reaches the target's table.
+    tiles: *Tiles,
+};
+
 /// What `scanRGForAgg` folds a row group's surviving rows into. The caller owns the state, which persists across
 /// row groups of one query.
 pub const AggTarget = union(enum) {
@@ -242,9 +251,8 @@ pub const AggTarget = union(enum) {
         /// Set together: fold through shared partitions instead of leaving every group in `table`.
         part: ?*partagg.PartAgg = null,
         local: ?*partagg.Local = null,
-        /// A retained key domain's lanes: a row group whose dictionary the domain translated folds there, by global
-        /// id, instead of into `table`.
-        dense: ?*agg_dense.Lanes = null,
+        /// Set where a retained domain numbers the keys: rows add up by number instead of in `table`.
+        dense: ?Numbered = null,
         records: ?*const RecordSink = null,
     },
 

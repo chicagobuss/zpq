@@ -35,6 +35,7 @@ const consumer = @import("../core/consumer.zig");
 const invariant = @import("../core/invariant.zig");
 const scan = @import("../core/scan.zig");
 const scan_execute = @import("../core/scan/execute.zig");
+const group_run = @import("../core/group/run.zig");
 const ResultProgram = @import("../core/result_program.zig").ResultProgram;
 const Diag = @import("../core/diag.zig").Diag;
 const agg_plan = @import("../core/agg_plan.zig");
@@ -482,6 +483,7 @@ fn executeAggregateOver(
         }
         return .{
             .aggregate = try scan.explainAggregate(ctx.gpa, arena, scan_args),
+            .plan = if (args.join == null) try group_run.explain(ctx.gpa, arena, &scan_args) else null,
             .io_mode = if (allLocal(opened)) switch (io_mode) {
                 .mmap => .mmap,
                 .pread => .pread,
@@ -536,13 +538,19 @@ fn executeAggregateOver(
         }
         scan_args.metas = empty_metas;
     }
+    // Where a plan says all of what the scan will do, that runs; else, and where what a plan relied on did not hold,
+    // the established scan does.
+    const planned: ?group_run.Outcome = if (args.join == null) try group_run.run(ctx.gpa, arena, &scan_args) else null;
     // A group-join's partials draw from the ledger too: their refusal is the ledger's.
-    var r = scan.runMultiAggregate(ctx.gpa, arena, scan_args) catch |err| {
-        if (reader) |rd| rd.reportFailure(err, args.diag);
-        const refusal = if (args.join) |j| j.refusal(err) else err;
-        // A join's rows are held as their groups: too many to hold is that limit, by name.
-        return if (refusal == error.ExceededMemoryBudget and sem_order.repeat != null) error.JoinRowsExceedBudget else refusal;
-    };
+    var r = if (planned != null and planned.? == .answered)
+        planned.?.answered
+    else
+        scan.runMultiAggregate(ctx.gpa, arena, scan_args) catch |err| {
+            if (reader) |rd| rd.reportFailure(err, args.diag);
+            const refusal = if (args.join) |j| j.refusal(err) else err;
+            // A join's rows are held as their groups: too many to hold is that limit, by name.
+            return if (refusal == error.ExceededMemoryBudget and sem_order.repeat != null) error.JoinRowsExceedBudget else refusal;
+        };
     if (args.join) |j| if (try j.takeRows(ctx.gpa)) |rows| {
         // The group-join's answer stands in for the empty one the group tables gave (`GroupJoin.rows`).
         if (r.output.group_rows) |old| {

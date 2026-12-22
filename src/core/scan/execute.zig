@@ -760,7 +760,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
     };
 }
 
-const WorkPhase = struct {
+pub const WorkPhase = struct {
     items: std.ArrayList(WorkItem),
     total_rgs: usize,
     requested: usize,
@@ -833,7 +833,7 @@ fn scalarChunkStarts(arena: std.mem.Allocator, agg_calls: []const expr_agg.AggCa
     return starts[0 .. len + 1];
 }
 
-fn buildWorkPhase(
+pub fn buildWorkPhase(
     comptime explain: bool,
     arena: std.mem.Allocator,
     args: MultiAggArgs,
@@ -2178,7 +2178,7 @@ fn prepareAggregateWithMetas(
             .group_tables = group_tables,
             .part = if (part_state) |*p| p else null,
             .pairs = if (pair_sinks.len > 0) &pair_sinks[wi] else null,
-            .dense = if (dense_lanes.len > 0) &dense_lanes[wi] else null,
+            .dense = if (dense_lanes.len > 0) .{ .lanes = &dense_lanes[wi] } else null,
             .pairs_pilot_rows = args.pairs_pilot_rows,
             .pairs_rechecks = args.pairs_rechecks,
             .local = .{ .runs = if (part_state) |*p| &p.runs[wi] else null, .armed = armed },

@@ -2,6 +2,7 @@ const engine_types = @import("types.zig");
 const engine_join = @import("join.zig");
 const PrintFormat = engine_types.PrintFormat;
 const AggregateExplanation = engine_types.AggregateExplanation;
+const GroupPlan = @import("../core/group/plan.zig").GroupPlan;
 const agg_plan = @import("../core/agg_plan.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const core_memory = @import("../core/memory.zig");
@@ -1057,7 +1058,51 @@ fn writeExplainFacts(writer: anytype, explanation: scan.AggregateExplanation) !v
     try writer.print("],\"winner\":\"{s}\",\"rule\":\"{s}\"", .{ explanation.strategyName(), @tagName(scan.decidingRule(plan)) });
 }
 
+/// One line: the plan that runs. A `GroupPlan` comes with the plan of the attempt after it.
 pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExplanation) !void {
+    if (explanation.plan) |*p| {
+        try writer.print("{{\"ok\":true,\"explain\":true,\"strategy\":\"numbered_tiles\",\"io\":\"{t}\"," ++
+            "\"io_reason\":\"{s}\",\"workers\":{d},\"max_memory\":{d},\"paths\":[\"numbered_tiles\"],\"plan\":", .{
+            explanation.io_mode, explanation.io_reason.phrase(), p.workers, explanation.max_memory,
+        });
+        try writePlanJson(writer, p, explanation.aggregate.column_names);
+        try writer.writeAll(",\"established\":");
+        try writeEstablishedJson(writer, explanation);
+        return writer.writeAll("}\n");
+    }
+    try writeEstablishedJson(writer, explanation);
+    try writer.writeByte('\n');
+}
+
+/// The plan as the scan runs it: how each phase finds a row's group, who adds to it, and what a group's record holds.
+fn writePlanJson(writer: anytype, p: *const GroupPlan, names: []const []const u8) !void {
+    const f = &p.phase;
+    try writer.print("{{\"pre_scan\":\"{t}\",\"max_input_reads\":{d},\"attempts\":[{{\"workers\":{d},\"state_bytes\":{d}," ++
+        "\"phases\":[{{\"contributes\":{{\"input\":\"source\",\"rows\":\"{s}\",\"keys\":[", .{
+        p.pre_scan, p.max_input_reads, p.workers, p.state_bytes, if (f.filtered) "filter" else "all",
+    });
+    for (f.keys, 0..) |leaf, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeJsonQuoted(writer, names[leaf]);
+    }
+    try writer.writeAll("],\"calls\":[");
+    for (f.sums, 0..) |sum, i| {
+        if (i > 0) try writer.writeByte(',');
+        const s = sum orelse {
+            try writer.writeAll("{\"count\":\"*\"}");
+            continue;
+        };
+        try writer.print("{{\"{t}\":", .{f.storage.opOf(s)});
+        try writeJsonQuoted(writer, names[f.inputs[s]]);
+        try writer.writeByte('}');
+    }
+    try writer.print("]}},\"slot_lookup\":\"{t}\",\"slot_owner\":\"{t}\",\"storage\":{{\"record_bytes\":{d},\"slots\":{d}}}," ++
+        "\"proof\":\"exact\",\"next\":\"finish\"}}],\"merge\":\"by_number\",\"on_not_proven\":\"{t}\"}}]}}", .{
+        f.slot_lookup, f.slot_owner, f.storage.bytes, p.ids, p.on_not_proven,
+    });
+}
+
+fn writeEstablishedJson(writer: anytype, explanation: AggregateExplanation) !void {
     const a = explanation.aggregate;
     const d = a.plan.dispatch;
     const merge = if (a.dense) "dense_ids" else if (d.strategy == .partitioned_hash)
@@ -1201,7 +1246,7 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
     try writer.print("],\"result_program\":{{\"having\":{},\"hidden_columns\":{d},\"order_keys\":{d},\"cut_limit\":\"{s}\"}}", .{
         r.having, r.hidden, r.order_keys, @tagName(r.cut_limit),
     });
-    try writer.writeAll(",\"runtime\":{\"batch_encoding\":true,\"slicing\":true,\"bloom_probing\":\"execution_only\"}}\n");
+    try writer.writeAll(",\"runtime\":{\"batch_encoding\":true,\"slicing\":true,\"bloom_probing\":\"execution_only\"}}");
 }
 
 fn writeExplainPass(

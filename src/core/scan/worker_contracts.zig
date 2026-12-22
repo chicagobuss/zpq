@@ -9,7 +9,6 @@ const expr_ast = @import("../expr/ast.zig");
 const core_memory = @import("../memory.zig");
 const huge_pages = @import("../huge_pages.zig");
 const partagg = @import("../partagg.zig");
-const agg_dense = @import("../expr/agg_dense.zig");
 const profile = @import("../../profile.zig");
 const scan_types = @import("contracts.zig");
 const Input = scan_types.Input;
@@ -193,8 +192,8 @@ pub const Worker = struct {
 
     /// Grouped count(DISTINCT) as pairs instead of sets (`expr_agg.DistinctPairs`), for this worker's table.
     pairs: ?*expr_agg.DistinctPairs = null,
-    /// This worker's lanes over a retained key domain (`agg_dense`); row groups it cannot translate use the table.
-    dense: ?*agg_dense.Lanes = null,
+    /// This worker's side of a scan whose keys a retained domain numbers.
+    dense: ?consumer.Numbered = null,
     records: ?*const consumer.RecordSink = null,
     record_starts: []const u32 = &.{},
     /// Whether this worker has decided if its sets move to pairs.

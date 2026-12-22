@@ -67,6 +67,7 @@
     "joins_topk.json": 14,
     "joins_types.json": 8,
     "layout.json": 151,
+    "numbered_groups.json": 1,
     "oracle_precision.json": 1,
     "order.json": 1,
     "ordered_parts.json": 4,

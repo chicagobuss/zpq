@@ -1615,7 +1615,7 @@ test "grouped key dictionaries keep later-key codes with and without dense lanes
             .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64 } },
             .{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } },
         },
-        .dense = &lanes,
+        .dense = .{ .lanes = &lanes },
         .table = undefined,
         .pos_base = 0,
     } };

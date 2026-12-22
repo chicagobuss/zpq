@@ -84,6 +84,8 @@ pub const Path = enum(u6) {
     float_plan_filter = 35,
     /// Top-K `ORDER BY length(col) DESC` (or `strlen`) streamed page by page before string copies.
     length_top_k = 36,
+    /// GROUP BY keys numbered before the scan, a group's record found by its number (`group/tiles.zig`).
+    numbered_tiles = 37,
 };
 
 pub const Taken = struct {
@@ -163,8 +165,8 @@ test "taken paths pin u6/u64 mask, row_run_recovered at ordinal 26 and keyed_fol
     try std.testing.expectEqual(@as(u6, 28), @backingInt(Path.direct_hash_fold));
     try std.testing.expectEqual(@as(u6, 29), @backingInt(Path.direct_hash_fold_f64));
 
-    // Past the last registered ordinal the mask has room that no path owns: bits 37 and 63 survive a merge unnamed.
-    var t: Taken = .{ .bits = Taken.bit(37) | Taken.bit(63) };
+    // Past the last registered ordinal the mask has room that no path owns: bits 38 and 63 survive a merge unnamed.
+    var t: Taken = .{ .bits = Taken.bit(38) | Taken.bit(63) };
     try std.testing.expect(@TypeOf(t.bits) == u64);
     for (std.enums.values(Path)) |p| try std.testing.expect(!t.has(p));
     t.merge(.{ .bits = Taken.bit(26) });

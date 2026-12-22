@@ -472,7 +472,9 @@ pub const Timings = struct {
 };
 
 pub const AggregateExplanation = struct {
+    /// The established scan's plan: what runs, unless there is a `plan`, which has this one as its next attempt.
     aggregate: scan.AggregateExplanation,
+    plan: ?@import("../core/group/plan.zig").GroupPlan = null,
     io_mode: enum { mmap, pread, uring, s3_buffered, s3_windowed },
     /// Why `io_mode` was chosen. Remote plans use `remote`.
     io_reason: local_reader.Reason = .remote,

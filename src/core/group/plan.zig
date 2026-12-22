@@ -15,6 +15,9 @@ const ndv = @import("../ndv.zig");
 const owner_support = @import("../scan/owner_support.zig");
 const scan_types = @import("../scan/types.zig");
 const schema = @import("../schema.zig");
+const slot_sort = @import("../scan/slot_sort.zig");
+const MergedSlot = @import("../scan/count_cut.zig").MergedSlot;
+const Values = @import("values.zig").Values;
 
 /// Why this plan is not for a query. Each names what would have to be built for it.
 pub const Decline = enum {
@@ -69,13 +72,15 @@ pub const Phase = struct {
 
 pub const GroupPlan = struct {
     pre_scan: PreScan = .dict_union,
-    /// The attempt here and the one after it.
-    max_input_reads: u8 = 2,
+    /// How often the input may be read, by this attempt and those after it. Null: nothing bounds it, for the
+    /// established scan starts again each time it finds that it needs another way or less memory.
+    max_input_reads: ?u8 = null,
     workers: usize,
     phase: Phase,
     /// How many numbers the keys' values have between them, those of NULL included.
     ids: usize,
-    /// What the scan and the merge hold beside decoded rows, drawn before the first row is read.
+    /// What the scan and the merge hold beside decoded rows, drawn before the first row is read: each worker's table,
+    /// the numbers by value where there is a filter, then the list of the groups and what sorting it takes.
     state_bytes: usize,
     on_not_proven: Next = .established,
 };
@@ -87,6 +92,8 @@ pub const Candidate = struct {
     storage: R.Layout,
     inputs: []const usize,
     sums: []const ?u8,
+    /// The rows of the largest row group, which no batch has more of.
+    batch: usize,
 };
 
 pub const Query = struct {
@@ -129,7 +136,12 @@ pub fn candidate(arena: std.mem.Allocator, q: Query) !Checked(Candidate) {
 
     const meta = &q.metas[0];
     var rows: u64 = 0;
-    for (meta.row_groups.items) |*rg| rows +|= std.math.cast(u64, rg.num_rows) orelse return .{ .declined = .source };
+    var batch: u64 = 0;
+    for (meta.row_groups.items) |*rg| {
+        const n = std.math.cast(u64, rg.num_rows) orelse return .{ .declined = .source };
+        rows +|= n;
+        batch = @max(batch, n);
+    }
     if (rows == 0) return .{ .declined = .no_rows };
     if (rows >= R.max_rows) return .{ .declined = .too_many_rows };
 
@@ -182,6 +194,7 @@ pub fn candidate(arena: std.mem.Allocator, q: Query) !Checked(Candidate) {
         .storage = storage,
         .inputs = inputs.items,
         .sums = sums,
+        .batch = batch,
     } };
 }
 
@@ -192,12 +205,17 @@ fn flat(meta: *const schema.FileMetaData, rg: *const schema.RowGroup, ci: usize)
     return cm.path_in_schema.items.len == 1 and meta.storedLevels(cm.path_in_schema.items).max_rep == 0;
 }
 
-/// The plan, now that every key's values are known and have numbers.
+/// The plan, now that every key's values are known and have numbers. `room`: the memory left beside the domain.
 pub fn finish(c: Candidate, domain: *const agg_dense.Domain, workers: usize, room: usize) Checked(GroupPlan) {
     if (domain.hasRangeAxis() or !domain.globalFits(workers)) return .{ .declined = .too_many_keys };
     const ids = domain.ids();
-    const state_bytes = workers *| coded.Table.most(&c.storage, ids);
-    if (state_bytes +| domain.bytes > room) return .{ .declined = .memory };
+    var state_bytes = workers *| coded.Table.most(&c.storage, ids, c.batch) +|
+        ids *| @sizeOf(MergedSlot) +| slot_sort.scratchBytes(ids, workers);
+    // A filter may leave rows that come as values.
+    if (c.filtered) for (domain.axes) |*axis| {
+        state_bytes +|= Values.bytes(axis.len());
+    };
+    if (state_bytes > room) return .{ .declined = .memory };
     return .{ .ok = .{
         .workers = workers,
         .phase = .{

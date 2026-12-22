@@ -3,8 +3,8 @@
 //!
 //! The union of the dictionaries, made before the scan, gave every value of every key a number (`agg_dense.Domain`). A
 //! batch offers its rows in one of a few forms; each form has one loop, and `Wire` refuses to compile a form without
-//! one. A batch whose keys are not the dictionary the union read, because the file's footer said they would be, ends
-//! the attempt: `NotProven`.
+//! one. A key may also come as values (`values.zig`). One that is none of those the union read, though the file's
+//! footer said it would be, ends the attempt: `NotProven`.
 const std = @import("std");
 const R = @import("record.zig");
 const Table = @import("coded.zig").Table;
@@ -13,6 +13,8 @@ const agg_dense = @import("../expr/agg_dense.zig");
 const expr_ast = @import("../expr/ast.zig");
 const filter_eval = @import("../filter/eval.zig");
 const filter_selection = @import("../filter/selection.zig");
+const Found = @import("values.zig").Found;
+const Values = @import("values.zig").Values;
 
 pub const max_keys = 2;
 
@@ -25,6 +27,10 @@ pub const Tiles = struct {
     leaves: []const usize,
     gpa: std.mem.Allocator,
     storage: *const R.Layout,
+    /// Whether the tables are worth huge pages here.
+    huge: bool = false,
+    /// One for each key, shared by the workers. None without a filter: then no row group comes as values.
+    values: []Values = &.{},
     /// Made by the worker that fills it, once it has a row group, so its pages are near that worker.
     table: ?Table = null,
 
@@ -45,8 +51,9 @@ pub const Tiles = struct {
     ) !void {
         var bound: [max_keys]agg_dense.CountAxis = undefined;
         const axes = bound[0..keys.len];
-        if (!try g.domain.bind(keys, file, rg, batch, lookup, axes)) return error.NotProven;
         if (sel.len != batch.num_rows) return error.BadColumn;
+        if (!try g.domain.bind(keys, file, rg, batch, lookup, axes))
+            try g.bindEach(ra, keys, file, rg, batch, lookup, sel, axes);
         var in: [R.Layout.max_sums]R.Input = undefined;
         for (g.leaves, in[0..g.leaves.len]) |leaf, *x| x.* = try input(batch, lookup, leaf);
         const rows: Rows = .{
@@ -64,7 +71,7 @@ pub const Tiles = struct {
             .{ .lone = .{ .rows = rows, .key = a } }
         else
             .{ .nullable = .{ .rows = rows, .key = a } };
-        if (g.table == null) g.table = try .init(g.gpa, g.storage, g.domain.ids());
+        if (g.table == null) g.table = try .init(g.gpa, g.storage, g.domain.ids(), g.huge);
         switch (try Send.send(g, offer)) {
             .taken => {},
         }
@@ -72,6 +79,88 @@ pub const Tiles = struct {
     pub fn deinit(g: *Tiles) void {
         if (g.table) |*t| t.deinit();
         g.table = null;
+    }
+
+    /// What it holds, for `huge_pages.giveBack`.
+    pub fn blocks(g: *const Tiles) [1][]const u8 {
+        return .{if (g.table) |*t| t.mem else &.{}};
+    }
+
+    /// `Domain.bind`, where a key came as values. That breaks no promise: the reader gives them for the few rows a
+    /// filter leaves of a row group, for one of whose pages it skips some, and where the key is NULL throughout.
+    fn bindEach(
+        g: *const Tiles,
+        ra: std.mem.Allocator,
+        keys: []const expr_ast.Expr,
+        file: usize,
+        rg: usize,
+        batch: *const filter_eval.Batch,
+        lookup: []const ?usize,
+        sel: *const filter_selection.SelectionVector,
+        axes: []agg_dense.CountAxis,
+    ) !void {
+        var stride: usize = 1;
+        for (keys, axes, 0..) |key, *bound, i| {
+            const own: agg_dense.Domain = .{ .axes = g.domain.axes[i..][0..1], .bytes = 0 };
+            if (!try own.bind(keys[i..][0..1], file, rg, batch, lookup, axes[i..][0..1])) {
+                const leaf = key.col_ref.col_idx;
+                const at = (if (leaf < lookup.len) lookup[leaf] else null) orelse return error.BadColumn;
+                bound.* = try g.numbered(ra, i, own.forRowGroup(file, rg), &batch.cols[at], batch.num_rows, sel);
+            }
+            bound.stride = stride;
+            stride = std.math.mul(usize, stride, own.ids()) catch return error.NotProven;
+        }
+    }
+
+    /// A key's rows by their values' numbers, which stand for codes. `trans` is of the row group's dictionary.
+    fn numbered(
+        g: *const Tiles,
+        ra: std.mem.Allocator,
+        key: usize,
+        trans: ?[]const u32,
+        col: *const filter_eval.Batch.Column,
+        n: usize,
+        sel: *const filter_selection.SelectionVector,
+    ) !agg_dense.CountAxis {
+        const ni = col.nullInfo();
+        if (col.codes() != null or ni.max_rep != 0) return error.NotProven;
+        if (ni.def_levels) |l| if (l.len < n) return error.BadColumn;
+        const codes = try ra.alloc(u32, n);
+        @memset(codes, 0);
+        var found: ?Found = null;
+        switch (col.*) {
+            inline .i32, .i64 => |c| {
+                if (c.values.len < n) return error.BadColumn;
+                for (sel.mask[0 .. (n + 63) / 64], 0..) |word, w| {
+                    var bits = word;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const r = w * 64 + @ctz(bits);
+                        if (ni.def_levels) |l| if (l[r] < ni.max_def) continue;
+                        if (found == null) found = try g.find(key);
+                        codes[r] = found.?.number(g.image(key, c.values[r])) orelse return error.NotProven;
+                    }
+                }
+            },
+            else => return error.NotProven,
+        }
+        // Without a value, no code but 0 occurs, and a NULL's number is at the end of either translation.
+        return .{
+            .codes = codes,
+            .trans = if (found) |f| f.same else trans orelse return error.NotProven,
+            .ni = ni,
+            .stride = 1,
+        };
+    }
+    fn find(g: *const Tiles, key: usize) !Found {
+        if (g.values.len == 0) return error.NotProven;
+        return g.values[key].find(g.gpa, switch (g.domain.axes[key].values) {
+            .int32, .int64 => |v| v,
+            else => return error.NotProven,
+        });
+    }
+    /// A value as the domain has it: a UINT32 comes without its sign.
+    inline fn image(g: *const Tiles, key: usize, v: i64) u64 {
+        return @bitCast(if (g.domain.axes[key].values == .int32) @as(i64, @as(i32, @truncate(v))) else v);
     }
 
     fn lone(g: *Tiles, x: Lone) anyerror!Reply {
@@ -261,7 +350,8 @@ test "numbered tiles say what a sum a row at a time says" {
         const n_keys = r.intRangeAtMost(usize, 1, max_keys);
         const groups = 3;
 
-        // Each key has its values, and each row group a dictionary of some of them, in its own order, some twice.
+        // Each key has its values, and each row group a dictionary of some of them, in its own order, some twice. One
+        // without any is of a row group where the key is NULL throughout.
         var axes: [max_keys]agg_dense.Axis = undefined;
         var dicts: [max_keys][groups][]i64 = undefined;
         for (axes[0..n_keys], dicts[0..n_keys]) |*axis, *of_key| {
@@ -269,7 +359,7 @@ test "numbered tiles say what a sum a row at a time says" {
             for (values, 0..) |*v, i| v.* = @bitCast(@as(i64, @intCast(i)) * 7 - 100);
             const trans = try arena.alloc([]u32, groups);
             for (trans, of_key) |*t, *d| {
-                d.* = try arena.alloc(i64, r.intRangeAtMost(usize, 1, values.len + 3));
+                d.* = try arena.alloc(i64, if (r.uintLessThan(u32, 6) == 0) 0 else r.intRangeAtMost(usize, 1, values.len + 3));
                 t.* = try arena.alloc(u32, d.len + 1);
                 for (d.*, t.*[0..d.len]) |*v, *id| {
                     id.* = r.uintLessThan(u32, @intCast(values.len));
@@ -292,12 +382,15 @@ test "numbered tiles say what a sum a row at a time says" {
         var l: R.Layout = .init(sums > 0);
         l.add(.sum64, ([_]u8{ 0, 1 })[0..sums]);
         const rows: u32 = 5000;
+        var by_value: [max_keys]Values = @splat(.{});
+        defer for (&by_value) |*v| v.deinit(a);
         var side: Tiles = .{
             .domain = &domain,
             .starts = &.{ 0, rows, 2 * rows },
             .leaves = ([_]usize{ 2, 3 })[0..sums],
             .gpa = a,
             .storage = &l,
+            .values = &by_value,
         };
         defer side.deinit();
 
@@ -321,15 +414,22 @@ test "numbered tiles say what a sum a row at a time says" {
                 }
                 const dict = dicts[k][rg];
                 const codes = try arena.alloc(u32, n);
-                const levels: ?[]u32 = if (r.boolean()) try arena.alloc(u32, n) else null;
+                const levels: ?[]u32 = if (dict.len == 0 or r.boolean()) try arena.alloc(u32, n) else null;
                 for (codes, ids, 0..) |*code, *id, i| {
-                    const null_here = levels != null and r.uintLessThan(u32, 5) == 0;
+                    const null_here = dict.len == 0 or levels != null and r.uintLessThan(u32, 5) == 0;
                     code.* = if (null_here) 0 else r.uintLessThan(u32, @intCast(dict.len));
                     if (levels) |x| x[i] = @intFromBool(!null_here);
                     id.* += stride * axes[k].trans[rg][if (null_here) dict.len else code.*];
                 }
                 stride *= axes[k].ids();
                 c.* = .{ .i64 = .{ .values = &.{}, .codes = codes, .dict = dict, .def_levels = levels, .max_def = 1 } };
+                // As the reader gives a chunk whose dictionary is empty, or of which it leaves out pages.
+                if (dict.len == 0 or r.uintLessThan(u32, 4) == 0) {
+                    const values = try arena.alloc(i64, n);
+                    for (values, codes, 0..) |*v, code, i|
+                        v.* = if (dict.len > 0 and (levels == null or levels.?[i] == 1)) dict[code] else r.int(i64);
+                    c.* = .{ .i64 = .{ .values = values, .def_levels = levels, .max_def = 1 } };
+                }
             }
             const wide = try arena.alloc(i64, n);
             const codes = try arena.alloc(u32, n);
@@ -354,7 +454,11 @@ test "numbered tiles say what a sum a row at a time says" {
                 if (i % run == 0) on = r.uintLessThan(u32, 1000) < share;
                 if (!on) {
                     // Its page may not have been read.
-                    for (cols[0..n_keys]) |*c| @constCast(c.i64.codes.?)[i] = r.int(u32);
+                    for (cols[0..n_keys]) |*c| if (c.i64.codes) |x| {
+                        @constCast(x)[i] = r.int(u32);
+                    } else {
+                        @constCast(c.i64.values)[i] = r.int(i64);
+                    };
                     continue;
                 }
                 mask[i / 64] |= @as(u64, 1) << @intCast(i % 64);
@@ -373,7 +477,8 @@ test "numbered tiles say what a sum a row at a time says" {
             const at = @as(u64, rg) << 32 | done;
             try side.take(arena, keys[0..n_keys], 0, rg, at, &batch, &lookup, &sel);
             // The dictionary of another row group is not the one this one's codes were numbered by.
-            if (dicts[0][rg].len != dicts[0][(rg + 1) % groups].len) try testing.expectError(
+            const other = dicts[0][rg].len != dicts[0][(rg + 1) % groups].len;
+            if (other and cols[0].i64.codes != null) try testing.expectError(
                 error.NotProven,
                 side.take(arena, keys[0..n_keys], 0, (rg + 1) % groups, at, &batch, &lookup, &sel),
             );

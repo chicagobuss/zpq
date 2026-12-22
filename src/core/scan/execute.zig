@@ -677,21 +677,32 @@ pub fn prepareAggregate(
     var probe: FailureProbe = .{ .limit = args.max_memory, .arena = arena };
     var execution = args;
     execution.failure_probe = &probe;
-    return prepareAggregateWithMetas(gpa, arena, execution, explain, metas, t_parse) catch |err| {
-        if (!consumer.isDecodeError(err)) return err;
-        defer consumer.resolveDecodeFailure(args.diag, metas, args.inputs);
-        const p = probe.context orelse return err;
-        // Local read windows can return their entire charge before the bounded probe reads the mapping.
-        if (args.start_reads) |start| if (start.abandon) |abandon| abandon(start.ctx);
-        var own: core_memory.SharedBudget = .{ .limit = args.max_memory };
-        const ledger = args.ledger orelse &own;
-        // Independent of worker count and cache windows. The outer ledger accounts for any still-live input bytes.
-        var bound: core_memory.SharedBudget = .{ .limit = args.max_memory, .parent = ledger };
-        var charged: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &bound };
-        const failure = canonicalFailurePrefix(charged.allocator(), p);
-        consumer.setDecodeFailure(failure.site);
-        return failure.err;
-    };
+    return prepareAggregateWithMetas(gpa, arena, execution, explain, metas, t_parse) catch |err|
+        return canonicalFailure(&args, metas, &probe, err);
+}
+
+/// What a scan that ended in `err` says of it: for a fault in the file, the first that a read of the whole projection
+/// in input order meets, whatever the scan was and however many workers it had, and its place in `args.diag`. Every
+/// other error stays as it is. The scan has given back what it held.
+pub fn canonicalFailure(
+    args: *const MultiAggArgs,
+    metas: []const schema.FileMetaData,
+    probe: *const FailureProbe,
+    err: anyerror,
+) anyerror {
+    if (!consumer.isDecodeError(err)) return err;
+    defer consumer.resolveDecodeFailure(args.diag, metas, args.inputs);
+    const p = probe.context orelse return err;
+    // Local read windows can return their entire charge before the bounded probe reads the mapping.
+    if (args.start_reads) |start| if (start.abandon) |abandon| abandon(start.ctx);
+    var own: core_memory.SharedBudget = .{ .limit = args.max_memory };
+    const ledger = args.ledger orelse &own;
+    // Independent of worker count and cache windows. The outer ledger accounts for any still-live input bytes.
+    var bound: core_memory.SharedBudget = .{ .limit = args.max_memory, .parent = ledger };
+    var charged: core_memory.Charged = .{ .child = std.heap.page_allocator, .budget = &bound };
+    const failure = canonicalFailurePrefix(charged.allocator(), p);
+    consumer.setDecodeFailure(failure.site);
+    return failure.err;
 }
 
 pub const BoundQueryPhase = struct {

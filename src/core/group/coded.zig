@@ -4,6 +4,7 @@
 //! arithmetic on its code, the records are the answer, and whoever reads it has the keys.
 const std = @import("std");
 const R = @import("record.zig");
+const huge_pages = @import("../huge_pages.zig");
 const Allocator = std.mem.Allocator;
 const Place = R.Place;
 const Bytes = R.Bytes;
@@ -38,20 +39,32 @@ pub const Table = struct {
     /// The end of all rows so far.
     high: u64 = 0,
 
-    /// The most bytes a table of `keys` numbers ever holds, the memory it moves out of as it makes copies included.
-    pub fn most(l: *const R.Layout, keys: usize) usize {
-        return bytesOf(l, keys +| 1, 1) +| bytesOf(l, keys +| 1, copies);
+    /// The most bytes a table of `keys` numbers ever holds if no batch has more than `rows` rows, the memory it moves
+    /// out of as it makes copies included.
+    pub fn most(l: *const R.Layout, keys: usize, rows: usize) usize {
+        const slots = keys +| 1;
+        const one = bytesOf(l, slots, 1);
+        return if (isSmall(l, slots) or enough(slots, rows)) one +| bytesOf(l, slots, copies) else one;
+    }
+    fn isSmall(l: *const R.Layout, slots: usize) bool {
+        return bytesOf(l, slots, copies) <= small_bytes;
+    }
+    /// Whether so many rows at once may be worth copies of a table that is not small.
+    fn enough(slots: usize, rows: usize) bool {
+        return rows >= slots *| 8;
     }
     fn bytesOf(l: *const R.Layout, slots: usize, n: usize) usize {
         return slots *| l.bytes *| n;
     }
 
-    pub fn init(a: Allocator, l: *const R.Layout, keys: usize) !Table {
+    /// `huge`: ask for huge pages, which only the whole query can tell the worth of (`huge_pages.worthAdvising`).
+    pub fn init(a: Allocator, l: *const R.Layout, keys: usize, huge: bool) !Table {
         const slots = keys + 1;
         const one = bytesOf(l, slots, 1);
         // Places are 32-bit numbers of 4-byte units, over all copies.
         if (bytesOf(l, slots, copies) / 4 > std.math.maxInt(u32)) return error.OutOfMemory;
         const mem = try a.alignedAlloc(u8, .fromByteUnits(64), one);
+        if (huge) huge_pages.adviseBlock(mem);
         const x: Table = .{
             .a = a,
             .l = l,
@@ -59,7 +72,7 @@ pub const Table = struct {
             .copy = @intCast(one / 4),
             .mem = mem,
             .base = mem.ptr,
-            .small = one * copies <= small_bytes,
+            .small = isSmall(l, slots),
             .unmet = keys,
         };
         for (0..slots) |s| l.clear(x.at(s, 0));
@@ -131,7 +144,7 @@ pub const Table = struct {
             .late = row < x.high,
         };
         x.high = @max(x.high, row + codes.len);
-        x.many = kept >= x.slots * 8;
+        x.many = enough(x.slots, kept);
         if (x.l.steps().len > 0) return x.tiles(&b);
         const small = x.small and x.use();
         switch (numbers != null) {
@@ -156,7 +169,7 @@ pub const Table = struct {
             .late = row < x.high,
         };
         x.high = @max(x.high, row + n);
-        x.many = rows.len >= x.slots * 8;
+        x.many = enough(x.slots, rows.len);
         if (x.l.steps().len == 0) {
             if (x.unmet > 0 or b.late) x.countList(true, &b, rows) else x.countList(false, &b, rows);
             return;
@@ -425,22 +438,22 @@ pub const Table = struct {
         return @reduce(.Add, same) * 8 >= n;
     }
 
-    /// Another worker's groups into this one's. Both are for the same query, and `y` has no further use.
-    pub fn merge(x: *Table, y: *Table) !void {
-        std.debug.assert(x.l == y.l and x.slots == y.slots);
+    /// Every total is final, for `group` to say and for `merge` to add up.
+    pub fn finish(x: *Table) !void {
         try x.settle();
-        try y.settle();
-        for (1..x.slots) |s| {
+    }
+    /// Another worker's groups `lo..hi`, by number, into this one's. Both tables are for the same query and finished.
+    /// A number has the same place in both, so stretches that do not overlap may be merged at the same time.
+    pub fn merge(x: *Table, y: *const Table, lo: usize, hi: usize) !void {
+        std.debug.assert(x.l == y.l and x.slots == y.slots and hi < x.slots);
+        std.debug.assert(!x.used and !y.used);
+        for (lo + 1..hi + 1) |s| {
             const h = x.head(s);
             const o = y.head(s);
             h.first = @min(h.first, o.first);
             h.n += o.n;
         }
-        try x.l.merge(x.at(1, 0), y.at(1, 0), x.slots - 1);
-    }
-    /// Every total is final, for `group` to say.
-    pub fn finish(x: *Table) !void {
-        try x.settle();
+        try x.l.merge(x.at(lo + 1, 0), y.at(lo + 1, 0), hi - lo);
     }
     pub const Group = struct {
         l: *const R.Layout,
@@ -479,7 +492,7 @@ fn expectSame(seed: u64, op: R.Op, sums: usize, nullable: bool) !void {
     var want: [900]Expected = @splat(.{});
     var tables: [3]Table = undefined;
     const n_tables = r.intRangeAtMost(usize, 1, tables.len);
-    for (tables[0..n_tables]) |*t| t.* = try .init(a, &l, keys);
+    for (tables[0..n_tables]) |*t| t.* = try .init(a, &l, keys, false);
     defer for (tables[0..n_tables]) |*t| t.deinit();
 
     const most = 1500;
@@ -550,8 +563,12 @@ fn expectSame(seed: u64, op: R.Op, sums: usize, nullable: bool) !void {
             try t.picks(of[0..rows.len], rows, in[0..sums], start, n);
         }
     }
-    for (tables[1..n_tables]) |*t| try tables[0].merge(t);
-    try tables[0].finish();
+    for (tables[0..n_tables]) |*t| try t.finish();
+    const cut = r.uintAtMost(usize, keys);
+    for (tables[1..n_tables]) |*t| {
+        try tables[0].merge(t, cut, keys);
+        try tables[0].merge(t, 0, cut);
+    }
     for (want[0..keys], 0..) |w, k| {
         const g = tables[0].group(k) orelse {
             try testing.expectEqual(0, w.n);
@@ -580,23 +597,25 @@ test "a 64-bit total that leaves its type ends the attempt, in a batch and in a 
     const half: i64 = 1 << 62;
     const v = [_]i64{ half, half, -half, half };
     const in = [_]R.Input{.{ .at = @ptrCast(&v), .bytes = 8 }};
-    var x: Table = try .init(a, &l, 1);
+    var x: Table = try .init(a, &l, 1, false);
     defer x.deinit();
     try testing.expectError(error.NotProven, x.batch(&.{ 0, 0 }, null, &.{3}, &in, 0));
-    var y: Table = try .init(a, &l, 1);
+    var y: Table = try .init(a, &l, 1, false);
     defer y.deinit();
-    var z: Table = try .init(a, &l, 1);
+    var z: Table = try .init(a, &l, 1, false);
     defer z.deinit();
     try y.batch(&.{0}, null, &.{1}, &in, 0);
     try z.batch(&.{0}, null, &.{1}, &in, 1);
-    try testing.expectError(error.NotProven, y.merge(&z));
+    try y.finish();
+    try z.finish();
+    try testing.expectError(error.NotProven, y.merge(&z, 0, 1));
 }
 
 test "a table without memory for copies does without" {
     var l: R.Layout = .init(false);
     l.add(.sum64, &.{0});
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
-    var x: Table = try .init(failing.allocator(), &l, 3);
+    var x: Table = try .init(failing.allocator(), &l, 3, false);
     defer x.deinit();
     const v = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8 };
     try x.batch(&.{ 0, 1, 2, 0, 1, 2, 0, 1 }, null, &.{0xff}, &.{.{ .at = @ptrCast(&v), .bytes = 8 }}, 0);

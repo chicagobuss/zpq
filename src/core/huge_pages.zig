@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const test_skip = @import("../test_skip.zig");
 const core_memory = @import("memory.zig");
 const blocking = @import("blocking.zig");
+const spawn = @import("spawn.zig");
 
 pub const huge_page_size: usize = 2 << 20;
 
@@ -496,6 +497,36 @@ pub fn adviseBlock(block: []u8) void {
     if (hi <= lo) return;
     // Failure (EINVAL without CONFIG_TRANSPARENT_HUGEPAGE, ENOMEM on odd ranges) just leaves 4 KiB pages.
     _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.HUGEPAGE);
+}
+
+/// Gives back the pages of blocks that are about to be freed. `munmap` zaps a block's pages under the address space's
+/// write lock, so workers' blocks unmapped one after another on one thread cost 40 ms for 16 x 32 MB. MADV_DONTNEED over
+/// disjoint ranges takes the read lock and runs on all the pool's threads, leaving empty blocks to unmap
+/// (`local_fs.releaseLeft` does the same for mappings). `T.blocks` names an owner's blocks; one with less than a huge
+/// page in all is not worth a dispatch. Linux only: Darwin's MADV_DONTNEED may keep the pages.
+pub fn giveBack(comptime T: type, owners: []const T) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const Task = struct {
+        owner: *const T,
+
+        fn run(t: *@This()) void {
+            for (t.owner.blocks()) |b| {
+                const lo = std.mem.alignForward(usize, @intFromPtr(b.ptr), std.heap.pageSize());
+                const hi = std.mem.alignBackward(usize, @intFromPtr(b.ptr) + b.len, std.heap.pageSize());
+                if (hi > lo) _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.DONTNEED);
+            }
+        }
+    };
+    var tasks: [64]Task = undefined;
+    var n: usize = 0;
+    for (owners) |*o| {
+        var bytes: usize = 0;
+        for (o.blocks()) |b| bytes += b.len;
+        if (bytes < huge_page_size or n == tasks.len) continue;
+        tasks[n] = .{ .owner = o };
+        n += 1;
+    }
+    if (n > 1) _ = spawn.runTree(Task, tasks[0..n], .{ .stack_size = 1 << 20 }, Task.run);
 }
 
 test "Region carves blocks in order, grows the newest in place, and spills past its reserve to the child" {

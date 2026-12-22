@@ -16,7 +16,7 @@ import subprocess
 import time
 
 OUT = Path("zig-out/nightly")
-SUITES = ("mixed_files", "typed_values", "fuzz_r")
+SUITES = ("mixed_files", "typed_values", "numbered_groups", "fuzz_r")
 
 
 def command(name, seed, draw):

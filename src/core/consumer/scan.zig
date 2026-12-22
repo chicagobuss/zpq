@@ -1426,7 +1426,9 @@ fn scanRGForAggImpl(
         };
         dec.refill = false;
     }
-    if (target == .grouped and target.grouped.records == null and decode_options.encoded)
+    // Tiles look values up by themselves, and take no codes but those of the file.
+    const tiles = target == .grouped and if (target.grouped.dense) |d| d == .tiles else false;
+    if (target == .grouped and target.grouped.records == null and decode_options.encoded and !tiles)
         try agg_coded.codePlainKeys(ra, target.grouped.keys, batch_cols.items, lookup);
     const t_eval_end = nowMonoNs();
     ws.timings.eval_ns += @intCast(t_eval_end - t_decode_end);

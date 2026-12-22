@@ -1077,7 +1077,7 @@ pub fn writeAggregateExplanationJson(writer: anytype, explanation: AggregateExpl
 /// The plan as the scan runs it: how each phase finds a row's group, who adds to it, and what a group's record holds.
 fn writePlanJson(writer: anytype, p: *const GroupPlan, names: []const []const u8) !void {
     const f = &p.phase;
-    try writer.print("{{\"pre_scan\":\"{t}\",\"max_input_reads\":{d},\"attempts\":[{{\"workers\":{d},\"state_bytes\":{d}," ++
+    try writer.print("{{\"pre_scan\":\"{t}\",\"max_input_reads\":{?d},\"attempts\":[{{\"workers\":{d},\"state_bytes\":{d}," ++
         "\"phases\":[{{\"contributes\":{{\"input\":\"source\",\"rows\":\"{s}\",\"keys\":[", .{
         p.pre_scan, p.max_input_reads, p.workers, p.state_bytes, if (f.filtered) "filter" else "all",
     });

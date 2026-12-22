@@ -10,6 +10,7 @@ const coded = @import("coded.zig");
 const consumer = @import("../consumer.zig");
 const execute = @import("../scan/execute.zig");
 const expr_agg = @import("../expr/agg.zig");
+const huge_pages = @import("../huge_pages.zig");
 const key_decode = @import("../scan/key_decode.zig");
 const key_pack = @import("../expr/key_pack.zig");
 const memory = @import("../memory.zig");
@@ -21,19 +22,22 @@ const rows = @import("../scan/rows.zig");
 const scan_types = @import("../scan/types.zig");
 const schema = @import("../schema.zig");
 const sortSlotsByFirst = @import("../scan/slot_sort.zig").sortSlotsByFirst;
+const spawn = @import("../spawn.zig");
 const worker = @import("../scan/worker.zig");
 const AggOutput = @import("../scan/output.zig").AggOutput;
 const AggValue = output_values.AggValue;
+const FailureProbe = @import("../scan/worker_contracts.zig").FailureProbe;
 const GroupPlan = plan_mod.GroupPlan;
 const MergedSlot = @import("../scan/count_cut.zig").MergedSlot;
 const MultiAggArgs = scan_types.MultiAggArgs;
 const MultiAggResult = @import("../scan/result.zig").MultiAggResult;
 const Tiles = @import("tiles.zig").Tiles;
+const Values = @import("values.zig").Values;
 const Worker = @import("../scan/worker_contracts.zig").Worker;
 
 pub const Outcome = union(enum) {
     answered: MultiAggResult,
-    /// Nothing but footers was read, unless too many keys were found: then the keys' dictionaries were too.
+    /// Nothing but footers was read, and the keys' dictionaries where that did not settle it.
     declined: plan_mod.Decline,
     /// The attempt read rows and gave up, for this reason. What comes next is `GroupPlan.on_not_proven`.
     not_proven: anyerror,
@@ -48,11 +52,22 @@ const Bound = struct {
     work: []const scan_types.WorkItem,
 };
 
-/// A plan and all it was made from. The domain is `gpa`'s.
+/// A plan and all it was made from.
 const Planned = struct {
     bound: Bound,
     plan: GroupPlan,
+    /// What the attempt draws its memory from: the query's ledger, or its own where the query has none.
+    ledger: *memory.SharedBudget,
+    /// Draws from the ledger what it allocates: the domain, and what the attempt holds that no bound counts.
+    charged: *memory.Charged,
     domain: agg_dense.Domain,
+    /// The bound query's `work`. There is an item for each row group, of which a file may have very many.
+    lists: std.heap.ArenaAllocator,
+
+    fn deinit(p: *Planned) void {
+        p.domain.deinit(p.charged.allocator());
+        p.lists.deinit();
+    }
 };
 
 /// The plan for a query, or why there is none. `args.metas` is set: whoever opened the inputs parsed them.
@@ -80,26 +95,49 @@ fn prepare(gpa: std.mem.Allocator, arena: std.mem.Allocator, args: *const MultiA
         .calls = q.calls,
         .group_keys = keys,
     }, metas, .fromFlags(args.scan_all, args.trust_stats));
-    const phase = try execute.buildWorkPhase(false, arena, args.*, metas, scan, q.calls, keys);
 
-    const room = if (args.ledger) |l| l.available() else args.max_memory;
+    const ledger = args.ledger orelse own: {
+        const l = try arena.create(memory.SharedBudget);
+        l.* = .{ .limit = args.max_memory };
+        break :own l;
+    };
+    const charged = try arena.create(memory.Charged);
+    charged.* = .{ .child = gpa, .budget = ledger };
+    const drawn = charged.allocator();
+    // The scan that answers a query declined here makes lists as long, so these are gone by then.
+    var lists: std.heap.ArenaAllocator = .init(drawn);
+    var kept = false;
+    defer if (!kept) lists.deinit();
+    const phase = execute.buildWorkPhase(false, lists.allocator(), args.*, metas, scan, q.calls, keys) catch |err|
+        return if (charged.refusal(err) == error.ExceededMemoryBudget) .{ .declined = .memory } else err;
+    var scratch: std.heap.ArenaAllocator = .init(drawn);
+    defer scratch.deinit();
     const file: ndv.File = .{ .bytes = args.inputs[0].bytes, .local = true };
     var domain: ?agg_dense.Domain = null;
-    errdefer if (domain) |*d| d.deinit(gpa);
     // A lone key's footers can tell that its dictionaries hold too many values; then none is read.
     const only: ndv.UnionOpts = .{ .fold_only = true };
-    _ = try ndv.collectRetaining(gpa, arena, &.{file}, metas, keys, phase.workers, room, true, true, &domain, only);
+    const n = phase.workers;
+    const room = ledger.available();
+    const tmp = scratch.allocator();
+    _ = ndv.collectRetaining(drawn, tmp, &.{file}, metas, keys, n, room, true, true, &domain, only) catch |err|
+        return if (charged.refusal(err) == error.ExceededMemoryBudget) .{ .declined = .memory } else err;
     if (domain == null) return .{ .declined = .too_many_keys };
-    switch (plan_mod.finish(candidate, &domain.?, phase.workers, room)) {
+    switch (plan_mod.finish(candidate, &domain.?, n, ledger.available())) {
         .declined => |why| {
-            domain.?.deinit(gpa);
+            domain.?.deinit(drawn);
             return .{ .declined = why };
         },
-        .ok => |plan| return .{ .ready = .{
-            .bound = .{ .args = args, .metas = metas, .q = q, .scan = scan, .work = phase.items.items },
-            .plan = plan,
-            .domain = domain.?,
-        } },
+        .ok => |plan| {
+            kept = true;
+            return .{ .ready = .{
+                .bound = .{ .args = args, .metas = metas, .q = q, .scan = scan, .work = phase.items.items },
+                .plan = plan,
+                .ledger = ledger,
+                .charged = charged,
+                .domain = domain.?,
+                .lists = lists,
+            } };
+        },
     }
 }
 
@@ -109,7 +147,7 @@ pub fn explain(gpa: std.mem.Allocator, arena: std.mem.Allocator, args: *const Mu
         .declined => return null,
         .ready => |ready| {
             var p = ready;
-            p.domain.deinit(gpa);
+            defer p.deinit();
             return p.plan;
         },
     }
@@ -122,56 +160,74 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, args: *const MultiA
         .declined => |why| return .{ .declined = why },
         .ready => |ready| ready,
     };
-    defer p.domain.deinit(gpa);
-    const held = p.domain.bytes + p.plan.state_bytes;
-    if (args.ledger) |l| if (l.drawExact(held) == null) return .{ .declined = .memory };
-    defer if (args.ledger) |l| l.release(held);
-    span.end(.plan, profile.args(.{ p.bound.work.len, p.plan.workers, p.bound.metas[0].row_groups.items.len }));
-
-    if (args.diag) |d| d.execution_started = true;
-    return .{ .answered = attempt(gpa, arena, &p.bound, &p.plan, &p.domain) catch |err| {
-        if (err == error.NotProven or err == error.ExceededMemoryBudget or consumer.isDecodeError(err))
-            return .{ .not_proven = err };
-        return err;
-    } };
+    const charged = p.charged;
+    var probe: FailureProbe = .{ .limit = args.max_memory, .arena = arena };
+    const answered = held: {
+        defer p.deinit();
+        const state = p.ledger.drawExact(p.plan.state_bytes) orelse return .{ .declined = .memory };
+        defer p.ledger.release(state);
+        span.end(.plan, profile.args(.{ p.bound.work.len, p.plan.workers, p.bound.metas[0].row_groups.items.len }));
+        if (args.diag) |d| d.execution_started = true;
+        consumer.setDecodeFailure(null);
+        break :held attempt(gpa, arena, &p, &probe);
+    };
+    return .{
+        .answered = answered catch |err| switch (charged.refusal(err)) {
+            // What the plan relied on did not hold, or decoding found no memory beside it: another way may do.
+            error.NotProven, error.ExceededMemoryBudget => |e| return .{ .not_proven = e },
+            // The file's fault or the query's, which every way would meet.
+            else => |e| return execute.canonicalFailure(args, p.bound.metas, &probe, e),
+        },
+    };
 }
 
-fn attempt(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    b: *const Bound,
-    plan: *const GroupPlan,
-    domain: *const agg_dense.Domain,
-) !MultiAggResult {
+/// What it holds beside the answer is gone when it returns.
+fn attempt(gpa: std.mem.Allocator, arena: std.mem.Allocator, p: *const Planned, probe: *FailureProbe) !MultiAggResult {
+    const b = &p.bound;
+    const plan = &p.plan;
     const args = b.args;
     const n = plan.workers;
+    var own_state: std.heap.ArenaAllocator = .init(p.charged.allocator());
+    defer own_state.deinit();
+    const own = own_state.allocator();
     // Each work item is a row group, and a row's number counts those left out too.
-    const starts = try arena.alloc(u32, b.work.len);
+    const starts = try own.alloc(u32, b.work.len);
     var row: u32 = 0;
     for (starts, b.work) |*s, item| {
         s.* = row;
         row += @intCast(b.metas[item.file].row_groups.items[item.rg].num_rows);
     }
-    const sides = try arena.alloc(Tiles, n);
+    // Only for tables with a huge page in them is it worth a look at how many the host has free.
+    const table_bytes = plan.ids * plan.phase.storage.bytes;
+    const huge = table_bytes >= huge_pages.huge_page_size and huge_pages.worthAdvising(n * table_bytes);
+    const values = try own.alloc(Values, if (plan.phase.filtered) p.domain.axes.len else 0);
+    for (values) |*v| v.* = .{};
+    defer for (values) |*v| v.deinit(gpa);
+    const sides = try own.alloc(Tiles, n);
     for (sides) |*s| s.* = .{
-        .domain = domain,
+        .domain = &p.domain,
         .starts = starts,
         .leaves = plan.phase.inputs,
         .gpa = gpa,
         .storage = &plan.phase.storage,
+        .huge = huge,
+        .values = values,
     };
-    defer for (sides) |*s| s.deinit();
+    defer {
+        huge_pages.giveBack(Tiles, sides);
+        for (sides) |*s| s.deinit();
+    }
 
     // The scan's workers want a table to fall back on; this plan has nothing to fall back to, and leaves it empty.
-    const spare = try arena.alloc(expr_agg.GroupTable, n);
+    const spare = try own.alloc(expr_agg.GroupTable, n);
     for (spare) |*t| t.* = .init(gpa, 0);
     defer for (spare) |*t| t.deinit();
     var decode_budget: ?consumer.DecodeBudget = if (args.decode_limit) |l| .{ .limit = l, .workers = n } else null;
     var cursor: std.atomic.Value(usize) = .init(0);
-    var ahead = try read_ahead.ReadAhead.forScan(arena, args.read_ahead, args.inputs, b.work, b.metas, &b.scan, n, args.ledger);
+    var ahead = try read_ahead.ReadAhead.forScan(own, args.read_ahead, args.inputs, b.work, b.metas, &b.scan, n, args.ledger);
     // A process about to exit leaves the decoded rows' memory to it, unless its ledger is to have them back.
     const leave = args.leave_regions and args.ledger == null;
-    const workers = try arena.alloc(Worker, n);
+    const workers = try own.alloc(Worker, n);
     for (workers, sides, 0..) |*w, *side, i| w.* = .{
         .gpa = gpa,
         .inputs = args.inputs,
@@ -193,6 +249,7 @@ fn attempt(
         .retire_after_run = !leave,
         .error_outputs = b.q.error_outputs,
         .error_group_keys = b.q.error_keys,
+        .failure_probe = probe,
         .profiler = args.profiler,
         .index = i,
         .group_by_keys = b.q.keys,
@@ -209,32 +266,20 @@ fn attempt(
     // Some may never have run, and an attempt that failed is followed by another scan.
     errdefer worker.releaseRegions(workers);
     if (!leave) worker.releaseRegionsParallel(workers);
-    if (worker.firstWorkerFailure(workers, null)) |failure| return failure.err;
+    if (worker.firstWorkerFailure(workers, probe)) |failure| {
+        consumer.setDecodeFailure(failure.site);
+        return failure.err;
+    }
 
     const merge = profile.Span.begin(prof);
-    var whole: ?*coded.Table = null;
-    for (sides) |*s| if (s.table) |*t| {
-        if (whole) |w| try w.merge(t) else whole = t;
-    };
-    if (whole) |w| try w.finish();
-    var groups: usize = 0;
-    if (whole) |w| for (0..plan.ids) |id| {
-        groups += @intFromBool(w.group(id) != null);
-    };
-    const slots = try arena.alloc(MergedSlot, groups);
-    if (whole) |w| {
-        var at: usize = 0;
-        for (0..plan.ids) |id| if (w.group(id)) |g| {
-            slots[at] = .{ .key = &.{}, .first = g.first(), .idx = id };
-            at += 1;
-        };
-    }
-    try sortSlotsByFirst(arena, slots, n);
+    const whole, const slots = try merged(gpa, own, sides, plan.ids);
+    defer gpa.free(slots);
+    try sortSlotsByFirst(gpa, slots, n);
     merge.end(.merge, profile.args(.{}));
 
     const finalize = profile.Span.begin(prof);
     defer finalize.end(.finalize, profile.args(.{}));
-    var r = try answer(gpa, arena, b, plan, domain, whole, slots);
+    var r = try answer(gpa, arena, b, plan, &p.domain, whole, slots);
     r.timings.decode_wall_ns = @intCast(t1 - t0);
     for (workers) |*w| {
         r.rows_in += w.rows_in;
@@ -250,6 +295,75 @@ fn attempt(
     }
     return r;
 }
+
+/// The workers' tables added up in one of them, and the list of its groups. Null if no worker kept a row group.
+fn merged(
+    gpa: std.mem.Allocator,
+    own: std.mem.Allocator,
+    sides: []Tiles,
+    ids: usize,
+) !struct { ?*const coded.Table, []MergedSlot } {
+    const tables = try own.alloc(*coded.Table, sides.len);
+    var n: usize = 0;
+    for (sides) |*s| if (s.table) |*t| {
+        try t.finish();
+        tables[n] = t;
+        n += 1;
+    };
+    if (n == 0) return .{ null, &.{} };
+    // Below this many records to a thread, starting one costs more than it saves.
+    const stretches = try own.alloc(Stretch, std.math.clamp(ids * n >> 16, 1, sides.len));
+    for (stretches, 0..) |*s, i| s.* = .{
+        .tables = tables[0..n],
+        .lo = ids * i / stretches.len,
+        .hi = ids * (i + 1) / stretches.len,
+    };
+    const config: std.Thread.SpawnConfig = .{ .stack_size = 1 << 20 };
+    spawn.eachTask(Stretch, stretches, config, Stretch.add);
+    var groups: usize = 0;
+    for (stretches) |s| groups += s.groups orelse return error.NotProven;
+    const slots = try gpa.alloc(MergedSlot, groups);
+    var at: usize = 0;
+    for (stretches) |*s| {
+        s.slots = slots[at..][0..s.groups.?];
+        at += s.slots.len;
+    }
+    spawn.eachTask(Stretch, stretches, config, Stretch.list);
+    return .{ tables[0], slots };
+}
+
+/// Neighbouring keys' numbers, for one thread to add up in every table. A number has the same place in each, so no
+/// other thread touches what this one does, and the keys need no partitions of their own for it.
+const Stretch = struct {
+    tables: []const *coded.Table,
+    lo: usize,
+    hi: usize,
+    /// Null if a total left its type.
+    groups: ?usize = null,
+    slots: []MergedSlot = &.{},
+
+    /// So few at a time that the first table's are still near when the last one's are added.
+    const near = 1 << 10;
+
+    fn add(s: *Stretch) void {
+        var groups: usize = 0;
+        var lo = s.lo;
+        while (lo < s.hi) {
+            const hi = @min(s.hi, lo + near);
+            for (s.tables[1..]) |t| s.tables[0].merge(t, lo, hi) catch return;
+            for (lo..hi) |id| groups += @intFromBool(s.tables[0].group(id) != null);
+            lo = hi;
+        }
+        s.groups = groups;
+    }
+    fn list(s: *Stretch) void {
+        var at: usize = 0;
+        for (s.lo..s.hi) |id| if (s.tables[0].group(id)) |g| {
+            s.slots[at] = .{ .key = &.{}, .first = g.first(), .idx = id };
+            at += 1;
+        };
+    }
+};
 
 /// What the answer's rows read of a group.
 const View = struct {

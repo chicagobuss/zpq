@@ -30,6 +30,11 @@ const hll = @import("aggregate/hll.zig");
 const diag_mod = @import("../diag.zig");
 const Diag = diag_mod.Diag;
 const sql_literals = @import("sql_literals.zig");
+const rules_mod = @import("../rules.zig");
+const resolver_mod = @import("../resolver.zig");
+const Rules = rules_mod.Rules;
+const Resolver = resolver_mod.Resolver;
+const SingleTableResolver = resolver_mod.SingleTableResolver;
 
 pub const Error = error{
     EmptyExpr,
@@ -325,8 +330,78 @@ pub fn parseSelect(arena: std.mem.Allocator, src: []const u8, file: *const schem
     return parseSelectOf(true, arena, src, file, diag);
 }
 
+pub const ParseFailure = struct {
+    err: Error,
+    diag: Diag = .{},
+};
+
+pub const SelectSyntaxPrefix = struct {
+    items: []const syntax.SelectItem,
+    tail_err: ?ParseFailure = null,
+};
+
+pub const AggSyntaxPrefix = struct {
+    calls: []const syntax.Aggregate,
+    tail_err: ?ParseFailure = null,
+};
+
 pub fn parseSelectSyntax(arena: std.mem.Allocator, src: []const u8) Error![]syntax.SelectItem {
     return parseSelectOf(false, arena, src, undefined, null);
+}
+
+/// Parse comma-separated GROUP BY / select items without binding, retaining the
+/// valid leading items and recording the first syntax error and diagnostic so
+/// callers bind the prefix before reporting the trailing syntax error.
+pub fn parseSelectSyntaxPrefix(arena: std.mem.Allocator, src: []const u8) error{OutOfMemory}!SelectSyntaxPrefix {
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    if (trimmed.len == 0) return .{ .items = &.{}, .tail_err = .{ .err = error.EmptyExpr } };
+    var items: std.ArrayList(syntax.SelectItem) = .empty;
+    var lex: Lexer = .{ .src = trimmed };
+    while (true) {
+        var item_diag: Diag = .{};
+        lex.diag = &item_diag;
+        const item_start = lex.pos;
+        const e = parseExpr(false, arena, &lex, undefined) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+        };
+        const expr_end = lex.pos;
+        var alias: ?[]const u8 = null;
+        const after = lex.peek() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+        };
+        if (after.kind == .ident and asciiEqIgnoreCase(after.text, "AS")) {
+            _ = lex.next() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+            };
+            const id = lex.next() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+            };
+            if (id.kind != .ident) return .{ .items = items.items, .tail_err = .{ .err = error.ExpectedIdentifier, .diag = item_diag } };
+            alias = aliasName(arena, id.text) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+            };
+        }
+        try items.append(arena, .{
+            .expr = e,
+            .alias = alias,
+            .display = std.mem.trim(u8, lex.src[item_start..expr_end], " \t\r\n"),
+        });
+        const sep = lex.next() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .items = items.items, .tail_err = .{ .err = err, .diag = item_diag } };
+        };
+        switch (sep.kind) {
+            .eof => break,
+            .comma => continue,
+            else => return .{ .items = items.items, .tail_err = .{ .err = error.TrailingTokens, .diag = item_diag } },
+        }
+    }
+    return .{ .items = items.items };
 }
 
 pub fn parseAggList(arena: std.mem.Allocator, src: []const u8, file: *const schema.FileMetaData, diag: ?*Diag) Error![]agg.AggCall {
@@ -337,37 +412,77 @@ pub fn parseAggSyntax(arena: std.mem.Allocator, src: []const u8) Error![]syntax.
     return parseAggListOf(false, arena, src, undefined, null);
 }
 
+/// Parse comma-separated aggregate calls without binding, retaining the valid
+/// leading calls and recording the first syntax error and diagnostic so
+/// `sum(missing), bogus(k)` binds `sum(missing)` before reporting `bogus`.
+pub fn parseAggSyntaxPrefix(arena: std.mem.Allocator, src: []const u8) error{OutOfMemory}!AggSyntaxPrefix {
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    if (trimmed.len == 0) return .{ .calls = &.{}, .tail_err = .{ .err = error.EmptyAggregate } };
+    var calls: std.ArrayList(syntax.Aggregate) = .empty;
+    var lex: Lexer = .{ .src = trimmed };
+    while (true) {
+        var item_diag: Diag = .{};
+        lex.diag = &item_diag;
+        const call = parseAggCall(false, arena, &lex, undefined) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .calls = calls.items, .tail_err = .{ .err = err, .diag = item_diag } };
+        };
+        try calls.append(arena, call);
+        const sep = lex.next() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .calls = calls.items, .tail_err = .{ .err = err, .diag = item_diag } };
+        };
+        switch (sep.kind) {
+            .eof => break,
+            .comma => continue,
+            else => return .{ .calls = calls.items, .tail_err = .{ .err = error.TrailingTokens, .diag = item_diag } },
+        }
+    }
+    return .{ .calls = calls.items };
+}
+
 /// The syntax tree's depth is checked even when it arrived over a structured request.
 pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag) Error!ast.Expr {
-    return bindSyntaxAt(arena, node, file, diag, 0);
+    const r = SingleTableResolver.init(file);
+    return bindSyntaxWith(arena, node, r.resolver(), Rules.sql, diag);
+}
+
+pub fn bindSyntaxWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!ast.Expr {
+    return bindSyntaxAtWith(arena, node, resolver, rules, diag, 0);
 }
 
 /// `bindSyntax` for an expression that starts at `level`, counted from the top of the tree it hangs in (a comparison's
 /// side): the budget carries across.
 pub fn bindSyntaxIn(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, level: u32) Error!ast.Expr {
-    return bindSyntaxAt(arena, node, file, diag, level);
+    const r = SingleTableResolver.init(file);
+    return bindSyntaxInWith(arena, node, r.resolver(), Rules.sql, diag, level);
 }
 
-fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Expr {
-    if (depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+pub fn bindSyntaxInWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag, level: u32) Error!ast.Expr {
+    return bindSyntaxAtWith(arena, node, resolver, rules, diag, level);
+}
+
+fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag, depth: u32) Error!ast.Expr {
+    const file = resolver.meta;
+    if (depth > rules.limits.recursion) return error.ExpressionTooDeep;
     return switch (node) {
-        .column => |name| bindColumn(arena, file, name, diag),
+        .column => |name| bindColumnWith(arena, resolver, name, diag),
         .number => |n| bindSyntaxNumber(n.token, n.floating),
         .string => |value| .{ .literal = .{ .str = value } },
         .bool_ => |v| .{ .literal = .{ .bool_ = v } },
         .null_ => .{ .literal = .null_ },
-        .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
-        .plus => |inner| bindPlus(try bindSyntaxAt(arena, inner.*, file, diag, depth + 1)),
+        .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1)),
+        .plus => |inner| bindPlus(try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1)),
         // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
         // carries it as a binary one is refused here, whichever wire version brought it.
         .binary => |b| blk: {
             if (b.op == .neg) return error.BadOperator;
-            break :blk bindBinop(arena, file, diag, b.op, try bindSyntaxAt(arena, b.left.*, file, diag, depth + 1), try bindSyntaxAt(arena, b.right.*, file, diag, depth + 1));
+            break :blk bindBinop(arena, file, diag, b.op, try bindSyntaxAtWith(arena, b.left.*, resolver, rules, diag, depth + 1), try bindSyntaxAtWith(arena, b.right.*, resolver, rules, diag, depth + 1));
         },
         .call => |c| blk: {
             const func = resolveFunc(c.name) orelse {
                 if (diag != null) for (c.args) |arg| {
-                    const e = bindSyntaxAt(arena, arg.*, file, null, depth + 1) catch continue;
+                    const e = bindSyntaxAtWith(arena, arg.*, resolver, rules, null, depth + 1) catch continue;
                     if (!e.isInt96()) continue;
                     const d = noteMismatch(diag) orelse break;
                     d.what.append(c.name);
@@ -386,20 +501,20 @@ fn bindSyntaxAt(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema
             const args = try arena.alloc(*ast.Expr, c.args.len);
             for (c.args, args) |arg, *out| {
                 out.* = try arena.create(ast.Expr);
-                out.*.* = try bindSyntaxAt(arena, arg.*, file, diag, depth + 1);
+                out.*.* = try bindSyntaxAtWith(arena, arg.*, resolver, rules, diag, depth + 1);
             }
             break :blk bindNamedCall(arena, file, diag, c.name, func, args);
         },
         .cast_text => |inner| blk: {
             const args = try arena.alloc(*ast.Expr, 1);
             args[0] = try arena.create(ast.Expr);
-            args[0].* = try bindSyntaxAt(arena, inner.*, file, diag, depth + 1);
+            args[0].* = try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1);
             break :blk bindCall(arena, file, .cast_text, args) catch |err| noteCall(err, diag, file, "CAST", .cast_text, args);
         },
         .case_ => |c| blk: {
             const whens = try arena.alloc(ast.Case.When, c.whens.len);
-            for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntaxIn(arena, w.cond, file, diag, depth), .then = try bindNullableSyntax(arena, w.then, file, diag, depth + 1) };
-            break :blk bindCase(arena, file, diag, whens, try bindNullableSyntax(arena, c.else_, file, diag, depth + 1));
+            for (c.whens, whens) |w, *out| out.* = .{ .cond = try filter_parser.bindSyntaxInWith(arena, w.cond, resolver, rules, diag, depth), .then = try bindNullableSyntaxWith(arena, w.then, resolver, rules, diag, depth + 1) };
+            break :blk bindCase(arena, file, diag, whens, try bindNullableSyntaxWith(arena, c.else_, resolver, rules, diag, depth + 1));
         },
     };
 }
@@ -415,10 +530,10 @@ fn bindSyntaxNumber(token: []const u8, floating: bool) Error!ast.Expr {
     return bindNumber(number.text, false);
 }
 
-fn bindNullableSyntax(arena: std.mem.Allocator, node: ?*const syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!?*ast.Expr {
+fn bindNullableSyntaxWith(arena: std.mem.Allocator, node: ?*const syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag, depth: u32) Error!?*ast.Expr {
     const n = node orelse return null;
     const out = try arena.create(ast.Expr);
-    out.* = try bindSyntaxAt(arena, n.*, file, diag, depth);
+    out.* = try bindSyntaxAtWith(arena, n.*, resolver, rules, diag, depth);
     return out;
 }
 
@@ -430,14 +545,20 @@ fn checkSketchColumn(func: agg.AggFunc, arg: ?ast.Expr, file: *const schema.File
 }
 
 pub fn bindAggSyntax(arena: std.mem.Allocator, node: syntax.Aggregate, file: *const schema.FileMetaData, diag: ?*Diag) Error!agg.AggCall {
-    const arg = if (node.arg) |arg| try bindSyntax(arena, arg, file, diag) else null;
-    const where = if (node.where) |f| try filter_parser.bindSyntax(arena, f, file, diag) else null;
+    const r = SingleTableResolver.init(file);
+    return bindAggSyntaxWith(arena, node, r.resolver(), Rules.forDialect(if (node.sql_temporals) .sql else .flags), diag);
+}
+
+pub fn bindAggSyntaxWith(arena: std.mem.Allocator, node: syntax.Aggregate, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!agg.AggCall {
+    const file = resolver.meta;
+    const arg = if (node.arg) |arg| try bindSyntaxWith(arena, arg, resolver, rules, diag) else null;
+    const where = if (node.where) |f| try filter_parser.bindSyntaxWith(arena, f, resolver, rules, diag) else null;
     if (arg == null and node.func != .count) return error.StarOnlyValidInCount;
     if (node.state and node.func != .avg) return error.BadAggArg;
-    if (node.sql_temporals and (node.func == .sum or node.func == .avg) and arg != null and arg.?.temporal() != null)
+    if (rules.temporalAgg(node.func) == .refuse and arg != null and arg.?.temporal() != null)
         return noteAggError(error.UnsupportedAggType, diag, file, node.func, arg, null);
     checkSketchColumn(node.func, arg, file) catch |err| return noteAggError(err, diag, file, node.func, arg, null);
-    const second = if (node.arg2) |a| try bindSyntax(arena, a, file, diag) else null;
+    const second = if (node.arg2) |a| try bindSyntaxWith(arena, a, resolver, rules, diag) else null;
     return bindAggregate(node.func, arg, second, where, node.alias, node.default_name, node.state, node.boolean_only) catch |err|
         noteAggError(err, diag, file, node.func, arg, second);
 }
@@ -1827,7 +1948,7 @@ fn parseAggCall(
 
         if (body.len < 6 or !asciiEqIgnoreCase(body[0..5], "WHERE")) return error.ExpectedWhere;
         const pred_str = std.mem.trim(u8, body[5..], " \t\r\n");
-        where = if (bound) try filter_parser.parse(arena, pred_str, file, lex.diag) else try filter_parser.parseSyntax(arena, pred_str);
+        where = if (bound) try filter_parser.parse(arena, pred_str, file, lex.diag) else try filter_parser.parseSyntaxWithDiag(arena, pred_str, lex.diag);
     }
 
     // 5. Optional AS alias. Default = function name (sum / count / ...), with the call's text kept for when that
@@ -1918,7 +2039,13 @@ pub fn resolveAggFunc(name: []const u8) ?agg.AggFunc {
 
 /// Shared semantic builders: SQL and structured syntax bind without recreating fragment text.
 pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, name: []const u8, diag: ?*Diag) Error!ast.Expr {
-    const col_idx = metadata.resolveColumn(file, name) catch |err| {
+    const r = SingleTableResolver.init(file);
+    return bindColumnWith(arena, r.resolver(), name, diag);
+}
+
+fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8, diag: ?*Diag) Error!ast.Expr {
+    const file = resolver.meta;
+    const resolved = resolver.resolveName(name, diag) catch |err| {
         if (err == error.AmbiguousColumn) Diag.set(diag, name, .{ .ambiguous_column = .{
             .parser = .expression,
             .hint = metadata.ambiguityHint(file, name),
@@ -1927,7 +2054,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
         if (err == error.UnknownColumn) {
             const leaves = metadata.resolveProjection(arena, file, name) catch &.{};
             if (leaves.len > 0) {
-                const path = (try metadata.leafPathSegments(arena, file, leaves[0])) orelse return err;
+                const path = (try metadata.leafPathSegments(arena, file, leaves[0])) orelse return error.UnknownColumn;
                 const example = try std.mem.join(arena, ".", path);
                 Diag.set(diag, name, .{ .nested_selected = .{
                     .example = .of(example),
@@ -1936,10 +2063,15 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
                 return error.NestedColumnSelected;
             }
             if (diag) |d| d.unknown.set(name);
+            return error.UnknownColumn;
         }
-        return err;
+        return switch (err) {
+            error.AmbiguousColumn => error.AmbiguousColumn,
+            else => error.UnknownColumn,
+        };
     };
-    const elem = metadata.leafSchemaElement(file, col_idx) orelse return error.UnknownColumn;
+    const col_idx = resolved.slot;
+    const elem = resolved.elem;
     const phys = elem.type orelse return error.UnsupportedColumnType;
     // DECIMAL columns are exact: expressions and aggregates read the unscaled integers the consumer decodes
     // beside the f64 view (see core/parquet/decimal.zig `decodeColumnExact`).
@@ -1976,10 +2108,7 @@ pub fn bindColumn(arena: std.mem.Allocator, file: *const schema.FileMetaData, na
             .utc = columnUtc(&elem),
             .bytes = if (expr_type == .str) columnBytes(&elem).bytes else .text,
             .fixed_len = if (expr_type == .str) columnBytes(&elem).fixed_len else null,
-            .nullable = blk: {
-                const path = (try metadata.leafPathSegments(arena, file, col_idx)) orelse break :blk true;
-                break :blk file.settledLevels(path).max_def > 0;
-            },
+            .nullable = resolved.nullable,
         },
     };
 }

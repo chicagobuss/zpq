@@ -3688,6 +3688,10 @@ fn runCharged(
     const col_types_tmp = try scan_binding.groupColTypes(scratch, outputs, keys, calls, agg_sources, &metas[0]);
     var post_plan_val: result_program.PostPlan = undefined;
     const post_plan: ?*const result_program.PostPlan = if (args.result_order.post) blk: {
+        if (args.bound_aggregate) |b| if (b.layout) |lay| if (lay.post_plan) |*pp| {
+            if (pp.width > result_program.max_post_cols) return error.DirectFoldFallback;
+            break :blk pp;
+        };
         post_plan_val = result_program.PostPlan.init(
             scratch,
             args.select_cols.?,
@@ -3696,6 +3700,7 @@ fn runCharged(
             calls,
             agg_sources,
         ) catch return error.DirectFoldFallback;
+        if (post_plan_val.width > result_program.max_post_cols) return error.DirectFoldFallback;
         break :blk &post_plan_val;
     } else null;
     const sink = try Drain.init(scratch, args, &layout, outputs, col_types_tmp);

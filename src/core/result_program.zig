@@ -60,6 +60,9 @@ pub const ResultProgram = struct {
     workers: usize = 1,
     /// The query's ledger, which the rows a repeat makes draw from (`repeatRows`).
     budget: ?*core_memory.SharedBudget = null,
+    /// Pre-compiled post-aggregate plan from `core/meaning.zig`. When set, `finishPost` reuses its
+    /// compiled programs, column types, duplicate-name check, and HAVING lane check directly.
+    post_plan: ?*const PostPlan = null,
 
     /// The order the strategies before this stage may cut by. A cut ranks groups before HAVING has dropped any, so
     /// under HAVING it would keep the top rows of the wrong set and underfill the answer: the limit is masked there,
@@ -337,51 +340,61 @@ pub const ResultProgram = struct {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const types = try arena.alloc(scan.GroupColType, width);
-        const ints = try arena.alloc(?expr_ast.IntType, width);
-        const programs = try arena.alloc(?*const Compiled, width);
-        const means = try arena.alloc(bool, width);
-        @memset(means, false);
-        var raw: usize = 0;
-        // Without GROUP BY every scanned column is an aggregate (`.named`); with it, the `.agg` ones are, and each takes
-        // the next call, as the scan binds them.
-        var next_call: usize = 0;
-        for (0..width) |j| {
-            programs[j] = null;
-            ints[j] = null;
-            const role = self.column(j).role;
-            if (role == .derived) continue;
-            types[j] = raw_types[raw];
-            raw += 1;
-            if (role == .agg or role == .named) {
-                if (next_call < self.calls.len) {
-                    const source = if (next_call < self.sources.len) self.sources[next_call] else null;
-                    ints[j] = scan.GroupColType.intType(self.calls[next_call], source);
-                    means[j] = self.calls[next_call].result == .avg_dec;
+        var programs: []const ?*const Compiled = undefined;
+        var types: []const scan.GroupColType = undefined;
+        if (self.post_plan) |pp| {
+            std.debug.assert(pp.width == width);
+            programs = pp.programs;
+            types = pp.types;
+        } else {
+            const types_mut = try arena.alloc(scan.GroupColType, width);
+            const programs_mut = try arena.alloc(?*const Compiled, width);
+            const ints = try arena.alloc(?expr_ast.IntType, width);
+            const means = try arena.alloc(bool, width);
+            @memset(means, false);
+            var raw: usize = 0;
+            // Without GROUP BY every scanned column is an aggregate (`.named`); with it, the `.agg` ones are, and each takes
+            // the next call, as the scan binds them.
+            var next_call: usize = 0;
+            for (0..width) |j| {
+                programs_mut[j] = null;
+                ints[j] = null;
+                const role = self.column(j).role;
+                if (role == .derived) continue;
+                types_mut[j] = raw_types[raw];
+                raw += 1;
+                if (role == .agg or role == .named) {
+                    if (next_call < self.calls.len) {
+                        const source = if (next_call < self.sources.len) self.sources[next_call] else null;
+                        ints[j] = scan.GroupColType.intType(self.calls[next_call], source);
+                        means[j] = self.calls[next_call].result == .avg_dec;
+                    }
+                    next_call += 1;
                 }
-                next_call += 1;
             }
-        }
-        std.debug.assert(raw == out.group_cols.?.len);
-        for (0..width) |j| {
-            const spec = self.column(j);
-            if (spec.role != .derived) continue;
-            const program = try compile(arena, spec.post.?.*, types, .{ .ints = ints });
-            programs[j] = program;
-            types[j] = program.ty.column();
-        }
-        for (0..self.select.len) |j| for (0..j) |i| {
-            if (std.ascii.eqlIgnoreCase(self.columnName(i), self.columnName(j))) return error.DuplicateOutputColumn;
-        };
-        if (self.order.having) |h| {
-            const columns = try arena.alloc(Comparand, width);
-            for (columns, types, 0..) |*kind, t, j| {
-                kind.* = comparand(t);
-                if (kind.* == .exact) for (means, 0..) |mean, k| {
-                    if (mean and self.readsThrough(j, self.scanColumn(k).?, 0)) kind.* = .mean;
-                };
+            std.debug.assert(raw == out.group_cols.?.len);
+            for (0..width) |j| {
+                const spec = self.column(j);
+                if (spec.role != .derived) continue;
+                const program = try compile(arena, spec.post.?.*, types_mut, .{ .ints = ints });
+                programs_mut[j] = program;
+                types_mut[j] = program.ty.column();
             }
-            try checkHaving(h.*, columns);
+            for (0..self.select.len) |j| for (0..j) |i| {
+                if (std.ascii.eqlIgnoreCase(self.columnName(i), self.columnName(j))) return error.DuplicateOutputColumn;
+            };
+            if (self.order.having) |h| {
+                const columns = try arena.alloc(Comparand, width);
+                for (columns, types_mut, 0..) |*kind, t, j| {
+                    kind.* = comparand(t);
+                    if (kind.* == .exact) for (means, 0..) |mean, k| {
+                        if (mean and self.readsThrough(j, self.scanColumn(k).?, 0)) kind.* = .mean;
+                    };
+                }
+                try checkHaving(h.*, columns);
+            }
+            programs = programs_mut;
+            types = types_mut;
         }
         try self.widen(gpa, out, col_types, programs, types);
 
@@ -765,7 +778,6 @@ pub const PostPlan = struct {
         sources: []const ?schema.SchemaElement,
     ) Error!PostPlan {
         const width = select.len + order.hidden.len;
-        if (width > max_post_cols) return error.PostAggTypeUnknown;
         const rp: ResultProgram = .{
             .order = order,
             .select = select,

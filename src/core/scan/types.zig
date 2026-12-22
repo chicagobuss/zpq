@@ -630,4 +630,8 @@ pub const BoundAggregate = struct {
     keys: ?[]const expr_ast.Expr = null,
     outputs: ?[]const BoundOutputColumn = null,
     filter: ?filter_ast.Filter,
+    /// Full typed result layout bound once by `core/meaning.zig` (null only for synthetic internal sub-scans).
+    layout: ?*const @import("../meaning.zig").ResultLayout = null,
+    /// Ledger charge of the attached expression program (owned by `meaning.BoundCache` / `bound_plan.Cache`).
+    program_charged: usize = 0,
 };

@@ -33,6 +33,7 @@ pub const KeyNames = struct {
     /// SQL names its result columns from the SELECT list; an unaliased expression key it does not select has no name
     /// to give and needs none.
     sql: bool = false,
+    resolver: ?@import("../resolver.zig").Resolver = null,
 
     pub fn init(arena: std.mem.Allocator, meta: *const schema.FileMetaData, items: []const expr_ast.SelectItem) !KeyNames {
         const labels = try arena.alloc(?[]const u8, items.len);
@@ -43,11 +44,14 @@ pub const KeyNames = struct {
     }
 
     /// Key `k`'s output label: its alias, else its column's label. A key that is neither needs an alias.
-    fn label(self: *KeyNames, k: usize) Error![]const u8 {
+    pub fn label(self: *KeyNames, k: usize) Error![]const u8 {
         if (self.labels[k]) |l| return l;
         const item = self.items[k];
         const l = item.alias orelse switch (item.expr) {
-            .col_ref => |ref| try leafLabel(self.arena, self.meta, ref.col_idx),
+            .col_ref => |ref| if (self.resolver) |r|
+                try r.label(self.arena, ref.col_idx)
+            else
+                try leafLabel(self.arena, self.meta, ref.col_idx),
             else => if (self.sql) "" else return error.GroupKeyAliasRequired,
         };
         self.labels[k] = l;
@@ -185,6 +189,13 @@ pub fn checkAggAliases(agg_calls: []const expr_agg.AggCall, diag: ?*Diag) Error!
     return checkDistinctOutputNames(expr_agg.AggCall, agg_calls, aggAlias, diag);
 }
 
+pub const OutputBindOptions = struct {
+    select_cols: ?[]const expr_ast.SelectColumn = null,
+    hidden: []const expr_ast.SelectColumn = &.{},
+    column_order: ?[]const u8 = null,
+    diag: ?*Diag = null,
+};
+
 /// Bind the GROUP BY output columns and check their names up front, before any scanning: no aggregate alias twice,
 /// no output name twice, and no name that matches both a key and an aggregate. A clash would otherwise surface as one
 /// column silently showing another's values.
@@ -195,10 +206,25 @@ pub fn bindGroupOutputs(
     meta: *const schema.FileMetaData,
     args: MultiAggArgs,
 ) ![]const BoundOutputColumn {
-    try checkAggAliases(agg_calls, args.diag);
+    return bindGroupOutputsWith(arena, keys, agg_calls, meta, .{
+        .select_cols = args.select_cols,
+        .hidden = args.result_order.hidden,
+        .column_order = args.column_order,
+        .diag = args.diag,
+    });
+}
+
+pub fn bindGroupOutputsWith(
+    arena: std.mem.Allocator,
+    keys: *KeyNames,
+    agg_calls: []const expr_agg.AggCall,
+    meta: *const schema.FileMetaData,
+    opts: OutputBindOptions,
+) ![]const BoundOutputColumn {
+    try checkAggAliases(agg_calls, opts.diag);
     for (keys.items, 0..) |item, k| {
         if (item.expr.isInterval()) {
-            if (args.diag) |d| {
+            if (opts.diag) |d| {
                 const name = keys.label(k) catch "";
                 var what = diag_mod.Text.of("GROUP BY / DISTINCT on INTERVAL");
                 if (name.len > 0) {
@@ -218,20 +244,20 @@ pub fn bindGroupOutputs(
             _ = keys.label(k) catch |err| {
                 if (err == error.DuplicateOutputColumn) {
                     const segments = (try metadata.leafPathSegments(arena, meta, item.expr.col_ref.col_idx)).?;
-                    Diag.setColumn(args.diag, try metadata.quotePath(arena, segments));
+                    Diag.setColumn(opts.diag, try metadata.quotePath(arena, segments));
                 }
                 return err;
             };
         }
     }
-    if (sqlBound(args.select_cols)) return bindSqlOutputs(arena, keys, agg_calls, args);
-    const specs = try groupOutputSpecs(arena, keys, agg_calls, args.select_cols, args.column_order);
+    if (sqlBound(opts.select_cols)) return bindSqlOutputsWith(arena, keys, agg_calls, opts);
+    const specs = try groupOutputSpecs(arena, keys, agg_calls, opts.select_cols, opts.column_order);
     const bound = try arena.alloc(BoundOutputColumn, specs.len);
     for (specs, bound) |spec, *out| {
-        const src = try resolveOutputColumn(keys, agg_calls, spec, args.diag);
+        const src = try resolveOutputColumn(keys, agg_calls, spec, opts.diag);
         out.* = .{ .source = src, .name = try groupOutputName(keys, spec, src) };
     }
-    try checkDistinctOutputNames(BoundOutputColumn, bound, boundName, args.diag);
+    try checkDistinctOutputNames(BoundOutputColumn, bound, boundName, opts.diag);
     return bound;
 }
 
@@ -339,14 +365,14 @@ pub fn sqlBound(select_cols: ?[]const expr_ast.SelectColumn) bool {
 /// is the GROUP BY key it equals as a bound expression (`Expr.eql`: `"r"."v"` and `r.v` are one key exactly when
 /// they bind one column). Visible names: an alias, else a column key's label, else the item as written. Hidden
 /// columns have no name and are dropped before any output sees them.
-fn bindSqlOutputs(
+fn bindSqlOutputsWith(
     arena: std.mem.Allocator,
     keys: *KeyNames,
     agg_calls: []const expr_agg.AggCall,
-    args: MultiAggArgs,
+    opts: OutputBindOptions,
 ) ![]const BoundOutputColumn {
-    const visible = args.select_cols.?;
-    const hidden = args.result_order.hidden;
+    const visible = opts.select_cols.?;
+    const hidden = opts.hidden;
     // A derived column is computed from the others once the groups are complete (`ResultProgram`): the scan fills
     // nothing for it, so it has no slot.
     var slots: usize = 0;
@@ -369,9 +395,9 @@ fn bindSqlOutputs(
                 break :blk .{ .agg = next_agg - 1 };
             },
             .key, .named => blk: {
-                const e = spec.bound_expr orelse try expr_parser.parseExprOnly(arena, spec.expr, keys.meta, args.diag);
+                const e = spec.bound_expr orelse try expr_parser.parseExprOnly(arena, spec.expr, keys.meta, opts.diag);
                 for (keys.items, 0..) |item, k| if (item.expr.eql(e)) break :blk .{ .key = k };
-                Diag.setColumn(args.diag, exprName(spec));
+                Diag.setColumn(opts.diag, exprName(spec));
                 return error.ColumnMustBeGrouped;
             },
             .derived => unreachable,
@@ -383,7 +409,7 @@ fn bindSqlOutputs(
         bound[at] = .{ .source = source, .name = name };
         at += 1;
     }
-    try checkDistinctOutputNames(BoundOutputColumn, bound[0..shown], boundName, args.diag);
+    try checkDistinctOutputNames(BoundOutputColumn, bound[0..shown], boundName, opts.diag);
     return bound;
 }
 
@@ -514,7 +540,7 @@ pub fn leafSchemaElem(meta: *const schema.FileMetaData, leaf_idx: usize) schema.
 }
 
 /// The name an output column's expression gives: its text, unquoted unless it is a quoted path.
-fn exprName(spec: expr_ast.SelectColumn) []const u8 {
+pub fn exprName(spec: expr_ast.SelectColumn) []const u8 {
     return stripQuotes(std.mem.trim(u8, spec.expr, " "));
 }
 

@@ -861,11 +861,12 @@ test "meaning: Dialect.wasm pins current browser ABI behavior" {
     const a = arena.allocator();
 
     var elems = [_]schema.SchemaElement{
-        testRootElem(4),
+        testRootElem(5),
         testColElem("k", .INT64, .OPTIONAL, null),
         testColElem("a", .INT64, .OPTIONAL, null),
         testColElem("s", .BYTE_ARRAY, .OPTIONAL, .UTF8),
         testColElem("d", .INT32, .OPTIONAL, .DATE),
+        testColElem("f", .FLOAT, .OPTIONAL, null),
     };
     const meta = makeTestMeta(&elems);
     const str = SingleTableResolver.init(&meta);
@@ -881,10 +882,13 @@ test "meaning: Dialect.wasm pins current browser ABI behavior" {
     const p_colcmp = ParsedQuery.fromSyntax(&q_colcmp, Rules.wasm, .{}, null);
     try t.expectError(error.BadValue, bindAggregate(a, &p_colcmp, str.resolver(), .{}));
 
-    // `s = 2` compares as text (not CAST), `d > 19724` reads ticks, and `sum(d)` sums raw ticks.
+    // `s = 2` compares as text (not CAST), `d > 19724` reads ticks, and `sum(d)` / `avg(d)` read raw ticks.
     const q_wasm_ok: syntax.Query = .{
         .aggregate = true,
-        .calls = &.{.{ .func = .sum, .arg = .{ .column = "d" }, .where = null, .alias = "sd", .default_name = null }},
+        .calls = &.{
+            .{ .func = .sum, .arg = .{ .column = "d" }, .where = null, .alias = "sd", .default_name = null },
+            .{ .func = .avg, .arg = .{ .column = "d" }, .where = null, .alias = "ad", .default_name = null },
+        },
         .filter = .{ .and_ = &.{
             .{ .comparison = .{ .operand = .{ .column = "s" }, .op = .Eq, .value = .{ .sql_int = "2" } } },
             .{ .comparison = .{ .operand = .{ .column = "d" }, .op = .Gt, .value = .{ .sql_int = "19724" } } },
@@ -892,10 +896,66 @@ test "meaning: Dialect.wasm pins current browser ABI behavior" {
     };
     const p_ok = ParsedQuery.fromSyntax(&q_wasm_ok, Rules.wasm, .{}, null);
     const b_ok = try bindAggregate(a, &p_ok, str.resolver(), .{});
+    try t.expectEqual(@as(usize, 2), b_ok.calls.len);
     try t.expect(b_ok.filter.? == .and_filter);
     // `filter_ast.join` ranks fixed-width predicates (`d > 19724`) before string predicates (`s = '2'`).
     try t.expect(b_ok.filter.?.and_filter.children[0] == .int32);
     try t.expectEqual(@as(i32, 19724), b_ok.filter.?.and_filter.children[0].int32.value);
     try t.expect(b_ok.filter.?.and_filter.children[1] == .string);
     try t.expectEqualStrings("2", b_ok.filter.?.and_filter.children[1].string.value);
+
+    // Same `avg(d)` (without the WASM-only filter) is refused under SQL, pinning WASM's temporal divergence.
+    const q_avg_d: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .avg, .arg = .{ .column = "d" }, .where = null, .alias = "ad", .default_name = null }},
+    };
+    _ = try bindAggregate(a, &ParsedQuery.fromSyntax(&q_avg_d, Rules.wasm, .{}, null), str.resolver(), .{});
+    var sql_diag: Diag = .{};
+    try t.expectError(error.TypeMismatch, bindAggregate(a, &ParsedQuery.fromSyntax(&q_avg_d, Rules.sql, .{}, null), str.resolver(), .{ .diag = &sql_diag }));
+    try t.expectEqualStrings("avg(DATE)", sql_diag.detail.type_mismatch.what.get());
+
+    // `f = 0.1`, `f IN (0.1, 0.2)`, and `f BETWEEN 0.1 AND 0.5` round to f32 under WASM.
+    const q_feq: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null }},
+        .filter = .{ .comparison = .{ .operand = .{ .column = "f" }, .op = .Eq, .value = .{ .sql_number = "0.1" } } },
+    };
+    const b_feq = try bindAggregate(a, &ParsedQuery.fromSyntax(&q_feq, Rules.wasm, .{}, null), str.resolver(), .{});
+    try t.expect(b_feq.filter.? == .float);
+    try t.expectEqual(@as(f32, 0.1), b_feq.filter.?.float.value);
+
+    const q_fin: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null }},
+        .filter = .{ .in_list = .{
+            .operand = .{ .column = "f" },
+            .values = &.{ .{ .sql_number = "0.1" }, .{ .sql_number = "0.2" } },
+            .negate = false,
+        } },
+    };
+    const b_fin = try bindAggregate(a, &ParsedQuery.fromSyntax(&q_fin, Rules.wasm, .{}, null), str.resolver(), .{});
+    try t.expect(b_fin.filter.? == .or_filter);
+    try t.expectEqual(@as(usize, 2), b_fin.filter.?.or_filter.children.len);
+    try t.expect(b_fin.filter.?.or_filter.children[0] == .float);
+    try t.expectEqual(@as(f32, 0.1), b_fin.filter.?.or_filter.children[0].float.value);
+    try t.expect(b_fin.filter.?.or_filter.children[1] == .float);
+    try t.expectEqual(@as(f32, 0.2), b_fin.filter.?.or_filter.children[1].float.value);
+
+    const q_fbt: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null }},
+        .filter = .{ .between = .{
+            .operand = .{ .column = "f" },
+            .low = .{ .sql_number = "0.1" },
+            .high = .{ .sql_number = "0.5" },
+            .negate = false,
+        } },
+    };
+    const b_fbt = try bindAggregate(a, &ParsedQuery.fromSyntax(&q_fbt, Rules.wasm, .{}, null), str.resolver(), .{});
+    try t.expect(b_fbt.filter.? == .and_filter);
+    try t.expectEqual(@as(usize, 2), b_fbt.filter.?.and_filter.children.len);
+    try t.expect(b_fbt.filter.?.and_filter.children[0] == .float);
+    try t.expectEqual(@as(f32, 0.1), b_fbt.filter.?.and_filter.children[0].float.value);
+    try t.expect(b_fbt.filter.?.and_filter.children[1] == .float);
+    try t.expectEqual(@as(f32, 0.5), b_fbt.filter.?.and_filter.children[1].float.value);
 }

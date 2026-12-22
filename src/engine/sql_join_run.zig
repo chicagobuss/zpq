@@ -233,7 +233,7 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     joined.plan.diag = q.ctx.diag;
     joined.meta = try join_input.joinedSchema(q.ctx.gpa, a, joined.plan);
     const pq = plan.reader;
-    var source = syntax_plan.source(pq.syntax.?);
+    var source = try @import("meaning_plan.zig").sqlSource(a, pq.syntax.?, pq.result_order);
     const folds = try foldsInPlace(a, source, &joined.meta, q.ctx.diag);
     if (!folds and crossBudgetLimit(joined.plan)) joined.plan.max_output_bytes = o.store.budget.limit;
     if (folds) source.hash_join = joined;

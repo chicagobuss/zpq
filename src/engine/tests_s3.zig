@@ -1598,7 +1598,7 @@ test "regression: a footer-only S3 open leaves the plan cache bound to footers t
     const m = try @import("fanout_plan.zig").mergeable(a, "count(*) AS c, sum(x) AS sx", null, null);
     var cache: engine_types.bound_plan.Cache = .{};
     var args: QueryArgs = .{ .inputs = &.{"s3://bkt/t/f.parquet"}, .aggregate = "count(*) AS c, sum(x) AS sx" };
-    args.plan_source = @import("syntax_plan.zig").source(&m.query);
+    args.plan_source = try @import("meaning_plan.zig").fromSyntax(a, &m.query, @import("../core/meaning.zig").Rules.flags, .{}, null);
     args = args.withPlanCache(&cache);
     var opened = try openInputs(ctx, a, args, .{ .limit = args.max_memory, .footer_only = true });
     defer opened.deinit();

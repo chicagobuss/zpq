@@ -864,7 +864,7 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
         const ctx = schemas.local.ctx.?;
         const qa: engine.QueryArgs = .{
             .inputs = &.{"s3://bkt/w/fact.parquet"},
-            .plan_source = engine.syntax_plan.source(pq.syntax.?),
+            .plan_source = try engine.meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
             .remote_footers = &schemas.local.remote,
             .remote_read_policies = &schemas.local.read_policies,
             .filter = pq.filter_str,
@@ -897,7 +897,7 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
         const ctx = schemas.local.ctx.?;
         const qa: engine.QueryArgs = .{
             .inputs = &.{"s3://bkt/w/fact.parquet"},
-            .plan_source = engine.syntax_plan.source(pq.syntax.?),
+            .plan_source = try engine.meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
             .remote_footers = &schemas.local.remote,
             .remote_read_policies = &schemas.local.read_policies,
             .filter = pq.filter_str,

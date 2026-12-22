@@ -3,7 +3,7 @@
 const std = @import("std");
 const zpq = @import("../zpq.zig");
 const bound_plan = @import("bound_plan.zig");
-const syntax_plan = @import("syntax_plan.zig");
+const meaning_plan = @import("meaning_plan.zig");
 const types = @import("types.zig");
 const mem_stage = @import("mem_stage.zig");
 const sql_join_run = @import("sql_join_run.zig");
@@ -233,12 +233,15 @@ fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8, direct_rows: bo
         .left_anti = !engine_env.envDisables(ctx.env, "ZPQ_LEFT_ANTI"),
         .direct_join_rows = direct_rows,
     };
-    const pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
+    var pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
         try sql_parser.parseSqlPlanWith(open.arena, open.sql, open.admit);
     const name = pq.table_name;
     if (open.limit != null and pq.result_order.limit != null) {
         frontend.diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
         return error.BadArgs;
+    }
+    if (pq.syntax.?.keys != null and open.limit != null and pq.result_order.limit == null) {
+        pq.result_order.limit = @intCast(open.limit.?);
     }
     const joins = pq.syntax.?.join != null;
     var mem_table: ?*mem_stage.MemTable = null;
@@ -253,7 +256,7 @@ fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8, direct_rows: bo
     const remote = joins and schemas.local.remote_seen;
     return .{
         .pq = pq,
-        .plan_source = syntax_plan.source(pq.syntax.?),
+        .plan_source = try meaning_plan.sqlSource(open.arena, pq.syntax.?, pq.result_order),
         .inputs = inputs,
         .mem_table = mem_table,
         .remote_join = schemas.local.remote_seen,

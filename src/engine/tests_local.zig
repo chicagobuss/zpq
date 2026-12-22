@@ -1819,7 +1819,7 @@ test "a join whose group-join the budget refuses frees what it allocated, reques
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql.items, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
         try std.testing.expectError(error.JoinBuildExceedsBudget, runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{fact},
-            .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
             .filter = pq.filter_str,
             .group_by = pq.group_by_str,
@@ -1853,7 +1853,7 @@ fn boundJoin(
     })).?;
     const args: engine_types.QueryArgs = .{
         .inputs = &.{fact},
-        .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+        .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
         .aggregate = pq.aggregate_str,
         .filter = pq.filter_str,
         .group_by = pq.group_by_str,
@@ -1916,7 +1916,7 @@ test "a hashed join build answers and refuses alike whether its probes read its 
             if (runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
                 .inputs = &.{fact},
                 .output = out,
-                .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+                .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
                 .aggregate = pq.aggregate_str,
                 .filter = pq.filter_str,
                 .group_by = pq.group_by_str,
@@ -2015,7 +2015,7 @@ test "a join build's refusals do not depend on whether its heap can grow a block
             if (runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
                 .inputs = &.{fact},
                 .output = out,
-                .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+                .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
                 .aggregate = pq.aggregate_str,
                 .filter = pq.filter_str,
                 .group_by = pq.group_by_str,
@@ -2142,7 +2142,7 @@ test "concurrent builds the budget refuses at any point free what they allocated
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql.items, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
         var r = runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{fact},
-            .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
             .filter = pq.filter_str,
             .group_by = pq.group_by_str,
@@ -2203,7 +2203,7 @@ test "a group-join whose scan fails leaks nothing, request after request" {
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
         if (runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{probe},
-            .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
             .filter = pq.filter_str,
             .group_by = pq.group_by_str,
@@ -2477,7 +2477,7 @@ test "a row group with a join in its filter is not fused, and answers as the sam
     const overflows_before = slice_reader.test_overflows.load(.monotonic);
     const joined = try sortedGroupText(gpa, ctx, .{
         .inputs = &.{fixture},
-        .plan_source = @import("syntax_plan.zig").source(pq.syntax.?),
+        .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
         .aggregate = pq.aggregate_str,
         .filter = pq.filter_str,
         .group_by = pq.group_by_str,
@@ -2535,7 +2535,7 @@ test "an ILIKE prefilters with its fold: the rows a case-folded match keeps are 
         const replays_before = slice_reader.test_replays.load(.monotonic);
         const got = try sortedGroupText(gpa, ctx, .{
             .inputs = &.{fixture},
-            .plan_source = if (pq.syntax) |sx| @import("syntax_plan.zig").source(sx) else null,
+            .plan_source = if (pq.syntax) |sx| try @import("meaning_plan.zig").sqlSource(arena_state.allocator(), sx, pq.result_order) else null,
             .aggregate = pq.aggregate_str,
             .filter = pq.filter_str,
             .group_by = pq.group_by_str,

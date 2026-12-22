@@ -414,7 +414,10 @@ pub const Prepared = struct {
 
     fn bind(raw: *const anyopaque, arena: std.mem.Allocator, meta: *const schema.FileMetaData, diag: ?*Diag, options: plans.Options) anyerror!plans.Query {
         const self: *Prepared = @ptrCast(@alignCast(@constCast(raw)));
-        var q = try self.inner.bind_fn(self.inner.context, arena, meta, diag, options);
+        var inner_opts = options;
+        inner_opts.trust_stats = false;
+        inner_opts.attach_program = false;
+        var q = try self.inner.bind_fn(self.inner.context, arena, meta, diag, inner_opts);
         const a = switch (q) {
             .aggregate => |*a| a,
             .projection => |*p| {
@@ -794,7 +797,7 @@ const Task = struct {
     threads: usize,
     edge: Edge,
     build: syntax.Build,
-    query: ?*const syntax.Query = null,
+    query: ?*const @import("../core/meaning.zig").ParsedQuery = null,
     remote_footers: ?*const types.RemoteFooters = null,
     source_snapshots: ?*const types.SourceSnapshots = null,
     remote_read_policies: ?*const types.RemoteReadPolicies = null,
@@ -1229,9 +1232,9 @@ pub fn replicaFingerprint(p: *const Prepared, schema_fingerprint: [16]u8) [16]u8
 
 // Only bare, functionally dependent group keys can bypass the scan. Expressions and predicates keep
 // their eager payloads. A deferred column's NULLs are still read during the build, from its definition levels.
-fn deferredPayloads(a: std.mem.Allocator, query: ?*const syntax.Query, b: syntax.Build, fk: []const u8, meta: *const schema.FileMetaData, payload: []const usize) ![]const bool {
+fn deferredPayloads(a: std.mem.Allocator, query: ?*const @import("../core/meaning.zig").ParsedQuery, b: syntax.Build, fk: []const u8, meta: *const schema.FileMetaData, payload: []const usize) ![]const bool {
     const q = query orelse return &.{};
-    const keys = q.keys orelse return &.{};
+    const keys = (q.keys orelse return &.{}).items;
     // A deferred string is read back by the build's one integer key.
     if (b.key_more.len != 0) return &.{};
     const key_leaf = try metadata.resolveColumn(meta, b.key);
@@ -1259,9 +1262,9 @@ fn deferredPayloads(a: std.mem.Allocator, query: ?*const syntax.Query, b: syntax
             for (d.fk_more) |more| if (std.ascii.eqlIgnoreCase(more, name)) break :chain true;
         } else false;
         if (chained) continue;
-        if (q.filter) |f| if (predicateReads(f, name)) continue;
+        if (q.filter.pred) |f| if (predicateReads(f, name)) continue;
         if (b.filter) |f| if (predicateReads(f, own)) continue;
-        const read = for (q.calls) |c| {
+        const read = for (q.calls.calls) |c| {
             if (c.arg) |e2| if (exprReads(e2, name)) break true;
             if (c.arg2) |e2| if (exprReads(e2, name)) break true;
             if (c.where) |f| if (predicateReads(f, name)) break true;
@@ -1317,9 +1320,9 @@ fn fetchOf(base: usize, j: *const lookup.Join, p: usize) expr_ast.Fetch {
     return .{ .base = base, .ctx = j, .payload = p, .value = lookup.fetch, .batch = if (deferred != null) lookup.fetchBatch else null, .scratch = if (deferred) |d| d.scratch else null };
 }
 
-fn deferredSyntax(source: plans.Source) ?*const syntax.Query {
-    const q = @import("syntax_plan.zig").syntaxOf(source) orelse return null;
-    const keys = q.keys orelse return null;
+fn deferredSyntax(source: plans.Source) ?*const @import("../core/meaning.zig").ParsedQuery {
+    const q = @import("meaning_plan.zig").parsedOf(source) orelse return null;
+    const keys = (q.keys orelse return null).items;
     const j = source.join orelse return null;
     // Keep the compact group-join when the main FK is a key. Replacing its slot arrays with
     // general grouping tables can turn an admitted bounded-memory query into a refusal.

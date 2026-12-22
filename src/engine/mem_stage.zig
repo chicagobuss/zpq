@@ -1762,13 +1762,15 @@ test "mem_stage: tryExecuteScalarAgg is bit-identical across worker counts on DO
     try store.put("mem_test.parquet", tbl);
 
     const syntax = @import("../core/expr/syntax.zig");
-    const syntax_plan = @import("syntax_plan.zig");
+    const meaning = @import("../core/meaning.zig");
+    const meaning_plan = @import("meaning_plan.zig");
     const calls = [_]syntax.Aggregate{
         .{ .func = .count, .arg = null, .where = null, .alias = "c", .default_name = "count(*)" },
         .{ .func = .sum, .arg = .{ .column = "v" }, .where = null, .alias = "s", .default_name = null },
         .{ .func = .avg, .arg = .{ .column = "v" }, .where = null, .alias = "a", .default_name = null },
     };
     const sq: syntax.Query = .{ .aggregate = true, .calls = &calls };
+    const pq = meaning.ParsedQuery.fromSyntax(&sq, meaning.Rules.sql, .{}, null);
     const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
 
     var ref_bytes: ?[]u8 = null;
@@ -1779,7 +1781,7 @@ test "mem_stage: tryExecuteScalarAgg is bit-identical across worker counts on DO
         defer out_sink.deinit();
         const qargs: engine_types.QueryArgs = .{
             .inputs = &.{"mem_test.parquet"},
-            .plan_source = syntax_plan.source(&sq),
+            .plan_source = meaning_plan.source(&pq),
             .aggregate = "count(*),sum(v),avg(v)",
             .parallelism = workers,
             .max_memory = 64 << 20,
@@ -1934,12 +1936,13 @@ test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus emp
         .{ .func = .sum, .arg = .{ .column = "id" }, .where = null, .alias = "s", .default_name = null },
     };
     const sq_empty_agg: syntax.Query = .{ .aggregate = true, .calls = &agg_calls, .filter = empty_filter };
+    const pq_empty_agg = @import("../core/meaning.zig").ParsedQuery.fromSyntax(&sq_empty_agg, @import("../core/meaning.zig").Rules.sql, .{}, null);
     var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
     defer out_sink.deinit();
     const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
     var res = (try tryExecuteScalarAgg(ctx, &store, filt_tbl, .{
         .inputs = &.{"filt.parquet"},
-        .plan_source = syntax_plan.source(&sq_empty_agg),
+        .plan_source = @import("meaning_plan.zig").source(&pq_empty_agg),
         .aggregate = "count(*),sum(id)",
         .parallelism = 4,
         .max_memory = 32 << 20,
@@ -1999,12 +2002,13 @@ test "mem_stage: string MIN/MAX winners and chunk scratch are charged to the led
         .{ .func = .max, .arg = .{ .column = "s" }, .where = null, .alias = "hi", .default_name = null },
     };
     const sq: syntax.Query = .{ .aggregate = true, .calls = &calls };
+    const pq = @import("../core/meaning.zig").ParsedQuery.fromSyntax(&sq, @import("../core/meaning.zig").Rules.sql, .{}, null);
     const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = std.testing.io, .env = .empty };
     var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
     defer out_sink.deinit();
     const qargs: engine_types.QueryArgs = .{
         .inputs = &.{"big.parquet"},
-        .plan_source = syntax_plan.source(&sq),
+        .plan_source = @import("meaning_plan.zig").source(&pq),
         .aggregate = "min(s) AS lo,max(s) AS hi",
         .parallelism = 2,
         .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
@@ -2332,12 +2336,13 @@ test "mem_stage: FilterTask and ChunkWorker never write chunk_errs[0] when not o
         .{ .func = .count, .arg = null, .where = null, .alias = "c", .default_name = null },
     };
     const sq_agg: syntax.Query = .{ .aggregate = true, .calls = &calls };
+    const pq_agg = @import("../core/meaning.zig").ParsedQuery.fromSyntax(&sq_agg, @import("../core/meaning.zig").Rules.sql, .{}, null);
     const ctx: engine_types.Context = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
     var out_sink: std.Io.Writer.Allocating = .init(t.allocator);
     defer out_sink.deinit();
     try t.expectError(error.ExceededMemoryBudget, tryExecuteScalarAgg(ctx, &store, multi_tbl, .{
         .inputs = &.{"multi.parquet"},
-        .plan_source = syntax_plan.source(&sq_agg),
+        .plan_source = @import("meaning_plan.zig").source(&pq_agg),
         .aggregate = "count(*) AS c",
         .parallelism = 4,
         .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },

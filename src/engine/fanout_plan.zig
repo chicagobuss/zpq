@@ -2,7 +2,8 @@
 const std = @import("std");
 const types = @import("types.zig");
 const plans = @import("bound_plan.zig");
-const syntax_plan = @import("syntax_plan.zig");
+const meaning_plan = @import("meaning_plan.zig");
+const meaning = @import("../core/meaning.zig");
 const syntax = @import("../core/expr/syntax.zig");
 const plan_flat = @import("plan_flat.zig");
 const parser = @import("../core/expr/parser.zig");
@@ -160,7 +161,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     const groups = m.groups;
     var cache: plans.Cache = .{};
     var bound_args = args;
-    bound_args.plan_source = syntax_plan.source(&query);
+    bound_args.plan_source = try meaning_plan.fromSyntax(a, &query, meaning.Rules.flags, args.result_order, null);
     bound_args = bound_args.withPlanCache(&cache);
     var opened = try input.openInputs(ctx, a, bound_args, .{ .limit = args.max_memory, .footer_only = true, .footer_probe = s3_fetch.FOOTER_PROBE_MIN });
     defer opened.deinit();

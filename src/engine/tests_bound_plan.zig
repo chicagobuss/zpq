@@ -274,7 +274,9 @@ test "syntax: SQL hands the engine owned nodes and separate aliases and output s
             .parallelism = 1,
         };
         var bound = args;
-        bound.plan_source = @import("syntax_plan.zig").source(parsed.syntax.?);
+        var sql_arena = std.heap.ArenaAllocator.init(a);
+        defer sql_arena.deinit();
+        bound.plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order);
         bound.aggregate = if (original.is_aggregate) "poisoned aggregate" else null;
         bound.group_by = if (original.group_by_str != null) "poisoned keys" else null;
         bound.filter = "poisoned predicate";
@@ -353,7 +355,7 @@ test "syntax: native fanout preparation and structured workers share exact aggre
         .inputs = &.{fixture},
         .parallelism = 1,
         .row_groups = &.{types.RowGroupRange{ .start = 0, .end = 8 }},
-        .plan_source = @import("syntax_plan.zig").source(&query),
+        .plan_source = try @import("meaning_plan.zig").decodedPlanSource(state.allocator(), &query, .{}),
     });
     defer result.deinit(a);
     var buf: [16384]u8 = undefined;
@@ -376,10 +378,12 @@ test "syntax: SQL result storage survives releasing the frontend syntax owner" {
     {
         const parsed = try sql.parseSqlPlan(a, "SELECT b AS key, min(s) AS value FROM 'ci/fixtures/parquet/full_match.parquet' GROUP BY b");
         defer parsed.deinit(a);
+        var sql_arena = std.heap.ArenaAllocator.init(a);
+        defer sql_arena.deinit();
         result = try aggregate.runQuery(.{ .gpa = a, .io = std.testing.io, .env = .empty }, .{
             .inputs = &.{fixture},
             .parallelism = 1,
-            .plan_source = @import("syntax_plan.zig").source(parsed.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order),
         });
     }
     defer result.deinit(a);
@@ -404,7 +408,9 @@ test "syntax: SQL flat predicate chains retain their length without consuming gr
     const ctx: types.Context = .{ .gpa = a, .io = std.testing.io, .env = .empty };
     var expected = try aggregate.runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = "count(*) AS n", .filter = "b >= 0", .parallelism = 1 });
     defer expected.deinit(a);
-    var got = try aggregate.runQuery(ctx, .{ .inputs = &.{fixture}, .plan_source = @import("syntax_plan.zig").source(parsed.syntax.?), .parallelism = 1 });
+    var sql_arena = std.heap.ArenaAllocator.init(a);
+    defer sql_arena.deinit();
+    var got = try aggregate.runQuery(ctx, .{ .inputs = &.{fixture}, .plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order), .parallelism = 1 });
     defer got.deinit(a);
     try std.testing.expectEqual(expected.aggregate.output.aggs[0].value.i, got.aggregate.output.aggs[0].value.i);
 }
@@ -478,10 +484,12 @@ test "syntax: unsupported SQL modifiers and casts retain refusal instead of drop
     }
     const parsed = try sql.parseSqlPlan(a, "SELECT sum(CAST(b AS FLOAT)) AS n FROM 'ci/fixtures/parquet/full_match.parquet'");
     defer parsed.deinit(a);
+    var sql_arena = std.heap.ArenaAllocator.init(a);
+    defer sql_arena.deinit();
     try std.testing.expectError(error.UnknownFunction, aggregate.runQuery(.{ .gpa = a, .io = std.testing.io, .env = .empty }, .{
         .inputs = &.{fixture},
         .parallelism = 1,
-        .plan_source = @import("syntax_plan.zig").source(parsed.syntax.?),
+        .plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order),
     }));
 }
 
@@ -630,7 +638,7 @@ test "regression: SQL syntax hands a filtered integer COUNT top-H the plan its t
         .max_memory = 4 << 30,
     };
     var owned = fragments;
-    owned.plan_source = @import("syntax_plan.zig").source(parsed.syntax.?);
+    owned.plan_source = try @import("meaning_plan.zig").sqlSource(fa, parsed.syntax.?, parsed.result_order);
     owned.aggregate = parsed.aggregate_str;
     owned.group_by = parsed.group_by_str;
     owned.filter = parsed.filter_str;
@@ -677,7 +685,7 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
         const query = try fanout.decode(fa, value.object.get("plan").?, 1);
         var worker: types.QueryArgs = .{
             .inputs = &.{path},
-            .plan_source = @import("syntax_plan.zig").source(&query),
+            .plan_source = undefined,
             .parallelism = 4,
             .max_memory = 4 << 30,
             .text_output = .{ .format = .jsonl, .sink = &rows.writer },
@@ -688,6 +696,7 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
             cut.result_order = top;
             worker.result_order = top;
         }
+        worker.plan_source = try @import("meaning_plan.zig").decodedPlanSource(fa, &query, worker.result_order);
         const want = (try aggregate.explainAggregate(ctx, fa, cut)).aggregate;
         const got = (try aggregate.explainAggregate(ctx, fa, worker)).aggregate;
         if (cut.result_order.limit != null) try std.testing.expectEqual(.integer_count_top_h, want.record_path.?.layout);
@@ -720,7 +729,7 @@ test "regression: a structured plan without text fragments answers a grouped DIS
     const ctx: types.Context = .{ .gpa = a, .io = std.testing.io, .env = .{ .block = .{ .slice = &lines } } };
     var got = try aggregate.runQuery(ctx, .{
         .inputs = &.{path},
-        .plan_source = @import("syntax_plan.zig").source(parsed.syntax.?),
+        .plan_source = try @import("meaning_plan.zig").sqlSource(fa, parsed.syntax.?, parsed.result_order),
         .parallelism = 4,
         .max_memory = 4 << 30,
     });
@@ -761,7 +770,7 @@ test "bound frontend: a resolved join travels with the worker plan" {
     try std.testing.expectEqualStrings("o_custkey", j.build.semis[0].fk);
     try std.testing.expectEqualStrings("'BUILDING'", j.build.semis[0].build.filter.?.comparison.value.text());
     // The bound source carries it to the engine, which reads the builds before anything binds.
-    try std.testing.expect(@import("syntax_plan.zig").source(&back).join != null);
+    try std.testing.expect((try @import("meaning_plan.zig").decodedPlanSource(a, &back, .{})).join != null);
 }
 
 test "bound frontend: a comparison of two expressions travels with the worker plan" {

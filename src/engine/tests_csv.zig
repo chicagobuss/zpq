@@ -512,7 +512,6 @@ test "csv query: a column projection writes the columns named, in order, and fra
 test "csv query: SQL over a CSV is a column list, a filter, expressions or an aggregate, or a refusal, never a dropped clause" {
     const sql = @import("../core/expr/sql_parser.zig");
     if (comptime !@hasDecl(sql, "parseSqlPlan")) return;
-    const syntax_plan = @import("syntax_plan.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -543,7 +542,7 @@ test "csv query: SQL over a CSV is a column list, a filter, expressions or an ag
         const args: engine_types.QueryArgs = .{
             .inputs = &.{csv},
             .output = out,
-            .plan_source = syntax_plan.source(parsed.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(a, parsed.syntax.?, parsed.result_order),
             .select_cols = parsed.select_cols,
             .result_order = parsed.result_order,
             .csv_report = &report,
@@ -572,7 +571,7 @@ test "csv query: SQL over a CSV is a column list, a filter, expressions or an ag
         defer parsed.deinit(testing.allocator);
         const args: engine_types.QueryArgs = .{
             .inputs = &.{csv},
-            .plan_source = syntax_plan.source(parsed.syntax.?),
+            .plan_source = try @import("meaning_plan.zig").sqlSource(a, parsed.syntax.?, parsed.result_order),
             .select_cols = parsed.select_cols,
             .result_order = parsed.result_order,
         };
@@ -954,7 +953,6 @@ test "csv aggregate: avg of a DECIMAL past 18 digits keeps the digits the data's
 test "csv aggregate: a GROUP BY whose fold fits the budget answers, its answer within the finalize allowance (review P1)" {
     const sql = @import("../core/expr/sql_parser.zig");
     if (comptime !@hasDecl(sql, "parseSqlPlan")) return;
-    const syntax_plan = @import("syntax_plan.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -981,8 +979,10 @@ test "csv aggregate: a GROUP BY whose fold fits the budget answers, its answer w
     defer plain_q.deinit(testing.allocator);
     const empty_q = try sql.parseSqlPlan(testing.allocator, "SELECT k, count(*) AS c FROM 'k.csv' GROUP BY k HAVING count(*) > 1");
     defer empty_q.deinit(testing.allocator);
-    const plain: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = syntax_plan.source(plain_q.syntax.?), .select_cols = plain_q.select_cols, .result_order = plain_q.result_order };
-    const empty: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = syntax_plan.source(empty_q.syntax.?), .select_cols = empty_q.select_cols, .result_order = empty_q.result_order };
+    var pa = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pa.deinit();
+    const plain: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), plain_q.syntax.?, plain_q.result_order), .select_cols = plain_q.select_cols, .result_order = plain_q.result_order };
+    const empty: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), empty_q.syntax.?, empty_q.result_order), .select_cols = empty_q.select_cols, .result_order = empty_q.result_order };
     // The least budget the fold fits.
     var lo: usize = 64 << 10;
     var hi: usize = 256 << 20;

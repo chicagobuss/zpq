@@ -377,7 +377,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
         var qa: engine.QueryArgs = .{
             .inputs = req.inputs,
-            .plan_source = if (decoded_plan) |*plan| engine.syntax_plan.source(plan) else null,
+            .plan_source = if (decoded_plan) |*plan|
+                engine.meaning_plan.decodedPlanSource(plan_storage.allocator(), plan, .{}) catch |err|
+                    return budgetRefusal(allocator, &plan_storage.charged, err)
+            else
+                null,
             .parallelism = req.parallelism,
             .filter = req.filter,
             .output = req.output_url,
@@ -1200,7 +1204,7 @@ fn partialArgs(storage: *TypedStorage, req: *const request.Request, qa: engine.Q
         pa.input_snapshots = selection.probes;
         merged.query.filter = try engine.fanout_plan.intervalFilter(arena, merged.query.filter, merged.query.join.?.fk, selection.low, selection.high);
     }
-    pa.plan_source = engine.syntax_plan.source(&merged.query);
+    pa.plan_source = try engine.meaning_plan.fromSyntax(arena, &merged.query, zpq.core.meaning.Rules.flags, .{}, null);
     pa.aggregate = null;
     pa.group_by = null;
     pa.filter = null;

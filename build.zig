@@ -669,6 +669,12 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "group-meaning", "plain", 300)) |r| {
+        r.addArgs(&.{ "--", python, "tools/check/group_meaning.py", "--workdir" });
+        r.addArg(b.pathJoin(&.{ parquet_dir, "group-meaning" }));
+        r.addArg("--binary");
+        r.addArtifactArg(fast.cli);
+    };
     // Several files of one table that disagree. The short run is the commit gate, at a fixed
     // seed: each pair draws one query shape, and the temporal, exactness and hold orders
     // (UINT64, INTEGER, DECIMAL, and INTEGER, FLOAT, DOUBLE, each in every file order) are

@@ -47,7 +47,9 @@ const expr_eval = @import("../../core/expr/eval.zig");
 const result_program = @import("../../core/result_program.zig");
 const scan = @import("../../core/scan.zig");
 const owned_merge = @import("../../core/scan/owned_merge.zig");
-const orderSensitive = @import("../../core/scan/plan.zig").orderSensitive;
+const scan_plan = @import("../../core/scan/plan.zig");
+const orderSensitive = scan_plan.orderSensitive;
+const BlockMerge = @import("../../core/scan/block_merge.zig").BlockMerge;
 const BoundQuery = @import("../../core/scan/execute.zig").BoundQueryPhase;
 const folded_answer = @import("../folded_answer.zig");
 const mem_stage = @import("../mem_stage.zig");
@@ -1625,10 +1627,10 @@ const Run = struct {
                 scratch.allocator(),
                 charged,
                 r.ledger,
-                f.tables,
+                f.resultTables(),
                 &q,
                 p.row,
-                f.tables.len,
+                f.threads,
                 r.stats.pairs,
                 .{},
                 typed_stage,
@@ -1698,7 +1700,7 @@ const Run = struct {
         }
         try r.chooseReads(a, rels);
 
-        const ordered = orderSensitive(q.calls);
+        const ordered = p.mode == .aggregate and orderSensitive(q.calls);
         const eligible = try sql_join_stage.probeEligible(a, plain, try binder.linksOf(a, p.joins));
         const shows = ordered or p.mode == .rows or (q.keys != null and !p.order_total);
         const stream = try r.streamed(rels, eligible, shows);
@@ -1748,23 +1750,29 @@ const Run = struct {
                 largest = @max(largest, try Pass.window(arm.file, arm.leaves, rg, ranges));
             }
         }
-        // The worker count is settled here and never retried: as many of the asked-for threads as have a job and a
-        // row group's read bytes to hold, each drawing the largest so any worker may take any job. Not one: refused.
-        // Partial states whose meeting order would show are not merged at all: such calls fold on one worker.
-        const want = if (ordered) 1 else @max(1, @min(r.options.threads, jobs.items.len));
+        // The worker count is settled here and never retried: as many of the asked-for threads as have a block (or
+        // job) and a row group's read bytes to hold, each drawing the largest so any worker may take any job.
+        // Order-sensitive grouped queries cut fixed blocks (`scan_plan.blockCount`) merged in block order via
+        // `BlockMerge`, and scalar ones keep a state slice per job, so the bits match at every thread count.
+        const blocks = if (ordered and q.keys != null) scan_plan.blockCount(jobs.items.len) else 0;
+        const use_merge = ordered and q.keys != null and blocks > 1;
+        const units = if (use_merge) blocks else jobs.items.len;
+        const want = @max(1, @min(r.options.threads, units));
         var reserved: usize = 0;
         defer r.ledger.release(reserved);
         var n: usize = 0;
         while (n < want) : (n += 1) reserved += r.ledger.drawExact(largest) orelse break;
         if (n == 0) return error.ExceededMemoryBudget;
-        r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, n));
+        const parts_n = if (use_merge) BlockMerge.partsFor(n, r.ledger.limit) else 0;
+        const live_tables = if (use_merge) @min(blocks, n) + parts_n else n;
+        r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, live_tables));
         const owners = try a.alloc(Op, if (n > 1) steps.len else 0);
         var owned: usize = 0;
         defer for (owners[0..owned]) |*op| switch (op.*) {
             inline else => |*o| o.deinit(),
         };
         if (n > 1) try r.openOps(owners, &owned, steps, rels, r.options.threads);
-        try f.init(r.gpa, keep, q, p.mode, n);
+        try f.init(r.gpa, keep, q, p.mode, n, blocks, jobs.items.len, ordered);
 
         var shared: Shared = .{
             .steps = steps,
@@ -1776,6 +1784,11 @@ const Run = struct {
             .filter_reads = filter_reads,
             .group_code = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, n, reads.len) else null,
             .jobs = jobs.items,
+            .ordered = ordered,
+            .blocks = blocks,
+            .tables = f.tables,
+            .all_states = f.states,
+            .merge = if (f.merge) |*m| m else null,
             .owners = owners,
             .stripes = if (comptime builtin.is_test) r.options.claim == .reverse else false,
         };
@@ -1792,8 +1805,8 @@ const Run = struct {
                 .shared = &shared,
                 .index = i,
                 .of = ws.len,
-                .table = if (p.mode == .aggregate and q.keys != null) &f.tables[i] else undefined,
-                .states = if (p.mode == .aggregate and q.keys == null) f.states[i * q.calls.len ..][0..q.calls.len] else &.{},
+                .table = if (p.mode == .aggregate and q.keys != null and !use_merge) &f.tables[i] else undefined,
+                .states = if (p.mode == .aggregate and q.keys == null and !ordered) f.states[i * q.calls.len ..][0..q.calls.len] else &.{},
                 .winner = &f.charges[i],
                 .row_sink = if (p.mode == .rows) &f.rows[i] else null,
             };
@@ -1873,13 +1886,18 @@ const Shared = struct {
     filter_reads: []const bool,
     group_code: ?GroupCode = null,
     jobs: []const Job,
+    ordered: bool = false,
+    blocks: usize = 0,
+    tables: []agg.GroupTable = &.{},
+    all_states: []agg.Accumulator = &.{},
+    merge: ?*BlockMerge = null,
     /// With several workers: every step's operator, opened once over its build. A worker's integer probes share
     /// their indexes and sets and never write to them; a hash step's entry only keeps the steps' places.
     owners: []const Op = &.{},
     next: std.atomic.Value(usize) = .init(0),
     done: std.atomic.Value(usize) = .init(0),
-    /// A worker failed: the rest stop at their next job.
-    failed: std.atomic.Value(bool) = .init(false),
+    /// Earliest job that failed; workers stop before claiming or running later jobs.
+    failed_job: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Tests only (`Options.claim`).
     stripes: bool,
 };
@@ -1900,23 +1918,27 @@ const Worker = struct {
     err: ?anyerror = null,
     /// The job it last claimed, where `err` was met; none before its first claim.
     job: ?usize = null,
+    block: ?usize = null,
     claimed: usize = 0,
 
     fn go(w: *Worker) void {
         w.work() catch |err| {
             w.err = err;
-            w.shared.failed.store(true, .monotonic);
+            _ = w.shared.failed_job.fetchMin(w.job orelse 0, .acq_rel);
+            if (w.shared.merge) |m| {
+                if (w.block) |b| m.failFrom(b) else m.fail();
+            }
         };
     }
 
-    /// The next job, always a later one than its last: a table keeps the position a group was first inserted at, so
-    /// a worker's jobs must rise. Under the test's stripes the highest worker has the earliest jobs, which shows a
-    /// merge that goes by worker and not by job.
-    fn claim(w: *Worker) ?usize {
+    /// The next job or block, always a later one than its last: a table keeps the position a group was first inserted
+    /// at, so a worker's jobs must rise. Under the test's stripes the highest worker has the earliest items, which
+    /// shows a merge that goes by worker and not by job.
+    fn claim(w: *Worker, total: usize) ?usize {
         const s = w.shared;
         const job = if (s.stripes) w.claimed * w.of + (w.of - 1 - w.index) else s.next.fetchAdd(1, .monotonic);
         w.claimed += 1;
-        return if (job < s.jobs.len) job else null;
+        return if (job < total) job else null;
     }
 
     fn work(w: *Worker) !void {
@@ -2031,94 +2053,39 @@ const Worker = struct {
 
         var rg_arena = std.heap.ArenaAllocator.init(charged);
         defer rg_arena.deinit();
-        while (!s.failed.load(.monotonic)) {
-            const job = w.claim() orelse break;
-            w.job = job;
-            var pass: Pass = undefined;
-            var active_rg: ?usize = null;
-            defer if (active_rg != null) pass.deinit();
-            const got: Run.Decoded = switch (s.jobs[job]) {
-                .rg => |rg_job| blk: {
-                    // Start the reader's background thread first, so the next row group's I/O overlaps the reset.
-                    const read = rg_job.arm;
-                    try pass.init(charged, r.ledger, read.file, read.leaves, null, rg_job.rg, read.direct);
-                    r.stats.readers += @intFromBool(pass.reader != null);
-                    active_rg = rg_job.rg;
-                    // The last row group's memory decodes this one: given back, the allocator returns it to the
-                    // system and every page of the next row group's columns faults in again.
-                    _ = rg_arena.reset(.retain_capacity);
-                    x.arm = rg_job.arm;
-                    break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, rg_job.arm.coded, &pass);
-                },
-                .stage_chunk => |ch| blk: {
-                    _ = rg_arena.reset(.free_all);
-                    const ra = rg_arena.allocator();
-                    const mat = fact.staged.?;
-                    const chunk_len = ch.hi - ch.lo;
-                    const sliced = try ra.alloc(Batch.Column, fact.need.len);
-                    for (sliced, fact.need, mat.batch.cols) |*dst, wanted, src| {
-                        dst.* = if (wanted) mem_stage.sliceColumn(src, ch.lo, ch.hi) else unread;
+        if (s.merge) |m| {
+            blocks_loop: while (true) {
+                const b = w.claim(s.blocks) orelse break;
+                const lo = scan_plan.blockStart(b, s.jobs.len, s.blocks);
+                const hi = scan_plan.blockStart(b + 1, s.jobs.len, s.blocks);
+                if (lo >= s.failed_job.load(.acquire)) break;
+                if (!m.awaitTurn(b)) break;
+                w.block = b;
+                x.table = &s.tables[b];
+                if (x.group_of.len != 0) @memset(x.group_of, std.math.maxInt(u32));
+                for (lo..hi) |job| {
+                    if (job >= s.failed_job.load(.acquire)) {
+                        m.failFrom(b);
+                        w.block = null;
+                        break :blocks_loop;
                     }
-                    const chunk_sel: ?selection.SelectionVector = if (fact.stage_sel) |full|
-                        try full.alignedWindow(ch.lo, chunk_len)
-                    else
-                        null;
-                    x.arm = null;
-                    break :blk .{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = chunk_sel };
-                },
-            };
-            const ra = rg_arena.allocator();
-            if (x.arm) |arm| for (arm.coded, got.batch.cols) |asked, col| {
-                r.stats.keys_coded += @intFromBool(asked and col.codes() != null);
-            };
-            x.decoded = got.batch.cols;
-            x.job = job;
-            x.folded = 0;
-            // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
-            // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
-            const cols = try ra.alloc(Batch.Column, fact.need.len);
-            @memset(cols, unread);
-            const filled = try ra.alloc(bool, cols.len);
-            @memset(filled, false);
-            var all: ?[]u32 = null;
-            for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
-                if ((step.fast != null) != fast) continue;
-                for (step.pairs) |pair| {
-                    // A key of an earlier build is read there (`stage`, `joinAligned`).
-                    if (@backingInt(pair.probe.producer) != s.fact) continue;
-                    const pos = pair.probe.col_idx;
-                    if (filled[pos]) continue;
-                    filled[pos] = true;
-                    const as_decoded: ?Batch.Column = if (!fast) null else if (x.arm) |arm| switch (arm.of.values[pos]) {
-                        .constant => null,
-                        .leaf => |l| got.batch.cols[arm.lookup[l].?],
-                        .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
-                    } else got.batch.cols[pos];
-                    if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
-                        cols[pos] = col;
-                        continue;
-                    };
-                    if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
-                    cols[pos] = try r.factColumn(ra, fact, x.arm, got.batch.cols, pos, all.?);
+                    w.job = job;
+                    try w.runJob(&x, &rg_arena, fact, job);
                 }
-            };
-            x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
-            // Text a batch reads points into the row group: its last rows fold before it goes.
-            if (x.aligned) try r.joinAligned(&x, &got) else {
-                const first = s.steps[0];
-                const selected: Selected = if (got.selected) |*sel| sel else null;
-                // The first step's keys are all the fact's.
-                var reached = x.batch;
-                if (first.fast == null) {
-                    const keys = try ra.alloc(Batch.Column, first.pairs.len);
-                    for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
-                    reached.cols = keys;
-                }
-                try r.stage(&x, 0, &reached, selected, null);
-                try r.flush(&x);
+                w.block = null;
+                m.finish(b) catch |err| {
+                    m.fail();
+                    return err;
+                };
             }
-            if (active_rg) |rg_idx| pass.done(rg_idx);
-            _ = s.done.fetchAdd(1, .monotonic);
+        } else {
+            while (true) {
+                const job = w.claim(s.jobs.len) orelse break;
+                if (job >= s.failed_job.load(.acquire)) break;
+                w.job = job;
+                if (s.ordered and s.q.keys == null) x.states = s.all_states[job * s.q.calls.len ..][0..s.q.calls.len];
+                try w.runJob(&x, &rg_arena, fact, job);
+            }
         }
         if (ops.len > 0) switch (ops[0]) {
             inline else => |*o| {
@@ -2126,6 +2093,97 @@ const Worker = struct {
                 r.stats.probed = o.stats.probed;
             },
         };
+    }
+
+    fn runJob(w: *Worker, x: *Exec, rg_arena: *std.heap.ArenaAllocator, fact: *const Rel, job: usize) !void {
+        const s = w.shared;
+        const r = &w.run;
+        const charged = r.charged.allocator();
+        var pass: Pass = undefined;
+        var active_rg: ?usize = null;
+        defer if (active_rg != null) pass.deinit();
+        const got: Run.Decoded = switch (s.jobs[job]) {
+            .rg => |rg_job| blk: {
+                // Start the reader's background thread first, so the next row group's I/O overlaps the reset.
+                const read = rg_job.arm;
+                try pass.init(charged, r.ledger, read.file, read.leaves, null, rg_job.rg, read.direct);
+                r.stats.readers += @intFromBool(pass.reader != null);
+                active_rg = rg_job.rg;
+                // The last row group's memory decodes this one: given back, the allocator returns it to the
+                // system and every page of the next row group's columns faults in again.
+                _ = rg_arena.reset(.retain_capacity);
+                x.arm = rg_job.arm;
+                break :blk try Run.decode(rg_arena.allocator(), rg_job.arm.file, rg_job.arm.of.filter, rg_job.rg, rg_job.arm.leaves, rg_job.arm.lookup, rg_job.arm.filter_lookup, rg_job.arm.coded, &pass);
+            },
+            .stage_chunk => |ch| blk: {
+                _ = rg_arena.reset(.free_all);
+                const ra = rg_arena.allocator();
+                const mat = fact.staged.?;
+                const chunk_len = ch.hi - ch.lo;
+                const sliced = try ra.alloc(Batch.Column, fact.need.len);
+                for (sliced, fact.need, mat.batch.cols) |*dst, wanted, src| {
+                    dst.* = if (wanted) mem_stage.sliceColumn(src, ch.lo, ch.hi) else unread;
+                }
+                const chunk_sel: ?selection.SelectionVector = if (fact.stage_sel) |full|
+                    try full.alignedWindow(ch.lo, chunk_len)
+                else
+                    null;
+                x.arm = null;
+                break :blk .{ .batch = .{ .cols = sliced, .num_rows = chunk_len }, .selected = chunk_sel };
+            },
+        };
+        const ra = rg_arena.allocator();
+        if (x.arm) |arm| for (arm.coded, got.batch.cols) |asked, col| {
+            r.stats.keys_coded += @intFromBool(asked and col.codes() != null);
+        };
+        x.decoded = got.batch.cols;
+        x.job = job;
+        x.folded = 0;
+        // The fact's keys by position. A hash step reads every key in its relation's lane; the integer probe's
+        // reader also takes one as decoded when that is the key's own integer, so a hash step's need goes first.
+        const cols = try ra.alloc(Batch.Column, fact.need.len);
+        @memset(cols, unread);
+        const filled = try ra.alloc(bool, cols.len);
+        @memset(filled, false);
+        var all: ?[]u32 = null;
+        for ([_]bool{ false, true }) |fast| for (s.steps) |step| {
+            if ((step.fast != null) != fast) continue;
+            for (step.pairs) |pair| {
+                // A key of an earlier build is read there (`stage`, `joinAligned`).
+                if (@backingInt(pair.probe.producer) != s.fact) continue;
+                const pos = pair.probe.col_idx;
+                if (filled[pos]) continue;
+                filled[pos] = true;
+                const as_decoded: ?Batch.Column = if (!fast) null else if (x.arm) |arm| switch (arm.of.values[pos]) {
+                    .constant => null,
+                    .leaf => |l| got.batch.cols[arm.lookup[l].?],
+                    .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
+                } else got.batch.cols[pos];
+                if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
+                    cols[pos] = col;
+                    continue;
+                };
+                if (all == null) all = try Run.keptRows(ra, &.{ .batch = got.batch, .selected = null });
+                cols[pos] = try r.factColumn(ra, fact, x.arm, got.batch.cols, pos, all.?);
+            }
+        };
+        x.batch = .{ .cols = cols, .num_rows = got.batch.num_rows };
+        // Text a batch reads points into the row group: its last rows fold before it goes.
+        if (x.aligned) try r.joinAligned(x, &got) else {
+            const first = s.steps[0];
+            const selected: Selected = if (got.selected) |*sel| sel else null;
+            // The first step's keys are all the fact's.
+            var reached = x.batch;
+            if (first.fast == null) {
+                const keys = try ra.alloc(Batch.Column, first.pairs.len);
+                for (first.pairs, keys) |pair, *key| key.* = cols[pair.probe.col_idx];
+                reached.cols = keys;
+            }
+            try r.stage(x, 0, &reached, selected, null);
+            try r.flush(x);
+        }
+        if (active_rg) |rg_idx| pass.done(rg_idx);
+        _ = s.done.fetchAdd(1, .monotonic);
     }
 };
 
@@ -2336,9 +2394,13 @@ const Op = union(enum) {
 
 /// What the fold leaves for the finisher, and all that is live when the answer's rows are drawn.
 const Folded = struct {
-    /// One a worker.
+    /// One a worker, or one a fixed block when `merge != null`.
     tables: []agg.GroupTable = &.{},
-    /// Without GROUP BY, instead of `tables`: the states of all calls for one worker, then the next.
+    /// Ordered merged partitions (`BlockMerge.parts`); empty when unordered or single-block.
+    parts: []agg.GroupTable = &.{},
+    merge: ?BlockMerge = null,
+    threads: usize = 1,
+    /// Without GROUP BY, instead of `tables`: the states of all calls for one worker (or one job when ordered), then the next.
     states: []agg.Accumulator = &.{},
     /// Direct row-returning joins (`plan.Mode.rows`), one collector a worker.
     rows: []row_out.Collector = &.{},
@@ -2346,7 +2408,22 @@ const Folded = struct {
     /// Each worker's share of `winners`.
     charges: []agg.WinnerCharge = &.{},
 
-    fn init(f: *Folded, gpa: std.mem.Allocator, a: std.mem.Allocator, q: *const BoundQuery, mode: plan_mod.Mode, workers: usize) !void {
+    fn resultTables(f: *const Folded) []agg.GroupTable {
+        return if (f.parts.len != 0) f.parts else f.tables;
+    }
+
+    fn init(
+        f: *Folded,
+        gpa: std.mem.Allocator,
+        a: std.mem.Allocator,
+        q: *const BoundQuery,
+        mode: plan_mod.Mode,
+        workers: usize,
+        blocks: usize,
+        jobs_len: usize,
+        ordered: bool,
+    ) !void {
+        f.threads = workers;
         f.charges = try f.winners.initWorkers(a, workers);
         if (mode == .rows) {
             const rows = try a.alloc(row_out.Collector, workers);
@@ -2355,24 +2432,36 @@ const Folded = struct {
             return;
         }
         if (q.keys) |keys| {
+            if (ordered and blocks > 1) {
+                const tables = try a.alloc(agg.GroupTable, blocks);
+                const parts = try a.alloc(agg.GroupTable, BlockMerge.partsFor(workers, f.winners.ledger.?.limit));
+                for ([_][]agg.GroupTable{ tables, parts }) |set| for (set) |*t| {
+                    t.* = .init(gpa, 0);
+                    t.shared = f.winners.ledger;
+                    t.fixed_stride = agg.fixedGroupStride(keys) orelse 0;
+                };
+                f.tables = tables;
+                f.parts = parts;
+                f.merge = try BlockMerge.init(a, gpa, tables, parts, q.calls, workers, f.winners.ledger);
+                return;
+            }
             const tables = try a.alloc(agg.GroupTable, workers);
             for (tables) |*t| {
                 t.* = .init(gpa, 0);
                 t.shared = f.winners.ledger;
                 t.fixed_stride = agg.fixedGroupStride(keys) orelse 0;
-                if (!orderSensitive(q.calls)) t.compact.configure(q.calls);
+                if (!ordered) t.compact.configure(q.calls);
             }
             f.tables = tables;
             return;
         }
-        f.states = try a.alloc(agg.Accumulator, workers * q.calls.len);
+        const state_sets = if (ordered) @max(1, jobs_len) else workers;
+        f.states = try a.alloc(agg.Accumulator, state_sets * q.calls.len);
         for (f.states, 0..) |*state, i| state.* = .init(q.calls[i % q.calls.len]);
     }
 
-    fn deinit(f: *Folded, gpa: std.mem.Allocator) void {
-        owned_merge.freeOwnedAccumulatorStrings(gpa, f.states);
-        f.winners.settle(0);
-        if (f.tables.len > 1) {
+    fn deinitTables(tables: []agg.GroupTable) void {
+        if (tables.len > 1) {
             const Task = struct {
                 tables: []agg.GroupTable,
                 cursor: *std.atomic.Value(usize),
@@ -2386,13 +2475,21 @@ const Folded = struct {
             };
             var cursor: std.atomic.Value(usize) = .init(0);
             var storage: [64]Task = undefined;
-            const tasks = storage[0..@min(storage.len, f.tables.len)];
-            for (tasks) |*t| t.* = .{ .tables = f.tables, .cursor = &cursor };
+            const tasks = storage[0..@min(storage.len, tables.len)];
+            for (tasks) |*t| t.* = .{ .tables = tables, .cursor = &cursor };
             if (!spawn.runTree(Task, tasks, .{ .stack_size = 1 << 20 }, Task.run)) Task.run(&tasks[0]);
         } else {
-            for (f.tables) |*t| t.deinit();
+            for (tables) |*t| t.deinit();
         }
+    }
+
+    fn deinit(f: *Folded, gpa: std.mem.Allocator) void {
+        if (f.merge) |*m| m.deinit();
+        owned_merge.freeOwnedAccumulatorStrings(gpa, f.states);
+        deinitTables(f.tables);
+        deinitTables(f.parts);
         for (f.rows) |*c| c.deinit(gpa, f.winners.ledger.?);
+        f.winners.settle(0);
     }
 };
 

@@ -5601,3 +5601,193 @@ test "rebuild query: compact DECIMAL sums, avgs, extremes, overflow, and cancell
         try testing.expectError(error.DecimalOverflow, planTextWith(q_ovf, 64 << 20, null, &why, fanout));
     }
 }
+
+test "rebuild query: order-sensitive grouped and scalar aggregates match across threads and reverse stripes" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 6 row groups x 200 rows = 1,200 rows across DOUBLE, FLOAT, INT64 (with ties), and string columns.
+    const n = 1200;
+    const ids = try a.alloc(i64, n);
+    const ks = try a.alloc(i64, n);
+    const ds = try a.alloc(f64, n);
+    const fs = try a.alloc(f32, n);
+    const ss = try a.alloc([]const u8, n);
+    const labels = [_][]const u8{ "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta" };
+    for (0..n) |i| {
+        ids[i] = @intCast(i % 350);
+        ks[i] = @intCast(i % 8);
+        ds[i] = if (i % 7 == 0)
+            -0.0
+        else if (i % 5 == 0)
+            1e16
+        else if (i % 5 == 1)
+            -1e16
+        else
+            @as(f64, @floatFromInt(@as(i64, @intCast(i % 13)) - 6)) / 7.0;
+        fs[i] = @floatCast(@as(f64, @floatFromInt(@as(i64, @intCast(i % 11)) - 5)) / 3.0);
+        ss[i] = labels[i % labels.len];
+    }
+    const d_k = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const d_grp = [_]i64{ 0, 1, 2, 3, 0, 1, 2, 3 };
+    const p_f = try std.fmt.allocPrint(a, "{s}/ord_f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/ord_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "id", .col = .{ .i64 = .{ .values = ids } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+        .{ .name = "f", .col = .{ .f32 = .{ .values = fs } }, .parquet_type = .FLOAT, .nullable = false },
+        .{ .name = "s", .col = .{ .string = .{ .values = ss } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+    }, n, 200);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &d_k } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "grp", .col = .{ .i64 = .{ .values = &d_grp } }, .parquet_type = .INT64, .nullable = false },
+    }, d_k.len, d_k.len);
+
+    const opts = [_]query.Options{
+        .{ .threads = 1 },
+        .{ .threads = 2 },
+        .{ .threads = 16 },
+        .{ .threads = 4, .claim = .reverse },
+    };
+    const q_grp = try std.fmt.allocPrint(
+        a,
+        "SELECT d.grp, sum(f.d) AS sd, avg(f.d) AS ad, min(f.d) AS mnd, max(f.d) AS mxd, " ++
+            "sum(f.f) AS sf, avg(f.f) AS af, min(f.f) AS mnf, max(f.f) AS mxf, " ++
+            "stddev_samp(f.d) AS sds, stddev_pop(f.d) AS sdp, var_samp(f.d) AS vs, var_pop(f.d) AS vp, " ++
+            "stddev_samp(f.id) AS sdi, string_agg(f.s, ',') AS sa, arg_max(f.s, f.id) AS amx, arg_min(f.s, f.id) AS amn, " ++
+            "quantile_cont(f.d, 0.5) AS q50 " ++
+            "FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY d.grp ORDER BY d.grp",
+        .{ p_f, p_d },
+    );
+    const q_scalar = try std.fmt.allocPrint(
+        a,
+        "SELECT sum(f.d) AS sd, avg(f.d) AS ad, min(f.d) AS mnd, max(f.d) AS mxd, " ++
+            "stddev_samp(f.d) AS sds, var_pop(f.d) AS vp, string_agg(f.s, ',') AS sa, " ++
+            "arg_max(f.s, f.id) AS amx, arg_min(f.s, f.id) AS amn, quantile_cont(f.d, 0.5) AS q50 " ++
+            "FROM '{s}' f JOIN '{s}' d ON f.k = d.k",
+        .{ p_f, p_d },
+    );
+    // Triggers foldByCode (.range) across 6 ordered blocks, proving x.group_of resets on block switch.
+    const q_range = try std.fmt.allocPrint(
+        a,
+        "SELECT f.id, stddev_samp(f.d) AS sds, sum(f.d) AS sd " ++
+            "FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY f.id ORDER BY f.id",
+        .{ p_f, p_d },
+    );
+
+    var why: ?Decline = null;
+    for ([_][]const u8{ q_grp, q_scalar, q_range }, 0..) |sql, qi| {
+        var ref_stats: Stats = .{};
+        const ref = try planTextWith(sql, 64 << 20, &ref_stats, &why, opts[0]);
+        defer testing.allocator.free(ref);
+        if (qi == 2) try testing.expect(ref_stats.by_code > 0);
+        for (opts[1..]) |opt| {
+            var got_stats: Stats = .{};
+            const got = try planTextWith(sql, 64 << 20, &got_stats, &why, opt);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(ref, got);
+            if (qi == 2) try testing.expect(got_stats.by_code > 0);
+        }
+    }
+}
+
+test "rebuild query: order-sensitive block error reports earliest job without deadlock" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 8 row groups x 100 rows: RG 2 overflows v * 4 (IntegerOverflowMul); RG 5 overflows w + 4 (IntegerOverflowAdd).
+    const n = 800;
+    const ks = try a.alloc(i64, n);
+    const ds = try a.alloc(f64, n);
+    const vs = try a.alloc(i64, n);
+    const ws = try a.alloc(i64, n);
+    for (0..n) |i| {
+        ks[i] = @intCast(i % 4);
+        ds[i] = @as(f64, @floatFromInt(i % 17)) * 0.25;
+        vs[i] = if (i == 210) std.math.maxInt(i64) / 2 else 1;
+        ws[i] = if (i == 510) std.math.maxInt(i64) else 1;
+    }
+    const d_k = [_]i64{ 0, 1, 2, 3 };
+    const p_f = try std.fmt.allocPrint(a, "{s}/err_f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/err_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vs } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "w", .col = .{ .i64 = .{ .values = ws } }, .parquet_type = .INT64, .nullable = false },
+    }, n, 100);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = &d_k } }, .parquet_type = .INT64, .nullable = false },
+    }, d_k.len, d_k.len);
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT f.k, sum(f.d) AS sd, sum(f.v * 4) AS mulv, sum(f.w + 4) AS addw FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k",
+        .{ p_f, p_d },
+    );
+    var why: ?Decline = null;
+    for ([_]query.Options{
+        .{ .threads = 1 },
+        .{ .threads = 2 },
+        .{ .threads = 4 },
+        .{ .threads = 2, .claim = .reverse },
+        .{ .threads = 4, .claim = .reverse },
+    }) |opt| {
+        try testing.expectError(error.IntegerOverflowMul, planTextWith(sql, 64 << 20, null, &why, opt));
+    }
+}
+
+test "rebuild query: order-sensitive grouped join refuses cleanly at tight memory budget" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const n = 16_000;
+    const ng = 4_000;
+    const ks = try a.alloc(i64, n);
+    const ds = try a.alloc(f64, n);
+    for (0..n) |i| {
+        ks[i] = @intCast(i % ng);
+        ds[i] = @as(f64, @floatFromInt(i % 29)) / 13.0;
+    }
+    const dk = try a.alloc(i64, ng);
+    for (0..ng) |i| dk[i] = @intCast(i);
+    const p_f = try std.fmt.allocPrint(a, "{s}/mem_f.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/mem_d.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
+        .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+    }, n, 2000);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .i64 = .{ .values = dk } }, .parquet_type = .INT64, .nullable = false },
+    }, ng, ng);
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT f.k, sum(f.d) AS sd, stddev_samp(f.d) AS sds FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k",
+        .{ p_f, p_d },
+    );
+    var why: ?Decline = null;
+    for ([_]usize{ 1, 2, 8 }) |threads| {
+        try testing.expectError(error.ExceededMemoryBudget, planTextWith(sql, 256 * 1024, null, &why, .{ .threads = threads }));
+    }
+    const ref = try planTextWith(sql, 64 << 20, null, &why, .{ .threads = 1 });
+    defer testing.allocator.free(ref);
+    for ([_]usize{ 2, 8 }) |threads| {
+        const got = try planTextWith(sql, 64 << 20, null, &why, .{ .threads = threads });
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(ref, got);
+    }
+}

@@ -104,7 +104,7 @@ test "COUNT-only composite top-k keeps requested workers outside DISTINCT owners
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "count-composite", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -118,7 +118,7 @@ test "COUNT-only composite top-k keeps requested workers outside DISTINCT owners
         .distinct_pairs = .on,
         .sketch_topk = .{ .cell_bits = 12, .fuse_census = true },
         .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 10 },
-    };
+    });
     var old = args;
     old.integer_records = false;
     old.distinct_pairs = .off;
@@ -188,7 +188,7 @@ test "integer owners prepay and retain duplicated output names in the query ledg
         });
         var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
         var taken: std.EnumSet(FastPath) = .{};
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &input,
             .metas = (&meta)[0..1],
             .aggregate = aggregate,
@@ -204,11 +204,11 @@ test "integer owners prepay and retain duplicated output names in the query ledg
             .ledger = &budget,
             .max_memory = budget.limit,
             .taken = &taken,
-            .result_order = if (mode == 2) .{} else .{
+            .result_order = if (mode == 2) @as(expr_ast.ResultOrder, .{}) else @as(expr_ast.ResultOrder, .{
                 .keys = &.{.{ .column = 1, .descending = true }},
                 .limit = 2,
-            },
-        };
+            }),
+        });
         const explanation = try explainAggregate(gpa, a, args);
         try testing.expect(explanation.record_path != null);
         var got = try prepareAggregate(gpa, a, args, false);
@@ -245,7 +245,7 @@ test "filtered COUNT record owners consume only survivors on indexed mapped and 
     };
     for ([_][]const u8{ "f < 160 AND (b IS NULL OR b != '')", "f > 1 AND f < 1" }, 0..) |filter, empty|
         for ([_][]const u8{ "k", "b", "b,f", "k,f" }, 0..) |keys, mode| {
-            const base: MultiAggArgs = .{
+            const base = try @import("test_support.zig").makeArgs(a, .{
                 .inputs = &mapped,
                 .metas = &.{meta},
                 .aggregate = "count(*) AS c",
@@ -262,11 +262,11 @@ test "filtered COUNT record owners consume only survivors on indexed mapped and 
                 .min_bytes_per_worker = 1,
                 .max_memory = 512 << 20,
                 .result_order = .{
-                    .keys = &.{.{ .column = if (mode < 2) 1 else 2, .descending = true }},
+                    .keys = &.{.{ .column = if (mode < 2) @as(usize, 1) else 2, .descending = true }},
                     .limit = 3,
                     .offset = 1,
                 },
-            };
+            });
             var want = try runMultiAggregate(gpa, a, base);
             defer want.deinit(gpa);
             try want.output.applyResultOrder(gpa, base.result_order);
@@ -370,7 +370,7 @@ test "unfiltered integer COUNT owns raw nullable keys without a dictionary union
     _ = try file.finish(&columns);
     const meta = try metadata.open(a, sink.buffer.items);
     const mapped = [_]Input{.{ .name = "raw-count.parquet", .bytes = sink.buffer.items }};
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &mapped,
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -385,7 +385,7 @@ test "unfiltered integer COUNT owns raw nullable keys without a dictionary union
         .min_bytes_per_worker = 1,
         .max_memory = 128 << 20,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10, .offset = 2 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, base.result_order);
@@ -442,7 +442,7 @@ test "unfiltered record COUNT retains row identities instead of a dictionary his
     for (0..2) |_| try file.append(&columns, values.len, .SNAPPY, .{}, .{});
     _ = try file.finish(&columns);
     const meta = try metadata.open(a, sink.buffer.items);
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "hist-count.parquet", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -453,7 +453,7 @@ test "unfiltered record COUNT retains row identities instead of a dictionary his
         .max_memory = 128 << 20,
         .scan_all = true,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-    };
+    });
     for ([_]usize{ 0, 64 }) |batch| for ([_]bool{ false, true }) |encoded| {
         var args = base;
         args.decode_batch_rows = batch;
@@ -484,7 +484,7 @@ test "filtered hot COUNT certificate proves selected counts and first appearance
     const inputs = [_]Input{.{ .name = "filtered-certificate.parquet", .bytes = bytes }};
     var certified = false;
     for ([_][]const u8{ "k", "k,f" }) |keys| {
-        const base: MultiAggArgs = .{
+        const base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = keys,
@@ -499,10 +499,10 @@ test "filtered hot COUNT certificate proves selected counts and first appearance
             .max_memory = 512 << 20,
             .min_bytes_per_worker = 1,
             .result_order = .{
-                .keys = &.{.{ .column = if (keys.len == 1) 1 else 2, .descending = true }},
+                .keys = &.{.{ .column = if (keys.len == 1) @as(usize, 1) else 2, .descending = true }},
                 .limit = 3,
             },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, base);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, base.result_order);
@@ -565,7 +565,7 @@ test "filtered COUNT record ties start at the first selected row across mask wor
     const inputs = [_]Input{.{ .name = "first-selected.parquet", .bytes = sink.buffer.items }};
     for ([_][]const u8{ "k", "b" }) |key| for ([_]usize{ 0, 64 }) |batch| {
         var taken: std.EnumSet(FastPath) = .{};
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = key,
@@ -581,7 +581,7 @@ test "filtered COUNT record ties start at the first selected row across mask wor
             .max_memory = 512 << 20,
             .taken = &taken,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3, .offset = 1 },
-        };
+        });
         var got = try prepareAggregate(gpa, a, args, false);
         defer got.deinit(gpa);
         try testing.expect(taken.contains(.integer_records));
@@ -631,7 +631,7 @@ test "filtered record pruning preserves canonical failures and stable replay of 
             @memset(bad[body..][0..@min(12, @as(usize, @intCast(header.compressed_page_size)))], 0xff);
             const mapped = [_]Input{.{ .name = "corrupt-selected.parquet", .bytes = bad }};
             for ([_]usize{ 0, 64 }) |batch| {
-                const base: MultiAggArgs = .{
+                const base = try @import("test_support.zig").makeArgs(a, .{
                     .inputs = &mapped,
                     .metas = &.{meta},
                     .aggregate = "count(*) AS c",
@@ -648,7 +648,7 @@ test "filtered record pruning preserves canonical failures and stable replay of 
                     .min_bytes_per_worker = 1,
                     .max_memory = 512 << 20,
                     .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 3 },
-                };
+                });
                 var expected_error: ?anyerror = null;
                 var expected_column: usize = 0;
                 var expected_page: ?u32 = null;
@@ -737,7 +737,7 @@ test "filtered COUNT sorted NULLs and known seams use one exact record pass with
         defer gpa.free(bytes);
         const meta = try metadata.open(a, bytes);
         const mapped = [_]Input{.{ .name = path, .bytes = bytes }};
-        const base: MultiAggArgs = .{
+        const base = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &mapped,
             .metas = &.{meta},
             .aggregate = "count(*) AS c",
@@ -753,7 +753,7 @@ test "filtered COUNT sorted NULLs and known seams use one exact record pass with
             .max_memory = 128 << 20,
             .min_bytes_per_worker = 1,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10, .offset = 2 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, base);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, base.result_order);
@@ -789,7 +789,12 @@ test "filtered COUNT sorted NULLs and known seams use one exact record pass with
         };
         // The unknown PLAIN domain has at most a few estimated survivors, despite thousands of raw rows.
         var selective = base;
-        selective.filter = "rid < 2";
+        selective.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+            .aggregate = "count(*) AS c",
+            .group_by = "k",
+            .filter = "rid < 2",
+            .result_order = selective.result_order,
+        });
         selective.integer_records = true;
         selective.integer_records_min_rows = 100;
         const explanation = try explainAggregate(gpa, a, selective);
@@ -843,7 +848,7 @@ test "dense quote refusal restores displaced partitions before consuming rows" {
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "long-keys", .bytes = capture.bytes.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -853,7 +858,7 @@ test "dense quote refusal restores displaced partitions before consuming rows" {
         .max_memory = 4 << 20,
         .dense = true,
         .plain_rules = false,
-    };
+    });
     const ordinary = try explainAggregate(gpa, a, args);
     try testing.expectEqual(.partitioned_hash, ordinary.plan.dispatch.strategy);
     args.plain_rules = true;
@@ -911,7 +916,7 @@ test "integer and packed COUNT owner caps agree with EXPLAIN beyond sixty four w
     const inputs: [128]Input = @splat(.{ .name = "owner-cap.parquet", .bytes = sink.buffer.items });
     const metas: [128]schema.FileMetaData = @splat(meta);
     for ([_][]const u8{ "k", "k,f" }, 0..) |group_by, shape| {
-        const base: MultiAggArgs = .{
+        const base = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &inputs,
             .metas = &metas,
             .aggregate = "count(*) AS c",
@@ -926,7 +931,7 @@ test "integer and packed COUNT owner caps agree with EXPLAIN beyond sixty four w
             .min_bytes_per_worker = 1,
             .max_memory = 256 << 20,
             .result_order = .{ .keys = &.{.{ .column = shape + 1, .descending = true }}, .limit = 10, .offset = 2 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, base);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, base.result_order);
@@ -1008,7 +1013,7 @@ test "skewed single-key COUNT keeps dense and a sampled demotion can retry it" {
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= 16;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "skewed-count", .bytes = capture.bytes.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -1019,7 +1024,7 @@ test "skewed single-key COUNT keeps dense and a sampled demotion can retry it" {
         .max_memory = 64 << 20,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
         .dense = false,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -1037,7 +1042,12 @@ test "skewed single-key COUNT keeps dense and a sampled demotion can retry it" {
         try got.output.applyResultOrder(gpa, args.result_order);
         try testing.expectEqualDeep(want.output.group_rows.?, got.output.group_rows.?);
     };
-    args.filter = "f > 999999";
+    args.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+        .aggregate = "count(*) AS c",
+        .group_by = "k",
+        .filter = "f > 999999",
+        .result_order = args.result_order,
+    });
     var taken: std.EnumSet(FastPath) = .{};
     args.taken = &taken;
     var rare = try prepareAggregate(gpa, a, args, false);
@@ -1120,7 +1130,7 @@ test "selective composite COUNT keeps its packed owner while wider filters retai
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= 16;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "selective-product", .bytes = capture.bytes.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -1134,7 +1144,7 @@ test "selective composite COUNT keeps its packed owner while wider filters retai
         .dense = false,
         .integer_records = false,
         .sketch_topk = .{ .cell_bits = 12 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -1156,7 +1166,12 @@ test "selective composite COUNT keeps its packed owner while wider filters retai
         try got.output.applyResultOrder(gpa, args.result_order);
         try testing.expectEqualDeep(want.output.group_rows.?, got.output.group_rows.?);
     };
-    args.filter = "f < 1000";
+    args.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+        .aggregate = "count(*) AS c",
+        .group_by = "a,b",
+        .filter = "f < 1000",
+        .result_order = args.result_order,
+    });
     args.taken = null;
     const wider = try explainAggregate(gpa, a, args);
     try testing.expect(wider.dense);
@@ -1186,7 +1201,7 @@ test "selected COUNT setup refusal preserves an occupied ledger and falls back t
     var sink: @import("../writer/streaming.zig").MemorySink = .{ .arena = fa };
     _ = try consumer.writeAggregateRows(fa, sink.sink(), &columns, @intCast(values.len), .SNAPPY, .{}, .{});
     const meta = try metadata.open(fa, sink.buffer.items);
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(fa, .{
         .inputs = &.{.{ .name = "occupied", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -1198,7 +1213,7 @@ test "selected COUNT setup refusal preserves an occupied ledger and falls back t
         .plain_rules = false,
         .msd_records = false,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-    };
+    });
     const occupied = 60 << 20;
     var baseline_rows: ?[][]const AggValue = null;
     var baseline_types: ?[]const GroupColType = null;
@@ -1295,7 +1310,7 @@ test "selected packed COUNT runs the typed owner for INT32 keys with original NU
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{
             .{ .name = "first", .bytes = capture.bytes.items },
             .{ .name = "second", .bytes = capture.bytes.items },
@@ -1313,7 +1328,7 @@ test "selected packed COUNT runs the typed owner for INT32 keys with original NU
         .plain_rules = false,
         .integer_records = false,
         .integer_records_min_rows = 0,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -1366,7 +1381,7 @@ test "integer COUNT repeated RG dictionaries stay coded after complete union ref
     meta.num_rows *= @intCast(copies);
     const summed = ndv.footerEntries(&.{meta}, &.{key}).?;
     try testing.expect(summed > agg_dense.max_ids and summed < @as(u64, @intCast(meta.num_rows)) / 4);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "repeated", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -1375,7 +1390,7 @@ test "integer COUNT repeated RG dictionaries stay coded after complete union ref
         .min_bytes_per_worker = 1,
         .max_memory = 8 << 30,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-    };
+    });
     const explanation = try explainAggregate(gpa, a, args);
     try testing.expect(explanation.plan.ndv_stat.?.union_complete);
     try testing.expectEqual(@as(u64, 4096), explanation.plan.ndv_stat.?.hi);
@@ -1450,7 +1465,7 @@ test "M1 finish DISTINCT selected owners match sets for skew NULL groups argumen
         .{ .group = "k", .agg = "count(DISTINCT x) AS d", .filter = "k < 0" },
     };
     for (cases) |c| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "M1-distinct", .bytes = bytes.buffer.items }},
             .grouped_distinct_bitmap = .off,
             .metas = &.{meta},
@@ -1466,8 +1481,8 @@ test "M1 finish DISTINCT selected owners match sets for skew NULL groups argumen
             .dense = false,
             .distinct_pairs = .off,
             .plain_rules = false,
-            .result_order = if (c.top) .{ .keys = &.{.{ .column = c.rank, .descending = true }}, .limit = 3 } else .{},
-        };
+            .result_order = if (c.top) @as(expr_ast.ResultOrder, .{ .keys = &.{.{ .column = c.rank, .descending = true }}, .limit = 3 }) else @as(expr_ast.ResultOrder, .{}),
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -1568,7 +1583,7 @@ test "M1 finish DISTINCT poisoned NULL record bounds replay with and without cou
         try testing.expect(col.meta_data.?.dictionary_page_offset != null);
     for ([_][]const u8{ "count(DISTINCT x) AS d", "count(DISTINCT x) AS d,count(*) AS c" }) |aggregate| {
         var ledger: core_memory.SharedBudget = .{ .limit = 1 << 30 };
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &.{.{ .name = "M1-poisoned-NULL", .bytes = poisoned }},
             .aggregate = aggregate,
             .group_by = "k",
@@ -1586,7 +1601,7 @@ test "M1 finish DISTINCT poisoned NULL record bounds replay with and without cou
             // Ensure the underestimated stream reaches the physical-record check instead of exhausting
             // scatter capacity first; both declines must take the same established replay.
             .byte_top_partitions = 16384,
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try testing.expectEqual(groups, want.output.group_rows.?.len);
@@ -1723,7 +1738,7 @@ test "R11 partition COUNT cut builds only limit plus offset when no partition re
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "partition-cut", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -1739,7 +1754,7 @@ test "R11 partition COUNT cut builds only limit plus offset when no partition re
         .ndv_union = false,
         .partition_cost = false,
         .spill = false,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try testing.expectEqual(@as(usize, 128), want.output.group_rows.?.len);
@@ -1810,7 +1825,7 @@ test "STRGROUP grouped strings survive local partition and typed output ownershi
     @memset(rgs, meta.row_groups.items[0]);
     meta.row_groups.items = rgs;
     meta.num_rows *= @intCast(rgs.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "STRGROUP", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c,min(k) AS lk,max(k) AS hk,min(v) AS lv,max(v) AS hv",
@@ -1824,7 +1839,7 @@ test "STRGROUP grouped strings survive local partition and typed output ownershi
         .dense = false,
         .part_cap = 8,
         .part_probe = 16,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     const rows = want.output.group_rows.?;
@@ -1910,7 +1925,7 @@ test "grouped string MIN MAX winners refuse at the live ledger without leaking" 
     for ([_]bool{ false, true }) |encoded| for ([_]usize{ 1, 4 }) |j| {
         var ledger: core_memory.SharedBudget = .{ .limit = 512 << 10 };
         var live: LivePeak = .{ .child = gpa };
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &.{.{ .name = "grouped-winner-ledger", .bytes = bytes.buffer.items }},
             .aggregate = "min(s) AS lo,max(s) AS hi,count(*) AS c",
             .group_by = "k",
@@ -1923,7 +1938,7 @@ test "grouped string MIN MAX winners refuse at the live ledger without leaking" 
             .min_bytes_per_worker = 1,
             .dense = false,
             .integer_records = false,
-        };
+        });
         try testing.expectError(error.ExceededMemoryBudget, runMultiAggregate(live.allocator(), a, args));
         try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
         try testing.expectEqual(@as(usize, 0), live.live.load(.monotonic));
@@ -1997,7 +2012,7 @@ test "packed payload top H preserves integer SUM AVG MIN MAX NULL ties and filte
     meta.row_groups.items = rgs;
     meta.num_rows *= @intCast(rgs.len);
     for ([_]?[]const u8{ null, "k < 12" }) |filter| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "packed-payload", .bytes = sink.buffer.items }},
             .metas = &.{meta},
             .aggregate = "count(*) AS c,sum(v) AS s,avg(v) AS a,min(v) AS lo,max(v) AS hi",
@@ -2011,7 +2026,7 @@ test "packed payload top H preserves integer SUM AVG MIN MAX NULL ties and filte
             .dense = true,
             .plain_rules = false,
             .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 9, .offset = 2 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -2074,7 +2089,7 @@ test "single INT64 payload top H owns ordered keys and matches grouping for skew
             .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
             .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 7, .offset = 3 },
         }) |order| {
-            var args: MultiAggArgs = .{
+            var args = try @import("test_support.zig").makeArgs(a, .{
                 .inputs = &.{.{ .name = "int64-payload", .bytes = sink.buffer.items }},
                 .metas = &.{meta},
                 .aggregate = "count(*) AS c,sum(v) AS s,avg(v) AS a,min(v) AS lo,max(v) AS hi",
@@ -2086,7 +2101,7 @@ test "single INT64 payload top H owns ordered keys and matches grouping for skew
                 .integer_records = false,
                 .plain_rules = false,
                 .result_order = order,
-            };
+            });
             var want = try runMultiAggregate(gpa, a, args);
             defer want.deinit(gpa);
             try want.output.applyResultOrder(gpa, args.result_order);
@@ -2150,7 +2165,7 @@ test "raw DISTINCT batch owners preserve NULLs and replay speculative footer ran
     meta.row_groups.items = rgs;
     meta.num_rows *= @intCast(rgs.len);
     for ([_][]const u8{ "count(DISTINCT x) AS d", "count(DISTINCT x) AS d,count(*) AS c" }) |calls| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "raw-distinct", .bytes = sink.buffer.items }},
             .metas = &.{meta},
             .aggregate = calls,
@@ -2164,7 +2179,7 @@ test "raw DISTINCT batch owners preserve NULLs and replay speculative footer ran
             .ndv_union = false,
             .trust_stats = false,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -2236,7 +2251,7 @@ test "scalar long string DISTINCT keeps NULL empty and windowed answers across t
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
     for ([_]bool{ false, true }) |encoded| for ([_]usize{ 1, 16 }) |j| for ([_]usize{ 0, 64 }) |window| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "long-distinct", .bytes = sink.buffer.items }},
             .metas = &.{meta},
             .aggregate = "count(DISTINCT k) AS d",
@@ -2245,7 +2260,7 @@ test "scalar long string DISTINCT keeps NULL empty and windowed answers across t
             .min_bytes_per_worker = 1,
             .encoded = encoded,
             .decode_batch_rows = window,
-        };
+        });
         try testing.expect((try explainAggregate(gpa, a, args)).record_path == null);
         var got = try runMultiAggregate(gpa, a, args);
         defer got.deinit(gpa);
@@ -2290,7 +2305,7 @@ test "shared string scan preserves full grouped and scalar answers NULLs origina
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
     for ([_]bool{ false, true }) |scalar| for ([_]?[]const u8{ null, "v >= -4", "k <> ''" }) |filter| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "shared-string", .bytes = bytes.buffer.items }},
             .metas = &.{meta},
             .aggregate = if (scalar) "count(DISTINCT k) AS d" else "count(*) AS c,sum(v) AS s,avg(v) AS av,min(v) AS lo,max(v) AS hi,count(v) AS n",
@@ -2300,7 +2315,7 @@ test "shared string scan preserves full grouped and scalar answers NULLs origina
             .parallelism = 1,
             .min_bytes_per_worker = 1,
             .shared_strings = false,
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         for ([_]bool{ false, true }) |encoded| for ([_]usize{ 1, 16 }) |j| for ([_]usize{ 0, 64 }) |window| {
@@ -2330,7 +2345,7 @@ test "shared string scan preserves full grouped and scalar answers NULLs origina
     const held = ledger.drawExact(ledger.limit - 1).?;
     defer ledger.release(held);
     var taken: std.EnumSet(FastPath) = .{};
-    const tight: MultiAggArgs = .{
+    const tight = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "shared-string", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT k) AS d",
@@ -2338,7 +2353,7 @@ test "shared string scan preserves full grouped and scalar answers NULLs origina
         .ledger = &ledger,
         .parallelism = 1,
         .taken = &taken,
-    };
+    });
     try testing.expectError(error.ExceededMemoryBudget, prepareAggregate(gpa, a, tight, false));
     try testing.expect(!taken.contains(.shared_strings));
     try testing.expect((try explainAggregate(gpa, a, tight)).record_path == null);
@@ -2401,7 +2416,7 @@ test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and r
         .{ .aggregate = "count(*) AS c", .order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 0 } },
     };
     for (shapes) |shape| for ([_]?[]const u8{ null, "v >= -20" }) |filter| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "ranked-string", .bytes = bytes.buffer.items }},
             .metas = &.{meta},
             .aggregate = shape.aggregate,
@@ -2412,7 +2427,7 @@ test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and r
             .min_bytes_per_worker = 1,
             .shared_strings = false,
             .result_order = shape.order,
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -2433,7 +2448,7 @@ test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and r
         };
     };
     // Orders the cut cannot rank stay on the generic path.
-    var unranked: MultiAggArgs = .{
+    var unranked = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-string", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -2441,14 +2456,14 @@ test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and r
         .max_memory = 256 << 20,
         .parallelism = 1,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = 3 },
-    };
+    });
     try testing.expect((try explainAggregate(gpa, a, unranked)).record_path == null);
     unranked.result_order = .{ .keys = &.{.{ .column = 1, .descending = true }} };
     try testing.expect((try explainAggregate(gpa, a, unranked)).record_path == null);
     // Under a shared ledger mostly held elsewhere the owner answers exactly or replays on the generic path.
     var ledger: core_memory.SharedBudget = .{ .limit = 24 << 20 };
     var taken: std.EnumSet(FastPath) = .{};
-    var tight: MultiAggArgs = .{
+    var tight = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-string", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c,sum(v) AS s",
@@ -2458,7 +2473,7 @@ test "shared string ranked LIMIT keeps exact winners NULL keys cutoff ties and r
         .min_bytes_per_worker = 1,
         .shared_strings = false,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 6 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, tight);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, tight.result_order);
@@ -2563,7 +2578,7 @@ test "filtered long-string top-k keeps tied cutoff groups by first occurrence at
     meta.row_groups.items = groups;
     meta.num_rows *= @intCast(groups.len);
     const order: expr_ast.ResultOrder = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3 };
-    var base: MultiAggArgs = .{
+    var base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "filtered-tie", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c",
@@ -2574,7 +2589,7 @@ test "filtered long-string top-k keeps tied cutoff groups by first occurrence at
         .min_bytes_per_worker = 1,
         .shared_strings = false,
         .result_order = order,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, order);
@@ -2710,7 +2725,7 @@ test "filtered shared-string window sizes PLAIN chunks without dictionary-covere
     all_bytes += @intCast(@max(0, dict_cm.total_uncompressed_size));
     const all_rows: u128 = @intCast(plain_meta.num_rows + dict_meta.num_rows);
     const all_per: usize = @intCast(@max(all_bytes / all_rows, 1));
-    var base: MultiAggArgs = .{
+    var base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{
             .{ .name = "plain-wide", .bytes = plain_sink.buffer.items },
             .{ .name = "dict-narrow", .bytes = dict_sink.buffer.items },
@@ -2724,7 +2739,7 @@ test "filtered shared-string window sizes PLAIN chunks without dictionary-covere
         .min_bytes_per_worker = 1,
         .shared_strings = false,
         .auto_decode_batches = true,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     const saved_cpu = hw.test_cpu;
@@ -2770,7 +2785,7 @@ test "shared string top-k cut refusals replay at every budget the old path answe
     };
     var answered: usize = 0;
     for (shapes) |shape| {
-        const roomy: MultiAggArgs = .{
+        const roomy = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "ranked-budget", .bytes = file.bytes }},
             .metas = &.{file.meta},
             .aggregate = shape.aggregate,
@@ -2778,7 +2793,7 @@ test "shared string top-k cut refusals replay at every budget the old path answe
             .max_memory = 256 << 20,
             .parallelism = 1,
             .result_order = shape.order,
-        };
+        });
         try testing.expectEqual(.shared_string_table, (try explainAggregate(gpa, a, roomy)).record_path.?.layout);
     }
     for (shapes) |shape| for ([_]usize{ 1, 4 }) |j| {
@@ -2791,7 +2806,7 @@ test "shared string top-k cut refusals replay at every budget the old path answe
             defer for (&outcomes) |*o| if (o.*) |*r| r.deinit(gpa);
             for ([_]bool{ false, true }, &outcomes) |owner, *outcome| {
                 var ledger: core_memory.SharedBudget = .{ .limit = half_mib << 19 };
-                const args: MultiAggArgs = .{
+                const args = try @import("test_support.zig").makeArgs(ra, .{
                     .inputs = &.{.{ .name = "ranked-budget", .bytes = file.bytes }},
                     .metas = &.{file.meta},
                     .aggregate = shape.aggregate,
@@ -2806,7 +2821,7 @@ test "shared string top-k cut refusals replay at every budget the old path answe
                     .decode_limit = ledger.limit / 2,
                     .auto_decode_batches = true,
                     .record_answer = true,
-                };
+                });
                 // Only a budget refusal may end either run; an out-of-memory escape fails the test here.
                 outcome.* = runMultiAggregate(gpa, ra, args) catch |e| switch (e) {
                     error.ExceededMemoryBudget => null,
@@ -2837,7 +2852,7 @@ test "parallel cuts preserve table refusal retries without decode pressure" {
     for ([_]bool{ true, false }) |first| {
         var taken: std.EnumSet(FastPath) = .{};
         var budget: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "cut-refusal", .bytes = file.bytes }},
             .metas = &.{file.meta},
             .aggregate = "count(*) AS c",
@@ -2854,8 +2869,8 @@ test "parallel cuts preserve table refusal retries without decode pressure" {
             .partition_cost = false,
             .taken = &taken,
             .sketch_topk = .{ .cell_bits = 4, .admit_per_row = 1, .hot = false, .census = first },
-            .result_order = if (first) .{ .limit = 2048 } else .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 1 },
-        };
+            .result_order = if (first) @as(expr_ast.ResultOrder, .{ .limit = 2048 }) else @as(expr_ast.ResultOrder, .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 1 }),
+        });
         const explained = try explainAggregate(gpa, a, args);
         try testing.expectEqual(@as(usize, 4), explained.workers);
         try testing.expect(if (first) explained.plan.dispatch.strategy == .first_keys else explained.plan.dispatch.strategy == .sketch);
@@ -2955,7 +2970,7 @@ test "shared string top-k charges every projected copy of a winning key" {
             2 => &.{ "k AS a", "k AS b", "count(*) AS c" },
             else => &.{ "k AS a", "count(*) AS c", "k AS b", "k AS z" },
         };
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "ranked-copies", .bytes = file.bytes }},
             .metas = &.{file.meta},
             .aggregate = "count(*) AS c",
@@ -2967,7 +2982,7 @@ test "shared string top-k charges every projected copy of a winning key" {
             .min_bytes_per_worker = 1,
             .taken = &taken,
             .result_order = .{ .keys = &.{.{ .column = if (copies == 3) 1 else copies, .descending = true }}, .limit = 10 },
-        };
+        });
         var got = try prepareAggregate(gpa, a, args, false);
         defer got.deinit(gpa);
         try testing.expect(taken.contains(.shared_strings));
@@ -3031,7 +3046,7 @@ test "shared string top-k leaves coded chunks and selective filters to the estab
         .{ .bytes = mixed.bytes, .meta = mixed.meta, .filter = null, .limit = null, .owned = true },
     };
     for (cases) |c| for ([_]bool{ false, true }) |owner| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "ranked-admission", .bytes = c.bytes }},
             .metas = &.{c.meta},
             .aggregate = "count(*) AS c,sum(v) AS s",
@@ -3041,8 +3056,8 @@ test "shared string top-k leaves coded chunks and selective filters to the estab
             .parallelism = 4,
             .min_bytes_per_worker = 1,
             .shared_strings = owner,
-            .result_order = if (c.limit) |n| .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = n } else .{},
-        };
+            .result_order = if (c.limit) |n| @as(expr_ast.ResultOrder, .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = n }) else @as(expr_ast.ResultOrder, .{}),
+        });
         const ex = try explainAggregate(gpa, a, args);
         const owned = ex.record_path != null and ex.record_path.?.layout == .shared_string_table;
         try testing.expectEqual(owner and c.owned, owned);
@@ -3076,7 +3091,7 @@ test "DISTINCT second passes read retained mappings after gated pages are releas
         var trial = std.heap.ArenaAllocator.init(gpa);
         defer trial.deinit();
         const ta = trial.allocator();
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "retained", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3094,7 +3109,7 @@ test "DISTINCT second passes read retained mappings after gated pages are releas
             .decode_batch_rows = 64,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         var want = try runMultiAggregate(gpa, ta, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -3127,7 +3142,7 @@ test "DISTINCT compact explain covers measured allocations including repeat cach
     defer held.deinit();
     const meta = try metadata.open(held.allocator(), bytes);
     for ([_]usize{ 1, 4 }) |workers| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(held.allocator(), .{
             .inputs = &.{.{ .name = "compact-peak", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3139,7 +3154,7 @@ test "DISTINCT compact explain covers measured allocations including repeat cach
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         const explanation = try explainAggregate(gpa, held.allocator(), args);
         try testing.expectEqual(.pair_distinct, explanation.record_path.?.layout);
         var peak: LivePeak = .{ .child = gpa };
@@ -3202,7 +3217,7 @@ test "DISTINCT companion output refusal releases rescan metadata credit" {
     } };
     var budget: core_memory.SharedBudget = .{ .limit = 512 << 20 };
     const input = window.input(bytes);
-    const args: MultiAggArgs = .{
+    const args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = (&input)[0..1],
         .metas = &.{meta},
         .group_by = "f",
@@ -3216,7 +3231,7 @@ test "DISTINCT companion output refusal releases rescan metadata credit" {
         .ledger = &budget,
         .start_reads = .{ .ctx = &window, .start = ReleasingScanWindow.start, .abandon = ReleasingScanWindow.abandon },
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-    };
+    });
     try testing.expectError(error.OutOfMemory, prepareAggregate(allocator, a, args, false));
     try testing.expect(fault.hit);
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
@@ -3245,7 +3260,7 @@ test "DISTINCT pair admission at the one-worker quote holds at every worker coun
         .{ .aggregate = "count(DISTINCT k) AS d", .order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 } },
     }) |shape| {
         errdefer std.debug.print("{s} ORDER BY {any} LIMIT {?d}\n", .{ shape.aggregate, shape.order.keys, shape.order.limit });
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "pair-admission", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3257,7 +3272,7 @@ test "DISTINCT pair admission at the one-worker quote holds at every worker coun
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = shape.order,
-        };
+        });
         const one = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
         try testing.expectEqual(.pair_distinct, one.layout);
         var want = try runMultiAggregate(gpa, a, args);
@@ -3294,7 +3309,7 @@ test "DISTINCT pair LIMIT 0 keeps one group before the answer's LIMIT drops it" 
     const a = held.allocator();
     const meta = try metadata.open(a, bytes);
     for ([_]usize{ 0, 1, 2 }) |column| for ([_]usize{ 1, 4 }) |workers| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "pair-limit-zero", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3306,7 +3321,7 @@ test "DISTINCT pair LIMIT 0 keeps one group before the answer's LIMIT drops it" 
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = column, .descending = true }}, .limit = 0 },
-        };
+        });
         var got = try prepareAggregate(gpa, a, args, false);
         defer got.deinit(gpa);
         try testing.expect(pairAnswered(got));
@@ -3325,7 +3340,7 @@ test "DISTINCT pair explain covers the live peak of a key-ordered cut" {
     defer held.deinit();
     const meta = try metadata.open(held.allocator(), bytes);
     for ([_]usize{ 1, 4 }) |workers| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(held.allocator(), .{
             .inputs = &.{.{ .name = "pair-cut-peak", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3337,7 +3352,7 @@ test "DISTINCT pair explain covers the live peak of a key-ordered cut" {
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
-        };
+        });
         const explanation = try explainAggregate(gpa, held.allocator(), args);
         try testing.expectEqual(.pair_distinct, explanation.record_path.?.layout);
         var peak: LivePeak = .{ .child = gpa };
@@ -3362,7 +3377,7 @@ test "DISTINCT pair rank cut past rows / 64 keeps every group" {
     defer held.deinit();
     const a = held.allocator();
     const meta = try metadata.open(a, bytes);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "pair-rank-past-rows", .bytes = bytes }},
         .metas = &.{meta},
         .group_by = "f",
@@ -3374,7 +3389,7 @@ test "DISTINCT pair rank cut past rows / 64 keeps every group" {
         .plain_rules = false,
         .max_memory = 512 << 20,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-    };
+    });
     const uncut = (try explainAggregate(gpa, a, args)).record_path orelse return error.TestUnexpectedResult;
     try testing.expectEqual(.pair_distinct, uncut.layout);
     args.result_order.limit = 1 << 20;
@@ -3406,7 +3421,7 @@ test "DISTINCT pair companions ride a key-ordered cut" {
     const meta = try metadata.open(a, bytes);
     // LIMIT 10 is a cut the companions ride; 2^20 is past rows / 64, no cut, so they keep the generic route.
     for ([_]usize{ 1, 4 }) |workers| for ([_]u64{ 10, 1 << 20 }) |limit| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "companions-key-cut", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3423,7 +3438,7 @@ test "DISTINCT pair companions ride a key-ordered cut" {
             .parallelism = workers,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = limit },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -3471,7 +3486,7 @@ test "DISTINCT pair companions report a corrupt companion page as the establishe
     @memset(body[header.pos..][0..@min(12, size)], 0xff);
     for ([_]usize{ 1, 4 }) |workers| {
         var diags: [2]@import("../diag.zig").Diag = .{ .{}, .{} };
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .diag = &diags[0],
             .inputs = &.{.{ .name = "corrupt-companion", .bytes = sink.buffer.items }},
             .metas = &.{meta},
@@ -3484,7 +3499,7 @@ test "DISTINCT pair companions report a corrupt companion page as the establishe
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = 10 },
-        };
+        });
         try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
         const got = if (runMultiAggregate(gpa, a, args)) |_| return error.TestUnexpectedResult else |e| e;
         args.diag = &diags[1];
@@ -3507,7 +3522,7 @@ test "DISTINCT pair companions' quote covers the live peak" {
     defer held.deinit();
     const meta = try metadata.open(held.allocator(), bytes);
     for ([_]usize{ 1, 4 }) |workers| {
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(held.allocator(), .{
             .inputs = &.{.{ .name = "companions-peak", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "f",
@@ -3519,7 +3534,7 @@ test "DISTINCT pair companions' quote covers the live peak" {
             .plain_rules = false,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }}, .limit = 10 },
-        };
+        });
         const explanation = try explainAggregate(gpa, held.allocator(), args);
         const path = explanation.record_path orelse return error.TestUnexpectedResult;
         try testing.expectEqual(.pair_distinct, path.layout);
@@ -3550,7 +3565,7 @@ test "an uncut DISTINCT pair answer holds no per-group bytes its ledger does not
     // 100,000 groups of one row each, no order: every group is kept, slotted and sorted by first appearance.
     for ([_]usize{ 1, 4 }) |workers| {
         var ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgs(held.allocator(), .{
             .inputs = &.{.{ .name = "uncut-slots", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "k",
@@ -3562,7 +3577,7 @@ test "an uncut DISTINCT pair answer holds no per-group bytes its ledger does not
             .plain_rules = false,
             .max_memory = ledger.limit,
             .ledger = &ledger,
-        };
+        });
         var live: LivePeak = .{ .child = gpa };
         {
             var trial = std.heap.ArenaAllocator.init(live.allocator());
@@ -3601,7 +3616,7 @@ test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explici
         const order = ord orelse expr_ast.ResultOrder{};
         hw.test_cpu = .{};
         var t_zero: std.EnumSet(FastPath) = .{};
-        const args_zero: MultiAggArgs = .{
+        const args_zero = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "unknown-cache", .bytes = file.bytes }},
             .metas = &.{file.meta},
             .aggregate = "count(*) AS c,sum(v) AS s",
@@ -3611,7 +3626,7 @@ test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explici
             .min_bytes_per_worker = 1,
             .taken = &t_zero,
             .result_order = order,
-        };
+        });
         var res_zero = try prepareAggregate(gpa, a, args_zero, false);
         defer res_zero.deinit(gpa);
         if (ord != null) try res_zero.output.applyResultOrder(gpa, order);
@@ -3635,7 +3650,7 @@ test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explici
     defer gpa.free(skew_bytes);
     hw.test_cpu = .{};
     var skew_t_zero: std.EnumSet(FastPath) = .{};
-    const skew_args: MultiAggArgs = .{
+    const skew_args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
         .inputs = &.{.{ .name = "t", .bytes = skew_bytes }},
         .aggregate = "count(*) AS c, sum(n) AS s",
         .group_by = "k",
@@ -3644,7 +3659,7 @@ test "owner_tests: unknown-cache VM fallback (hw.test_cpu = .{}) matches explici
         .sketch_topk = .{},
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 },
         .taken = &skew_t_zero,
-    };
+    });
     var skew_zero = try prepareAggregate(gpa, a, skew_args, false);
     defer skew_zero.deinit(gpa);
 
@@ -3726,7 +3741,7 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
     cm1.encoding_stats = null;
     meta.row_groups.items[1].columns.items[1].file_offset = @intCast(stitched_dict);
 
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "mixed-replay", .bytes = stitched.items }},
         .metas = &.{meta},
         .aggregate = "count(*) AS c,count(DISTINCT sa) AS d",
@@ -3736,7 +3751,7 @@ test "DISTINCT mixed string argument replays on a late PLAIN row group without e
         .min_bytes_per_worker = 1,
         .max_memory = 256 << 20,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, base.result_order);
@@ -3812,7 +3827,7 @@ test "DISTINCT multi-distinct answers over a ReleasingScanWindow" {
         var trial = std.heap.ArenaAllocator.init(gpa);
         defer trial.deinit();
         const ta = trial.allocator();
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(ta, .{
             .inputs = &.{.{ .name = "multi-releasing", .bytes = f.bytes }},
             .metas = &.{f.meta},
             .group_by = "k",
@@ -3830,7 +3845,7 @@ test "DISTINCT multi-distinct answers over a ReleasingScanWindow" {
             .decode_batch_rows = 64,
             .max_memory = 512 << 20,
             .result_order = .{ .keys = &.{ .{ .column = 2, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 10 },
-        };
+        });
         var want = try runMultiAggregate(gpa, ta, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -3923,7 +3938,7 @@ test "DISTINCT multi-distinct replays cleanly without -j1 retry on pass-1 late P
     cm1.encoding_stats = null;
     meta.row_groups.items[1].columns.items[2].file_offset = @intCast(stitched_dict);
 
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "multi-replay", .bytes = stitched.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT x) AS dx,count(DISTINCT sa) AS ds",
@@ -3933,7 +3948,7 @@ test "DISTINCT multi-distinct replays cleanly without -j1 retry on pass-1 late P
         .min_bytes_per_worker = 1,
         .max_memory = 256 << 20,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, base.result_order);
@@ -3974,7 +3989,7 @@ test "DISTINCT multi-distinct LIMIT 0 and k > rows/64 guards" {
     defer arena.deinit();
     const a = arena.allocator();
     const f = try multiDistinctFixture(a);
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "multi-guards", .bytes = f.bytes }},
         .metas = &.{f.meta},
         .group_by = "k",
@@ -3984,7 +3999,7 @@ test "DISTINCT multi-distinct LIMIT 0 and k > rows/64 guards" {
         .min_bytes_per_worker = 1,
         .parallelism = 4,
         .max_memory = 256 << 20,
-    };
+    });
     var lim0 = base;
     lim0.result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 0 };
     var lim1 = base;
@@ -4064,7 +4079,7 @@ test "DISTINCT census_distinct certifies heavy hitters and hands off to owner_gr
     }) |c| {
         const order: expr_ast.ResultOrder = .{ .keys = &.{ .{ .column = c.col, .descending = true }, .{ .column = 0, .descending = false } }, .limit = 10 };
         var ref_ledger: core_memory.SharedBudget = .{ .limit = 512 << 20 };
-        const ref_args: MultiAggArgs = .{
+        const ref_args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "census-handoff", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "k",
@@ -4077,7 +4092,7 @@ test "DISTINCT census_distinct certifies heavy hitters and hands off to owner_gr
             .max_memory = 512 << 20,
             .ledger = &ref_ledger,
             .result_order = order,
-        };
+        });
         var want = try runMultiAggregate(gpa, a, ref_args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, order);
@@ -4183,7 +4198,7 @@ test "DISTINCT census_distinct widens past low-distinct frequent leaders for sin
     }) |c| {
         var outcome: scan_types.SketchTopK.Outcome = .ineligible;
         var ledger: core_memory.SharedBudget = .{ .limit = 128 << 20 };
-        var got = try runMultiAggregate(gpa, a, .{
+        var got = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &.{.{ .name = "census-widen", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "k",
@@ -4267,7 +4282,7 @@ test "DISTINCT census_distinct certifies colliding top-2 winners sharing one fin
     }) |c| {
         var outcome: scan_types.SketchTopK.Outcome = .ineligible;
         var ledger: core_memory.SharedBudget = .{ .limit = 128 << 20 };
-        var got = try runMultiAggregate(gpa, a, .{
+        var got = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &.{.{ .name = "census-k2-collide", .bytes = bytes }},
             .metas = &.{meta},
             .group_by = "k",
@@ -4341,7 +4356,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
         .{ .agg = "count(DISTINCT s13) AS d", .meta = &meta_nostats, .layout = .byte_distinct },
         .{ .agg = "count(DISTINCT s22_dict) AS d", .meta = &meta, .layout = null },
     }) |c| {
-        var ref_args: MultiAggArgs = .{
+        var ref_args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "scalar-str-width", .bytes = bytes }},
             .metas = c.meta[0..1],
             .aggregate = c.agg,
@@ -4351,7 +4366,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
             .min_bytes_per_worker = 1,
             .parallelism = 4,
             .max_memory = 128 << 20,
-        };
+        });
         var want = try runMultiAggregate(gpa, a, ref_args);
         defer want.deinit(gpa);
         ref_args.shared_strings = true;
@@ -4385,7 +4400,7 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
     _ = try narrow_file.finish(&rg_cols);
     const narrow_bytes = try a.dupe(u8, narrow_sink.buffer.items);
     const narrow_meta = try metadata.open(a, narrow_bytes);
-    var narrow_ref = try runMultiAggregate(gpa, a, .{
+    var narrow_ref = try @import("test_support.zig").runAgg(gpa, a, .{
         .inputs = &.{.{ .name = "narrow-setup", .bytes = narrow_bytes }},
         .metas = &.{narrow_meta},
         .aggregate = "count(DISTINCT s22) AS d",
@@ -4396,14 +4411,14 @@ test "DISTINCT scalar 16..31-byte PLAIN strings admit shared_string_table while 
     });
     defer narrow_ref.deinit(gpa);
     for ([_]usize{ 1, 4, 16 }) |j| {
-        const narrow_args: MultiAggArgs = .{
+        const narrow_args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "narrow-setup", .bytes = narrow_bytes }},
             .metas = &.{narrow_meta},
             .aggregate = "count(DISTINCT s22) AS d",
             .min_bytes_per_worker = 1,
             .parallelism = j,
             .max_memory = 4 << 20,
-        };
+        });
         const ex = try explainAggregate(gpa, a, narrow_args);
         try testing.expectEqual(@as(?@FieldType(RecordAdmission, "layout"), .shared_string_table), if (ex.record_path) |r| r.layout else null);
         const rp = ex.record_path.?;

@@ -218,7 +218,8 @@ test "moving a footer buffer into the scan has one owner when the next append fa
     const env = [_:null]?[*:0]const u8{ endpoint, "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk" };
     const urls = try a.alloc([]const u8, nfiles);
     for (keys, urls) |k, *u| u.* = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{k});
-    const q: QueryArgs = .{ .inputs = urls, .aggregate = "count(*) AS n", .max_memory = 16 << 20 };
+    var cache: engine_types.bound_plan.Cache = .{};
+    const q = (try @import("test_query.zig").queryArgs(a, .{ .inputs = urls, .aggregate = "count(*) AS n", .max_memory = 16 << 20 })).withPlanCache(&cache);
     const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env } }, .io = std.testing.io };
     try std.testing.expectError(error.OutOfMemory, openInputs(ctx, fa.allocator(), q, .{ .limit = 64 << 20 }));
     try std.testing.expect(fa.has_induced_failure);
@@ -241,7 +242,9 @@ test "an S3 footer is one suffix GET, and a bad leading magic fails only when th
     defer fake.deinit();
     try fake.serveBytes("t/ok.parquet", bytes);
     try fake.serveBytes("t/bad.parquet", corrupt);
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n" };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n" });
 
     const one = try fakeS3AggregateJsonEnv(gpa, &fake, &.{"t/ok.parquet"}, q, null, &.{"ZPQ_S3_FOOTER_PROBE=16384"});
     defer gpa.free(one);
@@ -276,7 +279,9 @@ test "a footer prefix that starts at offset 0 is checked for the leading magic" 
     try fake.start(gpa);
     defer fake.deinit();
     try fake.serveBytes("t/footer.parquet", footer_only);
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n" };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n" });
     // An 8-byte probe is only the trailer, so the rest of this object comes back as a GET that starts at offset 0.
     try std.testing.expectError(error.NotParquet, fakeS3AggregateJsonEnv(gpa, &fake, &.{"t/footer.parquet"}, q, null, &.{"ZPQ_S3_FOOTER_PROBE=8"}));
 }
@@ -301,7 +306,9 @@ test "bulk S3 footer probes preserve answers and error order across retries" {
     try fake.serveBytes("t/bad-head.parquet", corrupt);
     try fake.serveBytes("t/encrypted.parquet", encrypted);
     var keys: [POOL_SIZE][]const u8 = @splat("t/ok.parquet");
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 1 };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 1 });
     const expected = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"});
     defer gpa.free(expected);
     var parallel = q;
@@ -345,7 +352,9 @@ test "bulk S3 footer probes read 16 KiB of a large file, and its row data still 
     try std.testing.expect(n > READ_CONCURRENCY and n >= s3.inFlight(null));
 
     // Footer only: one 16 KiB suffix per file, with no second GET for a footer that did not fit.
-    const count: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 4 };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const count = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n", .parallelism = 4 });
     var before_gets = fake.gets;
     var before_bytes = fake.get_bytes;
     const narrow = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, count, null, &.{});
@@ -362,7 +371,7 @@ test "bulk S3 footer probes read 16 KiB of a large file, and its row data still 
     try std.testing.expectEqualStrings(normal, narrow);
 
     // Row data: the pages are fetched through the window after the narrow open, and answer as with the normal probe.
-    const rows: QueryArgs = .{ .inputs = &.{}, .aggregate = "sum(i * 2) AS s, count(*) AS n", .parallelism = 4 };
+    const rows = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "sum(i * 2) AS s, count(*) AS n", .parallelism = 4 });
     const want = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, rows, null, &.{"ZPQ_S3_FOOTER_PROBE=1048576"});
     defer gpa.free(want);
     before_gets = fake.gets;
@@ -410,13 +419,15 @@ test "many files keep a count under the memory budget" {
     }
 
     var accounted: u64 = 0;
-    const q: QueryArgs = .{
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{
         .inputs = &.{},
         .aggregate = "count(*) AS n",
         .parallelism = 2,
         .max_memory = budget,
         .footer_resident_peak = &accounted,
-    };
+    });
     const got = try fakeS3AggregateJsonEnv(gpa, &fake, keys, q, null, &.{});
     defer gpa.free(got);
     var want_buf: [64]u8 = undefined;
@@ -603,11 +614,12 @@ test "Lambda default fetch window streams a large projection and fetches a small
     for ([_][]const u8{ "sum(x * x) AS s", "sum(x * x) AS s, sum(y * y) AS t" }, 0..) |aggregate, i| {
         var query_arena = std.heap.ArenaAllocator.init(gpa);
         defer query_arena.deinit();
-        const args: QueryArgs = .{
+        var cache: engine_types.bound_plan.Cache = .{};
+        const args = (try @import("test_query.zig").queryArgs(a, .{
             .inputs = &.{"s3://bkt/t/window.parquet"},
             .aggregate = aggregate,
             .max_memory = 1 << 30,
-        };
+        })).withPlanCache(&cache);
         const window: FetchWindow = .{ .limit = s3FetchWindow(env, args.max_memory) };
         var opened = try openInputs(ctx, query_arena.allocator(), args, window);
         defer opened.deinit();
@@ -710,10 +722,11 @@ test "an S3 scan plans its reads by the types the files settle on, as the scan i
     }
     // Past the footer alone, so that the rows are really fetched.
     const probe = [_][*:0]const u8{"ZPQ_S3_FOOTER_PROBE=64"};
+    const tq = @import("test_query.zig");
     for ([_]QueryArgs{
-        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value = 7.00" },
-        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value > 0.2 AND value <= 9.5" },
-        .{ .inputs = &.{}, .aggregate = "count(*) AS n, min(value) AS lo, max(value) AS hi" },
+        try tq.queryArgs(a, .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value = 7.00" }),
+        try tq.queryArgs(a, .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(value) AS s", .filter = "value > 0.2 AND value <= 9.5" }),
+        try tq.queryArgs(a, .{ .inputs = &.{}, .aggregate = "count(*) AS n, min(value) AS lo, max(value) AS hi" }),
     }) |q| for ([_]bool{ false, true }) |trust| {
         var args = q;
         args.trust_stats = trust;
@@ -747,20 +760,24 @@ test "a windowed S3 aggregate answers exactly as the up-front fetch does, whatev
     try fake.serveBytes("t/a.parquet", bytes);
     try fake.serveBytes("t/b.parquet", bytes);
     const keys = [_][]const u8{ "t/a.parquet", "t/b.parquet" };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const tq = @import("test_query.zig");
+    const qa = q_arena.allocator();
     const queries = [_]QueryArgs{
-        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s, min(k) AS m, avg(x) AS a, max(x) AS x" },
-        .{
+        try tq.queryArgs(qa, .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s, min(k) AS m, avg(x) AS a, max(x) AS x" }),
+        try tq.queryArgs(qa, .{
             .inputs = &.{},
             .aggregate = "sum(i * 2) AS p, count(*) AS n",
             .filter = "i >= 300 AND i < 400",
             .parallelism = 3,
-        },
-        .{ .inputs = &.{}, .aggregate = "sum(x) AS s, count(i) AS c", .group_by = "k", .parallelism = 3 },
+        }),
+        try tq.queryArgs(qa, .{ .inputs = &.{}, .aggregate = "sum(x) AS s, count(i) AS c", .group_by = "k", .parallelism = 3 }),
         // A filter that prunes row groups: a pruned row group is never fetched, and its gate never waits.
-        .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s", .filter = "i > 450" },
+        try tq.queryArgs(qa, .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s", .filter = "i > 450" }),
     };
     const probe = [_][*:0]const u8{"ZPQ_S3_FOOTER_PROBE=65536"};
-    for (queries) |q| {
+    for (queries, 0..) |q, qi| {
         const whole = try fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, null, &probe);
         defer gpa.free(whole);
         // 1 KiB is smaller than any row group, so each goes alone; 12 KiB takes a few at a time.
@@ -771,7 +788,7 @@ test "a windowed S3 aggregate answers exactly as the up-front fetch does, whatev
             // Past the two suffixes: row groups were fetched through the window, not served from the suffix.
             if (q.filter == null) try std.testing.expect(fake.gets - gets_before > keys.len);
             std.testing.expectEqualStrings(whole, windowed) catch |err| {
-                std.debug.print("window {d} KiB, aggregate {s}\n", .{ kib, q.aggregate.? });
+                std.debug.print("window {d} KiB, query #{d}\n", .{ kib, qi });
                 return err;
             };
         }
@@ -793,12 +810,14 @@ test "a windowed S3 ordered GROUP BY answers on the budget its one merged table 
     defer fake.deinit();
     try fake.serveBytes("t/budget.parquet", bytes);
     const keys = [_][]const u8{"t/budget.parquet"};
-    var q: QueryArgs = .{
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    var q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{
         .inputs = &.{},
         .aggregate = "sum(v) AS s",
         .group_by = "k",
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-    };
+    });
     const whole = try fakeS3AggregateJson(gpa, &fake, &keys, q, null);
     defer gpa.free(whole);
     const one = [_][*:0]const u8{"ZPQ_ORDERED_PARTS=0"};
@@ -833,10 +852,12 @@ test "a suffix that covers the file serves a windowed aggregate from one GET per
     try fake.serveBytes("t/a.parquet", bytes);
     try fake.serveBytes("t/b.parquet", bytes);
     const keys = [_][]const u8{ "t/a.parquet", "t/b.parquet" };
-    const q: QueryArgs = .{
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{
         .inputs = &.{},
         .aggregate = "count(*) AS n, sum(i) AS s, min(k) AS m, avg(x) AS a, max(x) AS x",
-    };
+    });
 
     const before_whole = fake.gets;
     const whole = try fakeS3AggregateJson(gpa, &fake, &keys, q, null);
@@ -1161,7 +1182,9 @@ test "an S3 read that stalls is retried on a new connection and the query answer
     const bytes = metadata.readFileSlice(fixture, gpa) catch return error.SkipZigTest;
     defer gpa.free(bytes);
     const keys = [_][]const u8{ "t/a.parquet", "t/b.parquet" };
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s, max(k) AS m", .parallelism = 2 };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s, max(k) AS m", .parallelism = 2 });
     var want: ?[]u8 = null;
     defer if (want) |w| gpa.free(w);
     for ([_]?u32{ null, 1 }) |window| {
@@ -1202,7 +1225,9 @@ test "the parallel range fetches take the query's first-byte and idle timeouts, 
     const bytes = metadata.readFileSlice("ci/fixtures/parquet/mixed_codec.parquet", gpa) catch return error.SkipZigTest;
     defer gpa.free(bytes);
     const keys = [_][]const u8{"t/m.parquet"};
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(a) AS s, max(b) AS m", .parallelism = 2 };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(a) AS s, max(b) AS m", .parallelism = 2 });
     const Case = struct { at: fake_s3.FakeS3.StallAt, env: []const [*:0]const u8 };
     const cases = [_]Case{
         .{ .at = .before_headers, .env = &.{ "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=200", "ZPQ_S3_IDLE_TIMEOUT_MS=60000", "ZPQ_S3_FOOTER_PROBE=16384" } },
@@ -1344,7 +1369,9 @@ test "a windowed S3 fetch that fails mid-scan fails the query rather than hangin
     // the suffix is not the whole object.
     fake.gets_allowed = 5;
     const keys = [_][]const u8{ "t/a.parquet", "t/b.parquet" };
-    const q: QueryArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s", .parallelism = 2 };
+    var q_arena = std.heap.ArenaAllocator.init(gpa);
+    defer q_arena.deinit();
+    const q = try @import("test_query.zig").queryArgs(q_arena.allocator(), .{ .inputs = &.{}, .aggregate = "count(*) AS n, sum(i) AS s", .parallelism = 2 });
     try std.testing.expectError(error.AccessDenied, fakeS3AggregateJsonEnv(gpa, &fake, &keys, q, 1, &.{"ZPQ_S3_FOOTER_PROBE=16384"}));
 }
 
@@ -1557,7 +1584,7 @@ test "explainAggregate: S3 reads exactly the trailer and footer, never pages" {
         "ZPQ_IO_PROFILE=mmap", "ZPQ_SKETCH_BITS=10",
     };
     const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
-    const explained = try explainAggregate(ctx, a, .{
+    const explained = try @import("test_query.zig").explainAggregate(ctx, a, .{
         .inputs = &.{"s3://bkt/t/explain.parquet"},
         .group_by = "k",
         .aggregate = "count(*) AS c",
@@ -1597,7 +1624,7 @@ test "regression: a footer-only S3 open leaves the plan cache bound to footers t
     const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
     const m = try @import("fanout_plan.zig").mergeable(a, "count(*) AS c, sum(x) AS sx", null, null);
     var cache: engine_types.bound_plan.Cache = .{};
-    var args: QueryArgs = .{ .inputs = &.{"s3://bkt/t/f.parquet"}, .aggregate = "count(*) AS c, sum(x) AS sx" };
+    var args = try @import("test_query.zig").queryArgs(a, .{ .inputs = &.{"s3://bkt/t/f.parquet"}, .aggregate = "count(*) AS c, sum(x) AS sx" });
     args.plan_source = try @import("meaning_plan.zig").fromSyntax(a, &m.query, @import("../core/meaning.zig").Rules.flags, .{}, null);
     args = args.withPlanCache(&cache);
     var opened = try openInputs(ctx, a, args, .{ .limit = args.max_memory, .footer_only = true });

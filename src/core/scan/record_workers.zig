@@ -47,8 +47,8 @@ pub fn pairResult(
         .distinct_pairs = true,
         .part_agg = true,
         // Hidden ORDER BY terms ride at the end of each row for the result program, which shows only these.
-        .visible_cols = if (args.bound_aggregate) |b|
-            (if (b.layout) |l| l.visible_count else if (args.result_order.hidden.len > 0) scanColumns(args.select_cols.?) else null)
+        .visible_cols = if (args.bound_aggregate.layout) |l|
+            l.visible_count
         else if (args.result_order.hidden.len > 0)
             scanColumns(args.select_cols.?)
         else

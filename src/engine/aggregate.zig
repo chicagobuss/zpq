@@ -45,7 +45,6 @@ const schema_tree = @import("../core/parquet/schema_tree.zig");
 const thrift = @import("../core/thrift.zig");
 const expr_agg = @import("../core/expr/agg.zig");
 const filter_ast = @import("../core/filter/ast.zig");
-const filter_parser = @import("../core/filter/parser.zig");
 const statistics = @import("../core/parquet/statistics.zig");
 const membership = @import("../core/filter/membership.zig");
 const nanprobe = @import("../core/filter/nanprobe.zig");
@@ -217,8 +216,7 @@ pub fn runQuery(caller_ctx: Context, args: QueryArgs) !QueryResult {
     }
     if (args.kind() != .rows) {
         if (args.bloom_filters.len > 0) return error.BloomFilterNeedsRows;
-        const agg_str = args.aggregate orelse "";
-        return .{ .aggregate = try runAggregate(ctx, args, agg_str) };
+        return .{ .aggregate = try runAggregate(ctx, args) };
     }
     if (args.output) |out_path| {
         // The write streams row groups as they come; an ORDER BY over the rows goes through `runPrintTo`.
@@ -258,20 +256,19 @@ pub fn explainAggregate(caller_ctx: Context, arena: std.mem.Allocator, args: Que
     if (args.inputs.len == 0) return error.NoInputs;
     if (args.kind() == .rows) return error.MissingOutputOrAggregate;
     if (args.select != null or args.columns != null) return error.AggregateMutuallyExclusive;
-    return executeAggregate(ctx, arena, args, args.aggregate orelse "", true);
+    return executeAggregate(ctx, arena, args, true);
 }
 
-fn runAggregate(ctx: Context, args: QueryArgs, agg_str: []const u8) !AggResult {
+fn runAggregate(ctx: Context, args: QueryArgs) !AggResult {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
-    return executeAggregate(ctx, arena_state.allocator(), args, agg_str, false);
+    return executeAggregate(ctx, arena_state.allocator(), args, false);
 }
 
 fn executeAggregate(
     ctx: Context,
     arena: std.mem.Allocator,
     initial_args: QueryArgs,
-    agg_str: []const u8,
     comptime explain: bool,
 ) !if (explain) AggregateExplanation else AggResult {
     var cache: engine_types.bound_plan.Cache = .{};
@@ -282,7 +279,7 @@ fn executeAggregate(
         return foldJoin(ctx, arena, args, joined);
     };
     var changed = false;
-    return executeAggregateOver(ctx, arena, args, agg_str, explain, &changed) catch |err|
+    return executeAggregateOver(ctx, arena, args, explain, &changed) catch |err|
         if (changed) error.InputChanged else err;
 }
 
@@ -298,9 +295,9 @@ fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *co
         cache.ledger = null;
     }
     var t: Timings = .{};
-    var scan_args = aggregateScanArgs(ctx, args, "", &.{}, (&joined.meta)[0..1], ResultProgram.cutOrder(args.result_order), ledger);
+    const bound = (try args.boundAggregate(arena, &joined.meta)) orelse return error.InvalidBoundPlan;
+    var scan_args = aggregateScanArgs(ctx, args, bound, &.{}, (&joined.meta)[0..1], ResultProgram.cutOrder(args.result_order), ledger);
     scan_args.dependent_keys = false;
-    scan_args.bound_aggregate = try args.boundAggregate(arena, &joined.meta);
     const q = try scan_execute.bindAggregateQuery(arena, scan_args, &joined.meta);
     defer ledger.release(q.program_charged);
     var answer = join_fold.run(ctx.gpa, arena, ctx.io, ledger, joined.plan, &joined.meta, &q) catch |err| return joined.failure(err);
@@ -308,8 +305,7 @@ fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *co
     answer.result.files_in = args.inputs.len;
     if (args.result_order.hidden.len > 0) answer.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
     const intact: Intact = .{ .ctx = joined, .check = HashJoin.intact };
-    const bound_layout = if (scan_args.bound_aggregate) |b| b.layout else null;
-    return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null, bound_layout);
+    return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null, bound.layout);
 }
 
 /// A GROUP BY answer whose fetched values wait as their keys (`AggOutput.deferred_fetch`) gets them now when the
@@ -349,7 +345,6 @@ fn executeAggregateOver(
     ctx: Context,
     arena: std.mem.Allocator,
     args_in: QueryArgs,
-    agg_str: []const u8,
     comptime explain: bool,
     changed: *bool,
 ) !if (explain) AggregateExplanation else AggResult {
@@ -427,31 +422,11 @@ fn executeAggregateOver(
             const m = joinedMetas(arena, opened, args, null, prof) catch break :steer;
             steer_metas = m;
             const meta0 = m[0];
-            const bound_opt = try args.boundAggregate(arena, &meta0);
-            const cut_shape: scan.CutShape = if (bound_opt) |b|
-                if (b.layout) |l| l.cut else cut: {
-                    var probe_args: scan.MultiAggArgs = .{
-                        .inputs = &.{},
-                        .aggregate = agg_str,
-                        .group_by = args.group_by,
-                        .select_cols = args.select_cols,
-                        .result_order = cut_args.result_order,
-                        .bound_aggregate = b,
-                    };
-                    probe_args.column_order = args.column_order;
-                    break :cut scan.cutShape(arena, &meta0, probe_args);
-                }
-            else cut: {
-                var probe_args: scan.MultiAggArgs = .{
-                    .inputs = &.{},
-                    .aggregate = agg_str,
-                    .group_by = args.group_by,
-                    .select_cols = args.select_cols,
-                    .result_order = cut_args.result_order,
-                };
-                probe_args.column_order = args.column_order;
-                break :cut scan.cutShape(arena, &meta0, probe_args);
-            };
+            const bound_steer = (try args.boundAggregate(arena, &meta0)) orelse return error.InvalidBoundPlan;
+            const cut_shape: scan.CutShape = if (bound_steer.layout) |l|
+                l.cut
+            else
+                scan.cutShape(bound_steer, cut_args.result_order);
             switch (cut_shape) {
                 .count => io_policy.profile = .mmap,
                 .count_distinct, .first_keys => if (cfg.census) {
@@ -470,24 +445,15 @@ fn executeAggregateOver(
     }
     // Off Linux everything below is comptime-dead, so the reader (io_uring, futexes) is never compiled in there.
     const on_linux = @import("builtin").os.tag == .linux;
-    const plan_io = localIoNeeds(opened, io_policy).plan;
     var probed = opened.membership;
     // A `row_groups` range lives in the footers parsed here; the scan's own parse would read every row group.
-    const metas: ?[]const schema.FileMetaData = if (explain or empty_result or opened.has_preparsed_meta or plan_io or
-        steer_metas != null or args.row_groups != null or args.plan_source != null)
-    blk: {
-        const m = steer_metas orelse try joinedMetas(arena, opened, args, args.diag, prof);
-        const filter: ?filter_ast.Filter = if (try args.boundAggregate(arena, &m[0])) |bound| bound.filter else if (args.filter) |fs|
-            (if (fs.len > 0) try bindFilter(arena, fs, &m[0], args) else null)
-        else
-            null;
-        if (!explain and !empty_result) probed.add(try loadLocalMembership(arena, opened, m, filter, args.scan_all, false));
-        break :blk m;
-    } else null;
+    const metas: []const schema.FileMetaData = steer_metas orelse try joinedMetas(arena, opened, args, args.diag, prof);
+    const bound = (try args.boundAggregate(arena, &metas[0])) orelse return error.InvalidBoundPlan;
+    if (!explain and !empty_result) probed.add(try loadLocalMembership(arena, opened, metas, bound.filter, args.scan_all, false));
     const io = try chooseLocalIo(ctx.gpa, arena, args, opened, metas, io_policy, null, null, prof);
     const choice = io.choice;
     const io_mode = choice.mode;
-    var scan_args = aggregateScanArgs(ctx, args, agg_str, opened.inputs, metas, cut_args.result_order, &ledger);
+    var scan_args = aggregateScanArgs(ctx, args, bound, opened.inputs, metas, cut_args.result_order, &ledger);
     // Passes over the mapping read their planned chunks ahead of the workers. `ZPQ_IO_ADVISE=off`: they fault them in;
     // `=always`: they advise resident pages too (coverage of the advice path on resident test inputs).
     const vars = if (@import("builtin").os.tag == .windows) WindowsEnvironment{ .environ = ctx.env } else ctx.env;
@@ -496,7 +462,6 @@ fn executeAggregateOver(
         scan_args.read_ahead = ra;
         scan_args.read_ahead.?.force = std.mem.eql(u8, advise, "always");
     };
-    if (args.plan_source != null) scan_args.bound_aggregate = try args.boundAggregate(arena, &metas.?[0]);
     if (explain) {
         if (io_mode != .mmap) {
             // As `planLocalReader` hands the scan its inputs: gated, with the mapped file beside them.
@@ -519,15 +484,7 @@ fn executeAggregateOver(
             .max_memory = args.max_memory,
             .sketch = scan_args.sketch_topk,
             .result = .of(args.result_order),
-            .conjuncts = blk: {
-                const ms = metas orelse break :blk &.{};
-                if (ms.len == 0) break :blk &.{};
-                const filter = if (scan_args.bound_aggregate) |bound| bound.filter else if (args.filter) |text|
-                    try filter_parser.parse(arena, text, &ms[0], null)
-                else
-                    null;
-                break :blk try explainConjuncts(arena, filter, &ms[0]);
-            },
+            .conjuncts = if (metas.len == 0) &.{} else try explainConjuncts(arena, bound.filter, &metas[0]),
             .join = if (args.join) |j| try j.explained(arena) else null,
         };
     }
@@ -564,7 +521,7 @@ fn executeAggregateOver(
         scan_args.dict_probe = .{ .ctx = &probe_sink, .add = DictProbeSink.add };
     }
     if (empty_result) {
-        const empty_metas = try arena.dupe(schema.FileMetaData, metas.?);
+        const empty_metas = try arena.dupe(schema.FileMetaData, metas);
         for (empty_metas) |*m| {
             m.num_rows = 0;
             m.row_groups = .empty;
@@ -616,12 +573,12 @@ fn executeAggregateOver(
             try o.intact();
         }
     }.check };
-    var fingerprint = if (metas) |ms| if (ms.len > 0) metadata.valuesFingerprint(ms[0].schema.items) else null else null;
-    if (fingerprint) |fp| if (scan_args.bound_aggregate) |bound| {
-        const first = &metas.?[0];
+    var fingerprint = if (metas.len > 0) metadata.valuesFingerprint(metas[0].schema.items) else null;
+    if (fingerprint) |fp| {
+        const first = &metas[0];
         const held: column_types.Reads = try .init(arena, metadata.leafCount(first), bound);
         fingerprint = column_types.fingerprint(fp, first, held, joined != null);
-    };
+    }
     if (joined) |j| if (fingerprint) |fp| {
         fingerprint = engine_join.replicaFingerprint(j, fp);
     };
@@ -630,8 +587,7 @@ fn executeAggregateOver(
         try intact.check(intact.ctx);
         return pipedResult(&r, t, probed);
     }
-    const bound_layout = if (scan_args.bound_aggregate) |b| b.layout else null;
-    return answerAggregate(ctx, arena, args, &r, &ledger, &t, probed, intact, fingerprint, bound_layout);
+    return answerAggregate(ctx, arena, args, &r, &ledger, &t, probed, intact, fingerprint, bound.layout);
 }
 
 /// A stage whose groups went to the query that reads them: what it read, and no answer.
@@ -784,7 +740,7 @@ fn joinedMetas(
 inline fn aggregateScanArgs(
     ctx: Context,
     args: QueryArgs,
-    agg_str: []const u8,
+    bound: *const scan.BoundAggregate,
     inputs: []const scan.Input,
     metas: ?[]const schema.FileMetaData,
     order: expr_ast.ResultOrder,
@@ -795,9 +751,7 @@ inline fn aggregateScanArgs(
     var scan_args: scan.MultiAggArgs = .{
         .inputs = inputs,
         .metas = metas,
-        .filter = args.filter,
-        .aggregate = agg_str,
-        .group_by = args.group_by,
+        .bound_aggregate = bound,
         .parallelism = args.parallelism,
         .scan_all = args.scan_all,
         .trust_stats = args.trust_stats,
@@ -856,7 +810,6 @@ inline fn aggregateScanArgs(
             std.fmt.parseInt(usize, v, 10) catch null
         else
             null,
-        .column_order = args.column_order,
         .max_memory = args.max_memory,
         .ledger = ledger,
         // Half the budget for decoded row groups: the S3 fetch window takes a quarter, GROUP BY tables the rest.
@@ -1044,15 +997,15 @@ test "aggregate consumers conflict before input opening or output in every build
             flag.* = true;
         }
     };
-    const args: QueryArgs = .{
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const args = try @import("test_query.zig").queryArgs(arena.allocator(), .{
         .inputs = &.{"missing-must-not-open.parquet"},
         .aggregate = "count(*) AS c",
         .text_output = .{ .format = .json, .sink = &writer },
         .aggregate_sink = .{ .ctx = &called, .write_fn = Callback.write },
-    };
+    });
     try std.testing.expectError(error.ConflictingAggregateSinks, runQuery(ctx, args));
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
     try std.testing.expectError(error.ConflictingAggregateSinks, explainAggregate(ctx, arena.allocator(), args));
     try std.testing.expect(!called);
     try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
@@ -1085,7 +1038,7 @@ test "aggregate drains retain input-change precedence over a later write error" 
         try local_fs.writeAll(fd, bytes);
         local_fs.close(fd);
         var callback: Callback = .{ .path = path, .failure = failure };
-        try std.testing.expectError(error.InputChanged, runQuery(ctx, .{
+        try std.testing.expectError(error.InputChanged, @import("test_query.zig").runQuery(ctx, .{
             .inputs = &.{path},
             .aggregate = "count(*) AS c",
             .aggregate_sink = .{ .ctx = &callback, .write_fn = Callback.write },

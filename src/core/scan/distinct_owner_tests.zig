@@ -72,7 +72,7 @@ test "raw payload owner multisets preserve NULLs AVG ties readers and poisoned-r
         "count(*) AS c,sum(v) AS sv,avg(w) AS aw",
         "count(*) AS c,sum(v) AS sv,avg(w) AS aw,count(v) AS nv",
     }) |aggregate| for ([_]?[]const u8{ null, "v >= -4" }) |filter| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "raw-payload-multisets", .bytes = bytes.buffer.items }},
             .metas = &.{meta},
             .aggregate = aggregate,
@@ -88,7 +88,7 @@ test "raw payload owner multisets preserve NULLs AVG ties readers and poisoned-r
             .plain_rules = false,
             .trust_stats = false,
             .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 9, .offset = 2 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -152,7 +152,7 @@ test "distinct admission prices both wide pair reductions against covered local 
     @memset(rgs, meta.row_groups.items[0]);
     meta.row_groups.items = rgs;
     meta.num_rows *= 16;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "pair-cost", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT x) AS d",
@@ -165,7 +165,7 @@ test "distinct admission prices both wide pair reductions against covered local 
         // This prices the pair owner. Its 64 x 127 matrix suits the grouped bitmap, which an unknown L3 no longer
         // rules out.
         .grouped_distinct_bitmap = .off,
-    };
+    });
     const ex = try explainAggregate(gpa, a, args);
     try testing.expect(ex.record_path == null or ex.record_path.?.layout != .pair_distinct);
     // A small local group table must retain the cache's opportunity to coalesce pairs.
@@ -208,7 +208,7 @@ test "distinct admission refuses declared dictionary fallback before retaining a
     var bytes: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
     _ = try consumer.writeAggregateRows(a, bytes.sink(), &cols, k.len, .SNAPPY, .{}, .{});
     var meta = try metadata.open(a, bytes.buffer.items);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "declared-fallback", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT x) AS d",
@@ -217,7 +217,7 @@ test "distinct admission refuses declared dictionary fallback before retaining a
         .max_memory = 64 << 20,
         .parallelism = 1,
         .integer_records_min_rows = 0,
-    };
+    });
     try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
     const stats = try a.dupe(schema.PageEncodingStats, &.{
         .{ .page_type = @backingInt(schema.PageType.DICTIONARY_PAGE), .encoding = @backingInt(schema.Encoding.PLAIN), .count = 1 },
@@ -262,7 +262,7 @@ test "distinct admission compares wide pair work with the admitted integer DISTI
     @memset(rgs, meta.row_groups.items[0]);
     meta.row_groups.items = rgs;
     meta.num_rows *= 16;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "integer-distinct-cost", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT x) AS d",
@@ -272,7 +272,7 @@ test "distinct admission compares wide pair work with the admitted integer DISTI
         .max_memory = 256 << 20,
         .min_bytes_per_worker = 1,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 7, .offset = 2 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -328,7 +328,7 @@ test "distinct admission scalar fanout prices sparse numeric ranges without chan
     hw.test_cpu = .{ .l2 = .{ .bytes = 1 << 30 } };
     try testing.expect(!scalarDistinctWideParts(s, &.{meta}, &work));
     for ([_][]const u8{ "s", "c" }) |column| {
-        const args: MultiAggArgs = .{ .inputs = &.{.{ .name = "scalar-fanout", .bytes = bytes.buffer.items }}, .metas = &.{meta}, .aggregate = try std.fmt.allocPrint(a, "count(DISTINCT {s}) AS d", .{column}), .parallelism = 4, .min_bytes_per_worker = 1, .integer_records = false, .max_memory = 64 << 20 };
+        const args = try @import("test_support.zig").makeArgs(a, .{ .inputs = &.{.{ .name = "scalar-fanout", .bytes = bytes.buffer.items }}, .metas = &.{meta}, .aggregate = try std.fmt.allocPrint(a, "count(DISTINCT {s}) AS d", .{column}), .parallelism = 4, .min_bytes_per_worker = 1, .integer_records = false, .max_memory = 64 << 20 });
         hw.test_cpu = .{ .l2 = .{ .bytes = 256 << 10 } };
         var wide = try runMultiAggregate(gpa, a, args);
         defer wide.deinit(gpa);
@@ -367,7 +367,7 @@ test "compact pair owner scatters at the L2-resident fan-out and keeps a forced 
     @memset(rgs, meta.row_groups.items[0]);
     meta.row_groups.items = rgs;
     meta.num_rows *= 128;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "compact-fanout", .bytes = bytes.buffer.items }},
         .metas = &.{meta},
         .aggregate = "count(DISTINCT x) AS d",
@@ -378,7 +378,7 @@ test "compact pair owner scatters at the L2-resident fan-out and keeps a forced 
         .max_memory = 512 << 20,
         .min_bytes_per_worker = 1,
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -424,7 +424,7 @@ test "compact tie overflow replays the ordinal pair owner at both image widths" 
         };
         var bytes: @import("../writer/streaming.zig").MemorySink = .{ .arena = a };
         _ = try consumer.writeAggregateRows(a, bytes.sink(), &cols, k.len, .SNAPPY, .{}, .{});
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &.{.{ .name = "tie", .bytes = bytes.buffer.items }},
             .aggregate = "count(DISTINCT x) AS d",
             .group_by = "k",
@@ -433,7 +433,7 @@ test "compact tie overflow replays the ordinal pair owner at both image widths" 
             .grouped_distinct_bitmap = .off,
             .max_memory = 64 << 20,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3 },
-        };
+        });
         try testing.expectEqual(.pair_distinct, (try explainAggregate(gpa, a, args)).record_path.?.layout);
         var got = try runMultiAggregate(gpa, a, args);
         defer got.deinit(gpa);

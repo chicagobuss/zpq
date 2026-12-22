@@ -728,7 +728,7 @@ test "planAggregate: forced partitions obey aggregate and cut eligibility" {
         .expr_type = .str,
     } }};
     var in: PlanInputs = .{
-        .args = .{ .inputs = &.{}, .aggregate = "count(*)", .partagg = true },
+        .args = .{ .inputs = &.{}, .bound_aggregate = &.{ .calls = &.{}, .filter = null }, .partagg = true },
         .metas = &.{},
         .work = &.{},
         .calls = &calls,
@@ -770,7 +770,7 @@ test "planAggregate: NDV precedence, census evidence and worker-copy pressure" {
     var in: PlanInputs = .{
         .args = .{
             .inputs = &.{},
-            .aggregate = "count(*)",
+            .bound_aggregate = &@import("test_support.zig").empty_bound,
             .sketch_topk = .{},
             .max_memory = 16 << 30,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
@@ -875,7 +875,7 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
         for ([_]u64{ 10_000, 2_000_000, 40_000_000 }) |entries| for ([_]bool{ false, true }) |long|
             for ([_]bool{ false, true }) |floored| for ([_]u64{ 1, 50 }) |padding| {
                 var in: PlanInputs = .{
-                    .args = .{ .inputs = &.{}, .aggregate = "count(*)", .max_memory = max_memory },
+                    .args = .{ .inputs = &.{}, .bound_aggregate = &.{ .calls = &.{}, .filter = null }, .max_memory = max_memory },
                     .metas = &.{},
                     .work = &.{},
                     .calls = &calls,
@@ -924,7 +924,7 @@ test "unionCanRepartition: where it says no, every union the headers allow plans
     try testing.expect(open_seen and moved_seen);
     // A reader never takes the pressure rule; long strings still can.
     var in: PlanInputs = .{
-        .args = .{ .inputs = &.{}, .aggregate = "count(*)", .max_memory = 128 << 20 },
+        .args = .{ .inputs = &.{}, .bound_aggregate = &.{ .calls = &.{}, .filter = null }, .max_memory = 128 << 20 },
         .metas = &.{},
         .work = &.{},
         .calls = &calls,
@@ -979,7 +979,7 @@ test "planAggregate: a plain-width key may fuse a census but never sketch throug
         var in: PlanInputs = .{
             .args = .{
                 .inputs = &.{},
-                .aggregate = "count(*)",
+                .bound_aggregate = &@import("test_support.zig").empty_bound,
                 .sketch_topk = .{ .census = census },
                 .max_memory = 64 << 20,
                 .result_order = order,
@@ -1019,7 +1019,7 @@ test "planAggregate: census bail cost bets preserve R1 and gate key types" {
     var in: PlanInputs = .{
         .args = .{
             .inputs = &.{},
-            .aggregate = "count(*)",
+            .bound_aggregate = &@import("test_support.zig").empty_bound,
             .sketch_topk = .{},
             .max_memory = 12 << 30,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 10 },
@@ -1111,12 +1111,13 @@ test "planAggregate: census bail cost bets preserve R1 and gate key types" {
     try testing.expect(!plan.dispatch.keys_unique and !plan.dispatch.census_cell_repeat_gate);
     try testing.expect(plan.reasons.contains(.census_fused) and plan.reasons.contains(.census_short_string_composite));
     // Filtered, the count pass decides whether a census is worth a second pass, behind the repeat hint.
-    in.args.filter = "s > 0";
+    const filtered_bound: @import("types.zig").BoundAggregate = .{ .calls = &.{}, .filter = .{ .int64 = .{ .col_idx = 0, .op = .Gt, .value = 0 } } };
+    in.args.bound_aggregate = &filtered_bound;
     plan = planAggregate(in);
     try testing.expectEqual(.sketch, plan.dispatch.strategy);
     try testing.expect(plan.dispatch.census_allowed and plan.dispatch.census_cell_repeat_gate);
     try testing.expect(!plan.dispatch.keys_unique and !plan.dispatch.census_fused);
-    in.args.filter = null;
+    in.args.bound_aggregate = &@import("test_support.zig").empty_bound;
     in.args.sketch_topk.?.census = false;
     try testing.expectEqual(.plain_hash, planAggregate(in).dispatch.strategy);
     in.args.sketch_topk.?.census = true;
@@ -1163,7 +1164,7 @@ test "planAggregate: a filter its row groups' bounds say passes few rows drops a
     var in: PlanInputs = .{
         .args = .{
             .inputs = &.{},
-            .aggregate = "count(*)",
+            .bound_aggregate = &@import("test_support.zig").empty_bound,
             .sketch_topk = .{},
             .max_memory = 16 << 30,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
@@ -1222,7 +1223,7 @@ test "sketchEligible: a filter may read the group keys, not other columns" {
     const keys = [_]expr_ast.Expr{.{ .col_ref = .{ .col_idx = 1, .physical_type = .BYTE_ARRAY, .expr_type = .str } }};
     const args: MultiAggArgs = .{
         .inputs = &.{},
-        .aggregate = "count(*) AS c",
+        .bound_aggregate = &.{ .calls = &.{}, .filter = null },
         .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
     };
     const cfg: SketchTopK = .{};
@@ -1237,7 +1238,7 @@ test "sketchEligible: a filter may read the group keys, not other columns" {
 test "bounded first discovery declines HAVING before choosing its candidate prefix" {
     const calls = [_]expr_agg.AggCall{.{ .func = .count, .arg = null, .where = null, .alias = "c", .result = .i64 }};
     const keys = [_]expr_ast.Expr{.{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } }};
-    var args: MultiAggArgs = .{ .inputs = &.{}, .aggregate = "count(*) AS c", .result_order = .{ .limit = 3 } };
+    var args: MultiAggArgs = .{ .inputs = &.{}, .bound_aggregate = &.{ .calls = &calls, .keys = &keys, .filter = null }, .result_order = .{ .limit = 3 } };
     try testing.expect(firstCutEligible(args, &calls, &keys, false, 1, 1));
     const having: expr_ast.Having = .{ .null_check = .{ .column = 0, .is_not = true } };
     args.result_order.having = &having;

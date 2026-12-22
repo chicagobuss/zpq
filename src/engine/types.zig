@@ -173,16 +173,12 @@ pub const QueryArgs = struct {
     empty_scalar: bool = false,
     quiet_diagnostics: bool = false,
     filter: ?[]const u8 = null,
-    aggregate: ?[]const u8 = null,
-    group_by: ?[]const u8 = null,
     columns: ?[]const []const u8 = null,
     select: ?[]const u8 = null,
     /// GROUP BY output columns as a select list writes them (SQL).
     select_cols: ?[]const expr_ast.SelectColumn = null,
     /// ORDER BY / LIMIT / OFFSET over the aggregate result rows (SQL); keys index `select_cols`.
     result_order: expr_ast.ResultOrder = .{},
-    /// Comma-separated output column names for GROUP BY (CLI `--column-order`).
-    column_order: ?[]const u8 = null,
     /// Receives, for a plain-row print, the names of its DECIMAL output columns (duplicated on its `gpa`), so a
     /// reader of the text can parse just those exactly. An aggregate says so in `AggResult.answer_types`.
     decimal_columns: ?*DecimalColumns = null,
@@ -266,8 +262,7 @@ pub const QueryArgs = struct {
     }
 
     pub fn kind(self: QueryArgs) bound_plan.Kind {
-        if (self.plan_source) |source| return source.kind;
-        return if (self.group_by != null) .grouped else if (self.aggregate != null) .scalar else .rows;
+        return if (self.plan_source) |source| source.kind else .rows;
     }
 
     pub inline fn withPlanCache(self: QueryArgs, cache: *bound_plan.Cache) QueryArgs {

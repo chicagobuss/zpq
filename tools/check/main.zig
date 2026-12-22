@@ -1644,10 +1644,8 @@ fn execute(
         const inputs = try expandInputs(arena, ctx, pq.table_name);
         var args: engine.QueryArgs = .{
             .inputs = inputs,
-            .plan_source = engine.syntax_plan.source(pq.syntax.?),
-            .aggregate = pq.aggregate_str,
+            .plan_source = try engine.meaning_plan.sqlSource(arena, pq.syntax.?, pq.result_order),
             .filter = pq.filter_str,
-            .group_by = pq.group_by_str,
             .select = pq.select_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
@@ -1688,12 +1686,22 @@ fn execute(
         }
     }
     const q = c.query;
+    var plan_source: @FieldType(engine.QueryArgs, "plan_source") = null;
+    if (q.aggregate != null or q.group_by != null) {
+        const parsed = try arena.create(zpq.core.meaning.ParsedQuery);
+        parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(arena, .{
+            .aggregate = q.aggregate,
+            .group_by = q.group_by,
+            .filter = q.filter,
+            .column_order = q.column_order,
+            .rules = zpq.core.meaning.Rules.flags,
+        });
+        plan_source = engine.meaning_plan.source(parsed);
+    }
     var args: engine.QueryArgs = .{
         .inputs = try arena.dupe([]const u8, &.{fixture}),
-        .aggregate = q.aggregate,
+        .plan_source = plan_source,
         .filter = q.filter,
-        .group_by = q.group_by,
-        .column_order = q.column_order,
         .columns = q.columns,
         .select = q.select,
         .codec = if (q.codec) |name| try parseCodec(name) else null,
@@ -1791,10 +1799,8 @@ fn valuesOf(
 ) ![]const u8 {
     var result = try forcing.runQuery(ctx, .{
         .inputs = &.{pq.table_name},
-        .plan_source = engine.syntax_plan.source(pq.syntax.?),
-        .aggregate = pq.aggregate_str,
+        .plan_source = try engine.meaning_plan.sqlSource(arena, pq.syntax.?, pq.result_order),
         .filter = pq.filter_str,
-        .group_by = pq.group_by_str,
         .select = pq.select_str,
         .select_cols = pq.select_cols,
         .result_order = pq.result_order,

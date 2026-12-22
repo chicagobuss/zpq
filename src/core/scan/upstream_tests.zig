@@ -22,7 +22,7 @@ test "row subgroups decline sparse unknown predicates before walking payload pag
     const fixture = try row_subgroups.testFixture(a);
     var predicate: std.ArrayList(u8) = .empty;
     for (0..36) |i| try predicate.print(a, "{s}k != {d}", .{ if (i == 0) "" else " AND ", i });
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "sparse", .bytes = fixture.bytes }},
         .metas = &.{fixture.meta},
         .aggregate = "count(*) AS c",
@@ -36,7 +36,7 @@ test "row subgroups decline sparse unknown predicates before walking payload pag
         .plain_rules = false,
         .spill = false,
         .sketch_topk = null,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     args.parallelism = 8;
@@ -55,7 +55,7 @@ test "row subgroups preserve grouped counts, first ordinals, ties and LIMIT OFFS
     const a = arena.allocator();
     const fixture = try row_subgroups.testFixture(a);
     const inputs = [_]Input{.{ .name = "subgroups", .bytes = fixture.bytes }};
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &inputs,
         .metas = (&fixture.meta)[0..1],
         .aggregate = "count(*) AS c",
@@ -74,7 +74,7 @@ test "row subgroups preserve grouped counts, first ordinals, ties and LIMIT OFFS
         .spill = false,
         .sketch_topk = null,
         .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 13, .offset = 37 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -185,12 +185,15 @@ test "count-ranked DISTINCT keeps repeated aggregate aliases and bound quoted id
             "SELECT \"group key\" AS g,sum(\"select\") AS a,sum(\"select\") AS b,count(*) AS c,count(DISTINCT \"user x\") AS d FROM 'ranked' GROUP BY \"group key\" ORDER BY c DESC LIMIT 5"
         else
             "SELECT k,sum(y) AS a,sum(y) AS b,count(*) AS c,count(DISTINCT x) AS d FROM 'ranked' GROUP BY k ORDER BY c DESC LIMIT 5";
-        const q = try @import("../expr/sql_parser.zig").parseSqlQuery(a, sql);
+        const q = try @import("../expr/sql_parser.zig").parseSqlPlan(a, sql);
+        const meaning = @import("../meaning.zig");
+        const parsed = meaning.ParsedQuery.fromSyntax(q.syntax.?, meaning.Rules.sql, q.result_order, null);
+        const str = meaning.SingleTableResolver.init(&fixture.meta);
+        const bound = try meaning.bindAggregate(a, &parsed, str.resolver(), .{});
         var args: MultiAggArgs = .{
             .inputs = &.{.{ .name = "ranked", .bytes = fixture.bytes }},
             .metas = &.{fixture.meta},
-            .aggregate = q.aggregate_str.?,
-            .group_by = q.group_by_str,
+            .bound_aggregate = &bound,
             .select_cols = q.select_cols,
             .result_order = q.result_order,
             .parallelism = 4,
@@ -227,7 +230,7 @@ test "count-ranked DISTINCT advises a mapped input's dictionaries before its fir
         }
     };
     var probe: Probe = .{};
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-advised", .bytes = fixture.bytes }},
         .metas = &.{fixture.meta},
         .aggregate = "sum(y) AS a,count(*) AS c,count(DISTINCT x) AS d",
@@ -238,7 +241,7 @@ test "count-ranked DISTINCT advises a mapped input's dictionaries before its fir
         .max_memory = 128 << 20,
         .count_ranked_distinct = .on,
         .dict_probe = .{ .ctx = &probe, .add = Probe.add },
-    };
+    });
     var got = try runMultiAggregate(gpa, a, args);
     defer got.deinit(gpa);
     try testing.expect(got.count_ranked_distinct);
@@ -258,7 +261,7 @@ test "count-ranked DISTINCT takes sets where its retained groups cannot spread o
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try rankedFixture(a);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-route", .bytes = fixture.bytes }},
         .metas = &.{fixture.meta},
         .aggregate = "sum(y) AS a,count(*) AS c,count(DISTINCT x) AS d",
@@ -268,7 +271,7 @@ test "count-ranked DISTINCT takes sets where its retained groups cannot spread o
         .max_memory = 128 << 20,
         .integer_records_min_rows = 1,
         .count_ranked_distinct = .off,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -312,7 +315,7 @@ test "count-ranked DISTINCT keeps a grouped bitmap its distinct pass admits wher
     @memset(rgs, meta.row_groups.items[0]);
     meta.row_groups.items = rgs;
     meta.num_rows *= @intCast(rgs.len);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-bitmap", .bytes = sink.buffer.items }},
         .metas = &.{meta},
         .aggregate = "sum(y) AS a,count(*) AS c,count(DISTINCT x) AS d",
@@ -322,7 +325,7 @@ test "count-ranked DISTINCT keeps a grouped bitmap its distinct pass admits wher
         .max_memory = 256 << 20,
         .integer_records_min_rows = 1,
         .count_ranked_distinct = .off,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -351,7 +354,7 @@ test "count-ranked DISTINCT gives a gated input's dictionaries no advice: its si
             self.ranges += 1;
         }
     };
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-mapped", .bytes = fixture.bytes }},
         .metas = &.{fixture.meta},
         .aggregate = "sum(y) AS a,count(*) AS c,count(DISTINCT x) AS d",
@@ -361,7 +364,7 @@ test "count-ranked DISTINCT gives a gated input's dictionaries no advice: its si
         .min_bytes_per_worker = 1,
         .max_memory = 128 << 20,
         .count_ranked_distinct = .on,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -384,7 +387,7 @@ test "count-ranked DISTINCT returns an empty filtered result without rebuilding 
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try rankedFixtureColumns(a, .{ "k", "x", "y" }, true);
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "ranked-empty", .bytes = fixture.bytes }},
         .metas = &.{fixture.meta},
         .aggregate = "sum(y) AS a,count(*) AS c,count(DISTINCT x) AS d",
@@ -395,7 +398,7 @@ test "count-ranked DISTINCT returns an empty filtered result without rebuilding 
         .min_bytes_per_worker = 1,
         .max_memory = 128 << 20,
         .count_ranked_distinct = .off,
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     args.count_ranked_distinct = .on;
@@ -423,12 +426,15 @@ test "count-ranked DISTINCT keeps expression HAVING and alternate alias ordering
         "SELECT k,sum(y) AS s,count(*) AS c,count(DISTINCT x) AS d FROM 'ranked' GROUP BY k ORDER BY s DESC LIMIT 5",
     };
     for (queries) |sql| {
-        const q = try @import("../expr/sql_parser.zig").parseSqlQuery(a, sql);
+        const q = try @import("../expr/sql_parser.zig").parseSqlPlan(a, sql);
+        const meaning = @import("../meaning.zig");
+        const parsed = meaning.ParsedQuery.fromSyntax(q.syntax.?, meaning.Rules.sql, q.result_order, null);
+        const str = meaning.SingleTableResolver.init(&fixture.meta);
+        const bound = try meaning.bindAggregate(a, &parsed, str.resolver(), .{});
         var args: MultiAggArgs = .{
             .inputs = &.{.{ .name = "ranked", .bytes = fixture.bytes }},
             .metas = &.{fixture.meta},
-            .aggregate = q.aggregate_str.?,
-            .group_by = q.group_by_str,
+            .bound_aggregate = &bound,
             .select_cols = q.select_cols,
             .result_order = q.result_order,
             .parallelism = 4,
@@ -461,7 +467,7 @@ test "count-ranked DISTINCT preserves NULLs exact sums averages ties and forced 
     const a = arena.allocator();
     const fixture = try rankedFixture(a);
     for ([_]?[]const u8{ null, "y >= 0" }) |filter| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &.{.{ .name = "ranked-fixture", .bytes = fixture.bytes }},
             .metas = &.{fixture.meta},
             .aggregate = "sum(y) AS s,count(*) AS c,avg(x) AS a,count(DISTINCT x) AS d",
@@ -472,7 +478,7 @@ test "count-ranked DISTINCT preserves NULLs exact sums averages ties and forced 
             .max_memory = 128 << 20,
             .count_ranked_distinct = .off,
             .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 5, .offset = 1 },
-        };
+        });
         var want = try runMultiAggregate(gpa, a, args);
         defer want.deinit(gpa);
         try want.output.applyResultOrder(gpa, args.result_order);
@@ -523,9 +529,13 @@ test "count-ranked DISTINCT replays a runtime dictionary-domain violation" {
         .{ .page_type = @backingInt(schema.PageType.DATA_PAGE), .encoding = @backingInt(schema.Encoding.RLE_DICTIONARY), .count = 1 },
     });
     meta.row_groups.items[0].columns.items[0].meta_data.?.encoding_stats = std.ArrayList(schema.PageEncodingStats).fromOwnedSlice(stats);
-    var args: MultiAggArgs = .{ .inputs = &.{.{ .name = "runtime-domain-refusal", .bytes = bytes }}, .metas = &.{meta}, .aggregate = "sum(y) AS s,count(*) AS c,avg(x) AS a,count(DISTINCT x) AS d", .group_by = "k", .parallelism = 1, .max_memory = 128 << 20, .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 5 }, .count_ranked_distinct = .off };
+    var args = try @import("test_support.zig").makeArgs(a, .{ .inputs = &.{.{ .name = "runtime-domain-refusal", .bytes = bytes }}, .metas = &.{meta}, .aggregate = "sum(y) AS s,count(*) AS c,avg(x) AS a,count(DISTINCT x) AS d", .group_by = "k", .parallelism = 1, .max_memory = 128 << 20, .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 5 }, .count_ranked_distinct = .off });
     var ordinary = args;
-    ordinary.aggregate = "sum(y),count(*),avg(x)";
+    ordinary.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+        .aggregate = "sum(y),count(*),avg(x)",
+        .group_by = "k",
+        .result_order = ordinary.result_order,
+    });
     ordinary.plain_rules = false;
     ordinary.partition_cost = false;
     try testing.expect((try explainAggregate(gpa, a, ordinary)).dense);
@@ -546,7 +556,7 @@ test "count-ranked DISTINCT refuses an unverified domain and keeps exact fallbac
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try rankedFixture(a);
-    var args: MultiAggArgs = .{ .inputs = &.{.{ .name = "domain-refusal", .bytes = fixture.bytes }}, .metas = &.{fixture.meta}, .aggregate = "count(DISTINCT x) AS d,avg(y) AS a,count(*) AS c,sum(x) AS s", .group_by = "k", .parallelism = 2, .min_bytes_per_worker = 1, .max_memory = 128 << 20, .result_order = .{ .keys = &.{.{ .column = 3, .descending = true }}, .limit = 4 }, .count_ranked_distinct = .off };
+    var args = try @import("test_support.zig").makeArgs(a, .{ .inputs = &.{.{ .name = "domain-refusal", .bytes = fixture.bytes }}, .metas = &.{fixture.meta}, .aggregate = "count(DISTINCT x) AS d,avg(y) AS a,count(*) AS c,sum(x) AS s", .group_by = "k", .parallelism = 2, .min_bytes_per_worker = 1, .max_memory = 128 << 20, .result_order = .{ .keys = &.{.{ .column = 3, .descending = true }}, .limit = 4 }, .count_ranked_distinct = .off });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -567,7 +577,7 @@ test "count-ranked DISTINCT memory refusal replays the exact fitting query" {
     const fixture = try rankedFixture(a);
     var refused = false;
     for ([_]usize{ 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20 }) |budget| {
-        var args: MultiAggArgs = .{ .inputs = &.{.{ .name = "budget-refusal", .bytes = fixture.bytes }}, .metas = &.{fixture.meta}, .aggregate = "sum(y) AS s,count(*) AS c,avg(x) AS a,count(DISTINCT x) AS d", .group_by = "k", .parallelism = 1, .decode_batch_rows = 64, .max_memory = budget, .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 5 }, .count_ranked_distinct = .off };
+        var args = try @import("test_support.zig").makeArgs(a, .{ .inputs = &.{.{ .name = "budget-refusal", .bytes = fixture.bytes }}, .metas = &.{fixture.meta}, .aggregate = "sum(y) AS s,count(*) AS c,avg(x) AS a,count(DISTINCT x) AS d", .group_by = "k", .parallelism = 1, .decode_batch_rows = 64, .max_memory = budget, .result_order = .{ .keys = &.{.{ .column = 2, .descending = true }}, .limit = 5 }, .count_ranked_distinct = .off });
         var want = runMultiAggregate(gpa, a, args) catch |e| {
             if (e == error.ExceededMemoryBudget) continue;
             return e;

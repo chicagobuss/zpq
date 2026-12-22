@@ -48,7 +48,7 @@ const Type = csv_write.Type;
 /// Whether `args` asks for an aggregate this path folds: anything that needs the rows or the groups in an order (ORDER
 /// BY, LIMIT, OFFSET), a join, or a column order is refused by name.
 pub fn refused(args: QueryArgs) bool {
-    if (args.column_order != null or args.join != null) return true;
+    if (args.join != null) return true;
     const order = args.result_order;
     if (order.keys.len > 0 or order.rows.len > 0 or order.limit != null or order.offset != 0 or order.hidden.len > 0)
         return true;
@@ -122,25 +122,15 @@ pub fn explain(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, path: []
     };
 }
 
-fn parsedQuery(arena: std.mem.Allocator, args: QueryArgs) !*const meaning.ParsedQuery {
-    if (args.plan_source) |ps| {
-        return meaning_plan.parsedOf(ps) orelse return error.CsvQueryNotSupported;
-    }
-    const parsed = try arena.create(meaning.ParsedQuery);
-    parsed.* = try meaning.ParsedQuery.parseFlags(arena, .{
-        .aggregate = args.aggregate orelse "",
-        .filter = args.filter,
-        .group_by = args.group_by,
-        .column_order = args.column_order,
-        .result_order = args.result_order,
-    });
-    return parsed;
+fn parsedQuery(args: QueryArgs) !*const meaning.ParsedQuery {
+    const ps = args.plan_source orelse return error.InvalidBoundPlan;
+    return meaning_plan.parsedOf(ps) orelse return error.CsvQueryNotSupported;
 }
 
 fn explainOver(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, path: []const u8, report: *csv_write.Report) !Explanation {
     const mapped = try mapInput(path, &report.failure);
     defer mapped.unmap();
-    const parsed = try parsedQuery(arena, args);
+    const parsed = try parsedQuery(args);
     var cache: meaning.BoundCache = .{ .tree_plans = ctx.tuning.tree_plans };
     defer cache.releaseProgram();
     var planned = try Planned.of(ctx, arena, parsed, &cache, args, mapped.bytes, &report.failure);
@@ -287,7 +277,7 @@ fn run(ctx: Context, args: QueryArgs, path: []const u8, report: *csv_write.Repor
     const t_open = nowMonoNs();
     const mapped = try mapInput(path, failure);
     defer mapped.unmap();
-    const parsed = try parsedQuery(arena, args);
+    const parsed = try parsedQuery(args);
     var cache: meaning.BoundCache = .{ .tree_plans = ctx.tuning.tree_plans };
     defer cache.releaseProgram();
     var planned = try Planned.of(ctx, arena, parsed, &cache, args, mapped.bytes, failure);

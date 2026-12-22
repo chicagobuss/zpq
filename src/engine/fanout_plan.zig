@@ -70,12 +70,19 @@ pub fn refuseUnwritable(a: std.mem.Allocator, aggregate: []const u8, group_by: ?
 
 pub const MergeColumn = struct { function: []const u8, name: []const u8 };
 
-pub fn prepare(ctx: types.Context, args: types.QueryArgs, result_limit: usize, version: u32) ![]u8 {
+/// Raw flag fragments for fanout preparation.
+pub const FanoutQuery = struct {
+    aggregate: ?[]const u8 = null,
+    group_by: ?[]const u8 = null,
+    filter: ?[]const u8 = null,
+};
+
+pub fn prepare(ctx: types.Context, args: types.QueryArgs, query_frags: FanoutQuery, result_limit: usize, version: u32) ![]u8 {
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
     // Blocks, never grown in place: the footers' parse then refuses at the same file on one thread, after a refused
     // parse on several (`parallelMetas`), and on any platform.
     var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
-    return prepareOver(ctx, args, result_limit, version, charged.allocator(), &ledger) catch |err| return charged.refusal(err);
+    return prepareOver(ctx, args, query_frags, result_limit, version, charged.allocator(), &ledger) catch |err| return charged.refusal(err);
 }
 
 /// The query a fan-out worker runs, and what a coordinator merges its partial answers by.
@@ -149,11 +156,11 @@ pub fn partialMembers(a: std.mem.Allocator, scratch: std.mem.Allocator, m: Merge
     return json[1 .. json.len - 1];
 }
 
-fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, version: u32, scratch: std.mem.Allocator, ledger: *memory.SharedBudget) ![]u8 {
+fn prepareOver(ctx: types.Context, args: types.QueryArgs, query_frags: FanoutQuery, result_limit: usize, version: u32, scratch: std.mem.Allocator, ledger: *memory.SharedBudget) ![]u8 {
     var state = std.heap.ArenaAllocator.init(scratch);
     defer state.deinit();
     const a = state.allocator();
-    const m = try mergeable(a, args.aggregate orelse return error.EmptyAggregate, args.group_by, args.filter);
+    const m = try mergeable(a, query_frags.aggregate orelse return error.EmptyAggregate, query_frags.group_by, query_frags.filter);
     const query = m.query;
     // Before any footer is read: a plan the version cannot carry is refused first.
     const plan = try encode(a, &query, version);
@@ -177,7 +184,6 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, result_limit: usize, v
     _ = try scan.explainAggregate(ctx.gpa, a, .{
         .inputs = opened.inputs,
         .metas = metas,
-        .aggregate = "",
         .bound_aggregate = bound,
         .max_memory = args.max_memory,
         .scan_all = args.scan_all,
@@ -379,8 +385,6 @@ fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path
     if (!std.mem.startsWith(u8, path, "s3://")) return error.AlignedJoinNeedsS3;
     var footer_args = args;
     footer_args.inputs = &.{path};
-    footer_args.aggregate = null;
-    footer_args.group_by = null;
     footer_args.filter = null;
     footer_args.plan_source = null;
     footer_args.join = null;
@@ -395,7 +399,7 @@ fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path
 }
 
 /// The existing Lambda preparation seam carries footer-derived physical selections, never exchanged rows.
-pub fn prepareAligned(ctx: types.Context, args: types.QueryArgs, join: syntax.Join, workers: usize, result_limit: usize) ![]u8 {
+pub fn prepareAligned(ctx: types.Context, args: types.QueryArgs, query_frags: FanoutQuery, join: syntax.Join, workers: usize, result_limit: usize) ![]u8 {
     var ledger: memory.SharedBudget = .{ .limit = args.max_memory };
     var charged: memory.Charged = .{ .child = ctx.gpa, .budget = &ledger };
     var state = std.heap.ArenaAllocator.init(charged.allocator());
@@ -404,7 +408,7 @@ pub fn prepareAligned(ctx: types.Context, args: types.QueryArgs, join: syntax.Jo
     var read_ctx = ctx;
     read_ctx.pool_gpa = ctx.pool_gpa orelse ctx.gpa;
     read_ctx.gpa = charged.allocator();
-    _ = try mergeable(a, args.aggregate orelse return error.EmptyAggregate, args.group_by, args.filter);
+    _ = try mergeable(a, query_frags.aggregate orelse return error.EmptyAggregate, query_frags.group_by, query_frags.filter);
     const facts = try a.alloc(KeyFile, args.inputs.len);
     var all: std.ArrayList(KeySpan) = .empty;
     const snapshots = try a.alloc(?types.SourceSnapshot, args.inputs.len);

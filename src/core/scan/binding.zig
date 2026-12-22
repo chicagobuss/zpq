@@ -199,21 +199,6 @@ pub const OutputBindOptions = struct {
 /// Bind the GROUP BY output columns and check their names up front, before any scanning: no aggregate alias twice,
 /// no output name twice, and no name that matches both a key and an aggregate. A clash would otherwise surface as one
 /// column silently showing another's values.
-pub fn bindGroupOutputs(
-    arena: std.mem.Allocator,
-    keys: *KeyNames,
-    agg_calls: []const expr_agg.AggCall,
-    meta: *const schema.FileMetaData,
-    args: MultiAggArgs,
-) ![]const BoundOutputColumn {
-    return bindGroupOutputsWith(arena, keys, agg_calls, meta, .{
-        .select_cols = args.select_cols,
-        .hidden = args.result_order.hidden,
-        .column_order = args.column_order,
-        .diag = args.diag,
-    });
-}
-
 pub fn bindGroupOutputsWith(
     arena: std.mem.Allocator,
     keys: *KeyNames,
@@ -306,38 +291,16 @@ pub fn checkHavingLanes(
 /// `.none` here; the scan reports why.
 pub const CutShape = enum { none, count, count_distinct, first_keys };
 
-pub fn cutShape(arena: std.mem.Allocator, meta: *const schema.FileMetaData, args: MultiAggArgs) CutShape {
-    const order = args.result_order;
+pub fn cutShape(bound: *const scan_types.BoundAggregate, order: expr_ast.ResultOrder) CutShape {
     const limit = order.limit orelse return .none;
-    if (args.bound_aggregate) |bound| {
-        if (bound.keys == null) return .none;
-    } else if (args.group_by == null) return .none;
+    if (bound.keys == null) return .none;
     if (order.keys.len == 0) return if (order.offset +| limit > 0) .first_keys else .none;
     if (!order.keys[0].descending) return .none;
-    return countFirst(arena, meta, args) catch .none;
-}
-
-fn countFirst(arena: std.mem.Allocator, meta: *const schema.FileMetaData, args: MultiAggArgs) !CutShape {
-    if (args.bound_aggregate) |bound| return firstAggregateCut(bound.calls, bound.outputs orelse return .none, args);
-    const calls: []expr_agg.AggCall = if (args.aggregate.len == 0)
-        &.{}
-    else
-        try expr_parser.parseAggList(arena, args.aggregate, meta, null);
-    const items = try expr_parser.parseGroupByOf(arena, args.group_by.?, meta, null, args.select_cols orelse &.{});
-    var keys = try KeyNames.init(arena, meta, items);
-    keys.sql = sqlBound(args.select_cols);
-    try nameUnaliasedAggs(arena, calls, &keys);
-    var quiet = args;
-    quiet.diag = null;
-    const outputs = try bindGroupOutputs(arena, &keys, calls, meta, quiet);
-    return firstAggregateCut(calls, outputs, args);
-}
-
-fn firstAggregateCut(calls: []const expr_agg.AggCall, outputs: []const BoundOutputColumn, args: MultiAggArgs) CutShape {
-    const first = args.result_order.keys[0].column;
+    const outputs = bound.outputs orelse return .none;
+    const first = order.keys[0].column;
     if (first >= outputs.len) return .none;
     return switch (outputs[first].source) {
-        .agg => |a| switch (calls[a].func) {
+        .agg => |a| switch (bound.calls[a].func) {
             .count => .count,
             .count_distinct => .count_distinct,
             else => .none,
@@ -560,31 +523,92 @@ fn stripQuotes(name: []const u8) []const u8 {
 }
 
 test "cutShape names the cut a GROUP BY order allows from the bound query, never its text" {
+    const meaning = @import("../meaning.zig");
+    const syntax = @import("../expr/syntax.zig");
     const bytes = (try loadFullMatchFixture()) orelse return error.SkipZigTest;
     defer testing.allocator.free(bytes);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const meta = try metadata.open(a, bytes);
-    const Col = expr_ast.SelectColumn;
+    const str = meaning.SingleTableResolver.init(&meta);
     const desc1: []const expr_ast.OrderKey = &.{.{ .column = 1, .descending = true }};
-    const Case = struct { aggregate: []const u8, select: []const Col, order: expr_ast.ResultOrder, want: CutShape };
+    const key_b: syntax.SelectItem = .{ .expr = .{ .column = "b" } };
+    const col_b: syntax.Column = .{ .display = "b", .role = .key, .expr = .{ .column = "b" } };
+    const Case = struct {
+        call: syntax.Aggregate,
+        col: syntax.Column,
+        hidden: []const syntax.Column = &.{},
+        order: expr_ast.ResultOrder,
+        want: ?CutShape,
+    };
     const cases = [_]Case{
-        .{ .aggregate = "COUNT(*) AS n", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "COUNT(*)", .alias = "n", .role = .agg } }, .order = .{ .keys = desc1, .limit = 5 }, .want = .count },
-        // A hidden ORDER BY count binds like a selected one.
-        .{ .aggregate = "count(*) AS __h0", .select = &.{.{ .expr = "b", .role = .key }}, .order = .{ .keys = desc1, .limit = 5, .hidden = &.{.{ .expr = "count(*)", .role = .agg }} }, .want = .count },
-        .{ .aggregate = "count(DISTINCT x) AS d", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "count(DISTINCT x)", .alias = "d", .role = .agg } }, .order = .{ .keys = desc1, .limit = 5 }, .want = .count_distinct },
-        .{ .aggregate = "sum(x) AS s", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "sum(x)", .alias = "s", .role = .agg } }, .order = .{ .keys = desc1, .limit = 5 }, .want = .none },
-        .{ .aggregate = "count(*) AS n", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "count(*)", .alias = "n", .role = .agg } }, .order = .{ .keys = &.{.{ .column = 1, .descending = false }}, .limit = 5 }, .want = .none },
-        .{ .aggregate = "count(*) AS n", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "count(*)", .alias = "n", .role = .agg } }, .order = .{ .limit = 5 }, .want = .first_keys },
-        .{ .aggregate = "count(*) AS n", .select = &.{ .{ .expr = "b", .role = .key }, .{ .expr = "count(*)", .alias = "n", .role = .agg } }, .order = .{ .limit = 0 }, .want = .none },
-        // A query that does not bind steers nothing.
-        .{ .aggregate = "count(*) AS n", .select = &.{ .{ .expr = "nope", .role = .key }, .{ .expr = "count(*)", .alias = "n", .role = .agg } }, .order = .{ .keys = desc1, .limit = 5 }, .want = .none },
+        .{
+            .call = .{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null },
+            .col = .{ .display = "COUNT(*)", .alias = "n", .role = .agg },
+            .order = .{ .keys = desc1, .limit = 5 },
+            .want = .count,
+        },
+        .{
+            .call = .{ .func = .count, .arg = null, .where = null, .alias = "__h0", .default_name = null },
+            .col = col_b,
+            .hidden = &.{.{ .display = "count(*)", .role = .agg }},
+            .order = .{ .keys = desc1, .limit = 5, .hidden = &.{.{ .expr = "count(*)", .role = .agg }} },
+            .want = .count,
+        },
+        .{
+            .call = .{ .func = .count_distinct, .arg = .{ .column = "x" }, .where = null, .alias = "d", .default_name = null },
+            .col = .{ .display = "count(DISTINCT x)", .alias = "d", .role = .agg },
+            .order = .{ .keys = desc1, .limit = 5 },
+            .want = .count_distinct,
+        },
+        .{
+            .call = .{ .func = .sum, .arg = .{ .column = "x" }, .where = null, .alias = "s", .default_name = null },
+            .col = .{ .display = "sum(x)", .alias = "s", .role = .agg },
+            .order = .{ .keys = desc1, .limit = 5 },
+            .want = .none,
+        },
+        .{
+            .call = .{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null },
+            .col = .{ .display = "count(*)", .alias = "n", .role = .agg },
+            .order = .{ .keys = &.{.{ .column = 1, .descending = false }}, .limit = 5 },
+            .want = .none,
+        },
+        .{
+            .call = .{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null },
+            .col = .{ .display = "count(*)", .alias = "n", .role = .agg },
+            .order = .{ .limit = 5 },
+            .want = .first_keys,
+        },
+        .{
+            .call = .{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null },
+            .col = .{ .display = "count(*)", .alias = "n", .role = .agg },
+            .order = .{ .limit = 0 },
+            .want = .none,
+        },
     };
     for (cases) |case| {
-        const got = cutShape(a, &meta, .{ .inputs = &.{}, .aggregate = case.aggregate, .group_by = "b", .select_cols = case.select, .result_order = case.order });
-        try testing.expectEqual(case.want, got);
+        const cols: []const syntax.Column = if (case.hidden.len > 0) &.{col_b} else &.{ col_b, case.col };
+        const q: syntax.Query = .{
+            .aggregate = true,
+            .calls = &.{case.call},
+            .keys = &.{key_b},
+            .columns = cols,
+            .hidden = case.hidden,
+        };
+        const parsed = meaning.ParsedQuery.fromSyntax(&q, meaning.Rules.sql, case.order, null);
+        const bound = try meaning.bindAggregate(a, &parsed, str.resolver(), .{});
+        try testing.expectEqual(case.want.?, cutShape(&bound, case.order));
     }
+    // A query that does not bind cannot produce a cut.
+    const bad_q: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .count, .arg = null, .where = null, .alias = "n", .default_name = null }},
+        .keys = &.{.{ .expr = .{ .column = "nope" } }},
+        .columns = &.{ .{ .display = "nope", .role = .key, .expr = .{ .column = "nope" } }, .{ .display = "count(*)", .alias = "n", .role = .agg } },
+    };
+    const bad_parsed = meaning.ParsedQuery.fromSyntax(&bad_q, meaning.Rules.sql, .{ .keys = desc1, .limit = 5 }, null);
+    try testing.expectError(error.UnknownColumn, meaning.bindAggregate(a, &bad_parsed, str.resolver(), .{}));
 }
 
 test "regression: a decoded alias keeps its surrounding spaces; an expression's name is trimmed" {
@@ -650,17 +674,12 @@ test "bound plans steer the read cut without aggregate or group SQL" {
         .outputs = &.{.{ .source = .{ .agg = 0 }, .name = "n" }},
         .filter = null,
     };
-    var args: MultiAggArgs = .{
-        .inputs = &.{},
-        .aggregate = "this must never be parsed",
-        .bound_aggregate = &bound,
-        .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 2 },
-    };
-    try testing.expectEqual(CutShape.count, cutShape(a, &meta, args));
+    var order: expr_ast.ResultOrder = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = 2 };
+    try testing.expectEqual(CutShape.count, cutShape(&bound, order));
     bound.keys = null;
-    try testing.expectEqual(CutShape.none, cutShape(a, &meta, args));
-    args.result_order.keys = &.{};
-    try testing.expectEqual(CutShape.none, cutShape(a, &meta, args));
+    try testing.expectEqual(CutShape.none, cutShape(&bound, order));
+    order.keys = &.{};
+    try testing.expectEqual(CutShape.none, cutShape(&bound, order));
     bound.keys = &.{};
-    try testing.expectEqual(CutShape.first_keys, cutShape(a, &meta, args));
+    try testing.expectEqual(CutShape.first_keys, cutShape(&bound, order));
 }

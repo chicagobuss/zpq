@@ -2111,17 +2111,21 @@ fn testPairFixture(a: std.mem.Allocator) !struct { bytes: []const u8, meta: sche
     return .{ .bytes = sink.buffer.items, .meta = meta };
 }
 
-fn testPairArgs(input: *const [1]scan_types.Input, meta: *const [1]schema.FileMetaData, parallelism: usize, max_memory: usize, limit: ?u64) MultiAggArgs {
+fn testPairArgs(a: std.mem.Allocator, input: *const [1]scan_types.Input, meta: *const [1]schema.FileMetaData, parallelism: usize, max_memory: usize, limit: ?u64) !MultiAggArgs {
+    const order: expr_ast.ResultOrder = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = limit };
     return .{
         .inputs = input,
         .metas = meta,
-        .aggregate = "count(*) AS c, count(DISTINCT x) AS d",
-        .group_by = "k",
+        .bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta[0], .{
+            .aggregate = "count(*) AS c, count(DISTINCT x) AS d",
+            .group_by = "k",
+            .result_order = order,
+        }),
         .max_memory = max_memory,
         .parallelism = parallelism,
         .min_bytes_per_worker = 1,
         .integer_records_min_rows = 1,
-        .result_order = .{ .keys = &.{.{ .column = 0, .descending = true }}, .limit = limit },
+        .result_order = order,
         .distinct_pairs = .on,
         .grouped_distinct_bitmap = .off,
     };
@@ -2165,7 +2169,7 @@ test "pair quote admits against the ledger's available bytes, not max_memory" {
     const f = try testPairFixture(a);
     const input = [1]scan_types.Input{.{ .name = "pair-ledger", .bytes = f.bytes }};
     const meta = [1]schema.FileMetaData{f.meta};
-    var args = testPairArgs(&input, &meta, 1, 256 << 20, 10);
+    var args = try testPairArgs(a, &input, &meta, 1, 256 << 20, 10);
     const least = (try testPairLeastBudget(gpa, a, args)) orelse return error.TestUnexpectedResult;
     var want = try execute.runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
@@ -2213,7 +2217,7 @@ test "pair quote at LIMIT 0 prices and builds no more than LIMIT 1" {
     };
     for (orders) |keys| for ([_]u64{ 0, 3 }) |offset| {
         errdefer std.debug.print("ORDER BY column {d} DESC LIMIT 0 OFFSET {d}\n", .{ keys[0].column, offset });
-        var args = testPairArgs(&input, &meta, 1, 256 << 20, 1);
+        var args = try testPairArgs(a, &input, &meta, 1, 256 << 20, 1);
         args.result_order = .{ .keys = keys, .limit = 1, .offset = offset };
         const one = testPairQuote(try execute.explainAggregate(gpa, a, args)) orelse return error.TestUnexpectedResult;
         args.result_order.limit = 0;
@@ -2249,20 +2253,20 @@ test "pair quote steps funded workers down so its answering budget is the same a
     for ([_]?u64{ 10, null }) |limit| {
         errdefer std.debug.print("ORDER BY k DESC LIMIT {?d}\n", .{limit});
         // Sized so more workers cost more, or this pins nothing.
-        const one = testPairQuote(try execute.explainAggregate(gpa, a, testPairArgs(&input, &meta, 1, 256 << 20, limit))) orelse
+        const one = testPairQuote(try execute.explainAggregate(gpa, a, try testPairArgs(a, &input, &meta, 1, 256 << 20, limit))) orelse
             return error.TestUnexpectedResult;
-        const wide = testPairQuote(try execute.explainAggregate(gpa, a, testPairArgs(&input, &meta, 16, 256 << 20, limit))) orelse
+        const wide = testPairQuote(try execute.explainAggregate(gpa, a, try testPairArgs(a, &input, &meta, 16, 256 << 20, limit))) orelse
             return error.TestUnexpectedResult;
         try std.testing.expect(wide > one);
-        const least = (try testPairLeastBudget(gpa, a, testPairArgs(&input, &meta, 1, 0, limit))) orelse
+        const least = (try testPairLeastBudget(gpa, a, try testPairArgs(a, &input, &meta, 1, 0, limit))) orelse
             return error.TestUnexpectedResult;
-        var want = try execute.runMultiAggregate(gpa, a, testPairArgs(&input, &meta, 1, least, limit));
+        var want = try execute.runMultiAggregate(gpa, a, try testPairArgs(a, &input, &meta, 1, least, limit));
         defer want.deinit(gpa);
         try std.testing.expect(testPairAnswered(want));
-        try want.output.applyResultOrder(gpa, testPairArgs(&input, &meta, 1, least, limit).result_order);
+        try want.output.applyResultOrder(gpa, (try testPairArgs(a, &input, &meta, 1, least, limit)).result_order);
         for ([_]usize{ 2, 4, 16 }) |j| {
             errdefer std.debug.print("-j{d}\n", .{j});
-            const args = testPairArgs(&input, &meta, j, least, limit);
+            const args = try testPairArgs(a, &input, &meta, j, least, limit);
             try std.testing.expectEqual(least, (try testPairLeastBudget(gpa, a, args)).?);
             // And at that budget it answers on the pair owner, as -j1 did.
             var got = try execute.runMultiAggregate(gpa, a, args);
@@ -2281,7 +2285,8 @@ test "a refused draw after the finishes asks several workers for the one-worker 
     const input = [1]scan_types.Input{.{ .name = "lists-refusal", .bytes = "" }};
     for ([_]usize{ 1, 4 }) |workers| {
         var taken: std.EnumSet(scan_types.FastPath) = .{};
-        const args: MultiAggArgs = .{ .inputs = &input, .aggregate = "count(*)", .taken = &taken };
+        const empty_bound: scan_types.BoundAggregate = .{ .calls = &.{}, .filter = null };
+        const args: MultiAggArgs = .{ .inputs = &input, .bound_aggregate = &empty_bound, .taken = &taken };
         var ledger: core_memory.SharedBudget = .{ .limit = 64 };
         var charge: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &ledger };
         try std.testing.expectError(error.OutOfMemory, charge.allocator().alloc(MergedSlot, 100));

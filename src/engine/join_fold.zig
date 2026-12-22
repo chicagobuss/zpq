@@ -495,7 +495,8 @@ pub fn writeTestFile(a: std.mem.Allocator, path: []const u8, cols: anytype) !voi
 
 fn groupTestJoin(a: std.mem.Allocator, budget: *core_memory.SharedBudget, plan: join_input.Plan, aggs: []const u8) ![]const []const scan.AggValue {
     const meta = try join_input.joinedSchema(testing.allocator, a, plan);
-    const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .aggregate = aggs, .group_by = "g", .dependent_keys = false }, &meta);
+    const bound = try @import("../core/scan/test_support.zig").bindFlags(a, &meta, .{ .aggregate = aggs, .group_by = "g" });
+    const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .bound_aggregate = bound, .dependent_keys = false }, &meta);
     var answer = try run(testing.allocator, a, testing.io, budget, plan, &meta, &q);
     defer answer.deinit(testing.allocator, budget);
     const rows = try a.dupe([]const scan.AggValue, answer.result.output.group_rows.?);
@@ -506,7 +507,8 @@ fn groupTestJoin(a: std.mem.Allocator, budget: *core_memory.SharedBudget, plan: 
 /// The one row of `aggs`, strings aside.
 fn aggregateTestJoin(a: std.mem.Allocator, budget: *core_memory.SharedBudget, plan: join_input.Plan, aggs: []const u8) ![]const scan.AggValue {
     const meta = try join_input.joinedSchema(testing.allocator, a, plan);
-    const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .aggregate = aggs, .dependent_keys = false }, &meta);
+    const bound = try @import("../core/scan/test_support.zig").bindFlags(a, &meta, .{ .aggregate = aggs });
+    const q = try execute.bindAggregateQuery(a, .{ .inputs = &.{}, .bound_aggregate = bound, .dependent_keys = false }, &meta);
     var answer = try run(testing.allocator, a, testing.io, budget, plan, &meta, &q);
     defer answer.deinit(testing.allocator, budget);
     const row = try a.alloc(scan.AggValue, q.calls.len);

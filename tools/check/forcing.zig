@@ -64,7 +64,7 @@ fn collect(
         try paths.append(ctx.gpa, @tagName(path));
     };
     last_proof.paths = try paths.toOwnedSlice(ctx.gpa);
-    if (with_explain and (args.aggregate != null or args.group_by != null)) {
+    if (with_explain and args.kind() != .rows) {
         var arena = std.heap.ArenaAllocator.init(ctx.gpa);
         defer arena.deinit();
         const explanation = try engine.explainAggregate(ctx, arena.allocator(), args);

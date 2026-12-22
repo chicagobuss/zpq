@@ -786,7 +786,7 @@ pub fn tryLoadSimpleSelect(
     threads: usize,
 ) !bool {
     if (args.inputs.len == 0) return false;
-    if (args.filter != null or args.aggregate != null or args.group_by != null) return false;
+    if (args.filter != null or args.kind() != .rows) return false;
     if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
     if (args.plan_source) |ps| if (ps.join != null) return false;
     for (args.inputs) |p| if (std.mem.startsWith(u8, p, "s3://")) return false;
@@ -1127,7 +1127,7 @@ pub fn tryProjectToMemTable(
     args: engine_types.QueryArgs,
     threads: usize,
 ) !bool {
-    if (args.aggregate != null or args.group_by != null) return false;
+    if (args.kind() != .rows) return false;
     if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
 
     var arena_state = std.heap.ArenaAllocator.init(store.gpa);
@@ -1400,7 +1400,7 @@ pub fn tryExecuteScalarAgg(
         defer arena.deinit();
         return try p.finishQuery(ctx, arena.allocator(), initial_args);
     }
-    if (initial_args.group_by != null) return null;
+    if (initial_args.kind() == .grouped) return null;
     if (initial_args.result_order.hidden.len > 0) return null;
     if (initial_args.plan_source == null) return null;
     if (initial_args.plan_source.?.join != null) return null;
@@ -1515,9 +1515,12 @@ pub fn tryExecuteScalarAgg(
     var t: engine_types.Timings = .{};
     t.decode_wall_ns = @intCast(nowMonoNs() - t_start);
 
-    const passThroughSource = @import("../core/scan/owner_support.zig").passThroughSource;
-    const agg_sources = try arena.alloc(?schema.SchemaElement, n_calls);
-    for (bound_agg.calls, agg_sources) |call, *src| src.* = passThroughSource(call, &meta);
+    const agg_sources = if (bound_agg.layout) |lay| lay.agg_sources else blk: {
+        const passThroughSource = @import("../core/scan/owner_support.zig").passThroughSource;
+        const srcs = try arena.alloc(?schema.SchemaElement, n_calls);
+        for (bound_agg.calls, srcs) |call, *src| src.* = passThroughSource(call, &meta);
+        break :blk srcs;
+    };
 
     var r: scan.MultiAggResult = .{
         .files_in = 1,
@@ -1554,7 +1557,7 @@ pub fn tryExecuteScalarAgg(
         .{},
         .{ .ctx = &dummy, .check = NoopCheck.check },
         null,
-        null,
+        bound_agg.layout,
     );
 }
 
@@ -1567,7 +1570,7 @@ pub fn tryWriteParquetFinal(
     initial_args: engine_types.QueryArgs,
     fd: local_fs.fd_t,
 ) !?engine_types.WriteResult {
-    if (initial_args.aggregate != null or initial_args.group_by != null) return null;
+    if (initial_args.kind() != .rows) return null;
     if (initial_args.bloom_filters.len > 0 or initial_args.columnar_sink != null) return null;
     if (initial_args.result_order.rows.len > 0 or initial_args.result_order.limit != null or initial_args.result_order.offset != 0) return null;
     if (initial_args.plan_source == null) return null;
@@ -1782,7 +1785,6 @@ test "mem_stage: tryExecuteScalarAgg is bit-identical across worker counts on DO
         const qargs: engine_types.QueryArgs = .{
             .inputs = &.{"mem_test.parquet"},
             .plan_source = meaning_plan.source(&pq),
-            .aggregate = "count(*),sum(v),avg(v)",
             .parallelism = workers,
             .max_memory = 64 << 20,
             .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
@@ -1943,7 +1945,6 @@ test "mem_stage: tryProjectToMemTable zero-copy and filtered projection plus emp
     var res = (try tryExecuteScalarAgg(ctx, &store, filt_tbl, .{
         .inputs = &.{"filt.parquet"},
         .plan_source = @import("meaning_plan.zig").source(&pq_empty_agg),
-        .aggregate = "count(*),sum(id)",
         .parallelism = 4,
         .max_memory = 32 << 20,
         .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
@@ -2009,7 +2010,6 @@ test "mem_stage: string MIN/MAX winners and chunk scratch are charged to the led
     const qargs: engine_types.QueryArgs = .{
         .inputs = &.{"big.parquet"},
         .plan_source = @import("meaning_plan.zig").source(&pq),
-        .aggregate = "min(s) AS lo,max(s) AS hi",
         .parallelism = 2,
         .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
     };
@@ -2343,7 +2343,6 @@ test "mem_stage: FilterTask and ChunkWorker never write chunk_errs[0] when not o
     try t.expectError(error.ExceededMemoryBudget, tryExecuteScalarAgg(ctx, &store, multi_tbl, .{
         .inputs = &.{"multi.parquet"},
         .plan_source = @import("meaning_plan.zig").source(&pq_agg),
-        .aggregate = "count(*) AS c",
         .parallelism = 4,
         .text_output = .{ .format = .jsonl, .sink = &out_sink.writer },
     }));

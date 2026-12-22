@@ -759,7 +759,7 @@ pub fn admit(
     if (args.start_reads != null and args.taken == null) return null;
     // HAVING and ORDER BY ... LIMIT over post-aggregate expressions evaluate in Phase 2 (`PostPlan`),
     // using the unmasked `post_order` while keeping `result_order` masked for every other strategy.
-    const bound_layout = if (args.bound_aggregate) |b| b.layout else null;
+    const bound_layout = args.bound_aggregate.layout;
     const post_order: ?expr_ast.ResultOrder = if (args.result_order.post) blk: {
         const po = args.post_order orelse if (bound_layout) |lay| lay.semantic_order else return null;
         const sc = args.select_cols orelse if (bound_layout) |lay| lay.select_cols else return null;
@@ -3689,7 +3689,7 @@ fn runCharged(
     const col_types_tmp = try scan_binding.groupColTypes(scratch, outputs, keys, calls, agg_sources, &metas[0]);
     var post_plan_val: result_program.PostPlan = undefined;
     const post_plan: ?*const result_program.PostPlan = if (args.result_order.post) blk: {
-        if (args.bound_aggregate) |b| if (b.layout) |lay| if (lay.post_plan) |*pp| {
+        if (args.bound_aggregate.layout) |lay| if (lay.post_plan) |*pp| {
             if (pp.width > result_program.max_post_cols) return error.DirectFoldFallback;
             break :blk pp;
         };
@@ -3894,11 +3894,8 @@ fn runCharged(
         .membership = membership_stats,
         .timings = result_timings,
         .output = output,
-        .visible_cols = if (args.bound_aggregate) |b|
-            (if (b.layout) |l| l.visible_count else if (args.result_order.hidden.len > 0)
-                (if (args.select_cols) |sc| scan_binding.scanColumns(sc) else null)
-            else
-                null)
+        .visible_cols = if (args.bound_aggregate.layout) |l|
+            l.visible_count
         else if (args.result_order.hidden.len > 0)
             (if (args.select_cols) |sc| scan_binding.scanColumns(sc) else null)
         else
@@ -4743,7 +4740,7 @@ test "direct_hash_fold: exact parity with default executor on multi-key top-K an
             .{ .keys = &.{.{ .column = if (std.mem.indexOfScalar(u8, tc.group, ',') != null) @as(usize, 2) else @as(usize, 1), .descending = tc.desc }}, .limit = l }
         else
             .{};
-        var base: MultiAggArgs = .{
+        var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, arena.allocator(), .{
             .inputs = &inputs,
             .aggregate = tc.agg,
             .group_by = tc.group,
@@ -4752,7 +4749,7 @@ test "direct_hash_fold: exact parity with default executor on multi-key top-K an
             .parallelism = 2,
             .scan_all = true,
             .direct_hash_fold = .off,
-        };
+        });
         var want = try scan_execute.runMultiAggregate(a, arena.allocator(), base);
         defer freeResult(want);
         try want.output.applyResultOrder(a, base.result_order);
@@ -4816,7 +4813,7 @@ test "direct_hash_fold: deterministic compensated F64Sum and multi-worker DOUBLE
     defer if (baseline_bits) |bb| a.free(bb);
 
     inline for ([_]usize{ 1, 2, 3, 4, 16, 2 }) |workers| {
-        const q: MultiAggArgs = .{
+        const q = try @import("test_support.zig").makeArgsGpa(testing.allocator, arena.allocator(), .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, count(x) AS cx, sum(x) AS sx, avg(x) AS ax",
             .group_by = "b",
@@ -4824,7 +4821,7 @@ test "direct_hash_fold: deterministic compensated F64Sum and multi-worker DOUBLE
             .parallelism = workers,
             .scan_all = true,
             .direct_hash_fold = .force,
-        };
+        });
         var res = try scan_execute.runMultiAggregate(a, arena.allocator(), q);
         defer freeResult(res);
         try res.output.applyResultOrder(a, q.result_order);
@@ -4858,14 +4855,14 @@ test "direct_hash_fold: deterministic compensated F64Sum and multi-worker DOUBLE
     }
 
     // Empty WHERE result produces zero groups cleanly.
-    const empty_q: MultiAggArgs = .{
+    const empty_q = try @import("test_support.zig").makeArgsGpa(testing.allocator, arena.allocator(), .{
         .inputs = &inputs,
         .aggregate = "count(*) AS c, sum(x) AS sx, avg(x) AS ax",
         .group_by = "b",
         .filter = "x > 1e30",
         .parallelism = 2,
         .direct_hash_fold = .force,
-    };
+    });
     var empty_res = try scan_execute.runMultiAggregate(a, arena.allocator(), empty_q);
     defer freeResult(empty_res);
     try testing.expect(empty_res.timings.core.paths.has(.direct_hash_fold_f64));
@@ -4947,7 +4944,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
 
     // 1. UINT64 key + UINT64 sum + ORDER BY key LIMIT 5 exact parity against incumbent.
     {
-        var base: MultiAggArgs = .{
+        var base = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &inputs,
             .metas = &.{meta},
             .aggregate = "count(*) AS c, sum(uv) AS su",
@@ -4956,7 +4953,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
             .parallelism = 4,
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .off,
-        };
+        });
         var want = try scan_execute.runMultiAggregate(gpa, a, base);
         defer freeResult(want);
         try want.output.applyResultOrder(gpa, base.result_order);
@@ -4977,7 +4974,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
         defer if (ref_res) |r| freeResult(r);
 
         inline for ([_]usize{ 1, 2, 4 }) |jobs| {
-            const q: MultiAggArgs = .{
+            const q = try @import("test_support.zig").makeArgs(a, .{
                 .inputs = &inputs,
                 .metas = &.{meta},
                 .aggregate = "count(*) AS c, count(d) AS cd, sum(d) AS sd, avg(d) AS ad",
@@ -4986,7 +4983,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
                 .parallelism = jobs,
                 .min_bytes_per_worker = 1,
                 .direct_hash_fold = .force,
-            };
+            });
             var res = try scan_execute.runMultiAggregate(gpa, a, q);
             var res_kept = false;
             defer if (!res_kept) freeResult(res);
@@ -5062,7 +5059,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
         var limit: usize = 128 << 10;
         while (limit <= 64 << 20) : (limit *= 2) {
             var base_ledger: core_memory.SharedBudget = .{ .limit = limit };
-            var base: MultiAggArgs = .{
+            var base = try @import("test_support.zig").makeArgs(a, .{
                 .inputs = &inputs,
                 .metas = &.{meta},
                 .aggregate = "count(*) AS c, sum(denom) AS sd",
@@ -5072,7 +5069,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
                 .parallelism = 4,
                 .min_bytes_per_worker = 1,
                 .direct_hash_fold = .off,
-            };
+            });
             var want_err: ?anyerror = null;
             var want: ?MultiAggResult = null;
             if (scan_execute.runMultiAggregate(gpa, a, base)) |r| want = r else |e| want_err = e;
@@ -5102,7 +5099,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
     // 4. Same-budget fault parity: computed aggregate DivisionByZero matches incumbent error with zero ledger leak.
     {
         var base_ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
-        var base: MultiAggArgs = .{
+        var base = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &inputs,
             .metas = &.{meta},
             .aggregate = "count(*) AS c, sum(100 // denom) AS sd",
@@ -5112,7 +5109,7 @@ test "direct_hash_fold: UINT64 keys/sums, NULL keys, IEEE specials, budget rollb
             .parallelism = 4,
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .off,
-        };
+        });
         const want_err = scan_execute.runMultiAggregate(gpa, a, base);
         try testing.expectError(error.DivisionByZero, want_err);
         try testing.expectEqual(@as(usize, 0), base_ledger.used.load(.monotonic));
@@ -5151,7 +5148,7 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
     const bad_inputs = [_]types.Input{.{ .name = "corrupt.parquet", .bytes = bad }};
 
     for (1..5) |jobs| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &bad_inputs,
             .metas = &.{meta},
             .aggregate = "count(*) AS c",
@@ -5160,7 +5157,7 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
             .parallelism = jobs,
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .off,
-        };
+        });
         const plain = failed: {
             var r = scan_execute.prepareAggregate(gpa, a, args, false) catch |e| break :failed e;
             r.deinit(gpa);
@@ -5187,7 +5184,7 @@ test "direct_hash_fold: corrupt page fault parity and K2 covered-shape redirect"
         try testing.expectEqual(@as(usize, 2), scan_execute.test_attempts.load(.monotonic));
 
         // Under a filter too, and the fold is not run again on one worker.
-        args.filter = "f < 160";
+        args.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{ .aggregate = "count(*) AS c", .group_by = "k,f", .filter = "f < 160" });
         args.decode_batch_rows = 64;
         args.decode_limit = 1 << 12;
         test_run_attempts.store(0, .monotonic);
@@ -5229,16 +5226,16 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
     meta.num_rows *= 200;
 
     const inputs = [_]types.Input{.{ .name = "sel.parquet", .bytes = sink.buffer.items }};
-    const sel_args: MultiAggArgs = .{
+    const sel_args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &inputs,
         .metas = &.{meta},
         .aggregate = "count(*) AS c, sum(v) AS sv",
         .group_by = "k",
         .parallelism = 4,
-    };
+    });
     const expr_parser = @import("../expr/parser.zig");
-    const calls = try expr_parser.parseAggList(a, sel_args.aggregate, &meta, null);
-    const key_items = try expr_parser.parseGroupByOf(a, sel_args.group_by.?, &meta, null, &.{});
+    const calls = try expr_parser.parseAggList(a, "count(*) AS c, sum(v) AS sv", &meta, null);
+    const key_items = try expr_parser.parseGroupByOf(a, "k", &meta, null, &.{});
     const keys = try a.alloc(expr_ast.Expr, key_items.len);
     for (key_items, keys) |item, *dst| dst.* = item.expr;
     const outputs = [_]BoundOutputColumn{
@@ -5402,7 +5399,13 @@ test "direct_hash_fold: the fold takes the generic hash route at any cache size 
             var args = sel_args;
             args.max_memory = c.limit;
             args.ledger = &budget;
-            args.filter = c.filter;
+            if (c.filter != null) {
+                args.bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+                    .aggregate = "count(*) AS c, sum(v) AS sv",
+                    .group_by = "k",
+                    .filter = c.filter,
+                });
+            }
             if (c.having) args.result_order.having = &having_gt1;
             if (c.order_limit) |lim| {
                 args.result_order.keys = &order_by_sv;
@@ -5564,7 +5567,7 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
             .{ .agg = "sum(big_d) AS sbd", .order_col = 1 },
         };
         for (queries) |q| {
-            var base: MultiAggArgs = .{
+            var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = q.agg,
                 .group_by = "k",
@@ -5573,7 +5576,7 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
                     .keys = &.{ .{ .column = q.order_col, .descending = true }, .{ .column = 0, .descending = false } },
                     .limit = 10,
                 },
-            };
+            });
             base.direct_hash_fold = .off;
             var want = try scan_execute.runMultiAggregate(gpa, a, base);
             defer freeResult(want);
@@ -5639,13 +5642,13 @@ test "LE12: OPTIONAL zero-null stats, real/unknown/mixed nulls, and INT64/DECIMA
             .{ .name = "rg0.parquet", .bytes = s0.buffer.items },
             .{ .name = "rg1.parquet", .bytes = s1.buffer.items },
         };
-        var base: MultiAggArgs = .{
+        var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, sum(v) AS s",
             .group_by = "k",
             .parallelism = 2,
             .result_order = .{ .keys = &.{ .{ .column = 2, .descending = true }, .{ .column = 0, .descending = false } } },
-        };
+        });
         base.direct_hash_fold = .off;
         var want = try scan_execute.runMultiAggregate(gpa, a, base);
         defer freeResult(want);
@@ -5769,12 +5772,12 @@ fn firstGroupDouble(
     folded: bool,
 ) ![2]f64 {
     const inputs = [_]types.Input{.{ .name = "double-keys.parquet", .bytes = bytes }};
-    const res = try scan_execute.runMultiAggregate(gpa, a, .{
+    const res = try @import("test_support.zig").runAgg(gpa, a, .{
         .inputs = &inputs,
         .aggregate = "sum(v) AS s, avg(v) AS a",
         .group_by = key,
         .parallelism = jobs,
-        .direct_hash_fold = if (fold) .force else .off,
+        .direct_hash_fold = if (fold) @as(@FieldType(types.MultiAggArgs, "direct_hash_fold"), .force) else .off,
     });
     defer freeResult(res);
     try testing.expectEqual(folded, res.timings.core.paths.has(.direct_hash_fold_f64));
@@ -5899,7 +5902,7 @@ test "direct_hash_fold: a key column stored as another type in a second file tak
         .{ .name = "drift-1.parquet", .bytes = files[1] },
     };
     for ([_][]const u8{ "k, b", "d, b", "b" }) |keys| for ([_]usize{ 1, 16 }) |jobs| {
-        try testing.expectError(error.SchemaMismatch, scan_execute.runMultiAggregate(gpa, a, .{
+        try testing.expectError(error.SchemaMismatch, @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = keys,
@@ -5947,13 +5950,13 @@ test "direct_hash_fold: a key stored as INT32 in one file and INT64 in another k
             .{ .name = "second.parquet", .bytes = files[order[1]] },
         };
         for ([_][]const u8{ "k", "d", "k, m", "k, d" }) |keys| for ([_]usize{ 1, 16 }) |jobs| {
-            var args: MultiAggArgs = .{
+            var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = "count(*) AS c",
                 .group_by = keys,
                 .parallelism = jobs,
                 .direct_hash_fold = .off,
-            };
+            });
             const want = try scan_execute.runMultiAggregate(gpa, a, args);
             defer freeResult(want);
             args.direct_hash_fold = .force;
@@ -6000,13 +6003,6 @@ test "direct_hash_fold: the route is the same with the cache sizes hidden, with 
     _ = try file.finish(&empty);
 
     const inputs = [_]types.Input{.{ .name = "cancel_dbl.parquet", .bytes = sink.buffer.items }};
-    const base: MultiAggArgs = .{
-        .inputs = &inputs,
-        .aggregate = "sum(d) AS s",
-        .group_by = "k",
-        .parallelism = 4,
-        .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-    };
     // The same query takes the same route with the cache sizes hidden and with two different sets, and at any -j: the
     // integer sums, and the DOUBLE sums, whose bits follow their route.
     var answers: [18]MultiAggResult = undefined;
@@ -6020,11 +6016,17 @@ test "direct_hash_fold: the route is the same with the cache sizes hidden, with 
         }
     }.direct;
     for ([_][]const u8{ "count(*) AS s", "sum(d) AS s" }) |agg| {
+        const base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
+            .inputs = &inputs,
+            .aggregate = agg,
+            .group_by = "k",
+            .parallelism = 4,
+            .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
+        });
         const first = n_answers;
         for (hosts) |host| for ([_]usize{ 1, 4, 16 }) |jobs| {
             hw.test_cpu = host;
             var args = base;
-            args.aggregate = agg;
             args.parallelism = jobs;
             answers[n_answers] = try scan_execute.runMultiAggregate(gpa, a, args);
             n_answers += 1;
@@ -6098,7 +6100,7 @@ test "direct_hash_fold: a FLOAT sum and a DOUBLE sum take the same route and byt
             var answer: [2][]u64 = undefined;
             for ([_]usize{ 1, 16 }, 0..) |jobs, ji| {
                 var budget: core_memory.SharedBudget = .{ .limit = limit };
-                const args: MultiAggArgs = .{
+                const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                     .inputs = &inputs,
                     .aggregate = "sum(v) AS s",
                     .group_by = "k",
@@ -6107,7 +6109,7 @@ test "direct_hash_fold: a FLOAT sum and a DOUBLE sum take the same route and byt
                     .max_memory = budget.limit,
                     .ledger = &budget,
                     .result_order = .{ .keys = &order },
-                };
+                });
                 const explained = try scan_execute.explainAggregate(gpa, a, args);
                 const priced = explained.direct_hash_fold orelse return error.TestUnexpectedResult;
                 peak[ji] = priced.peak_bytes_estimate;
@@ -6135,7 +6137,7 @@ test "direct_hash_fold: a FLOAT sum and a DOUBLE sum take the same route and byt
     var admitted: [2]bool = undefined;
     var peaks: [2]u64 = undefined;
     for ([_]usize{ 1, 16 }, &admitted, &peaks) |jobs, *fits, *peak| {
-        const explained = try scan_execute.explainAggregate(gpa, a, .{
+        const explained = try @import("test_support.zig").explainAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS s",
             .group_by = "k",
@@ -6211,13 +6213,13 @@ test "direct_hash_fold: INT64 and wide DECIMAL sums past i64 cancel exactly at a
         defer if (want) |w| freeResult(w);
         for (files) |bytes| for ([_]usize{ 1, 16 }) |jobs| {
             const inputs = [_]types.Input{.{ .name = "cancel.parquet", .bytes = bytes }};
-            var args: MultiAggArgs = .{
+            var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = agg,
                 .group_by = "k",
                 .parallelism = jobs,
                 .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-            };
+            });
             if (want == null) {
                 args.direct_hash_fold = .off;
                 want = try scan_execute.runMultiAggregate(gpa, a, args);
@@ -6277,14 +6279,14 @@ test "direct_hash_fold: a footer that understates INT64 values costs a rerun on 
     }
 
     const inputs = [_]types.Input{.{ .name = "lying.parquet", .bytes = sink.buffer.items }};
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &inputs,
         .metas = &.{lying},
         .aggregate = "sum(v) AS s, count(*) AS c",
         .group_by = "k",
         .parallelism = 4,
         .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-    };
+    });
     // The lying footers pick an i64 lane; the honest ones already pick i128.
     const val_v: ValueMeta = .{ .source = .{ .col = 1 }, .expr_type = .i64, .physical_type = .INT64 };
     const work = try a.alloc(WorkItem, 4);
@@ -6346,13 +6348,13 @@ test "direct_hash_fold: DOUBLE MIN/MAX keep the shared total order bit for bit a
     _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
     const inputs = [_]types.Input{.{ .name = "minmax.parquet", .bytes = sink.buffer.items }};
     for ([_]usize{ 1, 16 }) |jobs| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "min(d) AS mn, max(d) AS mx",
             .group_by = "k",
             .parallelism = jobs,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-        };
+        });
         args.direct_hash_fold = .off;
         var want = try scan_execute.runMultiAggregate(gpa, a, args);
         defer freeResult(want);
@@ -6405,13 +6407,13 @@ test "direct_hash_fold: string keys with any bytes and length frame as serialize
     _ = try consumer.writeAggregateRows(a, sink.sink(), &cols, rows, .SNAPPY, .{}, .{});
     const inputs = [_]types.Input{.{ .name = "keys.parquet", .bytes = sink.buffer.items }};
     for ([_]usize{ 1, 16 }) |jobs| {
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, sum(v) AS sv",
             .group_by = "s",
             .parallelism = jobs,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-        };
+        });
         args.direct_hash_fold = .off;
         var want = try scan_execute.runMultiAggregate(gpa, a, args);
         defer freeResult(want);
@@ -6604,13 +6606,13 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
     // Verify exact parity and first-appearance order across (k, s), (s, k), and coded+plain s at -j 1 and -j 16.
     for ([_][]const u8{ "k, s", "s, k", "s" }) |group| {
         for ([_][]const u8{ "count(*) AS c, sum(v) AS sv, min(v) AS mn", "count(*) AS c, sum(f) AS sf, sum(v) AS sv" }) |agg| {
-            var base: MultiAggArgs = .{
+            var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = agg,
                 .group_by = group,
                 .parallelism = 1,
                 .direct_hash_fold = .off,
-            };
+            });
             const want = try scan_execute.runMultiAggregate(gpa, a, base);
             defer freeResult(want);
             for ([_]usize{ 1, 4, 16 }) |jobs| {
@@ -6642,7 +6644,7 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
     };
     for ([_][]const u8{ "s", "k, s", "s, k" }) |group| {
         var counter: pipe_count.S = .{};
-        const piped_res = try scan_execute.runMultiAggregate(gpa, a, .{
+        const piped_res = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = group,
@@ -6670,7 +6672,7 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
     for ([_][]const u8{ "s", "k, s", "s, k" }) |group| {
         const is_two = std.mem.indexOfScalar(u8, group, ',') != null;
         const order: expr_ast.ResultOrder = .{ .having = if (is_two) &having_c2_gt_2 else &having_c_gt_2 };
-        var want = try scan_execute.runMultiAggregate(gpa, a, .{
+        var want = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c",
             .group_by = group,
@@ -6681,7 +6683,7 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
         defer freeResult(want);
         try want.output.applyResultOrder(gpa, order);
         for ([_]usize{ 1, 4 }) |jobs| {
-            var got = try scan_execute.runMultiAggregate(gpa, a, .{
+            var got = try @import("test_support.zig").runAgg(gpa, a, .{
                 .inputs = &inputs,
                 .aggregate = "count(*) AS c",
                 .group_by = group,
@@ -6707,7 +6709,7 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
         .{ .agg = "min(k) AS lo", .order = .{ .keys = &ord_min_asc, .limit = 10 } },
     }) |tc| {
         const cut = result_program.ResultProgram.cutOrder(tc.order);
-        var want = try scan_execute.runMultiAggregate(gpa, a, .{
+        var want = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = tc.agg,
             .group_by = "s",
@@ -6718,7 +6720,7 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
         defer freeResult(want);
         try want.output.applyResultOrder(gpa, tc.order);
         for ([_]usize{ 1, 4 }) |jobs| {
-            var got = try scan_execute.runMultiAggregate(gpa, a, .{
+            var got = try @import("test_support.zig").runAgg(gpa, a, .{
                 .inputs = &inputs,
                 .aggregate = tc.agg,
                 .group_by = "s",
@@ -6736,14 +6738,14 @@ test "direct_hash_fold: (number, string) in either order, mixed dict/plain RGs, 
     // Low max_memory sweeps at -j1 and -j16: fold never refuses a query that .off answers.
     for ([_]usize{ 1, 16 }) |jobs| {
         for ([_]usize{ 16 << 20, 4 << 20, 2 << 20, 1 << 20 }) |mem| {
-            var base: MultiAggArgs = .{
+            var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = "count(*) AS c, sum(v) AS sv",
                 .group_by = "s, k",
                 .parallelism = jobs,
                 .max_memory = mem,
                 .direct_hash_fold = .off,
-            };
+            });
             const want_res = scan_execute.runMultiAggregate(gpa, a, base);
             base.direct_hash_fold = .auto;
             const auto_res = scan_execute.runMultiAggregate(gpa, a, base);
@@ -6831,14 +6833,14 @@ test "direct_hash_fold: coded-batch pre-fold matches uncoded parity across 1/2 k
         .{ .agg = "count(*) AS c, sum(v) AS sv, count(v) AS cv", .group = "s", .where = "k1 >= 2" },
     };
     for (queries) |q| {
-        var base: MultiAggArgs = .{
+        var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = q.agg,
             .group_by = q.group,
             .filter = q.where,
             .parallelism = 1,
             .direct_hash_fold = .off,
-        };
+        });
         const want = try scan_execute.runMultiAggregate(gpa, a, base);
         defer freeResult(want);
         for ([_]usize{ 1, 4, 16 }) |jobs| {
@@ -7240,13 +7242,13 @@ test "direct_hash_fold: PhaseEnvelope estimate bounds actual ledger peak within 
                 .accumulators = &.{},
             };
 
+            const bound: types.BoundAggregate = .{ .calls = calls, .keys = keys, .outputs = outputs, .filter = null };
             for ([_]usize{ 1, 4, 16 }) |jobs| {
                 var budget: core_memory.SharedBudget = .{ .limit = 2 << 30 };
                 const args: MultiAggArgs = .{
                     .inputs = &inputs,
                     .metas = &.{meta},
-                    .aggregate = tc.agg,
-                    .group_by = tc.group,
+                    .bound_aggregate = &bound,
                     .parallelism = jobs,
                     .typed_answer = mode == .no_limit_typed,
                     .direct_hash_fold = .force,
@@ -7364,7 +7366,7 @@ test "direct_hash_fold: runtime budget overrun runs fold at most once across nar
     // on the incumbent (`may_fit` via ordered_parts / partitioned / one-worker): fold must run once.
     for ([_]usize{ 2 << 20, 4 << 20, 6 << 20, 8 << 20, 10 << 20 }) |lim| {
         var budget: core_memory.SharedBudget = .{ .limit = lim };
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v5) AS m5",
             .group_by = "k",
@@ -7373,7 +7375,7 @@ test "direct_hash_fold: runtime budget overrun runs fold at most once across nar
             .max_memory = budget.limit,
             .ledger = &budget,
             .result_order = .{ .keys = &.{.{ .column = 0, .descending = false }} },
-        };
+        });
         test_run_attempts.store(0, .monotonic);
         const res = scan_execute.runMultiAggregate(gpa, a, args);
         if (res) |ok| {
@@ -7439,14 +7441,14 @@ test "direct_hash_fold: no-LIMIT Phase-2b answer draw refusal falls back to incu
     _ = try file.finish(&cols_def);
 
     const inputs = [_]types.Input{.{ .name = "phase2b.parquet", .bytes = sink.buffer.items }};
-    const base_args: MultiAggArgs = .{
+    const base_args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
         .inputs = &inputs,
         .aggregate = "sum(v1) AS s1, sum(v2) AS s2, sum(v3) AS s3, sum(v4) AS s4, min(v5) AS m5",
         .group_by = "k",
         .parallelism = 2,
         .typed_answer = false,
         .direct_hash_fold = .off,
-    };
+    });
     var want = try scan_execute.runMultiAggregate(gpa, a, base_args);
     defer freeResult(want);
     try want.output.applyResultOrder(gpa, .{ .keys = &.{.{ .column = 0, .descending = false }} });
@@ -7813,7 +7815,7 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
 
     for (cases) |tc| {
         for ([_]usize{ 1, 4 }) |jobs| {
-            var base: MultiAggArgs = .{
+            var base = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = tc.agg,
                 .group_by = tc.group,
@@ -7822,7 +7824,7 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
                 .parallelism = jobs,
                 .min_bytes_per_worker = 1,
                 .direct_hash_fold = .off,
-            };
+            });
             var want = try scan_execute.runMultiAggregate(gpa, a, base);
             defer freeResult(want);
             try want.output.applyResultOrder(gpa, base.result_order);
@@ -7851,7 +7853,7 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
         const plan: agg_plan.Plan = try .init(a, .{ .filter = null, .calls = hi_calls, .group_keys = &keys_buf }, &.{meta}, .fromFlags(false, false));
         const work = try a.alloc(WorkItem, n_rgs);
         for (work, 0..) |*w, ri| w.* = .{ .file = 0, .rg = ri, .agg_start = 0, .agg_len = hi_calls.len, .columns = plan.columns, .accumulators = &.{} };
-        const layout = (try admit(a, .{ .inputs = &inputs, .aggregate = "", .group_by = "k" }, &.{meta}, &plan, work, hi_calls, &keys_buf, &out_buf)).?;
+        const layout = (try admit(a, .{ .inputs = &inputs, .bound_aggregate = &.{ .calls = hi_calls, .keys = &keys_buf, .outputs = &out_buf, .filter = null } }, &.{meta}, &plan, work, hi_calls, &keys_buf, &out_buf)).?;
         try testing.expectEqual(SpecKind.mix4, specKind(&layout));
     }
 
@@ -7871,7 +7873,7 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
         for (det_profiles) |prof_cpu| {
             hw.test_cpu = prof_cpu;
             for ([_]usize{ 1, 4, 16 }) |jobs| {
-                const q: MultiAggArgs = .{
+                const q = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                     .inputs = &inputs,
                     .aggregate = "count(*) AS c, sum(f64a) FILTER (WHERE flt > 1) AS sf, avg(f64b) FILTER (WHERE flt > 1) AS af, sum(dec18) FILTER (WHERE flt > 1) AS sd",
                     .group_by = "k",
@@ -7879,7 +7881,7 @@ test "direct_hash_fold: g/hi_6aggs mix4, native FILTER semantics, unsigned V1, n
                     .parallelism = jobs,
                     .min_bytes_per_worker = 1,
                     .direct_hash_fold = .force,
-                };
+                });
                 var res = try scan_execute.runMultiAggregate(gpa, a, q);
                 defer freeResult(res);
                 try res.output.applyResultOrder(gpa, q.result_order);
@@ -7979,7 +7981,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
         const mid = ((lo + hi) / 2) & ~@as(usize, (4 << 10) - 1);
         const test_lim = @max(lo, mid);
         var b: core_memory.SharedBudget = .{ .limit = test_lim };
-        const attempt: MultiAggArgs = .{
+        const attempt = try @import("test_support.zig").makeArgs(a, .{
             .inputs = inputs,
             .metas = metas,
             .aggregate = q_agg,
@@ -7990,7 +7992,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
             .parallelism = 1,
             .min_bytes_per_worker = 1,
             .direct_hash_fold = .force,
-        };
+        });
         if (run(gpa, a, attempt, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, null, mstats, empty_timings)) |r| {
             freeResult(r.?);
             if (test_lim == lo) break;
@@ -8005,7 +8007,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
     // At the `-j 1` minimum answering budget, `-j 4` and `-j 16` must also answer via `direct_fold_serial`
     // with identical output and route.
     var want_b: core_memory.SharedBudget = .{ .limit = lo };
-    var want = (try run(gpa, a, .{
+    var want = (try run(gpa, a, try @import("test_support.zig").makeArgs(a, .{
         .inputs = inputs,
         .metas = metas,
         .aggregate = q_agg,
@@ -8016,7 +8018,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
         .parallelism = 1,
         .min_bytes_per_worker = 1,
         .direct_hash_fold = .force,
-    }, metas, &plan, work, calls, agg_sources, &keys, outputs, 1, null, mstats, empty_timings)).?;
+    }), metas, &plan, work, calls, agg_sources, &keys, outputs, 1, null, mstats, empty_timings)).?;
     defer freeResult(want);
     try want.output.applyResultOrder(gpa, order);
     try testing.expect(want.timings.core.paths.has(.direct_hash_fold));
@@ -8024,7 +8026,7 @@ test "W5 fix: F1 non-DOUBLE direct_hash_fold retries direct_fold_serial so answe
     for ([_]usize{ 4, 16 }) |jobs| {
         var jb: core_memory.SharedBudget = .{ .limit = lo };
         test_run_attempts.store(0, .monotonic);
-        var got = try scan_execute.runMultiAggregate(gpa, a, .{
+        var got = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = inputs,
             .metas = metas,
             .aggregate = q_agg,
@@ -8105,7 +8107,7 @@ test "W5 fix: F2 laneIsWide reads FLBA decimal schema element per file across mi
     };
     const order_keys = [_]expr_ast.OrderKey{.{ .column = 0, .descending = false }};
     const order: @FieldType(MultiAggArgs, "result_order") = .{ .keys = &order_keys };
-    var want = try scan_execute.runMultiAggregate(gpa, a, .{
+    var want = try @import("test_support.zig").runAgg(gpa, a, .{
         .inputs = &inputs,
         .metas = &metas,
         .aggregate = "sum(d) AS sd",
@@ -8117,7 +8119,7 @@ test "W5 fix: F2 laneIsWide reads FLBA decimal schema element per file across mi
     });
     defer freeResult(want);
     try want.output.applyResultOrder(gpa, order);
-    var got = try scan_execute.runMultiAggregate(gpa, a, .{
+    var got = try @import("test_support.zig").runAgg(gpa, a, .{
         .inputs = &inputs,
         .metas = &metas,
         .aggregate = "sum(d) AS sd",
@@ -8555,7 +8557,7 @@ test "W6: stepped SlabPool growth and idempotent parallel Workers.deinit" {
         const avail: u64 = 78 << 20;
         const tight_args: MultiAggArgs = .{
             .inputs = &.{},
-            .aggregate = "",
+            .bound_aggregate = &@import("test_support.zig").empty_bound,
             .max_memory = avail,
         };
         const est = estimateLivePeakBytes(&lay, &outputs, tight_args, lay.rows, lay.rows, false, 1012.0 / 4096.0, 1, 1, 49, 0, null, .{});
@@ -8689,7 +8691,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
     for ([_]usize{ 1, 4, 16 }) |jobs| {
         for ([_]usize{ 256 << 20, 512 << 20 }) |limit| {
             var sel_budget: core_memory.SharedBudget = .{ .limit = limit };
-            const auto_args: MultiAggArgs = .{
+            const auto_args = try @import("test_support.zig").makeArgs(a, .{
                 .inputs = &inputs,
                 .metas = &.{meta},
                 .aggregate = "sum(v) AS s",
@@ -8698,7 +8700,7 @@ test "W6: ordered DOUBLE chunk tail bound covers multi-RG streams and -j1/4/16" 
                 .max_memory = limit,
                 .ledger = &sel_budget,
                 .result_order = .{ .keys = &order_keys, .limit = 20 },
-            };
+            });
             const dec = try selectForAuto(gpa, a, auto_args, &.{meta}, &plan, sp, work, calls, &.{}, keys, &outputs, unknown_stat, 1.0, false, jobs);
             const layout = (try admit(a, auto_args, &.{meta}, &plan, work, calls, keys, &outputs)).?;
             const decode = decodeBytes(&.{meta}, work);
@@ -8784,7 +8786,7 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
         // so last-resort serial fold answers at every -j with identical results and 1 attempt.
         {
             var budget: core_memory.SharedBudget = .{ .limit = 46 << 20 };
-            const args: MultiAggArgs = .{
+            const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = "sum(v) AS s",
                 .group_by = "k",
@@ -8792,7 +8794,7 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
                 .max_memory = budget.limit,
                 .ledger = &budget,
                 .result_order = .{ .keys = &order_keys, .limit = 20 },
-            };
+            });
             test_run_attempts.store(0, .monotonic);
             const res = try scan_execute.runMultiAggregate(gpa, a, args);
             errdefer freeResult(res);
@@ -8811,7 +8813,7 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
         // 32 MiB: too small even for serial fold -> at most one attempt, returns ExceededMemoryBudget cleanly.
         {
             var budget: core_memory.SharedBudget = .{ .limit = 32 << 20 };
-            const args: MultiAggArgs = .{
+            const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                 .inputs = &inputs,
                 .aggregate = "sum(v) AS s",
                 .group_by = "k",
@@ -8819,7 +8821,7 @@ test "W6: last-resort serial fold rescues File 1 at 46 MiB across -j1/4/16 and t
                 .max_memory = budget.limit,
                 .ledger = &budget,
                 .result_order = .{ .keys = &order_keys, .limit = 20 },
-            };
+            });
             test_run_attempts.store(0, .monotonic);
             try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, a, args));
             try testing.expectEqual(@as(usize, 1), test_run_attempts.load(.monotonic));
@@ -8888,7 +8890,7 @@ test "W6: a DOUBLE query whose incumbent is kept never falls back to the fold, s
             // a DOUBLE sum to the fold's different reduction tree.
             for ([_]usize{ 32 << 20, 512 << 20 }) |limit| {
                 var budget: core_memory.SharedBudget = .{ .limit = limit };
-                const args: MultiAggArgs = .{
+                const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
                     .inputs = &inputs,
                     .aggregate = "sum(v) AS s",
                     .group_by = "k",
@@ -8896,7 +8898,7 @@ test "W6: a DOUBLE query whose incumbent is kept never falls back to the fold, s
                     .max_memory = budget.limit,
                     .ledger = &budget,
                     .result_order = order,
-                };
+                });
                 test_run_attempts.store(0, .monotonic);
                 var res = try scan_execute.runMultiAggregate(gpa, a, args);
                 defer freeResult(res);
@@ -8950,7 +8952,7 @@ test "W6/term(e): explainAggregate reports direct_hash_fold peak_bytes_estimate 
     const inputs = [_]types.Input{.{ .name = "explain_fold.parquet", .bytes = sink.buffer.items }};
     const order_keys = [_]expr_ast.OrderKey{.{ .column = 1, .descending = true }};
 
-    const big = try scan_execute.explainAggregate(gpa, a, .{
+    const big = try @import("test_support.zig").explainAgg(gpa, a, .{
         .inputs = &inputs,
         .aggregate = "sum(v) AS s",
         .group_by = "k",
@@ -8963,7 +8965,7 @@ test "W6/term(e): explainAggregate reports direct_hash_fold peak_bytes_estimate 
     try testing.expect(f_big.peak_bytes_estimate > 0);
     try testing.expect(f_big.workers >= 1);
 
-    const tight = try scan_execute.explainAggregate(gpa, a, .{
+    const tight = try @import("test_support.zig").explainAgg(gpa, a, .{
         .inputs = &inputs,
         .aggregate = "sum(v) AS s",
         .group_by = "k",
@@ -9023,7 +9025,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
     };
 
     for ([_]usize{ 512 << 20, 32 << 20 }) |limit| {
-        const owned = try scan_execute.explainAggregate(gpa, a, .{
+        const owned = try @import("test_support.zig").explainAgg(gpa, a, .{
             .inputs = &str_inputs,
             .aggregate = "count(*) AS c, sum(v) AS n",
             .group_by = "s",
@@ -9062,7 +9064,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
         .{ .column = 1, .descending = true },
         .{ .column = 0, .descending = false },
     };
-    const int_admitted = try scan_execute.explainAggregate(gpa, a, .{
+    const int_admitted = try @import("test_support.zig").explainAgg(gpa, a, .{
         .inputs = &int_inputs,
         .aggregate = "count(*) AS c",
         .group_by = "k",
@@ -9079,7 +9081,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
 
     // 3. With two aggregates beside the count the sketch keeps it: it computes them for the winners alone, where the
     // fold computes them for every group. Filtered, it has no such saving and goes to the fold.
-    const payload = try scan_execute.explainAggregate(gpa, a, .{
+    const payload = try @import("test_support.zig").explainAgg(gpa, a, .{
         .inputs = &int_inputs,
         .aggregate = "count(*) AS c, max(k) AS m, min(k) AS n",
         .group_by = "k",
@@ -9090,7 +9092,7 @@ test "P1 fix: explainAggregate shares route order with execution for wide string
         .result_order = .{ .keys = &int_order, .limit = 20 },
     });
     try testing.expectEqualStrings("sketch", payload.strategyName());
-    const filtered = try scan_execute.explainAggregate(gpa, a, .{
+    const filtered = try @import("test_support.zig").explainAgg(gpa, a, .{
         .inputs = &int_inputs,
         .aggregate = "count(*) AS c, max(k) AS m, min(k) AS n",
         .group_by = "k",
@@ -9165,7 +9167,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         test_last_workers.store(0, .monotonic);
         owner_strings.test_run_calls.store(0, .monotonic);
         owner_strings.test_last_workers.store(0, .monotonic);
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, sum(v) AS n",
             .group_by = "s",
@@ -9174,7 +9176,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
             .min_bytes_per_worker = 1,
             .ledger = &budget,
             .result_order = .{ .keys = &order, .limit = 20 },
-        };
+        });
         if (scan_execute.runMultiAggregate(gpa, a, args)) |res| {
             freeResult(res);
             budget.release(budget.used.load(.monotonic));
@@ -9237,7 +9239,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         test_last_workers.store(0, .monotonic);
         owner_strings.test_run_calls.store(0, .monotonic);
         owner_strings.test_last_workers.store(0, .monotonic);
-        try testing.expectError(error.ExceededMemoryBudget, scan_execute.runMultiAggregate(gpa, o1a, .{
+        try testing.expectError(error.ExceededMemoryBudget, @import("test_support.zig").runAgg(gpa, o1a, .{
             .inputs = &o1_inputs,
             .aggregate = "count(*) AS c, sum(v) AS n",
             .group_by = "s",
@@ -9264,7 +9266,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         scan_execute.test_estimate_restarts.store(0, .monotonic);
         test_run_attempts.store(0, .monotonic);
         test_last_workers.store(0, .monotonic);
-        const res = try scan_execute.runMultiAggregate(gpa, a, .{
+        const res = try @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, sum(v) AS n",
             .group_by = "s",
@@ -9289,7 +9291,7 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         test_run_attempts.store(0, .monotonic);
         test_last_workers.store(0, .monotonic);
         owner_strings.test_run_calls.store(0, .monotonic);
-        const res = scan_execute.runMultiAggregate(gpa, a, .{
+        const res = @import("test_support.zig").runAgg(gpa, a, .{
             .inputs = &inputs,
             .aggregate = "count(*) AS c, sum(v) AS n",
             .group_by = "s",
@@ -9323,14 +9325,14 @@ test "P1 fix: query allows at most one estimate restart across direct_hash_fold 
         scan_execute.test_estimate_restarts.store(0, .monotonic);
         owner_strings.test_run_calls.store(0, .monotonic);
         owner_strings.test_last_workers.store(0, .monotonic);
-        const args: MultiAggArgs = .{
+        const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, a, .{
             .inputs = &inputs,
             .aggregate = "count(DISTINCT s) AS d",
             .parallelism = 4,
             .max_memory = lim,
             .min_bytes_per_worker = 1,
             .ledger = &budget,
-        };
+        });
         if (scan_execute.runMultiAggregate(gpa, a, args)) |res| {
             freeResult(res);
             budget.release(budget.used.load(.monotonic));
@@ -9395,7 +9397,7 @@ test "direct_hash_fold: group-count local table sizing and 10x mis-estimate pari
     const outputs = try aa.alloc(BoundOutputColumn, 1 + calls.len);
     outputs[0] = .{ .source = .{ .key = 0 }, .name = "n" };
     for (calls, 0..) |c, ci| outputs[1 + ci] = .{ .source = .{ .agg = ci }, .name = c.alias };
-    const args: MultiAggArgs = .{ .inputs = &inputs, .aggregate = "count(*) AS c, sum(x) AS s", .group_by = "n", .max_memory = 1 << 30, .direct_hash_fold = .force };
+    const args = try @import("test_support.zig").makeArgsGpa(testing.allocator, arena.allocator(), .{ .inputs = &inputs, .aggregate = "count(*) AS c, sum(x) AS s", .group_by = "n", .max_memory = 1 << 30, .direct_hash_fold = .force });
     const plan: agg_plan.Plan = try .init(aa, .{ .filter = null, .calls = calls, .group_keys = &keys }, &.{meta}, .fromFlags(false, false));
     const work = try aa.alloc(WorkItem, meta.row_groups.items.len);
     for (work, 0..) |*w, ri| w.* = .{ .file = 0, .rg = @intCast(ri), .agg_start = 0, .agg_len = calls.len, .columns = plan.columns, .accumulators = &.{} };

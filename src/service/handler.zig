@@ -388,7 +388,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .fsync = req.fsync orelse zpq.output_publication.default_fsync,
             .columns = req.columns,
             .select = req.select,
-            .aggregate = req.aggregate,
             .codec = output_codec,
             .parquet_version = parquet_version,
             .compress_priority = compress_priority,
@@ -399,8 +398,6 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .max_memory = query_memory,
             .max_memory_explicit = max_memory,
             .row_group = row_group,
-            .group_by = req.group_by,
-            .column_order = req.column_order,
             .bloom_filters = bloom_filters,
             .bloom_filters_enabled = req.bloom_filters_enabled,
             .row_groups = req.row_groups,
@@ -453,10 +450,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             else
                 null;
             if (join) |j| {
-                return engine.fanout_plan.prepareAligned(ctx, qa, j, req.workers, result_cap.bytes) catch |err|
+                return engine.fanout_plan.prepareAligned(ctx, qa, .{ .aggregate = req.aggregate, .group_by = req.group_by, .filter = req.filter }, j, req.workers, result_cap.bytes) catch |err|
                     return engineError(allocator, err, &diag);
             }
-            return engine.fanout_plan.prepare(ctx, qa, result_cap.bytes, req.plan_version) catch |err|
+            return engine.fanout_plan.prepare(ctx, qa, .{ .aggregate = req.aggregate, .group_by = req.group_by, .filter = req.filter }, result_cap.bytes, req.plan_version) catch |err|
                 return engineError(allocator, err, &diag);
         }
         if (req.operation.isPartial()) {
@@ -927,8 +924,6 @@ fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     qa.plan_source = b.plan_source;
     qa.filter = pq.filter_str;
     qa.select = pq.select_str;
-    qa.aggregate = pq.aggregate_str;
-    qa.group_by = pq.group_by_str;
     qa.select_cols = pq.select_cols;
     qa.result_order = pq.result_order;
     qa.empty_scalar = pq.group_by_str == null and (pq.result_order.limit == 0 or pq.result_order.offset > 0);
@@ -1205,8 +1200,6 @@ fn partialArgs(storage: *TypedStorage, req: *const request.Request, qa: engine.Q
         merged.query.filter = try engine.fanout_plan.intervalFilter(arena, merged.query.filter, merged.query.join.?.fk, selection.low, selection.high);
     }
     pa.plan_source = try engine.meaning_plan.fromSyntax(arena, &merged.query, zpq.core.meaning.Rules.flags, .{}, null);
-    pa.aggregate = null;
-    pa.group_by = null;
     pa.filter = null;
     pa.max_memory = engineShare(engine_budget, 0, storage.charged.budget.used.load(.monotonic)) orelse return error.ExceededMemoryBudget;
     if (req.join != null) pa.replicated_join_limit = @min(64 << 20, pa.max_memory / 8);

@@ -18,7 +18,6 @@ const read_ahead = @import("read_ahead.zig");
 const metadata = @import("../parquet/metadata.zig");
 const column_types = @import("../parquet/column_types.zig");
 const expr_ast = @import("../expr/ast.zig");
-const expr_parser = @import("../expr/parser.zig");
 const program = @import("../expr/program.zig");
 const expr_agg = @import("../expr/agg.zig");
 const core_memory = @import("../memory.zig");
@@ -30,7 +29,6 @@ const key_pack = @import("../expr/key_pack.zig");
 const owner_groups = @import("../owner_groups.zig");
 const NdvStat = ndv.Stat;
 const filter_ast = @import("../filter/ast.zig");
-const filter_parser = @import("../filter/parser.zig");
 const membership = @import("../filter/membership.zig");
 const nanprobe = @import("../filter/nanprobe.zig");
 const Diag = @import("../diag.zig").Diag;
@@ -82,13 +80,7 @@ const scan_result = @import("result.zig");
 const Timings = scan_result.Timings;
 const MultiAggResult = scan_result.MultiAggResult;
 const scan_binding = @import("binding.zig");
-const KeyNames = scan_binding.KeyNames;
 const dependentGroupKeys = scan_binding.dependentGroupKeys;
-const nameUnaliasedAggs = scan_binding.nameUnaliasedAggs;
-const checkAggAliases = scan_binding.checkAggAliases;
-const bindGroupOutputs = scan_binding.bindGroupOutputs;
-const checkHavingLanes = scan_binding.checkHavingLanes;
-const sqlBound = scan_binding.sqlBound;
 const scanColumns = scan_binding.scanColumns;
 const leafSchemaElem = scan_binding.leafSchemaElem;
 const scan_plan_impl = @import("plan.zig");
@@ -314,7 +306,7 @@ pub fn runMultiAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args:
     // shared-string prefix, a final scalar union, an admitted record scan and its serial decode retry
     // before the general chain. Each arms its paths only over inputs a scan reads again, whole, from the start.
     var attempt = joinPaths(args);
-    const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
+    const bound_filter = args.bound_aggregate.filter;
     var chain: Chain = .{ .parts_tried = args.partagg };
     const ledger_before = if (args.ledger) |l| l.used.load(.monotonic) else 0;
     var may_fit = false;
@@ -618,7 +610,7 @@ pub fn explainAggregate(gpa: std.mem.Allocator, arena: std.mem.Allocator, args: 
 /// (owned records, shared strings, dense domains, pairs) sees them, so a query with a lookup in its filter takes none.
 fn joinPaths(args: MultiAggArgs) MultiAggArgs {
     var out = args;
-    const bound_filter = if (args.bound_aggregate) |b| b.filter else null;
+    const bound_filter = args.bound_aggregate.filter;
     if (!join_lookup.inFilter(bound_filter)) return out;
     out = rowGroupPaths(out);
     // A group-join folds in every pass that reaches a row group, so its query takes the one established pass. The
@@ -714,7 +706,7 @@ pub const BoundQueryPhase = struct {
     program_charged: usize = 0,
 };
 
-fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMetaData) !void {
+pub fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMetaData) !void {
     // Validate schemas match the first file's: same number of leaves
     // and same names *case-insensitively*. Real-world datasets drift on
     // capitalization (NYC Taxi flips `Airport_fee` ↔ `airport_fee`
@@ -738,63 +730,17 @@ fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMetaDa
 }
 
 pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *const schema.FileMetaData) !BoundQueryPhase {
-    // 2. Parse aggregate + filter against meta0 (column indexes resolved
-    //    against file 0; valid for all files because schemas match).
-    const agg_calls: []expr_agg.AggCall = if (args.bound_aggregate) |bound|
-        try arena.dupe(expr_agg.AggCall, bound.calls)
-    else if (args.group_by != null and args.aggregate.len == 0)
-        &.{}
-    else
-        try expr_parser.parseAggList(arena, args.aggregate, meta0, args.diag);
-    const grouped = args.grouped();
-    if (agg_calls.len == 0 and !grouped) return error.EmptyAggregate;
-
-    var filter_opt: ?filter_ast.Filter = if (args.bound_aggregate) |bound| bound.filter else null;
-    if (args.bound_aggregate == null) if (args.filter) |expr_str| {
-        if (expr_str.len > 0) {
-            filter_opt = try filter_parser.parse(arena, expr_str, meta0, args.diag);
-            // `--trust-stats`: leaves trust plausible statistics; a float chunk with no NaN count prunes as NaN-free.
-            if (args.trust_stats) filter_opt = try filter_ast.trustStats(arena, filter_opt.?);
-        }
-    };
-    const group_by_items = if (args.bound_aggregate != null) null else if (args.group_by) |gb_str|
-        try expr_parser.parseGroupByOf(arena, gb_str, meta0, args.diag, args.select_cols orelse &.{})
-    else
-        null;
-    var group_by_keys: ?[]const expr_ast.Expr = if (args.bound_aggregate) |bound| bound.keys else if (group_by_items) |items| blk: {
-        const exprs = try arena.alloc(expr_ast.Expr, items.len);
-        for (items, 0..) |item, i| exprs[i] = item.expr;
-        break :blk exprs;
-    } else null;
-    // Fragments are bound here, not through a plan cache: this is where their program is made, from the bound trees,
-    // drawn from the query's ledger when it has one.
-    var program_charged: usize = 0;
-    if (args.bound_aggregate == null) {
-        const roots: program.AggregateRoots = .{
-            .calls = agg_calls,
-            .keys = group_by_keys orelse &.{},
-            .filter = if (filter_opt) |*f| f else null,
-        };
-        program_charged = try roots.attachWith(arena, meta0, .{ .budget = args.ledger, .tree_plans = args.tuning.tree_plans });
-    }
-    errdefer if (args.ledger) |l| l.release(program_charged);
-    const bound_layout = if (args.bound_aggregate) |bound| bound.layout else null;
-    if (bound_layout == null) try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
-    var key_names = try KeyNames.init(arena, meta0, group_by_items orelse &.{});
-    key_names.sql = sqlBound(args.select_cols);
-    if (args.bound_aggregate == null) try nameUnaliasedAggs(arena, agg_calls, &key_names);
-    const agg_sources: []const ?schema.SchemaElement = if (bound_layout) |lay| lay.agg_sources else blk: {
+    const bound = args.bound_aggregate;
+    const agg_calls = try arena.dupe(expr_agg.AggCall, bound.calls);
+    if (agg_calls.len == 0 and bound.keys == null) return error.EmptyAggregate;
+    const filter_opt = bound.filter;
+    var group_by_keys = bound.keys;
+    var group_outputs = bound.outputs;
+    const agg_sources: []const ?schema.SchemaElement = if (bound.layout) |lay| lay.agg_sources else blk: {
         const srcs = try arena.alloc(?schema.SchemaElement, agg_calls.len);
         for (agg_calls, srcs) |call, *src| src.* = passThroughSource(call, meta0);
         break :blk srcs;
     };
-    var group_outputs: ?[]const BoundOutputColumn = if (args.bound_aggregate) |bound| bound.outputs else if (group_by_items != null)
-        try bindGroupOutputs(arena, &key_names, agg_calls, meta0, args)
-    else blk: {
-        try checkAggAliases(agg_calls, args.diag);
-        break :blk null;
-    };
-    if (bound_layout == null) if (args.result_order.having) |h| try checkHavingLanes(arena, h.*, group_outputs, agg_calls, group_by_keys);
     const error_group_keys = group_by_keys;
     const error_outputs = group_outputs;
     if (args.dependent_keys and !args.unordered) if (group_by_keys) |keys| {
@@ -810,7 +756,7 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         .error_keys = error_group_keys,
         .error_outputs = error_outputs,
         .sources = agg_sources,
-        .program_charged = program_charged,
+        .program_charged = 0,
     };
 }
 
@@ -2861,8 +2807,8 @@ fn prepareAggregateWithMetas(
         .distinct_pairs = pairs_used,
         .dense_aggregate = dense_merged and dense_verified,
         .reasons = scan_plan.reasons,
-        .visible_cols = if (args.bound_aggregate) |b|
-            (if (b.layout) |l| l.visible_count else if (args.result_order.hidden.len > 0) scanColumns(args.select_cols.?) else null)
+        .visible_cols = if (args.bound_aggregate.layout) |l|
+            l.visible_count
         else if (args.result_order.hidden.len > 0)
             scanColumns(args.select_cols.?)
         else
@@ -3010,7 +2956,6 @@ fn countRankedAttempt(
     first.count_ranked_distinct = .off;
     first.bound_aggregate = &ordinary_bound;
     first.select_cols = null;
-    first.column_order = null;
     first.sketch_topk = null;
     first.partagg = false;
     first.partition_cost = false;
@@ -3373,6 +3318,7 @@ fn referenceDispatch(in: PlanInputs) AggregateDispatch {
 }
 
 test "bound plans preserve scalar absence and grouped output without query text" {
+    const meaning = @import("../meaning.zig");
     const a = std.testing.allocator;
     const bytes = try metadata.readFileSlice("ci/fixtures/parquet/full_match.parquet", a);
     defer a.free(bytes);
@@ -3380,11 +3326,11 @@ test "bound plans preserve scalar absence and grouped output without query text"
     defer arena.deinit();
     const ar = arena.allocator();
     const meta = try metadata.open(ar, bytes);
-    const calls = try expr_parser.parseAggList(ar, "count(*) AS n", &meta, null);
-    var bound: BoundAggregate = .{ .calls = calls, .filter = null };
+    const str = meaning.SingleTableResolver.init(&meta);
+    const scalar_parsed = try meaning.ParsedQuery.parseFlags(ar, .{ .aggregate = "count(*) AS n" });
+    var bound = try meaning.bindAggregate(ar, &scalar_parsed, str.resolver(), .{});
     const args: MultiAggArgs = .{
         .inputs = &.{.{ .name = "bound", .bytes = bytes }},
-        .aggregate = "this must never be parsed",
         .bound_aggregate = &bound,
         .parallelism = 1,
     };
@@ -3392,12 +3338,8 @@ test "bound plans preserve scalar absence and grouped output without query text"
     defer scalar.deinit(a);
     try std.testing.expectEqual(meta.num_rows, scalar.output.aggs[0].value.i);
     try std.testing.expectEqual(@as(?[]const []const AggValue, null), scalar.output.group_rows);
-    const items = try expr_parser.parseGroupByOf(ar, "b", &meta, null, &.{});
-    bound.keys = &.{items[0].expr};
-    bound.outputs = &.{
-        .{ .source = .{ .key = 0 }, .name = "b" },
-        .{ .source = .{ .agg = 0 }, .name = "n" },
-    };
+    const grouped_parsed = try meaning.ParsedQuery.parseFlags(ar, .{ .aggregate = "count(*) AS n", .group_by = "b" });
+    bound = try meaning.bindAggregate(ar, &grouped_parsed, str.resolver(), .{});
     var grouped = try runMultiAggregate(a, ar, args);
     defer grouped.deinit(a);
     try std.testing.expect(grouped.output.group_rows != null);

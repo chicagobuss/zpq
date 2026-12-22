@@ -416,7 +416,7 @@ test "csv query: inputs are told apart by content, then by name, and a CSV is wr
     try testing.expectEqual(csv_write.InputFormat.parquet, try csv_write.inputFormat("s3://b/k.csv", .auto));
 
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
-    try testing.expectError(error.NotParquet, runQuery(ctx, .{ .inputs = &.{bin}, .aggregate = "count(*)" }));
+    try testing.expectError(error.NotParquet, @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{bin}, .aggregate = "count(*)" }));
     // A refusal names its place: line, byte and the column by its header name.
     var diag: Diag = .{};
     try testing.expectError(error.CsvMalformed, runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .diag = &diag }));
@@ -434,11 +434,11 @@ test "csv query: inputs are told apart by content, then by name, and a CSV is wr
     try testing.expectEqual(@as(i64, 1), (try runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .filter = "a > 1" })).write.rows_matched);
     // An aggregate folds during the parse (`csv_agg`); one that orders or cuts its answer is refused by name.
     {
-        var answer = try runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(*)" });
+        var answer = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(*)" });
         defer answer.deinit(testing.allocator);
         try testing.expectEqual(@as(i128, 2), answer.aggregate.output.aggs[0].value.i);
     }
-    try testing.expectError(error.CsvQueryNotSupported, runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(*)", .group_by = "a", .result_order = .{ .limit = 1 } }));
+    try testing.expectError(error.CsvQueryNotSupported, @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(*)", .group_by = "a", .result_order = .{ .limit = 1 } }));
     // The Parquet it wrote, renamed .csv, is still Parquet: content first.
     try std.Io.Dir.cwd().copyFile(out, std.Io.Dir.cwd(), disguised, testing.io, .{});
     try testing.expectEqual(csv_write.InputFormat.parquet, try csv_write.inputFormat(disguised, .auto));
@@ -846,7 +846,9 @@ test "csv aggregate: a group count past --max-memory is refused by name, and ans
     for (0..n) |i| try text.print(a, "key-{d:0>12},{d}\n", .{ i, i });
     try writeFile(csv, text.items);
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
-    const args: engine_types.QueryArgs = .{ .inputs = &.{csv}, .aggregate = "count(*) AS c, sum(v) AS s", .group_by = "k" };
+    var args_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer args_arena.deinit();
+    const args = try @import("test_query.zig").queryArgs(args_arena.allocator(), .{ .inputs = &.{csv}, .aggregate = "count(*) AS c, sum(v) AS s", .group_by = "k" });
     {
         var r = try runQuery(ctx, args);
         defer r.deinit(testing.allocator);
@@ -868,7 +870,8 @@ test "csv aggregate: --explain plans the fold, the fields each chunk parses and 
     try writeFile(csv, "a,b,c\n1,x,1.5\n2,y,2.5\n");
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
     const csv_agg = @import("csv_agg.zig");
-    const e = try csv_agg.explain(ctx, a, .{ .inputs = &.{csv}, .aggregate = "sum(c) AS s", .group_by = "b", .filter = "a > 0" }, csv);
+    const tq = @import("test_query.zig");
+    const e = try csv_agg.explain(ctx, a, try tq.queryArgs(a, .{ .inputs = &.{csv}, .aggregate = "sum(c) AS s", .group_by = "b", .filter = "a > 0" }), csv);
     try testing.expect(e.grouped and e.filter and !e.having and !e.settled);
     try testing.expectEqual(@as(usize, 1), e.calls);
     try testing.expectEqual(@as(usize, 1), e.chunks);
@@ -877,10 +880,10 @@ test "csv aggregate: --explain plans the fold, the fields each chunk parses and 
     try e.writeJson(&out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "\"strategy\":\"csv_fold\"") != null);
     // `c` is not read when no call reads it.
-    const e2 = try csv_agg.explain(ctx, a, .{ .inputs = &.{csv}, .aggregate = "count(*) AS n", .group_by = "b" }, csv);
+    const e2 = try csv_agg.explain(ctx, a, try tq.queryArgs(a, .{ .inputs = &.{csv}, .aggregate = "count(*) AS n", .group_by = "b" }), csv);
     try testing.expectEqual(@as(usize, 1), e2.fields.len);
     try testing.expectEqualStrings("b", e2.fields[0]);
-    try testing.expectError(error.CsvQueryNotSupported, csv_agg.explain(ctx, a, .{ .inputs = &.{csv}, .aggregate = "count(*) AS n", .group_by = "b", .result_order = .{ .limit = 1 } }, csv));
+    try testing.expectError(error.CsvQueryNotSupported, csv_agg.explain(ctx, a, try tq.queryArgs(a, .{ .inputs = &.{csv}, .aggregate = "count(*) AS n", .group_by = "b", .result_order = .{ .limit = 1 } }), csv));
 }
 
 test "csv aggregate: a scalar count(DISTINCT) and string min/max winners draw from the ledger (review P1-1, P1-2)" {
@@ -906,10 +909,11 @@ test "csv aggregate: a scalar count(DISTINCT) and string min/max winners draw fr
     for (0..4000) |i| try text.print(a, "{d},{s}{d}\n", .{ i, long, i });
     try writeFile(winners, text.items);
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
+    const tq = @import("test_query.zig");
     const cases = [_]engine_types.QueryArgs{
-        .{ .inputs = &.{distinct}, .aggregate = "count(DISTINCT s) AS d" },
-        .{ .inputs = &.{winners}, .aggregate = "min(s) AS lo", .group_by = "k" },
-        .{ .inputs = &.{winners}, .aggregate = "max(s) AS hi" },
+        try tq.queryArgs(a, .{ .inputs = &.{distinct}, .aggregate = "count(DISTINCT s) AS d" }),
+        try tq.queryArgs(a, .{ .inputs = &.{winners}, .aggregate = "min(s) AS lo", .group_by = "k" }),
+        try tq.queryArgs(a, .{ .inputs = &.{winners}, .aggregate = "max(s) AS hi" }),
     };
     for (cases) |args| {
         var r = try runQuery(ctx, args);
@@ -918,7 +922,7 @@ test "csv aggregate: a scalar count(DISTINCT) and string min/max winners draw fr
         tight.max_memory = 4 << 20;
         tight.parallelism = 1;
         // The scalar max holds one winner at a time: it fits.
-        if (args.group_by == null and args.inputs[0].ptr == winners.ptr) {
+        if (args.kind() != .grouped and args.inputs[0].ptr == winners.ptr) {
             var ok = try runQuery(ctx, tight);
             ok.deinit(testing.allocator);
             continue;
@@ -939,9 +943,9 @@ test "csv aggregate: avg of a DECIMAL past 18 digits keeps the digits the data's
     try writeFile(csv, "d\n10000000000000000.00\n10000000000000000.00\n10000000000000000.01\n");
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
     _ = try runQuery(ctx, .{ .inputs = &.{csv}, .output = pq });
-    var over_csv = try runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "avg(d) AS m" });
+    var over_csv = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "avg(d) AS m" });
     defer over_csv.deinit(testing.allocator);
-    var over_pq = try runQuery(ctx, .{ .inputs = &.{pq}, .aggregate = "avg(d) AS m" });
+    var over_pq = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{pq}, .aggregate = "avg(d) AS m" });
     defer over_pq.deinit(testing.allocator);
     const got = over_csv.aggregate.output.aggs[0].value;
     try testing.expectEqualDeep(over_pq.aggregate.output.aggs[0].value, got);
@@ -1012,7 +1016,7 @@ test "csv framing: unread fields are skipped off the structural bits, and every 
         "k,4,plain,last");
     // Chunks small enough to cut inside quotes, at CRLF, and inside the skipped runs.
     for ([_]usize{ 1, 3, 7, 13, 64, 1 << 20 }) |chunk| {
-        var r = try runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "sum(b) AS s, count(*) AS n", .csv = .{ .chunk_bytes = chunk } });
+        var r = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "sum(b) AS s, count(*) AS n", .csv = .{ .chunk_bytes = chunk } });
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(i128, 10), r.aggregate.output.aggs[0].value.i);
         try testing.expectEqual(@as(i128, 4), r.aggregate.output.aggs[1].value.i);
@@ -1028,8 +1032,8 @@ test "csv framing: unread fields are skipped off the structural bits, and every 
         try writeFile(csv, text);
         var skipped: Diag = .{};
         var read: Diag = .{};
-        const e1 = runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "sum(b) AS s", .diag = &skipped });
-        const e2 = runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(a) AS a, count(b) AS b, count(c) AS c, count(d) AS d", .diag = &read });
+        const e1 = @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "sum(b) AS s", .diag = &skipped });
+        const e2 = @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{csv}, .aggregate = "count(a) AS a, count(b) AS b, count(c) AS c, count(d) AS d", .diag = &read });
         const want = if (std.mem.indexOfScalar(u8, text, '"') != null) error.CsvMalformed else error.CsvFieldCount;
         try testing.expectError(want, e1);
         try testing.expectError(want, e2);
@@ -1163,17 +1167,17 @@ test "csv aggregate: sample-to-file and late-value widening retries rebind clean
         try testing.expectEqual(@as(i128, 2005), val.dec.v);
         try testing.expectEqual(@as(u8, 1), val.dec.spec.scale);
     }
-    // Raw flags door (no plan_source).
+    // Flags door via meaning_plan.source (raw flags removed from QueryArgs).
     {
         var report: csv_write.Report = .{};
-        var r = try csv_agg.query(ctx, .{
+        var r = try csv_agg.query(ctx, try @import("test_query.zig").queryArgs(a, .{
             .inputs = &.{widen_csv},
             .group_by = "k",
             .aggregate = "sum(v) AS s",
             .csv = opts,
             .csv_report = &report,
             .csv_report_alloc = a,
-        }, widen_csv);
+        }), widen_csv);
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 1), report.restarts);
         const val = r.output.group_rows.?[0][1];
@@ -1206,12 +1210,12 @@ test "csv aggregate: sample-to-file and late-value widening retries rebind clean
         try testing.expectEqual(@as(i128, 1), r.output.aggs[0].value.i);
     }
     {
-        var r = try csv_agg.query(ctx, .{
+        var r = try csv_agg.query(ctx, try @import("test_query.zig").queryArgs(a, .{
             .inputs = &.{settle_csv},
             .aggregate = "count(*) AS n",
             .filter = "v = 'text'",
             .csv = opts,
-        }, settle_csv);
+        }), settle_csv);
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(i128, 1), r.output.aggs[0].value.i);
     }
@@ -1228,9 +1232,11 @@ test "csv aggregate: atDataPrecision rebinds DECIMAL precision shift cleanly via
     try writeFile(csv, "d\n12.34\n56.78\n");
     const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
     _ = try runQuery(ctx, .{ .inputs = &.{csv}, .output = pq });
-    var over_csv = try csv_agg.query(ctx, .{ .inputs = &.{csv}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" }, csv);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var over_csv = try csv_agg.query(ctx, try @import("test_query.zig").queryArgs(arena.allocator(), .{ .inputs = &.{csv}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" }), csv);
     defer over_csv.deinit(testing.allocator);
-    var over_pq = try runQuery(ctx, .{ .inputs = &.{pq}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" });
+    var over_pq = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{pq}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" });
     defer over_pq.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 3), over_csv.output.aggs.len);
     for (over_csv.output.aggs, over_pq.aggregate.output.aggs) |got, want| {

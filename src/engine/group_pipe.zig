@@ -264,16 +264,12 @@ const Reader = struct {
             .inputs = &.{},
             .plan_source = try meaning_plan.sqlSource(a, query, pq.result_order),
             .plan_cache = &cache,
-            .aggregate = pq.aggregate_str,
-            .group_by = pq.group_by_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
         };
         const bound = (try args.boundAggregate(a, &meta)) orelse return null;
         const q = try execute.bindAggregateQuery(a, .{
             .inputs = &.{},
-            .aggregate = pq.aggregate_str orelse "",
-            .group_by = pq.group_by_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
             .dependent_keys = false,
@@ -490,8 +486,6 @@ const TestQuery = struct {
         const outer: types.QueryArgs = .{
             .inputs = &.{t.stage},
             .plan_source = try meaning_plan.sqlSource(t.a, pq.syntax.?, pq.result_order),
-            .aggregate = pq.aggregate_str,
-            .group_by = pq.group_by_str,
             .filter = pq.filter_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
@@ -509,7 +503,7 @@ const TestQuery = struct {
                 .{ t.group_by, t.aggregate, t.input, t.group_by, h_clause, t.inner_order_by },
             ), .{})).result_order;
         } else expr_ast.ResultOrder{};
-        var inner = try aggregate.runQuery(ctx, .{
+        var inner = try @import("test_query.zig").runQuery(ctx, .{
             .inputs = &.{t.input},
             .aggregate = t.aggregate,
             .group_by = t.group_by,

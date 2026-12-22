@@ -71,7 +71,6 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
     var result = try zpq.core.scan.runMultiAggregate(gpa, a, .{
         .inputs = &.{.{ .name = "input", .bytes = file }},
         .metas = (&meta)[0..1],
-        .aggregate = "",
         .bound_aggregate = &bound,
         .select_cols = if (layout.select_cols.len > 0) layout.select_cols else null,
         .result_order = layout.cut_order,

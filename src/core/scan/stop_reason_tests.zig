@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
+const expr_ast = @import("../expr/ast.zig");
 const consumer = @import("../consumer.zig");
 const metadata = @import("../parquet/metadata.zig");
 const thrift_mod = @import("../thrift.zig");
@@ -92,12 +93,15 @@ fn lateLongKey(a: std.mem.Allocator, prefix: []const u8, rows: usize) !LateKey {
     return .{ .bytes = sink.buffer.items, .meta = meta };
 }
 
-fn byteArgs(inputs: []const Input, metas: []const schema.FileMetaData) MultiAggArgs {
+fn byteArgs(a: std.mem.Allocator, inputs: []const Input, metas: []const schema.FileMetaData, agg: []const u8, gb: ?[]const u8, order: expr_ast.ResultOrder) !MultiAggArgs {
     return .{
         .inputs = inputs,
         .metas = metas,
-        .aggregate = "sum(v) AS s",
-        .group_by = "k",
+        .bound_aggregate = try @import("test_support.zig").bindFlags(a, &metas[0], .{
+            .aggregate = agg,
+            .group_by = gb,
+            .result_order = order,
+        }),
         .min_bytes_per_worker = 1,
         .max_memory = 512 << 20,
         .integer_records = false,
@@ -106,7 +110,7 @@ fn byteArgs(inputs: []const Input, metas: []const schema.FileMetaData) MultiAggA
         .byte_records_min_rows = 0,
         .plain_rules = false,
         .ndv_policy = false,
-        .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 },
+        .result_order = order,
     };
 }
 
@@ -118,22 +122,27 @@ test "a decline drops its owner without a serial retry: byte keys past the inlin
     const inputs = [_]Input{.{ .name = "late-key.parquet", .bytes = fixture.bytes }};
     for ([_]Layout{ .byte_sum_top_h, .byte_count_top_h, .byte_group_stream, .byte_distinct }) |layout|
         for ([_]usize{ 1, 4, 16 }) |jobs| {
-            var args = byteArgs(&inputs, &.{fixture.meta});
-            args.parallelism = jobs;
+            var agg: []const u8 = "sum(v) AS s";
+            var gb: ?[]const u8 = "k";
+            var order: expr_ast.ResultOrder = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 };
+            var rec = false;
             switch (layout) {
-                .byte_count_top_h => args.aggregate = "count(*) AS c",
+                .byte_count_top_h => agg = "count(*) AS c",
                 .byte_group_stream => {
-                    args.aggregate = "count(*) AS c,sum(v) AS s";
-                    args.record_answer = true;
-                    args.result_order = .{};
+                    agg = "count(*) AS c,sum(v) AS s";
+                    rec = true;
+                    order = .{};
                 },
                 .byte_distinct => {
-                    args.aggregate = "count(DISTINCT k) AS d";
-                    args.group_by = null;
-                    args.result_order = .{};
+                    agg = "count(DISTINCT k) AS d";
+                    gb = null;
+                    order = .{};
                 },
                 else => {},
             }
+            var args = try byteArgs(a, &inputs, &.{fixture.meta}, agg, gb, order);
+            args.parallelism = jobs;
+            args.record_answer = rec;
             var want = args;
             want.byte_records = false;
             want.record_answer = false;
@@ -161,10 +170,12 @@ test "a decline drops its owner without a serial retry: a faulty page under a fi
         var args: MultiAggArgs = .{
             .inputs = &.{.{ .name = "faulty.parquet", .bytes = fixture.bytes }},
             .metas = &.{fixture.meta},
-            .aggregate = "count(*) AS c",
-            .group_by = "k",
-            // A value of the last row group, so that no footer bound settles the filter there.
-            .filter = "v <> 160000",
+            .bound_aggregate = try @import("test_support.zig").bindFlags(a, &fixture.meta, .{
+                .aggregate = "count(*) AS c",
+                .group_by = "k",
+                .filter = "v <> 160000",
+                .ledger = &budget,
+            }),
             .decode_batch_rows = 64,
             .decode_limit = 1 << 20,
             .min_bytes_per_worker = 1,
@@ -215,13 +226,17 @@ const RefusingWindow = struct {
     }
 };
 
+fn defaultByteArgs(a: std.mem.Allocator, inputs: []const Input, metas: []const schema.FileMetaData) !MultiAggArgs {
+    return byteArgs(a, inputs, metas, "sum(v) AS s", "k", .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 5 });
+}
+
 test "a decline on an owner's serial retry goes to the next route, not back to the owner" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fixture = try lateLongKey(a, "key", 512);
     const mapped = [_]Input{.{ .name = "late-key.parquet", .bytes = fixture.bytes }};
-    var want = byteArgs(&mapped, &.{fixture.meta});
+    var want = try defaultByteArgs(a, &mapped, &.{fixture.meta});
     want.byte_records = false;
     var every: [groups]usize = undefined;
     for (&every, 0..) |*rg, i| rg.* = i;
@@ -231,7 +246,7 @@ test "a decline on an owner's serial retry goes to the next route, not back to t
         .together = 0,
     };
     var input: [1]Input = undefined;
-    var args = byteArgs(&mapped, &.{fixture.meta});
+    var args = try defaultByteArgs(a, &mapped, &.{fixture.meta});
     args.parallelism = 4;
     reader.arm(&args, &input);
     // Refused memory on four workers, declined on one, answered without the owner.
@@ -252,7 +267,7 @@ test "a decline beside another worker's memory refusal is the attempt's reason, 
         var meta = fixture.meta;
         meta.row_groups.items = try a.dupe(schema.RowGroup, &pair);
         meta.num_rows = 2 * 512;
-        var want = byteArgs(&mapped, &.{meta});
+        var want = try defaultByteArgs(a, &mapped, &.{meta});
         want.byte_records = false;
         // Both row groups are claimed before either worker can fail, so both reasons are met every time.
         var reader: RefusingWindow = .{
@@ -261,7 +276,7 @@ test "a decline beside another worker's memory refusal is the attempt's reason, 
             .together = 2,
         };
         var input: [1]Input = undefined;
-        var args = byteArgs(&mapped, &.{meta});
+        var args = try defaultByteArgs(a, &mapped, &.{meta});
         args.parallelism = 2;
         reader.arm(&args, &input);
         try expectDecline(a, args, want, .byte_sum_top_h, error.KeyTooWide, 2);
@@ -289,7 +304,7 @@ test "a failed read or a host out of memory ends the query, whatever decline ano
                 .together = 2,
             };
             var input: [1]Input = undefined;
-            var args = byteArgs(&mapped, &.{meta});
+            var args = try defaultByteArgs(a, &mapped, &.{meta});
             args.parallelism = 2;
             reader.arm(&args, &input);
             try testing.expectEqual(.byte_sum_top_h, (try explainAggregate(testing.allocator, a, args)).record_path.?.layout);
@@ -318,8 +333,10 @@ test "the direct fold leaves a fault in the data to the established scan, and ne
             var args: MultiAggArgs = .{
                 .inputs = &mapped,
                 .metas = &.{fixture.meta},
-                .aggregate = "count(*) AS c",
-                .group_by = "v",
+                .bound_aggregate = try @import("test_support.zig").bindFlags(a, &fixture.meta, .{
+                    .aggregate = "count(*) AS c",
+                    .group_by = "v",
+                }),
                 .min_bytes_per_worker = 1,
                 .max_memory = 512 << 20,
                 .direct_hash_fold = .force,
@@ -390,9 +407,10 @@ test "every structural decline is a stop reason, and no route after one is the o
     try testing.expectEqual(StopReason.memory, StopReason.of(error.ExceededMemoryBudget).?);
     try testing.expectEqual(null, StopReason.of(error.OutOfMemory));
     var nothing: u8 = 0;
+    const empty_bound: scan_types.BoundAggregate = .{ .calls = &.{}, .filter = null };
     const args: MultiAggArgs = .{
         .inputs = &.{},
-        .aggregate = "count(*)",
+        .bound_aggregate = &empty_bound,
         .parallelism = 8,
         .sketch_topk = .{},
         .group_sink = .{

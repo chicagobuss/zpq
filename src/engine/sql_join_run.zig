@@ -662,8 +662,6 @@ const TestRun = struct {
         var res = try @import("aggregate.zig").runQuery(.{ .gpa = testing.allocator, .io = testing.io, .env = .empty }, .{
             .inputs = b.inputs,
             .plan_source = b.plan_source,
-            .aggregate = b.pq.aggregate_str,
-            .group_by = b.pq.group_by_str,
             .select_cols = b.pq.select_cols,
             .result_order = b.pq.result_order,
             .parallelism = t.threads,

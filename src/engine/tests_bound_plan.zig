@@ -41,9 +41,7 @@ const Frontend = struct {
             for (items, keys) |item, *key| key.* = item.expr;
             var names = try scan.scan_binding.KeyNames.init(a, meta, items);
             try scan.scan_binding.nameUnaliasedAggs(a, calls, &names);
-            const outputs = try scan.scan_binding.bindGroupOutputs(a, &names, calls, meta, .{
-                .inputs = &.{},
-                .aggregate = "",
+            const outputs = try scan.scan_binding.bindGroupOutputsWith(a, &names, calls, meta, .{
                 .diag = diag,
             });
             return .{ .aggregate = .{ .calls = calls, .keys = keys, .outputs = outputs, .filter = f } };
@@ -65,7 +63,6 @@ test "bound frontend: each execution and EXPLAIN gets one invocation-local bindi
     const args: types.QueryArgs = .{
         .inputs = &.{fixture},
         .plan_source = frontend.source(),
-        .aggregate = "invalid aggregate",
         .filter = "invalid filter",
         .parallelism = 1,
     };
@@ -123,18 +120,14 @@ test "bound frontend: S3 range planning and read cuts share one checked binding"
     const args = (types.QueryArgs{
         .inputs = &.{fixture},
         .plan_source = frontend.source(),
-        .aggregate = "invalid aggregate",
-        .group_by = "invalid keys",
         .filter = "invalid filter",
     }).withPlanCache(&cache);
     _ = try fetch.planRanges(ar, args, &.{meta});
     const bound = (try args.boundAggregate(ar, &meta)).?;
     try std.testing.expectEqual(@as(usize, 1), count);
-    try std.testing.expectEqual(scan.CutShape.count, scan.cutShape(ar, &meta, .{
-        .inputs = &.{},
-        .aggregate = "invalid aggregate",
-        .bound_aggregate = bound,
-        .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 2 },
+    try std.testing.expectEqual(scan.CutShape.count, scan.cutShape(bound, .{
+        .keys = &.{.{ .column = 1, .descending = true }},
+        .limit = 2,
     }));
     var changed = meta;
     changed.schema.items = try ar.dupe(schema.SchemaElement, meta.schema.items);
@@ -146,7 +139,6 @@ test "bound frontend: S3 range planning and read cuts share one checked binding"
     try std.testing.expectError(error.SchemaMismatch, scan.explainAggregate(a, ar, .{
         .inputs = &.{ .{ .bytes = bytes, .name = fixture }, .{ .bytes = bytes, .name = fixture } },
         .metas = &.{ meta, changed },
-        .aggregate = "invalid aggregate",
         .bound_aggregate = bound,
         .parallelism = 1,
     }));
@@ -263,10 +255,12 @@ test "syntax: SQL hands the engine owned nodes and separate aliases and output s
         var got_bytes: [4096]u8 = undefined;
         var want = std.Io.Writer.fixed(&want_bytes);
         var got = std.Io.Writer.fixed(&got_bytes);
+        var sql_arena = std.heap.ArenaAllocator.init(a);
+        defer sql_arena.deinit();
+        const plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order);
         const args: types.QueryArgs = .{
             .inputs = &.{fixture},
-            .aggregate = original.aggregate_str,
-            .group_by = original.group_by_str,
+            .plan_source = plan_source,
             .filter = original.filter_str,
             .select = original.select_str,
             .select_cols = original.select_cols,
@@ -274,11 +268,6 @@ test "syntax: SQL hands the engine owned nodes and separate aliases and output s
             .parallelism = 1,
         };
         var bound = args;
-        var sql_arena = std.heap.ArenaAllocator.init(a);
-        defer sql_arena.deinit();
-        bound.plan_source = try @import("meaning_plan.zig").sqlSource(sql_arena.allocator(), parsed.syntax.?, parsed.result_order);
-        bound.aggregate = if (original.is_aggregate) "poisoned aggregate" else null;
-        bound.group_by = if (original.group_by_str != null) "poisoned keys" else null;
         bound.filter = "poisoned predicate";
         bound.select = if (original.is_aggregate) null else "poisoned projection";
         if (original.is_aggregate) {
@@ -314,7 +303,7 @@ test "fanout preparation: read_bytes is the columns the query reads, less the ro
         .{ .aggregate = "count(*) AS c", .filter = null, .want = 0 },
         .{ .aggregate = "sum(n) AS s", .filter = "ts < -1000000", .want = 0 },
     }) |c| {
-        const prepared = try @import("fanout_plan.zig").prepare(ctx, .{ .inputs = &.{ fixture, fixture }, .parallelism = 1, .aggregate = c.aggregate, .filter = c.filter }, 1 << 20, 2);
+        const prepared = try @import("fanout_plan.zig").prepare(ctx, .{ .inputs = &.{ fixture, fixture }, .parallelism = 1 }, .{ .aggregate = c.aggregate, .filter = c.filter }, 1 << 20, 2);
         defer a.free(prepared);
         const value = try std.json.parseFromSliceLeaky(std.json.Value, ar, prepared, .{});
         const read = value.object.get("read_bytes").?.array.items;
@@ -329,6 +318,7 @@ test "syntax: native fanout preparation and structured workers share exact aggre
     const prepared = try @import("fanout_plan.zig").prepare(ctx, .{
         .inputs = &.{fixture},
         .parallelism = 1,
+    }, .{
         .aggregate = "sum(n) AS \"a b\", avg(x) AS a, count(*) AS c",
         .group_by = "b AS k",
         .filter = "s != 'O''Reilly'",
@@ -406,7 +396,7 @@ test "syntax: SQL flat predicate chains retain their length without consuming gr
     const parsed = try sql.parseSqlPlan(a, text.written());
     defer parsed.deinit(a);
     const ctx: types.Context = .{ .gpa = a, .io = std.testing.io, .env = .empty };
-    var expected = try aggregate.runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = "count(*) AS n", .filter = "b >= 0", .parallelism = 1 });
+    var expected = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = "count(*) AS n", .filter = "b >= 0", .parallelism = 1 });
     defer expected.deinit(a);
     var sql_arena = std.heap.ArenaAllocator.init(a);
     defer sql_arena.deinit();
@@ -629,8 +619,7 @@ test "regression: SQL syntax hands a filtered integer COUNT top-H the plan its t
     // Both as the CLI hands them on: the fragments alone, and the owned syntax beside what `parseSqlPlan` returns.
     const fragments: types.QueryArgs = .{
         .inputs = &.{path},
-        .aggregate = original.aggregate_str,
-        .group_by = original.group_by_str,
+        .plan_source = try @import("meaning_plan.zig").sqlSource(fa, parsed.syntax.?, parsed.result_order),
         .filter = original.filter_str,
         .select_cols = original.select_cols,
         .result_order = original.result_order,
@@ -638,9 +627,6 @@ test "regression: SQL syntax hands a filtered integer COUNT top-H the plan its t
         .max_memory = 4 << 30,
     };
     var owned = fragments;
-    owned.plan_source = try @import("meaning_plan.zig").sqlSource(fa, parsed.syntax.?, parsed.result_order);
-    owned.aggregate = parsed.aggregate_str;
-    owned.group_by = parsed.group_by_str;
     owned.filter = parsed.filter_str;
     owned.select_cols = parsed.select_cols;
     owned.result_order = parsed.result_order;
@@ -670,32 +656,35 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
     var rows: std.Io.Writer.Allocating = .init(fa);
     const top: @import("../core/expr/ast.zig").ResultOrder = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 };
     for ([_][]const u8{ "count(*) AS c, sum(f) AS s", "count(*) AS c" }) |calls| {
-        const fragments: types.QueryArgs = .{
+        const tq = @import("test_query.zig");
+        const base: types.QueryArgs = .{
             .inputs = &.{path},
-            .aggregate = calls,
-            .group_by = "k",
             .filter = "f < 10",
             .parallelism = 4,
             .max_memory = 4 << 30,
             .text_output = .{ .format = .jsonl, .sink = &rows.writer },
         };
-        const prepared = try fanout.prepare(ctx, fragments, 1 << 20, 1);
+        const prepared = try fanout.prepare(ctx, base, .{ .aggregate = calls, .group_by = "k", .filter = "f < 10" }, 1 << 20, 1);
         defer a.free(prepared);
         const value = try std.json.parseFromSliceLeaky(std.json.Value, fa, prepared, .{});
         const query = try fanout.decode(fa, value.object.get("plan").?, 1);
-        var worker: types.QueryArgs = .{
+        var worker = base;
+        var cut_order: @import("../core/expr/ast.zig").ResultOrder = .{};
+        if (std.mem.eql(u8, calls, "count(*) AS c")) {
+            // An embedding caller may cut the decoded plan itself; the COUNT top-H keeps the fragments' owner.
+            cut_order = top;
+            worker.result_order = top;
+        }
+        const cut = try tq.queryArgs(fa, .{
             .inputs = &.{path},
-            .plan_source = undefined,
+            .aggregate = calls,
+            .group_by = "k",
+            .filter = "f < 10",
+            .result_order = cut_order,
             .parallelism = 4,
             .max_memory = 4 << 30,
             .text_output = .{ .format = .jsonl, .sink = &rows.writer },
-        };
-        var cut = fragments;
-        if (std.mem.eql(u8, calls, "count(*) AS c")) {
-            // An embedding caller may cut the decoded plan itself; the COUNT top-H keeps the fragments' owner.
-            cut.result_order = top;
-            worker.result_order = top;
-        }
+        });
         worker.plan_source = try @import("meaning_plan.zig").decodedPlanSource(fa, &query, worker.result_order);
         const want = (try aggregate.explainAggregate(ctx, fa, cut)).aggregate;
         const got = (try aggregate.explainAggregate(ctx, fa, worker)).aggregate;

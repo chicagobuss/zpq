@@ -233,11 +233,8 @@ pub const MultiAggArgs = struct {
     /// Optional metadata parsed by the I/O layer. When null, metadata is
     /// parsed from each Input.bytes as before.
     metas: ?[]const schema.FileMetaData = null,
-    filter: ?[]const u8 = null,
-    aggregate: []const u8,
-    group_by: ?[]const u8 = null,
-    /// Internal child execution reuses already bound expressions instead of round-tripping SQL text.
-    bound_aggregate: ?*const BoundAggregate = null,
+    /// Pre-bound query produced by `core/meaning.zig` (filter, calls, keys, outputs, and layout).
+    bound_aggregate: *const BoundAggregate,
     max_memory: usize = 512 * 1024 * 1024,
     /// The query's ledger (`memory.zig`): its limit is `max_memory`, and the scan's tables, decode memory, merge and
     /// answer draw from it, beside whatever else the query holds. Null: a budget of `max_memory` the scan's tables
@@ -264,10 +261,6 @@ pub const MultiAggArgs = struct {
     post_order: ?expr_ast.ResultOrder = null,
     /// Reserve the final post-expression width in row slabs, so ResultProgram can widen each row in place.
     result_width: usize = 0,
-    /// Comma-separated output column names. Only used with GROUP BY when
-    /// `select_cols` is unset (e.g. CLI `--column-order`). Reorders the
-    /// default key-then-aggregate layout.
-    column_order: ?[]const u8 = null,
     /// 0 = use cpu_count. 1 = serial. Row-group granularity: work is the
     /// flat list of all row groups across all inputs, distributed across
     /// `min(this, total_row_groups)` workers — so one big file uses all cores.
@@ -394,17 +387,14 @@ pub const MultiAggArgs = struct {
     spill_groups: usize = 1 << 18,
     spill_rows: u64 = 4,
 
-    // A bound plan owns its clauses; its text fragments may be absent (a structured fanout plan) or mere markers.
     /// Whether the query has a WHERE, which owners and cost rules weigh.
     pub fn filtered(self: *const MultiAggArgs) bool {
-        if (self.bound_aggregate) |bound| return bound.filter != null;
-        return self.filter != null;
+        return self.bound_aggregate.filter != null;
     }
 
     /// Whether the query has a GROUP BY: a scalar-only owner must never answer a grouped plan.
     pub fn grouped(self: *const MultiAggArgs) bool {
-        if (self.bound_aggregate) |bound| return bound.keys != null;
-        return self.group_by != null;
+        return self.bound_aggregate.keys != null;
     }
 };
 

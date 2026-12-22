@@ -170,11 +170,11 @@ test "a sink is given every group once at any -j, and one that stops at any step
     const bytes = try table(a, -1, @splat(0));
     const inputs = [_]scan_types.Input{.{ .name = "t.parquet", .bytes = bytes }};
     var ledger: core_memory.SharedBudget = .{ .limit = 1 << 30 };
+    const meta = try metadata.open(a, bytes);
     var args: scan_types.MultiAggArgs = .{
         .inputs = &inputs,
-        .metas = &.{try metadata.open(a, bytes)},
-        .aggregate = "sum(v) AS s",
-        .group_by = "k",
+        .metas = &.{meta},
+        .bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{ .aggregate = "sum(v) AS s", .group_by = "k", .ledger = &ledger }),
         .ledger = &ledger,
         .direct_hash_fold = .force,
     };
@@ -240,8 +240,7 @@ test "a sum that outgrows its lane after some groups were handed over hands ever
         var args: scan_types.MultiAggArgs = .{
             .inputs = &inputs,
             .metas = &.{honest},
-            .aggregate = "sum(v) AS s",
-            .group_by = "k",
+            .bound_aggregate = try @import("test_support.zig").bindFlags(a, &honest, .{ .aggregate = "sum(v) AS s", .group_by = "k" }),
             .direct_hash_fold = .off,
         };
         const want = try runMultiAggregate(testing.allocator, a, args);
@@ -332,12 +331,15 @@ test "auto gives a sink the groups of a coded key where a run by codes would sti
         _ = try file.finish(&empty);
         const bytes = sink.buffer.items;
         const inputs = [_]scan_types.Input{.{ .name = "t.parquet", .bytes = bytes }};
+        const meta = try metadata.open(a, bytes);
         var args: scan_types.MultiAggArgs = .{
             .inputs = &inputs,
-            .metas = &.{try metadata.open(a, bytes)},
-            .aggregate = c.aggregate,
-            .group_by = c.group_by,
-            .filter = c.filter,
+            .metas = &.{meta},
+            .bound_aggregate = try @import("test_support.zig").bindFlags(a, &meta, .{
+                .aggregate = c.aggregate,
+                .group_by = c.group_by,
+                .filter = c.filter,
+            }),
             .max_memory = c.limit,
         };
         for ([_]usize{ 1, 4 }) |jobs| {

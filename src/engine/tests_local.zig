@@ -464,7 +464,7 @@ test "a recompressing copy writes the same bytes at every parallelism and reads 
     const out = try std.fmt.bufPrint(&path_buf, "{s}/out.parquet", .{tmp.path});
     const agg = "count(*) AS n, sum(x) AS sx, max(s) AS ms, sum(ts) AS st";
 
-    var want = try runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = agg });
+    var want = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = agg });
     defer want.aggregate.deinit(gpa);
 
     // The fixture is SNAPPY: every chunk changes codec, with and without a projection.
@@ -490,7 +490,7 @@ test "a recompressing copy writes the same bytes at every parallelism and reads 
                 try std.testing.expectEqualSlices(u8, b, bytes);
             } else first = bytes;
         }
-        var got = try runQuery(ctx, .{ .inputs = &.{out}, .aggregate = agg });
+        var got = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{out}, .aggregate = agg });
         defer got.aggregate.deinit(gpa);
         for (want.aggregate.output.aggs, got.aggregate.output.aggs) |w, g| switch (w.value) {
             .s => |ws| try std.testing.expectEqualStrings(ws, g.value.s),
@@ -552,9 +552,9 @@ test "a recompressing copy drops page-index offsets that are not its chunk's, in
     var r = try runQuery(ctx, .{ .inputs = &.{in}, .output = out, .codec = .ZSTD });
     r.deinit(gpa);
     const agg = "count(*) AS n";
-    var want = try runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = agg });
+    var want = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{fixture}, .aggregate = agg });
     defer want.aggregate.deinit(gpa);
-    var got = try runQuery(ctx, .{ .inputs = &.{out}, .aggregate = agg });
+    var got = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{out}, .aggregate = agg });
     defer got.aggregate.deinit(gpa);
     try std.testing.expectEqualDeep(want.aggregate.output.aggs[0].value, got.aggregate.output.aggs[0].value);
 }
@@ -595,13 +595,15 @@ test "an overflow or a zero divisor fails a query only on a row whose value it c
         .{ .aggregate = "count(*) AS n", .group_by = "p * 2 AS k", .err = error.IntegerOverflowMul },
         .{ .aggregate = "count(*) AS n", .group_by = "10 // d AS k", .filter = "id >= 0", .err = error.DivisionByZero },
     };
+    var args_arena = std.heap.ArenaAllocator.init(gpa);
+    defer args_arena.deinit();
     for (cases) |c| {
-        const args: QueryArgs = .{
+        const args = try @import("test_query.zig").queryArgs(args_arena.allocator(), .{
             .inputs = &.{fixture},
             .aggregate = c.aggregate,
             .filter = c.filter,
             .group_by = c.group_by,
-        };
+        });
         if (c.err) |want_err| {
             try std.testing.expectError(want_err, runQuery(ctx, args));
             continue;
@@ -689,7 +691,7 @@ test "an S3 query with no region says so rather than blaming the credentials" {
         defer gpa.free(block);
         @memcpy(block, c.env);
         const env: std.process.Environ = .{ .block = .{ .slice = block } };
-        try std.testing.expectError(c.want, runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
+        try std.testing.expectError(c.want, @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
             .inputs = &.{"s3://bucket/key.parquet"},
             .aggregate = "count(*) AS n",
         }));
@@ -788,7 +790,7 @@ test "a profiled aggregate records every phase, nests per thread, and reconciles
     }) |c| {
         const p = try profile.Profiler.create(gpa, .{ .sample_interval_ns = 0 }, .{ .query = "test" });
         defer p.destroy();
-        var r = try runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+        var r = try @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{fixture},
             .filter = c.filter,
             .aggregate = c.aggregate,
@@ -878,7 +880,7 @@ test "profiling stays well-formed and complete under -j N, run after run" {
     for (0..50) |i| {
         const p = try profile.Profiler.create(gpa, .{ .sample_interval_ns = if (i % 2 == 0) 100_000 else 0 }, .{});
         defer p.destroy();
-        var r = try runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+        var r = try @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{ fixture, fixture, fixture },
             .filter = "x > 0",
             .aggregate = "count(*) AS n, sum(x) AS sx, min(s) AS ms",
@@ -964,7 +966,7 @@ test "a write builds the Bloom filters asked for, in re-encoded and copied row g
         .diag = &diag,
     }));
     try std.testing.expectEqualStrings("cat", diag.column.get());
-    try std.testing.expectError(error.BloomFilterNeedsRows, runQuery(ctx, .{
+    try std.testing.expectError(error.BloomFilterNeedsRows, @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{fixture},
         .aggregate = "count(*) AS n",
         .bloom_filters = &.{.{ .column = "id" }},
@@ -994,13 +996,13 @@ test "regression: an input with no row groups first keeps the re-encode guards o
         .filter = "id > 2",
     });
     defer w.deinit(gpa);
-    var want = try runQuery(ctx, .{
+    var want = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{dir ++ "float16_rows.parquet"},
         .aggregate = "sum(h) AS s",
         .filter = "id > 2",
     });
     defer want.deinit(gpa);
-    var got = try runQuery(ctx, .{ .inputs = &.{out}, .aggregate = "sum(h) AS s" });
+    var got = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{out}, .aggregate = "sum(h) AS s" });
     defer got.deinit(gpa);
     try std.testing.expectEqual(want.aggregate.output.aggs[0].value.f, got.aggregate.output.aggs[0].value.f);
 }
@@ -1025,8 +1027,8 @@ test "regression: inputs whose legacy DECIMAL scales differ are read at one scal
     }
 }
 
-fn expectDecimalSum(ctx: Context, args: QueryArgs, at_scale_4: i128) !void {
-    var r = try runQuery(ctx, args);
+fn expectDecimalSum(ctx: Context, args: @import("test_query.zig").TestQuerySpec, at_scale_4: i128) !void {
+    var r = try @import("test_query.zig").runQuery(ctx, args);
     defer r.deinit(ctx.gpa);
     const sum = r.aggregate.output.aggs[0].value.dec;
     try std.testing.expectEqual(at_scale_4, sum.v);
@@ -1180,8 +1182,8 @@ test "a byte-copy concatenation keeps every input's chunks verbatim, aligned, it
 }
 
 /// The answer's group rows as `v,v,...;` lines, sorted, so a test reads the same text whatever the group order.
-fn sortedGroupText(gpa: std.mem.Allocator, ctx: Context, args: QueryArgs) ![]u8 {
-    var r = try runQuery(ctx, args);
+fn sortedGroupText(gpa: std.mem.Allocator, ctx: Context, args: @import("test_query.zig").TestQuerySpec) ![]u8 {
+    var r = try @import("test_query.zig").runQuery(ctx, args);
     defer r.deinit(gpa);
     var lines: std.ArrayList([]u8) = .empty;
     defer {
@@ -1235,7 +1237,7 @@ test "regression: arithmetic over a NULL is NULL, which aggregates skip" {
     const gpa = std.testing.allocator;
     const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
     // NULLs a WHERE or FILTER leaves out are no operand: arithmetic over the rest is well defined.
-    var r = try runQuery(ctx, .{
+    var r = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{fixture},
         .aggregate = "sum(i32n + 5) AS s, sum(i32n * 2) FILTER (WHERE i32n IS NOT NULL) AS f",
         .filter = "i32n IS NOT NULL",
@@ -1243,14 +1245,14 @@ test "regression: arithmetic over a NULL is NULL, which aggregates skip" {
     defer r.deinit(gpa);
     try std.testing.expectEqual(@as(i128, 35), r.aggregate.output.aggs[0].value.i);
     try std.testing.expectEqual(@as(i128, 30), r.aggregate.output.aggs[1].value.i);
-    var cw = try runQuery(ctx, .{
+    var cw = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{fixture},
         .aggregate = "sum(CASE WHEN i32n IS NOT NULL THEN i32n + 1 ELSE 0 END) AS s",
     });
     defer cw.deinit(gpa);
     try std.testing.expectEqual(@as(i128, 19), cw.aggregate.output.aggs[0].value.i);
     // A column's NULL or a computed one's makes the row's result NULL, which sum and count skip (it was refused).
-    var nulls = try runQuery(ctx, .{
+    var nulls = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{fixture},
         .aggregate = "sum(i32n * 2) AS s, count(i32n * 2) AS n, sum(coalesce(a, b) + 1) AS c, count(coalesce(a, b) + 1) AS m",
     });
@@ -1302,7 +1304,7 @@ test "regression: an INT96 past what 64-bit nanoseconds hold reads, compares and
     }) |w| {
         var buf: [96]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, dir ++ "{s}", .{w.file});
-        var r = try runQuery(ctx, .{ .inputs = &.{path}, .aggregate = w.aggregate, .filter = w.filter });
+        var r = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = w.aggregate, .filter = w.filter });
         defer r.deinit(gpa);
         for (w.values, r.aggregate.output.aggs[0..w.values.len]) |want, got| {
             const v: i128 = switch (got.value) {
@@ -1319,13 +1321,13 @@ test "regression: an INT96 past what 64-bit nanoseconds hold reads, compares and
     var obuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const out = try std.fmt.bufPrint(&obuf, "{s}/keys.parquet", .{tmp.path});
     const y1: []const []const u8 = &.{dir ++ "int96_year1.parquet"};
-    try std.testing.expectError(error.Int96OutOfRange, runQuery(ctx, .{
+    try std.testing.expectError(error.Int96OutOfRange, @import("test_query.zig").runQuery(ctx, .{
         .inputs = y1,
         .group_by = "ts",
         .aggregate = "count(*) AS n",
         .output = out,
     }));
-    var written = try runQuery(ctx, .{
+    var written = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = y1,
         .group_by = "ts",
         .aggregate = "count(*) AS n",
@@ -1366,7 +1368,7 @@ test "regression: aggregate output writes a computed string key or min/max as ST
             .{ "m", .text }, .{ "lo", .bytes }, .{ "ls", .text },
         } },
     }) |w| {
-        var r = try runQuery(ctx, .{
+        var r = try @import("test_query.zig").runQuery(ctx, .{
             .inputs = &.{escape},
             .group_by = w[0],
             .aggregate = w[1],
@@ -1404,7 +1406,7 @@ test "regression: inputs whose schema roots alone are named apart read together"
     const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
     // The same column `a`, under Spark's root `spark_schema` and pyarrow's `schema`: refused as a schema mismatch.
     const both: []const []const u8 = &.{ dir ++ "int96_from_spark.parquet", dir ++ "int96_pyarrow_root.parquet" };
-    var r = try runQuery(ctx, .{ .inputs = both, .aggregate = "count(*) AS n, count(a) AS m" });
+    var r = try @import("test_query.zig").runQuery(ctx, .{ .inputs = both, .aggregate = "count(*) AS n, count(a) AS m" });
     defer r.deinit(gpa);
     try std.testing.expectEqual(@as(i128, 8), r.aggregate.output.aggs[0].value.i);
     try std.testing.expectEqual(@as(i128, 6), r.aggregate.output.aggs[1].value.i);
@@ -1422,7 +1424,7 @@ test "regression: a definition level past its column's maximum fails the queries
     // `st.a` (max_def 2) holds definition level 3: its rows read as present zeros, `count(st.a)` 8.
     const def3: []const []const u8 = &.{dir ++ "def_level_past_max.parquet"};
     for ([_][]const u8{ "count(st.a) AS n", "sum(st.a) AS n" }) |agg| {
-        try std.testing.expectError(error.LevelOutOfRange, runQuery(ctx, .{ .inputs = def3, .aggregate = agg }));
+        try std.testing.expectError(error.LevelOutOfRange, @import("test_query.zig").runQuery(ctx, .{ .inputs = def3, .aggregate = agg }));
     }
 }
 
@@ -1468,7 +1470,7 @@ test "regression: a BYTE_ARRAY DECIMAL past 38 digits prints, or is refused for 
     try std.testing.expectEqualStrings("value", diag.column.get());
     try std.testing.expectError(
         error.NotParquet,
-        runQuery(ctx, .{ .inputs = &.{dir ++ "decimal_precision0.parquet"}, .aggregate = "count(*) AS n" }),
+        @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{dir ++ "decimal_precision0.parquet"}, .aggregate = "count(*) AS n" }),
     );
 }
 
@@ -1480,7 +1482,7 @@ test "regression: a V2 page whose header miscounts its nulls reads by its levels
     // `i64`'s first page header says 8 nulls; its levels hold 9. Writers have miscounted the field, and it was
     // refused; the levels are the answer.
     for ([_]bool{ false, true }) |fast| {
-        var r = try runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(i64) AS n", .fast_levels = fast });
+        var r = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(i64) AS n", .fast_levels = fast });
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(i128, 271), r.aggregate.output.aggs[0].value.i);
     }
@@ -1496,7 +1498,7 @@ test "regression: a def-level run claiming bytes past its stream is refused, not
         std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
         for ([_]bool{ false, true }) |fast| try std.testing.expectError(
             error.UnexpectedPage,
-            runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(i64) AS n", .fast_levels = fast }),
+            @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(i64) AS n", .fast_levels = fast }),
         );
     }
 }
@@ -1508,7 +1510,7 @@ test "regression: a DELTA_BYTE_ARRAY value of another length than its FIXED_LEN_
     // One byte of `fb`'s suffix lengths makes a value 6 bytes long in an FLBA(4) column.
     try std.testing.expectError(
         error.UnexpectedPage,
-        runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n", .filter = "fb != 'abcd'" }),
+        @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n", .filter = "fb != 'abcd'" }),
     );
 }
 
@@ -1590,7 +1592,7 @@ test "regression: more local inputs than the open-file limit allows still answer
     const before = try posix.getrlimit(.NOFILE);
     defer posix.setrlimit(.NOFILE, before) catch {};
     try posix.setrlimit(.NOFILE, .{ .cur = 64, .max = before.max });
-    var one = try runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+    var one = try @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
         .inputs = paths[0..1],
         .aggregate = "count(*) AS n",
     });
@@ -1599,7 +1601,7 @@ test "regression: more local inputs than the open-file limit allows still answer
     for ([_][*:0]const u8{ "ZPQ_IO_PROFILE=auto", "ZPQ_IO_PROFILE=mmap" }) |line| {
         const lines = [_:null]?[*:0]const u8{line};
         const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
-        var res = try runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
+        var res = try @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
             .inputs = paths,
             .aggregate = "count(*) AS n",
         });
@@ -1615,10 +1617,10 @@ test "regression: a UINT_8 value past 8 bits is refused, not zero-extended" {
     // One `u8` value holds 52314 in its INT32: it read as that, where its 8 bits say 90.
     for ([_]?[]const u8{ null, "u8 > 0" }) |filter| try std.testing.expectError(
         error.IntOutOfRange,
-        runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "max(u8) AS m", .filter = filter }),
+        @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "max(u8) AS m", .filter = filter }),
     );
     // The other columns of the file still read.
-    var ok = try runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n, max(i32) AS m" });
+    var ok = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n, max(i32) AS m" });
     defer ok.deinit(std.testing.allocator);
 }
 
@@ -1629,7 +1631,7 @@ test "regression: a FIXED_LEN_BYTE_ARRAY of length 0 is malformed, not a column 
     // Seven FLBA(4) values whose footer says type_length 0; they read as seven "".
     try std.testing.expectError(
         error.NotParquet,
-        runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n", .filter = "fb = ''" }),
+        @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{path}, .aggregate = "count(*) AS n", .filter = "fb = ''" }),
     );
 }
 
@@ -1641,7 +1643,7 @@ test "regression: DELTA_BYTE_ARRAY values are charged where they decode, and a r
     // 6.6 KiB: 1500 values of 100 kB over 30 pages of 5 MB each, in a chunk whose footer says 3 MB.
     for ([_]usize{ 1, 3 }) |j| {
         // A page past the whole budget is refused wherever its values decode, and is no GROUP BY's.
-        try std.testing.expectError(error.DecodeExceededBudget, runQuery(ctx, .{
+        try std.testing.expectError(error.DecodeExceededBudget, @import("test_query.zig").runQuery(ctx, .{
             .inputs = &.{path},
             .aggregate = "count(*) AS n",
             .filter = "s = 'x'",
@@ -1650,7 +1652,7 @@ test "regression: DELTA_BYTE_ARRAY values are charged where they decode, and a r
         }));
         for ([_]usize{ 2 << 20, 8 << 20 }) |budget| {
             // count(s) reads levels alone and never builds a value: it was refused for them.
-            var counted = try runQuery(ctx, .{
+            var counted = try @import("test_query.zig").runQuery(ctx, .{
                 .inputs = &.{path},
                 .aggregate = "count(s) AS n",
                 .parallelism = j,
@@ -1663,7 +1665,7 @@ test "regression: DELTA_BYTE_ARRAY values are charged where they decode, and a r
         // took, they hold a 5 MB page and a slice (it held 160 MB at 8 MiB before slices were cut by bytes): not
         // within 4 MiB, where it refuses, and within 8 MiB, charged for the pieces its decode arena handed out rather
         // than the nodes it reserved.
-        const refused = runQuery(ctx, .{
+        const refused = @import("test_query.zig").runQuery(ctx, .{
             .inputs = &.{path},
             .aggregate = "count(*) AS n",
             .filter = "s = 'x'",
@@ -1676,7 +1678,7 @@ test "regression: DELTA_BYTE_ARRAY values are charged where they decode, and a r
             return error.TestUnexpectedResult;
         } else |e| try std.testing.expect(e == error.ExceededMemoryBudget or e == error.DecodeExceededBudget);
         for ([_]usize{ 8 << 20, 32 << 20 }) |budget| {
-            var res = try runQuery(ctx, .{
+            var res = try @import("test_query.zig").runQuery(ctx, .{
                 .inputs = &.{path},
                 .aggregate = "count(*) AS n",
                 .filter = "s = 'x'",
@@ -1728,7 +1730,7 @@ test "regression: a page inflating past its chunk, or values expanding past the 
     const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
     // A 32 KiB file whose footer says one row and 32 KiB; its one page inflates to 1 GiB.
     var diag: Diag = .{};
-    try std.testing.expectError(error.PageLargerThanChunk, runQuery(ctx, .{
+    try std.testing.expectError(error.PageLargerThanChunk, @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{dir ++ "page_bomb.parquet"},
         .aggregate = "count(*) AS n",
         .filter = "x = 1",
@@ -1737,13 +1739,13 @@ test "regression: a page inflating past its chunk, or values expanding past the 
     }));
     // 442 bytes of DELTA_BYTE_ARRAY: 60 values of 100 kB, each its predecessor as a prefix.
     const dba: []const []const u8 = &.{dir ++ "dba_expand.parquet"};
-    try std.testing.expectError(error.DecodeExceededBudget, runQuery(ctx, .{
+    try std.testing.expectError(error.DecodeExceededBudget, @import("test_query.zig").runQuery(ctx, .{
         .inputs = dba,
         .aggregate = "count(*) AS n",
         .filter = "s = 'x'",
         .max_memory = 1 << 20,
     }));
-    var r = try runQuery(ctx, .{ .inputs = dba, .aggregate = "count(*) AS n", .filter = "s = 'x'" });
+    var r = try @import("test_query.zig").runQuery(ctx, .{ .inputs = dba, .aggregate = "count(*) AS n", .filter = "s = 'x'" });
     defer r.deinit(gpa);
     try std.testing.expectEqual(@as(i128, 0), r.aggregate.output.aggs[0].value.i);
 }
@@ -1817,7 +1819,7 @@ test "a join whose group-join the budget refuses frees what it allocated, reques
         var schemas: engine_join.LocalSchemas = .{ .arena = arena };
         defer schemas.deinit();
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql.items, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
-        try std.testing.expectError(error.JoinBuildExceedsBudget, runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+        try std.testing.expectError(error.JoinBuildExceedsBudget, @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{fact},
             .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
@@ -1854,9 +1856,7 @@ fn boundJoin(
     const args: engine_types.QueryArgs = .{
         .inputs = &.{fact},
         .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
-        .aggregate = pq.aggregate_str,
         .filter = pq.filter_str,
-        .group_by = pq.group_by_str,
         .select = pq.select_str,
         .select_cols = pq.select_cols,
         .result_order = pq.result_order,
@@ -1913,7 +1913,7 @@ test "a hashed join build answers and refuses alike whether its probes read its 
             std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
             var got: ?[]u8 = null;
             var got_err: ?anyerror = null;
-            if (runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
+            if (@import("test_query.zig").runQuery(.{ .gpa = gpa, .env = env, .io = std.testing.io }, .{
                 .inputs = &.{fact},
                 .output = out,
                 .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
@@ -2012,7 +2012,7 @@ test "a join build's refusals do not depend on whether its heap can grow a block
             const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
             std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
             got.* = null;
-            if (runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+            if (@import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
                 .inputs = &.{fact},
                 .output = out,
                 .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
@@ -2140,7 +2140,7 @@ test "concurrent builds the budget refuses at any point free what they allocated
         var schemas: engine_join.LocalSchemas = .{ .arena = arena };
         defer schemas.deinit();
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql.items, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
-        var r = runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+        var r = @import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{fact},
             .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
@@ -2201,7 +2201,7 @@ test "a group-join whose scan fails leaks nothing, request after request" {
         var schemas: engine_join.LocalSchemas = .{ .arena = arena };
         defer schemas.deinit();
         const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{ .ctx = &schemas, .footer = engine_join.LocalSchemas.footer })).?;
-        if (runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
+        if (@import("test_query.zig").runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, .{
             .inputs = &.{probe},
             .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
             .aggregate = pq.aggregate_str,
@@ -2478,9 +2478,7 @@ test "a row group with a join in its filter is not fused, and answers as the sam
     const joined = try sortedGroupText(gpa, ctx, .{
         .inputs = &.{fixture},
         .plan_source = try @import("meaning_plan.zig").sqlSource(arena, pq.syntax.?, pq.result_order),
-        .aggregate = pq.aggregate_str,
         .filter = pq.filter_str,
-        .group_by = pq.group_by_str,
         .select = pq.select_str,
         .select_cols = pq.select_cols,
         .result_order = pq.result_order,
@@ -2536,9 +2534,7 @@ test "an ILIKE prefilters with its fold: the rows a case-folded match keeps are 
         const got = try sortedGroupText(gpa, ctx, .{
             .inputs = &.{fixture},
             .plan_source = if (pq.syntax) |sx| try @import("meaning_plan.zig").sqlSource(arena_state.allocator(), sx, pq.result_order) else null,
-            .aggregate = pq.aggregate_str,
             .filter = pq.filter_str,
-            .group_by = pq.group_by_str,
             .select = pq.select_str,
             .select_cols = pq.select_cols,
             .result_order = pq.result_order,
@@ -2649,13 +2645,13 @@ test "a many-file aggregate answers the same with its footers parsed on one thre
     const one: std.process.Environ = .{ .block = .{ .slice = &serial } };
     // Grouped under a LIMIT: the footers parse before the scan, to steer it (`joinedMetas`).
     for ([_]usize{ 1, 4, 16 }) |j| {
-        const args: QueryArgs = .{
+        const args = try @import("test_query.zig").queryArgs(arena, .{
             .inputs = paths,
             .group_by = "g",
             .aggregate = "count(*) AS n,sum(id) AS s",
             .parallelism = j,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         var want = try runQuery(.{ .gpa = gpa, .env = one, .io = std.testing.io }, args);
         defer want.deinit(gpa);
         var got = try runQuery(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, args);

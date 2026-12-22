@@ -170,9 +170,6 @@ const membership = @import("../core/filter/membership.zig");
 const filter_ast = @import("../core/filter/ast.zig");
 const filter_prune = @import("../core/filter/prune.zig");
 const expr_ast = @import("../core/expr/ast.zig");
-const expr_parser = @import("../core/expr/parser.zig");
-const program = @import("../core/expr/program.zig");
-const expr_agg = @import("../core/expr/agg.zig");
 const agg_plan = @import("../core/agg_plan.zig");
 const types = @import("types.zig");
 const Context = types.Context;
@@ -181,7 +178,6 @@ const POOL_SIZE = types.POOL_SIZE;
 const CompactRange = @import("s3_rebase.zig").CompactRange;
 const projection = @import("projection.zig");
 const planProjection = projection.planProjection;
-const bindFilter = projection.bindFilter;
 
 pub const S3Fetcher = s3_window.Fetcher(s3.Pool(POOL_SIZE));
 
@@ -296,40 +292,14 @@ pub const RangePlan = struct {
 pub fn planRanges(arena: std.mem.Allocator, args: QueryArgs, metas: []const schema.FileMetaData) !RangePlan {
     const meta0 = &metas[0];
     if (args.kind() != .rows) {
-        if (try args.boundAggregate(arena, meta0)) |bound| return .{ .files = metas, .reads = .{
+        const bound = (try args.boundAggregate(arena, meta0)) orelse return error.InvalidBoundPlan;
+        return .{ .files = metas, .reads = .{
             .aggregate = try .init(arena, .{
                 .filter = bound.filter,
                 .calls = bound.calls,
                 .group_keys = bound.keys,
             }, metas, .fromFlags(args.scan_all, args.trust_stats)),
         } };
-        const filter: ?filter_ast.Filter = if (args.filter) |fs|
-            (if (fs.len > 0) try bindFilter(arena, fs, meta0, args) else null)
-        else
-            null;
-        const group_keys: ?[]const expr_ast.Expr = if (args.group_by) |gb| blk: {
-            const items = try expr_parser.parseGroupByOf(arena, gb, meta0, args.diag, args.select_cols orelse &.{});
-            const keys = try arena.alloc(expr_ast.Expr, items.len);
-            for (items, keys) |item, *key| key.* = item.expr;
-            break :blk keys;
-        } else null;
-        const agg_str = args.aggregate orelse "";
-        const calls: []const expr_agg.AggCall = if (args.group_by != null and agg_str.len == 0)
-            &.{}
-        else
-            try expr_parser.parseAggList(arena, agg_str, meta0, args.diag);
-        // These fragments are bound here for the read plan, apart from the scan's own binding of the same text.
-        const roots: program.AggregateRoots = .{
-            .calls = calls,
-            .keys = group_keys orelse &.{},
-            .filter = if (filter) |*f| f else null,
-        };
-        _ = try roots.attach(arena, meta0, null);
-        return .{ .files = metas, .reads = .{ .aggregate = try .init(arena, .{
-            .filter = filter,
-            .calls = calls,
-            .group_keys = group_keys,
-        }, metas, .fromFlags(args.scan_all, args.trust_stats)) } };
     }
 
     // The write and print paths decode exactly these leaves.
@@ -1231,7 +1201,8 @@ test "S3 range plan: GROUP BY with no aggregates plans like the scan" {
     const arena = arena_state.allocator();
     const metas = [_]schema.FileMetaData{try metadata.open(arena, bytes)};
 
-    const plan = try planRanges(arena, .{ .inputs = &.{}, .aggregate = "", .group_by = "b", .filter = "ts >= 500" }, &metas);
+    var cache: @import("bound_plan.zig").Cache = .{};
+    const plan = try planRanges(arena, (try @import("test_query.zig").queryArgs(arena, .{ .inputs = &.{}, .group_by = "b", .filter = "ts >= 500" })).withPlanCache(&cache), &metas);
     // ts (0) is filter-only; b (1) is the key.
     try std.testing.expectEqualSlices(bool, &.{ true, true, false, false, false, false }, plan.columns());
     try std.testing.expectEqual(@as(?[]const bool, null), plan.rowGroupColumns(0, 0));

@@ -204,7 +204,7 @@ test "explainAggregate: local IO and environment knobs preserve dispatch, and ev
                 "ZPQ_SKETCH_BITS=10",
             };
             const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
-            const explained = try explainAggregate(ctx, arena_state.allocator(), .{
+            const explained = try @import("test_query.zig").explainAggregate(ctx, arena_state.allocator(), .{
                 .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
                 .group_by = "k",
                 .aggregate = "count(*) AS c",
@@ -253,7 +253,7 @@ test "explainAggregate: a mapped plain plan reads the union only where the parti
     for (cases) |c| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const explained = try explainAggregate(ctx, arena_state.allocator(), .{
+        const explained = try @import("test_query.zig").explainAggregate(ctx, arena_state.allocator(), .{
             .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
             .group_by = c[0],
             .aggregate = "count(*) AS c",
@@ -280,7 +280,7 @@ test "a row group past half the query's budget is read through the mapping, what
         defer arena_state.deinit();
         const lines = [_:null]?[*:0]const u8{mode};
         const ctx: Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &lines } }, .io = std.testing.io };
-        const explained = try explainAggregate(ctx, arena_state.allocator(), .{
+        const explained = try @import("test_query.zig").explainAggregate(ctx, arena_state.allocator(), .{
             .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
             .group_by = "k",
             .aggregate = "count(*) AS c",
@@ -299,7 +299,7 @@ test "explainAggregate: the facts a plan was made from, the admissible strategie
     const lines = [_:null]?[*:0]const u8{"ZPQ_IO_PROFILE=mmap"};
     const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
     const ctx: Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
-    const got = try explainAggregate(ctx, arena.allocator(), .{
+    const got = try @import("test_query.zig").explainAggregate(ctx, arena.allocator(), .{
         .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
         .group_by = "k",
         .aggregate = "count(*) AS c",
@@ -351,7 +351,7 @@ test "explainAggregate: partitioned force agrees for API and environment" {
             .env = .{ .block = .{ .slice = &lines } },
             .io = std.testing.io,
         };
-        const got = try explainAggregate(ctx, arena.allocator(), .{
+        const got = try @import("test_query.zig").explainAggregate(ctx, arena.allocator(), .{
             .inputs = &.{"ci/fixtures/parquet/topk_skew.parquet"},
             .group_by = "k",
             .aggregate = "count(*) AS c",
@@ -1542,7 +1542,7 @@ test "row output and writes report the row groups pruning skipped, as aggregates
     // Eight row groups, `b` 2i..2i+1 in row group i: only row group 6 can match.
     const filter = "b >= 12 AND b <= 13";
 
-    var agg = try runQuery(ctx, .{ .inputs = &.{fixture}, .filter = filter, .aggregate = "count(*) AS n" });
+    var agg = try @import("test_query.zig").runQuery(ctx, .{ .inputs = &.{fixture}, .filter = filter, .aggregate = "count(*) AS n" });
     defer agg.aggregate.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 7), agg.aggregate.row_groups_pruned);
 
@@ -1591,7 +1591,7 @@ test "summary row counters: every input row, the rows read, and the rows the fil
         .{ .filter = null, .scanned = 1600, .matched = 1600 },
     }) |want| {
         for ([_]usize{ 1, 3 }) |j| for ([_]?[]const u8{ null, "b" }) |group_by| {
-            var agg = try runQuery(ctx, .{
+            var agg = try @import("test_query.zig").runQuery(ctx, .{
                 .inputs = &.{fixture},
                 .filter = want.filter,
                 .aggregate = "count(*) AS n",
@@ -1677,7 +1677,7 @@ test "a page that fails to decode is named by file, row group, column and page, 
     };
     for ([_]usize{ 1, 3 }) |j| for ([_]?[]const u8{ null, "z" }) |group_by| {
         var diag: Diag = .{};
-        try std.testing.expectError(error.UnexpectedPage, runQuery(ctx, .{
+        try std.testing.expectError(error.UnexpectedPage, @import("test_query.zig").runQuery(ctx, .{
             .inputs = &inputs,
             // sum reads the values; count(z) alone would read only the levels, which are sound.
             .aggregate = "sum(z) AS s",
@@ -1789,14 +1789,14 @@ test "ALP metadata opens and only a decoded ALP column refuses" {
     const path = "ci/fixtures/parquet/alp_extended.zstd.parquet";
     const gpa = std.testing.allocator;
     const ctx: Context = .{ .gpa = gpa, .env = .empty, .io = std.testing.io };
-    var plain = try runQuery(ctx, .{
+    var plain = try @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{path},
         .aggregate = "count(float_plain) AS n",
     });
     defer plain.deinit(gpa);
     try std.testing.expect(plain.aggregate.output.aggs[0].value.i > 0);
     var diag: Diag = .{};
-    try std.testing.expectError(error.UnsupportedEncoding, runQuery(ctx, .{
+    try std.testing.expectError(error.UnsupportedEncoding, @import("test_query.zig").runQuery(ctx, .{
         .inputs = &.{path},
         .aggregate = "sum(float_alp_1024) AS s",
         .diag = &diag,
@@ -1830,11 +1830,11 @@ test "M1 DISTINCT writes identical canonical Parquet with sixteen actual produce
                 defer arena.deinit();
                 const a = arena.allocator();
                 const meta = try metadata.open(a, bytes);
-                const args: scan.MultiAggArgs = .{
+                const args = try @import("../core/scan/test_support.zig").makeArgs(a, .{
                     .inputs = &.{.{ .name = fixture, .bytes = bytes }},
                     .metas = &.{meta},
                     .aggregate = if (c.grouped) "count(DISTINCT k) AS d,count(*) AS c" else "count(DISTINCT b) AS d",
-                    .group_by = if (c.grouped) "b" else null,
+                    .group_by = if (c.grouped) @as(?[]const u8, "b") else null,
                     .filter = c.filter,
                     .parallelism = workers,
                     .min_bytes_per_worker = 1,
@@ -1846,12 +1846,12 @@ test "M1 DISTINCT writes identical canonical Parquet with sixteen actual produce
                     .dense = false,
                     .plain_rules = false,
                     .max_memory = 512 << 20,
-                    .distinct_pairs = if (owner) .on else .off,
-                    .result_order = if (c.top) .{
+                    .distinct_pairs = if (owner) @as(@FieldType(scan.MultiAggArgs, "distinct_pairs"), .on) else .off,
+                    .result_order = if (c.top) @as(expr_ast.ResultOrder, .{
                         .keys = &.{.{ .column = 1, .descending = true }},
                         .limit = 3,
-                    } else .{},
-                };
+                    }) else @as(expr_ast.ResultOrder, .{}),
+                });
                 const explain = try scan.explainAggregate(gpa, a, args);
                 try std.testing.expectEqual(workers, explain.workers);
                 var result = try scan.runMultiAggregate(gpa, a, args);
@@ -1911,7 +1911,7 @@ test "M1 first-H finishes materialize only the original first keys at j1 and six
         defer arena.deinit();
         const temp = arena.allocator();
         const meta = try metadata.open(temp, bytes);
-        const args: scan.MultiAggArgs = .{
+        const args = try @import("../core/scan/test_support.zig").makeArgs(temp, .{
             .inputs = &.{.{ .name = fixture, .bytes = bytes }},
             .metas = &.{meta},
             .aggregate = "count(*) AS c,sum(f) AS s",
@@ -1929,7 +1929,7 @@ test "M1 first-H finishes materialize only the original first keys at j1 and six
             .ndv_policy = false,
             .max_memory = 512 << 20,
             .result_order = .{ .limit = 3, .offset = 1 },
-        };
+        });
         const explanation = try scan.explainAggregate(a, temp, args);
         try std.testing.expectEqual(workers, explanation.workers);
         try std.testing.expectEqual(.plain_hash, explanation.plan.dispatch.strategy);
@@ -2022,55 +2022,43 @@ const OomSweep = struct {
 
     fn execute(a: std.mem.Allocator, case: Case, output: *std.Io.Writer, path: []const u8) !void {
         const ctx: Context = .{ .gpa = a, .env = env, .io = std.testing.io };
+        var args_arena = std.heap.ArenaAllocator.init(a);
+        defer args_arena.deinit();
+        const aa = args_arena.allocator();
+        const tq = @import("test_query.zig");
         var args: QueryArgs = .{ .inputs = &.{input}, .parallelism = 1, .cache = true };
         switch (case) {
-            .filtered => {
-                args.aggregate = "count(*) AS n";
-                args.filter = "i > 2";
-            },
+            .filtered => args = try tq.queryArgs(aa, .{ .inputs = &.{input}, .parallelism = 1, .cache = true, .aggregate = "count(*) AS n", .filter = "i > 2" }),
             .jsonl, .csv => {
                 args.select = "s, i";
                 args.filter = "i > 2";
                 _ = try runPrintSink(ctx, args, if (case == .jsonl) .jsonl else .csv, null, 1, 0, output);
                 return;
             },
-            .group1 => {
-                args.group_by = "s";
-                args.aggregate = "count(*) AS n, sum(i) AS total";
-            },
+            .group1 => args = try tq.queryArgs(aa, .{ .inputs = &.{input}, .parallelism = 1, .cache = true, .group_by = "s", .aggregate = "count(*) AS n, sum(i) AS total" }),
             .group4 => {
                 const wide = "ci/fixtures/parquet/census_widefilter.parquet";
-                args.inputs = &.{ wide, wide, wide, wide };
-                args.group_by = "k";
-                args.aggregate = "sum(strlen(p)) AS total";
-                args.parallelism = 4;
+                args = try tq.queryArgs(aa, .{ .inputs = &.{ wide, wide, wide, wide }, .parallelism = 4, .cache = true, .group_by = "k", .aggregate = "sum(strlen(p)) AS total" });
             },
-            .distinct => args.aggregate = "count(DISTINCT s) AS n",
-            .topk => {
-                args.group_by = "s";
-                args.aggregate = "sum(i) AS total";
-                args.result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3 };
-            },
-            .decimal => {
-                args.inputs = &.{decimal_input};
-                args.aggregate = "sum(d9) AS total, avg(d9) AS mean";
-            },
+            .distinct => args = try tq.queryArgs(aa, .{ .inputs = &.{input}, .parallelism = 1, .cache = true, .aggregate = "count(DISTINCT s) AS n" }),
+            .topk => args = try tq.queryArgs(aa, .{
+                .inputs = &.{input},
+                .parallelism = 1,
+                .cache = true,
+                .group_by = "s",
+                .aggregate = "sum(i) AS total",
+                .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 3 },
+            }),
+            .decimal => args = try tq.queryArgs(aa, .{ .inputs = &.{decimal_input}, .parallelism = 1, .cache = true, .aggregate = "sum(d9) AS total, avg(d9) AS mean" }),
             .parquet => {
                 args.output = path;
                 args.filter = "i > 2";
                 args.fsync = false;
             },
-            .strings => {
-                args.inputs = &.{"ci/fixtures/parquet/full_match.parquet"};
-                args.group_by = "s";
-                args.aggregate = "count(*) AS n";
-            },
+            .strings => args = try tq.queryArgs(aa, .{ .inputs = &.{"ci/fixtures/parquet/full_match.parquet"}, .parallelism = 1, .cache = true, .group_by = "s", .aggregate = "count(*) AS n" }),
             .explain => {
-                args.group_by = "s";
-                args.aggregate = "count(*) AS n";
-                var arena = std.heap.ArenaAllocator.init(a);
-                defer arena.deinit();
-                const explanation = try explainAggregate(ctx, arena.allocator(), args);
+                args = try tq.queryArgs(aa, .{ .inputs = &.{input}, .parallelism = 1, .cache = true, .group_by = "s", .aggregate = "count(*) AS n" });
+                const explanation = try explainAggregate(ctx, aa, args);
                 try writeAggregateExplanationJson(output, explanation);
                 return;
             },
@@ -2132,7 +2120,7 @@ const OomSweep = struct {
             const wide = "ci/fixtures/parquet/census_widefilter.parquet";
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
-            const explanation = try explainAggregate(.{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io }, arena.allocator(), .{
+            const explanation = try @import("test_query.zig").explainAggregate(.{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io }, arena.allocator(), .{
                 .inputs = &.{ wide, wide, wide, wide },
                 .parallelism = 4,
                 .cache = true,
@@ -2336,14 +2324,14 @@ test "DISTINCT second passes survive cold auto pread and uring readers on a larg
         "count(*) AS c,sum(x) AS s,avg(x) AS a,count(DISTINCT v) AS d",
     };
     for (shapes) |aggregate| {
-        const args: QueryArgs = .{
+        const args = try @import("test_query.zig").queryArgs(a, .{
             .inputs = &.{path},
             .group_by = "k",
             .aggregate = aggregate,
             .parallelism = 4,
             .max_memory = 1 << 30,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         const old_lines = [_:null]?[*:0]const u8{ "ZPQ_IO_PROFILE=mmap", "ZPQ_INTEGER_RECORDS=0", "ZPQ_DISTINCT_PAIRS=0", "ZPQ_SKETCH_TOPK=0" };
         var want = try runQuery(.{ .gpa = gpa, .env = .{ .block = .{ .slice = &old_lines } }, .io = std.testing.io }, args);
         defer want.deinit(gpa);
@@ -2417,7 +2405,7 @@ test "cold mapped passes read ahead of their workers and answer as the faulting 
         .{ .aggregate = "count(*) AS c,sum(x) AS s", .filter = "x > 0" },
     };
     for (shapes) |shape| for ([_]usize{ 1, 4, 16 }) |jobs| {
-        const args: QueryArgs = .{
+        const args = try @import("test_query.zig").queryArgs(a, .{
             .inputs = &.{path},
             .group_by = "k",
             .aggregate = shape.aggregate,
@@ -2425,7 +2413,7 @@ test "cold mapped passes read ahead of their workers and answer as the faulting 
             .parallelism = jobs,
             .max_memory = 1 << 30,
             .result_order = .{ .keys = &.{.{ .column = 1, .descending = true }}, .limit = 10 },
-        };
+        });
         // Only this test-owned, synced file is evicted; the benchmark inputs are untouched.
         try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED)));
         const off = [_:null]?[*:0]const u8{"ZPQ_IO_ADVISE=off"};
@@ -2553,22 +2541,22 @@ test "direct_hash_fold: >=500k auto, sums past i64, and tight budget under gated
         .keys = &.{ .{ .column = 1, .descending = true }, .{ .column = 0, .descending = false } },
         .limit = 10,
     };
-    const opt_args: QueryArgs = .{
+    const opt_args = try @import("test_query.zig").queryArgs(a, .{
         .inputs = &.{opt_path},
         .group_by = "k",
         .aggregate = "sum(v) AS s",
         .parallelism = 4,
         .max_memory = 1 << 30,
         .result_order = order,
-    };
-    const ovf_args: QueryArgs = .{
+    });
+    const ovf_args = try @import("test_query.zig").queryArgs(a, .{
         .inputs = &.{ovf_path},
         .group_by = "k",
         .aggregate = "sum(v) AS s",
         .parallelism = 4,
         .max_memory = 1 << 30,
         .result_order = order,
-    };
+    });
 
     // Auto routes by cache residency. Pin a cache smaller than the incumbent's merge state (about 10 MB here), so auto
     // takes the direct fold on every host.

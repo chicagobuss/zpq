@@ -85,7 +85,7 @@ pub fn sameValue(a: AggValue, b: AggValue) bool {
 pub fn runSketchedAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *const schema.FileMetaData, certify: bool) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var res = try runMultiAggregate(gpa, arena_state.allocator(), .{
+    var res = try @import("test_support.zig").runAgg(gpa, arena_state.allocator(), .{
         .inputs = inputs,
         // Parsed up front: a footer parse reports running out of memory as a file that is not Parquet.
         .metas = meta[0..1],
@@ -101,7 +101,7 @@ pub fn runSketchedAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *
 pub fn runFirstCutAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *const schema.FileMetaData, limit: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var res = try runMultiAggregate(gpa, arena_state.allocator(), .{
+    var res = try @import("test_support.zig").runAgg(gpa, arena_state.allocator(), .{
         .inputs = inputs,
         .metas = meta[0..1],
         .aggregate = "count(*) AS c, min(s) AS lo",
@@ -116,7 +116,7 @@ pub fn runFirstCutAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *
 pub fn runCensusAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *const schema.FileMetaData, cfg: SketchTopK) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var res = try runMultiAggregate(gpa, arena_state.allocator(), .{
+    var res = try @import("test_support.zig").runAgg(gpa, arena_state.allocator(), .{
         .inputs = inputs,
         .metas = meta[0..1],
         .aggregate = "count(*) AS c, min(s) AS lo",
@@ -131,7 +131,7 @@ pub fn runCensusAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *co
 pub fn runDistinctCensusAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *const schema.FileMetaData, cfg: SketchTopK) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var res = try runMultiAggregate(gpa, arena_state.allocator(), .{
+    var res = try @import("test_support.zig").runAgg(gpa, arena_state.allocator(), .{
         .inputs = inputs,
         .metas = meta[0..1],
         .aggregate = "count(DISTINCT u) AS d, min(s) AS lo",
@@ -175,7 +175,7 @@ pub fn runFullMatchQuery(
     parallelism: usize,
     scan_all: bool,
 ) !MultiAggResult {
-    return runMultiAggregate(testing.allocator, arena, .{
+    return @import("test_support.zig").runAgg(testing.allocator, arena, .{
         .inputs = inputs,
         .filter = q.filter,
         .aggregate = q.aggregate,
@@ -277,7 +277,7 @@ pub fn expectCountSum(path: []const u8, cases: []const CountSumCase) !void {
         for ([_]bool{ false, true }) |scan_all| for ([_]usize{ 1, 4 }) |parallelism| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            const res = runMultiAggregate(testing.allocator, arena_state.allocator(), .{
+            const res = @import("test_support.zig").runAgg(testing.allocator, arena_state.allocator(), .{
                 .inputs = &inputs,
                 .filter = c.filter,
                 .aggregate = "count(*) AS n, sum(i) AS s",
@@ -382,7 +382,7 @@ pub fn expectPoisonCases(path: []const u8, rw: Rewrite, cases: []const PoisonCas
     for (cases) |c| for ([_]bool{ false, true }) |trust| for ([_]bool{ true, false }) |scan_all| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        const got = try runMultiAggregate(testing.allocator, arena_state.allocator(), .{
+        const got = try @import("test_support.zig").runAgg(testing.allocator, arena_state.allocator(), .{
             .inputs = &inputs,
             .filter = c.filter,
             .aggregate = "count(*) AS n",
@@ -425,7 +425,7 @@ pub fn runAndFree(
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var res = try runMultiAggregate(gpa, arena_state.allocator(), .{
+    var res = try @import("test_support.zig").runAgg(gpa, arena_state.allocator(), .{
         .inputs = inputs,
         .metas = meta[0..1],
         .aggregate = aggregate,
@@ -751,10 +751,10 @@ pub const decimal_exact_fixture = "ci/fixtures/parquet/decimal_exact.parquet";
 
 pub const DecWant = struct { alias: []const u8, v: i128, p: u8, s: u8 };
 
-pub fn expectDecimalAnswers(args: MultiAggArgs, want: []const DecWant) !void {
+pub fn expectDecimalAnswers(args: @import("test_support.zig").TestMultiAggSpec, want: []const DecWant) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const res = try runMultiAggregate(testing.allocator, arena_state.allocator(), args);
+    const res = try @import("test_support.zig").runAgg(testing.allocator, arena_state.allocator(), args);
     defer freeResult(res);
     for (want) |w| {
         const item = for (res.output.aggs) |it| {
@@ -807,6 +807,7 @@ pub fn expectSameOutcomes(want: []const (anyerror!usize), got: []const (anyerror
 pub const BitmapTestFixture = struct {
     inputs: []const Input,
     metas: []schema.FileMetaData,
+    bound: *const scan_types.BoundAggregate,
 
     pub fn init(a: std.mem.Allocator) !BitmapTestFixture {
         const n = 8192;
@@ -834,11 +835,12 @@ pub const BitmapTestFixture = struct {
         metas[0].num_rows *= @intCast(groups.len);
         const inputs = try a.alloc(Input, 1);
         inputs[0] = .{ .name = "bitmap-fixture", .bytes = bytes.buffer.items };
-        return .{ .inputs = inputs, .metas = metas };
+        const bound = try @import("test_support.zig").bindFlags(a, &metas[0], .{ .aggregate = "count(DISTINCT x) AS d", .group_by = "k" });
+        return .{ .inputs = inputs, .metas = metas, .bound = bound };
     }
 
     pub fn args(f: BitmapTestFixture) MultiAggArgs {
-        return .{ .inputs = f.inputs, .metas = f.metas, .aggregate = "count(DISTINCT x) AS d", .group_by = "k", .parallelism = 4, .min_bytes_per_worker = 1, .integer_records_min_rows = 0, .grouped_distinct_bitmap = .private, .max_memory = 128 << 20 };
+        return .{ .inputs = f.inputs, .metas = f.metas, .bound_aggregate = f.bound, .parallelism = 4, .min_bytes_per_worker = 1, .integer_records_min_rows = 0, .grouped_distinct_bitmap = .private, .max_memory = 128 << 20 };
     }
 };
 
@@ -985,7 +987,7 @@ pub fn checkRecordDecodeModes(
 pub fn runHotCertificateAndFree(gpa: std.mem.Allocator, inputs: []const Input, meta: *const schema.FileMetaData) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var result = try runMultiAggregate(gpa, arena.allocator(), .{
+    var result = try @import("test_support.zig").runAgg(gpa, arena.allocator(), .{
         .inputs = inputs,
         .metas = meta[0..1],
         .aggregate = "count(*) AS c",
@@ -1097,7 +1099,7 @@ pub fn countResidualBudgetTrial(
     retained = false;
     tables[0].sketch = null;
     try runPhase(&workers, &cursor);
-    var want = try runMultiAggregate(gpa, a, .{
+    var want = try @import("test_support.zig").runAgg(gpa, a, .{
         .inputs = &inputs,
         .metas = meta[0..1],
         .aggregate = "count(*) AS c",
@@ -1189,7 +1191,7 @@ pub fn releasingOrderedTrial(
             .limit = 2,
             .offset = 1,
         };
-        var args: MultiAggArgs = .{
+        var args = try @import("test_support.zig").makeArgs(a, .{
             .inputs = &inputs,
             .metas = meta[0..1],
             .aggregate = agg,
@@ -1210,7 +1212,7 @@ pub fn releasingOrderedTrial(
                 .start = ReleasingScanWindow.start,
                 .abandon = ReleasingScanWindow.abandon,
             },
-        };
+        });
         const explanation = try explainAggregate(gpa, a, args);
         const known_null = for (meta.row_groups.items) |rg| {
             if ((rg.columns.items[0].meta_data.?.statistics.?.null_count orelse 0) > 0) break true;
@@ -1292,7 +1294,7 @@ pub fn denseProductScan(with_sum: bool) !void {
     @memset(groups, meta.row_groups.items[0]);
     meta.row_groups.items = groups;
     meta.num_rows *= 16;
-    var args: MultiAggArgs = .{
+    var args = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "product", .bytes = capture.bytes.items }},
         .metas = &.{meta},
         .aggregate = if (with_sum) "count(*) AS c,sum(v) AS s" else "count(*) AS c",
@@ -1301,14 +1303,14 @@ pub fn denseProductScan(with_sum: bool) !void {
         .parallelism = 1,
         .min_bytes_per_worker = 1,
         .result_order = .{
-            .keys = &.{.{ .column = if (with_sum) 3 else 2, .descending = true }},
+            .keys = &.{.{ .column = if (with_sum) @as(usize, 3) else 2, .descending = true }},
             .limit = 3,
             .offset = 1,
         },
         .dense = false,
         .max_memory = 4 << 20,
         .sketch_topk = .{ .cell_bits = 12 },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, args);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, args.result_order);
@@ -1416,12 +1418,12 @@ pub fn selectedIdentityReplayTrial(distinct: bool) !void {
         return error.SkipZigTest;
     defer gpa.free(bytes);
     const meta = try metadata.open(a, bytes);
-    const base: MultiAggArgs = .{
+    const base = try @import("test_support.zig").makeArgs(a, .{
         .inputs = &.{.{ .name = "selected-replay", .bytes = bytes }},
         .metas = &.{meta},
         .aggregate = if (distinct) "count(DISTINCT k) AS d,count(*) AS c" else "count(*) AS c,count(*) AS d",
         .group_by = if (distinct) "b" else "k,b,f",
-        .distinct_pairs = if (distinct) .on else .auto,
+        .distinct_pairs = if (distinct) @as(@FieldType(MultiAggArgs, "distinct_pairs"), .on) else .auto,
         .integer_records = false,
         .integer_records_min_rows = 0,
         .byte_records = false,
@@ -1430,11 +1432,11 @@ pub fn selectedIdentityReplayTrial(distinct: bool) !void {
         .min_bytes_per_worker = 1,
         .max_memory = 512 << 20,
         .result_order = .{
-            .keys = &.{.{ .column = if (distinct) 1 else 3, .descending = true }},
+            .keys = &.{.{ .column = if (distinct) @as(usize, 1) else 3, .descending = true }},
             .limit = 3,
             .offset = 2,
         },
-    };
+    });
     var want = try runMultiAggregate(gpa, a, base);
     defer want.deinit(gpa);
     try want.output.applyResultOrder(gpa, base.result_order);

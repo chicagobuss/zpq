@@ -1007,3 +1007,168 @@ test "key probe: string keys reuse lookup, fall back on duplicates, rebuild by_c
         try testing.expectEqualSlices(u32, &.{ 0, 65_536, 69_999, hash_join.EMPTY }, &rows_buf);
     }
 }
+
+test "key probe: codes-only string build reaches lookup.localDict and matches plain build" {
+    const str_plan: Plan = .{
+        .probe = .{ .producer = fact, .col_idx = 0, .sql = null },
+        .build = .{ .producer = dim, .col_idx = 0, .sql = null },
+        .selective = false,
+    };
+    const Probe = KeyProbe([]const u8, []const u8);
+    const drainAll = struct {
+        fn run(op: *Probe, batch: *const Batch, out: []Pair) ![]Pair {
+            const prep = try op.begin(.{ .producer = fact, .rows = .{ .batch = batch } });
+            var pr: [16]u32 = undefined;
+            var br: [16]u32 = undefined;
+            var cursor: hash_join.Cursor = .{};
+            var len: usize = 0;
+            while (true) {
+                var pairs: hash_join.Pairs = .{ .probe = &pr, .build = &br };
+                const done = try op.drain(&prep, &cursor, &pairs);
+                for (pr[0..pairs.len], br[0..pairs.len]) |p_row, b_row| {
+                    out[len] = .{ p_row, b_row };
+                    len += 1;
+                }
+                if (done) break;
+            }
+            return out[0..len];
+        }
+    }.run;
+    const compare = struct {
+        fn run(
+            coded_build: *const Batch,
+            plain_build: *const Batch,
+            probes: []const *const Batch,
+            want_loop: Loop,
+            want_unique: bool,
+            threads: usize,
+        ) !void {
+            var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+            var op_c: Probe = undefined;
+            try op_c.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = coded_build } }, threads);
+            defer op_c.deinit();
+            var op_p: Probe = undefined;
+            try op_p.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = plain_build } }, threads);
+            defer op_p.deinit();
+            try testing.expectEqual(want_loop, op_c.activeLoop());
+            try testing.expectEqual(want_loop, op_p.activeLoop());
+            try testing.expectEqual(want_unique, op_c.unique());
+            try testing.expectEqual(want_unique, op_p.unique());
+            for (probes, 0..) |pb, bi| {
+                var pc_buf: [16]Pair = undefined;
+                var pp_buf: [16]Pair = undefined;
+                const got_c = try drainAll(&op_c, pb, &pc_buf);
+                const got_p = try drainAll(&op_p, pb, &pp_buf);
+                try testing.expectEqualSlices(Pair, got_p, got_c);
+                if (want_unique) {
+                    var rows_c: [5]u32 = undefined;
+                    var rows_p: [5]u32 = undefined;
+                    for ([_]bool{ true, false }) |keep| {
+                        var sel_c = try selection.SelectionVector.init(testing.allocator, pb.num_rows);
+                        defer sel_c.deinit();
+                        var sel_p = try selection.SelectionVector.init(testing.allocator, pb.num_rows);
+                        defer sel_p.deinit();
+                        try op_c.probeAligned(.{ .producer = fact, .rows = .{ .batch = pb } }, bi, &sel_c, keep, rows_c[0..pb.num_rows], false);
+                        try op_p.probeAligned(.{ .producer = fact, .rows = .{ .batch = pb } }, bi, &sel_p, keep, rows_p[0..pb.num_rows], false);
+                        try testing.expectEqualSlices(u32, rows_p[0..pb.num_rows], rows_c[0..pb.num_rows]);
+                        for (0..pb.num_rows) |r| try testing.expectEqual(sel_p.isActive(r), sel_c.isActive(r));
+                    }
+                }
+            }
+        }
+    }.run;
+
+    const p_defs = [_]u32{ 1, 1, 1, 0, 1 };
+    const coded_probe: Batch = .{
+        .cols = &.{.{ .string = .{
+            .values = &.{},
+            .codes = &.{ 2, 0, 1, 0, 3 },
+            .dict = &.{ "alpha", "miss", "", "gamma" },
+            .def_levels = &p_defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } }},
+        .num_rows = 5,
+    };
+    const plain_probe: Batch = .{
+        .cols = &.{.{ .string = .{
+            .values = &.{ "", "alpha", "miss", "ignored", "gamma" },
+            .def_levels = &p_defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } }},
+        .num_rows = 5,
+    };
+    const probes = [_]*const Batch{ &coded_probe, &plain_probe };
+
+    // 1. Unique codes-only string build with non-identity codes (including empty string "").
+    const u_dict = [_][]const u8{ "beta", "", "alpha", "gamma" };
+    const u_codes = [_]u32{ 2, 1, 0, 3 };
+    const u_coded: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = &u_codes, .dict = &u_dict } }}, .num_rows = 4 };
+    const u_plain: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{ "alpha", "", "beta", "gamma" } } }}, .num_rows = 4 };
+    try compare(&u_coded, &u_plain, &probes, .lookup, true, 2);
+
+    // 2. Nullable codes-only build with rows > dict.len (bypasses pigeonhole at lookup.zig:2524, hits localDict).
+    const n_dict = [_][]const u8{ "gamma", "", "alpha" };
+    const n_codes = [_]u32{ 2, 0, 1, 2, 0 };
+    const n_defs = [_]u32{ 1, 0, 1, 0, 1 };
+    const n_coded: Batch = .{
+        .cols = &.{.{ .string = .{
+            .values = &.{},
+            .codes = &n_codes,
+            .dict = &n_dict,
+            .def_levels = &n_defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } }},
+        .num_rows = 5,
+    };
+    const n_plain: Batch = .{
+        .cols = &.{.{ .string = .{
+            .values = &.{ "alpha", "ignored1", "", "ignored2", "gamma" },
+            .def_levels = &n_defs,
+            .max_def = 1,
+            .has_nulls = true,
+        } }},
+        .num_rows = 5,
+    };
+    try compare(&n_coded, &n_plain, &probes, .lookup, true, 2);
+
+    // 3. Duplicate codes-only builds (rows > dict.len pigeonhole and rows <= dict.len repeated code) -> hash fallback.
+    const dup_pigeon_c: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = &.{ 2, 1, 0, 3, 2 }, .dict = &u_dict } }}, .num_rows = 5 };
+    const dup_pigeon_p: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{ "alpha", "", "beta", "gamma", "alpha" } } }}, .num_rows = 5 };
+    try compare(&dup_pigeon_c, &dup_pigeon_p, &probes, .hash, false, 1);
+
+    const dup_same_c: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = &.{ 2, 1, 2 }, .dict = &u_dict } }}, .num_rows = 3 };
+    const dup_same_p: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{ "alpha", "", "alpha" } } }}, .num_rows = 3 };
+    try compare(&dup_same_c, &dup_same_p, &probes, .hash, false, 1);
+
+    // 4. Multi-part (> 65,536 rows) unique codes-only string build across parallel parts.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big_n = 70_000;
+    const big_dict = try a.alloc([]const u8, big_n);
+    const big_codes = try a.alloc(u32, big_n);
+    for (0..big_n) |i| {
+        const rev = big_n - 1 - i;
+        big_dict[rev] = try std.fmt.allocPrint(a, "k{d:0>6}", .{i});
+        big_codes[i] = @intCast(rev);
+    }
+    const big_build: Batch = .{ .cols = &.{.{ .string = .{ .values = &.{}, .codes = big_codes, .dict = big_dict } }}, .num_rows = big_n };
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    var big_op: Probe = undefined;
+    try big_op.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = &big_build } }, 4);
+    defer big_op.deinit();
+    try testing.expectEqual(Loop.lookup, big_op.activeLoop());
+    try testing.expect(big_op.unique());
+    const probe_big: Batch = .{
+        .cols = &.{.{ .string = .{ .values = &.{ "k000000", "k065535", "k065536", "k069999", "missing" } } }},
+        .num_rows = 5,
+    };
+    var rows_buf: [5]u32 = undefined;
+    var sel = try selection.SelectionVector.init(testing.allocator, 5);
+    defer sel.deinit();
+    try big_op.probeAligned(.{ .producer = fact, .rows = .{ .batch = &probe_big } }, 0, &sel, true, &rows_buf, false);
+    try testing.expectEqualSlices(u32, &.{ 0, 65_535, 65_536, 69_999, hash_join.EMPTY }, &rows_buf);
+}

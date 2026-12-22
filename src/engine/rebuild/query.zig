@@ -1778,6 +1778,11 @@ const Run = struct {
         const parts_n = if (use_merge) BlockMerge.partsFor(n, r.ledger.limit) else 0;
         const live_tables = if (use_merge) @min(blocks, n) + parts_n else n;
         r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, live_tables));
+        // Mirror `scan/execute.zig:1917`: when tight memory constrained worker count, draw exact bytes for per-group
+        // DISTINCT sets instead of stranding speculative 4 KiB slack per group.
+        const prev_exact = r.ledger.exact_sets;
+        if (n < want) r.ledger.exact_sets = true;
+        defer r.ledger.exact_sets = prev_exact;
         const owners = try a.alloc(Op, if (n > 1) steps.len else 0);
         var owned: usize = 0;
         defer for (owners[0..owned]) |*op| switch (op.*) {

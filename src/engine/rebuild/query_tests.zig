@@ -5758,9 +5758,11 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     const ng = 4_000;
     const ks = try a.alloc(i64, n);
     const ds = try a.alloc(f64, n);
+    const cs = try a.alloc(i64, n);
     for (0..n) |i| {
         ks[i] = @intCast(i % ng);
         ds[i] = @as(f64, @floatFromInt(i % 29)) / 13.0;
+        cs[i] = @intCast((i / ng) % 6);
     }
     const dk = try a.alloc(i64, ng);
     for (0..ng) |i| dk[i] = @intCast(i);
@@ -5769,6 +5771,7 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
         .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
         .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
+        .{ .name = "c", .col = .{ .i64 = .{ .values = cs } }, .parquet_type = .INT64, .nullable = false },
     }, n, 4000);
     try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
         .{ .name = "k", .col = .{ .i64 = .{ .values = dk } }, .parquet_type = .INT64, .nullable = false },
@@ -5798,6 +5801,20 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
         if (threads == 8) try testing.expectEqual(@as(usize, 8), full_stats.workers);
         try testing.expectEqualStrings(ref, got);
     }
+
+    // Spilled per-group count(DISTINCT) sets draw exact bytes when tight memory settled `n < want`.
+    const sql_d = try std.fmt.allocPrint(
+        a,
+        "SELECT f.k, count(DISTINCT f.c) AS dc, stddev_samp(f.d) AS sds FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY f.k ORDER BY f.k",
+        .{ p_f, p_d },
+    );
+    const ref_d = try planTextWith(sql_d, 64 << 20, null, &why, .{ .threads = 1 });
+    defer testing.allocator.free(ref_d);
+    var d_stats: Stats = .{};
+    const tight_d = try planTextWith(sql_d, 3 * 1024 * 1024, &d_stats, &why, .{ .threads = 8 });
+    defer testing.allocator.free(tight_d);
+    try testing.expect(d_stats.workers >= 2 and d_stats.workers < 8);
+    try testing.expectEqualStrings(ref_d, tight_d);
 }
 
 test "rebuild query: footer rule streams filtered fact on order-showing joins" {

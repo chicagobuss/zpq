@@ -154,7 +154,7 @@ pub const Pipe = struct {
         const intact: aggregate.Intact = .{ .ctx = p, .check = struct {
             fn check(_: *const anyopaque) anyerror!void {}
         }.check };
-        return aggregate.answerAggregate(ctx, arena, args, &made.result, &p.store.budget, &t, .{}, intact, null);
+        return aggregate.answerAggregate(ctx, arena, args, &made.result, &p.store.budget, &t, .{}, intact, null, null);
     }
 };
 

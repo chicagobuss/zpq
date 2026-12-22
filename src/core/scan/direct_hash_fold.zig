@@ -759,9 +759,10 @@ pub fn admit(
     if (args.start_reads != null and args.taken == null) return null;
     // HAVING and ORDER BY ... LIMIT over post-aggregate expressions evaluate in Phase 2 (`PostPlan`),
     // using the unmasked `post_order` while keeping `result_order` masked for every other strategy.
+    const bound_layout = if (args.bound_aggregate) |b| b.layout else null;
     const post_order: ?expr_ast.ResultOrder = if (args.result_order.post) blk: {
-        const po = args.post_order orelse return null;
-        const sc = args.select_cols orelse return null;
+        const po = args.post_order orelse if (bound_layout) |lay| lay.semantic_order else return null;
+        const sc = args.select_cols orelse if (bound_layout) |lay| lay.select_cols else return null;
         if (sc.len + po.hidden.len > result_program.max_post_cols) return null;
         break :blk po;
     } else null;
@@ -780,7 +781,7 @@ pub fn admit(
     const outputs = outputs_opt orelse return null;
     for (outputs) |out| if (out.derived != null) return null;
     const order = post_order orelse args.result_order;
-    const order_width = if (post_order) |po| args.select_cols.?.len + po.hidden.len else outputs.len;
+    const order_width = if (post_order) |po| (args.select_cols orelse bound_layout.?.select_cols).len + po.hidden.len else outputs.len;
     if (order.having) |h| if (!havingInBounds(h.*, order_width)) return null;
     var keep_limit: ?usize = null;
     if (if (order.limit) |lim| order.offset +| lim else order.having_keep) |keep_u64| {
@@ -3893,7 +3894,12 @@ fn runCharged(
         .membership = membership_stats,
         .timings = result_timings,
         .output = output,
-        .visible_cols = if (args.result_order.hidden.len > 0)
+        .visible_cols = if (args.bound_aggregate) |b|
+            (if (b.layout) |l| l.visible_count else if (args.result_order.hidden.len > 0)
+                (if (args.select_cols) |sc| scan_binding.scanColumns(sc) else null)
+            else
+                null)
+        else if (args.result_order.hidden.len > 0)
             (if (args.select_cols) |sc| scan_binding.scanColumns(sc) else null)
         else
             null,

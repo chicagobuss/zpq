@@ -472,6 +472,21 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         }
 
         // or group-by wins, then write, then the legacy single-file diagnostics.
+        if (qa.plan_source == null and (req.aggregate != null or req.group_by != null)) {
+            var flags_arena = std.heap.ArenaAllocator.init(allocator);
+            defer flags_arena.deinit();
+            const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(flags_arena.allocator(), .{
+                .aggregate = req.aggregate,
+                .group_by = req.group_by,
+                .filter = req.filter,
+                .column_order = req.column_order,
+                .rules = zpq.core.meaning.Rules.flags,
+            });
+            qa.plan_source = engine.meaning_plan.source(&parsed);
+            const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
+            const p = profiler orelse return response;
+            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+        }
         if (qa.kind() != .rows) {
             const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
             const p = profiler orelse return response;

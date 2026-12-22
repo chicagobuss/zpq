@@ -25,6 +25,7 @@ pub const json_string = @import("engine/json_string.zig");
 pub const env = @import("engine/env.zig");
 pub const projection = @import("engine/projection.zig");
 pub const syntax_plan = @import("engine/syntax_plan.zig");
+pub const meaning_plan = @import("engine/meaning_plan.zig");
 pub const join = @import("engine/join.zig");
 pub const join_stage = @import("engine/join_stage.zig");
 pub const join_fold = @import("engine/join_fold.zig");

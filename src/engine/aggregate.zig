@@ -308,7 +308,8 @@ fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *co
     answer.result.files_in = args.inputs.len;
     if (args.result_order.hidden.len > 0) answer.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
     const intact: Intact = .{ .ctx = joined, .check = HashJoin.intact };
-    return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null);
+    const bound_layout = if (scan_args.bound_aggregate) |b| b.layout else null;
+    return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null, bound_layout);
 }
 
 /// A GROUP BY answer whose fetched values wait as their keys (`AggOutput.deferred_fetch`) gets them now when the
@@ -426,16 +427,32 @@ fn executeAggregateOver(
             const m = joinedMetas(arena, opened, args, null, prof) catch break :steer;
             steer_metas = m;
             const meta0 = m[0];
-            var probe_args: scan.MultiAggArgs = .{
-                .inputs = &.{},
-                .aggregate = agg_str,
-                .group_by = args.group_by,
-                .select_cols = args.select_cols,
-                .result_order = cut_args.result_order,
-                .bound_aggregate = try args.boundAggregate(arena, &meta0),
+            const bound_opt = try args.boundAggregate(arena, &meta0);
+            const cut_shape: scan.CutShape = if (bound_opt) |b|
+                if (b.layout) |l| l.cut else cut: {
+                    var probe_args: scan.MultiAggArgs = .{
+                        .inputs = &.{},
+                        .aggregate = agg_str,
+                        .group_by = args.group_by,
+                        .select_cols = args.select_cols,
+                        .result_order = cut_args.result_order,
+                        .bound_aggregate = b,
+                    };
+                    probe_args.column_order = args.column_order;
+                    break :cut scan.cutShape(arena, &meta0, probe_args);
+                }
+            else cut: {
+                var probe_args: scan.MultiAggArgs = .{
+                    .inputs = &.{},
+                    .aggregate = agg_str,
+                    .group_by = args.group_by,
+                    .select_cols = args.select_cols,
+                    .result_order = cut_args.result_order,
+                };
+                probe_args.column_order = args.column_order;
+                break :cut scan.cutShape(arena, &meta0, probe_args);
             };
-            probe_args.column_order = args.column_order;
-            switch (scan.cutShape(arena, &meta0, probe_args)) {
+            switch (cut_shape) {
                 .count => io_policy.profile = .mmap,
                 .count_distinct, .first_keys => if (cfg.census) {
                     io_policy.profile = .mmap;
@@ -613,7 +630,8 @@ fn executeAggregateOver(
         try intact.check(intact.ctx);
         return pipedResult(&r, t, probed);
     }
-    return answerAggregate(ctx, arena, args, &r, &ledger, &t, probed, intact, fingerprint);
+    const bound_layout = if (scan_args.bound_aggregate) |b| b.layout else null;
+    return answerAggregate(ctx, arena, args, &r, &ledger, &t, probed, intact, fingerprint, bound_layout);
 }
 
 /// A stage whose groups went to the query that reads them: what it read, and no answer.
@@ -654,6 +672,7 @@ pub fn answerAggregate(
     probed: membership.Stats,
     intact: Intact,
     fingerprint: ?[16]u8,
+    bound_layout: ?*const @import("../core/meaning.zig").ResultLayout,
 ) !AggResult {
     const trace_tail = engine_env.envFlag(ctx.env, "ZPQ_JOIN_TRACE");
     defer {
@@ -664,21 +683,24 @@ pub fn answerAggregate(
     errdefer r.output.deinit(ctx.gpa);
     // ORDER BY keys index the SELECT list then the hidden terms, which GROUP BY rows follow column for column; with
     // computed columns they index the wider row `ResultProgram` makes.
-    const post = args.result_order.post;
-    if (!post) if (r.output.group_cols) |cols| for (args.result_order.keys) |key| std.debug.assert(key.column < cols.len);
+    const order = if (bound_layout) |l| l.semantic_order else args.result_order;
+    const post = order.post;
+    const select = if (post) (if (bound_layout) |l| l.select_cols else args.select_cols.?) else &.{};
+    if (!post) if (r.output.group_cols) |cols| for (order.keys) |key| std.debug.assert(key.column < cols.len);
     const grouped = r.output.group_rows != null;
     if (post and !grouped) try scalarAsRows(ctx.gpa, r);
     const program: ResultProgram = .{
-        .order = args.result_order,
+        .order = order,
         .visible = r.visible_cols,
-        .select = if (post) args.select_cols.? else &.{},
+        .select = select,
         .calls = r.state.agg_calls,
         .sources = r.state.agg_sources,
         .workers = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env),
         .budget = ledger,
+        .post_plan = if (bound_layout) |l| if (l.post_plan) |*pp| pp else null else null,
     };
     // Only rows repeat: an answer in another form would show each group once, which is not the join's rows.
-    if (args.result_order.repeat != null and !grouped) return error.JoinRowsNotSupported;
+    if (order.repeat != null and !grouped) return error.JoinRowsNotSupported;
     var tail_start = if (trace_tail) nowMonoNs() else 0;
     const late = try fetchBeforeCut(ctx.gpa, &r.output, program);
     if (trace_tail) tail_start = traceTail("fetch before cut", tail_start);

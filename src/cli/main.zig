@@ -985,7 +985,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     var limit = options.limit;
     const row_group = options.row_group;
     var group_by = options.group_by;
-    const plan_source = if (sql) |b| b.plan_source else null;
+    var plan_source = if (sql) |b| b.plan_source else null;
     const remote_join = if (sql) |b| b.remote_join else false;
     var select_cols = options.select_cols;
     var result_order = options.result_order;
@@ -1117,6 +1117,18 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         return error.BadArgs;
     }
     if (group_by != null) result_order.limit = if (limit) |n| @intCast(n) else result_order.limit;
+    if (plan_source == null and (aggregate != null or group_by != null)) {
+        const parsed = try arena.create(zpq.core.meaning.ParsedQuery);
+        parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(arena, .{
+            .aggregate = aggregate,
+            .group_by = group_by,
+            .filter = filter,
+            .column_order = column_order,
+            .result_order = result_order,
+            .rules = zpq.core.meaning.Rules.flags,
+        });
+        plan_source = engine.meaning_plan.source(parsed);
+    }
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
     defer publication.abort();
     const engine_output = if (explain) output else if (to_stdout) null else publication.prepare(io, output, if (options.protect.len == 0) inputs else try std.mem.concat(arena, []const u8, &.{ inputs, options.protect })) catch |err| {

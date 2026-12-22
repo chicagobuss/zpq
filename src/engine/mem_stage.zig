@@ -1554,6 +1554,7 @@ pub fn tryExecuteScalarAgg(
         .{},
         .{ .ctx = &dummy, .check = NoopCheck.check },
         null,
+        null,
     );
 }
 

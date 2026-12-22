@@ -44,6 +44,9 @@ pub const Query = union(enum) {
 pub const Options = struct {
     trust_stats: bool,
     nested_output: bool,
+    ledger: ?*memory.SharedBudget = null,
+    tree_plans: bool = false,
+    attach_program: bool = true,
 };
 
 /// Immutable syntax may be reused; the cache belongs to one invocation, never to this source.
@@ -70,11 +73,16 @@ pub const Cache = struct {
     held: usize = 0,
     /// `Context.tuning.tree_plans`: the programs this cache builds plan from the trees.
     tree_plans: bool = false,
-    query: ?Query = null,
-    schema_items: []const schema.SchemaElement = &.{},
+    first: ?Entry = null,
     extra: ?*Entry = null,
 
-    const Entry = struct { query: Query, schema_items: []const schema.SchemaElement, next: ?*Entry };
+    const Entry = struct {
+        schema_items: []const schema.SchemaElement,
+        query: ?Query = null,
+        err: ?anyerror = null,
+        diag: Diag = .{},
+        next: ?*Entry = null,
+    };
 
     fn sameBinding(a: []const schema.SchemaElement, b: []const schema.SchemaElement) bool {
         if (a.ptr == b.ptr and a.len == b.len) return true;
@@ -92,7 +100,11 @@ pub const Cache = struct {
         diag: ?*Diag,
         options: Options,
     ) !Query {
-        var query = try source.bind_fn(source.context, arena, meta, diag, options);
+        var bind_opts = options;
+        bind_opts.ledger = self.ledger;
+        bind_opts.tree_plans = self.tree_plans;
+        bind_opts.attach_program = !source.settled;
+        var query = try source.bind_fn(source.context, arena, meta, diag, bind_opts);
         switch (query) {
             .projection => if (source.kind != .rows) return error.InvalidBoundPlan,
             .aggregate => |a| {
@@ -100,6 +112,11 @@ pub const Cache = struct {
                     return error.InvalidBoundPlan;
                 if ((a.keys == null) != (a.outputs == null)) return error.InvalidBoundPlan;
             },
+        }
+        // `core/meaning.zig` already applies `trust_stats` and attaches the expression program once.
+        if (query == .aggregate and query.aggregate.layout != null) {
+            if (!source.settled) self.held += query.aggregate.program_charged;
+            return query;
         }
         if (source.settled) return query;
         if (options.trust_stats) switch (query) {
@@ -157,9 +174,9 @@ pub const Cache = struct {
     /// no row the answer comes from fails (`join_topk.zig`). First, so the rows it passes over are not looked up; a
     /// join's lookups keep their order, the main one last.
     pub fn narrow(self: *Cache, arena: std.mem.Allocator, extra: filter_ast.Filter) !void {
-        if (self.query) |*q| try narrowQuery(arena, q, extra);
+        if (self.first) |*e| if (e.query) |*q| try narrowQuery(arena, q, extra);
         var entry = self.extra;
-        while (entry) |e| : (entry = e.next) try narrowQuery(arena, &e.query, extra);
+        while (entry) |e| : (entry = e.next) if (e.query) |*q| try narrowQuery(arena, q, extra);
     }
 
     fn narrowQuery(arena: std.mem.Allocator, query: *Query, extra: filter_ast.Filter) !void {
@@ -184,6 +201,18 @@ pub const Cache = struct {
         self.held = 0;
     }
 
+    fn insert(self: *Cache, arena: std.mem.Allocator, items: []const schema.SchemaElement) !*Entry {
+        const copied = try arena.dupe(schema.SchemaElement, items);
+        if (self.first == null) {
+            self.first = .{ .schema_items = copied };
+            return &self.first.?;
+        }
+        const e = try arena.create(Entry);
+        e.* = .{ .schema_items = copied, .next = self.extra };
+        self.extra = e;
+        return e;
+    }
+
     pub fn get(
         self: *Cache,
         source: Source,
@@ -192,21 +221,38 @@ pub const Cache = struct {
         diag: ?*Diag,
         options: Options,
     ) !*const Query {
-        if (self.query == null) {
-            self.query = try self.bind(source, arena, meta, diag, options);
-            self.schema_items = meta.schema.items;
-        }
-        if (sameBinding(self.schema_items, meta.schema.items)) return &self.query.?;
+        if (self.first) |*e| if (sameBinding(e.schema_items, meta.schema.items)) {
+            if (e.err) |err| {
+                if (diag) |d| d.* = e.diag;
+                return err;
+            }
+            return &e.query.?;
+        };
         var entry = self.extra;
         while (entry) |e| : (entry = e.next) {
-            if (sameBinding(e.schema_items, meta.schema.items)) return &e.query;
+            if (sameBinding(e.schema_items, meta.schema.items)) {
+                if (e.err) |err| {
+                    if (diag) |d| d.* = e.diag;
+                    return err;
+                }
+                return &e.query.?;
+            }
         }
         // Bind each distinct schema as the legacy per-input planner did; never reuse an INT32 proof for INT64.
         // Consumers retain their schema validation and diagnostics, including errors from binding a missing column.
-        const query = try self.bind(source, arena, meta, diag, options);
-        const e = try arena.create(Entry);
-        e.* = .{ .query = query, .schema_items = meta.schema.items, .next = self.extra };
-        self.extra = e;
-        return &e.query;
+        var local_diag: Diag = if (diag) |d| d.* else .{};
+        const query = self.bind(source, arena, meta, &local_diag, options) catch |err| {
+            if (diag) |d| d.* = local_diag;
+            if (err != error.OutOfMemory and err != error.ExceededMemoryBudget) {
+                const slot = try self.insert(arena, meta.schema.items);
+                slot.err = err;
+                slot.diag = local_diag;
+            }
+            return err;
+        };
+        if (diag) |d| d.* = local_diag;
+        const slot = try self.insert(arena, meta.schema.items);
+        slot.query = query;
+        return &slot.query.?;
     }
 };

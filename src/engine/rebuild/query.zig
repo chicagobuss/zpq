@@ -1571,6 +1571,10 @@ const Run = struct {
         const charged = r.charged.allocator();
         // A tuple holds one row of every relation: each one but the fact is one step's build (`joinOrder`).
         if (p.joins.len == 0 and p.relations.len != 1) return r.no(.from);
+        const agg_sources = try a.alloc(?schema.SchemaElement, p.agg_sources.len);
+        for (agg_sources, p.agg_sources) |*to, from| {
+            to.* = if (from) |elem| try mem_stage.cloneSchemaElem(a, elem, null) else null;
+        }
         const q: BoundQuery = .{
             .calls = try a.dupe(agg.AggCall, p.aggregate.calls),
             .filter = null,
@@ -1578,11 +1582,8 @@ const Run = struct {
             .outputs = p.aggregate.outputs,
             .error_keys = p.aggregate.keys,
             .error_outputs = p.aggregate.outputs,
-            .sources = try a.alloc(?schema.SchemaElement, p.agg_sources.len),
+            .sources = agg_sources,
         };
-        for (q.sources, p.agg_sources) |*to, from| {
-            to.* = if (from) |elem| try mem_stage.cloneSchemaElem(a, elem, null) else null;
-        }
         // As `join_fold.takes`: without GROUP BY nothing charges a set of distinct values (the states' sets have no
         // budget, and the shipping merge of them none either), so the shape is refused before any of it folds.
         if (q.keys == null) for (q.calls) |call| if (call.func == .count_distinct) return r.no(.select_item);

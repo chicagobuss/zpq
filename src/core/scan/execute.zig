@@ -709,7 +709,7 @@ pub const BoundQueryPhase = struct {
     outputs: ?[]const BoundOutputColumn,
     error_keys: ?[]const expr_ast.Expr,
     error_outputs: ?[]const BoundOutputColumn,
-    sources: []?schema.SchemaElement,
+    sources: []const ?schema.SchemaElement,
     /// What the fragments' program holds on the query's ledger; the caller gives it back when the query ends.
     program_charged: usize = 0,
 };
@@ -778,19 +778,23 @@ pub fn bindAggregateQuery(arena: std.mem.Allocator, args: MultiAggArgs, meta0: *
         program_charged = try roots.attachWith(arena, meta0, .{ .budget = args.ledger, .tree_plans = args.tuning.tree_plans });
     }
     errdefer if (args.ledger) |l| l.release(program_charged);
-    try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
+    const bound_layout = if (args.bound_aggregate) |bound| bound.layout else null;
+    if (bound_layout == null) try refuseRepeated(arena, meta0, agg_calls, group_by_keys, args.diag);
     var key_names = try KeyNames.init(arena, meta0, group_by_items orelse &.{});
     key_names.sql = sqlBound(args.select_cols);
     if (args.bound_aggregate == null) try nameUnaliasedAggs(arena, agg_calls, &key_names);
-    const agg_sources = try arena.alloc(?schema.SchemaElement, agg_calls.len);
-    for (agg_calls, agg_sources) |call, *src| src.* = passThroughSource(call, meta0);
+    const agg_sources: []const ?schema.SchemaElement = if (bound_layout) |lay| lay.agg_sources else blk: {
+        const srcs = try arena.alloc(?schema.SchemaElement, agg_calls.len);
+        for (agg_calls, srcs) |call, *src| src.* = passThroughSource(call, meta0);
+        break :blk srcs;
+    };
     var group_outputs: ?[]const BoundOutputColumn = if (args.bound_aggregate) |bound| bound.outputs else if (group_by_items != null)
         try bindGroupOutputs(arena, &key_names, agg_calls, meta0, args)
     else blk: {
         try checkAggAliases(agg_calls, args.diag);
         break :blk null;
     };
-    if (args.result_order.having) |h| try checkHavingLanes(arena, h.*, group_outputs, agg_calls, group_by_keys);
+    if (bound_layout == null) if (args.result_order.having) |h| try checkHavingLanes(arena, h.*, group_outputs, agg_calls, group_by_keys);
     const error_group_keys = group_by_keys;
     const error_outputs = group_outputs;
     if (args.dependent_keys and !args.unordered) if (group_by_keys) |keys| {
@@ -2857,7 +2861,12 @@ fn prepareAggregateWithMetas(
         .distinct_pairs = pairs_used,
         .dense_aggregate = dense_merged and dense_verified,
         .reasons = scan_plan.reasons,
-        .visible_cols = if (args.result_order.hidden.len > 0) scanColumns(args.select_cols.?) else null,
+        .visible_cols = if (args.bound_aggregate) |b|
+            (if (b.layout) |l| l.visible_count else if (args.result_order.hidden.len > 0) scanColumns(args.select_cols.?) else null)
+        else if (args.result_order.hidden.len > 0)
+            scanColumns(args.select_cols.?)
+        else
+            null,
         .state = .{
             .accumulators = accumulators,
             .agg_calls = agg_calls,

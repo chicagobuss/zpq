@@ -53,8 +53,12 @@ pub fn refused(args: QueryArgs) bool {
         return true;
     if (args.select != null or args.columns != null) return true;
     if (args.plan_source) |ps| {
-        const q = @import("syntax_plan.zig").syntaxOf(ps) orelse return true;
-        if (q.join != null or q.row_keys.len > 0 or q.hidden.len > 0) return true;
+        if (@import("meaning_plan.zig").parsedOf(ps)) |p| {
+            if (p.join != null or p.hidden.len > 0 or p.column_order != null) return true;
+        } else {
+            const q = @import("syntax_plan.zig").syntaxOf(ps) orelse return true;
+            if (q.join != null or q.row_keys.len > 0 or q.hidden.len > 0) return true;
+        }
     }
     return false;
 }
@@ -816,7 +820,7 @@ fn foldOnce(
     };
     const check: Check = .{ .mapped = mapped, .path = path };
     ledger.limit -= core_memory.finalize_allowance;
-    return aggregate.answerAggregate(ctx, pass, args, &r, &ledger, &t, .{}, .{ .ctx = &check, .check = Check.check }, null);
+    return aggregate.answerAggregate(ctx, pass, args, &r, &ledger, &t, .{}, .{ .ctx = &check, .check = Check.check }, null, null);
 }
 
 /// Chunk `i`'s own pages, dropped from the mapping once it is parsed: they stay in the page cache, so a later read (a

@@ -1605,6 +1605,7 @@ test "regression: a footer-only S3 open leaves the plan cache bound to footers t
     const metas = try materializeMetas(a, opened, null, null);
     _ = (try args.boundAggregate(a, &metas[0])).?;
     // The planning binding is the one the opened footers use: same schema, nothing bound twice.
-    try std.testing.expectEqual(metas[0].schema.items.ptr, cache.schema_items.ptr);
+    try std.testing.expect(cache.first != null and cache.first.?.query != null);
+    try std.testing.expectEqual(@as(?usize, null), metadata.schemaMismatch(metas[0].schema.items, cache.first.?.schema_items, .exact));
     try std.testing.expect(cache.extra == null);
 }

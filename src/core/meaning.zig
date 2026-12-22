@@ -17,6 +17,7 @@ const expr_ast = @import("expr/ast.zig");
 const expr_agg = @import("expr/agg.zig");
 const expr_parser = @import("expr/parser.zig");
 const program = @import("expr/program.zig");
+const program_check = @import("expr/program_check.zig");
 const filter_ast = @import("filter/ast.zig");
 const filter_parser = @import("filter/parser.zig");
 const scan_types = @import("scan/types.zig");
@@ -174,6 +175,8 @@ pub const BindOptions = struct {
     trust_stats: bool = false,
     ledger: ?*memory.SharedBudget = null,
     tree_plans: bool = false,
+    /// When false, the caller attaches the expression program after its own tree rewrites and calls
+    /// `scan_binding.refuseRepeated` (as `engine/join.zig` does).
     attach_program: bool = true,
     diag: ?*Diag = null,
 };
@@ -382,14 +385,15 @@ pub fn bindAggregate(
             .keys = keys_exprs orelse &.{},
             .filter = if (filter_opt) |*f| f else null,
         };
-        break :blk try roots.attachWith(arena, resolver.meta, .{
+        const charged = try roots.attachWith(arena, resolver.meta, .{
             .budget = opts.ledger,
             .tree_plans = opts.tree_plans,
         });
+        errdefer if (opts.ledger) |l| l.release(charged);
+        try scan_binding.refuseRepeated(arena, resolver.meta, calls, keys_exprs, opts.diag);
+        break :blk charged;
     } else 0;
     errdefer if (opts.ledger) |l| l.release(program_charged);
-
-    try scan_binding.refuseRepeated(arena, resolver.meta, calls, keys_exprs, opts.diag);
 
     const select_cols = if (parsed.columns.len > 0)
         try bindSyntaxColumns(arena, parsed.columns, resolver, rules, opts.diag)
@@ -1054,4 +1058,44 @@ test "meaning: unary plus folds without consuming recursion depth" {
     // Unary plus still rejects non-numeric operands.
     const p_str = try ParsedQuery.parseFlags(a, .{ .aggregate = "sum(+'a')" });
     try t.expectError(error.TypeMismatch, bindAggregate(a, &p_str, str.resolver(), .{}));
+}
+
+test "meaning: refuseRepeated runs only with an attached program and has zero fallbacks" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const saved = program_check.forced;
+    program_check.forced = true;
+    defer program_check.forced = saved;
+    const before = program_check.counters.fallbacks.load(.monotonic);
+
+    var flat = [_]schema.SchemaElement{
+        testRootElem(2),
+        testColElem("k", .INT64, .OPTIONAL, null),
+        testColElem("v", .INT64, .OPTIONAL, null),
+    };
+    const flat_meta = makeTestMeta(&flat);
+    const flat_str = SingleTableResolver.init(&flat_meta);
+    const p_flat = try ParsedQuery.parseFlags(a, .{
+        .aggregate = "sum(v * v + 1) AS s",
+        .group_by = "(k * k + 1) AS gk",
+    });
+    _ = try bindAggregate(a, &p_flat, flat_str.resolver(), .{ .attach_program = false });
+    try t.expectEqual(before, program_check.counters.fallbacks.load(.monotonic));
+
+    var nested = [_]schema.SchemaElement{
+        testRootElem(1),
+        .{ .type = null, .type_length = null, .repetition_type = .OPTIONAL, .name = "l", .num_children = 1, .scale = null, .precision = null, .field_id = null },
+        .{ .type = null, .type_length = null, .repetition_type = .REPEATED, .name = "list", .num_children = 1, .scale = null, .precision = null, .field_id = null },
+        testColElem("element", .INT64, .OPTIONAL, null),
+    };
+    const nested_meta = makeTestMeta(&nested);
+    const nested_str = SingleTableResolver.init(&nested_meta);
+    const p_agg = try ParsedQuery.parseFlags(a, .{ .aggregate = "sum(l.list.element * l.list.element + 1) AS s" });
+    try t.expectError(error.NestedAggregateNotSupported, bindAggregate(a, &p_agg, nested_str.resolver(), .{ .attach_program = true }));
+    const p_key = try ParsedQuery.parseFlags(a, .{ .aggregate = "count(*) AS c", .group_by = "(l.list.element * l.list.element + 1) AS g" });
+    try t.expectError(error.NestedGroupKeyNotSupported, bindAggregate(a, &p_key, nested_str.resolver(), .{ .attach_program = true }));
+    try t.expectEqual(before, program_check.counters.fallbacks.load(.monotonic));
 }

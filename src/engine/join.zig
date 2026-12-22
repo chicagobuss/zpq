@@ -14,6 +14,7 @@ const plan_facts = @import("../core/expr/plan_facts.zig");
 const filters = @import("../core/filter/parser.zig");
 const lookup = @import("../core/join/lookup.zig");
 const core_memory = @import("../core/memory.zig");
+const scan_binding = @import("../core/scan/binding.zig");
 const local_fs = @import("../local_fs.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const plans = @import("bound_plan.zig");
@@ -468,6 +469,7 @@ pub const Prepared = struct {
             .filter = if (a.filter) |*f| f else null,
         };
         self.program_bytes += try roots.attachWith(arena, meta, .{ .budget = self.ledger, .tree_plans = self.tuning.tree_plans });
+        try scan_binding.refuseRepeated(arena, meta, a.calls, a.keys, diag);
         if (admit) {
             const g = groupJoin(self.charge.allocator(), j, a.*, meta) catch |err| {
                 Diag.setInput(diag, j.build_name, null);
@@ -1399,4 +1401,74 @@ test "a build of many rows is refused when a key repeats anywhere, and only then
             } else try std.testing.expectEqual(@as(usize, n), (try built).n);
         };
     }
+}
+
+test "join bind runs refuseRepeated after attaching the program with zero fallbacks" {
+    const fact = "ci/fixtures/parquet/list_int64.parquet";
+    std.Io.Dir.cwd().access(std.testing.io, fact, .{}) catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const sql_parser = @import("../core/expr/sql_parser.zig");
+    const meaning = @import("../core/meaning.zig");
+    const meaning_plan = @import("meaning_plan.zig");
+
+    const saved = program_check.forced;
+    program_check.forced = true;
+    defer program_check.forced = saved;
+    const before = program_check.counters.fallbacks.load(.monotonic);
+
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().copyFile(fact, tmp.dir, "dim.parquet", std.testing.io, .{});
+    var dim_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dim = try std.fmt.bufPrint(&dim_buf, "{s}/dim.parquet", .{tmp.path});
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sql = try std.fmt.allocPrint(
+        arena,
+        "SELECT f.id * f.id + 1 AS gk, sum(f.id * f.id + 1) AS s FROM '{s}' f JOIN '{s}' d ON f.id = d.id GROUP BY f.id * f.id + 1",
+        .{ fact, dim },
+    );
+    var schemas: LocalSchemas = .{ .arena = arena };
+    defer schemas.deinit();
+    const pq = (try sql_parser.parseSqlJoinPlan(arena, sql, .{
+        .ctx = &schemas,
+        .footer = LocalSchemas.footer,
+    })).?;
+    const inner = try meaning_plan.sqlSource(arena, pq.syntax.?, pq.result_order);
+    const args: types.QueryArgs = .{
+        .inputs = &.{fact},
+        .plan_source = inner,
+        .filter = pq.filter_str,
+        .select = pq.select_str,
+        .select_cols = pq.select_cols,
+        .parallelism = 1,
+    };
+    var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+    const p = (try prepare(.{ .gpa = gpa, .env = .empty, .io = std.testing.io }, arena, args, &ledger)).?;
+    defer p.release();
+    const opened = try open(arena, fact);
+    defer opened.map.?.unmap();
+    var meta = opened.meta;
+    try p.extend(arena, &meta);
+
+    var c1: plans.Cache = .{ .ledger = &ledger };
+    _ = try c1.get(p.source(inner), arena, &meta, null, .{ .trust_stats = false, .nested_output = false });
+
+    const p_agg = try meaning.ParsedQuery.parseFlags(arena, .{ .aggregate = "sum(l.list.element * l.list.element + 1) AS s" });
+    var c2: plans.Cache = .{ .ledger = &ledger };
+    try std.testing.expectError(
+        error.NestedAggregateNotSupported,
+        c2.get(p.source(meaning_plan.source(&p_agg)), arena, &meta, null, .{ .trust_stats = false, .nested_output = false }),
+    );
+
+    const p_key = try meaning.ParsedQuery.parseFlags(arena, .{ .aggregate = "count(*) AS c", .group_by = "(l.list.element * l.list.element + 1) AS g" });
+    var c3: plans.Cache = .{ .ledger = &ledger };
+    try std.testing.expectError(
+        error.NestedGroupKeyNotSupported,
+        c3.get(p.source(meaning_plan.source(&p_key)), arena, &meta, null, .{ .trust_stats = false, .nested_output = false }),
+    );
+
+    try std.testing.expectEqual(before, program_check.counters.fallbacks.load(.monotonic));
 }

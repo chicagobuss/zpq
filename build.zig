@@ -285,6 +285,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     cli_zpq.root.addImport("cli_version", cli_version.createModule());
     const cli = b.addExecutable(.{ .name = "zpq", .root_module = cli_zpq.root });
     addCpuStart(b, cli, target);
+    alignText(b, cli, target, optimize);
     declareLlvmMemory(cli, optimize, mem_cli, false);
 
     // The correctness runner: JSON cases, in-process zpq, the DuckDB CLI as the oracle.
@@ -335,6 +336,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
             lib.use_llvm = true;
             lib.use_lld = true;
         }
+        alignText(b, lib, target, optimize);
         declareLlvmMemory(lib, optimize, if (linkage == .dynamic) mem_libzpq_shared else mem_libzpq_static, elf_dynamic);
         libs[i] = lib;
     }
@@ -739,6 +741,13 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.addArg("--tls");
             r.addArtifactArg(t[0]);
             r.addArg(b.fmt("{d}", .{t[1] + (32 << 10)}));
+        }
+        // Optimized Linux CLI and libzpq align every Zig function to 64 bytes via src/align.ld (>50% of all ELF
+        // functions including prebuilt C archives; unaligned binaries sit around 25%).
+        for ([_]*std.Build.Step.Compile{ fast.cli, fast.libzpq_shared }) |bin| {
+            r.addArg("--align");
+            r.addArtifactArg(bin);
+            r.addArg("50");
         }
     };
     // The Linux release binaries are static musl, whose main-thread stack bounds glibc's tests would never see: the
@@ -1296,6 +1305,16 @@ fn addCpuStart(b: *std.Build, exe: *std.Build.Step.Compile, target: std.Build.Re
     module.addCSourceFile(.{ .file = b.path("src/cpu_start.c"), .flags = &.{ "-ffreestanding", "-fno-builtin" } });
     exe.root_module.addObject(b.addObject(.{ .name = "cpu-start", .root_module = module }));
     exe.entry = .{ .symbol_name = "zpq_cpu_start" };
+}
+
+/// Start every function on a 64-byte cache line in optimized Linux CLI and libzpq builds so unrelated
+/// code-size changes do not shift hot loops onto worse fetch or uop-cache addresses.
+fn alignText(b: *std.Build, step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    if (target.result.os.tag != .linux or (optimize != .fast and optimize != .small)) return;
+    step.link_function_sections = true;
+    if (step.kind == .exe or step.linkage == .dynamic) {
+        step.setLinkerScript(b.path("src/align.ld"));
+    }
 }
 
 const Binary = enum { cli, lambda };

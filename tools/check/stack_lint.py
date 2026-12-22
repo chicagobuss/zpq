@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stack lints: the C parser's call cycles, and the TLS a thread's stack gives up.
+"""Stack lints: the C parser's call cycles, thread-stack TLS usage, and function text alignment.
 
 C: every function liteparser defines, with what it calls, as clang's own call graph has them (the recursion sits in
 macros, so only the compiler's view is exact); a cycle outside the unparser's is a failure unless it is one of the
@@ -9,6 +9,10 @@ only shrinks.
 TLS: glibc carves a thread's static TLS out of its stack, so a large PT_TLS segment shrinks every thread's stack. Each
 ELF binary named must hold at most the limit given (its signal stack, when std keeps one in TLS, plus 32 KiB). Other
 formats keep TLS apart from thread stacks and are not checked.
+
+Text alignment: optimized Linux CLI and libzpq builds align every Zig function to 64 bytes (src/align.ld). Checks that
+at least the requested percentage of functions start at 0 mod 64, preferring .eh_frame_hdr (present on stripped binaries)
+and falling back to .symtab. Non-ELF binaries are skipped.
 """
 import argparse
 import os
@@ -164,12 +168,95 @@ def lint_tls(pairs):
     return failures
 
 
+def text_align(path):
+    """Count functions starting on a 64-byte boundary in a 64-bit ELF binary, or None for non-ELF."""
+    with open(path, "rb") as f:
+        ident = f.read(16)
+        if ident[:4] != b"\x7fELF":
+            return None
+        if ident[4] != 2:
+            return (0, 0, "non-64bit")
+        end = "<" if ident[5] == 1 else ">"
+        f.seek(0)
+        data = f.read()
+    shoff, = struct.unpack_from(end + "Q", data, 40)
+    shentsize, shnum, shstrndx = struct.unpack_from(end + "HHH", data, 58)
+    if shoff == 0 or shnum == 0 or shstrndx >= shnum:
+        return (0, 0, "none")
+    str_sh_off = shoff + shstrndx * shentsize
+    str_off, = struct.unpack_from(end + "Q", data, str_sh_off + 24)
+    sections = []
+    eh_hdr = None
+    symtab = None
+    for i in range(shnum):
+        off = shoff + i * shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from(end + "IIQQQQI", data, off)
+        name_end = data.find(b"\x00", str_off + sh_name)
+        name = data[str_off + sh_name : name_end].decode("ascii", "replace") if name_end != -1 else ""
+        sections.append((name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link))
+        if name == ".eh_frame_hdr":
+            eh_hdr = (sh_addr, sh_offset, sh_size)
+        elif sh_type == 2:  # SHT_SYMTAB
+            symtab = (sh_offset, sh_size)
+    if eh_hdr is not None:
+        sh_addr, sh_offset, sh_size = eh_hdr
+        if sh_size >= 12:
+            ver, eh_enc, cnt_enc, tbl_enc = struct.unpack_from("BBBB", data, sh_offset)
+            if (ver, eh_enc, cnt_enc, tbl_enc) == (1, 0x1b, 0x03, 0x3b):
+                fde_count, = struct.unpack_from(end + "I", data, sh_offset + 8)
+                if sh_size >= 12 + fde_count * 8:
+                    aligned = 0
+                    for j in range(fde_count):
+                        init_rel, = struct.unpack_from(end + "i", data, sh_offset + 12 + j * 8)
+                        if (sh_addr + init_rel) % 64 == 0:
+                            aligned += 1
+                    return (aligned, fde_count, ".eh_frame_hdr")
+    if symtab is not None:
+        sh_offset, sh_size = symtab
+        entsize = 24
+        aligned = 0
+        total = 0
+        for off in range(sh_offset, sh_offset + sh_size - entsize + 1, entsize):
+            st_info, _, st_shndx, st_value = struct.unpack_from(end + "BBHQ", data, off + 4)
+            if (st_info & 0xf) != 2 or st_shndx == 0 or st_shndx >= shnum or st_value == 0:
+                continue
+            if (sections[st_shndx][2] & 0x4) == 0:  # SHF_EXECINSTR
+                continue
+            total += 1
+            if st_value % 64 == 0:
+                aligned += 1
+        return (aligned, total, ".symtab")
+    return (0, 0, "none")
+
+
+def lint_align(pairs):
+    failures = []
+    for path, min_pct in pairs:
+        res = text_align(path)
+        name = os.path.basename(path)
+        if res is None:
+            print(f"stack-lint: {name}: not ELF, text alignment script is Linux-only")
+            continue
+        aligned, total, src = res
+        if total < 100:
+            failures.append(f"{name}: text alignment check found only {total} functions ({src})")
+            continue
+        pct = 100.0 * aligned / total
+        print(f"stack-lint: {name}: text align {aligned}/{total} ({pct:.1f}%, {src}, min {min_pct:g}%)")
+        if pct < min_pct:
+            failures.append(
+                f"{name}: only {pct:.1f}% of functions ({aligned}/{total}) start at 0 mod 64, below {min_pct:g}%"
+            )
+    return failures
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--zig", required=True)
     p.add_argument("--src", default="vendor/liteparser")
     p.add_argument("--scratch", default="zig-out", help="where each run's fresh Zig cache goes (removed after)")
     p.add_argument("--tls", nargs=2, action="append", default=[], metavar=("BINARY", "LIMIT"))
+    p.add_argument("--align", nargs=2, action="append", default=[], metavar=("BINARY", "MIN_PCT"))
     p.add_argument("--list", action="store_true", help="print every C call cycle found")
     a = p.parse_args()
     if a.list:
@@ -177,7 +264,11 @@ def main():
         for comp in cycles(graph):
             print(sorted(set().union(*(defined.get(fn, {"?"}) for fn in comp))), comp)
         return 0
-    failures = lint_c(a.zig, a.src, a.scratch) + lint_tls([(b, int(l)) for b, l in a.tls])
+    failures = (
+        lint_c(a.zig, a.src, a.scratch)
+        + lint_tls([(b, int(l)) for b, l in a.tls])
+        + lint_align([(b, float(m)) for b, m in a.align])
+    )
     for f in failures:
         print(f"stack-lint: FAIL: {f}")
     return 1 if failures else 0

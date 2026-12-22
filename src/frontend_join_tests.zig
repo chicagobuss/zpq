@@ -870,7 +870,6 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
             .filter = pq.filter_str,
             .select = pq.select_str,
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
             .parallelism = 1,
             .diag = &diag,
         };
@@ -901,7 +900,6 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
             .filter = pq.filter_str,
             .select = pq.select_str,
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
             .parallelism = 1,
             .diag = &diag,
         };
@@ -995,7 +993,6 @@ const Opened = struct {
             .filter = b.pq.filter_str,
             .select = b.pq.select_str,
             .select_cols = b.pq.select_cols,
-            .result_order = b.pq.result_order,
             .parallelism = 1,
             .max_memory = self.max_memory,
             .diag = self.ctx.diag,

@@ -48,7 +48,7 @@ fn narrowTo(
     metas: []const schema.FileMetaData,
     ledger: *core_memory.SharedBudget,
 ) !void {
-    const order = args.result_order;
+    const order = args.aggregateOrder();
     const limit = order.limit orelse return;
     if (envDisables(ctx.env, "ZPQ_JOIN_TOPK") or args.scan_all or args.row_groups != null) return;
     if (order.repeat == null or order.post or order.having != null or order.keys.len != 1 or limit == 0) return;

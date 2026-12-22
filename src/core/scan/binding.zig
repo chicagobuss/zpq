@@ -15,7 +15,6 @@ const BoundOutputColumn = scan_types.BoundOutputColumn;
 const ColSource = scan_types.ColSource;
 const GroupColType = scan_types.GroupColType;
 const keyTypeFromExpr = @import("key_decode.zig").keyTypeFromExpr;
-const computedAnswer = @import("owner_support.zig").computedAnswer;
 const worker_contracts = @import("worker_contracts.zig");
 const Worker = worker_contracts.Worker;
 const decodeProjectionOrder = worker_contracts.decodeProjectionOrder;
@@ -521,6 +520,84 @@ fn stripQuotes(name: []const u8) []const u8 {
     }
     return name;
 }
+
+/// An aggregate argument or GROUP BY key that reads a repeated leaf (in a LIST or MAP) is refused while planning, as a
+/// filter on one is: it is an unsupported query (exit 2), not a decode failure found after reading the column.
+pub fn refuseRepeated(
+    arena: std.mem.Allocator,
+    meta: *const schema.FileMetaData,
+    calls: []const expr_agg.AggCall,
+    keys: ?[]const expr_ast.Expr,
+    diag: ?*Diag,
+) !void {
+    for ([_]bool{ false, true }) |in_keys| {
+        const reads = try arena.alloc(bool, meta.schema.items.len);
+        @memset(reads, false);
+        if (in_keys) {
+            for (keys orelse &.{}) |k| k.collectColumns(reads);
+        } else for (calls) |c| {
+            if (c.arg) |a| a.collectColumns(reads);
+            if (c.arg2) |a| a.collectColumns(reads);
+        }
+        var leaves: schema.LeafIterator = .init(meta.schema.items);
+        while (leaves.next()) |leaf| if (leaf.max_rep > 0 and leaf.index < reads.len and reads[leaf.index]) {
+            Diag.setColumn(diag, try std.mem.join(arena, ".", leaf.path));
+            return if (in_keys) error.NestedGroupKeyNotSupported else error.NestedAggregateNotSupported;
+        };
+    }
+}
+
+/// min/max of a bare column returns one of that column's values, so its output can carry the column's type.
+pub fn passThroughSource(call: expr_agg.AggCall, meta: *const schema.FileMetaData) ?schema.SchemaElement {
+    const arg = call.arg orelse return null;
+    if (call.func == .string_agg) return if (arg.bytesKind() != .text) expr_ast.blob_elem else null;
+    if (call.func != .min and call.func != .max and call.func != .arg_max and call.func != .arg_min) return null;
+    if (arg != .col_ref) return computedAnswer(arg);
+    if (call.as_date) return date_answer;
+    return leafSchemaElem(meta, arg.col_ref.col_idx);
+}
+
+/// The type a computed answer column (a key, min or max of an expression) passes through as, where its i64 lane alone
+/// would print and write a number: a BOOLEAN, a DATE, or a TIMESTAMP in its unit and time zone. Null for anything else.
+pub fn computedAnswer(e: expr_ast.Expr) ?schema.SchemaElement {
+    if (e.isBoolean()) return boolean_answer;
+    if (e.isInt96()) {
+        var elem = date_answer;
+        elem.type = .INT96;
+        elem.logical_type = null;
+        elem.converted_type = null;
+        return elem;
+    }
+    return e.temporalElement() orelse e.bytesElement();
+}
+
+/// The type `min`/`max` of `make_date(col)` answers as (`AggCall.as_date`), whatever integer type `col` has, and a
+/// computed DATE answer column (a key, min or max of `make_date(x)`): printed as its days, written and exported DATE.
+pub const date_answer: schema.SchemaElement = .{
+    .type = .INT32,
+    .type_length = null,
+    .repetition_type = .OPTIONAL,
+    .name = "",
+    .num_children = null,
+    .scale = null,
+    .precision = null,
+    .field_id = null,
+    .converted_type = .DATE,
+    .logical_type = .{ .DATE = .{} },
+};
+
+/// The type a computed BOOLEAN answer column (a key, min or max of a BOOLEAN expression) passes through as, as a bare
+/// BOOLEAN column's does: printed true/false and written BOOLEAN, though its lane holds 0/1.
+pub const boolean_answer: schema.SchemaElement = .{
+    .type = .BOOLEAN,
+    .type_length = null,
+    .repetition_type = .OPTIONAL,
+    .name = "",
+    .num_children = null,
+    .scale = null,
+    .precision = null,
+    .field_id = null,
+};
 
 test "cutShape names the cut a GROUP BY order allows from the bound query, never its text" {
     const meaning = @import("../meaning.zig");

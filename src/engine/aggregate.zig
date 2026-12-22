@@ -220,7 +220,7 @@ pub fn runQuery(caller_ctx: Context, args: QueryArgs) !QueryResult {
     }
     if (args.output) |out_path| {
         // The write streams row groups as they come; an ORDER BY over the rows goes through `runPrintTo`.
-        if (args.result_order.rows.len > 0) return error.OrderByNotSupported;
+        if (args.row_order.rows.len > 0) return error.OrderByNotSupported;
         return .{ .write = try runWrite(ctx, args, out_path) };
     }
     return error.MissingOutputOrAggregate;
@@ -296,14 +296,20 @@ fn foldJoin(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, joined: *co
     }
     var t: Timings = .{};
     const bound = (try args.boundAggregate(arena, &joined.meta)) orelse return error.InvalidBoundPlan;
-    var scan_args = aggregateScanArgs(ctx, args, bound, &.{}, (&joined.meta)[0..1], ResultProgram.cutOrder(args.result_order), ledger);
+    const agg_order = if (bound.layout) |l| l.semantic_order else args.aggregateOrder();
+    const cut_order = if (bound.layout) |l| l.cut_order else ResultProgram.cutOrder(agg_order);
+    var scan_args = aggregateScanArgs(ctx, args, bound, &.{}, (&joined.meta)[0..1], cut_order, ledger);
     scan_args.dependent_keys = false;
     const q = try scan_execute.bindAggregateQuery(arena, scan_args, &joined.meta);
     defer ledger.release(q.program_charged);
     var answer = join_fold.run(ctx.gpa, arena, ctx.io, ledger, joined.plan, &joined.meta, &q) catch |err| return joined.failure(err);
     defer ledger.release(answer.charge);
     answer.result.files_in = args.inputs.len;
-    if (args.result_order.hidden.len > 0) answer.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
+    if (bound.layout) |l| {
+        if (l.visible_count) |vc| answer.result.visible_cols = vc;
+    } else if (agg_order.hidden.len > 0) {
+        answer.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
+    }
     const intact: Intact = .{ .ctx = joined, .check = HashJoin.intact };
     return answerAggregate(ctx, arena, args, &answer.result, ledger, &t, .{}, intact, null, bound.layout);
 }
@@ -348,7 +354,8 @@ fn executeAggregateOver(
     comptime explain: bool,
     changed: *bool,
 ) !if (explain) AggregateExplanation else AggResult {
-    const empty_result = args_in.empty_scalar or args_in.result_order.limit == 0;
+    const agg_order = args_in.aggregateOrder();
+    const empty_result = args_in.empty_scalar or agg_order.limit == 0;
     var t: Timings = .{};
     // The query's ledger: what the scan's tables, decode memory, merge and answer hold together stays under it.
     var ledger: core_memory.SharedBudget = .{ .limit = args_in.max_memory };
@@ -411,11 +418,10 @@ fn executeAggregateOver(
     // steered: an explicit pread/io_uring keeps its exact fallback. What the strategies may cut by is
     // `ResultProgram.cutOrder` (under HAVING, no limit), and the shape is decided from the query bound to the footer,
     // as the scan binds it.
-    var cut_args = args;
-    cut_args.result_order = ResultProgram.cutOrder(args.result_order);
+    const cut_order = ResultProgram.cutOrder(agg_order);
     // The footers, parsed once here when the cut shape needs one, serve the scan below as well.
     var steer_metas: ?[]const schema.FileMetaData = null;
-    if (io_policy.profile == .auto and args.kind() == .grouped and cut_args.result_order.limit != null and
+    if (io_policy.profile == .auto and args.kind() == .grouped and cut_order.limit != null and
         !empty_result and allLocal(opened))
         if (sketchFromEnv(ctx.env)) |cfg| steer: {
             // A footer that does not parse is reported where the scan parses it; it steers nothing here.
@@ -426,7 +432,7 @@ fn executeAggregateOver(
             const cut_shape: scan.CutShape = if (bound_steer.layout) |l|
                 l.cut
             else
-                scan.cutShape(bound_steer, cut_args.result_order);
+                scan.cutShape(bound_steer, cut_order);
             switch (cut_shape) {
                 .count => io_policy.profile = .mmap,
                 .count_distinct, .first_keys => if (cfg.census) {
@@ -437,7 +443,7 @@ fn executeAggregateOver(
         };
     // A join's rows cut by an integer probe column: the plan gains the cut the ranking finds, so the scan below reads
     // and groups only rows that can reach the answer (`join_topk.zig`). The footers parsed for it serve the scan too.
-    const join_rows = args.join != null and args.result_order.repeat != null;
+    const join_rows = args.join != null and agg_order.repeat != null;
     if (join_rows and !explain and !empty_result and allLocal(opened)) narrow: {
         const m = steer_metas orelse (joinedMetas(arena, opened, args, null, prof) catch break :narrow);
         engine_join_topk.narrow(ctx, arena, args, opened.inputs, m, &ledger);
@@ -449,11 +455,13 @@ fn executeAggregateOver(
     // A `row_groups` range lives in the footers parsed here; the scan's own parse would read every row group.
     const metas: []const schema.FileMetaData = steer_metas orelse try joinedMetas(arena, opened, args, args.diag, prof);
     const bound = (try args.boundAggregate(arena, &metas[0])) orelse return error.InvalidBoundPlan;
+    const sem_order = if (bound.layout) |l| l.semantic_order else agg_order;
+    const eff_cut = if (bound.layout) |l| l.cut_order else cut_order;
     if (!explain and !empty_result) probed.add(try loadLocalMembership(arena, opened, metas, bound.filter, args.scan_all, false));
     const io = try chooseLocalIo(ctx.gpa, arena, args, opened, metas, io_policy, null, null, prof);
     const choice = io.choice;
     const io_mode = choice.mode;
-    var scan_args = aggregateScanArgs(ctx, args, bound, opened.inputs, metas, cut_args.result_order, &ledger);
+    var scan_args = aggregateScanArgs(ctx, args, bound, opened.inputs, metas, eff_cut, &ledger);
     // Passes over the mapping read their planned chunks ahead of the workers. `ZPQ_IO_ADVISE=off`: they fault them in;
     // `=always`: they advise resident pages too (coverage of the advice path on resident test inputs).
     const vars = if (@import("builtin").os.tag == .windows) WindowsEnvironment{ .environ = ctx.env } else ctx.env;
@@ -483,7 +491,7 @@ fn executeAggregateOver(
             .encoded = scan_args.encoded,
             .max_memory = args.max_memory,
             .sketch = scan_args.sketch_topk,
-            .result = .of(args.result_order),
+            .result = .of(sem_order),
             .conjuncts = if (metas.len == 0) &.{} else try explainConjuncts(arena, bound.filter, &metas[0]),
             .join = if (args.join) |j| try j.explained(arena) else null,
         };
@@ -533,7 +541,7 @@ fn executeAggregateOver(
         if (reader) |rd| rd.reportFailure(err, args.diag);
         const refusal = if (args.join) |j| j.refusal(err) else err;
         // A join's rows are held as their groups: too many to hold is that limit, by name.
-        return if (refusal == error.ExceededMemoryBudget and args.result_order.repeat != null) error.JoinRowsExceedBudget else refusal;
+        return if (refusal == error.ExceededMemoryBudget and sem_order.repeat != null) error.JoinRowsExceedBudget else refusal;
     };
     if (args.join) |j| if (try j.takeRows(ctx.gpa)) |rows| {
         // The group-join's answer stands in for the empty one the group tables gave (`GroupJoin.rows`).
@@ -639,7 +647,7 @@ pub fn answerAggregate(
     errdefer r.output.deinit(ctx.gpa);
     // ORDER BY keys index the SELECT list then the hidden terms, which GROUP BY rows follow column for column; with
     // computed columns they index the wider row `ResultProgram` makes.
-    const order = if (bound_layout) |l| l.semantic_order else args.result_order;
+    const order = if (bound_layout) |l| l.semantic_order else args.aggregateOrder();
     const post = order.post;
     const select = if (post) (if (bound_layout) |l| l.select_cols else args.select_cols.?) else &.{};
     if (!post) if (r.output.group_cols) |cols| for (order.keys) |key| std.debug.assert(key.column < cols.len);
@@ -748,6 +756,11 @@ inline fn aggregateScanArgs(
 ) scan.MultiAggArgs {
     const vars = if (@import("builtin").os.tag == .windows) WindowsEnvironment{ .environ = ctx.env } else ctx.env;
     const decode_rows_env = vars.getPosix("ZPQ_DECODE_BATCH_ROWS");
+    const sem_order = if (bound.layout) |l| l.semantic_order else args.aggregateOrder();
+    const select_cols: ?[]const expr_ast.SelectColumn = if (bound.layout) |l|
+        (if (l.select_cols.len > 0) l.select_cols else null)
+    else
+        args.select_cols;
     var scan_args: scan.MultiAggArgs = .{
         .inputs = inputs,
         .metas = metas,
@@ -771,7 +784,7 @@ inline fn aggregateScanArgs(
         .dependent_keys = !envDisables(ctx.env, "ZPQ_GROUP_KEY_FD"),
         .ordered_parts = !envDisables(ctx.env, "ZPQ_ORDERED_PARTS"),
         // Under a LIMIT, fetched values wait for the cut (`fetchAfterCut`).
-        .defer_fetches = args.result_order.limit != null and !envDisables(ctx.env, "ZPQ_LATE_FETCH"),
+        .defer_fetches = sem_order.limit != null and !envDisables(ctx.env, "ZPQ_LATE_FETCH"),
         .expr_batch_rows = if (vars.getPosix("ZPQ_EXPR_BATCH_ROWS")) |v|
             std.fmt.parseInt(usize, v, 10) catch null
         else
@@ -779,14 +792,14 @@ inline fn aggregateScanArgs(
         .encoded = args.encoded and !envDisables(ctx.env, "ZPQ_ENCODED"),
         .leave_regions = ctx.exit_after,
         .unordered = args.unordered,
-        .select_cols = args.select_cols,
+        .select_cols = select_cols,
         .result_order = order,
-        .post_order = if (args.result_order.post) args.result_order else null,
-        .result_width = if (args.result_order.post) args.select_cols.?.len + args.result_order.hidden.len else 0,
+        .post_order = if (sem_order.post) sem_order else null,
+        .result_width = if (sem_order.post) select_cols.?.len + sem_order.hidden.len else 0,
         // Rows that repeat (`ResultOrder.repeat`) are repeated as rows: no typed columns, no stream.
-        .typed_answer = args.typed_answer and args.output != null and args.result_order.repeat == null,
+        .typed_answer = args.typed_answer and args.output != null and sem_order.repeat == null,
         .record_answer = (args.text_output != null or args.aggregate_sink != null) and args.output == null and
-            args.result_order.repeat == null,
+            sem_order.repeat == null,
         .integer_records = !envDisables(ctx.env, "ZPQ_INTEGER_RECORDS"),
         .direct_hash_fold = blk: {
             const v = vars.getPosix("ZPQ_DIRECT_HASH_FOLD") orelse break :blk .auto;

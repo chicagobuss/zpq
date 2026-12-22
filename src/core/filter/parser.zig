@@ -1836,7 +1836,6 @@ fn bindSyntaxComparisonWith(
             .varchar_vs_number => refuseStringLiteral(diag, operand.elem.name, .number),
             .varchar_vs_bool => refuseStringLiteral(diag, operand.elem.name, .boolean),
             .temporal_vs_number => refuseTimeAgainstNumber(diag, operand.elem.name, kind),
-            .bad_value => error.BadValue,
             .typed_literal_column => blk: {
                 Diag.setColumn(diag, operand.elem.name);
                 break :blk error.TypedLiteralColumn;
@@ -1874,11 +1873,6 @@ fn bindSyntaxComparisonWith(
             if (text.len == 0) return error.BadValue;
             if (operand.elem.type == .FLOAT)
                 break :blk markStored(.{ .float = try floatLeaf(operand.col_idx, op, text, false) });
-            if (kind == .float) break :blk .{ .double = .{
-                .col_idx = operand.col_idx,
-                .op = op,
-                .value = std.fmt.parseFloat(f32, text) catch return error.BadValue,
-            } };
             break :blk buildOperandComparison(arena, file, operand, op, text, diag);
         },
         .temporal_raw_ticks => blk: {

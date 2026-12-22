@@ -915,3 +915,244 @@ test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan rou
         }
     }
 }
+
+fn writeTypedParquet(a: std.mem.Allocator, path: []const u8) !void {
+    const BufSink = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.buf.appendSlice(self.alloc, bytes);
+        }
+        fn sink(self: *@This()) zpq.core.writer.streaming.Sink {
+            return .{ .ctx = self, .write_fn = write };
+        }
+    };
+    var bs: BufSink = .{ .alloc = a };
+    const strs = [_][]const u8{ "1", "2", "02", " 2", "2.0", "Alpha" };
+    const num_strs = [_][]const u8{ "1", "2", "02", "002", "10", "3" };
+    const floats = [_]f32{ 0.1, 0.25, 0.5, 1.0, 2.0, 3.0 };
+    const dates = [_]i32{ 19723, 19724, 19725, 19726, 19727, 19728 };
+    const ns = [_]i64{ 1, 2, 3, 4, 5, 6 };
+    const vs = [_]i64{ 1, 9, 3, 9, 5, 9 };
+    const cols = [_]zpq.core.expr.agg.OutputCol{
+        .{
+            .name = "s",
+            .col = .{ .string = .{ .values = &strs } },
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = false,
+            .logical_type = .{ .STRING = .{} },
+        },
+        .{
+            .name = "sn",
+            .col = .{ .string = .{ .values = &num_strs } },
+            .parquet_type = .BYTE_ARRAY,
+            .nullable = false,
+            .logical_type = .{ .STRING = .{} },
+        },
+        .{
+            .name = "f",
+            .col = .{ .f32 = .{ .values = &floats } },
+            .parquet_type = .FLOAT,
+            .nullable = false,
+        },
+        .{
+            .name = "d",
+            .col = .{ .i32 = .{ .values = &dates } },
+            .parquet_type = .INT32,
+            .nullable = false,
+            .converted_type = .DATE,
+            .logical_type = .{ .DATE = .{} },
+        },
+        .{
+            .name = "n",
+            .col = .{ .i64 = .{ .values = &ns } },
+            .parquet_type = .INT64,
+            .nullable = false,
+        },
+        .{
+            .name = "v",
+            .col = .{ .i64 = .{ .values = &vs } },
+            .parquet_type = .INT64,
+            .nullable = false,
+        },
+    };
+    _ = try zpq.core.consumer.writeAggregateRows(a, bs.sink(), &cols, strs.len, .UNCOMPRESSED, .{}, .{});
+    const fd = try zpq.local_fs.createFile(path);
+    defer zpq.local_fs.close(fd);
+    try zpq.local_fs.writeAll(fd, bs.buf.items);
+}
+
+fn directSqlAggJson(a: std.mem.Allocator, file_path: []const u8, sql: []const u8) ![]const u8 {
+    const parsed = try zpq.core.expr.sql_parser.parseSqlPlan(a, sql);
+    const ctx: engine.Context = .{ .gpa = gpa, .io = std.testing.io, .env = .empty };
+    const src = try engine.meaning_plan.sqlSource(a, parsed.syntax.?, parsed.result_order);
+    var res = engine.aggregate.runQuery(ctx, .{
+        .inputs = &.{file_path},
+        .plan_source = src,
+        .parallelism = 1,
+    }) catch |err| return @errorName(err);
+    defer res.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try engine.writeAggregateJsonValue(&out.writer, res.aggregate.output, res.aggregate.text_kinds, res.aggregate.output.rowCount());
+    return out.toOwnedSlice();
+}
+
+test "plan wire: zero-call SQL GROUP BY and DISTINCT keep SQL dialect across v1 and v2 worker round trips" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const file_path = try std.fmt.allocPrint(a, "{s}/typed_sql.parquet", .{dir_path});
+    try writeTypedParquet(a, file_path);
+
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    const ZeroCallCase = struct { sql: []const u8, want_groups: ?usize = null, want_err: ?[]const u8 = null };
+    const zero_call_cases = [_]ZeroCallCase{
+        .{ .sql = "SELECT sn FROM 't' WHERE sn = 2 GROUP BY sn", .want_groups = 3 },
+        .{ .sql = "SELECT DISTINCT sn FROM 't' WHERE sn = 2", .want_groups = 3 },
+        .{ .sql = "SELECT s FROM 't' WHERE s = 2 GROUP BY s", .want_err = "ConversionInvalid" },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE s = 2", .want_err = "ConversionInvalid" },
+        .{ .sql = "SELECT s FROM 't' WHERE f = 0.1 GROUP BY s", .want_groups = 1 },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE f = 0.1", .want_groups = 1 },
+        .{ .sql = "SELECT s FROM 't' WHERE f = 0.1e0 GROUP BY s", .want_groups = 0 },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE f = 0.1e0", .want_groups = 0 },
+        .{ .sql = "SELECT s FROM 't' WHERE f BETWEEN 0e0 AND 0.1 GROUP BY s", .want_groups = 0 },
+        .{ .sql = "SELECT s FROM 't' WHERE f IN (0.1, 0.2) GROUP BY s", .want_groups = 1 },
+        .{ .sql = "SELECT s FROM 't' WHERE f IN (0.1e0, 0.2e0) GROUP BY s", .want_groups = 0 },
+        .{ .sql = "SELECT s FROM 't' WHERE s ILIKE 'alpha' GROUP BY s", .want_groups = 1 },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE s ILIKE 'alpha'", .want_groups = 1 },
+        .{ .sql = "SELECT s FROM 't' WHERE d > 19724 GROUP BY s", .want_err = "TypeMismatch" },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE d > 19724", .want_err = "TypeMismatch" },
+        .{ .sql = "SELECT s FROM 't' WHERE d = '19724' GROUP BY s", .want_err = "BadValue" },
+        .{ .sql = "SELECT DISTINCT s FROM 't' WHERE d = '19724'", .want_err = "BadValue" },
+    };
+
+    for (zero_call_cases) |sc| {
+        const parsed = try zpq.core.expr.sql_parser.parseSqlPlan(a, sc.sql);
+        var query = parsed.syntax.?.*;
+        try std.testing.expectEqual(@as(usize, 0), query.calls.len);
+        query.columns = &.{};
+
+        const direct = try directSqlAggJson(a, file_path, sc.sql);
+        if (sc.want_err) |we| {
+            try std.testing.expectEqualStrings(we, direct);
+        } else {
+            try std.testing.expect(direct.len > 0 and direct[0] == '[');
+        }
+
+        for ([_]u32{ fanout_plan.plan_v1, fanout_plan.plan_v2 }) |ver| {
+            const encoded = try fanout_plan.encode(a, &query, ver);
+            const plan_json = try std.json.Stringify.valueAlloc(a, encoded, .{});
+            const body = try std.fmt.allocPrint(
+                a,
+                "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
+                .{ std.json.fmt(file_path, .{}), ver, plan_json },
+            );
+            if (sc.want_err) |we| {
+                try std.testing.expectEqualStrings(we, try reason(a, &pool, body));
+            } else {
+                const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+                defer gpa.free(ans);
+                const got_v = try fanout.parse(a, try a.dupe(u8, ans));
+                const got_agg = got_v.object.get("agg") orelse {
+                    std.debug.print("refused {s} (v{d}): {s}\n", .{ sc.sql, ver, ans });
+                    return error.NoAnswer;
+                };
+                const want_v = try fanout.parse(a, try a.dupe(u8, direct));
+                try std.testing.expectEqual(sc.want_groups.?, got_agg.array.items.len);
+                try std.testing.expect(same(got_agg, want_v));
+            }
+        }
+    }
+}
+
+test "plan wire: decoded plans take filter meaning from literal kind and temporal check from each call" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const file_path = try std.fmt.allocPrint(a, "{s}/wire_mixed.parquet", .{dir_path});
+    try writeTypedParquet(a, file_path);
+
+    var pool: handler.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    const JsonCase = struct {
+        ver: u32,
+        plan: []const u8,
+        field: ?[]const u8 = null,
+        want: ?i64 = null,
+        want_err: ?[]const u8 = null,
+    };
+    const json_cases = [_]JsonCase{
+        // 1. Literal-kind VARCHAR comparison (`sql_int` casts; `flag` compares as text) regardless of `sql_temporals`.
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"filter\":{\"comparison\":{\"operand\":{\"column\":\"sn\"},\"op\":\"Eq\",\"value\":{\"sql_int\":\"2\"}}},\"calls\":[{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null}]}", .field = "n", .want = 3 },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"cmp\",\"sn\",false,\"Eq\",{\"sql_int\":\"2\"}]],\"filter\":0,\"calls\":[{\"func\":\"count\",\"alias\":\"n\"}]}", .field = "n", .want = 3 },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"cmp\",\"sn\",false,\"Eq\",{\"sql_int\":\"2\"}]],\"filter\":0,\"calls\":[{\"func\":\"count\",\"alias\":\"n\",\"sql_temporals\":true}]}", .field = "n", .want = 3 },
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"filter\":{\"comparison\":{\"operand\":{\"column\":\"s\"},\"op\":\"Eq\",\"value\":{\"sql_int\":\"2\"}}},\"calls\":[{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null}]}", .want_err = "ConversionInvalid" },
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"filter\":{\"comparison\":{\"operand\":{\"column\":\"sn\"},\"op\":\"Eq\",\"value\":\"2\"}},\"calls\":[{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null,\"sql_temporals\":true}]}", .field = "n", .want = 1 },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"cmp\",\"sn\",false,\"Eq\",\"2\"]],\"filter\":0,\"calls\":[{\"func\":\"count\",\"alias\":\"n\",\"sql_temporals\":true}]}", .field = "n", .want = 1 },
+        // 2. Column-vs-column comparison (`expr_compare` / `xcmp`) works even when no call sets `sql_temporals`.
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"filter\":{\"expr_compare\":{\"left\":{\"column\":\"n\"},\"op\":\"Eq\",\"right\":{\"column\":\"v\"}}},\"calls\":[{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null}]}", .field = "n", .want = 3 },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"col\",\"n\"],[\"col\",\"v\"],[\"xcmp\",0,\"Eq\",1]],\"filter\":2,\"calls\":[{\"func\":\"count\",\"alias\":\"n\"}]}", .field = "n", .want = 3 },
+        // 3. `sql_temporals` applies only to the call that carries it, never leaking to unrelated `sum(DATE)` calls.
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"d\"},\"where\":null,\"alias\":\"t\",\"default_name\":null},{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null,\"sql_temporals\":true}]}", .field = "t", .want = 118353 },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"col\",\"d\"]],\"calls\":[{\"func\":\"sum\",\"alias\":\"t\",\"arg\":0},{\"func\":\"count\",\"alias\":\"n\",\"sql_temporals\":true}]}", .field = "t", .want = 118353 },
+        .{ .ver = 1, .plan = "{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"d\"},\"where\":null,\"alias\":\"t\",\"default_name\":null,\"sql_temporals\":true},{\"func\":\"count\",\"arg\":null,\"where\":null,\"alias\":\"n\",\"default_name\":null}]}", .want_err = "TypeMismatch" },
+        .{ .ver = 2, .plan = "{\"aggregate\":true,\"nodes\":[[\"col\",\"d\"]],\"calls\":[{\"func\":\"sum\",\"alias\":\"t\",\"arg\":0,\"sql_temporals\":true},{\"func\":\"count\",\"alias\":\"n\"}]}", .want_err = "TypeMismatch" },
+    };
+
+    for (json_cases) |jc| {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
+            .{ std.json.fmt(file_path, .{}), jc.ver, jc.plan },
+        );
+        if (jc.want_err) |we| {
+            try std.testing.expectEqualStrings(we, try reason(a, &pool, body));
+        } else {
+            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            defer gpa.free(ans);
+            const got_v = try fanout.parse(a, try a.dupe(u8, ans));
+            const agg = got_v.object.get("agg") orelse {
+                std.debug.print("unexpected refusal (v{d}): {s}\n", .{ jc.ver, ans });
+                return error.NoAnswer;
+            };
+            const got_n = try std.fmt.parseInt(i64, agg.object.get(jc.field.?).?.number_string, 10);
+            try std.testing.expectEqual(jc.want.?, got_n);
+        }
+    }
+
+    // Legacy flags plans (`fanout_plan.mergeable`) keep raw ticks and text/f32 semantics in v1 and v2.
+    const LegacyFlag = struct { aggregate: []const u8, filter: ?[]const u8 = null, want: i64 };
+    const legacy_flags = [_]LegacyFlag{
+        .{ .aggregate = "sum(d) AS sd", .want = 118353 },
+        .{ .aggregate = "count(*) AS c", .filter = "s = 2", .want = 1 },
+        .{ .aggregate = "count(*) AS c", .filter = "f = 0.1", .want = 1 },
+        .{ .aggregate = "count(*) AS c", .filter = "d > 19724", .want = 4 },
+    };
+    for (legacy_flags) |lf| {
+        const m = try fanout_plan.mergeable(a, lf.aggregate, null, lf.filter);
+        for ([_]u32{ fanout_plan.plan_v1, fanout_plan.plan_v2 }) |ver| {
+            const encoded = try fanout_plan.encode(a, &m.query, ver);
+            const plan_json = try std.json.Stringify.valueAlloc(a, encoded, .{});
+            const body = try std.fmt.allocPrint(
+                a,
+                "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
+                .{ std.json.fmt(file_path, .{}), ver, plan_json },
+            );
+            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            defer gpa.free(ans);
+            const got_v = try fanout.parse(a, try a.dupe(u8, ans));
+            const got_n = try std.fmt.parseInt(i64, got_v.object.get("agg").?.object.get("_a0").?.number_string, 10);
+            try std.testing.expectEqual(lf.want, got_n);
+        }
+    }
+}

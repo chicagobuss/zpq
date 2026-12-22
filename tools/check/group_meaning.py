@@ -82,6 +82,23 @@ def make_fixtures(workdir: Path) -> None:
     })
     pq.write_table(tight, workdir / "tight.parquet", compression="NONE", row_group_size=25_000)
 
+    half = pa.table({
+        "h": pa.array([1.0, 0.5, -1.0, 0.0, None], type=pa.float16()),
+    })
+    pq.write_table(half, workdir / "half.parquet", compression="NONE")
+
+    j = pa.table({
+        "k": pa.array(["a", "a", "b", "b"], type=pa.string()),
+        "v": pa.array([1, 1, 2, 2], type=pa.int64()),
+    })
+    pq.write_table(j, workdir / "j.parquet", compression="NONE")
+
+    dim = pa.table({
+        "v": pa.array([1, 2], type=pa.int64()),
+        "label": pa.array(["one", "two"], type=pa.string()),
+    })
+    pq.write_table(dim, workdir / "dim.parquet", compression="NONE")
+
 
 def normalize(text: str, workdir: Path) -> str:
     for path, tag in ((str(workdir), "<workdir>"), (workdir.as_posix(), "<workdir>"),
@@ -243,6 +260,43 @@ def behavior_cases(workdir: Path):
         ('err:flags:wide_and_unknown_col', [tp, '--group-by', 'k', '--aggregate', 'sum(big) AS sb, sum(nope) AS sn', '-o', str(nv), '-j', '1'], nv, 2, '', 'zpq query: unknown column referenced in expression\n', False),
         ('err:sql:wide_and_unknown_col', ['--query', f"SELECT k, sum(big) AS sb, sum(nope) AS sn FROM '{tp_sql}' GROUP BY k", '-o', str(nv), '-j', '1'], nv, 2, '', 'zpq query: unknown column referenced in expression\n', False),
         ('err:flags:sum_missing_and_bogus', [tp, '--aggregate', 'sum(nope), bogus(v)', '-j', '1'], None, 2, '', 'zpq query: unknown column referenced in expression\n', None),
+        # FLOAT16 comparison precision: flags compare in DOUBLE (never rounded to f32); SQL keeps DOUBLE.
+        ('f16:flags:eq:count', [str(workdir / "half.parquet"), '-f', 'h=1.00000001', '-a', 'count(*) AS n', '-j', '1'], None, 0, '{"n":0}\n', '', None),
+        ('f16:flags:eq:rows', [str(workdir / "half.parquet"), '-f', 'h=1.00000001', '-s', 'h', '-j', '1'], None, 0, '', '', None),
+        ('f16:flags:in:count', [str(workdir / "half.parquet"), '-f', 'h IN (1.00000001, 5)', '-a', 'count(*) AS n', '-j', '1'], None, 0, '{"n":0}\n', '', None),
+        ('f16:flags:in:rows', [str(workdir / "half.parquet"), '-f', 'h IN (1.00000001, 5)', '-s', 'h', '-j', '1'], None, 0, '', '', None),
+        ('f16:flags:between:count', [str(workdir / "half.parquet"), '-f', 'h BETWEEN 1.00000001 AND 2', '-a', 'count(*) AS n', '-j', '1'], None, 0, '{"n":0}\n', '', None),
+        ('f16:flags:between:rows', [str(workdir / "half.parquet"), '-f', 'h BETWEEN 1.00000001 AND 2', '-s', 'h', '-j', '1'], None, 0, '', '', None),
+        ('f16:flags:eq_f64:count', [str(workdir / "half.parquet"), '-f', 'h=1.0000000000000002', '-a', 'count(*) AS n', '-j', '1'], None, 0, '{"n":0}\n', '', None),
+        ('f16:flags:eq_exp:count', [str(workdir / "half.parquet"), '-f', 'h=1.00000001e0', '-a', 'count(*) AS n', '-j', '1'], None, 0, '{"n":0}\n', '', None),
+        ('f16:sql:eq:count', ['-q', f"SELECT count(*) AS n FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h=1.00000001", '-j', '1'], None, 0, '{"n":1}\n', '', None),
+        ('f16:sql:eq:rows', ['-q', f"SELECT h FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h=1.00000001", '-j', '1'], None, 0, '{"h":1}\n', '', None),
+        ('f16:sql:in:count', ['-q', f"SELECT count(*) AS n FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h IN (1.00000001, 5)", '-j', '1'], None, 0, '{"n":1}\n', '', None),
+        ('f16:sql:in:rows', ['-q', f"SELECT h FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h IN (1.00000001, 5)", '-j', '1'], None, 0, '{"h":1}\n', '', None),
+        ('f16:sql:between:count', ['-q', f"SELECT count(*) AS n FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h BETWEEN 1.00000001 AND 2", '-j', '1'], None, 0, '{"n":1}\n', '', None),
+        ('f16:sql:between:rows', ['-q', f"SELECT h FROM '{(workdir / 'half.parquet').as_posix()}' WHERE h BETWEEN 1.00000001 AND 2", '-j', '1'], None, 0, '{"h":1}\n', '', None),
+        # --limit and SQL LIMIT across single table, unique/hash join, duplicate-key join, staged query, and CSV.
+        ('limit:single:flags_grp_1', [tp, '--group-by', 'k', '--aggregate', 'count(*) AS n', '--limit', '1', '-j', '1'], None, 0, '{"k":"a","n":2}\n', '', None),
+        ('limit:single:flags_scalar_0', [tp, '--aggregate', 'count(*) AS n', '--limit', '0', '-j', '1'], None, 0, '', '', None),
+        ('limit:single:flags_scalar_1', [tp, '--aggregate', 'count(*) AS n', '--limit', '1', '-j', '1'], None, 0, '{"n":4}\n', '', None),
+        ('limit:single:sql_flag_1', ['--limit', '1', '-q', f"SELECT k, count(*) AS n FROM '{tp_sql}' GROUP BY k ORDER BY k", '-j', '1'], None, 0, '{"k":"a","n":2}\n', '', None),
+        ('limit:single:sql_inline_1', ['-q', f"SELECT k, count(*) AS n FROM '{tp_sql}' GROUP BY k ORDER BY k LIMIT 1", '-j', '1'], None, 0, '{"k":"a","n":2}\n', '', None),
+        ('limit:single:sql_conflict', ['--limit', '1', '-q', f"SELECT k, count(*) AS n FROM '{tp_sql}' GROUP BY k ORDER BY k LIMIT 1", '-j', '1'], None, 2, '', 'zpq query: --limit conflicts with SQL LIMIT\n', None),
+        ('limit:hashjoin:sql_flag_1', ['--limit', '1', '-q', f"SELECT d.label, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'dim.parquet').as_posix()}' d ON x.v=d.v GROUP BY d.label ORDER BY d.label", '-j', '1'], None, 0, '{"label":"one","n":2}\n', '', None),
+        ('limit:hashjoin:sql_inline_1', ['-q', f"SELECT d.label, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'dim.parquet').as_posix()}' d ON x.v=d.v GROUP BY d.label ORDER BY d.label LIMIT 1", '-j', '1'], None, 0, '{"label":"one","n":2}\n', '', None),
+        ('limit:hashjoin:sql_conflict', ['--limit', '1', '-q', f"SELECT d.label, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'dim.parquet').as_posix()}' d ON x.v=d.v GROUP BY d.label ORDER BY d.label LIMIT 1", '-j', '1'], None, 2, '', 'zpq query: --limit conflicts with SQL LIMIT\n', None),
+        ('limit:dupjoin:sql_flag_1', ['--limit', '1', '-q', f"SELECT x.k, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'j.parquet').as_posix()}' y ON x.v=y.v GROUP BY x.k HAVING count(*)>1 ORDER BY x.k", '-j', '1'], None, 0, '{"k":"a","n":4}\n', '', None),
+        ('limit:dupjoin:sql_inline_1', ['-q', f"SELECT x.k, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'j.parquet').as_posix()}' y ON x.v=y.v GROUP BY x.k HAVING count(*)>1 ORDER BY x.k LIMIT 1", '-j', '1'], None, 0, '{"k":"a","n":4}\n', '', None),
+        ('limit:dupjoin:sql_conflict', ['--limit', '1', '-q', f"SELECT x.k, count(*) AS n FROM '{(workdir / 'j.parquet').as_posix()}' x JOIN '{(workdir / 'j.parquet').as_posix()}' y ON x.v=y.v GROUP BY x.k HAVING count(*)>1 ORDER BY x.k LIMIT 1", '-j', '1'], None, 2, '', 'zpq query: --limit conflicts with SQL LIMIT\n', None),
+        ('limit:staged:sql_flag_1_ord', ['--limit', '1', '-q', f"WITH c AS (SELECT k, sum(v) AS s FROM '{tp_sql}' GROUP BY k) SELECT k, s FROM c GROUP BY k, s ORDER BY k", '-j', '1'], None, 0, '{"k":"a","s":30}\n', '', None),
+        ('limit:staged:sql_inline_1_ord', ['-q', f"WITH c AS (SELECT k, sum(v) AS s FROM '{tp_sql}' GROUP BY k) SELECT k, s FROM c GROUP BY k, s ORDER BY k LIMIT 1", '-j', '1'], None, 0, '{"k":"a","s":30}\n', '', None),
+        ('limit:staged:sql_conflict', ['--limit', '1', '-q', f"WITH c AS (SELECT k, sum(v) AS s FROM '{tp_sql}' GROUP BY k) SELECT k, s FROM c GROUP BY k, s ORDER BY k LIMIT 1", '-j', '1'], None, 2, '', 'zpq query: --limit conflicts with SQL LIMIT\n', None),
+        ('limit:staged:sql_flag_1_pipe', ['--limit', '1', '-q', f"WITH c AS (SELECT k, count(*) AS n FROM '{tp_sql}' GROUP BY k) SELECT n, count(*) AS g FROM c GROUP BY n", '-j', '1'], None, 0, '{"n":2,"g":2}\n', '', None),
+        ('limit:csv:flags_grp_1', [tc, '--group-by', 'k', '--aggregate', 'count(*) AS n', '--limit', '1', '-j', '1'], None, 1, '', "zpq query: a CSV input is written to Parquet: zpq query data.csv -o data.parquet,\n  whole, by column, filtered or with expressions (--filter, --select, or\n  SELECT a, b + 1 AS c FROM 'data.csv' WHERE ...), or aggregated, with or without\n  GROUP BY and HAVING; ORDER BY, LIMIT and joins read the Parquet it writes\n", None),
+        ('limit:csv:flags_scalar_1', [tc, '--aggregate', 'count(*) AS n', '--limit', '1', '-j', '1'], None, 0, '{"n":4}\n', '', None),
+        ('limit:csv:sql_flag_1', ['--limit', '1', '-q', f"SELECT k, count(*) AS n FROM '{tc_sql}' GROUP BY k", '-j', '1'], None, 1, '', "zpq query: a CSV input is written to Parquet: zpq query data.csv -o data.parquet,\n  whole, by column, filtered or with expressions (--filter, --select, or\n  SELECT a, b + 1 AS c FROM 'data.csv' WHERE ...), or aggregated, with or without\n  GROUP BY and HAVING; ORDER BY, LIMIT and joins read the Parquet it writes\n", None),
+        ('limit:csv:sql_inline_1', ['-q', f"SELECT k, count(*) AS n FROM '{tc_sql}' GROUP BY k LIMIT 1", '-j', '1'], None, 1, '', "zpq query: a CSV input is written to Parquet: zpq query data.csv -o data.parquet,\n  whole, by column, filtered or with expressions (--filter, --select, or\n  SELECT a, b + 1 AS c FROM 'data.csv' WHERE ...), or aggregated, with or without\n  GROUP BY and HAVING; ORDER BY, LIMIT and joins read the Parquet it writes\n", None),
+        ('limit:csv:sql_conflict', ['--limit', '1', '-q', f"SELECT k, count(*) AS n FROM '{tc_sql}' GROUP BY k LIMIT 1", '-j', '1'], None, 2, '', 'zpq query: --limit conflicts with SQL LIMIT\n', None),
     ]
 
 

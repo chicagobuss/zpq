@@ -9,7 +9,12 @@ const ndv = @import("../ndv.zig");
 const scan_types = @import("types.zig");
 const BoundOutputColumn = scan_types.BoundOutputColumn;
 const WorkItem = scan_types.WorkItem;
-const leafSchemaElem = @import("binding.zig").leafSchemaElem;
+const scan_binding = @import("binding.zig");
+const leafSchemaElem = scan_binding.leafSchemaElem;
+pub const passThroughSource = scan_binding.passThroughSource;
+pub const computedAnswer = scan_binding.computedAnswer;
+pub const date_answer = scan_binding.date_answer;
+pub const boolean_answer = scan_binding.boolean_answer;
 
 pub const IntegerRangeHint = struct {
     known: bool = true,
@@ -233,58 +238,6 @@ pub fn ownerIdentity(
     };
     return best;
 }
-
-/// min/max of a bare column returns one of that column's values, so its output can carry the column's type.
-pub fn passThroughSource(call: expr_agg.AggCall, meta: *const schema.FileMetaData) ?schema.SchemaElement {
-    const arg = call.arg orelse return null;
-    if (call.func == .string_agg) return if (arg.bytesKind() != .text) expr_ast.blob_elem else null;
-    if (call.func != .min and call.func != .max and call.func != .arg_max and call.func != .arg_min) return null;
-    if (arg != .col_ref) return computedAnswer(arg);
-    if (call.as_date) return date_answer;
-    return leafSchemaElem(meta, arg.col_ref.col_idx);
-}
-
-/// The type a computed answer column (a key, min or max of an expression) passes through as, where its i64 lane alone
-/// would print and write a number: a BOOLEAN, a DATE, or a TIMESTAMP in its unit and time zone. Null for anything else.
-pub fn computedAnswer(e: expr_ast.Expr) ?schema.SchemaElement {
-    if (e.isBoolean()) return boolean_answer;
-    if (e.isInt96()) {
-        var elem = date_answer;
-        elem.type = .INT96;
-        elem.logical_type = null;
-        elem.converted_type = null;
-        return elem;
-    }
-    return e.temporalElement() orelse e.bytesElement();
-}
-
-/// The type `min`/`max` of `make_date(col)` answers as (`AggCall.as_date`), whatever integer type `col` has, and a
-/// computed DATE answer column (a key, min or max of `make_date(x)`): printed as its days, written and exported DATE.
-pub const date_answer: schema.SchemaElement = .{
-    .type = .INT32,
-    .type_length = null,
-    .repetition_type = .OPTIONAL,
-    .name = "",
-    .num_children = null,
-    .scale = null,
-    .precision = null,
-    .field_id = null,
-    .converted_type = .DATE,
-    .logical_type = .{ .DATE = .{} },
-};
-
-/// The type a computed BOOLEAN answer column (a key, min or max of a BOOLEAN expression) passes through as, as a bare
-/// BOOLEAN column's does: printed true/false and written BOOLEAN, though its lane holds 0/1.
-pub const boolean_answer: schema.SchemaElement = .{
-    .type = .BOOLEAN,
-    .type_length = null,
-    .repetition_type = .OPTIONAL,
-    .name = "",
-    .num_children = null,
-    .scale = null,
-    .precision = null,
-    .field_id = null,
-};
 
 test "sparse owner identity prefers raw numeric words but retains narrower coded or string keys" {
     const Trial = struct {

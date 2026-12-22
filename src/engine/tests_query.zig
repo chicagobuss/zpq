@@ -390,7 +390,7 @@ fn topnRun(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j: usi
             .inputs = c.inputs,
             .select = c.select,
             .filter = c.filter,
-            .result_order = .{ .rows = c.keys, .limit = c.limit, .offset = c.offset },
+            .row_order = .{ .rows = c.keys, .limit = c.limit, .offset = c.offset },
             .parallelism = j,
         };
         if (c.max_memory) |m| args.max_memory = m;
@@ -595,7 +595,7 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
         .inputs = &topn_gather_inputs,
         .select = "id, s, dec",
         .filter = "k > 40",
-        .result_order = .{ .rows = &.{
+        .row_order = .{ .rows = &.{
             .{ .expr = "s", .descending = true },
             .{ .expr = "id", .descending = false },
         }, .limit = 4 },
@@ -640,7 +640,7 @@ test "the parallel plain-row Top-N fails an allocation cleanly wherever it happe
     });
     // Every row sorted, on the run: it keeps all of them, and each allocation of its whole route may fail.
     var every = args;
-    every.result_order = .{ .rows = args.result_order.rows, .limit = null };
+    every.row_order = .{ .rows = args.row_order.rows, .limit = null };
     const every_proj = try planProjection(sa, every, &metas[0]);
     const every_items = try rankRowGroups(sa, &inputs, &metas, every_proj.row_keys[0], false);
     const run_lines = [_:null]?[*:0]const u8{"ZPQ_ROWS_RUN=1"};
@@ -675,7 +675,7 @@ test "kthKey is the h-th best key of the rows the filter keeps, either way up, a
             .inputs = &topn_gather_inputs,
             .select = "id",
             .filter = "k > 40",
-            .result_order = .{ .rows = &.{.{ .expr = "id", .descending = descending }}, .limit = h },
+            .row_order = .{ .rows = &.{.{ .expr = "id", .descending = descending }}, .limit = h },
             .parallelism = j,
         };
         const proj = try planProjection(sa, args, &metas[0]);
@@ -739,7 +739,7 @@ test "kthKey with the guard on declines before a read when no row group can be p
             const args: QueryArgs = .{
                 .inputs = &topn_gather_inputs,
                 .select = "id",
-                .result_order = .{ .rows = &.{.{ .expr = order_by, .descending = false }}, .limit = h },
+                .row_order = .{ .rows = &.{.{ .expr = order_by, .descending = false }}, .limit = h },
                 .parallelism = 2,
             };
             const proj = try planProjection(a, args, &ms[0]);
@@ -957,7 +957,7 @@ fn topnMeasured(gpa: std.mem.Allocator, env: std.process.Environ, c: TopnCase, j
         .inputs = c.inputs,
         .select = c.select,
         .filter = c.filter,
-        .result_order = .{ .rows = c.keys, .limit = c.limit, .offset = c.offset },
+        .row_order = .{ .rows = c.keys, .limit = c.limit, .offset = c.offset },
         .parallelism = j,
         .profiler = p,
     };
@@ -1033,7 +1033,7 @@ test "the run's funded estimate is never below what its ledger held, whatever th
             .inputs = &topn_gather_inputs,
             .select = shape.select,
             .filter = shape.filter,
-            .result_order = .{ .rows = &keys, .limit = shape.limit },
+            .row_order = .{ .rows = &keys, .limit = shape.limit },
             .parallelism = workers,
         };
         const keep = shape.limit orelse std.math.maxInt(usize);
@@ -1136,7 +1136,7 @@ test "funded estimate covers uneven dictionary strings, escaped zero-byte keys, 
             const args: QueryArgs = .{
                 .inputs = &paths,
                 .select = "id, k",
-                .result_order = .{ .rows = &keys, .limit = limit },
+                .row_order = .{ .rows = &keys, .limit = limit },
                 .parallelism = workers,
             };
             const proj = try planProjection(sa, args, &metas[0]);
@@ -1237,7 +1237,7 @@ test "live string estimate exceeds mapping floor and fails when string expansion
         const args: QueryArgs = .{
             .inputs = &paths,
             .select = "id, k",
-            .result_order = .{ .rows = &keys, .limit = limit },
+            .row_order = .{ .rows = &keys, .limit = limit },
             .parallelism = workers,
         };
         const proj = try planProjection(sa, args, &metas[0]);
@@ -1312,7 +1312,7 @@ test "live string estimate exceeds mapping floor and fails when string expansion
         const args: QueryArgs = .{
             .inputs = &paths,
             .select = "id, k",
-            .result_order = .{ .rows = &keys, .limit = limit },
+            .row_order = .{ .rows = &keys, .limit = limit },
             .parallelism = workers,
         };
         const proj = try planProjection(sa, args, &metas[0]);
@@ -1388,7 +1388,7 @@ test "a full sort whose run fails at any one allocation answers as the serial he
         {
             const fd = try local_fs.createFile(path);
             defer local_fs.close(fd);
-            const args: QueryArgs = .{ .inputs = c.inputs, .result_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
+            const args: QueryArgs = .{ .inputs = c.inputs, .row_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
             _ = try runPrintTo(.{ .gpa = counted.allocator(), .env = forced, .io = std.testing.io }, args, .jsonl, c.limit, fd, 0);
             total = counted.count;
         }
@@ -1398,7 +1398,7 @@ test "a full sort whose run fails at any one allocation answers as the serial he
         while (at < total) : (at += 1) {
             var once: OneShotFailingAllocator = .{ .child = gpa, .at = at };
             const fd = try local_fs.createFile(path);
-            var args: QueryArgs = .{ .inputs = c.inputs, .result_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
+            var args: QueryArgs = .{ .inputs = c.inputs, .row_order = .{ .rows = c.keys, .limit = c.limit }, .parallelism = 1 };
             args.max_memory = 1 << 28;
             const done = runPrintTo(.{ .gpa = once.allocator(), .env = forced, .io = std.testing.io }, args, .jsonl, c.limit, fd, 0);
             local_fs.close(fd);
@@ -1557,7 +1557,7 @@ test "row output and writes report the row groups pruning skipped, as aggregates
     for (orders) |order| for ([_]?usize{ null, 3 }) |limit| {
         const fd = try local_fs.createFile(text);
         defer local_fs.close(fd);
-        const p = try runPrintTo(ctx, .{ .inputs = &.{fixture}, .filter = filter, .columns = &.{"b"}, .result_order = order }, .jsonl, limit, fd, 0);
+        const p = try runPrintTo(ctx, .{ .inputs = &.{fixture}, .filter = filter, .columns = &.{"b"}, .row_order = .of(order) }, .jsonl, limit, fd, 0);
         // In file order a LIMIT the one matching row group fills stops before the last row group, as `rows_in` does.
         const stops = order.rows.len == 0 and limit != null;
         try std.testing.expectEqual(@as(usize, if (stops) 7 else 8), p.row_groups_in);
@@ -1629,7 +1629,7 @@ test "summary row counters: every input row, the rows read, and the rows the fil
                 .inputs = &.{fixture},
                 .filter = want.filter,
                 .columns = &.{"b"},
-                .result_order = order,
+                .row_order = .of(order),
             }, .jsonl, limit, fd, 0);
             try std.testing.expectEqual(@as(usize, 1600), p.rows_in);
             if (limit == null) {
@@ -1705,7 +1705,7 @@ test "a page that fails to decode is named by file, row group, column and page, 
         try std.testing.expectError(error.UnexpectedPage, runPrintTo(ctx, .{
             .inputs = &inputs,
             .columns = &.{"z"},
-            .result_order = order,
+            .row_order = .of(order),
             .diag = &diag,
         }, .jsonl, null, fd, 0));
         try Check.site(&diag);
@@ -3249,7 +3249,7 @@ test "row gather projects fault-free computed output columns and renamed passthr
     const pq_args: QueryArgs = .{
         .inputs = &inputs,
         .select = "id AS row_id, x * y AS prod, lower(trim(s)) AS clean, starts_with(s, ' Row_') AS ok",
-        .result_order = .{ .rows = &id_desc, .limit = 30, .offset = 4 },
+        .row_order = .{ .rows = &id_desc, .limit = 30, .offset = 4 },
         .parallelism = 4,
     };
     {

@@ -91,7 +91,7 @@ test "bound frontend: projection and row ordering ignore legacy expression field
         .inputs = &.{fixture},
         .select = frontend.text,
         .filter = frontend.filter,
-        .result_order = .{ .rows = &.{.{ .expr = "x", .descending = false }} },
+        .row_order = .{ .rows = &.{.{ .expr = "x", .descending = false }} },
     }, .jsonl, 3, std.Io.File.stdout().handle, 1, &expected);
     var got_buf: [4096]u8 = undefined;
     var got: std.Io.Writer = .fixed(&got_buf);
@@ -100,7 +100,7 @@ test "bound frontend: projection and row ordering ignore legacy expression field
         .plan_source = frontend.source(),
         .select = "invalid select",
         .filter = "invalid filter",
-        .result_order = .{ .rows = &.{.{ .expr = "invalid order", .descending = false }} },
+        .row_order = .{ .rows = &.{.{ .expr = "invalid order", .descending = false }} },
     }, .jsonl, 3, std.Io.File.stdout().handle, 1, &got);
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqualStrings(expected.buffered(), got.buffered());
@@ -264,7 +264,7 @@ test "syntax: SQL hands the engine owned nodes and separate aliases and output s
             .filter = original.filter_str,
             .select = original.select_str,
             .select_cols = original.select_cols,
-            .result_order = original.result_order,
+            .row_order = .of(original.result_order),
             .parallelism = 1,
         };
         var bound = args;
@@ -622,14 +622,12 @@ test "regression: SQL syntax hands a filtered integer COUNT top-H the plan its t
         .plan_source = try @import("meaning_plan.zig").sqlSource(fa, parsed.syntax.?, parsed.result_order),
         .filter = original.filter_str,
         .select_cols = original.select_cols,
-        .result_order = original.result_order,
         .parallelism = 4,
         .max_memory = 4 << 30,
     };
     var owned = fragments;
     owned.filter = parsed.filter_str;
     owned.select_cols = parsed.select_cols;
-    owned.result_order = parsed.result_order;
     const want = (try aggregate.explainAggregate(ctx, fa, fragments)).aggregate;
     const got = (try aggregate.explainAggregate(ctx, fa, owned)).aggregate;
     try std.testing.expect(want.record_path != null);
@@ -673,7 +671,6 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
         if (std.mem.eql(u8, calls, "count(*) AS c")) {
             // An embedding caller may cut the decoded plan itself; the COUNT top-H keeps the fragments' owner.
             cut_order = top;
-            worker.result_order = top;
         }
         const cut = try tq.queryArgs(fa, .{
             .inputs = &.{path},
@@ -685,10 +682,10 @@ test "regression: a structured fanout plan of a filtered integer COUNT plans as 
             .max_memory = 4 << 30,
             .text_output = .{ .format = .jsonl, .sink = &rows.writer },
         });
-        worker.plan_source = try @import("meaning_plan.zig").decodedPlanSource(fa, &query, worker.result_order);
+        worker.plan_source = try @import("meaning_plan.zig").decodedPlanSource(fa, &query, cut_order);
         const want = (try aggregate.explainAggregate(ctx, fa, cut)).aggregate;
         const got = (try aggregate.explainAggregate(ctx, fa, worker)).aggregate;
-        if (cut.result_order.limit != null) try std.testing.expectEqual(.integer_count_top_h, want.record_path.?.layout);
+        if (cut_order.limit != null) try std.testing.expectEqual(.integer_count_top_h, want.record_path.?.layout);
         try std.testing.expectEqualStrings(want.strategyName(), got.strategyName());
         // The plan names its outputs `_g0` and `_a0`, so its quote differs by their bytes alone.
         try std.testing.expectEqual(want.record_path == null, got.record_path == null);

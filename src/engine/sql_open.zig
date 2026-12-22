@@ -220,6 +220,17 @@ fn simplifyOuter(open: Open, memo: *frontend.JoinMemo) !?[]const u8 {
     return try zpq.core.expr.sql_unnest.restoreMarkers(open.arena, unparsed, report.markers);
 }
 
+/// Settle `--limit` against a parsed SQL query's `LIMIT` once, before any plan source or layout is built.
+pub fn applyLimit(pq: *sql_parser.ParsedQuery, limit: ?usize) error{BadArgs}!void {
+    if (limit != null and pq.result_order.limit != null) {
+        frontend.diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+        return error.BadArgs;
+    }
+    if (pq.syntax.?.keys != null and limit != null and pq.result_order.limit == null) {
+        pq.result_order.limit = @intCast(limit.?);
+    }
+}
+
 fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8, direct_rows: bool) !Bound {
     const ctx = open.ctx;
     var schemas = open.schemas();
@@ -236,13 +247,7 @@ fn bind(open: Open, memo: *frontend.JoinMemo, root: ?[]const u8, direct_rows: bo
     var pq = if (open.prebuilt) |plan| plan.* else (try parseJoin(open.arena, open.sql, js, root, open.admit)) orelse
         try sql_parser.parseSqlPlanWith(open.arena, open.sql, open.admit);
     const name = pq.table_name;
-    if (open.limit != null and pq.result_order.limit != null) {
-        frontend.diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
-        return error.BadArgs;
-    }
-    if (pq.syntax.?.keys != null and open.limit != null and pq.result_order.limit == null) {
-        pq.result_order.limit = @intCast(open.limit.?);
-    }
+    try applyLimit(&pq, open.limit);
     const joins = pq.syntax.?.join != null;
     var mem_table: ?*mem_stage.MemTable = null;
     if (open.staged) |st| if (st.store.get(name)) |tbl| {

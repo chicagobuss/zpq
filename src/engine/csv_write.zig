@@ -1686,8 +1686,8 @@ pub fn queryInput(args: QueryArgs) !?[]const u8 {
     // Written whole, by column, or filtered and projected row by row (`Projection`). An aggregate folds during the
     // parse (`csv_agg`); anything else that needs more than one row at a time (a sort, a cut) is refused.
     if (args.output == null or args.kind() != .rows or
-        args.result_order.keys.len > 0 or args.result_order.rows.len > 0 or
-        args.result_order.limit != null or args.result_order.offset != 0)
+        args.row_order.rows.len > 0 or
+        args.row_order.limit != null or args.row_order.offset != 0)
         return error.CsvQueryNotSupported;
     if (args.columns != null and args.select != null) return error.CsvQueryNotSupported;
     if (args.plan_source) |ps| {

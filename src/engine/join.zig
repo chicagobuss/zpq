@@ -306,7 +306,7 @@ pub const Prepared = struct {
     /// gave the build columns.
     pub fn source(self: *Prepared, inner: plans.Source) plans.Source {
         self.inner = inner;
-        return .{ .context = self, .kind = inner.kind, .bind_fn = bind, .join = inner.join, .settled = true };
+        return .{ .context = self, .kind = inner.kind, .bind_fn = bind, .join = inner.join, .order = inner.order, .settled = true };
     }
 
     /// Each publishing build's columns as virtual leaves, the main build's first, in the same order in every footer.
@@ -995,7 +995,8 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
     const sj = source.join orelse return null;
     const threads = if (args.parallelism == 0) std.Thread.getCpuCount() catch 1 else args.parallelism;
     const p = try arena.create(Prepared);
-    p.* = .{ .main = undefined, .semis = &.{}, .ledger = ledger, .gpa = gpa, .tuning = ctx.tuning, .order = args.result_order, .sql = sj.sql, .single_probe = args.inputs.len == 1 };
+    const agg_order = args.aggregateOrder();
+    p.* = .{ .main = undefined, .semis = &.{}, .ledger = ledger, .gpa = gpa, .tuning = ctx.tuning, .order = agg_order, .sql = sj.sql, .single_probe = args.inputs.len == 1 };
     // Whether `gpa` can grow a block in place depends on what it allocated before, and the stores' arenas size their next
     // block by what they grew, so a build near its budget drew differently from one run to the next: a refusal that
     // varied with the heap's history, and across the modes of one test.
@@ -1019,7 +1020,7 @@ pub fn prepare(ctx: types.Context, arena: std.mem.Allocator, args: types.QueryAr
         .remote_read_policies = args.remote_read_policies,
         .edge = undefined,
         .build = undefined,
-        .query = if (!(args.typed_answer and args.output != null) and args.result_order.limit != null and
+        .query = if (!(args.typed_answer and args.output != null) and agg_order.limit != null and
             !@import("env.zig").envDisables(ctx.env, "ZPQ_GROUP_KEY_FD") and
             !@import("env.zig").envDisables(ctx.env, "ZPQ_LATE_FETCH") and
             !@import("env.zig").envDisables(ctx.env, "ZPQ_JOIN_LATE_PAYLOAD")) deferredSyntax(source) else null,

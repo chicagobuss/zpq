@@ -168,7 +168,7 @@ fn prepareOver(ctx: types.Context, args: types.QueryArgs, query_frags: FanoutQue
     const groups = m.groups;
     var cache: plans.Cache = .{};
     var bound_args = args;
-    bound_args.plan_source = try meaning_plan.fromSyntax(a, &query, meaning.Rules.flags, args.result_order, null);
+    bound_args.plan_source = try meaning_plan.fromSyntax(a, &query, meaning.Rules.flags, .{}, null);
     bound_args = bound_args.withPlanCache(&cache);
     var opened = try input.openInputs(ctx, a, bound_args, .{ .limit = args.max_memory, .footer_only = true, .footer_probe = s3_fetch.FOOTER_PROBE_MIN });
     defer opened.deinit();

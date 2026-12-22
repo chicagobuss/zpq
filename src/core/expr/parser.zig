@@ -472,7 +472,11 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resol
         .bool_ => |v| .{ .literal = .{ .bool_ = v } },
         .null_ => .{ .literal = .null_ },
         .negate => |inner| bindNegate(arena, file, diag, try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1)),
-        .plus => |inner| bindPlus(try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1)),
+        .plus => |inner| blk: {
+            var cur = inner.*;
+            while (cur == .plus) cur = cur.plus.*;
+            break :blk bindPlus(try bindSyntaxAtWith(arena, cur, resolver, rules, diag, depth));
+        },
         // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
         // carries it as a binary one is refused here, whichever wire version brought it.
         .binary => |b| blk: {
@@ -546,7 +550,7 @@ fn checkSketchColumn(func: agg.AggFunc, arg: ?ast.Expr, file: *const schema.File
 
 pub fn bindAggSyntax(arena: std.mem.Allocator, node: syntax.Aggregate, file: *const schema.FileMetaData, diag: ?*Diag) Error!agg.AggCall {
     const r = SingleTableResolver.init(file);
-    return bindAggSyntaxWith(arena, node, r.resolver(), Rules.forDialect(if (node.sql_temporals) .sql else .flags), diag);
+    return bindAggSyntaxWith(arena, node, r.resolver(), Rules.wire, diag);
 }
 
 pub fn bindAggSyntaxWith(arena: std.mem.Allocator, node: syntax.Aggregate, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!agg.AggCall {
@@ -555,7 +559,12 @@ pub fn bindAggSyntaxWith(arena: std.mem.Allocator, node: syntax.Aggregate, resol
     const where = if (node.where) |f| try filter_parser.bindSyntaxWith(arena, f, resolver, rules, diag) else null;
     if (arg == null and node.func != .count) return error.StarOnlyValidInCount;
     if (node.state and node.func != .avg) return error.BadAggArg;
-    if (rules.temporalAgg(node.func) == .refuse and arg != null and arg.?.temporal() != null)
+    const refuse_temporal = switch (rules.temporalAgg(node.func)) {
+        .refuse => true,
+        .raw_ticks => false,
+        .from_call => node.sql_temporals,
+    };
+    if (refuse_temporal and arg != null and arg.?.temporal() != null)
         return noteAggError(error.UnsupportedAggType, diag, file, node.func, arg, null);
     checkSketchColumn(node.func, arg, file) catch |err| return noteAggError(err, diag, file, node.func, arg, null);
     const second = if (node.arg2) |a| try bindSyntaxWith(arena, a, resolver, rules, diag) else null;

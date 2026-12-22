@@ -452,7 +452,7 @@ SECTIONS {
     *(".text.core.scan.execute.bindAggregateQuery" ".text..Lcore.scan.execute.bindAggregateQuery")
     *(".text.core.scan.binding.nameUnaliasedAggs" ".text..Lcore.scan.binding.nameUnaliasedAggs")
     *(".text.core.scan.binding.leafLabel" ".text..Lcore.scan.binding.leafLabel")
-    *(".text.core.scan.owner_support.passThroughSource" ".text..Lcore.scan.owner_support.passThroughSource")
+    *(".text.core.scan.binding.passThroughSource" ".text..Lcore.scan.binding.passThroughSource")
     *(".text.core.scan.binding.bindGroupOutputs" ".text..Lcore.scan.binding.bindGroupOutputs")
     *(".text.core.expr.group_dependencies.dependency" ".text..Lcore.expr.group_dependencies.dependency")
     *(".text.core.scan.execute.tryEarlyOwners__func_*" ".text..Lcore.scan.execute.tryEarlyOwners__func_*")

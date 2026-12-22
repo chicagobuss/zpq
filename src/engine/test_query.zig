@@ -12,6 +12,7 @@ pub const TestQuerySpec = blk: {
         aggregate: ?[]const u8 = null,
         group_by: ?[]const u8 = null,
         column_order: ?[]const u8 = null,
+        result_order: @import("../core/expr/ast.zig").ResultOrder = .{},
     }).@"struct";
     const n = base.field_names.len + extra.field_names.len;
     var names: [n][]const u8 = undefined;
@@ -47,8 +48,10 @@ pub fn queryArgs(arena: std.mem.Allocator, spec: TestQuerySpec) error{OutOfMemor
             .group_by = spec.group_by,
             .filter = args.filter,
             .column_order = spec.column_order,
-            .result_order = args.result_order,
+            .result_order = spec.result_order,
         });
+    } else if (args.kind() == .rows) {
+        args.row_order = .of(spec.result_order);
     }
     return args;
 }

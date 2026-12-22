@@ -38,17 +38,20 @@ pub const Pipe = struct {
     admit: sql_parser.Admit,
     /// What lasts until the answer is read: the bound query, and the answer's state.
     arena: std.heap.ArenaAllocator,
+    limit: ?usize = null,
     inner_ordered: bool = false,
+    visible_cols: ?usize = null,
     reader: ?Reader = null,
     answer: ?folded_answer.Answer = null,
 
-    pub fn init(store: *mem_stage.Store, stage: []const u8, sql: []const u8, admit: sql_parser.Admit) Pipe {
+    pub fn init(store: *mem_stage.Store, stage: []const u8, sql: []const u8, admit: sql_parser.Admit, limit: ?usize) Pipe {
         return .{
             .gpa = store.gpa,
             .store = store,
             .stage = stage,
             .sql = sql,
             .admit = admit,
+            .limit = limit,
             .arena = .init(store.gpa),
         };
     }
@@ -78,7 +81,9 @@ pub const Pipe = struct {
         reset(p);
         _ = p.arena.reset(.retain_capacity);
         p.reader = Reader.init(p.arena.allocator(), p.*, outputs, cols, n_keys) catch return null;
-        return (p.reader orelse return null).reads;
+        const r = p.reader orelse return null;
+        p.visible_cols = r.visible_cols;
+        return r.reads;
     }
 
     fn begin(ctx: *anyopaque, ledger: *core_memory.SharedBudget, workers: usize) anyerror!void {
@@ -149,8 +154,7 @@ pub const Pipe = struct {
         if (args.diag) |d| d.execution_started = true;
         var t: types.Timings = .{};
         t.core.paths.mark(.piped_groups);
-        if (args.result_order.hidden.len > 0)
-            made.result.visible_cols = scan.scan_binding.scanColumns(args.select_cols.?);
+        if (p.visible_cols) |vc| made.result.visible_cols = vc;
         const intact: aggregate.Intact = .{ .ctx = p, .check = struct {
             fn check(_: *const anyopaque) anyerror!void {}
         }.check };
@@ -195,6 +199,7 @@ const Reader = struct {
     meta: schema.FileMetaData,
     q: execute.BoundQueryPhase,
     order: expr_ast.ResultOrder,
+    visible_cols: ?usize = null,
     /// The stage's columns the query reads, their names and types, and where each column of the stage is among them.
     reads: []const usize,
     consumed: []const bool,
@@ -228,10 +233,13 @@ const Reader = struct {
         cols: []const GroupColType,
         n_inner_keys: usize,
     ) !?Reader {
-        const pq = try sql_parser.parseSqlPlanWith(a, p.sql, p.admit);
+        var pq = try sql_parser.parseSqlPlanWith(a, p.sql, p.admit);
         const query = pq.syntax orelse return null;
         if (query.join != null or !query.aggregate) return null;
         if (!std.mem.eql(u8, pq.table_name, p.stage)) return null;
+        // Let the outer query handle `--limit` conflicts with SQL `LIMIT`.
+        if (p.limit != null and pq.result_order.limit != null) return null;
+        if (query.keys != null and p.limit != null) pq.result_order.limit = @intCast(p.limit.?);
         if (pq.result_order.post or pq.result_order.repeat != null) return null;
         if (query.keys == null) {
             if (pq.result_order.hidden.len > 0) return null;
@@ -265,7 +273,6 @@ const Reader = struct {
             .plan_source = try meaning_plan.sqlSource(a, query, pq.result_order),
             .plan_cache = &cache,
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
         };
         const bound = (try args.boundAggregate(a, &meta)) orelse return null;
         const q = try execute.bindAggregateQuery(a, .{
@@ -315,6 +322,7 @@ const Reader = struct {
             .names = read_names,
             .types = read_types,
             .lookup = lookup,
+            .visible_cols = if (bound.layout) |l| l.visible_count else null,
         };
     }
 
@@ -480,7 +488,7 @@ const TestQuery = struct {
         };
         var store: mem_stage.Store = .init(t.gpa, t.max_memory);
         defer store.deinit();
-        var pipe: Pipe = .init(&store, t.stage, t.sql, .{});
+        var pipe: Pipe = .init(&store, t.stage, t.sql, .{}, null);
         defer pipe.deinit();
         const pq = try sql_parser.parseSqlPlanWith(t.a, t.sql, .{});
         const outer: types.QueryArgs = .{
@@ -488,7 +496,6 @@ const TestQuery = struct {
             .plan_source = try meaning_plan.sqlSource(t.a, pq.syntax.?, pq.result_order),
             .filter = pq.filter_str,
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
             .parallelism = t.threads,
             .max_memory = t.max_memory,
         };

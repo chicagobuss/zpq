@@ -61,6 +61,7 @@ pub const Request = struct {
     output: ?[]const u8,
     explain: bool,
     max_memory: usize,
+    limit: ?usize = null,
     internal_text: bool,
     preserve_required_i64: bool,
     in_stage_rewrite: bool,
@@ -676,7 +677,7 @@ pub fn dispatch(req: Request) !DispatchOutcome {
         req.host.set_mem_store(req.host.ctx, store_ptr);
         defer req.host.set_mem_store(req.host.ctx, req.mem_store);
         const pipe = if (engine_env.envDisables(req.env, "ZPQ_GROUP_PIPE")) null else req.admit;
-        try cte.run(req.gpa, req.io, plan, dir, mem_stager, pipe);
+        try cte.run(req.gpa, req.io, plan, dir, mem_stager, pipe, req.limit);
         return .{ .handled = true, .query = clean };
     }
 

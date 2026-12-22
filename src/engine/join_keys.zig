@@ -97,7 +97,7 @@ pub const Keys = struct {
     /// `inner` with the conditions after its own.
     pub fn source(k: *Keys, inner: plans.Source) plans.Source {
         k.inner = inner;
-        return .{ .context = k, .kind = inner.kind, .bind_fn = bind };
+        return .{ .context = k, .kind = inner.kind, .bind_fn = bind, .order = inner.order };
     }
 
     fn bind(raw: *const anyopaque, arena: std.mem.Allocator, meta: *const schema.FileMetaData, diag: ?*Diag, options: plans.Options) anyerror!plans.Query {

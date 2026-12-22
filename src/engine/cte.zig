@@ -13,7 +13,7 @@ pub fn scratchDir(arena: std.mem.Allocator, sql: []const u8, dir_hint: ?[]const 
 }
 
 /// `pipe`: how a query's text is admitted, where a stage's groups may be folded into the query that reads them.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const u8, stager: setops.Stager, pipe: ?sql_parser.Admit) !void {
+pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const u8, stager: setops.Stager, pipe: ?sql_parser.Admit, limit: ?usize) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -35,7 +35,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, plan: sql_cte.Plan, dir: []const 
             const store = stager.mem_store;
             const outer = if (store) |st| st.pipe else null;
             if (n == plan.stages.len) if (store) |st| if (pipe) |admit| {
-                last = .init(st, s.out, plan.sql, admit);
+                last = .init(st, s.out, plan.sql, admit, limit);
                 st.pipe = &last.?;
             };
             defer if (store) |st| {

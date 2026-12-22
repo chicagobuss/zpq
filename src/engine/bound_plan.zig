@@ -58,6 +58,8 @@ pub const Source = struct {
     /// The query's join: the engine reads its builds and extends the probe's schema before anything binds
     /// (`engine/join.zig`).
     join: ?*const syntax.Join = null,
+    /// Settled aggregate result order/limit/offset carried with the source so post-bind callers cannot override it.
+    order: expr_ast.ResultOrder = .{},
     /// The source's bind leaves its trees final and tied to their program (the join's, which copies the calls it binds
     /// into a group-join): the cache neither rewrites them nor builds a program again.
     settled: bool = false,

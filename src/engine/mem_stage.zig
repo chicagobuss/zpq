@@ -787,7 +787,7 @@ pub fn tryLoadSimpleSelect(
 ) !bool {
     if (args.inputs.len == 0) return false;
     if (args.filter != null or args.kind() != .rows) return false;
-    if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
+    if (args.row_order.rows.len > 0 or args.row_order.limit != null or args.row_order.offset != 0) return false;
     if (args.plan_source) |ps| if (ps.join != null) return false;
     for (args.inputs) |p| if (std.mem.startsWith(u8, p, "s3://")) return false;
     if (try @import("csv_write.zig").csvInput(args) != null) return false;
@@ -1128,7 +1128,7 @@ pub fn tryProjectToMemTable(
     threads: usize,
 ) !bool {
     if (args.kind() != .rows) return false;
-    if (args.result_order.rows.len > 0 or args.result_order.limit != null or args.result_order.offset != 0) return false;
+    if (args.row_order.rows.len > 0 or args.row_order.limit != null or args.row_order.offset != 0) return false;
 
     var arena_state = std.heap.ArenaAllocator.init(store.gpa);
     defer arena_state.deinit();
@@ -1401,7 +1401,7 @@ pub fn tryExecuteScalarAgg(
         return try p.finishQuery(ctx, arena.allocator(), initial_args);
     }
     if (initial_args.kind() == .grouped) return null;
-    if (initial_args.result_order.hidden.len > 0) return null;
+    if (initial_args.aggregateOrder().hidden.len > 0) return null;
     if (initial_args.plan_source == null) return null;
     if (initial_args.plan_source.?.join != null) return null;
 
@@ -1572,7 +1572,7 @@ pub fn tryWriteParquetFinal(
 ) !?engine_types.WriteResult {
     if (initial_args.kind() != .rows) return null;
     if (initial_args.bloom_filters.len > 0 or initial_args.columnar_sink != null) return null;
-    if (initial_args.result_order.rows.len > 0 or initial_args.result_order.limit != null or initial_args.result_order.offset != 0) return null;
+    if (initial_args.row_order.rows.len > 0 or initial_args.row_order.limit != null or initial_args.row_order.offset != 0) return null;
     if (initial_args.plan_source == null) return null;
     if (initial_args.plan_source.?.join != null) return null;
 

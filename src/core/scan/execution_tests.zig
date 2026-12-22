@@ -3280,3 +3280,127 @@ test "direct_hash_fold: post-aggregate ORDER BY LIMIT and HAVING match hash rout
         try testing.expectError(error.IntegerOverflowSub, prog.finish(testing.allocator, &got.output, &got.state.group_col_types));
     }
 }
+
+test "wasm dialect: HAVING+ORDER BY+LIMIT and post-aggregate expressions" {
+    const sql_parser = @import("../expr/sql_parser.zig");
+    const streaming = @import("../writer/streaming.zig");
+    const encode = @import("../consumer/encode.zig");
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Matches `p.parquet`: ('a', 1), ('a', 2), ('b', 3), ('c', 4), (null, null).
+    const k_vals = [_][]const u8{ "a", "a", "b", "c", "" };
+    const k_def = [_]u32{ 1, 1, 1, 1, 0 };
+    const v_vals = [_]i64{ 1, 2, 3, 4, 0 };
+    const v_def = [_]u32{ 1, 1, 1, 1, 0 };
+    const cols = [_]expr_agg.OutputCol{
+        .{ .name = "k", .parquet_type = .BYTE_ARRAY, .nullable = true, .logical_type = .STRING, .col = .{ .string = .{ .values = &k_vals, .def_levels = &k_def, .max_def = 1, .has_nulls = true } } },
+        .{ .name = "v", .parquet_type = .INT64, .nullable = true, .col = .{ .i64 = .{ .values = &v_vals, .def_levels = &v_def, .max_def = 1, .has_nulls = true } } },
+    };
+    var sink: streaming.MemorySink = .{ .arena = a };
+    _ = try encode.writeAggregateRowsEncoded(a, sink.sink(), &cols, k_vals.len, k_vals.len, .SNAPPY, .{}, .{});
+    const meta = try @import("../parquet/metadata.zig").open(a, sink.buffer.items);
+    const inputs = [_]Input{.{ .name = "input", .bytes = sink.buffer.items }};
+
+    const runWasm = struct {
+        fn exec(alloc: std.mem.Allocator, file_meta: *const schema.FileMetaData, ins: []const Input, sql_text: []const u8) !@import("result.zig").MultiAggResult {
+            const meaning = @import("../meaning.zig");
+            const memory = @import("../memory.zig");
+            const result_program = @import("../result_program.zig");
+            const GroupColType = @import("types.zig").GroupColType;
+            const AggValue = @import("output_values.zig").AggValue;
+            const pq = try sql_parser.parseSqlPlanWith(testing.allocator, sql_text, .{ .max_memory = 16 << 20 });
+            defer pq.deinit(testing.allocator);
+            const syn = pq.syntax orelse return error.AggregateSqlOnly;
+            var ledger: memory.SharedBudget = .{ .limit = 16 << 20 };
+            const parsed = meaning.ParsedQuery.fromSyntax(syn, meaning.Rules.wasm, pq.result_order, null);
+            const str = meaning.SingleTableResolver.init(file_meta);
+            const bound = try meaning.bindAggregate(alloc, &parsed, str.resolver(), .{ .ledger = &ledger });
+            defer ledger.release(bound.program_charged);
+            const layout = bound.layout.?;
+            var res = try runMultiAggregate(testing.allocator, alloc, .{
+                .inputs = ins,
+                .metas = file_meta[0..1],
+                .bound_aggregate = &bound,
+                .select_cols = if (layout.select_cols.len > 0) layout.select_cols else null,
+                .result_order = layout.cut_order,
+                .post_order = if (layout.semantic_order.post) layout.semantic_order else null,
+                .result_width = if (layout.post_plan) |*pp| pp.width else 0,
+                .max_memory = 16 << 20,
+                .ledger = &ledger,
+                .parallelism = 1,
+            });
+            errdefer freeResult(res);
+            if (layout.semantic_order.post and res.output.group_rows == null) {
+                const out = &res.output;
+                const aggs = out.aggs;
+                const types = try testing.allocator.alloc(GroupColType, aggs.len);
+                errdefer testing.allocator.free(types);
+                for (types, res.state.agg_calls, res.state.agg_sources) |*ty, call, source| ty.* = .ofAgg(call, source);
+                const names = try testing.allocator.alloc([]const u8, aggs.len);
+                errdefer testing.allocator.free(names);
+                const slab = try testing.allocator.alloc(AggValue, aggs.len);
+                errdefer testing.allocator.free(slab);
+                const rows = try testing.allocator.alloc([]const AggValue, 1);
+                for (aggs, names, slab) |item, *name, *cell| {
+                    name.* = item.alias;
+                    cell.* = item.value;
+                }
+                rows[0] = slab;
+                testing.allocator.free(aggs);
+                out.aggs = &.{};
+                out.group_cols = names;
+                out.group_rows = rows;
+                out.slab = slab;
+                out.owned_types = types;
+                res.state.group_col_types = types;
+            }
+            const program: result_program.ResultProgram = .{
+                .order = layout.semantic_order,
+                .visible = res.visible_cols,
+                .select = layout.select_cols,
+                .calls = res.state.agg_calls,
+                .sources = res.state.agg_sources,
+                .workers = 1,
+                .budget = &ledger,
+                .post_plan = if (layout.post_plan) |*pp| pp else null,
+            };
+            try program.finish(testing.allocator, &res.output, &res.state.group_col_types);
+            return res;
+        }
+    }.exec;
+
+    // 1. HAVING + ORDER BY + LIMIT returns {"k":"b","n":1} (previously empty).
+    {
+        const r = try runWasm(a, &meta, &inputs, "SELECT k,count(*) AS n FROM input GROUP BY k HAVING count(*)=1 ORDER BY n DESC LIMIT 1");
+        defer freeResult(r);
+        try testing.expectEqual(@as(usize, 2), r.output.group_cols.?.len);
+        try testing.expectEqualStrings("k", r.output.group_cols.?[0]);
+        try testing.expectEqualStrings("n", r.output.group_cols.?[1]);
+        try testing.expectEqual(@as(usize, 1), r.output.group_rows.?.len);
+        try testing.expectEqualStrings("b", r.output.group_rows.?[0][0].s);
+        try testing.expectEqual(@as(i128, 1), r.output.group_rows.?[0][1].i);
+    }
+
+    // 2. Scalar post-aggregate expression returns {"x":11} (previously __zpq_order_0=10).
+    {
+        const r = try runWasm(a, &meta, &inputs, "SELECT sum(v)+1 AS x FROM input");
+        defer freeResult(r);
+        try testing.expectEqual(@as(usize, 1), r.output.group_cols.?.len);
+        try testing.expectEqualStrings("x", r.output.group_cols.?[0]);
+        try testing.expectEqual(@as(usize, 1), r.output.group_rows.?.len);
+        try testing.expectEqual(@as(i128, 11), r.output.group_rows.?[0][0].i);
+    }
+
+    // 3. Grouped post-aggregate expression keeps both visible columns.
+    {
+        const r = try runWasm(a, &meta, &inputs, "SELECT k,sum(v)+1 AS x FROM input GROUP BY k");
+        defer freeResult(r);
+        try testing.expectEqual(@as(usize, 2), r.output.group_cols.?.len);
+        try testing.expectEqualStrings("k", r.output.group_cols.?[0]);
+        try testing.expectEqualStrings("x", r.output.group_cols.?[1]);
+        try testing.expectEqualStrings("a,4\nb,4\nc,5\nNULL,NULL\n", try formatGroupAnswerBytes(a, r));
+    }
+}

@@ -49,7 +49,7 @@ const Type = csv_write.Type;
 /// BY, LIMIT, OFFSET), a join, or a column order is refused by name.
 pub fn refused(args: QueryArgs) bool {
     if (args.join != null) return true;
-    const order = args.result_order;
+    const order = args.aggregateOrder();
     if (order.keys.len > 0 or order.rows.len > 0 or order.limit != null or order.offset != 0 or order.hidden.len > 0)
         return true;
     if (args.select != null or args.columns != null) return true;

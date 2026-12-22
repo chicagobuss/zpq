@@ -373,15 +373,16 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         else
             &.{};
+        const decoded_plan_source: @FieldType(engine.QueryArgs, "plan_source") = if (decoded_plan) |*plan|
+            engine.meaning_plan.decodedPlanSource(plan_storage.allocator(), plan, .{}) catch |err|
+                return budgetRefusal(allocator, &plan_storage.charged, err)
+        else
+            null;
         const query_memory = engineShare(after_profiler, 0, plan_ledger.used.load(.monotonic)) orelse
             return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
         var qa: engine.QueryArgs = .{
             .inputs = req.inputs,
-            .plan_source = if (decoded_plan) |*plan|
-                engine.meaning_plan.decodedPlanSource(plan_storage.allocator(), plan, .{}) catch |err|
-                    return budgetRefusal(allocator, &plan_storage.charged, err)
-            else
-                null,
+            .plan_source = decoded_plan_source,
             .parallelism = req.parallelism,
             .filter = req.filter,
             .output = req.output_url,
@@ -774,7 +775,7 @@ const ScratchCharge = struct {
 /// Run a stage's query into the scratch Parquet file `out`, as the CLI writes one (`stageOptions`).
 fn writeStage(ctx: engine.Context, args: engine.QueryArgs, out: []const u8) ![]u8 {
     var qa = args;
-    const order = qa.result_order;
+    const order = qa.row_order;
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = false };
     defer publication.abort();
     qa.output = try publication.prepare(ctx.io, out, qa.inputs);
@@ -925,7 +926,7 @@ fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     qa.filter = pq.filter_str;
     qa.select = pq.select_str;
     qa.select_cols = pq.select_cols;
-    qa.result_order = pq.result_order;
+    qa.row_order = .of(pq.result_order);
     qa.empty_scalar = pq.group_by_str == null and (pq.result_order.limit == 0 or pq.result_order.offset > 0);
     qa.quiet_diagnostics = true;
     qa.diag = ctx.diag;

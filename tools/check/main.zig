@@ -1648,7 +1648,7 @@ fn execute(
             .filter = pq.filter_str,
             .select = pq.select_str,
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
+            .row_order = .of(pq.result_order),
             .parallelism = jobs,
             .trust_stats = c.trust_stats,
             .scan_all = c.scan_all,
@@ -1803,7 +1803,7 @@ fn valuesOf(
         .filter = pq.filter_str,
         .select = pq.select_str,
         .select_cols = pq.select_cols,
-        .result_order = pq.result_order,
+        .row_order = .of(pq.result_order),
         .parallelism = jobs,
         .diag = diag,
     });

@@ -3085,32 +3085,6 @@ fn countRankedAttempt(
     return result;
 }
 
-/// An aggregate argument or GROUP BY key that reads a repeated leaf (in a LIST or MAP) is refused while planning, as a
-/// filter on one is: it is an unsupported query (exit 2), not a decode failure found after reading the column.
-pub fn refuseRepeated(
-    arena: std.mem.Allocator,
-    meta: *const schema.FileMetaData,
-    calls: []const expr_agg.AggCall,
-    keys: ?[]const expr_ast.Expr,
-    diag: ?*Diag,
-) !void {
-    for ([_]bool{ false, true }) |in_keys| {
-        const reads = try arena.alloc(bool, meta.schema.items.len);
-        @memset(reads, false);
-        if (in_keys) {
-            for (keys orelse &.{}) |k| k.collectColumns(reads);
-        } else for (calls) |c| {
-            if (c.arg) |a| a.collectColumns(reads);
-            if (c.arg2) |a| a.collectColumns(reads);
-        }
-        var leaves: schema.LeafIterator = .init(meta.schema.items);
-        while (leaves.next()) |leaf| if (leaf.max_rep > 0 and leaf.index < reads.len and reads[leaf.index]) {
-            Diag.setColumn(diag, try std.mem.join(arena, ".", leaf.path));
-            return if (in_keys) error.NestedGroupKeyNotSupported else error.NestedAggregateNotSupported;
-        };
-    }
-}
-
 /// Optional scheduling plan for too few surviving groups. Byte weight bounds both task count and plan overhead;
 /// a stable flat chunk supplies independent seeks, while one-shot streams and ordered reductions keep their path.
 fn splitRowGroups(

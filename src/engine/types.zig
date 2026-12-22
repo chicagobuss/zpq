@@ -177,8 +177,8 @@ pub const QueryArgs = struct {
     select: ?[]const u8 = null,
     /// GROUP BY output columns as a select list writes them (SQL).
     select_cols: ?[]const expr_ast.SelectColumn = null,
-    /// ORDER BY / LIMIT / OFFSET over the aggregate result rows (SQL); keys index `select_cols`.
-    result_order: expr_ast.ResultOrder = .{},
+    /// Plain-row ordering and slicing (SQL/CLI rows paths only; aggregate order lives on `plan_source.order`).
+    row_order: RowOrder = .{},
     /// Receives, for a plain-row print, the names of its DECIMAL output columns (duplicated on its `gpa`), so a
     /// reader of the text can parse just those exactly. An aggregate says so in `AggResult.answer_types`.
     decimal_columns: ?*DecimalColumns = null,
@@ -265,6 +265,11 @@ pub const QueryArgs = struct {
         return if (self.plan_source) |source| source.kind else .rows;
     }
 
+    /// The settled aggregate order/limit/offset carried by `plan_source` (empty when unset).
+    pub fn aggregateOrder(self: QueryArgs) expr_ast.ResultOrder {
+        return if (self.plan_source) |source| source.order else .{};
+    }
+
     pub inline fn withPlanCache(self: QueryArgs, cache: *bound_plan.Cache) QueryArgs {
         var args = self;
         if (args.plan_source != null) args.plan_cache = cache;
@@ -284,6 +289,16 @@ pub const QueryArgs = struct {
         const query = (try self.bound(arena, meta)) orelse return null;
         if (query.* != .aggregate) return error.InvalidBoundPlan;
         return &query.aggregate;
+    }
+};
+
+pub const RowOrder = struct {
+    rows: []const expr_ast.RowKey = &.{},
+    limit: ?u64 = null,
+    offset: u64 = 0,
+
+    pub fn of(o: expr_ast.ResultOrder) RowOrder {
+        return .{ .rows = o.rows, .limit = o.limit, .offset = o.offset };
     }
 };
 

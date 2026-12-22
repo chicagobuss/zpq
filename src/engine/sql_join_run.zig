@@ -232,7 +232,8 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
     joined.plan.threads = threads;
     joined.plan.diag = q.ctx.diag;
     joined.meta = try join_input.joinedSchema(q.ctx.gpa, a, joined.plan);
-    const pq = plan.reader;
+    var pq = plan.reader;
+    try sql_open.applyLimit(&pq, q.limit);
     var source = try @import("meaning_plan.zig").sqlSource(a, pq.syntax.?, pq.result_order);
     const folds = try foldsInPlace(a, source, &joined.meta, q.ctx.diag);
     if (!folds and crossBudgetLimit(joined.plan)) joined.plan.max_output_bytes = o.store.budget.limit;
@@ -663,7 +664,6 @@ const TestRun = struct {
             .inputs = b.inputs,
             .plan_source = b.plan_source,
             .select_cols = b.pq.select_cols,
-            .result_order = b.pq.result_order,
             .parallelism = t.threads,
             .max_memory = t.max_memory,
         });

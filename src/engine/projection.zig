@@ -148,15 +148,15 @@ pub const ProjectionPlan = struct {
     }
 };
 
-/// A row query's ORDER BY keys, bound from the fragment text (`result_order.rows`).
+/// A row query's ORDER BY keys, bound from the fragment text (`row_order.rows`).
 fn fragmentRowKeys(
     arena: std.mem.Allocator,
     meta0: *const schema.FileMetaData,
     args: QueryArgs,
     diag: ?*Diag,
 ) ![]RowSortKey {
-    const keys = try arena.alloc(RowSortKey, args.result_order.rows.len);
-    for (args.result_order.rows, keys, 0..) |rk, *key, k| {
+    const keys = try arena.alloc(RowSortKey, args.row_order.rows.len);
+    for (args.row_order.rows, keys, 0..) |rk, *key, k| {
         const e = try expr_parser.parseExprOnly(arena, rk.expr, meta0, diag);
         key.* = try rowSortKey(arena, meta0, e, rk.descending, rk.nulls_first, k, rk.expr, diag);
     }

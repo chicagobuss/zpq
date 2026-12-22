@@ -18,6 +18,7 @@ pub fn source(parsed: *const meaning.ParsedQuery) plans.Source {
         },
         .bind_fn = bind,
         .join = parsed.join,
+        .order = parsed.result_order,
     };
 }
 
@@ -43,18 +44,15 @@ pub fn sqlSource(
     return syntax_plan.source(query);
 }
 
-/// Route decoded EC6/fanout plans through `core/meaning.zig` (preserving `sql_temporals` dialect selection).
+/// Route decoded EC6/fanout plans through `core/meaning.zig` with `Rules.wire` so each filter literal carries its
+/// own dialect meaning and `sql_temporals` affects only the call that sets it.
 pub fn decodedPlanSource(
     arena: std.mem.Allocator,
     query: *const syntax.Query,
     result_order: expr_ast.ResultOrder,
 ) error{OutOfMemory}!plans.Source {
     if (!query.aggregate) return syntax_plan.source(query);
-    const has_sql_temporals = for (query.calls) |call| {
-        if (call.sql_temporals) break true;
-    } else false;
-    const rules = if (has_sql_temporals) meaning.Rules.sql else meaning.Rules.flags;
-    return fromSyntax(arena, query, rules, result_order, null);
+    return fromSyntax(arena, query, meaning.Rules.wire, result_order, null);
 }
 
 /// The parsed query a `meaning_plan` source wraps, or null for any other frontend source.

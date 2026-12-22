@@ -899,6 +899,7 @@ fn runParsed(
             .output = output,
             .explain = explain,
             .max_memory = max_memory orelse zpq.core.system.discoverAvailableMemory(env),
+            .limit = options.limit,
             .internal_text = options.internal_text,
             .preserve_required_i64 = options.preserve_required_i64,
             .in_stage_rewrite = options.in_stage_rewrite,
@@ -1046,7 +1047,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
                 .parallelism = parallelism,
                 .trust_stats = trust_stats,
                 .max_memory = store.budget.available(),
-                .result_order = result_order,
+                .row_order = .of(result_order),
                 .diag = diag,
             };
             if (try engine.mem_stage.tryProjectToMemTable(store, src_tbl, cap_key, proj_args, eff_threads)) return;
@@ -1069,7 +1070,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
                 .unordered = unordered,
                 .max_memory = store.budget.available(),
                 .max_memory_explicit = max_memory,
-                .result_order = result_order,
+                .row_order = .of(result_order),
                 .input_format = options.input_format,
                 .csv = csv_opts,
                 .diag = diag,
@@ -1116,15 +1117,18 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
         return error.BadArgs;
     }
-    if (group_by != null) result_order.limit = if (limit) |n| @intCast(n) else result_order.limit;
     if (plan_source == null and (aggregate != null or group_by != null)) {
+        const flags_order: zpq.core.expr.ast.ResultOrder = if (group_by != null)
+            .{ .limit = if (limit) |n| @intCast(n) else null }
+        else
+            .{};
         const parsed = try arena.create(zpq.core.meaning.ParsedQuery);
         parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(arena, .{
             .aggregate = aggregate,
             .group_by = group_by,
             .filter = filter,
             .column_order = column_order,
-            .result_order = result_order,
+            .result_order = flags_order,
             .rules = zpq.core.meaning.Rules.flags,
         });
         plan_source = engine.meaning_plan.source(parsed);
@@ -1184,7 +1188,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             .unordered = unordered,
             .max_memory = engine_max_mem,
             .select_cols = select_cols,
-            .result_order = result_order,
+            .row_order = .of(result_order),
             .diag = diag,
             .profiler = profiler,
             .input_format = options.input_format,
@@ -1234,8 +1238,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             .fd = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl,
         } else null,
         .quiet_diagnostics = machine_diagnostics,
-        .group_sink = if (group_pipe) |p| p.sink(result_order) else null,
-        .empty_scalar = group_by == null and (limit == 0 or result_order.offset > 0),
+        .group_sink = if (group_pipe) |p| p.sink(if (plan_source) |ps| ps.order else .{}) else null,
+        .empty_scalar = group_by == null and (limit == 0 or (if (plan_source) |ps| ps.order.offset else result_order.offset) > 0),
         .filter = filter,
         .columns = if (columns_csv) |csv| try splitCsv(arena, csv) else null,
         .select = select,
@@ -1252,7 +1256,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         .max_memory_explicit = max_memory,
         .row_group = row_group,
         .select_cols = select_cols,
-        .result_order = result_order,
+        .row_order = .of(result_order),
         .bloom_filters = bloom_filters.items,
         .bloom_filters_enabled = bloom_filters_enabled,
         .input_format = options.input_format,

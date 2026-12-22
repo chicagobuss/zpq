@@ -495,7 +495,7 @@ test "csv query: a column projection writes the columns named, in order, and fra
     // An expression needs a name, as over Parquet; a rename writes.
     try testing.expectError(error.SelectAliasRequired, runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .select = "a + 1", .select_cols = &expr }));
     _ = try runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .select = "a AS z", .select_cols = &renamed });
-    try testing.expectError(error.CsvQueryNotSupported, runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .result_order = .{ .limit = 3 } }));
+    try testing.expectError(error.CsvQueryNotSupported, runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .row_order = .{ .limit = 3 } }));
     // A column the file does not have is named; one asked for twice is refused.
     var diag: Diag = .{};
     try testing.expectError(error.UnknownColumn, runQuery(ctx, .{ .inputs = &.{csv}, .output = out, .columns = &.{"nope"}, .diag = &diag }));
@@ -544,7 +544,7 @@ test "csv query: SQL over a CSV is a column list, a filter, expressions or an ag
             .output = out,
             .plan_source = try @import("meaning_plan.zig").sqlSource(a, parsed.syntax.?, parsed.result_order),
             .select_cols = parsed.select_cols,
-            .result_order = parsed.result_order,
+            .row_order = .of(parsed.result_order),
             .csv_report = &report,
             .csv_report_alloc = a,
         };
@@ -573,7 +573,6 @@ test "csv query: SQL over a CSV is a column list, a filter, expressions or an ag
             .inputs = &.{csv},
             .plan_source = try @import("meaning_plan.zig").sqlSource(a, parsed.syntax.?, parsed.result_order),
             .select_cols = parsed.select_cols,
-            .result_order = parsed.result_order,
         };
         if (case.groups == 0) {
             try testing.expectError(error.CsvQueryNotSupported, runQuery(ctx, args));
@@ -985,8 +984,8 @@ test "csv aggregate: a GROUP BY whose fold fits the budget answers, its answer w
     defer empty_q.deinit(testing.allocator);
     var pa = std.heap.ArenaAllocator.init(testing.allocator);
     defer pa.deinit();
-    const plain: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), plain_q.syntax.?, plain_q.result_order), .select_cols = plain_q.select_cols, .result_order = plain_q.result_order };
-    const empty: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), empty_q.syntax.?, empty_q.result_order), .select_cols = empty_q.select_cols, .result_order = empty_q.result_order };
+    const plain: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), plain_q.syntax.?, plain_q.result_order), .select_cols = plain_q.select_cols };
+    const empty: engine_types.QueryArgs = .{ .inputs = &.{csv}, .parallelism = 1, .plan_source = try @import("meaning_plan.zig").sqlSource(pa.allocator(), empty_q.syntax.?, empty_q.result_order), .select_cols = empty_q.select_cols };
     // The least budget the fold fits.
     var lo: usize = 64 << 10;
     var hi: usize = 256 << 20;
@@ -1137,7 +1136,6 @@ test "csv aggregate: sample-to-file and late-value widening retries rebind clean
             .inputs = &.{widen_csv},
             .plan_source = try meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
             .csv = opts,
             .csv_report = &report,
             .csv_report_alloc = a,
@@ -1200,7 +1198,6 @@ test "csv aggregate: sample-to-file and late-value widening retries rebind clean
             .inputs = &.{settle_csv},
             .plan_source = try meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
             .select_cols = pq.select_cols,
-            .result_order = pq.result_order,
             .csv = opts,
         };
         const ex = try csv_agg.explain(ctx, a, args, settle_csv);

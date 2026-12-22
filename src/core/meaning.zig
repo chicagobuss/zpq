@@ -21,8 +21,6 @@ const filter_ast = @import("filter/ast.zig");
 const filter_parser = @import("filter/parser.zig");
 const scan_types = @import("scan/types.zig");
 const scan_binding = @import("scan/binding.zig");
-const owner_support = @import("scan/owner_support.zig");
-const scan_execute = @import("scan/execute.zig");
 const result_program = @import("result_program.zig");
 
 pub const rules_mod = @import("rules.zig");
@@ -41,18 +39,24 @@ pub const ParseFailure = struct {
 
 pub const FilterFragment = struct {
     pred: ?syntax.Predicate = null,
-    parse_err: ?ParseFailure = null,
+    parse_err: ?*const ParseFailure = null,
 };
 
 pub const KeysFragment = struct {
     items: []const syntax.SelectItem = &.{},
-    tail_err: ?ParseFailure = null,
+    tail_err: ?*const ParseFailure = null,
 };
 
 pub const CallsFragment = struct {
     calls: []const syntax.Aggregate = &.{},
-    tail_err: ?ParseFailure = null,
+    tail_err: ?*const ParseFailure = null,
 };
+
+fn saveFailure(arena: std.mem.Allocator, err: anyerror, diag: Diag) error{OutOfMemory}!*const ParseFailure {
+    const slot = try arena.create(ParseFailure);
+    slot.* = .{ .err = err, .diag = diag };
+    return slot;
+}
 
 pub const Kind = enum { rows, scalar, grouped };
 
@@ -96,7 +100,7 @@ pub const ParsedQuery = struct {
                 filter.pred = pred;
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                filter.parse_err = .{ .err = err, .diag = fdiag };
+                filter.parse_err = try saveFailure(arena, err, fdiag);
             }
         };
         var keys: ?KeysFragment = null;
@@ -104,7 +108,7 @@ pub const ParsedQuery = struct {
             const pref = try expr_parser.parseSelectSyntaxPrefix(arena, gb);
             keys = .{
                 .items = pref.items,
-                .tail_err = if (pref.tail_err) |te| .{ .err = te.err, .diag = te.diag } else null,
+                .tail_err = if (pref.tail_err) |te| try saveFailure(arena, te.err, te.diag) else null,
             };
         }
         var calls: CallsFragment = .{};
@@ -116,7 +120,7 @@ pub const ParsedQuery = struct {
                 const pref = try expr_parser.parseAggSyntaxPrefix(arena, agg_str);
                 calls = .{
                     .calls = pref.calls,
-                    .tail_err = if (pref.tail_err) |te| .{ .err = te.err, .diag = te.diag } else null,
+                    .tail_err = if (pref.tail_err) |te| try saveFailure(arena, te.err, te.diag) else null,
                 };
             }
         }
@@ -186,7 +190,7 @@ fn bindFilterFragment(
     rules: Rules,
     opts: BindOptions,
 ) !?filter_ast.Filter {
-    if (frag.parse_err) |pe| return fail(opts.diag, pe);
+    if (frag.parse_err) |pe| return fail(opts.diag, pe.*);
     const pred = frag.pred orelse return null;
     var bound = try filter_parser.bindSyntaxWith(arena, pred, resolver, rules, opts.diag);
     if (opts.trust_stats) bound = try filter_ast.trustStats(arena, bound);
@@ -206,7 +210,7 @@ fn bindKeysFragment(
     for (frag.items, out) |key, *dst| {
         var node = key.expr;
         // SQL GROUP BY allows a SELECT alias when no real column matches.
-        if (rules.unaliased_expr_key == .allow and node == .column and std.mem.indexOfScalar(u8, node.column, '.') == null) {
+        if (rules.group_by_select_alias and node == .column and std.mem.indexOfScalar(u8, node.column, '.') == null) {
             if (resolver.resolveName(node.column, null)) |_| {} else |err| if (err == error.UnknownColumn) {
                 for (columns) |col| if (col.alias) |alias| {
                     if (!std.ascii.eqlIgnoreCase(alias, metadata.unquoteIdent(node.column))) continue;
@@ -221,7 +225,7 @@ fn bindKeysFragment(
             .alias = key.alias,
         };
     }
-    if (frag.tail_err) |te| return fail(diag, te);
+    if (frag.tail_err) |te| return fail(diag, te.*);
     return out;
 }
 
@@ -236,7 +240,7 @@ fn bindCallsFragment(
     for (frag.calls, out) |call, *dst| {
         dst.* = try expr_parser.bindAggSyntaxWith(arena, call, resolver, rules, diag);
     }
-    if (frag.tail_err) |te| return fail(diag, te);
+    if (frag.tail_err) |te| return fail(diag, te.*);
     return out;
 }
 
@@ -385,7 +389,7 @@ pub fn bindAggregate(
     } else 0;
     errdefer if (opts.ledger) |l| l.release(program_charged);
 
-    try scan_execute.refuseRepeated(arena, resolver.meta, calls, keys_exprs, opts.diag);
+    try scan_binding.refuseRepeated(arena, resolver.meta, calls, keys_exprs, opts.diag);
 
     const select_cols = if (parsed.columns.len > 0)
         try bindSyntaxColumns(arena, parsed.columns, resolver, rules, opts.diag)
@@ -449,7 +453,7 @@ pub fn bindAggregate(
     };
 
     const agg_sources = try arena.alloc(?schema.SchemaElement, calls.len);
-    for (calls, agg_sources) |call, *src| src.* = owner_support.passThroughSource(call, resolver.meta);
+    for (calls, agg_sources) |call, *src| src.* = scan_binding.passThroughSource(call, resolver.meta);
 
     const scan_col_types: []const scan_types.GroupColType = if (outputs) |outs|
         try scan_binding.groupColTypes(arena, outs, keys_exprs.?, calls, agg_sources, resolver.meta)
@@ -528,12 +532,18 @@ pub const BoundCache = struct {
         self.held = 0;
     }
 
+    pub const CacheOptions = struct {
+        trust_stats: bool = false,
+        tree_plans: bool = false,
+        diag: ?*Diag = null,
+    };
+
     pub fn get(
         self: *BoundCache,
         arena: std.mem.Allocator,
         parsed: *const ParsedQuery,
         resolver: Resolver,
-        opts: BindOptions,
+        opts: CacheOptions,
     ) !*const BoundAggregate {
         const items = resolver.meta.schema.items;
         if (self.first) |*e| if (sameBinding(e.schema_items, items)) {
@@ -554,7 +564,7 @@ pub const BoundCache = struct {
         var local_diag: Diag = if (opts.diag) |d| d.* else .{};
         const bound_opts: BindOptions = .{
             .trust_stats = opts.trust_stats,
-            .ledger = opts.ledger orelse self.ledger,
+            .ledger = self.ledger,
             .tree_plans = opts.tree_plans or self.tree_plans,
             .diag = &local_diag,
         };
@@ -958,4 +968,90 @@ test "meaning: Dialect.wasm pins current browser ABI behavior" {
     try t.expectEqual(@as(f32, 0.1), b_fbt.filter.?.and_filter.children[0].float.value);
     try t.expect(b_fbt.filter.?.and_filter.children[1] == .float);
     try t.expectEqual(@as(f32, 0.5), b_fbt.filter.?.and_filter.children[1].float.value);
+}
+
+test "BoundCache: charges and releases program bytes on self.ledger" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try ParsedQuery.parseFlags(a, .{
+        .aggregate = "sum(v * v + 1)",
+        .filter = "v > 0",
+    });
+    var budget: memory.SharedBudget = .{ .limit = 16 << 20 };
+    var cache: BoundCache = .{ .ledger = &budget };
+
+    var elems1 = [_]schema.SchemaElement{
+        testRootElem(1),
+        testColElem("v", .INT32, .OPTIONAL, null),
+    };
+    const meta1 = makeTestMeta(&elems1);
+    const str1 = SingleTableResolver.init(&meta1);
+    const b1 = try cache.get(a, &parsed, str1.resolver(), .{});
+    try t.expect(b1.program_charged > 0);
+    try t.expectEqual(b1.program_charged, cache.held);
+    try t.expectEqual(cache.held, budget.used.load(.monotonic));
+
+    // Same schema hits the cache without charging again.
+    const b1_again = try cache.get(a, &parsed, str1.resolver(), .{});
+    try t.expectEqual(b1, b1_again);
+    try t.expectEqual(b1.program_charged, cache.held);
+    try t.expectEqual(cache.held, budget.used.load(.monotonic));
+
+    // Widened schema binds a second entry and accumulates its program charge on self.ledger.
+    var elems2 = [_]schema.SchemaElement{
+        testRootElem(1),
+        testColElem("v", .INT64, .OPTIONAL, null),
+    };
+    const meta2 = makeTestMeta(&elems2);
+    const str2 = SingleTableResolver.init(&meta2);
+    const b2 = try cache.get(a, &parsed, str2.resolver(), .{});
+    try t.expect(b2.program_charged > 0);
+    try t.expectEqual(b1.program_charged + b2.program_charged, cache.held);
+    try t.expectEqual(cache.held, budget.used.load(.monotonic));
+
+    cache.releaseProgram();
+    try t.expectEqual(@as(usize, 0), cache.held);
+    try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+}
+
+test "meaning: unary plus folds without consuming recursion depth" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var elems = [_]schema.SchemaElement{
+        testRootElem(2),
+        testColElem("v", .INT64, .OPTIONAL, null),
+        testColElem("s", .BYTE_ARRAY, .OPTIONAL, .UTF8),
+    };
+    const meta = makeTestMeta(&elems);
+    const str = SingleTableResolver.init(&meta);
+
+    // 31 binary additions on `++v` fit within recursion depth 32 once unary plus folds away.
+    const p_ok = try ParsedQuery.parseFlags(a, .{
+        .aggregate = "sum(++v" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1)",
+    });
+    _ = try bindAggregate(a, &p_ok, str.resolver(), .{});
+
+    // 33 binary additions still exceed recursion depth 32.
+    const p_deep = try ParsedQuery.parseFlags(a, .{
+        .aggregate = "sum(++v" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1+1+1+1+1+1+1+1+1+1" ++
+            "+1+1+1)",
+    });
+    try t.expectError(error.ExpressionTooDeep, bindAggregate(a, &p_deep, str.resolver(), .{}));
+
+    // Unary plus still rejects non-numeric operands.
+    const p_str = try ParsedQuery.parseFlags(a, .{ .aggregate = "sum(+'a')" });
+    try t.expectError(error.TypeMismatch, bindAggregate(a, &p_str, str.resolver(), .{}));
 }

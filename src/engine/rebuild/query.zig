@@ -1,5 +1,5 @@
 //! The rebuild's SQL route: SQL text -> `bind.bindPlan`'s typed plan -> Parquet row groups -> `KeyProbe` joins ->
-//! the shipping fold and result program. A join key the integer `KeyProbe` does not take is hash_op.zig's.
+//! the shipping fold and result program. A join key `KeyProbe` does not take is hash_op.zig's.
 //!
 //!   bind.zig     the parser's tree into a typed plan (relations, arms, joins, the aggregate); declines by reason
 //!   joinFold     the dimensions built once, then the fact's row groups streamed through them on workers
@@ -294,8 +294,8 @@ const Run = struct {
         return agg_column.decodeAggColumn(a, chunk, cm, &file.meta, null, opts, scratch);
     }
 
-    /// Marks the streamed relation's leaves that are an integer probe's key as they are stored: those decode as codes
-    /// (`decodeLeaf`). Every reader of a joined row already takes an integer by code, as a build's columns arrive.
+    /// Marks the streamed relation's leaves that are a `KeyProbe` key as they are stored: those decode as codes
+    /// (`decodeLeaf`). Every reader of a joined row already takes a coded key, as a build's columns arrive.
     fn codedKeys(fact: *Rel, steps: []const Step, stream: usize) void {
         for (steps) |step| {
             const key = (step.fast orelse continue).probe;
@@ -307,8 +307,10 @@ const Run = struct {
         }
     }
 
-    /// Whether `col` is one decoded integer a row, of the width a key reader of `want` takes.
-    fn flat(col: Batch.Column, want: Width) bool {
+    /// Whether `col` is one decoded key column of the layout `sql` expects (`null` for string/bytes).
+    fn flat(col: Batch.Column, sql: ?ast.IntType) bool {
+        const t = sql orelse return col == .string and col.string.max_rep == 0 and col.string.hist == null and col.string.levels_only_rows == null;
+        const want = Width.of(t);
         return switch (col) {
             .i32 => |c| want == .i32 and c.max_rep == 0 and c.hist == null and c.levels_only_rows == null,
             .i64 => |c| want == .i64 and c.max_rep == 0 and c.hist == null and c.levels_only_rows == null,
@@ -855,17 +857,34 @@ const Run = struct {
             placed |= @as(u64, 1) << @intCast(build);
             step.* = .{ .build = build, .pairs = pairs.items };
             if (pairs.items.len != 1) continue;
-            const only = pairs.items[0];
-            if (readerBinding(only.probe)) |probe| if (readerBinding(only.build)) |built| {
-                // No probe row without a match makes a pair: an INNER JOIN has none for it, and an outer join pads
-                // it from the rows that made none (`probeOuter`).
-                step.fast = .{ .probe = probe, .build = built, .selective = true };
-            };
+            if (fastPlan(pairs.items[0])) |fast| step.fast = fast;
             // A build its WHERE cut holds few of the keys the probe brings; one that kept every row, most of them.
             const cut = footerRows(&rels[build]);
             step.narrows = !rels[build].of.outer and (cut.known != cut.bound or rels[build].stage_sel != null);
         }
         return steps;
+    }
+
+    /// One equality as a `KeyProbe` plan: signed integers up to BIGINT, or a bare string/bytes/UUID pair admitted by
+    /// `hash_join.KeySpec.resolvePair`. Any other key is the hash step's.
+    fn fastPlan(only: hash_op.Pair) ?key_probe.Plan {
+        if (readerBinding(only.probe)) |probe| if (readerBinding(only.build)) |built| {
+            // No probe row without a match makes a pair: an INNER JOIN has none for it, and an outer join pads
+            // it from the rows that made none (`probeOuter`).
+            return .{ .probe = probe, .build = built, .selective = true };
+        };
+        if (only.probe.op == .column and only.build.op == .column) {
+            const spec = hash_join.KeySpec.resolvePair(
+                plan_mod.elemOf("", only.probe.sql),
+                plan_mod.elemOf("", only.build.sql),
+            ) catch return null;
+            if (spec.domain == .string) return .{
+                .probe = .{ .producer = only.probe.producer, .col_idx = only.probe.col_idx, .sql = null },
+                .build = .{ .producer = only.build.producer, .col_idx = only.build.col_idx, .sql = null },
+                .selective = false,
+            };
+        }
+        return null;
     }
 
     /// A key as the integer probe's reader binds it: a signed integer up to BIGINT. Any other is the hash step's.
@@ -874,18 +893,27 @@ const Run = struct {
         return .{ .producer = key.producer, .col_idx = key.col_idx, .sql = key.sql.int, .op = key.op };
     }
 
-    /// Opens step `step`'s operator in `op`. An integer probe reads and indexes its build here, on `threads`
-    /// threads, unless `of` holds one already opened over it, whose index it then shares (`KeyProbe.share`). It
-    /// builds the selective filter's set only for a step that narrows; `openOps` adds the others' where pairs are
-    /// made.
+    /// Opens step `step`'s operator in `op`. A `KeyProbe` reads and indexes its build here, on `threads` threads,
+    /// unless `of` holds one already opened over it, whose index it then shares (`KeyProbe.share`). It builds the
+    /// selective filter's set only for a step that narrows; `openOps` adds the others' where pairs are made.
     fn openOp(r: *Run, op: *Op, step: Step, built: *const Batch, threads: usize, of: ?*const Op) !void {
         var join = step.fast orelse {
             op.* = .{ .hash = .init(r.gpa, r.ledger, r.charged.allocator(), step.index.?) };
             return;
         };
         join.selective = step.narrows;
-        switch (Width.of(join.probe.sql)) {
-            inline else => |pw| switch (Width.of(join.build.sql)) {
+        if (join.probe.sql == null) {
+            op.* = .{ .str_str = undefined };
+            if (of) |owner| return op.str_str.share(r.gpa, r.ledger, &owner.str_str);
+            const src: bound_key.Source = .{ .producer = join.build.producer, .rows = .{ .batch = built } };
+            op.str_str.init(r.gpa, r.ledger, join, src, threads) catch |err| switch (err) {
+                error.JoinKeyType => return r.no(.key_type),
+                else => |e| return e,
+            };
+            return;
+        }
+        switch (Width.of(join.probe.sql.?)) {
+            inline else => |pw| switch (Width.of(join.build.sql.?)) {
                 inline else => |bw| {
                     const name = @tagName(pw) ++ "_" ++ @tagName(bw);
                     op.* = @unionInit(Op, name, undefined);
@@ -2180,7 +2208,7 @@ const Worker = struct {
                     .leaf => |l| got.batch.cols[arm.lookup[l].?],
                     .cast => |c| got.batch.cols[arm.lookup[c.leaf].?],
                 } else got.batch.cols[pos];
-                if (as_decoded) |col| if (Run.flat(col, .of(step.fast.?.probe.sql))) {
+                if (as_decoded) |col| if (Run.flat(col, step.fast.?.probe.sql)) {
                     cols[pos] = col;
                     continue;
                 };
@@ -2258,7 +2286,7 @@ const ArmScan = struct {
     u64_src: []const bool,
     /// Every pass over the file decodes from its mapping (`Run.chooseReads`).
     direct: bool = false,
-    /// By place in `leaves`: an integer join key of the streamed relation (`Run.codedKeys`), which decodes as the
+    /// By place in `leaves`: a `KeyProbe` key of the streamed relation (`Run.codedKeys`), which decodes as the
     /// codes of its dictionary where the chunk has one worth keeping.
     coded: []bool = &.{},
 };
@@ -2394,7 +2422,8 @@ const Step = struct {
     build: usize,
     /// Its key: every written equality between `build` and a relation placed before it, in written order.
     pairs: []const hash_op.Pair,
-    /// One equality of signed integers is the integer probe's; any other key is `index`'s, built before the workers.
+    /// One equality of signed integers or string/bytes/UUID is `KeyProbe`'s; any other key is `index`'s, built before
+    /// the workers.
     fast: ?key_probe.Plan = null,
     index: ?*const hash_op.Index = null,
     /// The joined row's columns its build's `Relation.on_residual` reads.
@@ -2404,13 +2433,14 @@ const Step = struct {
     narrows: bool = false,
 };
 
-/// One step's operator: the integer probe by the stored widths of its probe and build keys, or the hash step.
+/// One step's operator: `KeyProbe` by key layout (signed integer widths or string/bytes), or the hash step.
 const Op = union(enum) {
     hash: hash_op.Op,
     i32_i32: key_probe.KeyProbe(i32, i32),
     i32_i64: key_probe.KeyProbe(i32, i64),
     i64_i32: key_probe.KeyProbe(i64, i32),
     i64_i64: key_probe.KeyProbe(i64, i64),
+    str_str: key_probe.KeyProbe([]const u8, []const u8),
 };
 
 /// What the fold leaves for the finisher, and all that is live when the answer's rows are drawn.

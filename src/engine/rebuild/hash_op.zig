@@ -1,8 +1,9 @@
-//! A join step the integer `KeyProbe` does not take: a key of several columns, or one that is not a signed integer
-//! (text, bytes, DECIMAL, unsigned, two types that compare as one). It is the shipping hash join, not a second one:
-//! `KeySpec.resolvePair` picks each column's comparison, `hash_join.Table` indexes the build once for every worker,
-//! and each worker prepares and probes its own chunks. A `column + k` operand is evaluated by the checked
-//! `bound_key.Reader` before it is hashed, on either side, so it overflows exactly where the `KeyProbe` path does.
+//! A join step `KeyProbe` does not take: a key of several columns, or one that is neither a signed integer nor a
+//! string/bytes/UUID pair (DECIMAL, unsigned, temporal, or two types that compare as one). It is the shipping hash
+//! join, not a second one: `KeySpec.resolvePair` picks each column's comparison, `hash_join.Table` indexes the build
+//! once for every worker, and each worker prepares and probes its own chunks. A `column + k` operand is evaluated by
+//! the checked `bound_key.Reader` before it is hashed, on either side, so it overflows exactly where the `KeyProbe`
+//! path does.
 
 const std = @import("std");
 const plan = @import("plan.zig");

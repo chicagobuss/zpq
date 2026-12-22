@@ -1,10 +1,11 @@
 //! One equi-join probe operation: plan -> bound key batch -> selective key filter -> lookup or hash probe.
 //!
-//! The plan names each side's key once (`bound_key.Binding`, typed by `ast.IntType`). The operation evaluates the
-//! probe key once per batch (`bound_key.Reader`) and every consumer reads that one evaluated column: the selective
-//! filter (`in_set.NumSet`), the N:1 lookup loop (`lookup.Join`, dense-rank or open-addressing), and the general
-//! hash probe (`hash_join.Table`). None sees the raw column or the plan's operation, so they cannot disagree about
-//! the offset, the overflow rule or the type, and none can run before the check.
+//! The plan names each side's key once (`bound_key.Binding`: signed `ast.IntType`, or `null` for a bare string/bytes
+//! column with `.column` only and no `NumSet` filter). The operation evaluates the probe key once per batch
+//! (`bound_key.Reader`) and every consumer reads that one evaluated column: the selective filter (`in_set.NumSet`),
+//! the N:1 lookup loop (`lookup.Join`, dense-rank or open-addressing), and the general hash probe
+//! (`hash_join.Table`). None sees the raw column or the plan's operation, so they cannot disagree about the offset,
+//! the overflow rule or the type, and none can run before the check.
 //!
 //! Loop choice lives in one place (`init`). During the private build, `KeyProbe` builds `lookup.Join` directly via
 //! `lookup.rowsOf` (sharing `keepKeys`/`layKeys`, no uniqueness prescan). If every non-NULL build key is unique, the
@@ -47,8 +48,13 @@ pub const TestControl = struct {
     bloom: lookup.BloomMode = .auto,
 };
 
-/// `P` and `B`: the probe and build key columns' decoded integers. Physical layout only.
+/// `P` and `B`: the probe and build key columns' decoded types (`i32`, `i64` or `[]const u8`). Physical layout only.
 pub fn KeyProbe(comptime P: type, comptime B: type) type {
+    const is_str = P == []const u8;
+    comptime {
+        if (is_str != (B == []const u8)) @compileError("KeyProbe: string keys must match on both sides");
+    }
+    const col_field = if (is_str) "string" else @typeName(P);
     return struct {
         const Self = @This();
         const A = std.mem.Allocator;
@@ -56,7 +62,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         const Src = bound_key.Source;
         const ProbeReader = bound_key.Reader(P);
         const BuildReader = bound_key.Reader(B);
-        const Set = in_set.NumSet(P);
+        const Set = if (is_str) void else in_set.NumSet(P);
 
         /// What the join cannot run without draws from the ledger through this: build index and key scratch.
         charged: core_memory.Charged,
@@ -85,7 +91,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         };
 
         /// `none`: the build holds no key, so no probe row matches.
-        const Filter = union(enum) { off, none, set: Set };
+        const Filter = if (is_str) enum { off } else union(enum) { off, none, set: Set };
 
         /// Rows WHERE kept, and rows that went on to the probe. Equal with the filter off.
         pub const Stats = struct { kept: u64 = 0, probed: u64 = 0 };
@@ -149,8 +155,8 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             };
             if (keys.selected != null) return error.BadColumn;
 
-            // INTEGER against INTEGER compares in 32 bits; any wider side widens both, exactly.
-            const spec: hash_join.KeySpec = .{ .domain = if (P == i32 and B == i32) .i32 else .i64 };
+            // INTEGER against INTEGER compares in 32 bits; any wider integer widens both; strings compare by bytes.
+            const spec: hash_join.KeySpec = .{ .domain = if (is_str) .string else if (P == i32 and B == i32) .i32 else .i64 };
             const mode: @FieldType(TestControl, "loop") = if (builtin.is_test) control.loop else .auto;
             const force_hash = if (builtin.is_test) control.lookup_hash else false;
             const kslice: []const eval.Batch.Column = &.{keys.key};
@@ -183,18 +189,20 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
             errdefer op.deinitIndex();
 
             // Optional state draws only after the required build index has its bytes.
-            if (op.index == .lookup) {
-                const bloom_mode = if (builtin.is_test) control.bloom else .auto;
-                op.index.lookup.attachBloom(op.optional.allocator(), bloom_mode) catch |err| {
+            if (comptime !is_str) {
+                if (op.index == .lookup) {
+                    const bloom_mode = if (builtin.is_test) control.bloom else .auto;
+                    op.index.lookup.attachBloom(op.optional.allocator(), bloom_mode) catch |err| {
+                        if (!op.optional.refused.load(.monotonic)) return err;
+                        op.optional.refused.store(false, .monotonic);
+                    };
+                }
+                if (plan.selective) op.filter = setOf(op.arena.allocator(), keys) catch |err| off: {
                     if (!op.optional.refused.load(.monotonic)) return err;
-                    op.optional.refused.store(false, .monotonic);
+                    op.yield();
+                    break :off .off;
                 };
             }
-            if (plan.selective) op.filter = setOf(op.arena.allocator(), keys) catch |err| off: {
-                if (!op.optional.refused.load(.monotonic)) return err;
-                op.yield();
-                break :off .off;
-            };
             op.scratch = .{ .gpa = a };
         }
 
@@ -237,6 +245,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
         /// The selective filter's set for an operation opened without one (`Plan.selective` false), from the same
         /// build: for a plan that finds only after its indexes are built that a step will want it.
         pub fn attachFilter(op: *Self, plan: Plan, build: Src) InitError!void {
+            if (comptime is_str) return;
             if (op.filter != .off) return;
             const build_reader = try BuildReader.open(plan.build);
             var build_scratch: BuildReader.Scratch = .{ .gpa = op.charged.allocator() };
@@ -352,7 +361,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
                     break :again try h.table.prepareProbe(&h.probe_scratch, &.{keys.key}, n);
                 } },
                 .lookup => |j| blk: {
-                    const c = @field(keys.key, @typeName(P));
+                    const c = @field(keys.key, col_field);
                     op.mapped = null;
                     const by_code: []const u32 = if (n != 0 and j.n != 0 and c.codesOnly()) bc: {
                         const buf = op.grown(u32, &op.by_code, c.dict.len) catch |err| {
@@ -423,7 +432,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
                 op.yield();
                 break :again op.reader.next(&op.scratch, src) catch |e| return op.charged.refusal(e);
             };
-            const c = @field(keys.key, @typeName(P));
+            const c = @field(keys.key, col_field);
             // One lookup per dictionary entry where the ledger has room for the map; per row without it.
             const by_code: []const u32 = if (keys.rows != 0 and j.n != 0 and c.codesOnly()) map: {
                 if (op.mapped == group and op.by_code.len >= c.dict.len) break :map op.by_code[0..c.dict.len];
@@ -456,6 +465,7 @@ pub fn KeyProbe(comptime P: type, comptime B: type) type {
 
         /// `keys.selected` less the rows whose key the build does not hold, or `keys.selected` itself with no filter.
         fn narrow(op: *Self, keys: bound_key.Keys) error{OutOfMemory}!?*const Selection {
+            if (comptime is_str) return keys.selected;
             const n = keys.rows;
             if (op.filter == .off or n == 0) return keys.selected;
             const c = @field(keys.key, @typeName(P));
@@ -834,4 +844,166 @@ test "key probe: probeAligned skips an empty build on inner joins and still chec
     var outer_sel = try selection.SelectionVector.init(testing.allocator, 2);
     defer outer_sel.deinit();
     try testing.expectError(error.IntegerOverflowAdd, op.probeAligned(src, 0, &outer_sel, true, null, false));
+}
+
+test "key probe: string keys reuse lookup, fall back on duplicates, rebuild by_code per group, and yield on tight memory" {
+    const str_plan: Plan = .{
+        .probe = .{ .producer = fact, .col_idx = 0, .sql = null },
+        .build = .{ .producer = dim, .col_idx = 0, .sql = null },
+        .selective = false,
+    };
+    const str_null = struct {
+        fn col(vals: []const []const u8, defs: []const u32) Batch.Column {
+            return .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1, .has_nulls = true } };
+        }
+    }.col;
+
+    // 1. Unique build (including empty string "" and NULL) vs duplicate build fallback.
+    const uniq_build: Batch = .{ .cols = &.{str_null(&.{ "alpha", "", "ignored", "gamma" }, &.{ 1, 1, 0, 1 })}, .num_rows = 4 };
+    const dup_build: Batch = .{ .cols = &.{str_null(&.{ "alpha", "beta", "alpha", "ignored" }, &.{ 1, 1, 1, 0 })}, .num_rows = 4 };
+    const empty_build: Batch = .{ .cols = &.{str_null(&.{"ignored"}, &.{0})}, .num_rows = 1 };
+
+    // Two coded groups whose dictionaries assign the same codes (0, 1, 2) to different strings.
+    const g0_defs = [_]u32{ 1, 1, 1, 0, 1 };
+    const g0_col: eval.ColumnT([]const u8) = .{
+        .values = &.{},
+        .codes = &.{ 0, 1, 2, 0, 0 },
+        .dict = &.{ "alpha", "", "miss" },
+        .def_levels = &g0_defs,
+        .max_def = 1,
+        .has_nulls = true,
+    };
+    const g1_defs = [_]u32{ 1, 1, 1, 1, 0 };
+    const g1_col: eval.ColumnT([]const u8) = .{
+        .values = &.{},
+        .codes = &.{ 0, 1, 2, 1, 2 },
+        .dict = &.{ "gamma", "alpha", "beta" },
+        .def_levels = &g1_defs,
+        .max_def = 1,
+        .has_nulls = true,
+    };
+    const plain_col = str_null(&.{ "gamma", "miss", "", "alpha", "ignored" }, &.{ 1, 1, 1, 1, 0 });
+    const g0_batch: Batch = .{ .cols = &.{.{ .string = g0_col }}, .num_rows = 5 };
+    const g1_batch: Batch = .{ .cols = &.{.{ .string = g1_col }}, .num_rows = 5 };
+    const plain_batch: Batch = .{ .cols = &.{plain_col}, .num_rows = 5 };
+
+    {
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var op: KeyProbe([]const u8, []const u8) = undefined;
+        try op.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = &uniq_build } }, 2);
+        defer op.deinit();
+        try testing.expectEqual(Loop.lookup, op.activeLoop());
+        try testing.expect(op.unique());
+        // share() across a second worker.
+        var shared: KeyProbe([]const u8, []const u8) = undefined;
+        shared.share(testing.allocator, &ledger, &op);
+        defer shared.deinit();
+
+        const want_rows = [3][5]u32{
+            .{ 0, 1, hash_join.EMPTY, hash_join.EMPTY, 0 }, // g0: alpha, "", miss, NULL, alpha
+            .{ 3, 0, hash_join.EMPTY, 0, hash_join.EMPTY }, // g1: gamma, alpha, beta, alpha, NULL
+            .{ 3, hash_join.EMPTY, 1, 0, hash_join.EMPTY }, // plain: gamma, miss, "", alpha, NULL
+        };
+        const batches = [_]*const Batch{ &g0_batch, &g1_batch, &plain_batch };
+        for ([_]*KeyProbe([]const u8, []const u8){ &op, &shared }) |p| {
+            // Re-probing g0 -> g1 -> g0 -> plain forces by_code rebuilds per group id.
+            for ([_]usize{ 0, 1, 0, 2 }, [_]u64{ 10, 11, 12, 13 }) |bi, gid| {
+                var rows_buf: [5]u32 = undefined;
+                var sel = try selection.SelectionVector.init(testing.allocator, 5);
+                defer sel.deinit();
+                try p.probeAligned(.{ .producer = fact, .rows = .{ .batch = batches[bi] } }, gid, &sel, true, &rows_buf, false);
+                try testing.expectEqualSlices(u32, &want_rows[bi], &rows_buf);
+                var inner_sel = try selection.SelectionVector.init(testing.allocator, 5);
+                defer inner_sel.deinit();
+                try p.probeAligned(.{ .producer = fact, .rows = .{ .batch = batches[bi] } }, gid, &inner_sel, false, &rows_buf, false);
+                for (want_rows[bi], 0..) |wr, r| try testing.expectEqual(wr != hash_join.EMPTY, inner_sel.isActive(r));
+            }
+        }
+        // Tight memory: refuse by_code allocation on optional ledger; must match cached output identically.
+        const saved = ledger.limit;
+        ledger.limit = ledger.used.load(.monotonic) + 4;
+        var tight_op: KeyProbe([]const u8, []const u8) = undefined;
+        tight_op.share(testing.allocator, &ledger, &op);
+        defer tight_op.deinit();
+        for ([_]usize{ 0, 1 }, [_]u64{ 20, 21 }) |bi, gid| {
+            var rows_buf: [5]u32 = undefined;
+            var sel = try selection.SelectionVector.init(testing.allocator, 5);
+            defer sel.deinit();
+            try tight_op.probeAligned(.{ .producer = fact, .rows = .{ .batch = batches[bi] } }, gid, &sel, true, &rows_buf, false);
+            try testing.expectEqual(@as(usize, 0), tight_op.by_code.len);
+            try testing.expectEqualSlices(u32, &want_rows[bi], &rows_buf);
+            // begin/drain also works without by_code.
+            const prep = try tight_op.begin(.{ .producer = fact, .rows = .{ .batch = batches[bi] } });
+            try testing.expectEqual(@as(usize, 0), tight_op.by_code.len);
+            var pr: [8]u32 = undefined;
+            var br: [8]u32 = undefined;
+            var pairs: hash_join.Pairs = .{ .probe = &pr, .build = &br };
+            var cursor: hash_join.Cursor = .{};
+            try testing.expect(try tight_op.drain(&prep, &cursor, &pairs));
+            var k: usize = 0;
+            for (want_rows[bi], 0..) |wr, r| if (wr != hash_join.EMPTY) {
+                try testing.expectEqual(@as(u32, @intCast(r)), pr[k]);
+                try testing.expectEqual(wr, br[k]);
+                k += 1;
+            };
+            try testing.expectEqual(k, pairs.len);
+        }
+        ledger.limit = saved;
+    }
+
+    // 2. Duplicate build key falls back to hash table; empty build returns 0 pairs.
+    {
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var dup_op: KeyProbe([]const u8, []const u8) = undefined;
+        try dup_op.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = &dup_build } }, 1);
+        defer dup_op.deinit();
+        try testing.expectEqual(Loop.hash, dup_op.activeLoop());
+        try testing.expect(!dup_op.unique());
+        const prep = try dup_op.begin(.{ .producer = fact, .rows = .{ .batch = &g0_batch } });
+        var pr: [8]u32 = undefined;
+        var br: [8]u32 = undefined;
+        var pairs: hash_join.Pairs = .{ .probe = &pr, .build = &br };
+        var cursor: hash_join.Cursor = .{};
+        try testing.expect(try dup_op.drain(&prep, &cursor, &pairs));
+        try testing.expectEqualSlices(Pair, &.{ .{ 0, 0 }, .{ 0, 2 }, .{ 4, 0 }, .{ 4, 2 } }, blk: {
+            var out: [4]Pair = undefined;
+            try testing.expectEqual(@as(usize, 4), pairs.len);
+            for (0..4) |i| out[i] = .{ pr[i], br[i] };
+            break :blk &out;
+        });
+
+        var empty_op: KeyProbe([]const u8, []const u8) = undefined;
+        try empty_op.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = &empty_build } }, 1);
+        defer empty_op.deinit();
+        try testing.expect(empty_op.empty());
+        var sel = try selection.SelectionVector.init(testing.allocator, 5);
+        defer sel.deinit();
+        try empty_op.probeAligned(.{ .producer = fact, .rows = .{ .batch = &g0_batch } }, 0, &sel, false, null, false);
+        try testing.expectEqual(@as(usize, 0), sel.count());
+    }
+
+    // 3. Multi-part (> 65,536 rows) unique string build exercises lookup.rowsOf across parts.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const big_n = 70_000;
+        const big_keys = try a.alloc([]const u8, big_n);
+        for (big_keys, 0..) |*k, i| k.* = try std.fmt.allocPrint(a, "k{d:0>6}", .{i});
+        const big_build: Batch = .{ .cols = &.{.{ .string = .{ .values = big_keys } }}, .num_rows = big_n };
+        var ledger: core_memory.SharedBudget = .{ .limit = 64 << 20 };
+        var big_op: KeyProbe([]const u8, []const u8) = undefined;
+        try big_op.init(testing.allocator, &ledger, str_plan, .{ .producer = dim, .rows = .{ .batch = &big_build } }, 4);
+        defer big_op.deinit();
+        try testing.expectEqual(Loop.lookup, big_op.activeLoop());
+        const probe_big: Batch = .{
+            .cols = &.{.{ .string = .{ .values = &.{ "k000000", "k065536", "k069999", "missing" } } }},
+            .num_rows = 4,
+        };
+        var rows_buf: [4]u32 = undefined;
+        var sel = try selection.SelectionVector.init(testing.allocator, 4);
+        defer sel.deinit();
+        try big_op.probeAligned(.{ .producer = fact, .rows = .{ .batch = &probe_big } }, 0, &sel, true, &rows_buf, false);
+        try testing.expectEqualSlices(u32, &.{ 0, 65_536, 69_999, hash_join.EMPTY }, &rows_buf);
+    }
 }

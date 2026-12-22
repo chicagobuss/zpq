@@ -34,7 +34,8 @@ pub const Binding = struct {
     producer: BindingId,
     col_idx: u32,
     /// The SQL type the operation is checked in (`ast.IntType`), not the machine integer that stores it.
-    sql: ast.IntType,
+    /// Null for a bare string or bytes column (`.column` only).
+    sql: ?ast.IntType,
     op: Op = .column,
 };
 
@@ -57,33 +58,35 @@ pub fn storedBits(sql: ast.IntType) ?u16 {
     };
 }
 
-/// Specialized by physical layout only: `T` is the decoded integer, i32 or i64.
+/// Specialized by physical layout only: `T` is the decoded key type (`i32`, `i64` or `[]const u8`).
 pub fn Reader(comptime T: type) type {
-    if (T != i32 and T != i64) @compileError("bound key reader: i32 or i64 columns");
+    if (T != i32 and T != i64 and T != []const u8) @compileError("bound key reader: i32, i64 or string columns");
+    const is_str = T == []const u8;
     return struct {
         const Self = @This();
         pub const Col = eval.ColumnT(T);
-        const name = @typeName(T);
-        const Step = union(enum) { column, add: T, sub: T };
+        const name = if (is_str) "string" else @typeName(T);
+        const Step = if (is_str) enum { column } else union(enum) { column, add: T, sub: T };
 
         producer: BindingId,
         col_idx: u32,
         step: Step,
         /// The SQL type's range, which may be narrower than `T` (SMALLINT in an INT32 column).
-        lo: T,
-        hi: T,
+        lo: if (is_str) void else T,
+        hi: if (is_str) void else T,
 
         /// Value storage for computed keys. `gpa` must draw from the query's ledger (`core/memory.zig:Charged`).
         pub const Scratch = struct {
             gpa: std.mem.Allocator,
-            values: []T = &.{},
+            values: if (is_str) void else []T = if (is_str) {} else &.{},
 
             pub fn deinit(s: *Scratch) void {
-                s.gpa.free(s.values);
+                if (comptime !is_str) s.gpa.free(s.values);
                 s.* = undefined;
             }
 
             fn take(s: *Scratch, n: usize) error{OutOfMemory}![]T {
+                if (comptime is_str) unreachable;
                 if (s.values.len < n) {
                     s.gpa.free(s.values);
                     s.values = &.{};
@@ -98,10 +101,15 @@ pub fn Reader(comptime T: type) type {
         /// `SMALLINT + 40000` wider than the column (`typeof(x::TINYINT + 200)` is `INTEGER` in DuckDB);
         /// computing in `binding.sql` would turn valid sums like `100::TINYINT + 200` into a false overflow.
         pub fn open(binding: Binding) OpenError!Self {
-            const stored_bits = storedBits(binding.sql) orelse return error.JoinKeyType;
+            if (comptime is_str) {
+                if (binding.sql != null or binding.op != .column) return error.JoinKeyType;
+                return .{ .producer = binding.producer, .col_idx = binding.col_idx, .step = .column, .lo = {}, .hi = {} };
+            }
+            const int_sql = binding.sql orelse return error.JoinKeyType;
+            const stored_bits = storedBits(int_sql) orelse return error.JoinKeyType;
             if (stored_bits != @bitSizeOf(T)) return error.JoinKeyType;
-            const lo: T = @intCast(binding.sql.minValue());
-            const hi: T = @intCast(binding.sql.maxValue());
+            const lo: T = @intCast(int_sql.minValue());
+            const hi: T = @intCast(int_sql.maxValue());
             const step: Step = switch (binding.op) {
                 .column => .column,
                 .add => |k| .{ .add = std.math.cast(T, k) orelse return error.JoinKeyType },
@@ -144,7 +152,8 @@ pub fn Reader(comptime T: type) type {
                 for (c.codes.?[0..n]) |code| top = @max(top, code);
                 if (n != 0 and top >= c.dict.len) return error.BadColumn;
             }
-            if (r.step == .column or n == 0) return .{ .key = col, .selected = selected, .rows = n };
+            if (is_str or r.step == .column or n == 0) return .{ .key = col, .selected = selected, .rows = n };
+            if (comptime is_str) unreachable;
 
             var out: Col = .{ .values = &.{}, .def_levels = c.def_levels, .max_def = c.max_def };
             out.has_nulls = c.has_nulls;
@@ -440,4 +449,35 @@ test "bound key: evaluated keys drive the hash join for plain and coded probes a
     }
     // Everything the join and the reader drew is back.
     try testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
+}
+
+test "bound key: string reader borrows plain and coded keys, checks codes, and rejects sql or arithmetic" {
+    const R = Reader([]const u8);
+    var scratch: R.Scratch = .{ .gpa = testing.failing_allocator };
+    defer scratch.deinit();
+    const r = try R.open(.{ .producer = fact, .col_idx = 0, .sql = null });
+    try testing.expectError(error.JoinKeyType, R.open(.{ .producer = fact, .col_idx = 0, .sql = .i32 }));
+    try testing.expectError(error.JoinKeyType, R.open(.{ .producer = fact, .col_idx = 0, .sql = null, .op = .{ .add = 1 } }));
+
+    const vals = [_][]const u8{ "alpha", "", "beta" };
+    const defs = [_]u32{ 1, 1, 0 };
+    const plain_cols = [_]Batch.Column{.{ .string = .{ .values = &vals, .def_levels = &defs, .max_def = 1 } }};
+    const plain: Batch = .{ .cols = &plain_cols, .num_rows = 3 };
+    const got_plain = try r.next(&scratch, source(&plain));
+    try testing.expectEqual(@as([*]const []const u8, &vals), got_plain.key.string.values.ptr);
+    try testing.expectEqual(@as([*]const u32, &defs), got_plain.key.string.def_levels.?.ptr);
+
+    var codes = [_]u32{ 0, 1, 0 };
+    var coded_col: eval.ColumnT([]const u8) = .{ .values = &.{}, .codes = &codes, .dict = &.{ "alpha", "beta" } };
+    coded_col.def_levels = &defs;
+    coded_col.max_def = 1;
+    const coded_cols = [_]Batch.Column{.{ .string = coded_col }};
+    const coded: Batch = .{ .cols = &coded_cols, .num_rows = 3 };
+    const got_coded = try r.next(&scratch, source(&coded));
+    try testing.expectEqual(@as(?[]const u32, &codes), got_coded.key.string.codes);
+
+    const stranger: Source = .{ .producer = other, .rows = .{ .batch = &plain } };
+    try testing.expectError(error.WrongProducer, r.next(&scratch, stranger));
+    codes[2] = 2;
+    try testing.expectError(error.BadColumn, r.next(&scratch, source(&coded)));
 }

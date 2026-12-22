@@ -5925,3 +5925,391 @@ test "rebuild query: footer rule streams filtered fact on order-showing joins" {
         try testing.expectEqualStrings(want_unord, t2);
     }
 }
+
+test "rebuild query: string keys rebuild by_code per row group with conflicting dictionaries" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 2 row groups x 128 rows: RG 0 puts alpha,beta,gamma at codes 0,1,2; RG 1 puts gamma,alpha,delta at codes 0,1,2.
+    const n = 256;
+    const keys = try a.alloc([]const u8, n);
+    const vals = try a.alloc(i64, n);
+    const rg0_dict = [_][]const u8{ "alpha", "beta", "gamma" };
+    const rg1_dict = [_][]const u8{ "gamma", "alpha", "delta" };
+    for (0..n) |i| {
+        const d = if (i < 128) &rg0_dict else &rg1_dict;
+        keys[i] = d[i % 3];
+        vals[i] = @intCast(i + 1);
+    }
+    const p_f = try std.fmt.allocPrint(a, "{s}/f_conf.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/d_conf.parquet", .{tmp.path});
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .string = .{ .values = keys } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+        .{ .name = "v", .col = .{ .i64 = .{ .values = vals } }, .parquet_type = .INT64, .nullable = false },
+    }, n, 128);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .string = .{ .values = &.{ "alpha", "beta", "gamma" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+        .{ .name = "team", .col = .{ .string = .{ .values = &.{ "T1", "T2", "T3" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+    }, 3, 3);
+
+    // Exact totals computed from row indices:
+    //   RG0 (0..127, v=1..128): i%3==0 -> 43 rows (alpha), i%3==1 -> 43 rows (beta), i%3==2 -> 42 rows (gamma)
+    //   RG1 (128..255, v=129..256): i%3==0 -> 42 rows (gamma), i%3==1 -> 43 rows (alpha), i%3==2 -> 43 rows (delta)
+    var want_n = [_]usize{ 0, 0, 0, 0 };
+    var want_s = [_]i64{ 0, 0, 0, 0 };
+    for (keys, vals) |k, v| {
+        const idx: usize = if (std.mem.eql(u8, k, "alpha")) 0 else if (std.mem.eql(u8, k, "beta")) 1 else if (std.mem.eql(u8, k, "gamma")) 2 else 3;
+        want_n[idx] += 1;
+        want_s[idx] += v;
+    }
+    const want_inner = try std.fmt.allocPrint(
+        a,
+        "{{\"team\":\"T1\",\"n\":{d},\"s\":{d}}}\n{{\"team\":\"T2\",\"n\":{d},\"s\":{d}}}\n{{\"team\":\"T3\",\"n\":{d},\"s\":{d}}}\n",
+        .{ want_n[0], want_s[0], want_n[1], want_s[1], want_n[2], want_s[2] },
+    );
+    const want_left = try std.fmt.allocPrint(
+        a,
+        "{{\"team\":null,\"n\":{d},\"s\":{d}}}\n{s}",
+        .{ want_n[3], want_s[3], want_inner },
+    );
+    const sql_inner = try std.fmt.allocPrint(
+        a,
+        "SELECT d.team, count(*) AS n, sum(f.v) AS s FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY d.team ORDER BY d.team",
+        .{ p_f, p_d },
+    );
+    const sql_left = try std.fmt.allocPrint(
+        a,
+        "SELECT d.team, count(*) AS n, sum(f.v) AS s FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY d.team ORDER BY d.team NULLS FIRST",
+        .{ p_f, p_d },
+    );
+    for ([_]usize{ 1, 4 }) |threads| {
+        var why: ?Decline = null;
+        var st_i: Stats = .{};
+        const got_i = try planTextWith(sql_inner, 64 << 20, &st_i, &why, .{ .threads = threads });
+        defer testing.allocator.free(got_i);
+        try testing.expectEqualStrings(want_inner, got_i);
+        try testing.expectEqual(@as(usize, 2), st_i.keys_coded);
+        try testing.expect(st_i.windows >= 2);
+        var st_l: Stats = .{};
+        const got_l = try planTextWith(sql_left, 64 << 20, &st_l, &why, .{ .threads = threads });
+        defer testing.allocator.free(got_l);
+        try testing.expectEqualStrings(want_left, got_l);
+        try testing.expectEqual(@as(usize, 2), st_l.keys_coded);
+        try testing.expect(st_l.windows >= 2);
+    }
+    // Tight memory refusal of optional by_code cache gives identical bytes.
+    var why: ?Decline = null;
+    const got_tight = try planTextWith(sql_left, 512 * 1024, null, &why, .{ .threads = 1 });
+    defer testing.allocator.free(got_tight);
+    try testing.expectEqualStrings(want_left, got_tight);
+}
+
+test "rebuild query: string key switching from RLE_DICTIONARY to PLAIN within one row group" {
+    const schema = @import("../../core/schema.zig");
+    const thrift = @import("../../core/thrift.zig");
+    const hybrid_rle = @import("../../core/parquet/encoding/hybrid_rle.zig");
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Helper: append length-prefixed Parquet PLAIN byte arrays.
+    const appendPlainStr = struct {
+        fn push(al: std.mem.Allocator, buf: *std.ArrayList(u8), items: []const []const u8) !void {
+            for (items) |s| {
+                var len_b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_b, @intCast(s.len), .little);
+                try buf.appendSlice(al, &len_b);
+                try buf.appendSlice(al, s);
+            }
+        }
+    }.push;
+
+    var file_bytes: std.ArrayList(u8) = .empty;
+    try file_bytes.appendSlice(a, "PAR1");
+
+    // Column `k`: DICTIONARY_PAGE ["alpha", "beta"], DataPage 1 RLE_DICTIONARY (8 rows), DataPage 2 PLAIN (8 rows).
+    var dict_body: std.ArrayList(u8) = .empty;
+    try appendPlainStr(a, &dict_body, &.{ "alpha", "beta" });
+    var rle_body: std.ArrayList(u8) = .empty;
+    try rle_body.append(a, 1);
+    try rle_body.appendSlice(a, try hybrid_rle.encode(a, &.{ 0, 1, 0, 1, 0, 1, 0, 1 }, 1));
+    var plain_body: std.ArrayList(u8) = .empty;
+    try appendPlainStr(a, &plain_body, &.{ "gamma", "delta", "alpha", "beta", "gamma", "alpha", "delta", "beta" });
+
+    const k_dict_off: i64 = @intCast(file_bytes.items.len);
+    var k_data_off: i64 = 0;
+    const bodies = [_][]const u8{ dict_body.items, rle_body.items, plain_body.items };
+    for (bodies, 0..) |body, i| {
+        if (i == 1) k_data_off = @intCast(file_bytes.items.len);
+        var hw = thrift.Writer.init(a);
+        const hdr: schema.PageHeader = .{
+            .type = if (i == 0) .DICTIONARY_PAGE else .DATA_PAGE,
+            .uncompressed_page_size = @intCast(body.len),
+            .compressed_page_size = @intCast(body.len),
+            .crc = null,
+            .data_page_header_v2 = null,
+            .data_page_header = if (i == 0) null else .{
+                .num_values = 8,
+                .encoding = if (i == 1) .RLE_DICTIONARY else .PLAIN,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+            .dictionary_page_header = if (i == 0) .{ .num_values = 2, .encoding = .PLAIN, .is_sorted = null } else null,
+        };
+        try hdr.write(&hw);
+        try file_bytes.appendSlice(a, hw.bytes());
+        try file_bytes.appendSlice(a, body);
+    }
+    const k_size: i64 = @intCast(file_bytes.items.len - @as(usize, @intCast(k_dict_off)));
+
+    // Column `v`: single PLAIN INT64 page with values 1..16.
+    var v_body: std.ArrayList(u8) = .empty;
+    for (1..17) |x| {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b, @intCast(x), .little);
+        try v_body.appendSlice(a, &b);
+    }
+    const v_off: i64 = @intCast(file_bytes.items.len);
+    var vhw = thrift.Writer.init(a);
+    const vhdr: schema.PageHeader = .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(v_body.items.len),
+        .compressed_page_size = @intCast(v_body.items.len),
+        .crc = null,
+        .data_page_header_v2 = null,
+        .data_page_header = .{
+            .num_values = 16,
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+        .dictionary_page_header = null,
+    };
+    try vhdr.write(&vhw);
+    try file_bytes.appendSlice(a, vhw.bytes());
+    try file_bytes.appendSlice(a, v_body.items);
+    const v_size: i64 = @intCast(file_bytes.items.len - @as(usize, @intCast(v_off)));
+
+    var schema_list: std.ArrayList(schema.SchemaElement) = .empty;
+    try schema_list.append(a, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "root",
+        .num_children = 2,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    try schema_list.append(a, .{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "k",
+        .num_children = null,
+        .converted_type = .UTF8,
+        .logical_type = .{ .STRING = .{} },
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    try schema_list.append(a, .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "v",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+
+    var k_enc: std.ArrayList(schema.Encoding) = .empty;
+    try k_enc.appendSlice(a, &.{ .RLE_DICTIONARY, .PLAIN });
+    var k_path: std.ArrayList([]const u8) = .empty;
+    try k_path.append(a, "k");
+    var v_enc: std.ArrayList(schema.Encoding) = .empty;
+    try v_enc.append(a, .PLAIN);
+    var v_path: std.ArrayList([]const u8) = .empty;
+    try v_path.append(a, "v");
+
+    var rg_cols: std.ArrayList(schema.ColumnChunk) = .empty;
+    try rg_cols.append(a, .{
+        .file_path = null,
+        .file_offset = k_dict_off,
+        .meta_data = .{
+            .type = .BYTE_ARRAY,
+            .encodings = k_enc,
+            .path_in_schema = k_path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 16,
+            .total_uncompressed_size = k_size,
+            .total_compressed_size = k_size,
+            .data_page_offset = k_data_off,
+            .index_page_offset = null,
+            .dictionary_page_offset = k_dict_off,
+            .statistics = null,
+        },
+    });
+    try rg_cols.append(a, .{
+        .file_path = null,
+        .file_offset = v_off,
+        .meta_data = .{
+            .type = .INT64,
+            .encodings = v_enc,
+            .path_in_schema = v_path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 16,
+            .total_uncompressed_size = v_size,
+            .total_compressed_size = v_size,
+            .data_page_offset = v_off,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = null,
+        },
+    });
+    var rgs: std.ArrayList(schema.RowGroup) = .empty;
+    try rgs.append(a, .{ .columns = rg_cols, .total_byte_size = k_size + v_size, .num_rows = 16 });
+    const meta: schema.FileMetaData = .{
+        .version = 1,
+        .schema = schema_list,
+        .num_rows = 16,
+        .row_groups = rgs,
+        .created_by = "zpq test",
+    };
+    var fw = thrift.Writer.init(a);
+    try meta.write(&fw);
+    try file_bytes.appendSlice(a, fw.bytes());
+    var footer_len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &footer_len, @intCast(fw.bytes().len), .little);
+    try file_bytes.appendSlice(a, &footer_len);
+    try file_bytes.appendSlice(a, "PAR1");
+
+    const p_f = try std.fmt.allocPrint(a, "{s}/mixed_enc.parquet", .{tmp.path});
+    const p_d = try std.fmt.allocPrint(a, "{s}/d_mixed.parquet", .{tmp.path});
+    const fd = try local_fs.createFile(p_f);
+    defer local_fs.close(fd);
+    try local_fs.writeAll(fd, file_bytes.items);
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .string = .{ .values = &.{ "alpha", "beta", "gamma" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+        .{ .name = "team", .col = .{ .string = .{ .values = &.{ "T1", "T2", "T3" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+    }, 3, 3);
+
+    const want_inner =
+        \\{"team":"T1","n":6,"s":41}
+        \\{"team":"T2","n":6,"s":48}
+        \\{"team":"T3","n":2,"s":22}
+        \\
+    ;
+    const want_left =
+        \\{"team":null,"n":2,"s":25}
+        \\{"team":"T1","n":6,"s":41}
+        \\{"team":"T2","n":6,"s":48}
+        \\{"team":"T3","n":2,"s":22}
+        \\
+    ;
+    const sql_inner = try std.fmt.allocPrint(
+        a,
+        "SELECT d.team, count(*) AS n, sum(f.v) AS s FROM '{s}' f JOIN '{s}' d ON f.k = d.k GROUP BY d.team ORDER BY d.team",
+        .{ p_f, p_d },
+    );
+    const sql_left = try std.fmt.allocPrint(
+        a,
+        "SELECT d.team, count(*) AS n, sum(f.v) AS s FROM '{s}' f LEFT JOIN '{s}' d ON f.k = d.k GROUP BY d.team ORDER BY d.team NULLS FIRST",
+        .{ p_f, p_d },
+    );
+    for ([_]usize{ 1, 4 }) |threads| {
+        var why: ?Decline = null;
+        var st_i: Stats = .{};
+        const got_i = try planTextWith(sql_inner, 64 << 20, &st_i, &why, .{ .threads = threads });
+        defer testing.allocator.free(got_i);
+        try testing.expectEqualStrings(want_inner, got_i);
+        try testing.expect(st_i.windows >= 1);
+        var st_l: Stats = .{};
+        const got_l = try planTextWith(sql_left, 64 << 20, &st_l, &why, .{ .threads = threads });
+        defer testing.allocator.free(got_l);
+        try testing.expectEqualStrings(want_left, got_l);
+        try testing.expect(st_l.windows >= 1);
+    }
+}
+
+test "rebuild query: duplicate string build key falls back to hash table and matches CLI" {
+    // `kd.parquet` has 600 rows over 100 distinct `s` values; expectations are verbatim from frozen CLI (db97b030).
+    const inner = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s GROUP BY d.g");
+    try testing.expectEqual(@as(u64, 0), inner.windows);
+    const left = try expectText(
+        \\{"g":"g2","n":2018,"v":998103}
+        \\{"g":"g4","n":2028,"v":1007486}
+        \\{"g":"g1","n":2022,"v":1011191}
+        \\{"g":"g3","n":2025,"v":1021935}
+        \\{"g":"g0","n":2014,"v":1000820}
+        \\{"g":null,"n":1515,"v":758198}
+        \\
+    , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.s = d.s GROUP BY d.g");
+    try testing.expectEqual(@as(u64, 0), left.windows);
+    const sa = try expectText(
+        \\{"k":1,"n":54,"gs":"g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1,g1"}
+        \\{"k":2,"n":54,"gs":"g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2,g2"}
+        \\{"k":3,"n":34,"gs":"g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3,g3"}
+        \\{"k":0,"n":51,"gs":"g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0,g0"}
+        \\
+    , "SELECT f.k, count(*) AS n, string_agg(d.g, ',') AS gs FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.s = d.s WHERE f.k < 4 GROUP BY f.k");
+    try testing.expectEqual(@as(u64, 0), sa.windows);
+}
+
+test "rebuild query: stage with more rows than joined table streams the stage (stage-rows-ignored)" {
+    const expr_agg = @import("../../core/expr/agg.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `d` is first in FROM with 4 rows in reverse order [k3,k2,k1,k0]; CTE `c` has 12 rows in order [k0,k1,k2,k3,...].
+    // Streaming `c` (footerRows = 12 > 4) emits groups in order k0, k1, k2, k3; returning 0 for staged footerRows
+    // would stream `d` instead and emit k3, k2, k1, k0.
+    const p_d = try std.fmt.allocPrint(a, "{s}/sr_d.parquet", .{tmp.path});
+    const p_f = try std.fmt.allocPrint(a, "{s}/sr_f.parquet", .{tmp.path});
+    try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .string = .{ .values = &.{ "k3", "k2", "k1", "k0" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+    }, 4, 4);
+    try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
+        .{ .name = "k", .col = .{ .string = .{ .values = &.{ "k0", "k1", "k2", "k3", "k0", "k1", "k2", "k3", "k0", "k1", "k2", "k3" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+        .{ .name = "tag", .col = .{ .string = .{ .values = &.{ "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11" } } }, .parquet_type = .BYTE_ARRAY, .nullable = false },
+    }, 12, 12);
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT d.k, count(*) AS n, string_agg(c.tag, ',') AS tags FROM '{s}' d JOIN (SELECT k, tag FROM '{s}') c ON d.k = c.k GROUP BY d.k",
+        .{ p_d, p_f },
+    );
+    const want =
+        \\{"k":"k0","n":3,"tags":"t0,t4,t8"}
+        \\{"k":"k1","n":3,"tags":"t1,t5,t9"}
+        \\{"k":"k2","n":3,"tags":"t2,t6,t10"}
+        \\{"k":"k3","n":3,"tags":"t3,t7,t11"}
+        \\
+    ;
+    for ([_]usize{ 1, 4 }) |threads| {
+        var why: ?Decline = null;
+        var st: Stats = .{};
+        const got = try planTextWith(sql, 64 << 20, &st, &why, .{ .threads = threads });
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
+        try testing.expect(st.windows >= 1);
+    }
+}

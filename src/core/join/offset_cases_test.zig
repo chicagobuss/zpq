@@ -30,8 +30,8 @@ fn readInt(comptime T: type, col: eval.ColumnT(T), row: usize) ?i128 {
 }
 
 fn evalRefKey(binding: bound_key.Binding, v: i128) !i128 {
-    const lo = binding.sql.minValue();
-    const hi = binding.sql.maxValue();
+    const lo = binding.sql.?.minValue();
+    const hi = binding.sql.?.maxValue();
     return switch (binding.op) {
         .column => v,
         .add => |k| blk: {

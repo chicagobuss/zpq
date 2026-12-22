@@ -479,9 +479,9 @@ pub const Join = struct {
         };
     }
 
-    const ProbeMode = enum { by_code, coded, dense, hash };
+    const ProbeMode = enum { by_code, coded, dense, hash, string };
 
-    /// Fused pass over an evaluated integer column: emits `(probe, build)` pairs into `out` when `emit`, else counts.
+    /// Fused pass over an evaluated key column: emits `(probe, build)` pairs into `out` when `emit`, else counts.
     pub fn scanPairs(
         j: *const Join,
         comptime emit: bool,
@@ -497,6 +497,8 @@ pub const Join = struct {
         }
         const mode: ProbeMode = if (b.col.codesOnly())
             (if (b.by_code.len != 0) .by_code else .coded)
+        else if (P == []const u8)
+            .string
         else if (j.keys == .dense) .dense else .hash;
         switch (mode) {
             inline else => |m| {
@@ -525,9 +527,10 @@ pub const Join = struct {
                     if (c.def_levels) |dl| if (dl[cur] < c.max_def) continue;
                     const hit: ?u32 = switch (m) {
                         .by_code => if (b.by_code[c.codes.?[cur]] == EMPTY) null else b.by_code[c.codes.?[cur]],
-                        .coded => if (j.slot(c.dict[c.codes.?[cur]])) |s| j.rowOfSlot(s) else null,
-                        .dense => if (j.keys.dense.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
-                        .hash => if (j.keys.hash.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
+                        .coded => if (if (P == []const u8) j.slotOf(c.dict[c.codes.?[cur]]) else j.slot(c.dict[c.codes.?[cur]])) |s| j.rowOfSlot(s) else null,
+                        .dense => if (P == []const u8) unreachable else if (j.keys.dense.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
+                        .hash => if (P == []const u8) unreachable else if (j.keys.hash.slot(c.values[cur])) |s| j.rowOfSlot(s) else null,
+                        .string => if (P != []const u8) unreachable else if (j.slotOf(c.values[cur])) |s| j.rowOfSlot(s) else null,
                     };
                     const row = hit orelse continue;
                     if (emit) {
@@ -551,7 +554,7 @@ pub const Join = struct {
         }
     }
 
-    /// One pass over an evaluated integer column for a row-returning build (`rowsOf`), with no pairs: each row `sel`
+    /// One pass over an evaluated key column for a row-returning build (`rowsOf`), with no pairs: each row `sel`
     /// keeps gets its build row in `out` when that is wanted, `EMPTY` without a match, and unless `keep` a row
     /// without a match leaves `sel`. A row `sel` does not keep is not looked at. Returns the rows with a match.
     pub fn scanRows(
@@ -572,6 +575,8 @@ pub const Join = struct {
         }
         const mode: ProbeMode = if (b.col.codesOnly())
             (if (b.by_code.len != 0) .by_code else .coded)
+        else if (P == []const u8)
+            .string
         else if (j.keys == .dense) .dense else .hash;
         var matched: u64 = 0;
         switch (mode) {
@@ -582,9 +587,10 @@ pub const Join = struct {
                         if (col.def_levels) |dl| if (dl[r] < col.max_def) return EMPTY;
                         return switch (m) {
                             .by_code => map[col.codes.?[r]],
-                            .coded => if (jn.slot(col.dict[col.codes.?[r]])) |s| jn.rowOfSlot(s) else EMPTY,
-                            .dense => if (jn.keys.dense.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
-                            .hash => if (jn.keys.hash.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .coded => if (if (P == []const u8) jn.slotOf(col.dict[col.codes.?[r]]) else jn.slot(col.dict[col.codes.?[r]])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .dense => if (P == []const u8) unreachable else if (jn.keys.dense.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .hash => if (P == []const u8) unreachable else if (jn.keys.hash.slot(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
+                            .string => if (P != []const u8) unreachable else if (jn.slotOf(col.values[r])) |s| jn.rowOfSlot(s) else EMPTY,
                         };
                     }
                 };
@@ -1297,7 +1303,7 @@ fn localDict(comptime T: type, a: std.mem.Allocator, c: filter_eval.ColumnT(T), 
             try markBit(a, &nulls, rows.len, i);
             continue;
         };
-        const v = c.values[r];
+        const v = if (c.codesOnly()) c.dict[c.codes.?[r]] else c.values[r];
         const gop = try map.getOrPut(a, v);
         if (!gop.found_existing) {
             gop.value_ptr.* = @intCast(dict.items.len);
@@ -2480,19 +2486,29 @@ pub fn keysOf(a: std.mem.Allocator, gpa: std.mem.Allocator, cols: []const Column
     return buildColumns(a, gpa, cols, domains, rows, .{ .kind = .semi, .threads = threads }, false);
 }
 
-/// An N:1 lookup over one in-memory evaluated integer column (`i32` or `i64`): shares `buildColumns`/`keepKeys`/
+/// An N:1 lookup over one in-memory evaluated column (`i32`, `i64` or `string`): shares `buildColumns`/`keepKeys`/
 /// `layKeys` with `keysOf`/`build`, learns uniqueness during insertion (`DuplicateBuildKey`), and records each
 /// slot's original build row in `Join.slot_rows` (empty for NULL-free hash builds where slot == row).
 pub fn rowsOf(a: std.mem.Allocator, gpa: std.mem.Allocator, col: Column, rows: usize, threads: usize) !*Join {
+    const domain: KeyDomain = switch (col) {
+        .i32, .i64 => .signed,
+        .string => .string,
+        else => return error.JoinKeyType,
+    };
     const spec: Spec = .{ .kind = .inner, .threads = threads, .skip_bloom = true };
-    return buildColumns(a, gpa, &.{col}, &.{.signed}, rows, spec, true);
+    return buildColumns(a, gpa, &.{col}, &.{domain}, rows, spec, true);
 }
 
 /// Test-only variant of `rowsOf` that can force open-addressing `Hash` instead of `Dense`.
 pub fn rowsOfForTest(a: A, gpa: A, col: Column, rows: usize, threads: usize, force_hash: bool) !*Join {
     if (!builtin.is_test) @compileError("lookup.rowsOfForTest is test-only");
+    const domain: KeyDomain = switch (col) {
+        .i32, .i64 => .signed,
+        .string => .string,
+        else => return error.JoinKeyType,
+    };
     const spec: Spec = .{ .kind = .inner, .threads = threads, .skip_bloom = true, .force_hash = force_hash };
-    return buildColumns(a, gpa, &.{col}, &.{.signed}, rows, spec, true);
+    return buildColumns(a, gpa, &.{col}, &.{domain}, rows, spec, true);
 }
 
 fn buildColumns(
@@ -2505,7 +2521,7 @@ fn buildColumns(
     comptime record_rows: bool,
 ) !*Join {
     if (record_rows) switch (cols[0]) {
-        inline .i32, .i64 => |kc| if (kc.codesOnly() and kc.def_levels == null and rows > kc.dict.len)
+        inline .i32, .i64, .string => |kc| if (kc.codesOnly() and kc.def_levels == null and rows > kc.dict.len)
             return error.DuplicateBuildKey,
         else => return error.JoinKeyType,
     };

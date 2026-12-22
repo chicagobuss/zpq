@@ -144,12 +144,13 @@ test "rebuild query: a union that keeps fewer rows than the other table is the b
         \\{"n":1,"k":-3,"total":4}
         \\
     , union_arms ++ "select count(*) as n, s.k, sum(b.idx) as total from 'build' b join s on s.k + 3 = b.k group by s.k");
-    // s keeps probe rows 0, 1 and 7 (keys 7, NULL, 12 after + 3), so 'build' is streamed and its row order is the
-    // groups'. The computed key is then the build's. The dropped rows of s would have matched or overflowed.
+    // Under the footer-rows rule (ledger v2022), `s` has 16 footer rows (two arms over 8-row `probe.parquet`)
+    // against `build`'s 5, so `s` is streamed and groups emit in `s`'s row order: 30, 20, null. The shipping
+    // hash-join fallback used filtered rows (3 vs 5) and streamed `build`, giving 30, null, 20.
     const stats = try expectText(
         \\{"bucket":30,"total":3,"n":1}
-        \\{"bucket":null,"total":19,"n":1}
         \\{"bucket":20,"total":3,"n":1}
+        \\{"bucket":null,"total":19,"n":1}
         \\
     , "with s as (" ++ arm ++ "< 2 union all " ++ arm ++ "> 6) " ++
         "select b.bucket, sum(s.amount) as total, count(*) as n from s join 'build' b on s.k + 3 = b.k group by b.bucket");
@@ -540,10 +541,8 @@ test "rebuild query: the seven shapes and the order cases print what the frozen 
         // One open and one footer per file, however many arms and passes read it.
         try testing.expectEqual(std.mem.count(u8, shape.sql, ".parquet'"), stats.file_opens);
         try testing.expectEqual(stats.file_opens, stats.footer_reads);
-        // Only `counted` shows its first-seen order with every fact arm filtered: the footers cannot say the fact is
-        // the larger table, so one pass counts it. Everywhere else the order is the query's, or the footers settle it.
-        const counted: usize = @intFromBool(std.mem.eql(u8, shape.name, "counted"));
-        try testing.expectEqual(counted, stats.count_passes);
+        // Footer rows settle join order without a counting pass (ledger v2022).
+        try testing.expectEqual(@as(usize, 0), stats.count_passes);
     };
 }
 
@@ -576,27 +575,24 @@ test "rebuild query: between two tables the larger is streamed, and its rows' or
     const sql = "SELECT dd.d_moy, count(*) AS n FROM 'store.parquet' st JOIN 'date_dim.parquet' dd " ++
         "ON st.s_store_sk = dd.d_date_sk GROUP BY dd.d_moy";
     _ = try expectText("{\"d_moy\":1,\"n\":7}\n", sql);
-    // Counted through its filter (one pass over the filter's column), this fact keeps 50 rows and `date_dim` holds
-    // 1,098: `date_dim` is streamed and the groups come in its row order, as docs/output-format.md:104 promises
-    // ("the largest filtered table overall (ties broken by earlier FROM position) ... as the probe").
-    // The frozen CLI printed d_moy 7, 4, 1, 10, 6, 3, 12, 8, 5, 2 (the same counts): frozen CLI lookup route streams
-    // the written first table, against docs/output-format.md:104.
+    // Under the footer-rows rule (ledger v2022), `store_sales` (5,000 footer rows > `date_dim`'s 1,098) is streamed
+    // with zero count passes, even though its filter keeps only 50 rows; output matches the frozen CLI verbatim.
     const filtered = "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' WHERE ss_quantity > 99) " ++
         "SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd ON s.d = dd.d_date_sk GROUP BY dd.d_moy";
     const stats = try expectText(
-        \\{"d_moy":4,"n":4}
         \\{"d_moy":7,"n":5}
-        \\{"d_moy":10,"n":8}
-        \\{"d_moy":2,"n":4}
-        \\{"d_moy":5,"n":4}
-        \\{"d_moy":8,"n":4}
-        \\{"d_moy":12,"n":4}
-        \\{"d_moy":3,"n":4}
-        \\{"d_moy":6,"n":4}
+        \\{"d_moy":4,"n":4}
         \\{"d_moy":1,"n":4}
+        \\{"d_moy":10,"n":8}
+        \\{"d_moy":6,"n":4}
+        \\{"d_moy":3,"n":4}
+        \\{"d_moy":12,"n":4}
+        \\{"d_moy":8,"n":4}
+        \\{"d_moy":5,"n":4}
+        \\{"d_moy":2,"n":4}
         \\
     , filtered);
-    try testing.expectEqual(@as(usize, 1), stats.count_passes);
+    try testing.expectEqual(@as(usize, 0), stats.count_passes);
     try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
     // With a second join the rule is the same: `date_dim` is streamed though `store` is written first, and `item`
     // is probed from `store`, the build it joins. The frozen CLI's row.
@@ -917,13 +913,12 @@ test "rebuild query: a row group whose statistics rule out its arm's filter is n
     try testing.expectEqual(@as(usize, 1), stats.row_groups_pruned);
     stats = try expectText("{\"d_moy\":1,\"n\":140}\n", std.fmt.comptimePrint(dim, .{"< 2000"}));
     try testing.expectEqual(@as(usize, 0), stats.row_groups_pruned);
-    // The pass that only counts (`ss_quantity` is 1 to 100), then the same arm as the build of the swapped join: its
-    // three row groups are passed over twice. The counterpart that keeps 50 rows is the test above.
+    // Under ledger v2022, no count pass runs: `s`'s three row groups are pruned once during job creation.
     stats = try expectText("", "WITH s AS (SELECT ss_sold_date_sk AS d FROM 'store_sales.parquet' " ++
         "WHERE ss_quantity > 100) SELECT dd.d_moy, count(*) AS n FROM s JOIN 'date_dim.parquet' dd " ++
         "ON s.d = dd.d_date_sk GROUP BY dd.d_moy");
-    try testing.expectEqual(@as(usize, 1), stats.count_passes);
-    try testing.expectEqual(@as(usize, 6), stats.row_groups_pruned);
+    try testing.expectEqual(@as(usize, 0), stats.count_passes);
+    try testing.expectEqual(@as(usize, 3), stats.row_groups_pruned);
 }
 
 test "rebuild query: the largest table is streamed and each join probes from a table already joined" {
@@ -1063,16 +1058,16 @@ test "rebuild query: the largest table is streamed and each join probes from a t
         "'store_sales.parquet' s JOIN 'date_dim.parquet' dd ON s.ss_sold_date_sk = dd.d_date_sk WHERE " ++
         "dd.d_year = 2000 GROUP BY s.ss_item_sk, dd.d_qoy ORDER BY revenue DESC, s.ss_item_sk LIMIT 10");
 
-    // A filtered arm settles the streamed table by count: 50 kept rows against 1,098 make `date_dim` the stream, and
-    // its build (the 50) is probed first because it is the smaller of the two tables that join it.
+    // Under the footer-rows rule (ledger v2022), `f` (5,000 footer rows > `date_dim`'s 1,098) is streamed even though
+    // its filter keeps 50 rows, emitting groups in `store_sales` first-seen order (DuckDB row-number verified).
     _ = try expectText(
-        \\{"s_store_id":"store-D","n":4}
         \\{"s_store_id":"store-G","n":5}
-        \\{"s_store_id":"store-B","n":4}
-        \\{"s_store_id":null,"n":4}
-        \\{"s_store_id":"store-C","n":4}
-        \\{"s_store_id":"store-F","n":4}
+        \\{"s_store_id":"store-D","n":4}
         \\{"s_store_id":"store-A","n":4}
+        \\{"s_store_id":"store-F","n":4}
+        \\{"s_store_id":"store-C","n":4}
+        \\{"s_store_id":null,"n":4}
+        \\{"s_store_id":"store-B","n":4}
         \\
     , "WITH f AS (SELECT ss_sold_date_sk AS d, ss_net_paid AS v FROM 'store_sales.parquet' WHERE " ++
         "ss_quantity > 99) SELECT st.s_store_id, count(*) AS n FROM f JOIN 'date_dim.parquet' dd ON f.d = " ++
@@ -3583,17 +3578,18 @@ test "rebuild query: outer joins in a chain, beside inner joins, and INNER where
         \\
     , "SELECT e.h, d.g, count(*) AS n, sum(f.v) AS v FROM 'kd2.parquet' e LEFT JOIN 'kd.parquet' d ON e.k = d.k" ++
         " LEFT JOIN 'kf.parquet' f ON e.k = f.k GROUP BY e.h, d.g");
+    // Ledger v2022: `kf` has the most footer rows and streams even after the WHERE filter.
     _ = try expectText(
-        \\{"v":990,"k":30,"g":"g0","h":"h2"}
-        \\{"v":990,"k":30,"g":"g0","h":"h2"}
-        \\{"v":990,"k":30,"g":"g0","h":"h2"}
-        \\{"v":4,"k":228,"g":null,"h":"h0"}
         \\{"v":990,"k":270,"g":null,"h":"h2"}
-        \\{"v":990,"k":30,"g":"g0","h":"h0"}
-        \\{"v":990,"k":30,"g":"g0","h":"h0"}
-        \\{"v":990,"k":30,"g":"g0","h":"h0"}
-        \\{"v":4,"k":228,"g":null,"h":"h2"}
         \\{"v":990,"k":270,"g":null,"h":"h0"}
+        \\{"v":4,"k":228,"g":null,"h":"h0"}
+        \\{"v":4,"k":228,"g":null,"h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h2"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
+        \\{"v":990,"k":30,"g":"g0","h":"h0"}
         \\
     , "SELECT f.v, f.k, d.g, e.h FROM 'kf.parquet' f JOIN 'kd2.parquet' e ON f.k = e.k LEFT JOIN 'kd.parquet' d" ++
         " ON e.k = d.k AND d.g < 'g2' WHERE f.v = 4 OR f.v = 990");
@@ -3722,14 +3718,15 @@ test "rebuild query: outer joins in a chain, beside inner joins, and INNER where
         \\
     , "SELECT d.g, e.h, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = d.k " ++
         "LEFT JOIN 'kd2.parquet' e ON f.k = e.k WHERE d.g IS NULL GROUP BY d.g, e.h");
+    // Ledger v2022: `WHERE f.v < 3` makes the LEFT JOIN inner, so `kf` (most footer rows) streams.
     _ = try expectText(
         \\{"k":114,"h":"h2","v":2}
-        \\{"k":117,"h":"h3","v":1}
-        \\{"k":120,"h":"h0","v":0}
-        \\{"k":234,"h":"h2","v":2}
         \\{"k":114,"h":"h0","v":2}
+        \\{"k":117,"h":"h3","v":1}
         \\{"k":117,"h":"h1","v":1}
+        \\{"k":120,"h":"h0","v":0}
         \\{"k":120,"h":"h2","v":0}
+        \\{"k":234,"h":"h2","v":2}
         \\{"k":234,"h":"h0","v":2}
         \\
     , "SELECT e.k, e.h, f.v FROM 'kd2.parquet' e LEFT JOIN 'kf.parquet' f ON e.k = f.k WHERE f.v < 3");
@@ -3893,45 +3890,46 @@ test "rebuild query: a condition over two tables is met on the joined rows, or d
         \\
     , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v " ++
         "< d.k + 100 GROUP BY d.g");
+    // Ledger v2022: `kf` has the most footer rows and streams even after the WHERE filter.
     _ = try expectText(
         \\{"v":1,"k":37,"g":"g2"}
-        \\{"v":0,"k":40,"g":"g0"}
-        \\{"v":2,"k":74,"g":"g4"}
-        \\{"v":1,"k":77,"g":"g2"}
-        \\{"v":0,"k":80,"g":"g0"}
-        \\{"v":2,"k":114,"g":"g4"}
-        \\{"v":1,"k":117,"g":"g2"}
-        \\{"v":0,"k":120,"g":"g0"}
-        \\{"v":2,"k":154,"g":"g4"}
-        \\{"v":1,"k":157,"g":"g2"}
-        \\{"v":0,"k":160,"g":"g0"}
-        \\{"v":2,"k":194,"g":"g4"}
-        \\{"v":1,"k":197,"g":"g2"}
         \\{"v":1,"k":37,"g":"g2"}
-        \\{"v":0,"k":40,"g":"g0"}
-        \\{"v":2,"k":74,"g":"g4"}
-        \\{"v":1,"k":77,"g":"g2"}
-        \\{"v":0,"k":80,"g":"g0"}
-        \\{"v":2,"k":114,"g":"g4"}
-        \\{"v":1,"k":117,"g":"g2"}
-        \\{"v":0,"k":120,"g":"g0"}
-        \\{"v":2,"k":154,"g":"g4"}
-        \\{"v":1,"k":157,"g":"g2"}
-        \\{"v":0,"k":160,"g":"g0"}
-        \\{"v":2,"k":194,"g":"g4"}
-        \\{"v":1,"k":197,"g":"g2"}
         \\{"v":1,"k":37,"g":"g2"}
-        \\{"v":0,"k":40,"g":"g0"}
         \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":2,"k":74,"g":"g4"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":0,"k":40,"g":"g0"}
+        \\{"v":0,"k":40,"g":"g0"}
         \\{"v":1,"k":77,"g":"g2"}
-        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":1,"k":77,"g":"g2"}
+        \\{"v":1,"k":77,"g":"g2"}
         \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":2,"k":114,"g":"g4"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":0,"k":80,"g":"g0"}
+        \\{"v":0,"k":80,"g":"g0"}
         \\{"v":1,"k":117,"g":"g2"}
-        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":1,"k":117,"g":"g2"}
+        \\{"v":1,"k":117,"g":"g2"}
         \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":2,"k":154,"g":"g4"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":0,"k":120,"g":"g0"}
+        \\{"v":0,"k":120,"g":"g0"}
         \\{"v":1,"k":157,"g":"g2"}
-        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":1,"k":157,"g":"g2"}
+        \\{"v":1,"k":157,"g":"g2"}
         \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":2,"k":194,"g":"g4"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":0,"k":160,"g":"g0"}
+        \\{"v":1,"k":197,"g":"g2"}
+        \\{"v":1,"k":197,"g":"g2"}
         \\{"v":1,"k":197,"g":"g2"}
         \\
     , "SELECT f.v, d.k, d.g FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < d.k AND f.v < 3");
@@ -4005,18 +4003,19 @@ test "rebuild query: an OR whose branches share a key equality joins on it and k
         \\
     , "SELECT d.g, count(*) AS n, sum(f.v) AS v FROM 'kf.parquet' f, 'kd.parquet' d WHERE (f.k = d.k AND f.v < " ++
         "100 AND d.g = 'g1') OR (f.k = d.k AND f.v >= 900 AND d.g = 'g2') GROUP BY d.g");
+    // Ledger v2022: `kf` has the most footer rows and streams even after the WHERE filter.
     _ = try expectText(
         \\{"v":53,"k":1,"g":"g1"}
-        \\{"v":13,"k":1,"g":"g1"}
-        \\{"v":946,"k":2,"g":"g2"}
-        \\{"v":906,"k":2,"g":"g2"}
         \\{"v":53,"k":1,"g":"g1"}
-        \\{"v":13,"k":1,"g":"g1"}
-        \\{"v":946,"k":2,"g":"g2"}
-        \\{"v":906,"k":2,"g":"g2"}
         \\{"v":53,"k":1,"g":"g1"}
-        \\{"v":13,"k":1,"g":"g1"}
         \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":946,"k":2,"g":"g2"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":13,"k":1,"g":"g1"}
+        \\{"v":906,"k":2,"g":"g2"}
+        \\{"v":906,"k":2,"g":"g2"}
         \\{"v":906,"k":2,"g":"g2"}
         \\
     , "SELECT f.v, f.k, d.g FROM 'kf.parquet' f, 'kd.parquet' d WHERE ((f.k = d.k AND f.v < 100 AND d.g = 'g1')" ++
@@ -4091,22 +4090,23 @@ test "rebuild query: a dimension's text and integer columns reach the fold by co
     , "SELECT d.g, max(d.k) AS m, count(*) AS n FROM 'kf.parquet' f LEFT JOIN 'kd.parquet' d ON f.k = " ++
         "d.k GROUP BY d.g");
     try testing.expectEqual(@as(usize, 2), keyed.coded);
+    // Ledger v2022: `kf` has the most footer rows and streams even after the WHERE filter.
     _ = try expectText(
         \\{"g":"g2","k":37,"n":3}
-        \\{"g":"g0","k":40,"n":3}
         \\{"g":"g4","k":74,"n":3}
-        \\{"g":"g2","k":77,"n":3}
-        \\{"g":"g0","k":80,"n":3}
         \\{"g":"g1","k":111,"n":3}
+        \\{"g":"g0","k":40,"n":3}
+        \\{"g":"g2","k":77,"n":3}
         \\{"g":"g4","k":114,"n":3}
-        \\{"g":"g2","k":117,"n":3}
-        \\{"g":"g0","k":120,"n":3}
         \\{"g":"g1","k":151,"n":2}
+        \\{"g":"g0","k":80,"n":3}
+        \\{"g":"g2","k":117,"n":3}
         \\{"g":"g4","k":154,"n":3}
-        \\{"g":"g2","k":157,"n":3}
-        \\{"g":"g0","k":160,"n":3}
         \\{"g":"g1","k":191,"n":3}
+        \\{"g":"g0","k":120,"n":3}
+        \\{"g":"g2","k":157,"n":3}
         \\{"g":"g4","k":194,"n":3}
+        \\{"g":"g0","k":160,"n":3}
         \\{"g":"g2","k":197,"n":3}
         \\
     , "SELECT d.g, d.k, count(*) AS n FROM 'kf.parquet' f JOIN 'kd.parquet' d ON f.k = d.k WHERE f.v < " ++
@@ -5754,7 +5754,7 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     defer arena.deinit();
     const a = arena.allocator();
 
-    const n = 16_000;
+    const n = 32_000;
     const ng = 4_000;
     const ks = try a.alloc(i64, n);
     const ds = try a.alloc(f64, n);
@@ -5769,7 +5769,7 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     try writeTestParquet(a, p_f, &[_]expr_agg.OutputCol{
         .{ .name = "k", .col = .{ .i64 = .{ .values = ks } }, .parquet_type = .INT64, .nullable = false },
         .{ .name = "d", .col = .{ .f64 = .{ .values = ds } }, .parquet_type = .DOUBLE, .nullable = false },
-    }, n, 2000);
+    }, n, 4000);
     try writeTestParquet(a, p_d, &[_]expr_agg.OutputCol{
         .{ .name = "k", .col = .{ .i64 = .{ .values = dk } }, .parquet_type = .INT64, .nullable = false },
     }, ng, ng);
@@ -5785,9 +5785,66 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     }
     const ref = try planTextWith(sql, 64 << 20, null, &why, .{ .threads = 1 });
     defer testing.allocator.free(ref);
+    // Tight budget that fits one worker's read window and block table settles to 1 worker up front without retry.
+    var tight_stats: Stats = .{};
+    const tight = try planTextWith(sql, 2 * 1024 * 1024, &tight_stats, &why, .{ .threads = 8 });
+    defer testing.allocator.free(tight);
+    try testing.expectEqual(@as(usize, 1), tight_stats.workers);
+    try testing.expectEqualStrings(ref, tight);
     for ([_]usize{ 2, 8 }) |threads| {
-        const got = try planTextWith(sql, 64 << 20, null, &why, .{ .threads = threads });
+        var full_stats: Stats = .{};
+        const got = try planTextWith(sql, 64 << 20, &full_stats, &why, .{ .threads = threads });
         defer testing.allocator.free(got);
+        if (threads == 8) try testing.expectEqual(@as(usize, 8), full_stats.workers);
         try testing.expectEqualStrings(ref, got);
+    }
+}
+
+test "rebuild query: footer rule streams filtered fact on order-showing joins" {
+    // store_sales has 5,000 footer rows > date_dim's 1,098, while ss_quantity > 99 keeps only 50 rows.
+    // Under ledger v2022, store_sales is streamed with zero count passes; expectations come verbatim from the
+    // frozen CLI (db97b030) and distinguish store_sales order from date_dim order.
+    const sql_stragg =
+        "SELECT dd.d_qoy, count(*) AS n, string_agg(it.i_category, ',') AS cats " ++
+        "FROM 'store_sales.parquet' ss " ++
+        "JOIN 'date_dim.parquet' dd ON ss.ss_sold_date_sk = dd.d_date_sk " ++
+        "JOIN 'item.parquet' it ON ss.ss_item_sk = it.i_item_sk " ++
+        "WHERE ss.ss_quantity > 99 GROUP BY dd.d_qoy ORDER BY dd.d_qoy";
+    const want_stragg =
+        \\{"d_qoy":1,"n":12,"cats":"cat-0,cat-0,cat-2,cat-0,cat-0,cat-2,cat-0,cat-0,cat-2,cat-0,cat-0,cat-2"}
+        \\{"d_qoy":2,"n":12,"cats":"cat-2,cat-2,cat-0,cat-2,cat-2,cat-0,cat-2,cat-2,cat-0,cat-2,cat-2,cat-0"}
+        \\{"d_qoy":3,"n":9,"cats":"cat-0,cat-2,cat-0,cat-2,cat-0,cat-2,cat-0,cat-2,cat-0"}
+        \\{"d_qoy":4,"n":12,"cats":"cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2,cat-2"}
+        \\
+    ;
+    const sql_unord =
+        "SELECT dd.d_moy, count(*) AS n FROM 'store_sales.parquet' ss " ++
+        "JOIN 'date_dim.parquet' dd ON ss.ss_sold_date_sk = dd.d_date_sk " ++
+        "WHERE ss.ss_quantity > 99 GROUP BY dd.d_moy";
+    const want_unord =
+        \\{"d_moy":7,"n":5}
+        \\{"d_moy":4,"n":4}
+        \\{"d_moy":1,"n":4}
+        \\{"d_moy":10,"n":8}
+        \\{"d_moy":6,"n":4}
+        \\{"d_moy":3,"n":4}
+        \\{"d_moy":12,"n":4}
+        \\{"d_moy":8,"n":4}
+        \\{"d_moy":5,"n":4}
+        \\{"d_moy":2,"n":4}
+        \\
+    ;
+    for (fanouts) |fanout| {
+        var why: ?Decline = null;
+        var st1: Stats = .{};
+        const t1 = try planTextWith(sql_stragg, 64 << 20, &st1, &why, fanout);
+        defer testing.allocator.free(t1);
+        try testing.expectEqualStrings(want_stragg, t1);
+        try testing.expectEqual(@as(usize, 0), st1.count_passes);
+        var st2: Stats = .{};
+        const t2 = try planTextWith(sql_unord, 64 << 20, &st2, &why, fanout);
+        defer testing.allocator.free(t2);
+        try testing.expectEqualStrings(want_unord, t2);
+        try testing.expectEqual(@as(usize, 0), st2.count_passes);
     }
 }

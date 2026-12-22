@@ -67,9 +67,11 @@ pub const Stats = struct {
     /// One open and one footer per file identity, however many paths and bindings name it.
     file_opens: usize = 0,
     footer_reads: usize = 0,
-    /// SQL parses, and passes that only counted the fact's filtered rows to settle the join order.
+    /// SQL parses, and passes that only counted the fact's filtered rows (always 0 under ledger v2022; kept for runner.zig).
     parses: usize = 0,
     count_passes: usize = 0,
+    /// Settled worker count in `joinFold`.
+    workers: usize = 0,
     /// Row groups a pass did not read because their statistics rule out its arm's filter. A relation that is
     /// counted and then read is passed twice.
     row_groups_pruned: usize = 0,
@@ -801,62 +803,22 @@ const Run = struct {
         return .{ .known = known, .bound = bound };
     }
 
-    /// The rows a relation gives the join. Only a filtered arm is read, and only its filter's columns.
-    fn keptCount(r: *Run, rel: *const Rel) !u64 {
-        const by_footer = footerRows(rel);
-        if (by_footer.known == by_footer.bound) return by_footer.known;
-        r.stats.count_passes += 1;
-        const Ctx = struct {
-            rows: u64,
-            fn step(self: *@This(), _: std.mem.Allocator, _: *const ArmScan, got: *const Decoded) anyerror!void {
-                self.rows += got.selected.?.count();
-            }
-        };
-        var ctx: Ctx = .{ .rows = by_footer.known };
-        for (rel.arms) |*arm| {
-            if (arm.of.empty or arm.of.filter == null) continue;
-            try r.forEachDecodedRg(arm, arm.filter_leaves, arm.filter_lookup, arm.filter_lookup, &ctx, Ctx.step);
-        }
-        return ctx.rows;
-    }
-
-    /// The relation to stream, by docs/output-format.md, "Join order", and the shipping `orderStage`
-    /// (`sql_join_run.zig`): of the relations that may be the probe (`eligible`, which relation 0 always is), the one
-    /// with the most filtered rows, the earlier in FROM on a tie. The footers settle it when one relation's
-    /// unfiltered arms alone outnumber all any other could keep; only otherwise are the relations still in the
-    /// running counted through their filters. Where the order of joined rows does not show (`shows`), every eligible
-    /// choice gives the same answer and nothing is counted: the most rows the footers allow.
-    fn streamed(r: *Run, rels: []const Rel, eligible: []const bool, shows: bool) !usize {
-        var best: usize = 0;
+    /// The relation to stream, by docs/output-format.md ("Join order") and ledger v2022: of the eligible relations
+    /// (table 0's INNER-only component, which relation 0 always belongs to), the one with the most footer rows
+    /// (for a materialized stage, its kept rows), ties broken by earlier FROM position. A LEFT join's
+    /// null-supplying side is never eligible. Holds whether or not row order shows in the answer.
+    fn streamed(rels: []const Rel, eligible: []const bool) usize {
+        var best: ?usize = null;
         var most: u64 = 0;
-        var floor: u64 = 0;
         for (rels, eligible, 0..) |*rel, may, i| {
             if (!may) continue;
-            const rows = footerRows(rel);
-            floor = @max(floor, rows.known);
-            if (rows.bound > most) {
+            const rows = footerRows(rel).bound;
+            if (best == null or rows > most) {
                 best = i;
-                most = rows.bound;
-            }
-        }
-        if (!shows) return best;
-        const settled = for (rels, eligible, 0..) |*rel, may, i| {
-            if (i == best or !may) continue;
-            const other = footerRows(rel).bound;
-            const known = footerRows(&rels[best]).known;
-            if (other > known or (other == known and i < best)) break false;
-        } else true;
-        if (settled) return best;
-        var largest: ?usize = null;
-        for (rels, eligible, 0..) |*rel, may, i| {
-            if (!may or footerRows(rel).bound < floor) continue;
-            const rows = try r.keptCount(rel);
-            if (largest == null or rows > most) {
-                largest = i;
                 most = rows;
             }
         }
-        return largest.?;
+        return best.?;
     }
 
     /// The plan's joins as the steps that run, each adding one relation to the tuple, in the shipping order
@@ -1702,8 +1664,7 @@ const Run = struct {
 
         const ordered = p.mode == .aggregate and orderSensitive(q.calls);
         const eligible = try sql_join_stage.probeEligible(a, plain, try binder.linksOf(a, p.joins));
-        const shows = ordered or p.mode == .rows or (q.keys != null and !p.order_total);
-        const stream = try r.streamed(rels, eligible, shows);
+        const stream = streamed(rels, eligible);
         var build_arena = std.heap.ArenaAllocator.init(charged);
         defer build_arena.deinit();
         for (rels, 0..) |*rel, i| if (i != stream) {
@@ -1733,7 +1694,9 @@ const Run = struct {
         // worker reads them.
         var jobs: std.ArrayList(Job) = .empty;
         var largest: usize = 0;
+        var job_rows: u64 = 0;
         if (rels[stream].staged) |mat| {
+            job_rows = footerRows(&rels[stream]).bound;
             var lo: usize = 0;
             while (lo < mat.rows) : (lo += mem_stage.CHUNK_ROWS) {
                 try jobs.append(a, .{ .stage_chunk = .{ .lo = lo, .hi = @min(mat.rows, lo + mem_stage.CHUNK_ROWS) } });
@@ -1747,22 +1710,71 @@ const Run = struct {
                     continue;
                 }
                 try jobs.append(a, .{ .rg = .{ .arm = arm, .rg = rg } });
+                job_rows +|= @intCast(@max(0, arm.file.meta.row_groups.items[rg].num_rows));
                 largest = @max(largest, try Pass.window(arm.file, arm.leaves, rg, ranges));
             }
         }
         // The worker count is settled here and never retried: as many of the asked-for threads as have a block (or
-        // job) and a row group's read bytes to hold, each drawing the largest so any worker may take any job.
+        // job) and a row group's read bytes to hold, plus for ordered block merges each worker's `group_of` map,
+        // in-flight block table at the capped block size, and once the parts' fixed cost and merged answer table.
+        // Each draw is exact so any worker may take any job; transient sizing draws are released before the scan
+        // starts so worker 0's `-j1` floor cannot rise.
         // Order-sensitive grouped queries cut fixed blocks (`scan_plan.blockCount`) merged in block order via
         // `BlockMerge`, and scalar ones keep a state slice per job, so the bits match at every thread count.
         const blocks = if (ordered and q.keys != null) scan_plan.blockCount(jobs.items.len) else 0;
         const use_merge = ordered and q.keys != null and blocks > 1;
         const units = if (use_merge) blocks else jobs.items.len;
         const want = @max(1, @min(r.options.threads, units));
+        const code_hint = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, want, reads.len) else null;
+        const group_values: ?usize = if (code_hint) |by| switch (by.source) {
+            .coded => switch (rels[by.rel].coded[by.pos].?.dict) {
+                inline else => |d| d.values.len,
+            },
+            .range => |rg| rg.values,
+        } else null;
+        const group_of_bytes: usize = if (group_values) |v| (v + 1) * @sizeOf(u32) else 0;
+        const block_table_bytes: usize = if (use_merge) blk: {
+            const block_rows: usize = @intCast((job_rows + blocks - 1) / blocks);
+            const cap_groups = if (group_values) |v| @min(block_rows, v + 1) else block_rows;
+            break :blk blockTableBytes(q.keys.?, q.calls.len, cap_groups);
+        } else 0;
+        const worker_extra = group_of_bytes +| block_table_bytes;
+        const parts_fixed: usize = if (use_merge and want > 1)
+            BlockMerge.partsFor(want, r.ledger.limit) * (2 * agg.KeyArena.chunk_size) +| block_table_bytes
+        else
+            0;
         var reserved: usize = 0;
         defer r.ledger.release(reserved);
+        var sizing: usize = 0;
+        defer r.ledger.release(sizing);
+        const parts_fit = if (parts_fixed == 0) true else if (r.ledger.drawExact(parts_fixed)) |got| blk: {
+            sizing += got;
+            break :blk true;
+        } else false;
         var n: usize = 0;
-        while (n < want) : (n += 1) reserved += r.ledger.drawExact(largest) orelse break;
+        while (n < want) {
+            const read_got = r.ledger.drawExact(largest) orelse break;
+            if (n == 0) {
+                reserved += read_got;
+                n = 1;
+                if (!parts_fit) break;
+                if (worker_extra != 0) {
+                    sizing += r.ledger.drawExact(worker_extra) orelse break;
+                }
+                continue;
+            }
+            const extra_got = if (worker_extra == 0) 0 else r.ledger.drawExact(worker_extra) orelse {
+                r.ledger.release(read_got);
+                break;
+            };
+            reserved += read_got;
+            sizing += extra_got;
+            n += 1;
+        }
+        r.ledger.release(sizing);
+        sizing = 0;
         if (n == 0) return error.ExceededMemoryBudget;
+        r.stats.workers = n;
         const parts_n = if (use_merge) BlockMerge.partsFor(n, r.ledger.limit) else 0;
         const live_tables = if (use_merge) @min(blocks, n) + parts_n else n;
         r.ledger.block = @min(r.ledger.block, core_memory.SharedBudget.blockFor(r.ledger.limit, live_tables));
@@ -1782,7 +1794,7 @@ const Run = struct {
             .reads = reads,
             .filter = p.aggregate.filter,
             .filter_reads = filter_reads,
-            .group_code = if (p.mode == .aggregate) try groupCode(a, q, rels, stream, n, reads.len) else null,
+            .group_code = if (n == want) code_hint else if (p.mode == .aggregate) try groupCode(a, q, rels, stream, n, reads.len) else null,
             .jobs = jobs.items,
             .ordered = ordered,
             .blocks = blocks,
@@ -2344,6 +2356,26 @@ fn factIntRange(rel: *const Rel, pos: usize, workers: usize) ?IntRange {
     };
     if (!domain.globalFits(workers)) return null;
     return .{ .lo = lo, .values = @intCast(span) };
+}
+
+fn blockTableBytes(keys: []const ast.Expr, calls: usize, groups: usize) usize {
+    if (groups == 0) return 0;
+    const stride = agg.fixedGroupStride(keys) orelse 0;
+    if (stride == 0) {
+        var key_len: usize = 0;
+        for (keys) |k| key_len +|= switch (k.typeOf()) {
+            .str, .dec => 16,
+            .i64, .f64 => 8,
+        };
+        return agg.GroupTable.variableTableBytes(groups, @max(1, key_len), calls);
+    }
+    const need_slots = groups *| 4 / 3 +| 1;
+    const slots = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), need_slots)) catch return std.math.maxInt(usize);
+    const rows = std.ArrayList(u64).growCapacity(groups);
+    const cells = std.ArrayList(agg.Accumulator).growCapacity(groups *| calls);
+    return slots *| @sizeOf(agg.GroupTable.FixedSlot) +|
+        rows *| (stride + @sizeOf(u64)) +|
+        cells *| @sizeOf(agg.Accumulator);
 }
 
 fn groupCode(a: std.mem.Allocator, q: *const BoundQuery, rels: []const Rel, stream: usize, workers: usize, leaves: usize) !?GroupCode {

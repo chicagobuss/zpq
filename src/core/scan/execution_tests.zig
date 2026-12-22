@@ -3366,6 +3366,7 @@ test "wasm dialect: HAVING+ORDER BY+LIMIT and post-aggregate expressions" {
                 .workers = 1,
                 .budget = &ledger,
                 .post_plan = if (layout.post_plan) |*pp| pp else null,
+                .post_plan_err = layout.post_plan_err,
             };
             try program.finish(testing.allocator, &res.output, &res.state.group_col_types);
             return res;

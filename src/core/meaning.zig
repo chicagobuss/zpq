@@ -166,6 +166,10 @@ pub const ResultLayout = struct {
     semantic_order: expr_ast.ResultOrder = .{},
     cut_order: expr_ast.ResultOrder = .{},
     post_plan: ?result_program.PostPlan = null,
+    /// Non-OOM refusal from pre-compiling `PostPlan` at bind time, surfaced in `ResultProgram.finishPost`
+    /// (after execution starts) so post-aggregate refusals keep their pre-1A exit codes and `--explain`
+    /// behavior.
+    post_plan_err: ?result_program.Error = null,
     cut: scan_binding.CutShape = .none,
 };
 
@@ -476,8 +480,14 @@ pub fn bindAggregate(
     const cut = cutShapeFromBound(cut_order, keys_exprs, calls, outputs);
 
     var post_plan: ?result_program.PostPlan = null;
+    var post_plan_err: ?result_program.Error = null;
     if (semantic_order.post and select_cols.len > 0) {
-        post_plan = try result_program.PostPlan.init(arena, select_cols, semantic_order, scan_col_types, calls, agg_sources);
+        if (result_program.PostPlan.init(arena, select_cols, semantic_order, scan_col_types, calls, agg_sources)) |pp| {
+            post_plan = pp;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => post_plan_err = err,
+        }
     } else if (semantic_order.having) |h| {
         try scan_binding.checkHavingLanes(arena, h.*, outputs, calls, keys_exprs);
     }
@@ -491,6 +501,7 @@ pub fn bindAggregate(
         .semantic_order = semantic_order,
         .cut_order = cut_order,
         .post_plan = post_plan,
+        .post_plan_err = post_plan_err,
         .cut = cut,
     };
 
@@ -1098,4 +1109,44 @@ test "meaning: refuseRepeated runs only with an attached program and has zero fa
     const p_key = try ParsedQuery.parseFlags(a, .{ .aggregate = "count(*) AS c", .group_by = "(l.list.element * l.list.element + 1) AS g" });
     try t.expectError(error.NestedGroupKeyNotSupported, bindAggregate(a, &p_key, nested_str.resolver(), .{ .attach_program = true }));
     try t.expectEqual(before, program_check.counters.fallbacks.load(.monotonic));
+}
+
+test "meaning: PostPlan bind errors defer to ResultProgram.finishPost" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var elems = [_]schema.SchemaElement{
+        testRootElem(1),
+        .{
+            .type = .FIXED_LEN_BYTE_ARRAY,
+            .type_length = 16,
+            .repetition_type = .OPTIONAL,
+            .name = "h",
+            .num_children = null,
+            .converted_type = .DECIMAL,
+            .scale = 37,
+            .precision = 38,
+            .field_id = null,
+        },
+    };
+    const meta = makeTestMeta(&elems);
+    const str = SingleTableResolver.init(&meta);
+
+    const post_col: expr_ast.PostExpr = .{ .col = .{ .column = 0, .mean = true } };
+    const post_lit: expr_ast.PostExpr = .{ .number = "0.05" };
+    const post_mul: expr_ast.PostExpr = .{ .binary = .{ .op = .mul, .left = &post_col, .right = &post_lit } };
+    const q: syntax.Query = .{
+        .aggregate = true,
+        .calls = &.{.{ .func = .avg, .arg = .{ .column = "h" }, .where = null, .alias = "a", .default_name = null, .state = true }},
+        .columns = &.{
+            .{ .display = "avg(h)", .alias = "a", .role = .named },
+            .{ .display = "avg(h) * 0.05", .alias = "m", .role = .derived, .post = &post_mul },
+        },
+    };
+    const parsed = ParsedQuery.fromSyntax(&q, Rules.sql, .{ .post = true }, null);
+    const bound = try bindAggregate(a, &parsed, str.resolver(), .{});
+    try t.expect(bound.layout.?.post_plan == null);
+    try t.expectEqual(@as(?result_program.Error, error.AvgDecimalScaleTooLarge), bound.layout.?.post_plan_err);
 }

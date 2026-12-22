@@ -63,6 +63,8 @@ pub const ResultProgram = struct {
     /// Pre-compiled post-aggregate plan from `core/meaning.zig`. When set, `finishPost` reuses its
     /// compiled programs, column types, duplicate-name check, and HAVING lane check directly.
     post_plan: ?*const PostPlan = null,
+    /// Non-OOM refusal from pre-compiling `PostPlan` at bind time, surfaced after execution starts.
+    post_plan_err: ?Error = null,
 
     /// The order the strategies before this stage may cut by. A cut ranks groups before HAVING has dropped any, so
     /// under HAVING it would keep the top rows of the wrong set and underfill the answer: the limit is masked there,
@@ -334,6 +336,7 @@ pub const ResultProgram = struct {
         col_types: ?*?[]const scan.GroupColType,
     ) Error!void {
         if (out.group_rows == null) return;
+        if (self.post_plan_err) |err| return err;
         const raw_types = col_types.?.*.?;
         const width = self.select.len + self.order.hidden.len;
 

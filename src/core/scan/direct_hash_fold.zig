@@ -3689,10 +3689,13 @@ fn runCharged(
     const col_types_tmp = try scan_binding.groupColTypes(scratch, outputs, keys, calls, agg_sources, &metas[0]);
     var post_plan_val: result_program.PostPlan = undefined;
     const post_plan: ?*const result_program.PostPlan = if (args.result_order.post) blk: {
-        if (args.bound_aggregate.layout) |lay| if (lay.post_plan) |*pp| {
-            if (pp.width > result_program.max_post_cols) return error.DirectFoldFallback;
-            break :blk pp;
-        };
+        if (args.bound_aggregate.layout) |lay| {
+            if (lay.post_plan_err != null) return error.DirectFoldFallback;
+            if (lay.post_plan) |*pp| {
+                if (pp.width > result_program.max_post_cols) return error.DirectFoldFallback;
+                break :blk pp;
+            }
+        }
         post_plan_val = result_program.PostPlan.init(
             scratch,
             args.select_cols.?,

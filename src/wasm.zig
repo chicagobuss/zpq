@@ -91,6 +91,7 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
         .workers = req.value.threads,
         .budget = &ledger,
         .post_plan = if (layout.post_plan) |*pp| pp else null,
+        .post_plan_err = layout.post_plan_err,
     };
     try program.finish(gpa, &result.output, &result.state.group_col_types);
     const kinds = try zpq.engine.answerTextKinds(gpa, result.output, result.state, true, null);

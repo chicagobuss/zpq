@@ -662,6 +662,7 @@ pub fn answerAggregate(
         .workers = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env),
         .budget = ledger,
         .post_plan = if (bound_layout) |l| if (l.post_plan) |*pp| pp else null else null,
+        .post_plan_err = if (bound_layout) |l| l.post_plan_err else null,
     };
     // Only rows repeat: an answer in another form would show each group once, which is not the join's rows.
     if (order.repeat != null and !grouped) return error.JoinRowsNotSupported;

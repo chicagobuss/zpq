@@ -26,13 +26,14 @@ const expr_agg = @import("../core/expr/agg.zig");
 const expr_eval = @import("../core/expr/eval.zig");
 const agg_coded = @import("../core/expr/agg_coded.zig");
 const scan = @import("../core/scan.zig");
-const execute = @import("../core/scan/execute.zig");
 const scan_rows = @import("../core/scan/rows.zig");
 const key_decode = @import("../core/scan/key_decode.zig");
 const owned_merge = @import("../core/scan/owned_merge.zig");
 const slot_sort = @import("../core/scan/slot_sort.zig");
-const binding = @import("../core/scan/binding.zig");
 const output_values = @import("../core/scan/output_values.zig");
+const meaning = @import("../core/meaning.zig");
+const diag_mod = @import("../core/diag.zig");
+const meaning_plan = @import("meaning_plan.zig");
 const MergedSlot = @import("../core/scan/count_cut.zig").MergedSlot;
 const local_fs = @import("../local_fs.zig");
 const nowMonoNs = @import("../clock.zig").monoNs;
@@ -53,12 +54,8 @@ pub fn refused(args: QueryArgs) bool {
         return true;
     if (args.select != null or args.columns != null) return true;
     if (args.plan_source) |ps| {
-        if (@import("meaning_plan.zig").parsedOf(ps)) |p| {
-            if (p.join != null or p.hidden.len > 0 or p.column_order != null) return true;
-        } else {
-            const q = @import("syntax_plan.zig").syntaxOf(ps) orelse return true;
-            if (q.join != null or q.row_keys.len > 0 or q.hidden.len > 0) return true;
-        }
+        const p = meaning_plan.parsedOf(ps) orelse return true;
+        if (p.join != null or p.hidden.len > 0 or p.column_order != null) return true;
     }
     return false;
 }
@@ -125,23 +122,41 @@ pub fn explain(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, path: []
     };
 }
 
+fn parsedQuery(arena: std.mem.Allocator, args: QueryArgs) !*const meaning.ParsedQuery {
+    if (args.plan_source) |ps| {
+        return meaning_plan.parsedOf(ps) orelse return error.CsvQueryNotSupported;
+    }
+    const parsed = try arena.create(meaning.ParsedQuery);
+    parsed.* = try meaning.ParsedQuery.parseFlags(arena, .{
+        .aggregate = args.aggregate orelse "",
+        .filter = args.filter,
+        .group_by = args.group_by,
+        .column_order = args.column_order,
+        .result_order = args.result_order,
+    });
+    return parsed;
+}
+
 fn explainOver(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, path: []const u8, report: *csv_write.Report) !Explanation {
     const mapped = try mapInput(path, &report.failure);
     defer mapped.unmap();
-    var planned = try Planned.of(ctx, arena, args, mapped.bytes, &report.failure);
+    const parsed = try parsedQuery(arena, args);
+    var cache: meaning.BoundCache = .{ .tree_plans = ctx.tuning.tree_plans };
+    defer cache.releaseProgram();
+    var planned = try Planned.of(ctx, arena, parsed, &cache, args, mapped.bytes, &report.failure);
     const p = &planned.p;
     report.fields = p.fields;
-    const b = try Bound.of(arena, args, &planned.all, p);
+    const b = try Bound.of(arena, arena, parsed, &cache, args.diag, &planned.all, p);
     // Names are slices of the mapping, which goes when this returns.
     const fields = try arena.alloc([]const u8, p.names.len);
     for (fields, p.names) |*d, n| d.* = try arena.dupe(u8, n);
     const data = mapped.bytes.len - p.data_start;
     return .{
-        .grouped = b.q.keys != null,
-        .calls = b.q.calls.len,
-        .keys = if (b.q.keys) |k| k.len else 0,
-        .filter = b.q.filter != null,
-        .having = args.result_order.having != null,
+        .grouped = b.bound.keys != null,
+        .calls = b.bound.calls.len,
+        .keys = if (b.bound.keys) |k| k.len else 0,
+        .filter = b.bound.filter != null,
+        .having = b.bound.layout.?.semantic_order.having != null,
         .workers = planned.workers,
         .chunks = @max(1, std.math.divCeil(usize, data, planned.chunk) catch 1),
         .chunk_bytes = planned.chunk,
@@ -155,49 +170,48 @@ fn explainOver(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, path: []
 /// The query bound to the file's fields: its calls, filter, keys and outputs, and per field whether a chunk parses it.
 const Bound = struct {
     meta: *const schema.FileMetaData,
-    q: execute.BoundQueryPhase,
+    bound: *const meaning.BoundAggregate,
     fetch: []bool,
 
-    fn of(a: std.mem.Allocator, args: QueryArgs, all: *const Plan, p: ?*const Plan) !Bound {
-        return ofMeta(a, args, all.fields.len, try csv_write.fileSchema(a, all, p));
+    fn of(
+        cache_arena: std.mem.Allocator,
+        fetch_arena: std.mem.Allocator,
+        parsed: *const meaning.ParsedQuery,
+        cache: *meaning.BoundCache,
+        diag: ?*diag_mod.Diag,
+        all: *const Plan,
+        p: ?*const Plan,
+    ) !Bound {
+        return ofMeta(cache_arena, fetch_arena, parsed, cache, diag, all.fields.len, try csv_write.fileSchema(cache_arena, all, p));
     }
 
-    fn ofMeta(a: std.mem.Allocator, args: QueryArgs, n: usize, meta: *const schema.FileMetaData) !Bound {
-        const cache = try a.create(engine_types.bound_plan.Cache);
-        cache.* = .{};
-        const with_cache = args.withPlanCache(cache);
-        var margs: scan.MultiAggArgs = .{
-            .inputs = &.{},
-            .aggregate = args.aggregate orelse "",
-            .filter = args.filter,
-            .group_by = args.group_by,
-            .select_cols = args.select_cols,
-            .result_order = args.result_order,
-            .diag = args.diag,
-            // A key a GROUP BY holds that another determines is still a key here: the fold has no plan that skips it.
-            .dependent_keys = false,
-        };
-        margs.bound_aggregate = with_cache.boundAggregate(a, meta) catch |e| return switch (e) {
-            error.InvalidBoundPlan => error.CsvQueryNotSupported,
-            else => e,
-        };
-        const q = try execute.bindAggregateQuery(a, margs, meta);
-        const fetch = try a.alloc(bool, n);
+    fn ofMeta(
+        cache_arena: std.mem.Allocator,
+        fetch_arena: std.mem.Allocator,
+        parsed: *const meaning.ParsedQuery,
+        cache: *meaning.BoundCache,
+        diag: ?*diag_mod.Diag,
+        n: usize,
+        meta: *const schema.FileMetaData,
+    ) !Bound {
+        const str = meaning.SingleTableResolver.init(meta);
+        const bound = try cache.get(cache_arena, parsed, str.resolver(), .{ .diag = diag });
+        const fetch = try fetch_arena.alloc(bool, n);
         @memset(fetch, false);
         var list: std.ArrayList(usize) = .empty;
-        for (q.calls) |call| {
+        for (bound.calls) |call| {
             if (call.arg) |e| e.collectColumns(fetch);
             if (call.arg2) |e| e.collectColumns(fetch);
-            if (call.where) |w| try w.collectColumns(&list, a);
+            if (call.where) |w| try w.collectColumns(&list, fetch_arena);
         }
-        for (q.keys orelse &.{}) |k| k.collectColumns(fetch);
-        if (q.filter) |f| try f.collectColumns(&list, a);
+        for (bound.keys orelse &.{}) |k| k.collectColumns(fetch);
+        if (bound.filter) |f| try f.collectColumns(&list, fetch_arena);
         for (list.items) |ci| if (ci < n) {
             fetch[ci] = true;
         };
         // COUNT(*) alone reads no field; the parse still frames every record, and counts them by its first.
         if (std.mem.indexOfScalar(bool, fetch, true) == null and n > 0) fetch[0] = true;
-        return .{ .meta = meta, .q = q, .fetch = fetch };
+        return .{ .meta = meta, .bound = bound, .fetch = fetch };
     }
 
     fn fetchedNames(b: *const Bound, a: std.mem.Allocator, fields: []const []const u8) ![]const []const u8 {
@@ -216,7 +230,15 @@ const Planned = struct {
     workers: usize,
     settled: bool,
 
-    fn of(ctx: Context, arena: std.mem.Allocator, args: QueryArgs, bytes: []const u8, failure: *csv_write.Failure) !Planned {
+    fn of(
+        ctx: Context,
+        arena: std.mem.Allocator,
+        parsed_query: *const meaning.ParsedQuery,
+        cache: *meaning.BoundCache,
+        args: QueryArgs,
+        bytes: []const u8,
+        failure: *csv_write.Failure,
+    ) !Planned {
         const opts = args.csv;
         const workers = if (args.parallelism > 0) args.parallelism else system.discoverAvailableParallelism(ctx.env);
         // Cut as for one worker at any `-j` (see the top of the file).
@@ -225,7 +247,7 @@ const Planned = struct {
         every.columns = null;
         var all = try csv_write.plan(arena, bytes, every, failure);
         var settled = false;
-        const first = Bound.of(arena, args, &all, null) catch |e| retry: {
+        const first = Bound.of(arena, arena, parsed_query, cache, args.diag, &all, null) catch |e| retry: {
             // As a filter settles them (`csv_write.run`): the sample's types are provisional, the file's are not.
             if (e == error.CsvQueryNotSupported or e == error.OutOfMemory or opts.strict) return e;
             const seen = try csv_write.classifyFile(ctx, arena, &all, chunk, workers, failure);
@@ -233,7 +255,7 @@ const Planned = struct {
                 t.* = t.join(s);
             };
             settled = true;
-            break :retry try Bound.of(arena, args, &all, null);
+            break :retry try Bound.of(arena, arena, parsed_query, cache, args.diag, &all, null);
         };
         var parsed = opts;
         parsed.columns = try first.fetchedNames(arena, all.fields);
@@ -265,7 +287,10 @@ fn run(ctx: Context, args: QueryArgs, path: []const u8, report: *csv_write.Repor
     const t_open = nowMonoNs();
     const mapped = try mapInput(path, failure);
     defer mapped.unmap();
-    var planned = try Planned.of(ctx, arena, args, mapped.bytes, failure);
+    const parsed = try parsedQuery(arena, args);
+    var cache: meaning.BoundCache = .{ .tree_plans = ctx.tuning.tree_plans };
+    defer cache.releaseProgram();
+    var planned = try Planned.of(ctx, arena, parsed, &cache, args, mapped.bytes, failure);
     const all = &planned.all;
     const p = &planned.p;
     const chunk = planned.chunk;
@@ -279,8 +304,9 @@ fn run(ctx: Context, args: QueryArgs, path: []const u8, report: *csv_write.Repor
         defer pass_state.deinit();
         const pass = pass_state.allocator();
         // Bound again each pass: a widened column changes what its calls and keys are.
-        const b = try Bound.of(pass, args, all, p);
-        return foldOnce(ctx, pass, args, path, &b, p, chunk, workers, mapped, report, t_open) catch |e| {
+        // Cache entries and schemas stay on request-scoped `arena`, never `pass`.
+        const b = try Bound.of(arena, pass, parsed, &cache, args.diag, all, p);
+        return foldOnce(ctx, arena, pass, parsed, &cache, args, path, &b, p, chunk, workers, mapped, report, t_open) catch |e| {
             if (e != error.CsvTypeChanged or opts.strict) return e;
             const seen = try csv_write.classifyFile(ctx, pass, p, chunk, workers, failure);
             for (p.types, seen, p.pinned) |*t, s, pinned| if (!pinned) {
@@ -571,8 +597,17 @@ fn ownedWinner(acc: expr_agg.Accumulator) usize {
 /// The query bound again at each DECIMAL's data precision, as the footer of the Parquet this file writes to carries it
 /// (`csv_write.run`), once the fold has seen every value: an avg's extra digits (`avgDec`) and a min/max's type follow
 /// it, as over that Parquet. `b` itself when no precision moved, or when a call's state would not read the same.
-fn atDataPrecision(a: std.mem.Allocator, args: QueryArgs, b: *const Bound, p: *const Plan, source: *const Source) !Bound {
-    const items = try a.dupe(schema.SchemaElement, b.meta.schema.items);
+fn atDataPrecision(
+    cache_arena: std.mem.Allocator,
+    fetch_arena: std.mem.Allocator,
+    parsed: *const meaning.ParsedQuery,
+    cache: *meaning.BoundCache,
+    diag: ?*diag_mod.Diag,
+    b: *const Bound,
+    p: *const Plan,
+    source: *const Source,
+) !Bound {
+    const items = try cache_arena.dupe(schema.SchemaElement, b.meta.schema.items);
     var moved = false;
     for (p.slot, 0..) |slot, ci| if (slot) |o| {
         const t = p.types[o];
@@ -587,20 +622,23 @@ fn atDataPrecision(a: std.mem.Allocator, args: QueryArgs, b: *const Bound, p: *c
         moved = true;
     };
     if (!moved) return b.*;
-    const meta = try a.create(schema.FileMetaData);
+    const meta = try cache_arena.create(schema.FileMetaData);
     meta.* = b.meta.*;
     meta.schema = .fromOwnedSlice(items);
     meta.schema_bytes = &.{};
-    const again = try Bound.ofMeta(a, args, b.fetch.len, meta);
-    if (again.q.calls.len != b.q.calls.len) return b.*;
-    for (again.q.calls, b.q.calls) |x, y| if (x.func != y.func or x.result != y.result)
+    const again = try Bound.ofMeta(cache_arena, fetch_arena, parsed, cache, diag, b.fetch.len, meta);
+    if (again.bound.calls.len != b.bound.calls.len) return b.*;
+    for (again.bound.calls, b.bound.calls) |x, y| if (x.func != y.func or x.result != y.result)
         return b.*;
     return again;
 }
 
 fn foldOnce(
     ctx: Context,
+    cache_arena: std.mem.Allocator,
     pass: std.mem.Allocator,
+    parsed: *const meaning.ParsedQuery,
+    cache: *meaning.BoundCache,
     args: QueryArgs,
     path: []const u8,
     b: *const Bound,
@@ -625,8 +663,8 @@ fn foldOnce(
     const n = b.meta.schema.items.len - 1;
     const lookup = try pass.alloc(?usize, n);
     for (lookup, p.slot) |*l, s| l.* = if (s) |o| o else null;
-    const calls = b.q.calls;
-    const keys = b.q.keys;
+    const calls = b.bound.calls;
+    const keys = b.bound.keys;
     const fixed_stride: u8 = if (keys) |ks| expr_agg.fixedGroupStride(ks) orelse 0 else 0;
     var merged = expr_agg.GroupTable.init(gpa, 0);
     merged.shared = &ledger;
@@ -655,7 +693,7 @@ fn foldOnce(
         .gpa = gpa,
         .calls = calls,
         .keys = keys,
-        .filter = b.q.filter,
+        .filter = b.bound.filter,
         .lookup = lookup,
         .evaluated = evaluated,
         .chunk_accs = chunk_accs,
@@ -734,8 +772,9 @@ fn foldOnce(
     // admitted never refuses the query; the slack is taken back before the answer is encoded or printed, which adds
     // its own (`writeAggregateParquet`).
     ledger.limit += core_memory.finalize_allowance;
-    const ab = try atDataPrecision(pass, args, b, p, &source);
-    const out_calls = ab.q.calls;
+    const ab = try atDataPrecision(cache_arena, pass, parsed, cache, args.diag, b, p, &source);
+    const out_calls = ab.bound.calls;
+    const layout = ab.bound.layout.?;
 
     var output: scan.AggOutput = .{};
     // Until `r` takes it: `answerAggregate` frees `r.output` itself when it fails, so freeing it here too would free
@@ -743,11 +782,11 @@ fn foldOnce(
     var output_owned = true;
     errdefer if (output_owned) output.deinit(gpa);
     var group_col_types: ?[]const scan.GroupColType = null;
-    if (ab.q.keys) |ks| {
-        const outputs = ab.q.outputs.?;
+    if (ab.bound.keys) |ks| {
+        const outputs = ab.bound.outputs.?;
         const key_types = try pass.alloc(key_decode.KeyType, ks.len);
         for (ks, key_types) |k, *kt| kt.* = key_decode.keyTypeFromExpr(k);
-        const col_types = try binding.groupColTypes(pass, outputs, ks, out_calls, ab.q.sources, ab.meta);
+        const col_types = layout.scan_types;
         group_col_types = col_types;
         const slots = try pass.alloc(MergedSlot, merged.groupCount());
         for (slots, 0..) |*s, g| s.* = .{ .key = merged.keyAt(g), .first = merged.first.items[g], .idx = g };
@@ -763,7 +802,7 @@ fn foldOnce(
             .single = &merged,
             .fixed_keys = merged.fixed_stride != 0,
         };
-        const kept = scan_rows.pruneHaving(&row_src, slots, args.result_order.having);
+        const kept = scan_rows.pruneHaving(&row_src, slots, layout.cut_order.having);
         row_src.slots = slots[0..kept];
         // The answer is drawn from the ledger before it is built, beside the merged table it is built from, as a
         // Parquet aggregate's is (`runMultiAggregate`), within the finalize allowance added above, and stays drawn while
@@ -800,12 +839,13 @@ fn foldOnce(
         .row_groups_pruned = 0,
         .cols_stat_pruned = 0,
         .timings = .{},
+        .visible_cols = layout.visible_count,
         .output = output,
         .state = .{
             .accumulators = accs,
             .agg_calls = out_calls,
             .group_col_types = group_col_types,
-            .agg_sources = ab.q.sources,
+            .agg_sources = layout.agg_sources,
         },
     };
     accs_owned = false;
@@ -820,7 +860,7 @@ fn foldOnce(
     };
     const check: Check = .{ .mapped = mapped, .path = path };
     ledger.limit -= core_memory.finalize_allowance;
-    return aggregate.answerAggregate(ctx, pass, args, &r, &ledger, &t, .{}, .{ .ctx = &check, .check = Check.check }, null, null);
+    return aggregate.answerAggregate(ctx, pass, args, &r, &ledger, &t, .{}, .{ .ctx = &check, .check = Check.check }, null, layout);
 }
 
 /// Chunk `i`'s own pages, dropped from the mapping once it is parsed: they stay in the page cache, so a later read (a

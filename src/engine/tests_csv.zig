@@ -1038,3 +1038,202 @@ test "csv framing: unread fields are skipped off the structural bits, and every 
         try testing.expectEqual(read.detail.csv.byte, skipped.detail.csv.byte);
     }
 }
+
+test "csv bound cache: deterministic bind error hits cache without rebinding unchanged schema" {
+    const meaning = @import("../core/meaning.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try meaning.ParsedQuery.parseFlags(a, .{ .aggregate = "sum(missing)" });
+    var cache: meaning.BoundCache = .{};
+    defer cache.releaseProgram();
+
+    var d1: Diag = .{};
+    var meta1: schema.FileMetaData = .{
+        .version = 2,
+        .schema = .empty,
+        .num_rows = 0,
+        .created_by = schema.ZPQ_CREATED_BY,
+        .row_groups = .empty,
+    };
+    try meta1.schema.appendSlice(a, &.{
+        .{ .name = "schema", .type = null, .repetition_type = null, .type_length = null, .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        .{ .name = "k", .type = .INT64, .repetition_type = .OPTIONAL, .type_length = null, .num_children = null, .scale = null, .precision = null, .field_id = null },
+        .{ .name = "v", .type = .INT64, .repetition_type = .OPTIONAL, .type_length = null, .num_children = null, .scale = null, .precision = null, .field_id = null },
+    });
+    const str1 = meaning.SingleTableResolver.init(&meta1);
+    try testing.expectError(error.UnknownColumn, cache.get(a, &parsed, str1.resolver(), .{ .diag = &d1 }));
+    try testing.expectEqualStrings("missing", d1.unknown.get());
+    try testing.expect(cache.first != null and cache.extra == null);
+
+    // Equivalent schema whose element names live in a short-lived arena: must hit the cached error
+    // without inserting a second entry, and the cached name copies must outlive the short arena.
+    var temp_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const ta = temp_arena.allocator();
+    var meta2: schema.FileMetaData = .{
+        .version = 2,
+        .schema = .empty,
+        .num_rows = 0,
+        .created_by = schema.ZPQ_CREATED_BY,
+        .row_groups = .empty,
+    };
+    try meta2.schema.appendSlice(ta, &.{
+        .{ .name = try ta.dupe(u8, "schema"), .type = null, .repetition_type = null, .type_length = null, .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        .{ .name = try ta.dupe(u8, "k"), .type = .INT64, .repetition_type = .OPTIONAL, .type_length = null, .num_children = null, .scale = null, .precision = null, .field_id = null },
+        .{ .name = try ta.dupe(u8, "v"), .type = .INT64, .repetition_type = .OPTIONAL, .type_length = null, .num_children = null, .scale = null, .precision = null, .field_id = null },
+    });
+    const str2 = meaning.SingleTableResolver.init(&meta2);
+    var d2: Diag = .{};
+    try testing.expectError(error.UnknownColumn, cache.get(a, &parsed, str2.resolver(), .{ .diag = &d2 }));
+    try testing.expectEqualStrings("missing", d2.unknown.get());
+    try testing.expect(cache.extra == null);
+    temp_arena.deinit();
+
+    // Third call after freeing the second schema's arena must still hit cleanly.
+    var d3: Diag = .{};
+    try testing.expectError(error.UnknownColumn, cache.get(a, &parsed, str1.resolver(), .{ .diag = &d3 }));
+    try testing.expectEqualStrings("missing", d3.unknown.get());
+    try testing.expect(cache.extra == null);
+}
+
+test "csv aggregate: sample-to-file and late-value widening retries rebind cleanly via BoundCache" {
+    const csv_agg = @import("csv_agg.zig");
+    const meaning = @import("../core/meaning.zig");
+    const meaning_plan = @import("meaning_plan.zig");
+    const sql = @import("../core/expr/sql_parser.zig");
+    if (comptime !@hasDecl(sql, "parseSqlPlan")) return;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var b1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var b2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const widen_csv = try tmpPath(&b1, &tmp, "widen.csv");
+    const settle_csv = try tmpPath(&b2, &tmp, "settle.csv");
+
+    // Early sample rows are INT64; final row widens `v` to DECIMAL (CsvTypeChanged restart).
+    var wtext: std.ArrayList(u8) = .empty;
+    try wtext.appendSlice(a, "k,v\n");
+    for (0..199) |_| try wtext.appendSlice(a, "a,1\n");
+    try wtext.appendSlice(a, "a,1.5\n");
+    try writeFile(widen_csv, wtext.items);
+
+    const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
+    const opts: csv_write.Options = .{ .sample_bytes = 256, .chunk_bytes = 256 };
+
+    // SQL door.
+    {
+        const pq = try sql.parseSqlPlan(testing.allocator, "SELECT k, sum(v) AS s FROM 'widen.csv' GROUP BY k");
+        defer pq.deinit(testing.allocator);
+        var report: csv_write.Report = .{};
+        var r = try csv_agg.query(ctx, .{
+            .inputs = &.{widen_csv},
+            .plan_source = try meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
+            .select_cols = pq.select_cols,
+            .result_order = pq.result_order,
+            .csv = opts,
+            .csv_report = &report,
+            .csv_report_alloc = a,
+        }, widen_csv);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), report.restarts);
+        const val = r.output.group_rows.?[0][1];
+        try testing.expect(val == .dec);
+        try testing.expectEqual(@as(i128, 2005), val.dec.v);
+        try testing.expectEqual(@as(u8, 1), val.dec.spec.scale);
+    }
+    // Flags door via meaning_plan.source.
+    {
+        const parsed = try meaning.ParsedQuery.parseFlags(a, .{ .group_by = "k", .aggregate = "sum(v) AS s" });
+        var report: csv_write.Report = .{};
+        var r = try csv_agg.query(ctx, .{
+            .inputs = &.{widen_csv},
+            .plan_source = meaning_plan.source(&parsed),
+            .csv = opts,
+            .csv_report = &report,
+            .csv_report_alloc = a,
+        }, widen_csv);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), report.restarts);
+        const val = r.output.group_rows.?[0][1];
+        try testing.expect(val == .dec);
+        try testing.expectEqual(@as(i128, 2005), val.dec.v);
+        try testing.expectEqual(@as(u8, 1), val.dec.spec.scale);
+    }
+    // Raw flags door (no plan_source).
+    {
+        var report: csv_write.Report = .{};
+        var r = try csv_agg.query(ctx, .{
+            .inputs = &.{widen_csv},
+            .group_by = "k",
+            .aggregate = "sum(v) AS s",
+            .csv = opts,
+            .csv_report = &report,
+            .csv_report_alloc = a,
+        }, widen_csv);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), report.restarts);
+        const val = r.output.group_rows.?[0][1];
+        try testing.expect(val == .dec);
+        try testing.expectEqual(@as(i128, 2005), val.dec.v);
+        try testing.expectEqual(@as(u8, 1), val.dec.spec.scale);
+    }
+
+    // Early sample rows are INT64; final row is text so `v = 'text'` fails on sample and settles to file types.
+    var stext: std.ArrayList(u8) = .empty;
+    try stext.appendSlice(a, "k,v\n");
+    for (0..199) |_| try stext.appendSlice(a, "a,1\n");
+    try stext.appendSlice(a, "a,text\n");
+    try writeFile(settle_csv, stext.items);
+
+    {
+        const pq = try sql.parseSqlPlan(testing.allocator, "SELECT count(*) AS n FROM 'settle.csv' WHERE v = 'text'");
+        defer pq.deinit(testing.allocator);
+        const args: engine_types.QueryArgs = .{
+            .inputs = &.{settle_csv},
+            .plan_source = try meaning_plan.sqlSource(a, pq.syntax.?, pq.result_order),
+            .select_cols = pq.select_cols,
+            .result_order = pq.result_order,
+            .csv = opts,
+        };
+        const ex = try csv_agg.explain(ctx, a, args, settle_csv);
+        try testing.expect(ex.settled);
+        var r = try csv_agg.query(ctx, args, settle_csv);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(i128, 1), r.output.aggs[0].value.i);
+    }
+    {
+        var r = try csv_agg.query(ctx, .{
+            .inputs = &.{settle_csv},
+            .aggregate = "count(*) AS n",
+            .filter = "v = 'text'",
+            .csv = opts,
+        }, settle_csv);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(i128, 1), r.output.aggs[0].value.i);
+    }
+}
+
+test "csv aggregate: atDataPrecision rebinds DECIMAL precision shift cleanly via BoundCache" {
+    const csv_agg = @import("csv_agg.zig");
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var b1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var b2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const csv = try tmpPath(&b1, &tmp, "dec.csv");
+    const pq = try tmpPath(&b2, &tmp, "dec.parquet");
+    try writeFile(csv, "d\n12.34\n56.78\n");
+    const ctx: Context = .{ .gpa = testing.allocator, .env = .empty, .io = testing.io };
+    _ = try runQuery(ctx, .{ .inputs = &.{csv}, .output = pq });
+    var over_csv = try csv_agg.query(ctx, .{ .inputs = &.{csv}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" }, csv);
+    defer over_csv.deinit(testing.allocator);
+    var over_pq = try runQuery(ctx, .{ .inputs = &.{pq}, .aggregate = "avg(d) AS m, min(d) AS lo, max(d) AS hi" });
+    defer over_pq.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), over_csv.output.aggs.len);
+    for (over_csv.output.aggs, over_pq.aggregate.output.aggs) |got, want| {
+        try testing.expectEqualDeep(want.value, got.value);
+    }
+}

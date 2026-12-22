@@ -576,6 +576,7 @@ pub const BoundCache = struct {
 
     fn insert(self: *BoundCache, arena: std.mem.Allocator, items: []const schema.SchemaElement) !*Entry {
         const copied = try arena.dupe(schema.SchemaElement, items);
+        for (copied, items) |*d, s| d.name = try arena.dupe(u8, s.name);
         if (self.first == null) {
             self.first = .{ .schema_items = copied };
             return &self.first.?;

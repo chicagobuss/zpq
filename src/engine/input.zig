@@ -1211,7 +1211,7 @@ pub fn plannedResidency(gpa: std.mem.Allocator, opened: OpenedInputs, plan: ?Loc
             list.appendSlice(gpa, rs) catch return 0;
         }
         if (list.items.len == 0) continue;
-        weight.add(local_reader.sampleRanges(gpa, m.bytes, list.items));
+        weight.add(local_reader.sampleRanges(gpa, m.bytes, m.fd, list.items));
     }
     return weight.share();
 }

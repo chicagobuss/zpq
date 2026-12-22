@@ -632,7 +632,7 @@ const Run = struct {
                         planned += try Pass.window(same.file, same.leaves, rg, chunks);
                     }
                 };
-                const resident = local_reader.sampleRanges(a, mapped, ranges.items);
+                const resident = local_reader.sampleRanges(a, mapped, arm.file.mapped.fd, ranges.items);
                 const coverage = @as(f64, @floatFromInt(planned)) / @as(f64, @floatFromInt(@max(1, mapped.len)));
                 const direct = policy.choose(resident.share, @min(1, coverage)).mode == .mmap;
                 try asked.append(a, .{ .at = mapped.ptr, .direct = direct });

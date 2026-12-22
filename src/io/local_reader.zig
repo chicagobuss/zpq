@@ -239,16 +239,17 @@ pub fn weightShare(parts: []const Residency) f64 {
 }
 
 /// Past this many pages a planned-range sample strides, and a stride is not proof the bytes are cold.
-/// 4 GiB of 4 KiB pages. A query's planned ranges are usually under it and are mincore'd in full, so a warm
+/// 4 GiB of 4 KiB pages. A query's planned ranges are usually under it and are asked about in full, so a warm
 /// slice of a cold file still maps.
 const dense_pages: u64 = 1 << 20;
 
-/// Residency of `ranges` inside `bytes` (the mapping of one file). Page-aligned, overlapping ranges merged.
-/// Every page when there are at most `dense_pages` of them; otherwise an even stride. A failed mincore counts
-/// the planned pages as not cached.
+/// Residency of `ranges` inside `bytes` (the mapping of one file, and `fd` its descriptor if it kept one).
+/// Page-aligned, overlapping ranges merged. Every page when there are at most `dense_pages` of them; otherwise an even
+/// stride. A failed mincore counts the planned pages as not cached.
 pub fn sampleRanges(
     gpa: std.mem.Allocator,
     bytes: []align(std.heap.page_size_min) const u8,
+    fd: ?std.posix.fd_t,
     ranges: []const Range,
 ) Residency {
     if (builtin.target.os.tag != .linux or bytes.len == 0 or ranges.len == 0) return .{};
@@ -290,7 +291,7 @@ pub fn sampleRanges(
         var hits: u64 = 0;
         var seen: u64 = 0;
         for (merged) |r| {
-            const c = countResident(bytes, r.start, r.end) orelse return .{ .pages = pages };
+            const c = countResident(bytes, fd, r.start, r.end) orelse return .{ .pages = pages };
             hits += c.hits;
             seen += c.pages;
         }
@@ -302,8 +303,24 @@ pub fn sampleRanges(
 
 const PageCount = struct { hits: u64, pages: u64 };
 
-fn countResident(bytes: []align(std.heap.page_size_min) const u8, start: u64, end: u64) ?PageCount {
+/// One `cachestat` a range where it can be had: the kernel counts what it holds there, while `mincore` looks up every
+/// page and writes a byte for it, a seventh of a short query's time over a warm file. Kernels before 6.5, files this
+/// process may not ask about and mappings without a descriptor are left to `mincore`.
+fn countResident(
+    bytes: []align(std.heap.page_size_min) const u8,
+    fd: ?std.posix.fd_t,
+    start: u64,
+    end: u64,
+) ?PageCount {
     const page = pageLen();
+    if (fd) |held| {
+        const range: linux.cache_stat_range = .{ .off = start, .len = end - start };
+        var cs: linux.cache_stat = undefined;
+        if (linux.errno(linux.cachestat(held, &range, &cs, 0)) == .SUCCESS) {
+            const pages = (end - start) / page;
+            return .{ .hits = @min(cs.cache, pages), .pages = pages };
+        }
+    }
     var vec: [128]u8 = undefined;
     var off = start;
     var hits: u64 = 0;

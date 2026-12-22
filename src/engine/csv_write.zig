@@ -1414,7 +1414,7 @@ pub fn startReader(
     const p = source.plan;
     const fd = mapped.fd orelse return null;
     const whole = [_]local_reader.Range{.{ .start = p.data_start, .end = p.bytes.len }};
-    const resident = if (policy.profile == .auto) local_reader.sampleRanges(ctx.gpa, mapped.bytes, &whole).share else 0;
+    const resident = if (policy.profile == .auto) local_reader.sampleRanges(ctx.gpa, mapped.bytes, fd, &whole).share else 0;
     const choice = policy.choose(resident, 1.0);
     report.io = choice;
     if (choice.mode == .mmap) return null;

@@ -755,7 +755,7 @@ test "local read bytes exclude EOF padding without shrinking the window charge" 
 fn wholeShare(gpa: std.mem.Allocator, bytes: []align(std.heap.page_size_min) const u8) f64 {
     if (bytes.len == 0) return 0;
     const ranges = [_]Range{.{ .start = 0, .end = bytes.len }};
-    return sampleRanges(gpa, bytes, &ranges).share;
+    return sampleRanges(gpa, bytes, null, &ranges).share;
 }
 
 test "planned-range residency bounds its allocation and partial-page windows" {
@@ -912,7 +912,7 @@ test "residency follows the planned ranges, not the rest of the file" {
     const map = try posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
     defer posix.munmap(map);
     const warm_r = [_]Range{.{ .start = 0, .end = warm_bytes }};
-    const warm = sampleRanges(testing.allocator, map, &warm_r);
+    const warm = sampleRanges(testing.allocator, map, fd, &warm_r);
     try testing.expectEqual(@as(u64, 4), warm.pages);
     try testing.expect(warm.share >= 0.8);
     const whole = wholeShare(testing.allocator, map);
@@ -920,6 +920,50 @@ test "residency follows the planned ranges, not the rest of the file" {
     const cached = (Policy{}).choose(warm.share, 0.2);
     try testing.expectEqual(Reason.cached, cached.reason);
     try testing.expectEqual(Mode.mmap, cached.mode);
+}
+
+test "residency counted through the descriptor is the mapping's, and so is the reader chosen by it" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the local reader's backends");
+    const page = std.heap.pageSize();
+    const pages: usize = 1000;
+    const data = try testing.allocator.alloc(u8, page * pages);
+    defer testing.allocator.free(data);
+    @memset(data, 7);
+    // Shares on both sides of what `Policy.choose` maps from, in runs that no planned range starts or ends with.
+    for ([_]usize{ 0, 500, 780, 830, 1000 }) |warm| {
+        var tmp = @import("../test_scratch.zig").tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try testFile(&tmp, "part.bin", data, &path_buf);
+        try forgetFile(path, data.len);
+        path_buf[path.len] = 0;
+        const rc = linux.open(path_buf[0..path.len :0], .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+        // No read-ahead: only what is read here comes in, and nothing is still on its way when it is counted.
+        _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.RANDOM);
+        for (0..pages) |i| if (i % 100 < warm / 10) {
+            var byte: [1]u8 = undefined;
+            if (linux.errno(linux.pread(fd, &byte, 1, @intCast(i * page))) != .SUCCESS) return error.ReadFailed;
+        };
+        const map = try posix.mmap(null, data.len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+        defer posix.munmap(map);
+        const ranges = [_]Range{
+            .{ .start = 0, .end = 333 * page + 1 },
+            .{ .start = 350 * page - 5, .end = 351 * page },
+            .{ .start = 400 * page, .end = data.len },
+        };
+        const mapped = sampleRanges(testing.allocator, map, null, &ranges);
+        // A descriptor that cannot be asked, as every one on an older kernel.
+        const refused = sampleRanges(testing.allocator, map, -1, &ranges);
+        const counted = sampleRanges(testing.allocator, map, fd, &ranges);
+        try testing.expectEqual(mapped, refused);
+        try testing.expectEqual(mapped, counted);
+        try testing.expectEqual((Policy{}).choose(mapped.share, 1), (Policy{}).choose(counted.share, 1));
+        if (warm == 0) try testing.expectEqual(0, counted.share);
+        if (warm == pages) try testing.expectEqual(1, counted.share);
+    }
 }
 
 fn readWhole(path: []const u8, data: []const u8, cfg: Config) !void {

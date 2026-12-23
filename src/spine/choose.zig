@@ -453,10 +453,22 @@ const Planner = struct {
             const place = p.origin(root, slot) orelse return false;
             if (place.column.index() != slot) return false;
         }
+        var has_filter = false;
         var id = root;
         while (true) : (id = p.relationAt(id).inputs[0]) switch (p.relationAt(id).does) {
-            .rows => |rows| if (rows.filter) |filter| if (!(try p.programs.demands(p.arena, filter)).exact) return false,
-            .source => |source| return p.sourceAt(source.id).schema.len == width,
+            .rows => |rows| if (rows.filter) |filter| {
+                has_filter = true;
+                if (!(try p.programs.demands(p.arena, filter)).exact) return false;
+            },
+            .source => |source| {
+                const s = p.sourceAt(source.id);
+                if (s.schema.len != width) return false;
+                // Filtered FLOAT16 widens to DOUBLE (matching today's engine), so do not mix raw FLOAT16 frames.
+                if (has_filter) {
+                    for (s.schema) |field| if (field.meaning == .float and field.meaning.float == .f16) return false;
+                }
+                return true;
+            },
             else => return false,
         };
     }

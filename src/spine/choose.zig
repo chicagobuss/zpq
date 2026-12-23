@@ -153,61 +153,196 @@ const Planner = struct {
 
     // ---- relations to arms ----
 
-    fn arms(p: *Planner, id: c.RelationId) anyerror![]Draft {
-        const relation = p.relationAt(id);
-        const sealed = &p.sealed[id.index()];
-        if (sealed.* == null) switch (relation.does) {
-            // What several others read is worked out once. A source is cheaper to read again than to keep.
-            .source => return p.arm(try p.read(id)),
-            .rows, .join, .union_all => {
-                const from = try p.passing(id);
-                if (p.readers[id.index()] < 2) return from;
-                sealed.* = try p.phase(from, id, &.{}, .{ .sort = .{} });
-            },
-            .group => |grouping| {
-                const top = if (p.top) |top| if (top.group == id) top else null else null;
-                if (top != null and top.?.key == null) {
-                    sealed.* = try p.firstLook(top.?);
-                    return p.arm(sealed.*.?);
+    fn sealIfShared(p: *Planner, id: c.RelationId, from: []Draft) ![]Draft {
+        if (p.readers[id.index()] < 2) return from;
+        const done = try p.phase(from, id, &.{}, .{ .sort = .{} });
+        p.sealed[id.index()] = done;
+        return p.arm(done);
+    }
+
+    /// Lower relation `root_id` and its dependencies to arms iteratively so deep operator chains
+    /// (such as thousands of UNION / INTERSECT / EXCEPT arms) use O(1) call stack.
+    fn arms(p: *Planner, root_id: c.RelationId) anyerror![]Draft {
+        const Frame = union(enum) {
+            visit: c.RelationId,
+            finish_rows: struct { id: c.RelationId, rows: c.RowsPlan },
+            finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
+            finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
+            finish_union: struct { id: c.RelationId, count: usize },
+            finish_group: struct { id: c.RelationId, grouping: c.Grouping, top: ?Top },
+            finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
+            finish_window: struct { id: c.RelationId, window: c.Windowing },
+            finish_sort: struct { id: c.RelationId, sort: c.SortPlan },
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        var vals: std.ArrayList([]Draft) = .empty;
+        try frames.append(p.arena, .{ .visit = root_id });
+
+        while (frames.pop()) |frame| switch (frame) {
+            .visit => |id| {
+                const relation = p.relationAt(id);
+                if (p.sealed[id.index()]) |done| {
+                    try vals.append(p.arena, try p.arm(done));
+                    continue;
                 }
-                const from = try p.arms(relation.inputs[0]);
-                if (top) |one| try p.onlyTop(one, from);
-                const coded = grouping.keys.len > 0 and grouping.keys.len <= 2 and p.canCode(id, from, grouping.keys);
+                switch (relation.does) {
+                    // What several others read is worked out once. A source is cheaper to read again than to keep.
+                    .source => try vals.append(p.arena, try p.arm(try p.read(id))),
+                    .rows => |rows| {
+                        try frames.append(p.arena, .{ .finish_rows = .{ .id = id, .rows = rows } });
+                        try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                    },
+                    .join => |join| {
+                        // Its other side comes first, since the reads of this one can already keep to its keys.
+                        const width = p.relationAt(relation.inputs[0]).schema.len;
+                        const out = try p.sidesOf(join.out.?, width);
+                        const reads = if (join.residual) |residual| try p.sidesOf(p.programs.of(residual).reads, width) else &.{};
+                        try frames.append(p.arena, .{ .finish_join_right = .{ .id = id, .join = join, .out = out, .reads = reads } });
+                        try frames.append(p.arena, .{ .visit = relation.inputs[1] });
+                    },
+                    .union_all => {
+                        var sub_stack: std.ArrayList(c.RelationId) = .empty;
+                        var leaves: std.ArrayList(c.RelationId) = .empty;
+                        try sub_stack.append(p.arena, relation.inputs[1]);
+                        try sub_stack.append(p.arena, relation.inputs[0]);
+                        while (sub_stack.pop()) |sub| {
+                            const sub_rel = p.relationAt(sub);
+                            if (sub_rel.does == .union_all and p.readers[sub.index()] < 2) {
+                                try sub_stack.append(p.arena, sub_rel.inputs[1]);
+                                try sub_stack.append(p.arena, sub_rel.inputs[0]);
+                            } else {
+                                try leaves.append(p.arena, sub);
+                            }
+                        }
+                        try frames.append(p.arena, .{ .finish_union = .{ .id = id, .count = leaves.items.len } });
+                        var k = leaves.items.len;
+                        while (k > 0) {
+                            k -= 1;
+                            try frames.append(p.arena, .{ .visit = leaves.items[k] });
+                        }
+                    },
+                    .group => |grouping| {
+                        const top = if (p.top) |top| if (top.group == id) top else null else null;
+                        if (top != null and top.?.key == null) {
+                            const done = try p.firstLook(top.?);
+                            p.sealed[id.index()] = done;
+                            try vals.append(p.arena, try p.arm(done));
+                        } else {
+                            try frames.append(p.arena, .{ .finish_group = .{ .id = id, .grouping = grouping, .top = top } });
+                            try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                        }
+                    },
+                    .regroup => |regrouping| {
+                        try frames.append(p.arena, .{ .finish_regroup = .{ .id = id, .regrouping = regrouping } });
+                        try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                    },
+                    .window => |window| {
+                        try frames.append(p.arena, .{ .finish_window = .{ .id = id, .window = window } });
+                        try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                    },
+                    .sort => |sort| {
+                        if (sort.limit == 0) {
+                            try vals.append(p.arena, &.{});
+                        } else {
+                            try frames.append(p.arena, .{ .finish_sort = .{ .id = id, .sort = sort } });
+                            try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                        }
+                    },
+                }
+            },
+            .finish_rows => |f| {
+                const relation = p.relationAt(f.id);
+                const from = vals.pop().?;
+                if (!p.scan_all) if (f.rows.filter) |filter| {
+                    const demands = try p.programs.demands(p.arena, filter);
+                    try p.narrow(from, relation.inputs[0], demands);
+                    try p.settle(from, relation.inputs[0], f.rows, demands.exact);
+                };
+                for (from) |*one| try one.steps.append(p.arena, try p.step(f.id, &.{}, .{ .rows = f.rows }));
+                try vals.append(p.arena, try p.sealIfShared(f.id, from));
+            },
+            .finish_join_right => |f| {
+                const relation = p.relationAt(f.id);
+                const right_from = vals.pop().?;
+                const does = try p.buildOtherSide(f.join, relation.inputs[1], right_from, &.{ f.out, f.reads });
+                const probe: c.ProbePlan = .{ .keys = f.join.left_keys, .does = does, .out = f.out, .reads = f.reads };
+                try frames.append(p.arena, .{ .finish_join_left = .{ .id = f.id, .join = f.join, .probe = probe } });
+                try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+            },
+            .finish_join_left => |f| {
+                const relation = p.relationAt(f.id);
+                const from = vals.pop().?;
+                const held = f.probe.held();
+                for (from) |*one| {
+                    const asks = try p.step(f.id, &.{held}, .{ .probe = f.probe });
+                    const early = !p.scan_all and !p.canHaveFailed(one.*);
+                    if (early and (f.join.kind == .inner or f.join.kind == .semi) and f.join.left_keys.len == 1) {
+                        const key = p.programs.of(f.join.left_keys[0]);
+                        if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held);
+                    }
+                    if (early and f.probe.does == .keep) try p.askEarly(one.read, relation.inputs[0], f.join.left_keys, asks);
+                    try one.steps.append(p.arena, asks);
+                }
+                try vals.append(p.arena, try p.sealIfShared(f.id, from));
+            },
+            .finish_union => |f| {
+                const start = vals.items.len - f.count;
+                var collected: std.ArrayList(Draft) = .empty;
+                for (vals.items[start..]) |part| try collected.appendSlice(p.arena, part);
+                vals.items.len = start;
+                try vals.append(p.arena, try p.sealIfShared(f.id, collected.items));
+            },
+            .finish_group => |f| {
+                const from = vals.pop().?;
+                if (f.top) |one| try p.onlyTop(one, from);
+                const coded = f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.id, from, f.grouping.keys);
                 // Few different values are quick to tell apart by their codes too.
-                const values = for (grouping.calls) |call| {
-                    if (call.distinct and call.arg != null and p.canCode(id, from, &.{call.arg.?})) break true;
+                const values = for (f.grouping.calls) |call| {
+                    if (call.distinct and call.arg != null and p.canCode(f.id, from, &.{call.arg.?})) break true;
                 } else false;
                 if (coded or values) for (from) |one| {
                     const target = p.stepAt(one.read);
                     if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
                 };
-                var plan = try p.grouped(grouping, if (coded) .coded else .general);
-                plan.for_regroup = p.regroups(id);
-                if (!coded) plan.enough = try p.enoughFor(id, from);
+                var plan = try p.grouped(f.grouping, if (coded) .coded else .general);
+                plan.for_regroup = p.regroups(f.id);
+                if (!coded) plan.enough = try p.enoughFor(f.id, from);
                 const tables = if (plan.enough) |found| found.once else &.{};
                 const inputs = try p.arena.alloc(c.StepId, tables.len);
                 for (inputs, tables) |*input, table| input.* = table.step;
-                sealed.* = try p.phase(from, id, inputs, .{ .group = plan });
+                const done = try p.phase(from, f.id, inputs, .{ .group = plan });
+                p.sealed[f.id.index()] = done;
+                try vals.append(p.arena, try p.arm(done));
             },
-            .regroup => |regrouping| {
-                _ = try p.arms(relation.inputs[0]);
+            .finish_regroup => |f| {
+                _ = vals.pop().?;
+                const relation = p.relationAt(f.id);
                 const finer = p.sealed[relation.inputs[0].index()].?;
-                sealed.* = try p.phase(&.{}, id, &.{finer}, .{ .regroup = .{
+                const done = try p.phase(&.{}, f.id, &.{finer}, .{ .regroup = .{
                     .groups = .{ .step = finer },
-                    .keys = regrouping.keys,
-                    .calls = regrouping.calls,
-                    .for_regroup = p.regroups(id),
+                    .keys = f.regrouping.keys,
+                    .calls = f.regrouping.calls,
+                    .for_regroup = p.regroups(f.id),
                 } });
+                p.sealed[f.id.index()] = done;
+                try vals.append(p.arena, try p.arm(done));
             },
-            .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = try p.windowed(window) }),
-            .sort => |sort| {
-                if (sort.limit == 0) return &.{};
-                const from = try p.arms(relation.inputs[0]);
-                if (!p.scan_all) p.bestFirst(from, relation.inputs[0], sort);
-                sealed.* = try p.phase(from, id, &.{}, .{ .sort = try p.sorted(sort) });
+            .finish_window => |f| {
+                const from = vals.pop().?;
+                const done = try p.phase(from, f.id, &.{}, .{ .window = try p.windowed(f.window) });
+                p.sealed[f.id.index()] = done;
+                try vals.append(p.arena, try p.arm(done));
+            },
+            .finish_sort => |f| {
+                const relation = p.relationAt(f.id);
+                const from = vals.pop().?;
+                if (!p.scan_all) p.bestFirst(from, relation.inputs[0], f.sort);
+                const done = try p.phase(from, f.id, &.{}, .{ .sort = try p.sorted(f.sort) });
+                p.sealed[f.id.index()] = done;
+                try vals.append(p.arena, try p.arm(done));
             },
         };
-        return p.arm(sealed.*.?);
+        return vals.pop().?;
     }
 
     /// All rows, or a good many, are put in order where they lie, so their keys have to be columns.
@@ -233,61 +368,6 @@ const Planner = struct {
         return slots;
     }
 
-    /// The arms of a relation that needs no more than one row, or one row and a join's table, at a time.
-    fn passing(p: *Planner, id: c.RelationId) ![]Draft {
-        const relation = p.relationAt(id);
-        switch (relation.does) {
-            .rows => |rows| {
-                const from = try p.arms(relation.inputs[0]);
-                if (!p.scan_all) if (rows.filter) |filter| {
-                    const demands = try p.programs.demands(p.arena, filter);
-                    try p.narrow(from, relation.inputs[0], demands);
-                    try p.settle(from, relation.inputs[0], rows, demands.exact);
-                };
-                for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
-                return from;
-            },
-            .join => |join| {
-                // Its other side comes first, since the reads of this one can already keep to its keys.
-                const width = p.relationAt(relation.inputs[0]).schema.len;
-                const out = try p.sidesOf(join.out.?, width);
-                const reads = if (join.residual) |residual| try p.sidesOf(p.programs.of(residual).reads, width) else &.{};
-                const does = try p.otherSide(join, relation.inputs[1], &.{ out, reads });
-                const probe: c.ProbePlan = .{ .keys = join.left_keys, .does = does, .out = out, .reads = reads };
-                const held = probe.held();
-                const from = try p.arms(relation.inputs[0]);
-                for (from) |*one| {
-                    const asks = try p.step(id, &.{held}, .{ .probe = probe });
-                    const early = !p.scan_all and !p.canHaveFailed(one.*);
-                    if (early and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
-                        const key = p.programs.of(join.left_keys[0]);
-                        if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held);
-                    }
-                    if (early and does == .keep) try p.askEarly(one.read, relation.inputs[0], join.left_keys, asks);
-                    try one.steps.append(p.arena, asks);
-                }
-                return from;
-            },
-            .union_all => {
-                var stack: std.ArrayList(c.RelationId) = .empty;
-                var collected: std.ArrayList(Draft) = .empty;
-                try stack.append(p.arena, relation.inputs[1]);
-                try stack.append(p.arena, relation.inputs[0]);
-                while (stack.pop()) |sub| {
-                    const sub_rel = p.relationAt(sub);
-                    if (sub_rel.does == .union_all and p.readers[sub.index()] < 2) {
-                        try stack.append(p.arena, sub_rel.inputs[1]);
-                        try stack.append(p.arena, sub_rel.inputs[0]);
-                    } else {
-                        try collected.appendSlice(p.arena, try p.arms(sub));
-                    }
-                }
-                return collected.items;
-            },
-            else => unreachable,
-        }
-    }
-
     /// Columns of a pair of rows, of which the first `width` are the left row's.
     fn sidesOf(p: *const Planner, slots: []const usize, width: usize) ![]const c.ProbePlan.From {
         const sides = try p.arena.alloc(c.ProbePlan.From, slots.len);
@@ -297,8 +377,7 @@ const Planner = struct {
 
     /// The phase that seals what `join` has to know of its other side, and what is done with that. Of a held row only
     /// the columns in `used` are ever looked at.
-    fn otherSide(p: *Planner, join: c.Join, id: c.RelationId, used: []const []const c.ProbePlan.From) !c.ProbePlan.Does {
-        const from = try p.arms(id);
+    fn buildOtherSide(p: *Planner, join: c.Join, id: c.RelationId, from: []const Draft, used: []const []const c.ProbePlan.From) !c.ProbePlan.Does {
         if (join.asksOnlyForKeys()) {
             const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = try p.spanOf(id, join.right_keys) };
             const keys: c.Sealed(c.Keys) = .{ .step = try p.phase(from, id, &.{}, .{ .keys = plan }) };
@@ -452,21 +531,30 @@ const Planner = struct {
     // ---- reading less ----
 
     /// Column `slot` of relation `id`, if it is a source's column passed on, and rows come from that one place.
-    fn origin(p: *const Planner, id: c.RelationId, slot: usize) ?Origin {
-        const relation = p.relationAt(id);
-        switch (relation.does) {
-            .source => |source| return .{ .relation = id, .column = source.columns[slot].column },
-            .rows => |rows| {
-                const proj = rows.project orelse return p.origin(relation.inputs[0], slot);
-                const program = p.programs.of(proj[slot]);
-                return if (program.does == .column) p.origin(relation.inputs[0], program.does.column) else null;
-            },
-            .join => {
-                const left = relation.inputs[0];
-                const at = relation.does.join.out.?[slot];
-                return if (at < p.relationAt(left).schema.len) p.origin(left, at) else null;
-            },
-            else => return null,
+    fn origin(p: *const Planner, id_: c.RelationId, slot_: usize) ?Origin {
+        var id = id_;
+        var slot = slot_;
+        while (true) {
+            const relation = p.relationAt(id);
+            switch (relation.does) {
+                .source => |source| return .{ .relation = id, .column = source.columns[slot].column },
+                .rows => |rows| {
+                    if (rows.project) |proj| {
+                        const program = p.programs.of(proj[slot]);
+                        if (program.does != .column) return null;
+                        slot = program.does.column;
+                    }
+                    id = relation.inputs[0];
+                },
+                .join => {
+                    const left = relation.inputs[0];
+                    const at = relation.does.join.out.?[slot];
+                    if (at >= p.relationAt(left).schema.len) return null;
+                    id = left;
+                    slot = at;
+                },
+                else => return null,
+            }
         }
     }
 

@@ -419,20 +419,29 @@ select(A) ::= WITH RECURSIVE wqlist(W) selectnowith(X). {
 }
 select(A) ::= selectnowith(A).
 
-selectnowith(A) ::= oneselect(A).
-selectnowith(A) ::= selectnowith(A) multiselect_op(Y) oneselect(Z). {
+selectnowith(A) ::= selectintersect(A).
+selectnowith(A) ::= selectnowith(A) union_except_op(Y) selectintersect(Z). {
   A = lp_make_compound(ctx, Y, A, Z);
 }
-%type multiselect_op {int}
-multiselect_op(A) ::= UNION.             {A = LP_COMPOUND_UNION;}
-multiselect_op(A) ::= UNION ALL.         {A = LP_COMPOUND_UNION_ALL;}
-multiselect_op(A) ::= EXCEPT.            {A = LP_COMPOUND_EXCEPT;}
-multiselect_op(A) ::= INTERSECT.         {A = LP_COMPOUND_INTERSECT;}
+%type selectintersect {LpNode*}
+selectintersect(A) ::= oneselect(A).
+selectintersect(A) ::= selectintersect(A) intersect_op(Y) oneselect(Z). {
+  A = lp_make_compound(ctx, Y, A, Z);
+}
+%type union_except_op {int}
+union_except_op(A) ::= UNION.                {A = LP_COMPOUND_UNION;}
+union_except_op(A) ::= UNION DISTINCT.       {A = LP_COMPOUND_UNION;}
+union_except_op(A) ::= UNION ALL.            {A = LP_COMPOUND_UNION_ALL;}
+union_except_op(A) ::= EXCEPT.               {A = LP_COMPOUND_EXCEPT;}
+union_except_op(A) ::= EXCEPT DISTINCT.      {A = LP_COMPOUND_EXCEPT;}
 // Only with LP_ALL_FORMS, as every rule below whose token the tokenizer makes only then. See the list in liteparser.h.
-multiselect_op(A) ::= EXCEPT SETS_ALL.    {A = LP_COMPOUND_EXCEPT_ALL;}
-multiselect_op(A) ::= INTERSECT SETS_ALL. {A = LP_COMPOUND_INTERSECT_ALL;}
-multiselect_op(A) ::= UNION BY_NAME.      {A = LP_COMPOUND_UNION_BY_NAME;}
-multiselect_op(A) ::= UNION ALL BY_NAME.  {A = LP_COMPOUND_UNION_ALL_BY_NAME;}
+union_except_op(A) ::= EXCEPT SETS_ALL.      {A = LP_COMPOUND_EXCEPT_ALL;}
+union_except_op(A) ::= UNION BY_NAME.        {A = LP_COMPOUND_UNION_BY_NAME;}
+union_except_op(A) ::= UNION ALL BY_NAME.    {A = LP_COMPOUND_UNION_ALL_BY_NAME;}
+%type intersect_op {int}
+intersect_op(A) ::= INTERSECT.               {A = LP_COMPOUND_INTERSECT;}
+intersect_op(A) ::= INTERSECT DISTINCT.      {A = LP_COMPOUND_INTERSECT;}
+intersect_op(A) ::= INTERSECT SETS_ALL.      {A = LP_COMPOUND_INTERSECT_ALL;}
 
 oneselect(A) ::= SELECT seldistinct(D) selcollist(W) from(X) where_opt(Y)
                  groupby_opt(P) having_opt(Q) qualify_opt(U)

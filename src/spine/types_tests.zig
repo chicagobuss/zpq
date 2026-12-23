@@ -6856,3 +6856,266 @@ test "spine types: predicate pushdown avoids errors in dropped groups, preserves
         try t.expectError(error.DivisionByZero, runJsonl(a, q_fall, 1));
     }
 }
+
+test "spine types: UNION, INTERSECT, EXCEPT semantics, DuckDB precedence, parenthesized arms, NULLs, and refusals" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "g", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 38, .scale = 2 } }, .nullable = true },
+        .{ .name = "dt", .meaning = .date, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+    };
+    const ids = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const gs = [_]i64{ 1, 2, 2, 0, 3, 2, 0, 4 };
+    const ss = [_]C.Text{ "a", "b", "b", "", "c", "b", "", "d" };
+    const ds = [_]i128{ 100, 200, 200, 0, 300, 200, 0, 400 };
+    const dts = [_]i64{ 10, 20, 20, 0, 30, 20, 0, 40 };
+    const bs = [_]bool{ true, false, false, false, true, false, false, true };
+    const valid_n = [_]u64{0b10110111}; // rows 3 and 6 are NULL
+    try writeParquetFile(a, tmp.dir, "setops.parquet", &fields, .{
+        .len = 8,
+        .columns = &.{
+            .{ .data = .{ .int = &ids } },
+            .{ .valid = &valid_n, .data = .{ .int = &gs } },
+            .{ .valid = &valid_n, .data = .{ .bytes = &ss } },
+            .{ .valid = &valid_n, .data = .{ .wide = &ds } },
+            .{ .valid = &valid_n, .data = .{ .int = &dts } },
+            .{ .valid = &valid_n, .data = .{ .boolean = &bs } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "setops.parquet", a);
+    defer a.free(path);
+
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        // UNION / UNION DISTINCT deduplicates duplicates and NULLs (NULL = NULL).
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 UNION SELECT g FROM '{s}' WHERE id >= 2 AND id < 7 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":null}\n{\"g\":1}\n{\"g\":2}\n{\"g\":3}\n",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 UNION DISTINCT SELECT g FROM '{s}' WHERE id >= 2 AND id < 7 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":null}\n{\"g\":1}\n{\"g\":2}\n{\"g\":3}\n",
+        },
+        // INTERSECT / INTERSECT DISTINCT keeps only rows on both sides (including NULL present on both).
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 INTERSECT SELECT g FROM '{s}' WHERE id >= 4 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":null}\n{\"g\":2}\n",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 INTERSECT DISTINCT SELECT g FROM '{s}' WHERE id >= 4 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":null}\n{\"g\":2}\n",
+        },
+        // EXCEPT / EXCEPT DISTINCT keeps rows only on the left (NULL on both sides is removed).
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 EXCEPT SELECT g FROM '{s}' WHERE id >= 4 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":1}\n",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 EXCEPT DISTINCT SELECT g FROM '{s}' WHERE id >= 4 ORDER BY g NULLS FIRST",
+            .want = "{\"g\":1}\n",
+        },
+        // Empty sides and both-empty.
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 0 UNION SELECT g FROM '{s}' WHERE id < 0",
+            .want = "",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 4 INTERSECT SELECT g FROM '{s}' WHERE id < 0",
+            .want = "",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 2 EXCEPT SELECT g FROM '{s}' WHERE id < 0 ORDER BY g",
+            .want = "{\"g\":1}\n{\"g\":2}\n",
+        },
+        // Wide DECIMAL(38,2), DATE, TEXT, BOOLEAN across INTERSECT / EXCEPT.
+        .{
+            .sql = "SELECT s, d, dt, b FROM '{s}' WHERE id < 4 INTERSECT SELECT s, d, dt, b FROM '{s}' WHERE id >= 4 ORDER BY s NULLS FIRST",
+            .want = "{\"s\":null,\"d\":null,\"dt\":null,\"b\":null}\n{\"s\":\"b\",\"d\":2.00,\"dt\":20,\"b\":false}\n",
+        },
+        // DuckDB precedence: INTERSECT binds tighter than UNION:
+        // {1,2} UNION ({2,3} INTERSECT {3,4}) = {1,2} UNION {3} = {1,2,3}, NOT ({1,2,3} INTERSECT {3,4}) = {3}.
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 2 UNION SELECT g FROM '{s}' WHERE id IN (4, 5) INTERSECT SELECT g FROM '{s}' WHERE id IN (4, 7) ORDER BY g",
+            .want = "{\"g\":1}\n{\"g\":2}\n{\"g\":3}\n",
+        },
+        // Parentheses override precedence: ({1,2} UNION {3,2}) INTERSECT {3,4} = {3}.
+        .{
+            .sql = "(SELECT g FROM '{s}' WHERE id < 2 UNION SELECT g FROM '{s}' WHERE id IN (4, 5)) INTERSECT SELECT g FROM '{s}' WHERE id IN (4, 7) ORDER BY g",
+            .want = "{\"g\":3}\n",
+        },
+        // Left-associative EXCEPT: ({1,2,3,4} EXCEPT {1}) EXCEPT {2} = {3,4}.
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE g IS NOT NULL EXCEPT SELECT g FROM '{s}' WHERE g = 1 EXCEPT SELECT g FROM '{s}' WHERE g = 2 ORDER BY g",
+            .want = "{\"g\":3}\n{\"g\":4}\n",
+        },
+        // Parenthesized arms with their own ORDER BY / LIMIT + outer ORDER BY / OFFSET / LIMIT.
+        .{
+            .sql = "(SELECT g AS first_name FROM '{s}' WHERE g IS NOT NULL ORDER BY id LIMIT 2) UNION ALL (SELECT g FROM '{s}' WHERE g IS NOT NULL ORDER BY id DESC LIMIT 2) ORDER BY first_name DESC OFFSET 1 LIMIT 2",
+            .want = "{\"first_name\":2}\n{\"first_name\":2}\n",
+        },
+        // WITH CTE across compound set operation.
+        .{
+            .sql = "WITH base AS (SELECT id, g FROM '{s}' WHERE g IS NOT NULL) SELECT g FROM base WHERE id < 2 UNION SELECT g FROM base WHERE id = 7 ORDER BY g",
+            .want = "{\"g\":1}\n{\"g\":2}\n{\"g\":4}\n",
+        },
+        // Bare NULL across UNION followed by UNION ALL adopting TEXT type.
+        .{
+            .sql = "SELECT id, NULL AS x FROM '{s}' WHERE id < 2 UNION SELECT id, NULL AS x FROM '{s}' WHERE id < 2 UNION ALL SELECT id, s AS x FROM '{s}' WHERE id < 2 ORDER BY id, x NULLS LAST",
+            .want = "{\"id\":0,\"x\":\"a\"}\n{\"id\":0,\"x\":null}\n{\"id\":1,\"x\":\"b\"}\n{\"id\":1,\"x\":null}\n",
+        },
+        // Explicit SELECT * FROM (compound LIMIT) is a derived subquery, not a parenthesized arm, so it must NOT refuse SetOperationNesting.
+        .{
+            .sql = "SELECT * FROM (SELECT g FROM '{s}' WHERE id < 2 UNION SELECT g FROM '{s}' WHERE id = 7 ORDER BY g LIMIT 1) UNION SELECT g FROM '{s}' WHERE id = 4 ORDER BY g",
+            .want = "{\"g\":1}\n{\"g\":3}\n",
+        },
+        // Parenthesized arm with LIMIT after UNION/INTERSECT/EXCEPT DISTINCT.
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id = 0 UNION DISTINCT (SELECT g FROM '{s}' WHERE g IS NOT NULL ORDER BY id DESC LIMIT 1) ORDER BY g",
+            .want = "{\"g\":1}\n{\"g\":4}\n",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE g IS NOT NULL INTERSECT DISTINCT (SELECT g FROM '{s}' WHERE g IS NOT NULL ORDER BY id LIMIT 1) ORDER BY g",
+            .want = "{\"g\":1}\n",
+        },
+        .{
+            .sql = "SELECT g FROM '{s}' WHERE id < 2 EXCEPT DISTINCT (SELECT g FROM '{s}' WHERE g IS NOT NULL ORDER BY id LIMIT 1) ORDER BY g",
+            .want = "{\"g\":2}\n",
+        },
+        // Expression identity in bind.factored: (A UNION B) INTERSECT C (empty -> NULL) and A UNION B INTERSECT C (1)
+        // must print distinctly so branch deduplication does not collapse S1 and S2 in either order.
+        .{
+            .sql = "SELECT id FROM '{s}' WHERE (id = 1 AND (SELECT g FROM '{s}' WHERE id = 0 UNION SELECT g FROM '{s}' WHERE id = 1 INTERSECT SELECT g FROM '{s}' WHERE id = 4) = 1 AND ((SELECT g FROM '{s}' WHERE id = 0 UNION SELECT g FROM '{s}' WHERE id = 1) INTERSECT SELECT g FROM '{s}' WHERE id = 4) = 1) OR (id = 1 AND id = 4)",
+            .want = "",
+        },
+        .{
+            .sql = "SELECT id FROM '{s}' WHERE (id = 1 AND ((SELECT g FROM '{s}' WHERE id = 0 UNION SELECT g FROM '{s}' WHERE id = 1) INTERSECT SELECT g FROM '{s}' WHERE id = 4) = 1 AND (SELECT g FROM '{s}' WHERE id = 0 UNION SELECT g FROM '{s}' WHERE id = 1 INTERSECT SELECT g FROM '{s}' WHERE id = 4) = 1) OR (id = 1 AND id = 4)",
+            .want = "",
+        },
+    };
+
+    for (cases) |tc| {
+        const sql = try std.mem.replaceOwned(u8, a, tc.sql, "{s}", path);
+        defer a.free(sql);
+        for ([_]usize{ 1, 3 }) |workers| {
+            const got = try runJsonl(a, sql, workers);
+            defer a.free(got);
+            try t.expectEqualStrings(tc.want, got);
+        }
+    }
+
+    // Documented refusals (SetOperationAll, SetOperationByName, SetOperationOrder, SetOperationNesting).
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT g FROM '{s}' INTERSECT ALL SELECT g FROM '{s}'", .err = error.SetOperationAll },
+        .{ .sql = "SELECT g FROM '{s}' EXCEPT ALL SELECT g FROM '{s}'", .err = error.SetOperationAll },
+        .{ .sql = "SELECT g FROM '{s}' UNION BY NAME SELECT g FROM '{s}'", .err = error.SetOperationByName },
+        .{ .sql = "SELECT g FROM '{s}' UNION ALL BY NAME SELECT g FROM '{s}'", .err = error.SetOperationByName },
+        .{ .sql = "SELECT g FROM '{s}' ORDER BY g UNION ALL SELECT g FROM '{s}'", .err = error.SetOperationOrder },
+        .{ .sql = "(SELECT g FROM '{s}' UNION SELECT g FROM '{s}' LIMIT 1) UNION ALL SELECT g FROM '{s}'", .err = error.SetOperationNesting },
+        .{ .sql = "(SELECT g FROM '{s}' UNION SELECT g FROM '{s}') LIMIT 1 UNION ALL SELECT g FROM '{s}'", .err = error.SetOperationNesting },
+    }) |rc| {
+        const sql = try std.mem.replaceOwned(u8, a, rc.sql, "{s}", path);
+        defer a.free(sql);
+        try t.expectError(rc.err, runJsonl(a, sql, 1));
+    }
+
+    // Round-trip lp_to_sql for compound precedence: UNION/EXCEPT left child of INTERSECT (including ALL)
+    // must print parenthesized and re-parse to the exact same compound tree.
+    {
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const rt_cases = [_]struct { sql: [:0]const u8, root_op: c_uint, left_op: ?c_uint }{
+            .{ .sql = "(SELECT 1 FROM t UNION SELECT 2 FROM t) INTERSECT SELECT 3 FROM t", .root_op = lp.LP_COMPOUND_INTERSECT, .left_op = lp.LP_COMPOUND_UNION },
+            .{ .sql = "(SELECT 1 FROM t UNION ALL SELECT 2 FROM t) INTERSECT SELECT 3 FROM t", .root_op = lp.LP_COMPOUND_INTERSECT, .left_op = lp.LP_COMPOUND_UNION_ALL },
+            .{ .sql = "(SELECT 1 FROM t EXCEPT SELECT 2 FROM t) INTERSECT SELECT 3 FROM t", .root_op = lp.LP_COMPOUND_INTERSECT, .left_op = lp.LP_COMPOUND_EXCEPT },
+            .{ .sql = "(SELECT 1 FROM t EXCEPT ALL SELECT 2 FROM t) INTERSECT ALL SELECT 3 FROM t", .root_op = lp.LP_COMPOUND_INTERSECT_ALL, .left_op = lp.LP_COMPOUND_EXCEPT_ALL },
+            .{ .sql = "SELECT 1 FROM t UNION SELECT 2 FROM t INTERSECT SELECT 3 FROM t", .root_op = lp.LP_COMPOUND_UNION, .left_op = null },
+        };
+        var printed_paren: []const u8 = "";
+        var printed_bare: []const u8 = "";
+        for (rt_cases, 0..) |rtc, idx| {
+            var err_msg: [*c]const u8 = null;
+            var err_code: c_int = 0;
+            const l1 = lp.lp_parse_all_forms(rtc.sql.ptr, parse, lp.LP_ALL_FORMS, &err_msg, &err_code) orelse return error.ParseFailed;
+            try t.expectEqual(@as(c_int, 1), l1.*.count);
+            const n1: *lp.LpNode = l1.*.items[0] orelse return error.ParseFailed;
+            try t.expectEqual(@as(c_uint, lp.LP_COMPOUND_SELECT), n1.kind);
+            try t.expectEqual(rtc.root_op, n1.u.compound.op);
+            const s1_c = lp.lp_ast_to_sql(n1, parse) orelse return error.OutOfMemory;
+            const s1 = std.mem.span(s1_c);
+            if (idx == 0) printed_paren = s1;
+            if (idx == 4) printed_bare = s1;
+            const l2 = lp.lp_parse_all_forms(s1_c, parse, lp.LP_ALL_FORMS, &err_msg, &err_code) orelse return error.ParseFailed;
+            try t.expectEqual(@as(c_int, 1), l2.*.count);
+            const n2: *lp.LpNode = l2.*.items[0] orelse return error.ParseFailed;
+            try t.expectEqual(@as(c_uint, lp.LP_COMPOUND_SELECT), n2.kind);
+            try t.expectEqual(rtc.root_op, n2.u.compound.op);
+            if (rtc.left_op) |lo| {
+                const nl: *lp.LpNode = n2.u.compound.left orelse return error.ParseFailed;
+                try t.expectEqual(@as(c_uint, lp.LP_COMPOUND_SELECT), nl.kind);
+                try t.expectEqual(lo, nl.u.compound.op);
+            } else {
+                const nl: *lp.LpNode = n2.u.compound.left orelse return error.ParseFailed;
+                try t.expectEqual(@as(c_uint, lp.LP_STMT_SELECT), nl.kind);
+            }
+        }
+        try t.expect(!std.mem.eql(u8, printed_paren, printed_bare));
+    }
+}
+
+test "spine types: deep UNION, INTERSECT, EXCEPT, and UNION ALL chains bind and plan on a 1 MiB stack" {
+    const t = std.testing;
+    const a = t.allocator;
+    const choose_mod = @import("choose.zig");
+
+    const Opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "g", .meaning = C.Meaning.int64, .nullable = false },
+            } };
+        }
+    };
+
+    const Worker = struct {
+        err: ?anyerror = null,
+        sql: []const u8,
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+        fn runInner(self: *@This()) !void {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+            defer lp.arena_destroy(parse);
+            var p: Programs = .{ .arena = aa, .parse = parse };
+            const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, self.sql, .{});
+            const plan = try choose_mod.choose(aa, &bound, &p, .{ .workers = 1 });
+            try t.expect(plan.attempts.len > 0);
+        }
+    };
+
+    inline for ([_][]const u8{ "UNION ALL", "UNION", "INTERSECT", "EXCEPT" }) |op| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "WITH t AS (SELECT g FROM 's.parquet') SELECT g FROM t");
+        for (0..1200) |_| {
+            try buf.appendSlice(a, " ");
+            try buf.appendSlice(a, op);
+            try buf.appendSlice(a, " SELECT g FROM t");
+        }
+        try buf.appendSlice(a, " LIMIT 1");
+
+        var w: Worker = .{ .sql = buf.items };
+        const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{&w});
+        th.join();
+        if (w.err) |e| return e;
+    }
+}

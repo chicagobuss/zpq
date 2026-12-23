@@ -307,7 +307,11 @@ LpNode *lp_make_arm(LpParseContext *ctx, LpNode *select, LpNodeList *order_by, L
     from = lp_make_from_subquery(ctx, select, NULL);
     if (!star || !from) return NULL;
     lp_list_append(ctx, &items, star);
-    return lp_make_select(ctx, 0, &items, from, NULL, NULL, NULL, order_by, limit);
+    {
+        LpNode *arm = lp_make_select(ctx, 0, &items, from, NULL, NULL, NULL, order_by, limit);
+        if (arm) arm->u.select.is_arm = 1;
+        return arm;
+    }
 }
 
 /* ================================================================== */

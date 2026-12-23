@@ -933,6 +933,8 @@ static int formToken(int t, const char *z, int *n, int last, int beforeLast) {
                     return TK_ARM_LP;
                 case TK_ALL:
                     return beforeLast == TK_UNION ? TK_ARM_LP : TK_LP;
+                case TK_DISTINCT:
+                    return (beforeLast == TK_UNION || beforeLast == TK_EXCEPT || beforeLast == TK_INTERSECT) ? TK_ARM_LP : TK_LP;
                 case TK_LP:
                     return isArmOfSets(rest) ? TK_ARM_LP : TK_LP;
                 default:

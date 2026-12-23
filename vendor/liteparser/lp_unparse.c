@@ -733,8 +733,15 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
     if (!node) return;
 
     if (node->kind == LP_COMPOUND_SELECT) {
-        sql_select_body(node->u.compound.left, out);
-        switch (node->u.compound.op) {
+        LpCompoundOp op = node->u.compound.op;
+        int is_intersect = (op == LP_COMPOUND_INTERSECT || op == LP_COMPOUND_INTERSECT_ALL);
+        LpNode *left = node->u.compound.left;
+        int left_parens = is_intersect && left && left->kind == LP_COMPOUND_SELECT &&
+            left->u.compound.op != LP_COMPOUND_INTERSECT && left->u.compound.op != LP_COMPOUND_INTERSECT_ALL;
+        if (left_parens) lp_buf_putc(out, '(');
+        sql_select_body(left, out);
+        if (left_parens) lp_buf_putc(out, ')');
+        switch (op) {
             case LP_COMPOUND_UNION:     lp_buf_puts(out, " UNION "); break;
             case LP_COMPOUND_UNION_ALL: lp_buf_puts(out, " UNION ALL "); break;
             case LP_COMPOUND_INTERSECT: lp_buf_puts(out, " INTERSECT "); break;
@@ -747,7 +754,10 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
         /* Several SELECTs on the right were in parentheses there, unless they are the rows of a VALUES. */
         LpNode *first = node->u.compound.right;
         while (first && first->kind == LP_COMPOUND_SELECT) first = first->u.compound.left;
-        int parens = first && first != node->u.compound.right && first->kind == LP_STMT_SELECT && first->u.select.from;
+        int is_values = first && first->kind == LP_STMT_SELECT &&
+            first->u.select.result_columns.count > 0 &&
+            first->u.select.result_columns.items[0]->kind == LP_VALUES_ROW;
+        int parens = first && first != node->u.compound.right && first->kind == LP_STMT_SELECT && !is_values;
         if (parens) lp_buf_putc(out, '(');
         sql_select_body(node->u.compound.right, out);
         if (parens) lp_buf_putc(out, ')');

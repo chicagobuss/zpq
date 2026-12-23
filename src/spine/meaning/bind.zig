@@ -57,8 +57,12 @@ pub const Error = error{
     ModuloNotSupported,
     SchemaMismatch,
     SelectAliasRequired,
+    SetOperationAll,
+    SetOperationByName,
     SetOperationColumns,
+    SetOperationNesting,
     SetOperationNullability,
+    SetOperationOrder,
     SetOperationTypes,
     SqlParseError,
     StarOnlyValidInCount,
@@ -606,7 +610,7 @@ const Binder = struct {
     fn query(b: *Binder, node: *Node) anyerror!Table {
         return switch (node.kind) {
             lp.LP_STMT_SELECT => b.select(node),
-            lp.LP_COMPOUND_SELECT => if (try b.whole(node)) |all| b.select(all) else b.unionAll(node),
+            lp.LP_COMPOUND_SELECT => if (try b.whole(node)) |all| b.select(all) else b.setOp(node),
             else => b.unsupported("A statement other than SELECT"),
         };
     }
@@ -637,34 +641,82 @@ const Binder = struct {
         return all;
     }
 
-    fn unionAll(b: *Binder, node: *Node) !Table {
-        var stack: Nodes = .empty;
-        var leaves: Nodes = .empty;
-        try stack.append(b.arena, node);
-        while (stack.pop()) |cur| {
-            if (cur.kind == lp.LP_COMPOUND_SELECT) {
-                const both = cur.u.compound;
-                if (both.op != lp.LP_COMPOUND_UNION_ALL) return b.unsupported("A set operation other than UNION ALL");
-                try stack.append(b.arena, both.right);
-                try stack.append(b.arena, both.left);
-            } else {
-                if (cur.kind == lp.LP_STMT_SELECT and (cur.u.select.order_by.count != 0 or cur.u.select.limit != null))
-                    return b.unsupported("ORDER BY or LIMIT before UNION ALL");
-                try leaves.append(b.arena, cur);
-            }
-        }
+    fn isNestedCompoundArmWithTail(node: *const Node) bool {
+        if (node.kind != lp.LP_STMT_SELECT) return false;
+        const s = node.u.select;
+        if (s.is_arm == 0) return false;
+        if (s.distinct != 0 or s.where != null or s.having != null or s.group_by.count != 0 or s.group_by_all != 0) return false;
+        if (s.result_columns.count != 1) return false;
+        const rc: *Node = list(s.result_columns)[0];
+        if (rc.kind != lp.LP_EXPR_STAR or rc.u.star.table != null or rc.u.star.exclude.count != 0 or rc.u.star.changes.count != 0) return false;
+        const from_node: *Node = s.from orelse return false;
+        if (from_node.kind != lp.LP_FROM_SUBQUERY or from_node.u.from_subquery.alias != null) return false;
+        const inner: *Node = from_node.u.from_subquery.select orelse return false;
+        if (inner.kind != lp.LP_COMPOUND_SELECT) return false;
+        if (s.order_by.count != 0 or s.limit != null) return true;
+        var last: *Node = inner;
+        while (last.kind == lp.LP_COMPOUND_SELECT) last = last.u.compound.right;
+        return last.kind == lp.LP_STMT_SELECT and (last.u.select.order_by.count != 0 or last.u.select.limit != null);
+    }
+
+    fn setOp(b: *Binder, node: *Node) anyerror!Table {
+        const Frame = struct { node: *Node, expanded: bool };
+        var frames: std.ArrayList(Frame) = .empty;
+        var vals: std.ArrayList(Table) = .empty;
+        try frames.append(b.arena, .{ .node = node, .expanded = false });
         const saved_root = b.is_root;
         b.is_root = false;
         defer b.is_root = saved_root;
-        var acc = try b.query(leaves.items[0]);
-        for (leaves.items[1..]) |leaf| {
-            const right = try b.query(leaf);
-            acc = try b.combineUnionAll(acc, right);
+
+        while (frames.pop()) |f| {
+            if (f.node.kind == lp.LP_COMPOUND_SELECT) {
+                const both = f.node.u.compound;
+                switch (both.op) {
+                    lp.LP_COMPOUND_UNION, lp.LP_COMPOUND_UNION_ALL, lp.LP_COMPOUND_INTERSECT, lp.LP_COMPOUND_EXCEPT => {},
+                    lp.LP_COMPOUND_INTERSECT_ALL, lp.LP_COMPOUND_EXCEPT_ALL => {
+                        Diag.refuse(b.programs.diag, "INTERSECT ALL and EXCEPT ALL are not supported yet", .{});
+                        return error.SetOperationAll;
+                    },
+                    lp.LP_COMPOUND_UNION_BY_NAME, lp.LP_COMPOUND_UNION_ALL_BY_NAME => {
+                        Diag.refuse(b.programs.diag, "UNION BY NAME is not supported yet", .{});
+                        return error.SetOperationByName;
+                    },
+                    else => return b.unsupported("This set operation"),
+                }
+                if (!f.expanded) {
+                    try frames.append(b.arena, .{ .node = f.node, .expanded = true });
+                    try frames.append(b.arena, .{ .node = both.right, .expanded = false });
+                    try frames.append(b.arena, .{ .node = both.left, .expanded = false });
+                } else {
+                    const right = vals.pop().?;
+                    const left = vals.pop().?;
+                    try vals.append(b.arena, try b.combineSetOp(left, right, both.op));
+                }
+            } else {
+                if (f.node.kind == lp.LP_STMT_SELECT) {
+                    if (isNestedCompoundArmWithTail(f.node)) {
+                        Diag.refuse(b.programs.diag, "a parenthesized set operation cannot carry ORDER BY, LIMIT or OFFSET", .{});
+                        return error.SetOperationNesting;
+                    }
+                    if (f.node.u.select.order_by.count != 0 or f.node.u.select.limit != null) {
+                        Diag.refuse(b.programs.diag, "ORDER BY, LIMIT or OFFSET before a set operator needs parentheses", .{});
+                        return error.SetOperationOrder;
+                    }
+                }
+                try vals.append(b.arena, try b.query(f.node));
+            }
         }
-        return acc;
+        return vals.items[0];
     }
 
-    fn combineUnionAll(b: *Binder, left_: Table, right_: Table) !Table {
+    const UnifiedSides = struct {
+        l_rel: c.RelationId,
+        r_rel: c.RelationId,
+        schema: []c.Field,
+        columns: []Name,
+    };
+
+    fn unifySetOpSides(b: *Binder, left_: Table, right_: Table) !UnifiedSides {
         for ([_][]const Name{ left_.columns, right_.columns }) |columns| for (columns) |name| try b.use(name, .value);
         // They go by position, so a group may have another name on the right. What is in it has to be the same.
         const alike = left_.columns.len == right_.columns.len and for (left_.columns, right_.columns, 0..) |x, y, i| {
@@ -726,7 +778,67 @@ const Binder = struct {
         }
         const l_rel = if (coerce_l) try b.coerceRelation(left.relation, left.columns, schema) else left.relation;
         const r_rel = if (coerce_r) try b.coerceRelation(right.relation, right.columns, schema) else right.relation;
-        return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = columns };
+        return .{ .l_rel = l_rel, .r_rel = r_rel, .schema = schema, .columns = columns };
+    }
+
+    fn combineSetOp(b: *Binder, left_: Table, right_: Table, op: c_uint) !Table {
+        const u = try b.unifySetOpSides(left_, right_);
+        if (op == lp.LP_COMPOUND_UNION_ALL) {
+            return .{ .relation = try b.add(&.{ u.l_rel, u.r_rel }, u.schema, .union_all), .columns = u.columns };
+        }
+        for (u.schema) |field| if (field.meaning == .interval) return b.unsupported("GROUP BY INTERVAL");
+        const n = u.schema.len;
+        if (op == lp.LP_COMPOUND_UNION) {
+            const unioned = try b.add(&.{ u.l_rel, u.r_rel }, u.schema, .union_all);
+            const key_ids = try b.arena.alloc(c.ProgramId, n);
+            for (0..n) |i| key_ids[i] = try b.programs.column(u.schema, i);
+            const grouped = try b.add(&.{unioned}, u.schema, .{ .group = .{ .keys = key_ids, .calls = &.{} } });
+            return .{ .relation = grouped, .columns = u.columns };
+        }
+        // INTERSECT / EXCEPT: tag left rows 0 and right rows 1, UNION ALL, group on all output columns,
+        // filter on min(tag)=0 AND max(tag)=1 (INTERSECT) or max(tag)=0 (EXCEPT), then drop the tag columns.
+        const is_intersect = (op == lp.LP_COMPOUND_INTERSECT);
+        const tagged_schema = try b.arena.alloc(c.Field, n + 1);
+        @memcpy(tagged_schema[0..n], u.schema);
+        tagged_schema[n] = .{ .name = "__setop_tag", .meaning = c.Meaning.int64, .nullable = false };
+
+        const l_proj = try b.arena.alloc(c.ProgramId, n + 1);
+        const r_proj = try b.arena.alloc(c.ProgramId, n + 1);
+        for (0..n) |i| {
+            const col_p = try b.programs.column(u.schema, i);
+            l_proj[i] = col_p;
+            r_proj[i] = col_p;
+        }
+        l_proj[n] = try b.programs.constant(c.Meaning.int64, 0);
+        r_proj[n] = try b.programs.constant(c.Meaning.int64, 1);
+
+        const l_tagged = try b.add(&.{u.l_rel}, tagged_schema, .{ .rows = .{ .project = l_proj } });
+        const r_tagged = try b.add(&.{u.r_rel}, tagged_schema, .{ .rows = .{ .project = r_proj } });
+        const unioned = try b.add(&.{ l_tagged, r_tagged }, tagged_schema, .union_all);
+
+        const key_ids = try b.arena.alloc(c.ProgramId, n);
+        for (0..n) |i| key_ids[i] = try b.programs.column(tagged_schema, i);
+        const tag_col = try b.programs.column(tagged_schema, n);
+        const calls: []const c.Call = if (is_intersect)
+            try b.arena.dupe(c.Call, &.{ .{ .kind = .min, .arg = tag_col }, .{ .kind = .max, .arg = tag_col } })
+        else
+            try b.arena.dupe(c.Call, &.{.{ .kind = .max, .arg = tag_col }});
+
+        const group_schema = try b.arena.alloc(c.Field, n + calls.len);
+        @memcpy(group_schema[0..n], u.schema);
+        if (is_intersect) {
+            group_schema[n] = .{ .name = "__min_tag", .meaning = c.Meaning.int64, .nullable = true };
+            group_schema[n + 1] = .{ .name = "__max_tag", .meaning = c.Meaning.int64, .nullable = true };
+        } else {
+            group_schema[n] = .{ .name = "__max_tag", .meaning = c.Meaning.int64, .nullable = true };
+        }
+        const grouped = try b.add(&.{unioned}, group_schema, .{ .group = .{ .keys = key_ids, .calls = calls } });
+        const flt = try b.programs.setOpTagFilter(n, is_intersect);
+        const filtered = try b.add(&.{grouped}, group_schema, .{ .rows = .{ .filter = flt } });
+        const out_proj = try b.arena.alloc(c.ProgramId, n);
+        for (0..n) |i| out_proj[i] = try b.programs.column(group_schema, i);
+        const out_rel = try b.add(&.{filtered}, u.schema, .{ .rows = .{ .project = out_proj } });
+        return .{ .relation = out_rel, .columns = u.columns };
     }
 
     /// No one type holds column `at`, counted from 1, of both sides. A NULL that the query writes is `null_only`.
@@ -777,8 +889,8 @@ const Binder = struct {
     fn select(b: *Binder, node: *Node) !Table {
         if (node.u.select.window_defs.count > 0) return b.refusedWindow("a WINDOW clause is not supported", .{});
         const s = try b.parts(node.u.select, &.{
-            "with",     "distinct", "result_columns", "from", "where", "group_by", "group_by_all", "having", "qualify",
-            "order_by", "limit",    "distinct_on",
+            "with",     "distinct", "result_columns", "from",   "where", "group_by", "group_by_all", "having", "qualify",
+            "order_by", "limit",    "distinct_on",    "is_arm",
         });
         if (s.distinct_on.count > 0) {
             Diag.refuse(b.programs.diag, "DISTINCT ON is not supported yet", .{});
@@ -1068,7 +1180,7 @@ const Binder = struct {
                 if (is_right) return b.rightJoin(left, right, on.items);
                 return b.join(kind, left, right, on.items, &.{});
             },
-            lp.LP_COMPOUND_SELECT => return b.rename(try b.unionAll(node), ""),
+            lp.LP_COMPOUND_SELECT => return b.rename(try b.setOp(node), ""),
             else => return b.unsupported("What stands in FROM"),
         }
     }

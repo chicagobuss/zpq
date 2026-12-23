@@ -324,6 +324,7 @@ struct LpNode {
             LpNodeList    window_defs;
             LpNode       *with;
             LpNodeList    distinct_on; /* DISTINCT ON (...), only with LP_ALL_FORMS */
+            int           is_arm;      /* 1 when synthesized by lp_make_arm for a parenthesized set-op arm */
         } select;
 
         struct {

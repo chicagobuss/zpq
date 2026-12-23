@@ -595,6 +595,38 @@ pub const Programs = struct {
         return p.conditionWithScalars(fields, node, reads, &.{});
     }
 
+    /// Filter on synthetic set-operation tag aggregate slot(s):
+    /// - `intersect = false` (`EXCEPT`): `slot == 0`
+    /// - `intersect = true` (`INTERSECT`): `slot == 0 AND (slot + 1) == 1`
+    pub fn setOpTagFilter(p: *Programs, slot: usize, intersect: bool) !c.ProgramId {
+        if (!intersect) {
+            const reads = try p.arena.dupe(usize, &.{slot});
+            const meanings = try p.arena.dupe(c.Meaning, &.{c.Meaning.int64});
+            const wants = try p.arena.dupe(Wants, &.{.value});
+            return p.add(.{
+                .does = .{ .condition = .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = 0 } } },
+                .field = .{ .name = "__except", .meaning = .boolean },
+                .reads = reads,
+                .read_meanings = meanings,
+                .wants = wants,
+            });
+        }
+        const reads = try p.arena.dupe(usize, &.{ slot, slot + 1 });
+        const meanings = try p.arena.dupe(c.Meaning, &.{ c.Meaning.int64, c.Meaning.int64 });
+        const wants = try p.arena.dupe(Wants, &.{ .value, .value });
+        const children = try p.arena.dupe(filter_ast.Filter, &.{
+            .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = 0 } },
+            .{ .int64 = .{ .col_idx = 1, .op = .Eq, .value = 1 } },
+        });
+        return p.add(.{
+            .does = .{ .condition = .{ .and_filter = .{ .children = children } } },
+            .field = .{ .name = "__intersect", .meaning = .boolean },
+            .reads = reads,
+            .read_meanings = meanings,
+            .wants = wants,
+        });
+    }
+
     pub fn conditionWithScalars(
         p: *Programs,
         fields: c.Schema,

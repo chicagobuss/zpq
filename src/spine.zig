@@ -16,10 +16,10 @@ pub const work = struct {
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join = @import("spine/work/join.zig");
     pub const sort = @import("spine/work/sort.zig");
-    pub const sort_shapes_tests = @import("spine/work/sort_shapes_tests.zig");
     pub const limit = @import("spine/work/limit.zig");
     pub const limit_shapes_tests = @import("spine/work/limit_shapes_tests.zig");
     pub const window = @import("spine/work/window.zig");
+    pub const order_shapes_tests = @import("spine/work/order_shapes_tests.zig");
 };
 
 test {

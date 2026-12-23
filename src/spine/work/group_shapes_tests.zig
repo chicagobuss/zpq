@@ -249,6 +249,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .kept_copied,
             .kept_picked,
             .kept_checked,
+            .hash_each_value,
+            .hash_through_codes,
             => false,
         };
         // The rows of a share follow one another in small tiles only, and not every `keep` comes with those.

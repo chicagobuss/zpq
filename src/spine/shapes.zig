@@ -404,6 +404,8 @@ pub const Path = enum {
     kept_copied,
     kept_picked,
     kept_checked,
+    hash_each_value,
+    hash_through_codes,
 };
 
 /// Those that ran since a test last cleared this.

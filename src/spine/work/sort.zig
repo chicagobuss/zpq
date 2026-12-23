@@ -1483,3 +1483,31 @@ test "sort: visits that never settle the matter take no memory once they are in"
     try std.testing.expectEqualSlices(i64, &.{100}, found.columns[1].data.int);
     try std.testing.expect(tracked.peak < 32 * 1024);
 }
+
+test "sort: only a row that is kept can be too far on to have a position" {
+    const schema = [_]C.Field{.{ .name = "k", .meaning = .{ .int = .{} } }};
+    const keys = [_]C.SortKey{.{ .expr = .of(0), .direction = .asc, .nulls = .last }};
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .keys = &keys, .limit = 1 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 1 << 20 }, 1, col_eval);
+    defer st.deinit(st.ctx);
+    const w = st.worker(st.ctx, 0);
+
+    const ks = [_]i64{ 5, 1, 2 };
+    const cols = [_]C.Column{.{ .data = .{ .int = &ks } }};
+    // Lane 2 would overflow u64, but only lane 0 is kept -> must succeed.
+    const keep0 = [_]u64{0b001};
+    _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 3, .first = std.math.maxInt(u64) - 1, .keep = &keep0 });
+    // Lane 2 is kept and overflows -> must return error.Overflow.
+    const keep2 = [_]u64{0b100};
+    try std.testing.expectError(error.Overflow, w.tile(w.ctx, .{
+        .columns = &cols,
+        .len = 3,
+        .first = std.math.maxInt(u64) - 1,
+        .keep = &keep2,
+    }));
+}

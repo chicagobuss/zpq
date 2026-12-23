@@ -5,6 +5,7 @@ const C = @import("contract.zig");
 const Query = @import("query.zig").Query;
 const lp = @import("liteparser_c");
 const bind = @import("meaning/bind.zig");
+const shapes = @import("shapes.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const drive = @import("drive.zig");
 const read = @import("read.zig");
@@ -4964,5 +4965,231 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
             .{ .len = 4, .keep = &keep_row0, .columns = tc_t },
             .{ .allocator = failing.allocator(), .bytes = 1024 },
         ));
+    }
+}
+
+test "spine types: scalar subquery filter specialization hits SIMD and dictionary fast loops across all lanes and edge cases" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const Run = struct {
+        fn mem(alloc: std.mem.Allocator, sql: []const u8, workers: usize, scan_all: bool) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+    };
+
+    // 1. Real-file fast-loop reach checks (with reader cuts off and on).
+    for ([_]bool{ false, true }) |scan_all| {
+        const q_vec = "SELECT count(*) AS n FROM 'ci/fixtures/parquet/census_topk.parquet' WHERE t > (SELECT min(t) FROM 'ci/fixtures/parquet/census_topk.parquet')";
+        const got_vec = try Run.mem(a, q_vec, 1, scan_all);
+        defer a.free(got_vec);
+        try t.expectEqualStrings("{\"n\":7999}\n", got_vec);
+        try t.expect(shapes.rowsBy(.eval_tile_vec) >= 8000);
+
+        const q_dict_eq = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') GROUP BY k";
+        const got_eq = try Run.mem(a, q_dict_eq, 1, scan_all);
+        defer a.free(got_eq);
+        try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n", got_eq);
+        const subtree_eq = shapes.rowsBy(.eval_tile_dict_subtree);
+        const single_eq = shapes.rowsBy(.eval_tile_dict_single_code);
+        if (scan_all) {
+            try t.expect(subtree_eq >= 12_000);
+            try t.expect(single_eq >= 10_000 and single_eq < 12_000);
+        } else {
+            try t.expect(subtree_eq >= 10_000 and subtree_eq < 12_000);
+            try t.expect(single_eq >= 10_000);
+        }
+
+        const q_dict_in = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k IN ((SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet'), (SELECT max(k) FROM 'ci/fixtures/parquet/group_order.parquet')) GROUP BY k ORDER BY k";
+        const got_in = try Run.mem(a, q_dict_in, 1, scan_all);
+        defer a.free(got_in);
+        try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n{\"k\":\"zeta\",\"n\":3233}\n", got_in);
+        try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
+    }
+
+    // 2. All lanes and edge cases via synthetic fixtures (including NULLs, reversed operands, BETWEEN, mixed AND, and standalone IS [NOT] NULL).
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const schema_all: C.Schema = &.{
+        .{ .name = "id", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "i64", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "u64", .meaning = C.Meaning.uint64, .nullable = true },
+        .{ .name = "dec", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .nullable = true },
+        .{ .name = "f32", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "f64", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    };
+    const big_u64: i128 = @as(i128, std.math.maxInt(i64)) + 10;
+    const valid_last_null = [_]u64{0b01111};
+    try writeParquetFile(a, tmp.dir, "all.parquet", schema_all, .{
+        .len = 5,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2, 3, 4, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .boolean = &.{ false, true, false, true, false } }, .valid = &valid_last_null },
+            .{ .data = .{ .int = &.{ -10, 0, 10, 20, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .wide = &.{ 0, 5, 100, big_u64, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .int = &.{ 100, 250, 500, 750, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .double = &.{ -inf, -0.0, 0.0, nan, 0.0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .double = &.{ -inf, -0.0, 0.0, inf, nan } } },
+            .{ .data = .{ .int = &.{ 19000, 19001, 19002, 19003, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .int = &.{ 1000, 2000, 3000, 4000, 0 } }, .valid = &valid_last_null },
+            .{ .data = .{ .bytes = &.{ "aa", "bb", "cc", "dd", "" } }, .valid = &valid_last_null },
+        },
+    });
+    try writeParquetFile(a, tmp.dir, "empty.parquet", &.{.{ .name = "x", .meaning = C.Meaning.int64, .nullable = true }}, .{
+        .len = 0,
+        .columns = &.{.{ .data = .{ .int = &.{} } }},
+    });
+    try writeParquetFile(a, tmp.dir, "one_u64.parquet", &.{.{ .name = "u", .meaning = C.Meaning.uint64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .wide = &.{big_u64} } }},
+    });
+    try writeParquetFile(a, tmp.dir, "three_pos.parquet", &.{.{ .name = "x", .meaning = C.Meaning.int64 }}, .{
+        .len = 3,
+        .columns = &.{.{ .data = .{ .int = &.{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64) } } }},
+    });
+    try writeParquetFile(a, tmp.dir, "two_neg.parquet", &.{.{ .name = "x", .meaning = C.Meaning.int64 }}, .{
+        .len = 2,
+        .columns = &.{.{ .data = .{ .int = &.{ std.math.minInt(i64), std.math.minInt(i64) } } }},
+    });
+    try writeParquetFile(a, tmp.dir, "one_f64_zero.parquet", &.{.{ .name = "f", .meaning = C.Meaning.float64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .double = &.{-0.0} } }},
+    });
+    try writeParquetFile(a, tmp.dir, "one_f64_nan.parquet", &.{.{ .name = "f", .meaning = C.Meaning.float64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .double = &.{nan} } }},
+    });
+
+    const all_p = try tmp.dir.realPathFileAlloc(futex_io, "all.parquet", a);
+    defer a.free(all_p);
+    const empty_p = try tmp.dir.realPathFileAlloc(futex_io, "empty.parquet", a);
+    defer a.free(empty_p);
+    const one_u64_p = try tmp.dir.realPathFileAlloc(futex_io, "one_u64.parquet", a);
+    defer a.free(one_u64_p);
+    const three_pos_p = try tmp.dir.realPathFileAlloc(futex_io, "three_pos.parquet", a);
+    defer a.free(three_pos_p);
+    const two_neg_p = try tmp.dir.realPathFileAlloc(futex_io, "two_neg.parquet", a);
+    defer a.free(two_neg_p);
+    const one_zero_p = try tmp.dir.realPathFileAlloc(futex_io, "one_f64_zero.parquet", a);
+    defer a.free(one_zero_p);
+    const one_nan_p = try tmp.dir.realPathFileAlloc(futex_io, "one_f64_nan.parquet", a);
+    defer a.free(one_nan_p);
+
+    const Check = struct { sql: []const u8, want: []const u8 };
+    const cases = [_]Check{
+        // boolean, int32, int64 (forward & reversed), decimal(10,2) vs sum(dec) decimal(38,2), date, timestamp, text
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE b = (SELECT bool_and(b) FROM '{s}')", .{ all_p, all_p }), .want = "{\"n\":2}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(id) FROM '{s}') > id", .{ all_p, all_p }), .want = "{\"n\":3}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 >= (SELECT min(i64) FROM '{s}') AND i64 < (SELECT max(i64) FROM '{s}')", .{ all_p, all_p, all_p }), .want = "{\"n\":3}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 BETWEEN (SELECT min(i64) FROM '{s}') AND (SELECT max(i64) FROM '{s}')", .{ all_p, all_p, all_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE dec < (SELECT sum(dec) FROM '{s}')", .{ all_p, all_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d >= (SELECT max(d) FROM '{s}')", .{ all_p, all_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE ts <= (SELECT min(ts) FROM '{s}')", .{ all_p, all_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE s != (SELECT max(s) FROM '{s}')", .{ all_p, all_p }), .want = "{\"n\":3}\n" },
+        // uint64 / int128 out of i64 range against INT64 and UINT64 (NULL row must stay excluded)
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 < (SELECT u FROM '{s}')", .{ all_p, one_u64_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 = (SELECT sum(x) FROM '{s}')", .{ all_p, three_pos_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 != (SELECT sum(x) FROM '{s}')", .{ all_p, three_pos_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 < (SELECT sum(x) FROM '{s}')", .{ all_p, three_pos_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 > (SELECT sum(x) FROM '{s}')", .{ all_p, two_neg_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE u64 = (SELECT u FROM '{s}')", .{ all_p, one_u64_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE u64 < (SELECT sum(x) FROM '{s}')", .{ all_p, three_pos_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE u64 > (SELECT sum(x) FROM '{s}')", .{ all_p, two_neg_p }), .want = "{\"n\":4}\n" },
+        // float32 / float64 total order: -0.0 == +0.0, NaN == NaN and NaN > +inf
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f32 = (SELECT f FROM '{s}')", .{ all_p, one_zero_p }), .want = "{\"n\":2}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 = (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 < (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":4}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 > (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 >= (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 <= (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":5}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE f64 != (SELECT f FROM '{s}')", .{ all_p, one_nan_p }), .want = "{\"n\":4}\n" },
+        // NULL scalar (=, !=, NOT (=), OR) and standalone IS [NOT] NULL
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 = (SELECT x FROM '{s}')", .{ all_p, empty_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 != (SELECT x FROM '{s}')", .{ all_p, empty_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE NOT (i64 = (SELECT x FROM '{s}'))", .{ all_p, empty_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 = 10 OR i64 = (SELECT x FROM '{s}')", .{ all_p, empty_p }), .want = "{\"n\":1}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE (SELECT x FROM '{s}') IS NULL", .{ all_p, empty_p }), .want = "{\"n\":5}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE (SELECT x FROM '{s}') IS NOT NULL", .{ all_p, empty_p }), .want = "{\"n\":0}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE (SELECT u FROM '{s}') IS NOT NULL", .{ all_p, one_u64_p }), .want = "{\"n\":5}\n" },
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE (SELECT u FROM '{s}') IS NULL", .{ all_p, one_u64_p }), .want = "{\"n\":0}\n" },
+        // Mixed AND where leading scalar leaf drops rows before a faulting RHS
+        .{ .sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE i64 > (SELECT max(i64) FROM '{s}') AND 10 // (i64 - i64) = 1", .{ all_p, all_p }), .want = "{\"n\":0}\n" },
+    };
+    defer for (cases) |tc| a.free(tc.sql);
+    for (cases) |tc| {
+        for ([_]usize{ 1, 3 }) |w| {
+            const got = try Run.mem(a, tc.sql, w, false);
+            defer a.free(got);
+            try t.expectEqualStrings(tc.want, got);
+        }
+    }
+
+    // 3. Direct shapes.Ways coverage across tiles/dictionaries/keep masks + unsealed ScalarNotReady (including tile.len == 0).
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const parse = lp.arena_create(65536) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const cat = struct {
+            fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+                return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                    .{ .name = "i", .meaning = C.Meaning.int64, .nullable = true },
+                } };
+            }
+        };
+        var progs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &progs, .{ .describe = cat.describe }, "SELECT i FROM t WHERE i >= (SELECT max(i) FROM u)", .{});
+        var cond_id: ?C.ProgramId = null;
+        for (bound.relations) |rel| if (rel.does == .rows) if (rel.does.rows.filter) |fid| {
+            cond_id = fid;
+            break;
+        };
+        try t.expect(cond_id != null);
+
+        const eval_empty = try progs.evaluator().bind(progs.evaluator(), aa, &.{});
+        const empty_tile: C.Tile = .{ .len = 0, .columns = &.{.{ .data = .{ .int = &.{} } }} };
+        try t.expectError(error.ScalarNotReady, eval_empty.evaluate(eval_empty.ctx, cond_id.?, empty_tile, .{ .allocator = aa, .bytes = 1 << 20 }));
+
+        const eval_null = try progs.evaluator().bind(progs.evaluator(), aa, &.{.null_});
+        const eval_ten = try progs.evaluator().bind(progs.evaluator(), aa, &.{.{ .int = 10 }});
+        const base_tile: C.Tile = .{
+            .len = 4,
+            .columns = &.{
+                .{ .data = .{ .int = &.{ 5, 10, 15, 0 } }, .valid = &.{0b0111} },
+            },
+        };
+        var ways: shapes.Ways = try .init(a, base_tile);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            var got_ten: std.ArrayList(bool) = .empty;
+            defer got_ten.deinit(a);
+            var got_null: std.ArrayList(bool) = .empty;
+            defer got_null.deinit(a);
+            while (try way.next()) |tile| {
+                const c1 = try eval_ten.evaluate(eval_ten.ctx, cond_id.?, tile, .{ .allocator = aa, .bytes = 1 << 20 });
+                const c2 = try eval_null.evaluate(eval_null.ctx, cond_id.?, tile, .{ .allocator = aa, .bytes = 1 << 20 });
+                for (0..tile.len) |row| if (C.isSet(tile.keep, row)) {
+                    try got_ten.append(a, c1.data.boolean[row]);
+                    try got_null.append(a, c2.data.boolean[row]);
+                };
+            }
+            try t.expectEqualSlices(bool, &.{ false, true, true, false }, got_ten.items);
+            try t.expectEqualSlices(bool, &.{ false, false, false, false }, got_null.items);
+        }
     }
 }

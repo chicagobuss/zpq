@@ -1134,73 +1134,320 @@ fn evaluateImpl(
         return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
     }
 
-    const work = try withScalars(a, program, scalars, tile);
-    const work_tile = work.tile;
-    const work_reads = work.reads;
-    const work_meanings = work.meanings;
-
     if (program.does == .value) {
+        const work = try withScalars(a, program, scalars, tile);
         var bridge_state: LegacyBridge = .{
-            .reads = work_reads,
-            .read_meanings = work_meanings,
+            .reads = work.reads,
+            .read_meanings = work.meanings,
         };
         return eval_arith.evaluateBound(
             a,
             program.does.value,
             program.field.meaning,
-            work_reads,
-            work_meanings,
-            work_tile,
+            work.reads,
+            work.meanings,
+            work.tile,
             bridge_state.bridge(),
         );
     }
 
-    var effective_keep = work_tile.keep;
-    var active_filter: ?filter_ast.Filter = null;
-    if (program.does == .condition) {
-        const filter = program.does.condition;
-        if (try eval_tile.evaluateFilter(a, filter, work_reads, work_meanings, work_tile)) |col| return col;
-        switch (try eval_tile.narrowMixedAnd(a, filter, work_reads, work_meanings, work_tile)) {
-            .none => active_filter = filter,
-            .all_false => {
-                const rows = try a.alloc(bool, work_tile.len);
-                @memset(rows, false);
-                return .{ .data = .{ .boolean = rows } };
-            },
-            .narrowed => |narrow| {
-                effective_keep = narrow.mask;
-                active_filter = if (narrow.remaining.len == 1)
-                    narrow.remaining[0]
-                else
-                    .{ .and_filter = .{ .children = narrow.remaining } };
-            },
+    const orig_filter = program.does.condition;
+    var spec: SpecializeResult = .{ .filter = orig_filter };
+    if (program.scalars.len > 0) {
+        // Validate every scalar slot up front (including on empty tiles) before specializing away `withScalars`.
+        for (program.scalars) |sid| {
+            if (sid.index() >= scalars.len or scalars[sid.index()] == null) return error.ScalarNotReady;
         }
+        spec = try specializeFilter(
+            a,
+            orig_filter,
+            program.reads.len,
+            program.read_meanings,
+            program.scalars,
+            program.scalar_meanings,
+            scalars,
+        );
     }
 
-    const columns = try a.alloc(filter_eval.Batch.Column, work_reads.len);
-    const lookup = try a.alloc(?usize, work_reads.len);
-    for (work_reads, work_meanings, 0..) |slot, meaning, local| {
-        if (active_filter) |f| if (!filter_ast.reads(f, local)) {
+    const eval_work: WorkInputs = if (spec.needs_scalars)
+        try withScalars(a, program, scalars, tile)
+    else
+        .{ .tile = tile, .reads = program.reads, .meanings = program.read_meanings };
+
+    if (try eval_tile.evaluateFilter(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile)) |col| return col;
+
+    var effective_keep = tile.keep;
+    var active_filter: filter_ast.Filter = orig_filter;
+    var fallback_work: WorkInputs = eval_work;
+    switch (try eval_tile.narrowMixedAnd(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile)) {
+        .none => {
+            if (program.scalars.len > 0 and !spec.needs_scalars) {
+                fallback_work = try withScalars(a, program, scalars, tile);
+            }
+        },
+        .all_false => {
+            const rows = try a.alloc(bool, tile.len);
+            @memset(rows, false);
+            return .{ .data = .{ .boolean = rows } };
+        },
+        .narrowed => |narrow| {
+            effective_keep = narrow.mask;
+            // Specialization replaces children 1-for-1 without flattening, so trailing slices align to `orig_filter`.
+            const orig_children = orig_filter.and_filter.children;
+            const orig_rem = orig_children[orig_children.len - narrow.remaining.len ..];
+            active_filter = if (orig_rem.len == 1)
+                orig_rem[0]
+            else
+                .{ .and_filter = .{ .children = orig_rem } };
+            if (program.scalars.len > 0 and !spec.needs_scalars) {
+                fallback_work = try withScalars(a, program, scalars, tile);
+            }
+        },
+    }
+
+    const columns = try a.alloc(filter_eval.Batch.Column, fallback_work.reads.len);
+    const lookup = try a.alloc(?usize, fallback_work.reads.len);
+    for (fallback_work.reads, fallback_work.meanings, 0..) |slot, meaning, local| {
+        if (!filter_ast.reads(active_filter, local)) {
             lookup[local] = null;
             continue;
-        };
-        columns[local] = try batchColumn(a, work_tile.columns[slot], meaning, work_tile.len, effective_keep);
+        }
+        columns[local] = try batchColumn(a, fallback_work.tile.columns[slot], meaning, fallback_work.tile.len, effective_keep);
         lookup[local] = local;
     }
-    var kept = try Selection.init(a, work_tile.len);
+    var kept = try Selection.init(a, fallback_work.tile.len);
     if (effective_keep.len > 0) for (kept.mask, effective_keep) |*word, keep| {
         word.* &= keep;
     };
-    const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = work_tile.len, .sel = &kept };
-    switch (program.does) {
-        .column, .scalar, .coerce, .value => unreachable,
-        .condition => {
-            var passes = try Selection.init(a, work_tile.len);
-            @memcpy(passes.mask, kept.mask);
-            try filter_eval.evaluate(active_filter.?, &batch, &passes, lookup, a);
-            return eval_tile.maskToBoolColumn(a, passes.mask, work_tile.len);
+    const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = fallback_work.tile.len, .sel = &kept };
+    var passes = try Selection.init(a, fallback_work.tile.len);
+    @memcpy(passes.mask, kept.mask);
+    try filter_eval.evaluate(active_filter, &batch, &passes, lookup, a);
+    return eval_tile.maskToBoolColumn(a, passes.mask, fallback_work.tile.len);
+}
+
+const always_false_filter: filter_ast.Filter = .{ .or_filter = .{ .children = &.{}, .null_member = true } };
+const always_true_filter: filter_ast.Filter = .{ .and_filter = .{ .children = &.{}, .null_member = false } };
+
+const SpecializeResult = struct {
+    filter: filter_ast.Filter,
+    changed: bool = false,
+    needs_scalars: bool = false,
+};
+
+fn flipOp(op: filter_ast.Operator) filter_ast.Operator {
+    return switch (op) {
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+    };
+}
+
+fn filterReadsScalar(f: filter_ast.Filter, real_n: usize) bool {
+    return switch (f) {
+        .and_filter, .or_filter => |comp| blk: {
+            if (comp.in_set) |set| if (set.col_idx >= real_n) break :blk true;
+            for (comp.children) |child| {
+                if (filterReadsScalar(child, real_n)) break :blk true;
+            }
+            break :blk false;
+        },
+        .expr => |ec| exprReadsScalar(ec.left.*, real_n) or exprReadsScalar(ec.right.*, real_n),
+        .expr_like => |m| exprReadsScalar(m.expr.*, real_n),
+        .expr_in => |e| exprReadsScalar(e.expr.*, real_n),
+        .expr_null_check => |m| exprReadsScalar(m.expr.*, real_n),
+        .lookup => false,
+        inline else => |leaf| leaf.col_idx >= real_n,
+    };
+}
+
+fn exprReadsScalar(e: ast.Expr, real_n: usize) bool {
+    return switch (e) {
+        .literal => false,
+        .col_ref => |cr| cr.col_idx >= real_n,
+        .binop => |b| exprReadsScalar(b.left.*, real_n) or exprReadsScalar(b.right.*, real_n),
+        .call => |call| for (call.args) |arg| {
+            if (exprReadsScalar(arg.*, real_n)) break true;
+        } else false,
+        .case_ => |cs| blk: {
+            for (cs.whens) |w| {
+                if (filterReadsScalar(w.cond, real_n)) break :blk true;
+                if (w.then) |then_e| if (exprReadsScalar(then_e.*, real_n)) break :blk true;
+            }
+            if (cs.else_) |else_e| if (exprReadsScalar(else_e.*, real_n)) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
+fn specializeFilter(
+    a: std.mem.Allocator,
+    filter: filter_ast.Filter,
+    real_n: usize,
+    real_meanings: []const c.Meaning,
+    scalar_ids: []const c.ScalarId,
+    scalar_meanings: []const c.Meaning,
+    scalars: []const ?c.ScalarValue,
+) !SpecializeResult {
+    switch (filter) {
+        .and_filter, .or_filter => |comp| {
+            if (comp.in_set) |set| return .{ .filter = filter, .needs_scalars = set.col_idx >= real_n };
+            var any_changed = false;
+            var any_needs = false;
+            const out = try a.alloc(filter_ast.Filter, comp.children.len);
+            for (comp.children, out) |child, *dst| {
+                const sub = try specializeFilter(a, child, real_n, real_meanings, scalar_ids, scalar_meanings, scalars);
+                dst.* = sub.filter;
+                if (sub.changed) any_changed = true;
+                if (sub.needs_scalars) any_needs = true;
+            }
+            if (!any_changed) return .{ .filter = filter, .changed = false, .needs_scalars = any_needs };
+            var rebuilt = comp;
+            rebuilt.children = out;
+            const wrapped: filter_ast.Filter = if (filter == .and_filter)
+                .{ .and_filter = rebuilt }
+            else
+                .{ .or_filter = rebuilt };
+            return .{ .filter = wrapped, .changed = true, .needs_scalars = any_needs };
+        },
+        .expr => |ec| {
+            if (ec.left.* == .col_ref and ec.right.* == .col_ref) {
+                const li = ec.left.col_ref.col_idx;
+                const ri = ec.right.col_ref.col_idx;
+                const pair: ?struct { real: usize, sc: usize, op: filter_ast.Operator } =
+                    if (li < real_n and ri >= real_n)
+                        .{ .real = li, .sc = ri - real_n, .op = ec.op }
+                    else if (ri < real_n and li >= real_n)
+                        .{ .real = ri, .sc = li - real_n, .op = flipOp(ec.op) }
+                    else
+                        null;
+                if (pair) |pr| {
+                    const sid = scalar_ids[pr.sc];
+                    if (sid.index() >= scalars.len) return error.ScalarNotReady;
+                    const val = scalars[sid.index()] orelse return error.ScalarNotReady;
+                    if (scalarCompareLeaf(pr.real, pr.op, real_meanings[pr.real], val, scalar_meanings[pr.sc])) |leaf| {
+                        return .{ .filter = leaf, .changed = true, .needs_scalars = false };
+                    }
+                    return .{ .filter = filter, .changed = false, .needs_scalars = true };
+                }
+            }
+            return .{
+                .filter = filter,
+                .needs_scalars = exprReadsScalar(ec.left.*, real_n) or exprReadsScalar(ec.right.*, real_n),
+            };
+        },
+        .null_check => |nc| {
+            if (nc.col_idx >= real_n) {
+                const sid = scalar_ids[nc.col_idx - real_n];
+                if (sid.index() >= scalars.len) return error.ScalarNotReady;
+                const val = scalars[sid.index()] orelse return error.ScalarNotReady;
+                const is_null = val == .null_;
+                return .{
+                    .filter = if (is_null == !nc.is_not) always_true_filter else always_false_filter,
+                    .changed = true,
+                    .needs_scalars = false,
+                };
+            }
+            return .{ .filter = filter };
+        },
+        .expr_null_check => |m| {
+            if (m.expr.* == .col_ref and m.expr.col_ref.col_idx >= real_n) {
+                const sid = scalar_ids[m.expr.col_ref.col_idx - real_n];
+                if (sid.index() >= scalars.len) return error.ScalarNotReady;
+                const val = scalars[sid.index()] orelse return error.ScalarNotReady;
+                const is_null = val == .null_;
+                return .{
+                    .filter = if (is_null == !m.is_not) always_true_filter else always_false_filter,
+                    .changed = true,
+                    .needs_scalars = false,
+                };
+            }
+            return .{ .filter = filter, .needs_scalars = exprReadsScalar(m.expr.*, real_n) };
+        },
+        .expr_like => |m| return .{ .filter = filter, .needs_scalars = exprReadsScalar(m.expr.*, real_n) },
+        .expr_in => |e| return .{ .filter = filter, .needs_scalars = exprReadsScalar(e.expr.*, real_n) },
+        .lookup => return .{ .filter = filter },
+        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .like => |leaf| return .{
+            .filter = filter,
+            .needs_scalars = leaf.col_idx >= real_n,
         },
     }
+}
+
+fn scalarCompareLeaf(
+    col_idx: usize,
+    op: filter_ast.Operator,
+    real_m: c.Meaning,
+    val: c.ScalarValue,
+    scalar_m: c.Meaning,
+) ?filter_ast.Filter {
+    if (val == .null_ or real_m == .null_only or scalar_m == .null_only) return always_false_filter;
+    return switch (real_m) {
+        .boolean => if (scalar_m == .boolean and val == .boolean)
+            .{ .boolean = .{ .col_idx = col_idx, .op = op, .value = val.boolean } }
+        else
+            null,
+        .int => |ri| blk: {
+            if (scalar_m != .int) break :blk null;
+            const sv: i128 = switch (val) {
+                .int => |x| x,
+                .wide => |x| x,
+                else => break :blk null,
+            };
+            if (!ri.signed) {
+                if (std.math.cast(u64, sv)) |u| {
+                    break :blk .{ .uint64 = .{ .col_idx = col_idx, .op = op, .value = u } };
+                }
+                break :blk .{ .decimal = .{ .col_idx = col_idx, .op = op, .value = sv } };
+            }
+            if (std.math.cast(i64, sv)) |x| {
+                break :blk .{ .int64 = .{ .col_idx = col_idx, .op = op, .value = x } };
+            }
+            break :blk .{ .decimal = .{ .col_idx = col_idx, .op = op, .value = sv } };
+        },
+        .decimal => |rd| blk: {
+            if (scalar_m != .decimal or scalar_m.decimal.scale != rd.scale) break :blk null;
+            const sv: i128 = switch (val) {
+                .int => |x| x,
+                .wide => |x| x,
+                else => break :blk null,
+            };
+            break :blk .{ .decimal = .{ .col_idx = col_idx, .op = op, .value = sv } };
+        },
+        .float => if (scalar_m == .float and val == .double)
+            .{ .double = .{ .col_idx = col_idx, .op = op, .value = val.double } }
+        else
+            null,
+        .date => if (scalar_m == .date and val == .int)
+            .{ .int64 = .{ .col_idx = col_idx, .op = op, .value = val.int } }
+        else
+            null,
+        .time => |rt| if (scalar_m == .time and scalar_m.time.unit == rt.unit and val == .int)
+            .{ .int64 = .{ .col_idx = col_idx, .op = op, .value = val.int } }
+        else
+            null,
+        .timestamp => |rts| if (scalar_m == .timestamp and scalar_m.timestamp.unit == rts.unit and val == .int)
+            .{ .int64 = .{ .col_idx = col_idx, .op = op, .value = val.int } }
+        else
+            null,
+        .int96 => blk: {
+            if (scalar_m != .int96) break :blk null;
+            const sv: i128 = switch (val) {
+                .int => |x| x,
+                .wide => |x| x,
+                else => break :blk null,
+            };
+            break :blk .{ .decimal = .{ .col_idx = col_idx, .op = op, .value = sv } };
+        },
+        .text, .binary, .uuid => if (std.meta.activeTag(scalar_m) == std.meta.activeTag(real_m) and val == .bytes)
+            .{ .string = .{ .col_idx = col_idx, .op = op, .value = val.bytes } }
+        else
+            null,
+        .interval, .null_only => null,
+    };
 }
 
 fn scalarColumn(a: std.mem.Allocator, val: c.ScalarValue, meaning: c.Meaning, len: usize) !c.Column {

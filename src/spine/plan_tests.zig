@@ -961,8 +961,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
 test "plan: every attempt leads to those with fixed sizes, and only the same reads can go on after rows that are out" {
     const E = c.Edge;
     const usual: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_rows = true }}, &.{} };
-    // Where a best-first read stops is not certain enough.
-    const best_first: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1 }}, &.{} };
     const quick: []const []const E = &.{
         &.{
             .{ .reason = .proof, .target = 1 },
@@ -980,7 +978,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         .{ "SELECT a FROM t WHERE b = 'x'", usual },
         .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
         .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", quick },
-        .{ "SELECT a FROM t ORDER BY a LIMIT 5", best_first },
+        .{ "SELECT a FROM t ORDER BY a LIMIT 5", usual }, // where a best-first read stops is just as certain
     }) |case| for ([_]choose.Settings{
         .{ .workers = 3, .memory = 1 << 20 },
         .{ .workers = 1, .memory = 1 << 20 },
@@ -1027,16 +1025,17 @@ test "plan: a fixed attempt asks a store for one row group at a time, and as muc
     };
 }
 
-test "plan: under a memory limit a file is read best first only if no other is read while rows go out" {
+test "plan: how much memory there is doesn't decide whether a file is read best first" {
+    // With a wrong footer the two have different rows.
     const best = "SELECT a FROM t ORDER BY a LIMIT 5";
     const beside = "SELECT s.a FROM t JOIN (" ++ best ++ ") AS s ON t.a = s.a";
-    for ([_]struct { []const u8, ?usize, bool }{
-        .{ best, 1 << 20, true },
-        .{ beside, null, true },
-        .{ beside, 1 << 20, false },
-        .{ beside ++ " ORDER BY s.a", 1 << 20, true },
-    }) |case| {
-        const sql, const memory, const want = case;
+    for ([_][]const u8{
+        best,
+        beside, // here another file is read while rows go out
+        beside ++ " ORDER BY s.a",
+        "SELECT d FROM t WHERE a = (SELECT a FROM t ORDER BY a LIMIT 1)",
+    }) |sql| for ([_]?usize{ null, 1 << 20 }) |memory| {
+        errdefer std.debug.print("in {s}\n", .{sql});
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
@@ -1044,15 +1043,18 @@ test "plan: under a memory limit a file is read best first only if no other is r
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
         const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = memory });
-        for (plan.attempts, 0..) |attempt, i| {
-            const found = for (attempt.steps) |step| {
+        // What memory leads to from the first attempt on.
+        var at: ?usize = 0;
+        while (at) |i| {
+            const attempt = plan.attempts[i];
+            try t.expect(for (attempt.steps) |step| {
                 if (step.op == .read and step.op.read.best_first != null) break true;
-            } else false;
-            try t.expectEqual(want, found);
-            // Then another attempt can go on after rows that are out.
-            if (i == 0) try t.expectEqual(!want, attempt.edges[0].same_rows);
+            } else false);
+            at = for (attempt.edges) |edge| {
+                if (edge.reason == .capacity) break edge.target;
+            } else null;
         }
-    }
+    };
 }
 
 test "plan: a phase gets no more workers than its files are worth" {

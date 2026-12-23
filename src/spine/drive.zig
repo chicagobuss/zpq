@@ -296,8 +296,8 @@ const RunningAttempt = struct {
         return if (done < all) .{ .segments = done, .of = all } else null;
     }
 
-    /// Whether another attempt can go on if memory runs out while rows go out. If none can, the last phase only hands
-    /// out what is held already (see choose.zig), and one worker for that needs no more than in the last attempt.
+    /// Whether another attempt can go on if memory runs out while rows go out. If none can, one worker hands them out,
+    /// which needs no more than in the last attempt.
     fn followed(a: *const RunningAttempt) bool {
         return a.sink.mode == .staged or a.spec.budget.peak == std.math.maxInt(usize) or
             next(a.query, a.spec, .capacity, true) != null;

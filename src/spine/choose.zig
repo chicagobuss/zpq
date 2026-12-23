@@ -62,14 +62,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         p.fixed = fixed;
         for (ways) |top| {
             p.top = top;
-            var one = try p.attempt();
-            // No attempt can go on after rows of one that reads best first. That is no matter while all that is left to
-            // do then is to hand out what is held. Otherwise it would be the memory that decides whether it comes through.
-            if (settings.memory != null and isBestFirst(one) and readsLast(one)) {
-                p.in_order = true;
-                one = try p.attempt();
-            }
-            try attempts.append(arena, one);
+            try attempts.append(arena, try p.attempt());
         }
     }
     const len = attempts.items.len;
@@ -79,28 +72,12 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
         const same = i + ways.len;
         if (i + 1 < @min(len, same)) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
-        if (same < len) try edges.append(arena, .{
-            .reason = .capacity,
-            .target = same,
-            // Where a best-first read stops depends on how far its workers are, and with a wrong footer so do the rows.
-            .same_rows = !isBestFirst(one.*),
-        });
+        // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where a
+        // best-first read stops is no exception: the steps settle its visits in order.
+        if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         one.edges = edges.items;
     }
     return .{ .bound = bound, .attempts = attempts.items };
-}
-
-fn isBestFirst(attempt: c.Attempt) bool {
-    return for (attempt.steps) |step| {
-        if (step.op == .read and step.op.read.best_first != null) break true;
-    } else false;
-}
-
-/// Whether the last phase, whose rows go out, reads a file.
-fn readsLast(attempt: c.Attempt) bool {
-    return for (attempt.phases[attempt.phases.len - 1].arms) |arm| {
-        if (attempt.steps[arm.read.index()].op == .read) break true;
-    } else false;
 }
 
 /// The groups with the largest counts are wanted, and no others: `group` is that relation.
@@ -121,8 +98,6 @@ const Planner = struct {
     all_workers: bool,
     peak: usize,
     fixed: bool = false,
-    /// Read every file from front to back.
-    in_order: bool = false,
     top: ?Top = null,
     /// By relation: how many others read it, and the step that holds it in full, once there is one.
     readers: []usize,
@@ -680,7 +655,6 @@ const Planner = struct {
     /// this is only for a query none of whose steps can fail on a row.
     fn bestFirst(p: *Planner, from: []const Draft, id: c.RelationId, sort: c.SortPlan) void {
         const limit = sort.limit orelse return;
-        if (p.in_order) return;
         // The sort holds so many rows for each of the segments that are read at once.
         if (from.len != 1 or sort.keys.len == 0 or limit +| sort.offset > most_held) return;
         for (sort.keys) |key| if (p.programs.canFail(key.expr)) return;

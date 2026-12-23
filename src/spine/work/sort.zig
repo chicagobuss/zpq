@@ -836,12 +836,13 @@ pub const SortStore = struct {
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
             if (s.enough or s.broken) return .{};
-            errdefer s.broken = true;
             const n: usize = @intCast(segment - s.next);
             while (s.waiting.items.len <= n) try s.waiting.append(s.allocator, null);
             const fresh: Held = try .init(s);
             s.waiting.items[n] = visit;
             w.held = fresh;
+            // A visit that found no room to wait here fails alone. Those before it may still be enough.
+            errdefer s.broken = true;
             return .{ .enough = try s.settle() };
         }
     };
@@ -1463,6 +1464,32 @@ test "sort: what failed while visits were put together is not taken up again" {
         try std.testing.expectEqual(null, (try give(st, &visits[2], 2, 1)).enough);
     }
     try std.testing.expect(fails > 5);
+}
+
+test "sort: a visit that finds no room to wait doesn't keep those before it from being enough" {
+    const visits = [_]Stop{
+        .{ .place = 0, .values = &.{ 1, 2 }, .rest = 3 },
+        .{ .place = 1, .values = &.{4}, .rest = 5 },
+        .{ .place = 2, .values = &.{6}, .rest = null },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{ .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "at", .meaning = .{ .int = .{} } } },
+        .op = .{ .sort = .{ .keys = smallest, .limit = 1 } },
+    };
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        const st = try start(step, &.{}, .{ .allocator = failing.allocator(), .bytes = 1 << 20 }, 2, col_eval);
+        defer st.deinit(st.ctx);
+        failing.fail_index = failing.alloc_index + fails;
+        const failed = if (give(st, &visits[2], 2, 1)) |_| false else |_| true;
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(0, (try give(st, &visits[0], 0, 0)).enough);
+        if (!failed) break;
+    }
+    try std.testing.expect(fails > 2);
 }
 
 test "sort: visits that never settle the matter take no memory once they are in" {

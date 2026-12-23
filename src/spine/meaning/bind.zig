@@ -51,6 +51,7 @@ pub const Error = error{
     EmptyColumnList,
     ExpressionInPredicate,
     GroupKeyAliasRequired,
+    JoinKeyType,
     JoinKeyTypeMismatch,
     MixedSelectNotSupported,
     ModuloNotSupported,
@@ -968,7 +969,10 @@ const Binder = struct {
 
         const sort_keys = try b.arena.alloc(c.SortKey, order.len);
         for (order, sort_keys, places) |term, *key, slot| {
-            if (all[slot].meaning == .interval) return b.unsupported("ORDER BY INTERVAL");
+            if (all[slot].meaning == .interval) {
+                setIntervalClauseMismatch(b.programs.diag, "ORDER BY INTERVAL");
+                return error.TypeMismatch;
+            }
             key.* = .{
                 .expr = try b.programs.column(all, slot),
                 .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
@@ -1476,7 +1480,10 @@ const Binder = struct {
     fn alignKeys(b: *Binder, left: c.ProgramId, right: c.ProgramId) ![2]c.ProgramId {
         const l = b.programs.of(left).field;
         const r = b.programs.of(right).field;
-        if (l.meaning == .interval or r.meaning == .interval) return b.unsupported("JOIN on INTERVAL");
+        if (l.meaning == .interval or r.meaning == .interval) {
+            Diag.set(b.programs.diag, (if (l.meaning == .interval) l else r).name, .none);
+            return error.JoinKeyType;
+        }
         // Text and BLOB are compared by the bytes that are stored, and those are the key already.
         if (l.meaning.eql(r.meaning) or (isBytes(l.meaning) and isBytes(r.meaning))) return .{ left, right };
         const common = commonMeaning(l.meaning, r.meaning) orelse {
@@ -1821,7 +1828,10 @@ const Binder = struct {
             if (place.* < texts.items.len) continue;
             const id = try b.value(input, key);
             const field = b.programs.of(id).field;
-            if (field.meaning == .interval) return b.unsupported("GROUP BY INTERVAL");
+            if (field.meaning == .interval) {
+                setIntervalClauseMismatch(b.programs.diag, "GROUP BY INTERVAL");
+                return error.TypeMismatch;
+            }
             try texts.append(b.arena, text);
             try key_ids.append(b.arena, id);
             try out.append(b.arena, field);
@@ -2142,7 +2152,7 @@ const Binder = struct {
         const meaning: c.Meaning = switch (of.kind) {
             .count => meaning: {
                 if (of.distinct and arg_meaning == .interval) {
-                    setIntervalMismatch(diag, "count", arg_meaning);
+                    setIntervalMismatch(diag, "count_distinct", arg_meaning);
                     return error.TypeMismatch;
                 }
                 break :meaning c.Meaning.int64;
@@ -2215,7 +2225,10 @@ const Binder = struct {
             }
             const id = try b.value(input, item.node);
             const field = b.programs.of(id).field;
-            if (field.meaning == .interval) return b.unsupported("DISTINCT on INTERVAL");
+            if (field.meaning == .interval) {
+                setIntervalClauseMismatch(b.programs.diag, "DISTINCT on INTERVAL");
+                return error.TypeMismatch;
+            }
             slot.* = key_ids.items.len;
             try key_ids.append(b.arena, id);
             try texts.append(b.arena, text);
@@ -3540,6 +3553,14 @@ fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void 
 
 fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
     setTypeMismatch(diag, func_name, arg, "INTERVAL values can only be selected, counted, or checked for NULL");
+}
+
+fn setIntervalClauseMismatch(diag: ?*Diag, what: []const u8) void {
+    const d = diag orelse return;
+    d.detail = .{ .type_mismatch = .{
+        .what = diag_mod.Text.of(what),
+        .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+    } };
 }
 
 fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, val: c.Meaning) void {

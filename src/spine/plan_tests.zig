@@ -2657,7 +2657,7 @@ test "plan: comma joins bind in FROM order with WHERE equalities attached when t
     }
 }
 
-test "plan: INTERVAL is refused as a GROUP BY, DISTINCT, or JOIN key" {
+test "plan: INTERVAL is refused in ORDER BY, GROUP BY, DISTINCT, count_distinct, and JOIN keys as today" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2674,11 +2674,28 @@ test "plan: INTERVAL is refused as a GROUP BY, DISTINCT, or JOIN key" {
             return describe(null, undefined, name);
         }
     };
-    var programs: Programs = .{ .arena = a, .parse = parse };
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT iv, count(*) AS n FROM ivs GROUP BY iv", .{}));
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT DISTINCT iv FROM ivs", .{}));
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT x.id FROM ivs AS x JOIN ivs AS y ON x.iv = y.iv", .{}));
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT id FROM ivs WHERE iv IN (SELECT iv FROM ivs)", .{}));
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT id, iv FROM ivs ORDER BY iv", "ORDER BY INTERVAL" },
+        .{ "SELECT iv FROM ivs ORDER BY 1", "ORDER BY INTERVAL" },
+        .{ "SELECT iv, count(*) AS n FROM ivs GROUP BY iv", "GROUP BY INTERVAL" },
+        .{ "SELECT DISTINCT iv FROM ivs", "DISTINCT on INTERVAL" },
+        .{ "SELECT count(DISTINCT iv) FROM ivs", "count_distinct(INTERVAL)" },
+    }) |case| {
+        diag = .{};
+        try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Iv.desc }, case[0], .{}));
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+        try t.expectEqualStrings("INTERVAL values can only be selected, counted, or checked for NULL", diag.detail.type_mismatch.hint);
+    }
+    for ([_][]const u8{
+        "SELECT x.id FROM ivs AS x JOIN ivs AS y ON x.iv = y.iv",
+        "SELECT id FROM ivs WHERE iv IN (SELECT iv FROM ivs)",
+    }) |sql| {
+        diag = .{};
+        try t.expectError(error.JoinKeyType, bind.bind(a, &programs, .{ .describe = Iv.desc }, sql, .{}));
+        try t.expectEqualStrings("iv", diag.column.get());
+    }
 }
 
 test "plan: multi-file type conflict is deferred until referenced as SchemaMismatch" {

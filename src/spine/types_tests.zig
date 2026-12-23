@@ -1377,7 +1377,7 @@ test "spine types: BINARY, BSON, FLBA, UUID, INTERVAL — JSONL, cuts, GROUP BY,
     // 3. ORDER BY INTERVAL is refused (unordered).
     const sql_iv_ord = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' ORDER BY iv", .{path});
     defer a.free(sql_iv_ord);
-    try t.expectError(error.UnsupportedQuery, runJsonl(a, sql_iv_ord, 1));
+    try t.expectError(error.TypeMismatch, runJsonl(a, sql_iv_ord, 1));
 
     // 4. Parquet output preserves BINARY, BSON, FLBA(4), UUID(16), INTERVAL(12) — both raw-copy and tile-encoded.
     const sql_raw = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{path});
@@ -1595,7 +1595,7 @@ test "spine types: a column of nothing but NULL beside a file with any other typ
         const groups = try std.fmt.allocPrint(a, "SELECT h, count(*) AS n FROM '{s}/*.parquet' WHERE g < 0 GROUP BY h", .{dir});
         defer a.free(groups);
         if (meaning == .interval) {
-            try t.expectError(error.UnsupportedQuery, runJsonl(a, groups, 2));
+            try t.expectError(error.TypeMismatch, runJsonl(a, groups, 2));
         } else {
             const grouped = try runJsonl(a, groups, 2);
             defer a.free(grouped);

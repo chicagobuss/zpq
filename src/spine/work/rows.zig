@@ -682,11 +682,46 @@ pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
         n = @min(buffer.len, input.len - from.*);
         for (buffer[0..n], from.*..) |*lane, row| lane.* = @intCast(row);
         from.* += n;
-    } else while (from.* < input.len and n < buffer.len) : (from.* += 1) {
-        buffer[n] = @intCast(from.*);
-        n += @intFromBool(valid(input.keep, from.*));
+    } else while (from.* < input.len and n < buffer.len) {
+        // Word by word, since a filter or a join may have left only few of them.
+        const word = from.* / 64;
+        const over: u6 = @truncate(from.*);
+        var left = input.keep[word] >> over << over;
+        while (left != 0 and n < buffer.len) : (left &= left - 1) {
+            buffer[n] = @intCast(word * 64 + @ctz(left));
+            n += 1;
+        }
+        from.* = if (left != 0) word * 64 + @ctz(left) else @min(input.len, (word + 1) * 64);
     }
     return if (n > 0) .of(buffer[0..n]) else null;
+}
+
+/// These lanes of a column side by side, in the form it comes in. A NULL still has some value or code, whatever it is.
+pub fn pick(alloc: Allocator, column: C.Column, lanes: []const u32) !C.Column {
+    const present: []u64 = if (column.valid.len == 0) &.{} else try alloc.alloc(u64, wordCount(lanes.len));
+    @memset(present, 0);
+    if (present.len > 0) for (lanes, 0..) |lane, i| {
+        present[i >> 6] |= @as(u64, @intFromBool(valid(column.valid, lane))) << @truncate(i);
+    };
+    return .{ .valid = present, .data = switch (column.data) {
+        .omitted => column.data,
+        .dictionary => |its| .{ .dictionary = .{
+            .values = its.values,
+            .codes = try pickEach(u32, alloc, its.codes, lanes),
+            .id = its.id,
+        } },
+        inline else => |values, lane| @unionInit(
+            @FieldType(C.Column, "data"),
+            @tagName(lane),
+            try pickEach(std.meta.Elem(@TypeOf(values)), alloc, values, lanes),
+        ),
+    } };
+}
+
+fn pickEach(comptime T: type, alloc: Allocator, from: []const T, lanes: []const u32) ![]const T {
+    const out = try alloc.alloc(T, lanes.len);
+    for (out, lanes) |*to, lane| to.* = from[lane];
+    return out;
 }
 
 /// What a key of one column has as its hash where it is NULL.
@@ -1306,6 +1341,54 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
             try t.expectEqualStrings("cc", dst.value(1, 3).?.bytes);
         }
     }.run, .{});
+}
+
+test "the kept rows of a tile come in blocks, whatever is left out between them" {
+    const t = std.testing;
+    var random: std.Random.DefaultPrng = .init(3);
+    const r = random.random();
+    for ([_]usize{ 1, 63, 64, 65, 200, 2500 }) |len| for ([_]u8{ 0, 1, 50, 99, 100 }) |percent| {
+        var keep: [40]u64 = @splat(0);
+        for (0..len) |lane| if (r.uintLessThan(u8, 100) < percent) setBit(&keep, lane);
+        const values = try t.allocator.alloc(i64, len);
+        defer t.allocator.free(values);
+        for (values, 0..) |*its, lane| its.* = @as(i64, @intCast(lane)) * 3;
+        const input: C.Tile = .{ .len = len, .keep = keep[0..wordCount(len)], .columns = &.{} };
+        for ([_]usize{ 1, 7, 64, 100, block }) |room| {
+            var buffer: [block]u32 = undefined;
+            var from: usize = 0;
+            var lane: usize = 0;
+            while (nextBlock(input, &from, buffer[0..room])) |some| {
+                var arena: std.heap.ArenaAllocator = .init(t.allocator);
+                defer arena.deinit();
+                const picked = try pick(arena.allocator(), .{ .valid = &keep, .data = .{ .int = values } }, some.each);
+                for (some.each, 0..) |each, i| {
+                    while (!valid(&keep, lane)) lane += 1;
+                    try t.expectEqual(lane, each);
+                    try t.expectEqual(values[lane], value(picked, i).?.int);
+                    lane += 1;
+                }
+                // Only the last block may have room left.
+                if (some.each.len < room) break;
+            }
+            while (lane < len) : (lane += 1) try t.expect(!valid(&keep, lane));
+            try t.expectEqual(null, nextBlock(input, &from, buffer[0..room]));
+        }
+    };
+
+    // Codes stay codes, and a NULL stays one whatever its code is.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const coded: C.Column = .{ .valid = &.{0b1011}, .data = .{ .dictionary = .{
+        .values = .{ .bytes = &.{ "a", "b" } },
+        .codes = &.{ 0, 1, 9999, 1 },
+        .id = 7,
+    } } };
+    const picked = try pick(arena.allocator(), coded, &.{ 1, 2, 3 });
+    try t.expectEqual(7, picked.data.dictionary.id.?);
+    try t.expectEqualStrings("b", value(picked, 0).?.bytes);
+    try t.expectEqual(null, value(picked, 1));
+    try t.expectEqualStrings("b", value(picked, 2).?.bytes);
 }
 
 test "gather supports rows, opt padding, range, empty sources, and copy_text independence" {

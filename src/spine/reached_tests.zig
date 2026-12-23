@@ -218,6 +218,14 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 6000,
         } },
+        .join_picks_few => .{ .by = .{
+            .sql = "SELECT count(*) AS n, sum(o.o_custkey) AS s FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++
+                "orders.parquet' o ON l.l_orderkey = o.o_orderkey WHERE o.o_custkey < 20",
+            .answer =
+            \\{"n":671,"s":6707}
+            ,
+            .rows = 671,
+        } },
         .join_by_code => .{ .by = .{
             .sql = "SELECT a.k, count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN (SELECT k FROM " ++ F ++
                 "group_order.parquet' GROUP BY k) b ON a.k = b.k GROUP BY a.k ORDER BY a.k LIMIT 2",

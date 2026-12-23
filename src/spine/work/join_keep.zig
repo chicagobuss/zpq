@@ -34,6 +34,22 @@ pub const Bits = struct {
         bits.words[lane >> 6] |= @as(u64, 1) << @truncate(lane);
     }
 
+    /// Each of these, in ascending order. Neighbours go into their word together.
+    pub fn setAll(bits: Bits, lanes: []const u32) void {
+        if (lanes.len == 0) return;
+        var at = lanes[0] >> 6;
+        var word: u64 = 0;
+        for (lanes) |lane| {
+            if (lane >> 6 != at) {
+                bits.words[at] |= word;
+                at = lane >> 6;
+                word = 0;
+            }
+            word |= @as(u64, 1) << @truncate(lane);
+        }
+        bits.words[at] |= word;
+    }
+
     pub fn none(bits: Bits) bool {
         return std.mem.allEqual(u64, bits.words, 0);
     }

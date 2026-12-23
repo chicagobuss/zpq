@@ -68,9 +68,10 @@ const plans = plans: {
     break :plans out;
 };
 
-const Example = enum { all_there, some_null, all_null, empty, one_each };
+const Example = enum { all_there, some_null, all_null, empty, one_each, scattered };
 
-/// Few rows have one key, and some none on the other side. With `one_each` no two have the same.
+/// Few rows have one key, and some none on the other side. With `one_each` no two have the same, and with `scattered`
+/// they are in no order either. Then few of many rows have one that is also among fewer.
 fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     const len: usize = if (which == .empty) 0 else most;
     const names = try a.alloc(c.Text, len);
@@ -82,15 +83,15 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     var random: std.Random.DefaultPrng = .init(seed);
     const r = random.random();
     for (names, sizes, 0..) |*text, *double, i| {
-        const one = if (which == .one_each) i else r.uintLessThan(u32, 90);
+        const one = keyOf(which, i, len) orelse r.uintLessThan(u32, 90);
         text.* = try std.fmt.allocPrint(a, "{s}{d}", .{ if (one % 2 == 0) "" else "a longer name ", one });
         double.* = special[r.uintLessThan(usize, special.len)];
-        for (bits) |*word| if ((which == .some_null or which == .one_each) and r.uintLessThan(u8, 12) > 0) {
+        for (bits) |*word| if (which != .all_null and r.uintLessThan(u8, 12) > 0) {
             word[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         };
     }
     for (numbers, 0..) |*its, i| {
-        const one: i64 = if (which == .one_each) @intCast(i) else r.uintLessThan(u32, 90);
+        const one: i64 = @intCast(keyOf(which, i, len) orelse r.uintLessThan(u32, 90));
         its.* = .{ one - 5, (one - 5) * 1_000_000_007, r.intRangeAtMost(i64, -9, 9), @intCast(i) };
     }
     const columns = try a.alloc(c.Column, schema.len);
@@ -105,6 +106,14 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
         column.valid = own;
     };
     return .{ .len = len, .columns = columns };
+}
+
+fn keyOf(which: Example, i: usize, len: usize) ?usize {
+    return switch (which) {
+        .one_each => i,
+        .scattered => i * 371 % len,
+        else => null,
+    };
 }
 
 const Pair = struct { row: usize, with: ?usize = null };
@@ -217,6 +226,17 @@ const Probe = struct {
 
     /// It hands out few rows at once, so that it has to go on in the middle of a block and among one row's partners.
     fn start(comptime plan: Plan, held: Products, want: []const Pair, probe: c.Tile, build: c.Tile) !Probe {
+        return startWith(lease, plan, held, want, probe, build);
+    }
+
+    fn startWith(
+        memory: c.Lease,
+        comptime plan: Plan,
+        held: Products,
+        want: []const Pair,
+        probe: c.Tile,
+        build: c.Tile,
+    ) !Probe {
         const both = plan.kind == .inner or plan.kind == .left;
         const keys = comptime idsOf(plan.keys);
         const also = if (plan.rest) rest else null;
@@ -240,9 +260,9 @@ const Probe = struct {
             .op = .{ .probe = op },
         };
         const running = if (op.does == .keep)
-            try join_keep.start(step, &held, lease, 1, evaluator)
+            try join_keep.start(step, &held, memory, 1, evaluator)
         else
-            try join.startProbeWith(step, &held, lease, 1, evaluator, 700);
+            try join.startProbeWith(step, &held, memory, 1, evaluator, 700);
         return .{ .step = running, .plan = plan, .want = want, .probe = probe, .build = build };
     }
 
@@ -301,13 +321,22 @@ fn formOf(said: shapes.Said) usize {
 
 /// For which forms of its first key a way to look rows up has run with which `keep`.
 const Seen = [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool;
-const paths = [_]shapes.Path{ .join_by_number, .join_by_code, .join_by_hash, .join_passes_on, .join_pairs };
+const paths = [_]shapes.Path{
+    .join_by_number,
+    .join_by_code,
+    .join_by_hash,
+    .join_passes_on,
+    .join_picks_few,
+    .join_pairs,
+};
+const others = [_]Example{ .some_null, .all_there, .empty, .one_each, .scattered };
 
 test "spine join: the same rows find each other in whatever way tiles say either side" {
     var seen: [paths.len]Seen = @splat(@splat(@splat(false)));
-    for (std.enums.values(Example)) |which| for ([_]Example{ .some_null, .all_there, .empty, .one_each }) |other| {
-        // Not every pair of them: what the one side has of the other is only how many NULLs it has, or no rows.
-        if (which != .some_null and other != .some_null) continue;
+    for (std.enums.values(Example)) |which| for (others) |other| {
+        // Not every pair of them: what the one side has of the other is only how many NULLs it has, or no rows. And
+        // whether few find one.
+        if (which != .some_null and other != .some_null and !(which == .scattered and other == .one_each)) continue;
         errdefer std.debug.print("probe {t}, build {t}\n", .{ which, other });
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
@@ -324,7 +353,7 @@ test "spine join: the same rows find each other in whatever way tiles say either
             table.* = try step.sealed(1);
             // A row that can find only one other goes on in its tile, and any other in a tile of pairs.
             const index: *const JoinIndex = .of(table[0].matches);
-            try t.expectEqual(other == .one_each or other == .empty, index.alone());
+            try t.expectEqual(other == .one_each or other == .scattered or other == .empty, index.alone());
             // Whole numbers have to be close together to have a bit each.
             const close = keys.len == 1 and keys[0] == kind and build.len > 0;
             try t.expectEqual(close, index.keys.finder == .bits);
@@ -425,5 +454,58 @@ test "spine join: a key outside of what the footers say is an error, whatever th
         var other = tile;
         other.keep = &.{};
         try t.expectError(error.StatisticsMismatch, collect(span, 1, other));
+    }
+}
+
+/// Every plan with this key over a tile without most of its rows, one without any and one without the few.
+fn joinFew(
+    a: A,
+    held: Products,
+    probe: c.Tile,
+    build: c.Tile,
+    keeps: [3][]const u64,
+    want: *const [plans.len][]const Pair,
+) !void {
+    inline for (plans, want) |plan, pairs| if (plan.keys.len == 1 and plan.keys[0] == name) {
+        errdefer if (a.ptr == t.allocator.ptr) std.debug.print("plan {any}\n", .{plan});
+        var one: Probe = try .startWith(.{ .allocator = a, .bytes = lease.bytes }, plan, held, pairs, probe, build);
+        defer one.step.deinit(one.step.ctx);
+        for (keeps) |keep| {
+            var tile = probe;
+            tile.keep = keep;
+            try one.take(tile);
+        }
+        try t.expectEqual(pairs.len, one.done);
+    };
+}
+
+test "spine join: tiles with few rows left, and what if there is no memory for them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Example{ .some_null, .one_each }) |other| {
+        const build = try example(a, other, 110, 6);
+        const probe = try example(a, .some_null, 1300, 5);
+        var keeps: [3][]u64 = undefined;
+        for (&keeps) |*keep| {
+            keep.* = try a.alloc(u64, (probe.len + 63) / 64);
+            @memset(keep.*, 0);
+        }
+        for (0..probe.len) |row| keeps[if (row % 7 == 3) 0 else 2][row / 64] |= @as(u64, 1) << @intCast(row % 64);
+        var want: [plans.len][]const Pair = undefined;
+        for (plans, &want) |plan, *pairs| {
+            var in_order: std.ArrayList(Pair) = .empty;
+            const all = try pairsOf(a, plan, probe, build);
+            for (keeps) |keep| for (all) |pair| if (c.isSet(keep, pair.row)) try in_order.append(a, pair);
+            pairs.* = in_order.items;
+        }
+        const step: Held = try .start(&.{name}, 1);
+        defer step.deinit();
+        try step.take(1, build);
+        const held = try step.sealed(1);
+        shapes.forget();
+        try joinFew(t.allocator, held, probe, build, keeps, &want);
+        try t.expectEqual(other == .one_each, shapes.rowsBy(.join_picks_few) > 0);
+        try t.checkAllAllocationFailures(t.allocator, joinFew, .{ held, probe, build, keeps, &want });
     }
 }

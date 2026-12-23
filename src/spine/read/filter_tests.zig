@@ -1,0 +1,339 @@
+//! A filter evaluated inside the reader: the same rows and errors as without, but nothing is decoded for rejected rows.
+const std = @import("std");
+const t = std.testing;
+const A = std.mem.Allocator;
+const C = @import("../contract.zig");
+const parquet = @import("parquet.zig");
+const query = @import("../query.zig");
+const read = @import("../read.zig");
+const helpers = @import("tiles_tests.zig");
+const Page = @import("feed.zig").Page;
+const Feeds = @import("feed.zig").Feeds;
+const From = @import("tiles.zig").From;
+const Tiles = @import("tiles.zig").Tiles;
+const Scratch = @import("../../core/scratch.zig").Scratch;
+const File = helpers.File;
+
+/// A filter that goes by the number of a row.
+const ByRow = struct {
+    keep: []const bool,
+    fails: ?usize = null,
+    /// The one slot that it reads.
+    slot: usize,
+
+    fn evaluator(f: *const ByRow) C.Evaluator {
+        return .{ .ctx = f, .evaluate = evaluate };
+    }
+    fn evaluate(ctx: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+        const f: *const ByRow = @ptrCast(@alignCast(ctx));
+        for (tile.columns, 0..) |col, slot| try t.expectEqual(slot != f.slot, col.data == .omitted);
+        const from: usize = @intCast(tile.first);
+        if (f.fails) |row| if (row >= from and row < from + tile.len) return error.Overflow;
+        return .{ .data = .{ .boolean = try lease.allocator.dupe(bool, f.keep[from..][0..tile.len]) } };
+    }
+};
+
+/// One row group whose filter reads one slot, and what should come out of it.
+const Case = struct {
+    a: A,
+    file: File,
+    group: parquet.RowGroup,
+    plan: C.ReadPlan,
+    slot: usize,
+    good: helpers.Text,
+    /// The rows of the damaged pages.
+    lost: std.ArrayList([2]usize) = .empty,
+
+    fn init(a: A, file: File, n: usize, slot: usize) !Case {
+        const reads = try a.dupe(C.ColumnId, &.{file.columns[slot]});
+        var plan: C.ReadPlan = .{ .source = .of(0), .columns = file.columns, .mode = .codes };
+        const good: helpers.Text = try .tiles(a, file, try file.group(a, plan, n), plan, 16 << 10, 0);
+        plan.filter = .{ .program = .of(0), .reads = reads, .only = &.{}, .implied = false };
+        return .{ .a = a, .file = file, .group = try file.group(a, plan, n), .plan = plan, .slot = slot, .good = good };
+    }
+
+    /// Damage page `n` of a slot, beyond its header. Returns its rows.
+    fn damage(x: *Case, slot: usize, n: usize) ![2]usize {
+        var from: usize = 0;
+        for (0..n) |before| from += (try Page.read(try x.page(slot, before))).rows;
+        const bytes = try x.page(slot, n);
+        const p = try Page.read(bytes);
+        const payload = p.size - try headerOf(bytes);
+        @memset(bytes[p.size - payload ..], 0xff);
+        const span = [2]usize{ from, from + p.rows };
+        try x.lost.append(x.a, span);
+        return span;
+    }
+    fn page(x: *Case, slot: usize, n: usize) ![]u8 {
+        return helpers.page(x.file, x.group, x.plan, x.plan.columns[slot], n);
+    }
+    fn headerOf(bytes: []const u8) !usize {
+        var r: @import("../../core/thrift.zig").Reader = .init(bytes);
+        _ = try @import("../../core/schema.zig").PageHeader.read(&r);
+        return r.pos;
+    }
+
+    /// Row by row, as the rule says it.
+    fn want(x: *Case, f: ByRow) !struct { []const u8, enum { end, filter, page } } {
+        var out: std.ArrayList(u8) = .empty;
+        for (f.keep, 0..) |keep, row| {
+            if (f.fails == row) return .{ out.items, .filter };
+            if (!keep) continue;
+            for (x.lost.items) |span| if (row >= span[0] and row < span[1]) return .{ out.items, .page };
+            const starts = x.good.starts.items;
+            const end = if (row + 1 < starts.len) starts[row + 1] else x.good.out.items.len;
+            try out.print(x.a, "{d}:{s}", .{ row, x.good.out.items[starts[row]..end] });
+        }
+        return .{ out.items, .end };
+    }
+
+    fn check(x: *Case, f: ByRow, most: usize, fed: bool) !void {
+        errdefer std.debug.print("tiles of {d}, fed: {}, fails: {?d}, lost: {any}\n", .{ most, fed, f.fails, x.lost.items });
+        const rows, const end = try x.want(f);
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = x.file.bytes }, x.group, x.plan, 1);
+        defer feeds.deinit();
+        const from: From = if (fed) .{ .feeds = feeds } else x.file.parts();
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most };
+        var tiles: Tiles = .init(lease, 1, f.evaluator());
+        defer tiles.deinit();
+        var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+        defer scratch.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        var row: usize = 0;
+        const why: ?anyerror = while (row < x.group.segment.rows) {
+            scratch.clear();
+            const step = tiles.offer(&scratch, x.group, from, x.plan, row, &.{}) catch |err| break err;
+            // However many it passes over, it comes back after one tile.
+            try t.expect(step.rows > 0 and step.rows <= most);
+            const first = row;
+            row += step.rows;
+            const tile = if (step.next == .offer) step.next.offer.tile else {
+                try t.expect(std.mem.indexOfScalar(bool, f.keep[first..row], true) == null);
+                continue;
+            };
+            try t.expect(tile.first == first and tile.len == step.rows);
+            try t.expectEqual(x.plan.filter.?.program, tile.passed_filter.?);
+            var one: helpers.Text = .{};
+            try one.starts.appendNTimes(x.a, 0, @intCast(tile.first));
+            try one.add(x.a, tile);
+            var any = false;
+            for (0..tile.len) |lane| if (C.isSet(tile.keep, lane)) {
+                any = true;
+                const at = @as(usize, @intCast(tile.first)) + lane;
+                const starts = one.starts.items;
+                const stop = if (at + 1 < starts.len) starts[at + 1] else one.out.items.len;
+                try got.print(x.a, "{d}:{s}", .{ at, one.out.items[starts[at]..stop] });
+            };
+            try t.expect(any);
+        } else null;
+        try t.expectEqualStrings(rows, got.items);
+        switch (end) {
+            .end => try t.expectEqual(null, why),
+            .filter => try t.expectEqual(@as(?anyerror, error.Overflow), why),
+            .page => try t.expect(why != null and why.? != error.Overflow),
+        }
+    }
+
+    fn all(x: *Case, f: ByRow, sizes: []const usize) !void {
+        for (sizes) |most| for ([_]bool{ false, true }) |fed| try x.check(f, most, fed);
+    }
+};
+
+test "spine read: damage counts from the next wanted row of its page on, and not at all if there is none" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sizes = [_]usize{ 16 << 10, 1 << 10, 64 };
+    const Names = struct { damaged: bool = false, kept: []const usize, fails: ?usize = null, ends: []const u8 };
+    var x: Case = try .init(a, try .open(a, helpers.texts), 0, 1);
+    const from, const to = try x.damage(0, 1);
+    try t.expect(to < x.group.segment.rows);
+    for ([_]Names{
+        // Before the damage, then only rejected rows to the end of its page, then one on a new page.
+        .{ .kept = &.{ 100, to }, .ends = "end" },
+        .{ .kept = &.{ 100, from - 1, to + 5 }, .ends = "end" },
+        // Nothing before it, or nothing at all.
+        .{ .kept = &.{to}, .ends = "end" },
+        .{ .kept = &.{}, .ends = "end" },
+        // A later row of the damaged page.
+        .{ .kept = &.{ 100, from + 1500, to }, .ends = "page" },
+        .{ .kept = &.{ 100, to - 1 }, .ends = "page" },
+        // The filter fails behind damaged rows that it rejects, and behind one that it doesn't.
+        .{ .kept = &.{ 100, to }, .fails = from + 2000, .ends = "filter" },
+        .{ .kept = &.{ 100, from + 1999 }, .fails = from + 2000, .ends = "page" },
+        .{ .kept = &.{ 100, from + 2001 }, .fails = from + 2000, .ends = "filter" },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const keep = try a.alloc(bool, x.group.segment.rows);
+        @memset(keep, false);
+        for (case.kept) |row| keep[row] = true;
+        const f: ByRow = .{ .keep = keep, .fails = case.fails, .slot = 1 };
+        try t.expectEqualStrings(case.ends, @tagName((try x.want(f))[1]));
+        try x.all(f, &sizes);
+    }
+}
+
+test "spine read: a filter in the reader lets the same rows out, whatever is damaged and wherever it fails" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rng: std.Random.DefaultPrng = .init(t.random_seed);
+    const random = rng.random();
+    var ends: [3]usize = @splat(0);
+    for (0..60) |round| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const file: File = if (round % 4 == 0) try .open(a, helpers.texts) else try helpers.paged(a);
+        const slot = random.uintLessThan(usize, file.columns.len);
+        var x: Case = try .init(a, file, random.uintLessThan(usize, 2), slot);
+        const keep = try a.alloc(bool, x.group.segment.rows);
+        // In runs, so that whole pages and tiles have none, or few.
+        const run = random.intRangeAtMost(usize, 1, keep.len);
+        const share = ([_]u32{ 1, 5, 50 })[random.uintLessThan(usize, 3)];
+        for (keep, 0..) |*k, row| k.* = (row / run) % 2 == round % 2 and random.uintLessThan(u32, 100) < share;
+        if (random.uintLessThan(u32, 3) > 0) for (0..random.intRangeAtMost(usize, 1, 2)) |_| {
+            const other = (slot + random.intRangeAtMost(usize, 1, file.columns.len - 1)) % file.columns.len;
+            _ = try x.damage(other, random.uintLessThan(usize, 2));
+        };
+        const f: ByRow = .{
+            .keep = keep,
+            .fails = if (random.boolean()) random.uintLessThan(usize, keep.len) else null,
+            .slot = slot,
+        };
+        ends[@backingInt((try x.want(f))[1])] += 1;
+        try x.all(f, &.{ 16 << 10, 1 << 10, 64 });
+    }
+    for (ends) |n| try t.expect(n > 0);
+}
+
+test "spine read: a dictionary that no wanted row needs may be damaged" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tried: usize = 0;
+    const file = try helpers.paged(a);
+    for (1..file.columns.len) |slot| {
+        var x: Case = try .init(a, file, 0, 0);
+        const span = (try x.group.chunk(x.plan, x.plan.columns[slot], file.bytes.len)).?;
+        const first = file.bytes[span.start..][0..span.len];
+        const p = try Page.read(first);
+        if (!p.dictionary) continue;
+        tried += 1;
+        const header = try Case.headerOf(first);
+        const kept = try a.dupe(u8, first[header..p.size]);
+        const keep = try a.alloc(bool, x.group.segment.rows);
+        @memset(keep, false);
+        // Passed over at first, the dictionary is found again once a row is wanted.
+        keep[keep.len - 1] = true;
+        try x.all(.{ .keep = keep, .slot = 0 }, &.{ 16 << 10, 256 });
+        @memset(first[header..p.size], 0xff);
+        try x.lost.append(a, .{ 0, keep.len });
+        try x.all(.{ .keep = keep, .slot = 0 }, &.{ 16 << 10, 256 });
+        keep[keep.len - 1] = false;
+        try x.all(.{ .keep = keep, .slot = 0 }, &.{ 16 << 10, 256 });
+        @memcpy(first[header..p.size], kept);
+    }
+    try t.expect(tried > 0);
+}
+
+/// A filter that no row meets, and how often it was asked.
+pub const Rejects = struct {
+    asked: usize = 0,
+
+    pub fn evaluator(f: *Rejects) C.Evaluator {
+        return .{ .ctx = f, .evaluate = evaluate };
+    }
+    fn evaluate(ctx: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+        const f: *Rejects = @ptrCast(@alignCast(@constCast(ctx)));
+        f.asked += 1;
+        const no = try lease.allocator.alloc(bool, tile.len);
+        @memset(no, false);
+        return .{ .data = .{ .boolean = no } };
+    }
+
+    pub const plan: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.of(0)},
+        .mode = .codes,
+        .filter = .{ .program = .of(0), .reads = &.{.of(0)}, .only = &.{}, .implied = false },
+    };
+
+    /// `r` comes back after each tile, reads no more once it is told to stop, and otherwise goes on to the end.
+    pub fn check(f: *Rejects, r: C.Reader, tiles: usize) !void {
+        try t.expect(try r.segment(0, 0));
+        for (1..3) |n| {
+            try t.expectEqual(.passed, std.meta.activeTag((try r.nextTile(0, .{})).?));
+            try t.expectEqual(n, f.asked);
+        }
+        for (0..2) |_| try t.expectEqual(null, try r.nextTile(0, .{ .stop = true }));
+        try t.expectEqual(2, f.asked);
+        try t.expect(try r.segment(0, 1));
+        var n: usize = 0;
+        while (try r.nextTile(0, .{})) |_| n += 1;
+        try t.expectEqual(tiles, n);
+        try t.expectEqual(2 + tiles, f.asked);
+    }
+};
+
+test "spine read: a reader comes back after each tile without a wanted row, and stops when it is told to" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20, .rows = 64 };
+    var f: Rejects = .{};
+    const r = try read.open(null, lease, src, Rejects.plan, 1, &.{}, f.evaluator());
+    defer r.deinit();
+    defer r.close();
+    try f.check(r, 8);
+}
+
+/// What a query writes, or the name of its error.
+fn answer(a: A, sql: []const u8, settings: @import("../choose.zig").Settings) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, settings, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = q.run(t.allocator, sink.sink()) catch |err| return @errorName(err);
+    return out.written();
+}
+
+test "spine read: queries answer and fail alike with the filter in the reader and after it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ helpers.texts, &.{
+            "n = 17",
+            "n = -1",
+            "n % 9000 = 5",
+            "n IS NULL",
+            "n IS NOT NULL AND n % 1000 < 3",
+            "s IS NULL",
+            "s LIKE '%7' AND n > 12000",
+            "n + 9223372036854775807 - 30000 > 0",
+            "n < 100 OR n + 9223372036854775807 - 15000 > 0",
+        } },
+        .{ "decimal_int96_page_index.parquet", &.{
+            "id = 1400",
+            "id = 1400 OR id = 2999",
+            "d9o IS NULL AND id > 1100",
+            "d18o > d18",
+            "id > 5000",
+            "id * 9223372036854775 > 0",
+        } },
+        .{ "nullable_mix.parquet", &.{ "a IS NULL", "a > 1", "a > b", "s IS NULL OR b IS NULL" } },
+    }) |case| for (case[1]) |where| for ([_][]const u8{ "SELECT *", "SELECT count(*) AS c" }) |select| {
+        const sql = try std.fmt.allocPrint(a, "{s} FROM 'ci/fixtures/parquet/{s}' WHERE {s}", .{ select, case[0], where });
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
+        failed += @intFromBool(std.mem.indexOfScalar(u8, want, '{') == null and want.len > 0);
+        for ([_]usize{ 1, 8, 32 }) |workers|
+            try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = workers, .all_workers = true }));
+        // The smallest limits aren't enough for a whole tile, and tiles get smaller.
+        for ([_]usize{ 64 << 20, 16 << 20 }) |memory|
+            try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = 2, .all_workers = true, .memory = memory }));
+    };
+    try t.expect(failed > 0);
+}

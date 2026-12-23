@@ -23,11 +23,11 @@ test "spine read: CSV projection through the driver contract" {
         .{ .name = "u", .meaning = .{ .int = .{} } },  .{ .name = "f", .meaning = .{ .float = .f64 } },                .{ .name = "dec", .meaning = .text },
         .{ .name = "ts", .meaning = .text },           .{ .name = "c", .meaning = .text },
     };
-    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{});
+    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{}, @import("tiles_tests.zig").none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const tile = (try r.nextTile(0, .{})).?.tile;
+    const tile = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(44, tile.columns[0].data.int[1]);
     try t.expectEqual(0, tile.columns[1].valid[0] & 2);
     try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.bytes[1]);

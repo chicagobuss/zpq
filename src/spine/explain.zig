@@ -109,7 +109,7 @@ pub const Explain = struct {
                     source.schema[by.column.index()].name,
                     if (by.nulls == .first) ", after null" else "",
                 });
-                if (read.filter != null) try e.out.writeAll("; the filter asks no more than this");
+                if (read.filter) |filter| if (filter.implied) try e.out.writeAll("; the filter asks no more than this");
             },
             else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {
                 .read => unreachable,

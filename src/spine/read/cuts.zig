@@ -49,6 +49,7 @@ pub const Segment = struct {
     /// keys still to come are no part of it.
     pub fn passes(s: Segment, plan: C.ReadPlan) ?C.ProgramId {
         const filter = plan.filter orelse return null;
+        if (!filter.implied) return null;
         for (plan.cuts) |cut| {
             if (cut == .column and s.judge(&.{cut}) != .every) return null;
         }
@@ -77,6 +78,15 @@ pub fn forFilterOnly(plan: C.ReadPlan, id: C.ColumnId) bool {
     return std.mem.indexOfScalar(C.ColumnId, filter.only, id) != null and !awaited(plan, id);
 }
 
+/// Whether it takes column `id` to say which rows are wanted. If all rows of the row group have `passed` the filter,
+/// that needs no column any more.
+pub fn decides(plan: C.ReadPlan, id: C.ColumnId, passed: bool) bool {
+    if (awaited(plan, id)) return true;
+    const filter = plan.filter orelse return false;
+    return !passed and std.mem.indexOfScalar(C.ColumnId, filter.reads, id) != null;
+}
+
+/// Whether keys of column `id` that the plan waited for are matched here.
 fn awaited(plan: C.ReadPlan, id: C.ColumnId) bool {
     for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) return true;
     return false;

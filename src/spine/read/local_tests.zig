@@ -2,6 +2,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const tools = @import("footer_tools.zig");
+const none = @import("tiles_tests.zig").none;
 const schema = @import("../../core/schema.zig");
 const t = std.testing;
 const lease = C.Lease{ .allocator = t.allocator, .bytes = 16 << 20 };
@@ -11,17 +12,17 @@ fn between(id: C.ColumnId, lower: i64, upper: ?i64) C.Cut {
     return .{ .column = .{ .id = id, .set = .{ .range = range }, .keep_null = false } };
 }
 test "spine read: local projection, independent workers and repeated files" {
-    const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = .of(0), .columns = &.{ .of(1), .of(0) } }, 2, &.{});
+    const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = .of(0), .columns = &.{ .of(1), .of(0) } }, 2, &.{}, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const x = (try r.nextTile(0, .{})).?.tile;
+    const x = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(0, x.first);
     try t.expectEqual(3, x.len);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
     try t.expect(try r.nextTile(1, .{ .stop = true }) == null);
     try t.expect(try r.segment(1, 2));
-    const y = (try r.nextTile(1, .{})).?.tile;
+    const y = (try r.nextTile(1, .{})).?.offer.tile;
     try t.expectEqualStrings("B", y.columns[1].data.bytes[0]);
     try t.expect(!try r.segment(1, 4));
     try t.expect(try r.nextTile(1, .{}) == null);
@@ -36,11 +37,11 @@ test "spine read: local projection, independent workers and repeated files" {
 test "spine read: dictionary, definition levels, raw bytes and bad footer" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
     for ([_]bool{ true, false }) |codes| {
-        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(1)}, .mode = if (codes) .codes else .raw }, 1, &.{});
+        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(1)}, .mode = if (codes) .codes else .raw }, 1, &.{}, none);
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0));
-        const offer = (try r.nextTile(0, .{})).?;
+        const offer = (try r.nextTile(0, .{})).?.offer;
         if (codes) {
             const x = offer.tile.columns[0];
             try t.expect(x.valid[0] & 3 == 2);
@@ -52,29 +53,29 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
             try t.expect(offer.frame.metadata != null);
         }
     }
-    try t.expectError(error.BadMagic, read.open(null, lease, .{ .name = "build.zig", .schema = &.{}, .paths = &.{ file, "build.zig" } }, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}));
+    try t.expectError(error.BadMagic, read.open(null, lease, .{ .name = "build.zig", .schema = &.{}, .paths = &.{ file, "build.zig" } }, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}, none));
 }
 
 test "spine read: text candidate holes preserve the physical cursor" {
     const wait: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) }, .cuts = &.{wait} };
     const key = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .bytes = &.{"a"} } }, .keep_null = false } }};
-    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key);
+    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const tile = (try r.nextTile(0, .{})).?.tile;
+    const tile = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(3, tile.first + tile.len);
     try t.expectEqual(2, tile.keep[0]);
 }
 
 test "spine read: code requests allow plain fallback" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
-    const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .codes }, 1, &.{});
+    const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .codes }, 1, &.{}, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const col = (try r.nextTile(0, .{})).?.tile.columns[0];
+    const col = (try r.nextTile(0, .{})).?.offer.tile.columns[0];
     try t.expect(col.data == .int);
     try t.expectEqual(-32767, col.data.int[1]);
 }
@@ -100,11 +101,11 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const fast = @import("../../core/writer/fastpath.zig");
     const src = C.Source{ .name = file, .schema = &.{} };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(1)}, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 1, 3)});
+    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 1, 3)}, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const f = (try r.nextTile(0, .{})).?.frame;
+    const f = (try r.nextTile(0, .{})).?.offer.frame;
     try t.expectEqualStrings(frame.format, f.format);
     const desc: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
     try t.expectEqual(0, desc.meta.row_groups.items.len);
@@ -117,11 +118,11 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     try t.expect(try r.segment(0, 1));
     try t.expect(try r.nextTile(0, .{}) == null);
 
-    const boundary = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 2, null)});
+    const boundary = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 2, null)}, none);
     defer boundary.deinit();
     defer boundary.close();
     try t.expect(try boundary.segment(0, 0));
-    const x = (try boundary.nextTile(0, .{})).?.tile;
+    const x = (try boundary.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(1, x.columns.len);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
 }
@@ -129,11 +130,11 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
 test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(0)}, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(0), std.math.minInt(i64), null)});
+    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(0), std.math.minInt(i64), null)}, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const x = (try r.nextTile(0, .{})).?.tile;
+    const x = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(0, x.columns[0].valid[0] & 1);
 }
 
@@ -144,11 +145,11 @@ test "spine read: local count uses only footer or CSV record boundaries" {
         .{ .name = file, .schema = fields },
         .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = &csv_fields },
     }, [_]usize{ 3, 10 }) |src, expected| {
-        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{} }, 1, &.{});
+        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{} }, 1, &.{}, none);
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0));
-        const x = (try r.nextTile(0, .{})).?.tile;
+        const x = (try r.nextTile(0, .{})).?.offer.tile;
         try t.expectEqual(0, x.columns.len);
         try t.expectEqual(0, x.first);
         try t.expectEqual(expected, x.len);
@@ -170,20 +171,20 @@ test "spine read: pin every path including a same-size replacement on the second
     try t.expect(src.facts == null); // CSV has no footer to establish any
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(0)} };
     {
-        const r = try read.open(null, lease, src, plan, 1, &.{});
+        const r = try read.open(null, lease, src, plan, 1, &.{}, none);
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 1));
-        try t.expectEqual(2, (try r.nextTile(0, .{})).?.tile.columns[0].data.int[0]);
+        try t.expectEqual(2, (try r.nextTile(0, .{})).?.offer.tile.columns[0].data.int[0]);
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = "k\n3\n" });
     try fs.rename(try std.fs.path.join(a, &.{ tmp.path, "new" }), src.paths[1]);
-    try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, &.{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, &.{}, none));
     var mixed = src;
     mixed.versions = &.{ "", src.versions[1] };
-    try t.expectError(error.SourceChanged, read.open(null, lease, mixed, plan, 1, &.{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, mixed, plan, 1, &.{}, none));
     mixed.versions = src.versions[0..1];
-    try t.expectError(error.InvalidSourceVersions, read.open(null, lease, mixed, plan, 1, &.{}));
+    try t.expectError(error.InvalidSourceVersions, read.open(null, lease, mixed, plan, 1, &.{}, none));
 }
 
 test "spine read: check the described Parquet file before parsing on the first open" {
@@ -197,7 +198,7 @@ test "spine read: check the described Parquet file before parsing on the first o
     var src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
     src.paths = &.{};
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
-    try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}, none));
 }
 
 test "spine read: facts cover all files, and what one row group leaves open stays unknown" {
@@ -349,11 +350,11 @@ test "spine read: columns behind one of an unknown type are read from their own 
     const src = try read.describe(null, arena.allocator(), t.allocator, "ci/fixtures/parquet/nested_key_shape.parquet");
     // 0 and 1 are the keys and values of a map, 2 is a timestamp.
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(5), .of(4) } };
-    const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{});
+    const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{}, none);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));
-    const x = (try r.nextTile(0, .{})).?.tile;
+    const x = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(60, x.len);
     try t.expectEqualSlices(f64, &.{ 0.5, 1.5, 2.5, 0.5 }, x.columns[0].data.double[0..4]);
     try t.expectEqualStrings("name1", x.columns[1].data.bytes[2]);

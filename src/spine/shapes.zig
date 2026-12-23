@@ -615,7 +615,7 @@ test "spine shapes: a tile that breaks a rule is told from one that only looks o
     var plan: c.ReadPlan = .{
         .source = .of(0),
         .columns = &.{.of(1)},
-        .filter = .{ .program = .of(3), .only = &.{.of(1)} },
+        .filter = .{ .program = .of(3), .reads = &.{.of(1)}, .only = &.{.of(1)}, .implied = false },
     };
     // The file has another column before the one that is read.
     const schema: c.Schema = &.{ .{ .name = "w", .meaning = .text }, field };

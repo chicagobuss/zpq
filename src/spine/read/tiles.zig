@@ -10,7 +10,8 @@ const Page = @import("feed.zig").Page;
 const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
-const lanesKept = @import("cuts.zig").lanesKept;
+const judging = @import("cuts.zig");
+const passing = @import("../passing.zig").passing;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
@@ -43,6 +44,9 @@ pub const Parts = struct {
 /// A row group's bytes: all that are wanted, or the pages as they are read.
 pub const From = union(enum) { parts: Parts, feeds: *Feeds };
 
+/// What a reader hands out, and how many rows it has gone on by.
+pub const Step = struct { next: C.Next, rows: usize };
+
 pub const Tiles = struct {
     a: A,
     /// The readers' pages and dictionaries. What one row group leaves, the next one uses again.
@@ -55,16 +59,31 @@ pub const Tiles = struct {
     /// The most rows in a tile, a power of two. If it is less than `grid`, tiles of a row group that is all here are
     /// divided, and all their ends stay.
     most: usize,
-    /// The same, but less where a page is damaged.
+    /// The same, but halved after a tile that can't be read, and doubled again after each one that can.
     rows: usize,
+    /// What evaluates the plan's filter, and the bytes it may take.
+    evaluator: C.Evaluator,
+    bytes: usize,
     /// The tile that was looked for last, undivided.
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
 
-    pub fn init(lease: C.Lease, workers: usize) Tiles {
+    pub fn init(
+        lease: C.Lease,
+        workers: usize,
+        evaluator: C.Evaluator,
+    ) Tiles {
         const a = lease.allocator;
         const most = lease.rows;
         std.debug.assert(std.math.isPowerOfTwo(most) and most <= grid);
-        return .{ .a = a, .pages = .init(a), .group = .of(a, lease.bytes, workers), .most = most, .rows = most };
+        return .{
+            .a = a,
+            .pages = .init(a),
+            .group = .of(a, lease.bytes, workers),
+            .most = most,
+            .rows = most,
+            .evaluator = evaluator,
+            .bytes = lease.bytes,
+        };
     }
 
     pub fn deinit(t: *Tiles) void {
@@ -96,11 +115,13 @@ pub const Tiles = struct {
         t.group.release();
     }
 
-    /// The rows from `from` on, at least one. `scratch` holds this tile and nothing else. The tile also borrows from
-    /// the readers until the next call.
+    /// The next tile, which begins with row `from`. If none of its rows is wanted, there is only their number.
+    /// `scratch` holds this tile and nothing else. The tile also borrows from the readers until the next call.
     ///
     /// Rows before the one that can't be read still come out, however large the tiles are. What is the matter with
-    /// that one is only said once it is asked for. After an error any row can be asked for again.
+    /// that one is only said once it is asked for. That it can't be read may also mean that the filter fails there. In
+    /// rows that the filter rejects, only what the filter itself reads can be damaged. After an error any row can be
+    /// asked for again.
     pub fn offer(
         t: *Tiles,
         scratch: *Scratch,
@@ -109,13 +130,13 @@ pub const Tiles = struct {
         plan: C.ReadPlan,
         from: usize,
         cuts: []const C.Cut,
-    ) !C.Offer {
+    ) !Step {
         if (from >= g.segment.rows) return error.BadCursor;
         while (true) {
             errdefer t.drop();
             if (t.at != from) try t.open(g, file, plan, from);
             const n = @min(g.segment.rows, try t.end(from), from - from % t.rows + t.rows) - from;
-            return t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
+            const out = t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
                 // Some of the readers may have gone on, and others not.
                 t.drop();
                 scratch.clear();
@@ -126,6 +147,9 @@ pub const Tiles = struct {
                 t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
                 continue;
             };
+            // The rows that failed may turn out not to be wanted. What follows them is as good as any.
+            t.rows = @min(t.most, 2 * t.rows);
+            return .{ .next = if (out) |one| .{ .offer = .{ .tile = one } } else .passed, .rows = n };
         }
     }
 
@@ -143,12 +167,16 @@ pub const Tiles = struct {
         // Of a feed only the page that is due is looked at. A tile that must be small ends with every page of texts,
         // so that no copies of one are held beside the next.
         for (t.columns) |*col| if (col.feed) |feed| {
+            // The feed lets go of the pages before that one, so the reader has to be past them.
+            try col.passPages();
+            if (feed.err) |err| return err;
             const page = try feed.begin(from) orelse continue;
             if (col.cast.lane == .bytes and (page - from >= least or t.most < grid)) to = @min(to, page);
         };
         return to;
     }
 
+    /// The `n` rows from `from` on. Null if none of them is wanted: then only the columns that decide it were decoded.
     fn tile(
         t: *Tiles,
         a: A,
@@ -157,19 +185,32 @@ pub const Tiles = struct {
         from: usize,
         n: usize,
         cuts: []const C.Cut,
-    ) !C.Offer {
+    ) !?C.Tile {
+        const chunk = t.group.allocator();
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, t.columns) |*out, *col| out.* = try col.next(a, t.group.allocator(), g.segment.n, n);
-        const keep = try lanesKept(a, plan, cols, n, cuts);
-        t.at = from + n;
-        return .{ .tile = .{
+        for (cols, t.columns) |*out, *col|
+            out.* = if (col.decides) try col.next(a, chunk, g.segment.n, n) else .{ .data = .omitted };
+        var out: C.Tile = .{
             .columns = cols,
             .len = n,
             .segment = g.segment.n,
             .first = from,
-            .keep = keep,
+            .keep = try judging.lanesKept(a, plan, cols, n, cuts),
             .passed_filter = g.passed,
-        } };
+        };
+        var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
+        if (any and out.passed_filter == null) if (plan.filter) |filter| {
+            const passes = try t.evaluator.eval(filter.program, out, .{ .allocator = a, .bytes = t.bytes });
+            const keep = try a.alloc(u64, (n + 63) / 64);
+            any = try passing(keep, passes, out);
+            out.keep = keep;
+            out.passed_filter = filter.program;
+        };
+        for (cols, t.columns) |*to, *col| if (!col.decides) {
+            if (any) to.* = try col.next(a, chunk, g.segment.n, n) else col.behind += n;
+        };
+        t.at = from + n;
+        return if (any) out else null;
     }
 
     fn open(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
@@ -183,6 +224,7 @@ pub const Tiles = struct {
         const codes = plan.mode == .codes;
         for (columns, plan.columns, 0..) |*col, id, i| {
             const span = try g.chunk(plan, id, std.math.maxInt(usize)) orelse continue; // nobody will look at it
+            col.decides = judging.decides(plan, id, g.passed != null);
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
             const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
@@ -246,6 +288,8 @@ const Column = struct {
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
     cast: Cast = undefined,
+    /// Whether it takes this column to say which rows are wanted. The others are read after that.
+    decides: bool = false,
     /// Where its pages end, if it has texts and they are all here.
     text: ?Pages = null,
     /// Where its pages come from if they aren't.
@@ -254,6 +298,15 @@ const Column = struct {
     behind: usize = 0,
     /// The chunk's one dictionary in the column's lane.
     dictionary: ?C.Plain = null,
+
+    /// Pass over the pages that have none but rows to pass. One that can't be passed over fails who wants a row after it.
+    fn passPages(col: *Column) error{OutOfMemory}!void {
+        const r = if (col.reader) |*r| r else return;
+        while (col.behind > 0) {
+            const rows = r.passPage(col.behind) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory;
+            col.behind -= rows orelse return;
+        }
+    }
 
     /// `a` is for the tile, `chunk` for as long as the reader lives.
     fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize) !C.Column {

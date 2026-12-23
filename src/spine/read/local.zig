@@ -107,7 +107,7 @@ const Local = struct {
         w.idle = false;
         return true;
     }
-    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
+    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
         const r = get(ctx);
         const w = &r.workers[id];
         w.scratch.clear();
@@ -121,17 +121,22 @@ const Local = struct {
             return null;
         }
         try file.map.intact(file.path);
-        const offer = try r.decode(w);
-        w.len = if (offer == .tile) offer.tile.len else w.segment.rows - w.from;
-        return offer;
+        const step = try r.decode(w);
+        // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
+        if (step.next == .passed) try file.map.intact(file.path);
+        w.len = step.rows;
+        return step.next;
     }
-    fn decode(r: *Local, w: *Worker) !C.Offer {
-        if (w.piece.csv) |b| return b.offer(w.scratch.allocator(), r.plan, r.cuts);
+    fn decode(r: *Local, w: *Worker) !tiles.Step {
+        const left = w.segment.rows - w.from;
+        if (w.piece.csv) |b|
+            return .{ .next = .{ .offer = try b.offer(w.scratch.allocator(), r.plan, r.cuts) }, .rows = left };
         const bytes = w.piece.file.map.bytes;
         if (r.plan.mode == .raw) {
             const span = w.group.spans[0];
             const part = bytes[span.start..][0..span.len];
-            if (try w.group.whole(w.scratch.allocator(), part, r.cuts)) |frame| return frame;
+            if (try w.group.whole(w.scratch.allocator(), part, r.cuts)) |frame|
+                return .{ .next = .{ .offer = frame }, .rows = left };
         }
         const all: P.Span = .{ .start = 0, .len = bytes.len };
         const from: tiles.From = .{ .parts = .{ .spans = &.{all}, .bytes = bytes } };
@@ -168,7 +173,15 @@ const Local = struct {
     }
 };
 
-pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
+pub fn open(
+    ctx: ?*anyopaque,
+    lease: C.Lease,
+    source: C.Source,
+    plan: C.ReadPlan,
+    workers: usize,
+    cuts: []const C.Cut,
+    evaluator: C.Evaluator,
+) !C.Reader {
     const r = try lease.allocator.create(Local);
     r.* = .{
         .plan = plan,
@@ -235,7 +248,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
-        .tiles = .init(lease, workers),
+        .tiles = .init(lease, workers, evaluator),
         .group_arena = .init(lease.allocator),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };

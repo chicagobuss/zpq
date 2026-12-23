@@ -324,7 +324,8 @@ const RunningAttempt = struct {
             } };
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts);
+        const evaluator = a.query.plan.bound.evaluator;
+        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, evaluator);
     }
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {
@@ -522,8 +523,11 @@ const Worker = struct {
             }
             const n = arm.phase.before + segment;
             var stop = false;
-            while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |offer| {
-                try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
+            while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |came| {
+                switch (came) {
+                    .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
+                    .passed => {},
+                }
                 stop = w.hasEnough() or !arm.needs(segment);
             }
             if (stop) return;

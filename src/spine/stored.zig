@@ -90,7 +90,7 @@ fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
     return true;
 }
 
-fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
+fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
     const s = of(ctx);
     const at = &s.at[worker];
     const n = at.segment orelse return null;
@@ -109,7 +109,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
         },
     };
     tile.first = 0;
-    return .{ .tile = tile };
+    return .{ .offer = .{ .tile = tile } };
 }
 
 fn gather(groups: c.GroupTable, from: usize, len: usize, lease: c.Lease) !c.Tile {

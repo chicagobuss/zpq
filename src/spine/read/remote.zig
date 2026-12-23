@@ -301,7 +301,7 @@ const Remote = struct {
     ///
     /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
     /// goes out, and who waits here has none that others could be waiting for.
-    fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Offer {
+    fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Next {
         const tile = p.decoded;
         if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
             r.change.waitUncancelable(io, &r.lock);
@@ -311,26 +311,28 @@ const Remote = struct {
         r.tiles += tile;
         p.state = .lent;
         r.lock.unlock(io);
-        const offer = r.decode(p, w);
+        const step = r.decode(p, w);
         r.lock.lockUncancelable(io);
-        if (offer) |o| {
+        if (step) |one| {
+            // Also if there is no tile: the next call takes back what this one took.
             w.lent = true;
-            w.len = if (o == .tile) o.tile.len else p.rows - w.from;
-            return o;
+            w.len = one.rows;
+            return one.next;
         } else |err| {
             r.giveBack(p);
             p.state = .here; // nothing was handed out
             return err;
         }
     }
-    fn decode(r: *Remote, p: *const Piece, w: *Worker) !C.Offer {
+    fn decode(r: *Remote, p: *const Piece, w: *Worker) !tiles.Step {
         if (w.group == null) {
             _ = w.group_arena.reset(.free_all);
             w.group = try r.parse(w.group_arena.allocator(), p);
         }
         const g = w.group.?;
         if (r.plan.mode == .raw and p.feeds == null)
-            if (try g.whole(w.scratch.allocator(), p.bytes, r.cuts)) |frame| return frame;
+            if (try g.whole(w.scratch.allocator(), p.bytes, r.cuts)) |frame|
+                return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from };
         const from: tiles.From = if (p.feeds) |feeds|
             .{ .feeds = feeds }
         else
@@ -360,7 +362,7 @@ const Remote = struct {
         }
         return true;
     }
-    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
+    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
         const r = get(ctx);
         const w = &r.workers[id];
         w.scratch.clear();
@@ -372,7 +374,7 @@ const Remote = struct {
         if (fb.stop or w.from == p.rows) r.leave(w, p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
-            .here => if (try r.lend(w, p)) |offer| return offer,
+            .here => if (try r.lend(w, p)) |step| return step,
             .failed => return p.err.?,
             .waiting, .coming => {
                 if (r.claim(n)) |q| {
@@ -478,6 +480,7 @@ pub fn open(
     plan: C.ReadPlan,
     workers: usize,
     cuts: []const C.Cut,
+    evaluator: C.Evaluator,
 ) !C.Reader {
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
@@ -541,7 +544,7 @@ pub fn open(
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
-        .tiles = .init(lease, workers),
+        .tiles = .init(lease, workers, evaluator),
         .group_arena = .init(lease.allocator),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };

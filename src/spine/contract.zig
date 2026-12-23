@@ -383,10 +383,25 @@ pub const ReadPlan = struct {
     /// Preserve bound slot order.
     columns: []const ColumnId,
     cuts: []const Cut = &.{},
-    /// Only set when the static column cuts together imply this exact filter.
-    /// If the entire chunk passes, READ may omit these filter-only columns
-    /// and mark the tile. Otherwise lend every slot for ordinary evaluation.
-    filter: ?struct { program: ProgramId, only: []const ColumnId } = null,
+    /// The filter of the rows step right after this read. READ may evaluate it
+    /// on the columns it reads, and then leave the others undecoded where no
+    /// row passes. It marks a tile with it, and lends none if no row passes.
+    /// A reader that doesn't evaluate it lends every slot for that step.
+    ///
+    /// An error counts from its row on: rows before it go out first, and it
+    /// comes only if that row is still wanted. Damage among the values of
+    /// rejected rows alone is no error.
+    filter: ?struct {
+        program: ProgramId,
+        /// All that the program reads.
+        reads: []const ColumnId,
+        /// Columns that nothing but this filter reads.
+        only: []const ColumnId,
+        /// The static column cuts together imply the filter. Only then does it
+        /// take no evaluation where an entire chunk passes them. READ may then
+        /// omit the filter-only columns, or forward a raw frame.
+        implied: bool,
+    } = null,
     /// Raw is for identity copies. Forward a filtered frame only with proof
     /// of the whole predicate, including NULLs. Otherwise send tiles.
     mode: enum { decoded, codes, raw } = .decoded,
@@ -496,7 +511,8 @@ pub const Tile = struct {
     /// hold an out-of-range dictionary code or a number outside its SQL type. Check keep before indexing by a code or
     /// doing anything that could fail on that lane. Excluded lanes must never affect the result or cause an error.
     keep: []const u64 = &.{},
-    /// The matching rows step skips this predicate and clears the proof on use.
+    /// This filter is true for every kept lane. The matching rows step skips it
+    /// and clears the mark on use.
     passed_filter: ?ProgramId = null,
 
     pub fn position(t: Tile, lane: usize) !Position {
@@ -520,6 +536,11 @@ pub const Frame = struct {
     retain: *const fn (Frame, std.mem.Allocator) anyerror!Frame,
 };
 pub const Offer = union(enum) { tile: Tile, frame: Frame };
+/// What one call of a reader came to. `passed`: it went over at most a tile of
+/// rows, at least one, and none of them is wanted. It returns instead of
+/// searching on, because only the driver knows whether the segment is still
+/// needed. No step hears of it.
+pub const Next = union(enum) { offer: Offer, passed };
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.
 pub const Membership = union(enum) {
@@ -631,6 +652,8 @@ pub const Open = *const fn (
     plan: ReadPlan,
     workers: usize,
     initial: []const Cut,
+    /// For ReadPlan.filter, by any worker. It outlives the reader.
+    evaluator: Evaluator,
 ) anyerror!Reader;
 pub const Reader = struct {
     ctx: *anyopaque,
@@ -644,7 +667,7 @@ pub const Reader = struct {
     promising: ?usize = null,
     pub const VTable = struct {
         segment: *const fn (*anyopaque, usize, usize) anyerror!bool,
-        nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Offer,
+        nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Next,
         pump: ?*const fn (*anyopaque) void = null,
         close: *const fn (*anyopaque) void,
         deinit: *const fn (*anyopaque) void,
@@ -666,7 +689,7 @@ pub const Reader = struct {
     /// This is safe repeatedly, between segments, after errors and after close.
     /// Propagate OutOfMemory to the driver without shrinking the tile or
     /// retrying locally.
-    pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Offer {
+    pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Next {
         return r.vtable.nextTile(r.ctx, worker, feedback);
     }
     /// One synchronous range at a time per caller. Refill on completion until
@@ -924,7 +947,7 @@ test "proof of a filter preserves slot numbers when a column is omitted" {
             .source = .of(0),
             .columns = &.{ .of(7), .of(3) },
             .cuts = &.{.{ .column = .{ .id = .of(7), .set = .all, .keep_null = false } }},
-            .filter = .{ .program = .of(9), .only = &.{.of(7)} },
+            .filter = .{ .program = .of(9), .reads = &.{.of(7)}, .only = &.{.of(7)}, .implied = true },
         };
         const tile: Tile = .{
             .len = 1,

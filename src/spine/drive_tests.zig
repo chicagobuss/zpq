@@ -90,7 +90,8 @@ pub fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt
 
 // ---- the disk ----
 
-const Piece = union(enum) { rows: []const i64, damage };
+/// `passed` rows were read and none of them is wanted.
+const Piece = union(enum) { rows: []const i64, damage, passed };
 pub const File = []const []const Piece;
 
 const Disk = struct {
@@ -100,7 +101,7 @@ const Disk = struct {
     /// How many workers can hold a tile at once before there is no memory for one more.
     room: usize = none,
     /// Reading this segment takes until so many others have been read, or until nobody reads on for a while.
-    slow: ?struct { segment: usize, others: usize } = null,
+    slow: ?Slow = null,
     /// How many segments were finished when the slow one went on.
     finished_early: usize = 0,
     /// What the reader says of its first segments, and how often a later one was begun before those were through.
@@ -109,10 +110,12 @@ const Disk = struct {
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
     key: ?i64 = null,
+    /// How many tiles without a wanted row were read.
+    passed: std.atomic.Value(u32) = .init(0),
     /// Workers that hold a tile.
     holding: std.atomic.Value(u32) = .init(0),
 
-    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut) anyerror!c.Reader {
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, _: c.Evaluator) anyerror!c.Reader {
         const disk: *Disk = @ptrCast(@alignCast(ctx.?));
         for (cuts) |cut| if (cut.column.set == .keys) {
             disk.key = cut.column.set.keys.int[0];
@@ -131,6 +134,8 @@ const Disk = struct {
         const vtable = if (plan.window.jobs > 0) &with_pump else &without;
         return .{ .ctx = input, .vtable = vtable, .promising = disk.promising };
     }
+
+    const Slow = struct { segment: usize, others: usize, patience: usize = 2000 };
 
     const without: c.Reader.VTable = .{
         .segment = Input.segment,
@@ -178,7 +183,7 @@ const Input = struct {
         return true;
     }
 
-    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) anyerror!?c.Offer {
+    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) anyerror!?c.Next {
         const in = of(ctx);
         const lane = &in.lanes[worker];
         in.giveBack(lane);
@@ -186,7 +191,7 @@ const Input = struct {
         while (!feedback.stop and in.oldest() +| in.disk.window < n)
             std.Thread.yield() catch {};
         if (in.disk.slow) |slow| if (slow.segment == n and lane.piece == 0) {
-            var patience: usize = 2000;
+            var patience = slow.patience;
             while (in.closed() < slow.others and patience > 0) : (patience -= 1) std.Thread.yield() catch {};
             in.disk.finished_early = @max(in.disk.finished_early, in.closed());
         };
@@ -204,11 +209,15 @@ const Input = struct {
         defer lane.piece += 1;
         switch (in.file[n][lane.piece]) {
             .damage => return error.DamagedPage,
+            .passed => {
+                _ = in.disk.passed.fetchAdd(1, .monotonic);
+                return .passed;
+            },
             .rows => |rows| {
                 @memcpy(lane.buffer[0..rows.len], rows);
                 defer lane.row += rows.len;
                 lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
-                return .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } };
+                return .{ .offer = .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } } };
             },
         }
     }
@@ -640,6 +649,34 @@ test "a damaged page after a LIMIT is never an error, and one before it always i
             try often(&bench, &.{attemptOf(shape, workers, &.{})}, error.DamagedPage);
         }
     };
+}
+
+test "rows that aren't wanted reach no step, and their segment ends like any other" {
+    const file: File = &.{
+        &.{ .passed, rowsOf(&.{ 1, 2 }), .passed },
+        &.{ .passed, .passed },
+        &.{ rowsOf(&.{3}), .passed, rowsOf(&.{ 4, 5 }) },
+        &.{.passed},
+    };
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{file}, .window = 2 } };
+        try often(&bench, &.{attemptOf(in_order, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+        try std.testing.expectEqual(200 * 6, bench.disk.passed.load(.monotonic));
+    }
+}
+
+test "a worker that finds no wanted row still hears after each tile that its segment isn't needed" {
+    const nothing: []const Piece = &@as([50]Piece, @splat(.passed));
+    // The later segment begins once the first is through, which has the rows for the LIMIT or fails.
+    const slow: Disk.Slow = .{ .segment = 1, .others = 1, .patience = none };
+    for ([_]usize{ 2, 8 }) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{&.{ &.{rowsOf(&.{ 1, 2, 3, 4, 5 })}, nothing }}, .slow = slow } };
+        try often(&bench, &.{attemptOf(limited, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+        try std.testing.expect(bench.disk.passed.load(.monotonic) <= 200);
+        bench = .{ .disk = .{ .files = &.{&.{ &.{.damage}, nothing }}, .slow = slow } };
+        try often(&bench, &.{attemptOf(limited, workers, &.{})}, error.DamagedPage);
+        try std.testing.expect(bench.disk.passed.load(.monotonic) <= 200);
+    }
 }
 
 test "a row that cannot be written is an error even when the LIMIT is met" {

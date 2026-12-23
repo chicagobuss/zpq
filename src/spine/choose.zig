@@ -211,7 +211,7 @@ const Planner = struct {
                 if (!p.scan_all) if (rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
                     for (demands.list.items) |one| try p.narrow(from, relation.inputs[0], one.slot, .{ .demand = one });
-                    if (demands.exact) try p.settle(from, relation.inputs[0], rows);
+                    try p.settle(from, relation.inputs[0], rows, demands.exact);
                 };
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
                 return from;
@@ -369,20 +369,29 @@ const Planner = struct {
         }
     }
 
-    /// The filter of `rows` asks no more of source `id` than the read's cuts do. Where the reader sees that a whole row
-    /// group passes, the filter has no work, and columns that only it reads need not be there.
-    fn settle(p: *Planner, from: []const Draft, id: c.RelationId, rows: c.RowsPlan) !void {
+    /// Tell the read of source `id` the filter of `rows`, so that it can begin with the columns that the filter reads.
+    /// If the filter is `implied`, it asks no more than the read's cuts do. Where the reader sees that a whole row group
+    /// passes them, the filter has no work, and columns that only it reads need not be there.
+    fn settle(p: *Planner, from: []const Draft, id: c.RelationId, rows: c.RowsPlan, implied: bool) !void {
         const relation = p.relationAt(id);
         if (relation.does != .source) return;
         const columns = relation.does.source.columns;
+        const slots = p.programs.of(rows.filter.?).reads;
+        const reads = try p.arena.alloc(c.ColumnId, slots.len);
         var only: std.ArrayList(c.ColumnId) = .empty;
-        for (p.programs.of(rows.filter.?).reads) |slot| {
+        for (slots, reads) |slot, *column| {
+            column.* = columns[slot];
             const wanted = if (rows.project) |proj| for (proj) |program| {
                 if (std.mem.indexOfScalar(usize, p.programs.of(program).reads, slot) != null) break true;
             } else false else true;
             if (!wanted) try only.append(p.arena, columns[slot]);
         }
-        for (from) |one| p.stepAt(one.read).op.read.filter = .{ .program = rows.filter.?, .only = only.items };
+        for (from) |one| p.stepAt(one.read).op.read.filter = .{
+            .program = rows.filter.?,
+            .reads = reads,
+            .only = only.items,
+            .implied = implied,
+        };
     }
 
     // ---- quicker ways ----

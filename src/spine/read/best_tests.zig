@@ -5,6 +5,7 @@ const rows = @import("../work/rows.zig");
 const read = @import("../read.zig");
 const schema = @import("../../core/schema.zig");
 const tools = @import("footer_tools.zig");
+const none = @import("tiles_tests.zig").none;
 const query = @import("../query.zig");
 const A = std.mem.Allocator;
 
@@ -13,7 +14,7 @@ const Seen = struct { known: usize = 0, moved: usize = 0, nulls: usize = 0 };
 /// Read all of `src` best first. Whatever comes after a visit must be no better than the reader said there.
 fn check(a: A, src: C.Source, by: C.BestFirst, cuts: []const C.Cut, seen: *Seen) !void {
     const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{by.column}, .best_first = by, .cuts = cuts };
-    const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 256 << 20 }, src, p, 1, cuts);
+    const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 256 << 20 }, src, p, 1, cuts, none);
     defer r.deinit();
     defer r.close();
     const rest = r.vtable.rest orelse return;
@@ -21,7 +22,8 @@ fn check(a: A, src: C.Source, by: C.BestFirst, cuts: []const C.Cut, seen: *Seen)
     var bests: std.ArrayList(?C.Column) = .empty; // as told after each visit
     var n: usize = 0;
     while (try r.segment(0, n)) : (n += 1) {
-        while (try r.nextTile(0, .{})) |offer| {
+        while (try r.nextTile(0, .{})) |next| {
+            const offer = next.offer;
             const x = offer.tile;
             const been = try places.getOrPut(a, x.segment);
             try t.expectEqual(x.first > 0, been.found_existing);
@@ -128,7 +130,7 @@ test "spine read: a footer that promises the best rows falsely costs time and no
         defer q.deinit();
         try claim(null, q.arena.allocator(), q.bound.sources[0], 0, &claims);
         for (q.plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .read) {
-            const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 64 << 20 }, q.bound.sources[0], step.op.read, workers, &.{});
+            const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 64 << 20 }, q.bound.sources[0], step.op.read, workers, &.{}, none);
             defer r.deinit();
             defer r.close();
             try t.expectEqual(1, r.promising);

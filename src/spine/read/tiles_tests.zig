@@ -17,14 +17,28 @@ const From = @import("tiles.zig").From;
 const Tiles = @import("tiles.zig").Tiles;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 
-const File = struct {
+/// For tests of readers whose plans have no filter to evaluate.
+pub const none: C.Evaluator = .{ .ctx = undefined, .evaluate = noProgram };
+fn noProgram(_: *const anyopaque, _: C.ProgramId, _: C.Tile, _: C.Lease) anyerror!C.Column {
+    return error.UnknownExpression;
+}
+
+/// Also for tests: every program is a condition that all rows meet.
+pub const all_pass: C.Evaluator = .{ .ctx = undefined, .evaluate = allPass };
+fn allPass(_: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+    const yes = try lease.allocator.alloc(bool, tile.len);
+    @memset(yes, true);
+    return .{ .data = .{ .boolean = yes } };
+}
+
+pub const File = struct {
     name: []const u8,
     bytes: []u8,
     meta: *const schema.FileMetaData,
     columns: []const C.ColumnId,
     all: [1]parquet.Span,
 
-    fn open(a: A, name: []const u8) !File {
+    pub fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
         const src = try read.describe(null, a, t.allocator, path);
         var columns: std.ArrayList(C.ColumnId) = .empty;
@@ -42,16 +56,16 @@ const File = struct {
             .columns = columns.items,
         };
     }
-    fn parts(f: *const File) From {
+    pub fn parts(f: *const File) From {
         return .{ .parts = .{ .spans = f.all[0..1], .bytes = f.bytes } };
     }
-    fn group(f: File, a: A, plan: C.ReadPlan, n: usize) !parquet.RowGroup {
+    pub fn group(f: File, a: A, plan: C.ReadPlan, n: usize) !parquet.RowGroup {
         return .init(a, f.meta, n, &f.meta.row_groups.items[n], f.bytes.len, plan);
     }
 };
 
 /// The rows of one row group as text, and the error that ended them.
-const Text = struct {
+pub const Text = struct {
     out: std.ArrayList(u8) = .empty,
     /// Where each row begins.
     starts: std.ArrayList(usize) = .empty,
@@ -59,7 +73,7 @@ const Text = struct {
     ids: usize = 0,
     parts: usize = 0,
 
-    fn add(d: *Text, a: A, x: C.Tile) !void {
+    pub fn add(d: *Text, a: A, x: C.Tile) !void {
         try t.expectEqual(d.starts.items.len, x.first);
         for (x.columns) |col| if (col.data == .dictionary) {
             if (col.data.dictionary.id != null) d.ids += 1;
@@ -96,7 +110,7 @@ const Text = struct {
         return d;
     }
     /// The same in tiles of at most `most` rows, from row `from` on. All rows before it are left empty.
-    fn tiles(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
+    pub fn tiles(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
         return rowsOf(a, f.parts(), g, plan, most, from);
     }
     /// With the pages coming one by one, and `room` bytes of them held at a time.
@@ -108,19 +122,21 @@ const Text = struct {
     fn rowsOf(a: A, file: From, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
         var d: Text = .{};
         for (0..from) |_| try d.starts.append(a, 0);
-        var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1);
+        var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1, none);
         defer x.deinit();
         var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
         defer scratch.deinit();
         while (d.starts.items.len < g.segment.rows) {
             scratch.clear();
-            const offer = x.offer(&scratch, g, file, plan, d.starts.items.len, &.{}) catch |err| {
+            const step = x.offer(&scratch, g, file, plan, d.starts.items.len, &.{}) catch |err| {
                 d.failed = err;
                 break;
             };
-            try t.expect(offer.tile.len <= most and offer.tile.first % most + offer.tile.len <= most);
+            const tile = step.next.offer.tile;
+            try t.expectEqual(tile.len, step.rows);
+            try t.expect(tile.len <= most and tile.first % most + tile.len <= most);
             d.parts += 1;
-            try d.add(a, offer.tile);
+            try d.add(a, tile);
         }
         return d;
     }
@@ -388,11 +404,11 @@ test "spine read: tiles hold a column's values in the type that all files agree 
 }
 
 /// A file of nine columns, each with a page of 1024 rows and one of 476 in each row group.
-fn paged(a: A) !File {
+pub fn paged(a: A) !File {
     return .open(a, "decimal_int96_page_index.parquet");
 }
 /// Where page `n` of the data pages of a column is.
-fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, id: C.ColumnId, n: usize) ![]u8 {
+pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, id: C.ColumnId, n: usize) ![]u8 {
     const span = (try g.chunk(plan, id, f.bytes.len)).?;
     var at = span.start;
     var left = n;
@@ -459,7 +475,7 @@ test "spine read: tiles go on from any row" {
 }
 
 /// Two row groups of 20,000 rows. A page of texts has 8,193 of them, and the last text of the first is very long.
-const texts = "text_page_ends.parquet";
+pub const texts = "text_page_ends.parquet";
 
 test "spine read: a page of plain texts ends a tile too, and in smaller tiles it still does" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -472,7 +488,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     for (0..3) |n| opened = @max(opened, (try Page.read(try page(f, g, plan, f.columns[0], n))).opened);
     var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
     var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10, .rows = 16 << 10 }, 1);
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10, .rows = 16 << 10 }, 1, none);
     defer x.deinit();
     var scratch: Scratch = .of(charged.allocator(), 64 << 10, 1);
     defer scratch.deinit();
@@ -480,7 +496,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     // The first page is followed by a multiple of 16K, the second and third come too soon or not at all.
     for ([_]usize{ 8193, 16384, 20000 }) |end| {
         scratch.clear();
-        const tile = (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile;
+        const tile = (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).next.offer.tile;
         try t.expectEqual(row, tile.first);
         row += tile.len;
         try t.expectEqual(end, row);
@@ -496,7 +512,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     budget.limit = opened + (128 << 10);
     while (row < g.segment.rows) {
         scratch.clear();
-        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
+        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).next.offer.tile.len;
         try t.expect(row % 1024 == 0 or row == 8193 or row == 20000);
         ends += @intFromBool(row == 8193);
     }
@@ -581,7 +597,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             const feeds: *Feeds = try .init(short.allocator(), .{ .mapped = f.bytes }, g, plan, 1);
             defer feeds.deinit();
             const file: From = if (fed) .{ .feeds = feeds } else f.parts();
-            var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20, .rows = 1024 }, 1);
+            var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20, .rows = 1024 }, 1, none);
             defer x.deinit();
             var scratch: Scratch = .of(short.allocator(), 64 << 20, 1);
             defer scratch.deinit();
@@ -589,12 +605,12 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             var got: Text = .{};
             while (got.starts.items.len < g.segment.rows) {
                 scratch.clear();
-                const offer = x.offer(&scratch, g, file, plan, got.starts.items.len, &.{}) catch |err| {
+                const step = x.offer(&scratch, g, file, plan, got.starts.items.len, &.{}) catch |err| {
                     try t.expectEqual(error.OutOfMemory, err);
                     short.left = std.math.maxInt(usize);
                     continue;
                 };
-                try got.add(a, offer.tile);
+                try got.add(a, step.next.offer.tile);
             }
             try t.expectEqualStrings(want.out.items, got.out.items);
             if (!short.failed) break;
@@ -613,7 +629,7 @@ test "spine read: a worker holds a page and a tile, not the row group" {
     try t.expectEqual(100_000, g.segment.rows);
     var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
     var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 20, .rows = 16 << 10 }, 1);
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 20, .rows = 16 << 10 }, 1, none);
     defer x.deinit();
     var scratch: Scratch = .of(charged.allocator(), 64 << 20, 1);
     defer scratch.deinit();
@@ -621,7 +637,7 @@ test "spine read: a worker holds a page and a tile, not the row group" {
     var most: usize = 0;
     while (row < g.segment.rows) {
         scratch.clear();
-        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
+        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).next.offer.tile.len;
         most = @max(most, budget.used.load(.monotonic));
     }
     try t.expect(most < g.decoded(plan) / 3);
@@ -646,7 +662,7 @@ test "spine read: once the first row groups are through, tiles ask for no more m
             for (&asked, [_]usize{ 16, 64 }) |*count, segments| {
                 // Whether a block can grow where it is depends on its address, so none can here.
                 var under: std.testing.FailingAllocator = .init(t.allocator, .{ .resize_fail_index = 0 });
-                var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 1 << 30, .rows = 16 << 10 }, 1);
+                var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 1 << 30, .rows = 16 << 10 }, 1, none);
                 defer x.deinit();
                 x.group = .of(under.allocator(), 1 << 30, 1);
                 var scratch: Scratch = .of(under.allocator(), 1 << 30, 1);
@@ -657,7 +673,7 @@ test "spine read: once the first row groups are through, tiles ask for no more m
                     var row: usize = 0;
                     while (row < g.segment.rows) {
                         scratch.clear();
-                        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
+                        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).next.offer.tile.len;
                     }
                     scratch.clear();
                     x.close();

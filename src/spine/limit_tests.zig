@@ -122,10 +122,11 @@ const Crowd = struct {
         plan: c.ReadPlan,
         workers: usize,
         cuts: []const c.Cut,
+        evaluator: c.Evaluator,
     ) !c.Reader {
         const r = try t.allocator.create(Crowd);
         errdefer t.allocator.destroy(r);
-        const inner = try read.open(transport, lease, source, plan, workers, cuts);
+        const inner = try read.open(transport, lease, source, plan, workers, cuts, evaluator);
         r.* = .{ .inner = inner, .workers = workers, .vtable = .{
             .segment = segment,
             .nextTile = nextTile,
@@ -142,13 +143,13 @@ const Crowd = struct {
     fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
         return get(ctx).inner.segment(worker, n);
     }
-    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
+    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
         const r = get(ctx);
-        const offer = try r.inner.nextTile(worker, feedback) orelse return null;
+        const next = try r.inner.nextTile(worker, feedback) orelse return null;
         // Some may have left, so nobody waits for long.
         const all = r.came.fetchAdd(1, .monotonic) + r.workers;
         for (0..50) |_| if (r.came.load(.monotonic) < all) std.Thread.yield() catch {} else break;
-        return offer;
+        return next;
     }
     fn rest(ctx: *anyopaque, n: usize) c.Rest {
         const inner = get(ctx).inner;

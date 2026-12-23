@@ -125,7 +125,6 @@ test "first groups: the same as when all groups are made" {
         "SELECT s, count(DISTINCT v) AS n FROM '{s}' GROUP BY s ORDER BY s DESC NULLS LAST LIMIT 5",
         "SELECT k, s, count(*) AS n FROM '{s}' GROUP BY k, s ORDER BY k, s LIMIT 9",
         "SELECT s, k, max(d) AS m FROM '{s}' GROUP BY s, k ORDER BY k DESC NULLS LAST, s LIMIT 9",
-        "SELECT v % 3 AS r, k, count(*) AS n FROM '{s}' GROUP BY v % 3, k ORDER BY k, r LIMIT 9",
         "SELECT k, sum(v) AS s FROM '{s}' WHERE v < 100 GROUP BY k ORDER BY k LIMIT 3",
         "SELECT k, sum(v) FILTER (WHERE v < 100) AS s FROM '{s}' GROUP BY k ORDER BY k LIMIT 3",
         "SELECT sum(v) AS s FROM '{s}' WHERE k > 700 GROUP BY k ORDER BY k LIMIT 3",
@@ -155,6 +154,8 @@ test "first groups: what fails for a group that nobody asked for still fails" {
         .{ "SELECT x FROM (SELECT k, 1 // k AS x FROM '{s}' GROUP BY k) ORDER BY k DESC NULLS LAST LIMIT 1", true },
         .{ "SELECT k, sum(1 // k) AS x FROM '{s}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 1", true },
         .{ "SELECT k, sum(v) AS x FROM '{s}' WHERE 1 // k = 0 GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 1", true },
+        // This can't fail, but the plan only knows it of plain columns.
+        .{ "SELECT v % 3 AS r, k, count(*) AS n FROM '{s}' GROUP BY v % 3, k ORDER BY k, r LIMIT 9", false },
         // Counts of texts are looked for in much the same way. One text comes only once.
         .{ "SELECT s, count(*) AS n, 1 // (count(*) - 1) AS x FROM '{s}' GROUP BY s ORDER BY n DESC LIMIT 1", true },
         .{ "SELECT s, count(*) AS n FROM '{s}' GROUP BY s ORDER BY n DESC LIMIT 1", false },

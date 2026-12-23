@@ -60,7 +60,7 @@ pub const Program = struct {
         /// A sealed scalar subquery slot broadcast across every lane of a tile.
         scalar: c.ScalarId,
         /// Explicit type/scale/lane coercion inserted by the binder (barrier to `choose.origin`).
-        coerce: struct { input: c.ProgramId, from: c.Meaning, to: c.Meaning },
+        coerce: struct { input: c.ProgramId, from: c.Meaning, to: c.Meaning, beyond: Programs.Beyond = .fails },
         value: bound_expr.BoundExpr,
         /// True where the row passes. False and unknown are the same to a filter.
         condition: filter_ast.Filter,
@@ -424,6 +424,7 @@ pub const Programs = struct {
                     .input = try p.remap(cache, co.input, map),
                     .from = co.from,
                     .to = co.to,
+                    .beyond = co.beyond,
                 } },
                 // Bound expressions and filters index `reads` locally (0..reads.len-1), so slot remapping leaves them intact.
                 .value, .condition => prog.does,
@@ -454,10 +455,21 @@ pub const Programs = struct {
     }
 
     pub fn coerce(p: *Programs, input: c.ProgramId, to: c.Meaning) !c.ProgramId {
+        return p.coerceWith(input, to, .fails);
+    }
+
+    /// What a value becomes that has more digits than the DECIMAL it is taken to.
+    pub const Beyond = enum {
+        fails,
+        /// A number that no DECIMAL is, for a key: compared with values of that type, it equals none of them.
+        equals_none,
+    };
+
+    pub fn coerceWith(p: *Programs, input: c.ProgramId, to: c.Meaning, beyond: Beyond) !c.ProgramId {
         const src = p.of(input);
         if (!needsCoerce(src.field.meaning, to)) return input;
         return p.add(.{
-            .does = .{ .coerce = .{ .input = input, .from = src.field.meaning, .to = to } },
+            .does = .{ .coerce = .{ .input = input, .from = src.field.meaning, .to = to, .beyond = beyond } },
             .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable },
             .reads = src.reads,
             .read_meanings = src.read_meanings,
@@ -1183,7 +1195,7 @@ fn evaluateImpl(
     if (program.does == .coerce) {
         const co = program.does.coerce;
         const src = try evaluateImpl(p, scalars, co.input, tile, scratch);
-        return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
+        return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to, co.beyond);
     }
 
     if (program.does == .value) {
@@ -1618,12 +1630,13 @@ fn coerceColumn(
     keep: []const u64,
     from: c.Meaning,
     to: c.Meaning,
+    beyond: Programs.Beyond,
 ) !c.Column {
     if (col.data == .omitted) return error.ColumnNotRead;
     if (from == .null_only) return eval_arith.materializeVal(a, .null_const, to.lane(), n);
     if (col.data == .dictionary) {
         const d = col.data.dictionary;
-        const plain_vals = try coercePlain(a, d.values, &.{}, &.{}, from, to);
+        const plain_vals = try coercePlain(a, d.values, &.{}, &.{}, from, to, beyond);
         // The same values and types give the same dictionary, so it keeps its id.
         return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = plain_vals, .codes = d.codes, .id = d.id } } };
     }
@@ -1635,7 +1648,7 @@ fn coerceColumn(
         .bytes => |v| .{ .bytes = v },
         .dictionary, .omitted => unreachable,
     };
-    const out = try coercePlain(a, src_plain, col.valid, keep, from, to);
+    const out = try coercePlain(a, src_plain, col.valid, keep, from, to, beyond);
     return .{ .valid = col.valid, .data = switch (out) {
         .boolean => |v| .{ .boolean = v },
         .int => |v| .{ .int = v },
@@ -1652,6 +1665,7 @@ fn coercePlain(
     keep: []const u64,
     from: c.Meaning,
     to: c.Meaning,
+    beyond: Programs.Beyond,
 ) !c.Plain {
     switch (to) {
         .decimal => |td| {
@@ -1664,34 +1678,27 @@ fn coercePlain(
             const factor = ast.pow10(@intCast(@max(by, 0)));
             const divisor = ast.pow10(@intCast(@max(-by, 0)));
             const bound = ast.pow10(td.precision);
-            if (to.lane() == .int) {
-                const len = plainLen(src);
-                const out = try a.alloc(i64, len);
-                for (out, 0..) |*dst, i| {
-                    if (!c.isSet(keep, i) or !c.isSet(valid, i)) {
+            switch (to.lane()) {
+                inline .int, .wide => |lane| {
+                    const T = if (lane == .int) i64 else i128;
+                    const out = try a.alloc(T, plainLen(src));
+                    for (out, 0..) |*dst, i| {
                         dst.* = 0;
-                        continue;
+                        if (!c.isSet(keep, i) or !c.isSet(valid, i)) continue;
+                        const raw = readIntOrWide(src, i) orelse return error.UnsupportedType;
+                        const scaled = rescaled(raw, factor, divisor) catch std.math.maxInt(i128);
+                        if (scaled > -bound and scaled < bound) {
+                            dst.* = @intCast(scaled);
+                            continue;
+                        }
+                        if (beyond == .fails) return error.DecimalOverflow;
+                        // More than any DECIMAL of this lane.
+                        dst.* = std.math.maxInt(T);
                     }
-                    const raw = readIntOrWide(src, i) orelse return error.UnsupportedType;
-                    const scaled = try rescaled(raw, factor, divisor);
-                    if (scaled >= bound or scaled <= -bound) return error.DecimalOverflow;
-                    dst.* = std.math.cast(i64, scaled) orelse return error.DecimalOverflow;
-                }
-                return .{ .int = out };
+                    return @unionInit(c.Plain, @tagName(lane), out);
+                },
+                else => unreachable,
             }
-            const len = plainLen(src);
-            const out = try a.alloc(i128, len);
-            for (out, 0..) |*dst, i| {
-                if (!c.isSet(keep, i) or !c.isSet(valid, i)) {
-                    dst.* = 0;
-                    continue;
-                }
-                const raw = readIntOrWide(src, i) orelse return error.UnsupportedType;
-                const scaled = try rescaled(raw, factor, divisor);
-                if (scaled >= bound or scaled <= -bound) return error.DecimalOverflow;
-                dst.* = scaled;
-            }
-            return .{ .wide = out };
         },
         .float => |width| {
             const out = try a.alloc(f64, plainLen(src));

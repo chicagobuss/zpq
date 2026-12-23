@@ -543,10 +543,17 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
                 "  query; it can show, compare, sort, group and count it\n",
             .{diag.column.get()},
         ),
-        error.JoinKeyTypeMismatch => diagnosticPrint(
-            "zpq query: the join compares {s} with a key of another SQL type; a join's keys must share one\n",
-            .{diag.column.get()},
-        ),
+        error.JoinKeyTypeMismatch => switch (diag.detail) {
+            .type_mismatch => |m| diagnosticPrint("zpq query: the join compares {s} with a key of another SQL type, `{s}`:\n  {s}\n", .{
+                diag.column.get(),
+                m.what.get(),
+                if (m.hint.len > 0) m.hint else "CAST one of them to the type of the other",
+            }),
+            else => diagnosticPrint(
+                "zpq query: the join compares {s} with a key of another SQL type; a join's keys must share one\n",
+                .{diag.column.get()},
+            ),
+        },
         error.WindowTimestampDefault => diagnosticPrint("zpq query: LAG and LEAD on TIMESTAMP (including Parquet INT96) require a NULL default\n", .{}),
         error.WindowDefaultType => diagnosticPrint("zpq query: the default of lag / lead does not fit the type of its column\n", .{}),
         error.WindowSumOverflow => diagnosticPrint("zpq query: a window SUM is out of range for its result type\n", .{}),

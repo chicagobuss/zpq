@@ -18,6 +18,7 @@ const decimal = @import("../core/parquet/decimal.zig");
 const dec_sum = @import("../core/dec_sum.zig");
 const fastpath = @import("../core/writer/fastpath.zig");
 const frame = @import("../core/parquet/frame.zig");
+const Diag = @import("../core/diag.zig").Diag;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -1129,6 +1130,99 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer a.free(got_d);
         try t.expectEqualStrings("{\"id\":0,\"h\":0.5}\n{\"id\":99,\"h\":0.125}\n", got_d);
     }
+}
+
+test "spine types: keys of two types are equal where a condition says so, and others are refused in its words" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `most` has 38 digits, so with the two decimals of `few` it has more than any DECIMAL.
+    const most: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+    try writeParquetFile(a, tmp.dir, "a.parquet", &.{
+        .{ .name = "n", .meaning = C.Meaning.int64 },
+        .{ .name = "name", .meaning = .text, .nullable = true },
+        .{ .name = "large", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+        .{ .name = "at", .meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } } },
+        .{ .name = "flag", .meaning = .boolean },
+    }, .{ .len = 5, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3, 4, 5 } } },
+        .{ .valid = &.{0b10111}, .data = .{ .bytes = &.{ "aa", "bb", "b", "", "aa" } } },
+        .{ .valid = &.{0b10111}, .data = .{ .wide = &.{ most, 5, -7, 0, -most } } },
+        .{ .data = .{ .int = &.{ 1, 2, 3, 4, 5 } } },
+        .{ .data = .{ .boolean = &.{ true, false, true, false, true } } },
+    } });
+    try writeParquetFile(a, tmp.dir, "b.parquet", &.{
+        .{ .name = "n", .meaning = C.Meaning.int64 },
+        .{ .name = "raw", .meaning = .{ .binary = .{} } },
+        .{ .name = "fixed", .meaning = .{ .binary = .{ .fixed_len = 2 } } },
+        .{ .name = "few", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } },
+        .{ .name = "at", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } },
+    }, .{ .len = 3, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+        .{ .data = .{ .bytes = &.{ "bb", "b", "\xff" } } },
+        .{ .data = .{ .bytes = &.{ "zz", "aa", "bb" } } },
+        .{ .data = .{ .int = &.{ 500, 550, -700 } } },
+        .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+    } });
+    const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+    const Case = struct { sql: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON a.name = b.raw", .want = "2:1 3:2 " },
+        .{ .sql = "SELECT a.n, b.n AS m FROM $a a LEFT JOIN $b b ON b.fixed = a.name", .want = "1:2 2:3 3:null 4:null 5:2 " },
+        .{ .sql = "SELECT n, n AS m FROM $a WHERE name NOT IN (SELECT raw FROM $b)", .want = "1:1 5:5 " },
+        .{ .sql = "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON a.large = b.few", .want = "2:1 3:3 " },
+        .{ .sql = "SELECT a.n, b.n AS m FROM $a a LEFT JOIN $b b ON a.large = b.few", .want = "1:null 2:1 3:3 4:null 5:null " },
+        // Too many digits is not unknown: `most` is certainly not among them, on either side.
+        .{ .sql = "SELECT n, n AS m FROM $a WHERE large NOT IN (SELECT few FROM $b)", .want = "1:1 5:5 " },
+        .{ .sql = "SELECT n, n AS m FROM $b WHERE few NOT IN (SELECT large FROM $a WHERE large IS NOT NULL)", .want = "2:2 " },
+        .{ .sql = "SELECT n, n AS m FROM $b WHERE few IN (SELECT large FROM $a)", .want = "1:1 3:3 " },
+    }) |case| for ([_]usize{ 1, 4 }) |workers| {
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        const got = try runJsonl(a, try inDir(a, dir, case.sql), workers);
+        var pairs: std.ArrayList(u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, got, '\n');
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSliceLeaky(struct { n: ?i64, m: ?i64 }, a, line, .{});
+            try pairs.print(a, "{?d}:{?d} ", .{ row.n, row.m });
+        }
+        try t.expectEqualStrings(case.want, pairs.items);
+    };
+
+    const Refusal = struct { sql: []const u8, column: []const u8, what: []const u8, hint: []const u8 = "" };
+    for ([_]Refusal{
+        .{ .sql = "SELECT count(*) AS c FROM $a a JOIN $b b ON a.n = b.raw", .column = "n", .what = "BIGINT = BLOB" },
+        .{ .sql = "SELECT count(*) AS c FROM $a WHERE name IN (SELECT few FROM $b)", .column = "name", .what = "VARCHAR = DECIMAL(9,2)" },
+        .{
+            .sql = "SELECT count(*) AS c FROM $a a WHERE NOT EXISTS (SELECT 1 FROM $b b WHERE a.at = b.at)",
+            .column = "at",
+            .what = "TIMESTAMP_MS = TIMESTAMP",
+            .hint = "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP",
+        },
+        .{
+            .sql = "SELECT count(*) AS c FROM $a a JOIN $b b ON a.flag = b.n",
+            .column = "flag",
+            .what = "BOOLEAN = BIGINT",
+            .hint = "a condition can compare them, but not the keys of a join",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        var diag: Diag = .{};
+        var q: Query = undefined;
+        try t.expectError(error.JoinKeyTypeMismatch, q.init(a, try inDir(a, dir, case.sql), .{ .workers = 1 }, null, &diag));
+        try t.expectEqualStrings(case.column, diag.column.get());
+        try t.expectEqualStrings(case.what, diag.detail.type_mismatch.what.get());
+        try t.expectEqualStrings(case.hint, diag.detail.type_mismatch.hint);
+    }
+}
+
+/// `sql` with `$a` and `$b` as the files of that name in `dir`.
+fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
+    const first = try std.mem.replaceOwned(u8, a, sql, "$a", try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{dir}));
+    return std.mem.replaceOwned(u8, a, first, "$b", try std.fmt.allocPrint(a, "'{s}/b.parquet'", .{dir}));
 }
 
 test "spine types: BINARY, BSON, FLBA, UUID, INTERVAL — JSONL, cuts, GROUP BY, JOIN, Parquet, drift" {

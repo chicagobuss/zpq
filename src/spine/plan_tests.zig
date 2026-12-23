@@ -2774,7 +2774,7 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
 
     // DATE vs TIMESTAMP has no commonMeaning and is refused cleanly at bind time.
     var p_dt: Programs = .{ .arena = a, .parse = parse };
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
+    try t.expectError(error.JoinKeyTypeMismatch, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
 }
 
 test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep keywords usable as names" {

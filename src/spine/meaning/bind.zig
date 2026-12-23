@@ -47,6 +47,7 @@ pub const Error = error{
     DuplicateTable,
     EmptyColumnList,
     GroupKeyAliasRequired,
+    JoinKeyTypeMismatch,
     MixedSelectNotSupported,
     SchemaMismatch,
     SelectAliasRequired,
@@ -978,16 +979,21 @@ const Binder = struct {
             hidden_seen[r_slot] = true;
             try b.use(left.columns[l_slot], .value);
             try b.use(right.columns[r_slot], .value);
-            const l_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
-            try tree.setSlot(b.arena, l_node, l_slot);
-            const r_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
-            try tree.setSlot(b.arena, r_node, left.columns.len + r_slot);
-            const eq: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
-            eq.u = .{ .binary = .{ .op = lp.LP_OP_EQ, .left = l_node, .right = r_node, .escape = null } };
-            try on.append(b.arena, eq);
+            try on.append(b.arena, try b.slotsEqual(l_slot, left.columns.len + r_slot));
             try right_hidden.append(b.arena, r_slot);
         }
         return b.join(kind, left, right, on.items, right_hidden.items);
+    }
+
+    /// `left = right`, two columns of one input.
+    fn slotsEqual(b: *Binder, left: usize, right: usize) !*Node {
+        const l_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+        try tree.setSlot(b.arena, l_node, left);
+        const r_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+        try tree.setSlot(b.arena, r_node, right);
+        const eq: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
+        eq.u = .{ .binary = .{ .op = lp.LP_OP_EQ, .left = l_node, .right = r_node, .escape = null } };
+        return eq;
     }
 
     fn singleTableFactor(b: *Binder, node: *Node, all_cols: []const Name, slot_factor: []const usize) !?usize {
@@ -1282,18 +1288,40 @@ const Binder = struct {
         };
     }
 
+    /// The two keys of an equality, as one type. They are equal where `=` is true in a condition.
     fn alignKeys(b: *Binder, left: c.ProgramId, right: c.ProgramId) ![2]c.ProgramId {
-        var lk = left;
-        var rk = right;
-        const lm = b.programs.of(lk).field.meaning;
-        const rm = b.programs.of(rk).field.meaning;
-        if (lm == .interval or rm == .interval) return b.unsupported("JOIN on INTERVAL");
-        if (!lm.eql(rm)) {
-            const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
-            lk = try b.programs.coerce(lk, common);
-            rk = try b.programs.coerce(rk, common);
-        }
-        return .{ lk, rk };
+        const l = b.programs.of(left).field;
+        const r = b.programs.of(right).field;
+        if (l.meaning == .interval or r.meaning == .interval) return b.unsupported("JOIN on INTERVAL");
+        // Text and BLOB are compared by the bytes that are stored, and those are the key already.
+        if (l.meaning.eql(r.meaning) or (isBytes(l.meaning) and isBytes(r.meaning))) return .{ left, right };
+        const common = commonMeaning(l.meaning, r.meaning) orelse {
+            if (!isExact(l.meaning) or !isExact(r.meaning)) return b.notKeys(l, r);
+            // No 38 digits hold all values of both. The side with more decimals keeps its own, which are DECIMALs of
+            // up to 38 digits, so a value of the other side that has more once it gets those decimals equals none.
+            const all: c.Meaning = .{ .decimal = .{
+                .precision = 38,
+                .scale = @max(Digits.of(l.meaning).scale, Digits.of(r.meaning).scale),
+            } };
+            return .{
+                try b.programs.coerceWith(left, all, .equals_none),
+                try b.programs.coerceWith(right, all, .equals_none),
+            };
+        };
+        return .{ try b.programs.coerce(left, common), try b.programs.coerce(right, common) };
+    }
+
+    /// The refusal of two keys, in the words that `left = right` is refused with as a condition.
+    fn notKeys(b: *Binder, left: c.Field, right: c.Field) anyerror {
+        Diag.set(b.programs.diag, left.name, .none);
+        _ = b.programs.condition(&.{ left, right }, try b.slotsEqual(0, 1), &.{ 0, 1 }) catch |err|
+            return if (err == error.TypeMismatch) error.JoinKeyTypeMismatch else err;
+        var what: diag_mod.Text = .of(left.meaning.name());
+        what.append(" = ");
+        what.append(right.meaning.name());
+        const hint = "a condition can compare them, but not the keys of a join";
+        Diag.set(b.programs.diag, left.name, .{ .type_mismatch = .{ .what = what, .hint = hint } });
+        return error.JoinKeyTypeMismatch;
     }
 
     /// `a = b` where one reads the left side only and the other the right side only, in that order.
@@ -2758,6 +2786,14 @@ fn setOpCommonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
     return null;
 }
 
+fn isExact(m: c.Meaning) bool {
+    return m == .int or m == .decimal;
+}
+
+fn isBytes(m: c.Meaning) bool {
+    return m == .text or m == .binary;
+}
+
 /// The type two columns are compared or combined as, null where we have none. `Programs.coerce` takes them there.
 fn commonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
     if (a.eql(b)) return a;
@@ -2766,8 +2802,7 @@ fn commonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
         const signed, const unsigned = if (a.int.signed) .{ a.int, b.int } else .{ b.int, a.int };
         return if (signed.bits > 64 or unsigned.bits == 64) c.Meaning.int128 else c.Meaning.int64;
     }
-    const exact = (a == .int or a == .decimal) and (b == .int or b == .decimal);
-    if (exact) {
+    if (isExact(a) and isExact(b)) {
         const x: Digits = .of(a);
         const y: Digits = .of(b);
         const scale = @max(x.scale, y.scale);

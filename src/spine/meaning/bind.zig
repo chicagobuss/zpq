@@ -2916,8 +2916,10 @@ const Binder = struct {
             return if (try l.find(node)) |slot| l.names[slot].column else null;
         }
 
-        fn unknown(l: Lookup, node: *Node) error{UnknownColumn} {
-            Diag.setColumn(l.b.programs.diag, std.mem.span(node.u.column_ref.column));
+        /// It is called as the query has it, with the table or the group in front.
+        fn unknown(l: Lookup, node: *Node) !noreturn {
+            const names = (try l.pathOf(node)).names;
+            Diag.setColumn(l.b.programs.diag, try std.mem.join(l.b.arena, ".", names));
             return error.UnknownColumn;
         }
 
@@ -3132,7 +3134,10 @@ const Binder = struct {
         const sub = try b.query(inner_copy);
         try b.bindFilters(sub.relation, b.scalars.items[saved_scalars_len..]); // as long as its own `filters` are there
         for (sub.columns) |name| if (name.whole) return b.isGroup(sub.columns, name);
-        if (sub.columns.len != 1) return error.SubqueryNotSupported;
+        if (sub.columns.len != 1) {
+            Diag.refuse(b.programs.diag, "a subquery that stands for a value must have one column, and this one has {d}", .{sub.columns.len});
+            return error.SubqueryNotSupported;
+        }
         try b.use(sub.columns[0], .value);
         const sub_field = b.schemaOf(sub.relation)[0];
         const field: c.Field = .{ .name = sub_field.name, .meaning = sub_field.meaning, .nullable = true };

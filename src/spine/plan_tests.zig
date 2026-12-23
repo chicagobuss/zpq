@@ -1787,6 +1787,9 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         .{ "SELECT k, name FROM dim UNION ALL SELECT k, k FROM dim", error.DuplicateOutputColumn, "k" },
         .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k", error.AmbiguousColumn, "k" },
         .{ "SELECT no_such_col FROM t", error.UnknownColumn, "no_such_col" },
+        .{ "SELECT zz.a FROM t", error.UnknownColumn, "zz.a" },
+        .{ "SELECT x.k FROM dim AS x JOIN t AS y ON x.k = zz.a", error.UnknownColumn, "zz.a" },
+        .{ "SELECT x.k.a FROM dim AS x", error.UnknownColumn, "x.k.a" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "" },
         .{ "SELECT count(a, b) AS n FROM t", error.WrongArity, "" },
         // The condition would belong to a join, and there is none.
@@ -4080,8 +4083,10 @@ test "plan: uncorrelated scalar subqueries bind typed slots, show in explain, an
         var p4: Programs = .{ .arena = aa, .parse = parse };
         try t.expectError(error.SelectAliasRequired, bind.bind(aa, &p4, .{ .describe = describe }, "SELECT (SELECT max(k) FROM dim) FROM t", .{}));
 
-        var p5: Programs = .{ .arena = aa, .parse = parse };
+        diag = .{};
+        var p5: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
         try t.expectError(error.SubqueryNotSupported, bind.bind(aa, &p5, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT k, name FROM dim LIMIT 1)", .{}));
+        try t.expect(std.mem.endsWith(u8, diag.detail.refused.get(), "must have one column, and this one has 2"));
     }
 }
 

@@ -76,7 +76,7 @@ pub const Form = union(enum) {
                 else => false,
             },
             .csv_input => node.kind == lp.LP_FROM_TABLE and switch (statement.query) {
-                .sql => statement.readsCsv(tree.unquoted(node.u.from_table.name)),
+                .sql => statement.readsCsv(std.mem.span(node.u.from_table.name)),
                 // The one table stands for all inputs.
                 .flags => |asked| for (asked.inputs) |path| {
                     if (statement.readsCsv(path)) break true;
@@ -131,11 +131,11 @@ fn namesOther(arena: std.mem.Allocator, subquery: *Node) !bool {
             switch (node.kind) {
                 lp.LP_FROM_TABLE => {
                     const from = node.u.from_table;
-                    const called = if (from.alias) |alias| tree.unquoted(alias) else std.fs.path.stem(tree.unquoted(from.name));
+                    const called = if (from.alias) |alias| std.mem.span(alias) else std.fs.path.stem(std.mem.span(from.name));
                     try n.tables.append(n.arena, called);
                 },
                 lp.LP_FROM_SUBQUERY => if (node.u.from_subquery.alias) |alias|
-                    try n.tables.append(n.arena, tree.unquoted(alias)),
+                    try n.tables.append(n.arena, try tree.unquoted(n.arena, alias)),
                 lp.LP_EXPR_COLUMN_REF => if (node.u.column_ref.table) |table|
                     try n.used.append(n.arena, std.mem.span(table)),
                 else => {},

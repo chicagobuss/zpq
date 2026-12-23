@@ -701,7 +701,7 @@ pub const Programs = struct {
     /// (`s = t` or `s = "t"`), matching `core/filter/parser.zig:stringValue`.
     fn checkFlagStringColumnClash(arena: std.mem.Allocator, fields: c.Schema, root: *const tree.Node, diag: ?*Diag) !void {
         const checkPair = struct {
-            fn go(fs: c.Schema, lhs: ?*const tree.Node, rhs: ?*const tree.Node, dg: ?*Diag) !void {
+            fn go(a: std.mem.Allocator, fs: c.Schema, lhs: ?*const tree.Node, rhs: ?*const tree.Node, dg: ?*Diag) !void {
                 const l = lhs orelse return;
                 const r = rhs orelse return;
                 if (r.kind != lp.LP_EXPR_FLAG_TOKEN) return;
@@ -711,7 +711,7 @@ pub const Programs = struct {
                 if (m != .text and m != .json and m != .binary) return;
                 const tok = std.mem.span(r.u.literal.value);
                 if (tok.len == 0 or tok[0] == '\'' or std.ascii.eqlIgnoreCase(tok, "NULL")) return;
-                const unq = tree.unquoteIdent(tok);
+                const unq = try tree.unquoteIdent(a, tok);
                 for (fs) |f| {
                     if (std.mem.eql(u8, f.name, unq)) {
                         Diag.set(dg, fs[slot].name, .non_literal_value);
@@ -730,7 +730,7 @@ pub const Programs = struct {
                     const b = cur.u.binary;
                     switch (b.op) {
                         lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE, lp.LP_OP_LIKE, lp.LP_OP_ILIKE => {
-                            try checkPair(fields, b.left, b.right, diag);
+                            try checkPair(arena, fields, b.left, b.right, diag);
                         },
                         lp.LP_OP_AND, lp.LP_OP_OR => {
                             if (b.right) |rn| try stack.append(arena, rn);
@@ -741,10 +741,10 @@ pub const Programs = struct {
                 },
                 lp.LP_EXPR_UNARY_OP => if (cur.u.unary.operand) |op| try stack.append(arena, op),
                 lp.LP_EXPR_BETWEEN => {
-                    try checkPair(fields, cur.u.between.expr, cur.u.between.low, diag);
-                    try checkPair(fields, cur.u.between.expr, cur.u.between.high, diag);
+                    try checkPair(arena, fields, cur.u.between.expr, cur.u.between.low, diag);
+                    try checkPair(arena, fields, cur.u.between.expr, cur.u.between.high, diag);
                 },
-                lp.LP_EXPR_IN => for (tree.list(cur.u.in.values)) |v| try checkPair(fields, cur.u.in.expr, v, diag),
+                lp.LP_EXPR_IN => for (tree.list(cur.u.in.values)) |v| try checkPair(arena, fields, cur.u.in.expr, v, diag),
                 lp.LP_EXPR_CASE => {
                     for (tree.list(cur.u.case_.when_exprs)) |w| try stack.append(arena, w);
                     if (cur.u.case_.else_expr) |el| try stack.append(arena, el);

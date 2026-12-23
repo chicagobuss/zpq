@@ -132,7 +132,7 @@ fn buildAggregate(
     const group_nodes = try arena.alloc(*Node, key_items.len);
     for (key_items, key_labels, key_sources, group_nodes) |item, *lbl, *src, *gn| {
         if (item.expr != .column and item.alias == null) return error.GroupKeyAliasRequired;
-        const source_name = if (item.expr == .column) tree.unquoteIdent(item.expr.column) else "";
+        const source_name = if (item.expr == .column) try tree.unquoteIdent(arena, item.expr.column) else "";
         src.* = if (item.expr == .column) source_name else item.alias.?;
         lbl.* = item.alias orelse source_name;
         gn.* = try fromExpr(arena, mem, item.expr);
@@ -155,31 +155,35 @@ fn buildAggregate(
         const out = try arena.alloc(*Node, names.len);
         for (names, out) |raw, *dst| {
             const spec = expr_ast.SelectColumn.parse(raw);
-            const expr_name = spec.expr;
-            const alias_name = spec.alias orelse spec.expr;
+            const expr_name = try tree.unquoteIdent(arena, spec.expr);
+            const given: ?[]const u8 = if (spec.alias) |alias| try tree.unquoteIdent(arena, alias) else null;
+            const alias_name = given orelse expr_name;
 
             var matched_key: ?usize = null;
-            for ([_][]const u8{ expr_name, alias_name }) |cand| {
-                for (key_labels, key_sources, 0..) |lbl, src, k| {
-                    if (std.ascii.eqlIgnoreCase(cand, lbl) or std.ascii.eqlIgnoreCase(cand, src)) {
-                        matched_key = k;
-                        break;
-                    }
-                }
-                if (matched_key != null) break;
-            }
             var matched_agg: ?usize = null;
-            for (calls, 0..) |call, a_idx| {
-                if (std.ascii.eqlIgnoreCase(alias_name, call.alias) or std.ascii.eqlIgnoreCase(expr_name, call.alias)) {
-                    matched_agg = a_idx;
-                    break;
+            for (tree.Spelling.in_order) |spelling| {
+                for ([_][]const u8{ expr_name, alias_name }) |cand| {
+                    for (key_labels, key_sources, 0..) |lbl, src, k| {
+                        if (spelling.same(cand, lbl) or spelling.same(cand, src)) {
+                            matched_key = k;
+                            break;
+                        }
+                    }
+                    if (matched_key != null) break;
                 }
-                if (call.default_name) |text| {
-                    if (std.ascii.eqlIgnoreCase(expr_name, text)) {
+                for (calls, 0..) |call, a_idx| {
+                    if (spelling.same(alias_name, call.alias) or spelling.same(expr_name, call.alias)) {
                         matched_agg = a_idx;
                         break;
                     }
+                    if (call.default_name) |text| {
+                        if (spelling.same(expr_name, text)) {
+                            matched_agg = a_idx;
+                            break;
+                        }
+                    }
                 }
+                if (matched_key != null or matched_agg != null) break;
             }
             if (matched_key != null and matched_agg != null) {
                 Diag.setColumn(diag, expr_name);
@@ -187,12 +191,12 @@ fn buildAggregate(
             }
             if (matched_key) |k| {
                 const key_node = try fromExpr(arena, mem, key_items[k].expr);
-                const out_name = spec.alias orelse key_labels[k];
+                const out_name = given orelse key_items[k].alias;
                 dst.* = try makeResultCol(arena, mem, key_node, out_name);
             } else if (matched_agg) |a_idx| {
                 const call = calls[a_idx];
                 const agg_node = try fromAgg(arena, mem, call);
-                const out_name = spec.alias orelse call.alias;
+                const out_name = given orelse call.alias;
                 dst.* = try makeResultCol(arena, mem, agg_node, out_name);
             } else {
                 Diag.setColumn(diag, expr_name);
@@ -540,14 +544,14 @@ fn flagToken(arena: std.mem.Allocator, mem: Memory, lit: syntax.Literal) !*Node 
 }
 
 fn makeColumnRef(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {
-    return tree.columnRef(mem, arena, tree.unquoteIdent(std.mem.trim(u8, raw, " \t\r\n")));
+    return tree.columnRef(mem, arena, try tree.unquoteIdent(arena, std.mem.trim(u8, raw, " \t\r\n")));
 }
 
 fn makeResultCol(arena: std.mem.Allocator, mem: Memory, expr: *Node, alias: ?[]const u8) !*Node {
     const node = try allocNode(mem, lp.LP_RESULT_COLUMN);
     node.u = .{ .result_column = .{
         .expr = expr,
-        .alias = if (alias) |al| (try arena.dupeSentinel(u8, al, 0)).ptr else null,
+        .alias = if (alias) |al| (try tree.quoted(arena, al)).ptr else null,
     } };
     return node;
 }

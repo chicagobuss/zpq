@@ -37,7 +37,7 @@ pub fn of(
     if (!any) return null;
     const build: Build = .{ .arena = arena, .columns = columns, .shown = shown, .schema = schema, .slots = slots };
     const all = try build.fields(0, shown, 0);
-    for (all, 0..) |one, i| for (all[0..i]) |other| if (std.ascii.eqlIgnoreCase(one.name, other.name)) {
+    for (all, 0..) |one, i| for (all[0..i]) |other| if (std.mem.eql(u8, one.name, other.name)) {
         Diag.setColumn(diag, one.name);
         return error.DuplicateOutputColumn;
     };

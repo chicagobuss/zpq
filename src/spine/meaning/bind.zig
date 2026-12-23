@@ -29,6 +29,7 @@ const Walk = tree.Walk;
 const walk = tree.walk;
 const slotOf = tree.slotOf;
 const list = tree.list;
+const Spelling = tree.Spelling;
 
 /// Where the binder learns what a table name stands for.
 pub const Catalog = struct {
@@ -830,7 +831,9 @@ const Binder = struct {
         }
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
-            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items, .value)) try b.resolve(expr, input.columns, items);
+            if (try b.pickItem(expr, items)) continue;
+            var lookup: Lookup = .{ .b = b, .names = input.columns, .items = items, .item_first = expr };
+            try walk(expr, &lookup);
         }
 
         // From here on `after` are the expressions still to be computed, in terms of whatever relation comes last.
@@ -921,8 +924,8 @@ const Binder = struct {
         switch (node.kind) {
             lp.LP_FROM_TABLE => {
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
-                const name = try b.unquoted(table.name);
-                const called = if (table.alias) |alias| try b.unquoted(alias) else std.fs.path.stem(name);
+                const name = std.mem.span(table.name);
+                const called = if (table.alias) |alias| std.mem.span(alias) else std.fs.path.stem(name);
                 var with = b.with;
                 while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) return b.rename(w.table, called);
                 return b.source(name, called);
@@ -1033,14 +1036,17 @@ const Binder = struct {
     }
 
     fn findUsingColumn(columns: []const Name, col_name: []const u8) !usize {
-        var found: ?usize = null;
-        for (columns, 0..) |name, slot| {
-            if (name.using_hidden) continue;
-            if (name.path.len > 0 or !std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
-            if (found != null) return error.AmbiguousColumn;
-            found = slot;
+        for (Spelling.in_order) |spelling| {
+            var found: ?usize = null;
+            for (columns, 0..) |name, slot| {
+                if (name.using_hidden) continue;
+                if (name.path.len > 0 or !spelling.same(name.column, col_name)) continue;
+                if (found != null) return error.AmbiguousColumn;
+                found = slot;
+            }
+            if (found) |slot| return slot;
         }
-        return found orelse error.UnknownColumn;
+        return error.UnknownColumn;
     }
 
     fn joinUsing(b: *Binder, kind: c.Join.Kind, left: Table, right: Table, using_cols: []const *Node) !Table {
@@ -1470,7 +1476,7 @@ const Binder = struct {
                     lp.LP_EXPR_COLUMN_REF => {
                         const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, right.columns });
                         const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
-                        if (try all.slotFor(expr) == null) return all.unknown(expr);
+                        if (try all.find(expr) == null) return all.unknown(expr);
                     },
                     // An aggregate function would make one row of none.
                     else => return b.unsupported("An expression in the SELECT list of EXISTS"),
@@ -1990,6 +1996,8 @@ const Binder = struct {
         name: []const u8,
         /// What a column beside a `*` is called in its table.
         column: ?[]const u8 = null,
+        /// Its name was chosen so that no other item has it.
+        chosen: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
 
@@ -2075,11 +2083,14 @@ const Binder = struct {
             const node = expression(column);
             if (node.kind == lp.LP_EXPR_STAR) {
                 _ = try b.parts(node.u.star, &.{ "table", "exclude", "changes" });
-                const star: stars.Star = try .of(b.arena, node, input.columns, b.programs.diag);
+                const star: stars.Star = try .of(node, input.columns, b.programs.diag);
+                // The columns of one table keep their names, also two that only letter case tells apart.
+                const own: ?usize = if (joined) null else items.items.len;
                 for (input.columns, 0..) |name, slot| {
                     if (!star.has(name)) continue;
                     var one = try groups.item(slot, null, false);
-                    one.name = try b.freeName(items.items, name.column);
+                    one.name = try b.freeName(items.items, own, name.column);
+                    one.chosen = true;
                     try items.append(b.arena, one);
                     try default_names.append(b.arena, null);
                 }
@@ -2103,8 +2114,11 @@ const Binder = struct {
                 item.name = try b.textOf(node);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
                 item.name = try known.label(node) orelse std.mem.span(node.u.column_ref.column);
-                if (starred) item.column = item.name;
-                if (starred) item.name = try b.freeName(items.items, item.name);
+                if (starred) {
+                    item.column = item.name;
+                    item.name = try b.freeName(items.items, null, item.name);
+                    item.chosen = true;
+                }
             } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
                 aggregates.get(std.mem.span(node.u.function.name)) != null)
             {
@@ -2146,7 +2160,7 @@ const Binder = struct {
             if (r) item.name = dflt.?;
         }
         for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
-            if (!std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
+            if ((item.chosen and other.chosen) or !std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
             Diag.setColumn(b.programs.diag, item.name);
             return error.DuplicateOutputColumn;
         };
@@ -2163,21 +2177,23 @@ const Binder = struct {
         var order: std.ArrayList(usize) = .empty;
         for (wanted) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            // The exact name of a column or of a whole group comes first, quotes in it included.
-            if (try b.topLevel(input.columns, trimmed, kept, &order)) continue;
-            const bare = tree.unquoteIdent(trimmed);
-            if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, kept, &order)) continue;
+            const bare = try tree.unquoteIdent(b.arena, trimmed);
             const one = try tree.columnRef(b.programs.parse, b.arena, bare);
-            const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
-            if (try known.slotFor(one)) |slot| {
+            for (Spelling.in_order) |spelling| {
+                // The name of a column or of a whole group comes first, quotes in it included.
+                if (try b.topLevel(input.columns, trimmed, spelling, kept, &order)) break;
+                if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, spelling, kept, &order)) break;
+                const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .spelling = spelling };
+                const slot = try known.slotFor(one) orelse continue;
                 if (!kept[slot]) {
                     kept[slot] = true;
                     try order.append(b.arena, slot);
                 }
-                continue;
+                break;
+            } else {
+                Diag.setColumn(b.programs.diag, trimmed);
+                return error.UnknownColumn;
             }
-            Diag.setColumn(b.programs.diag, trimmed);
-            return error.UnknownColumn;
         }
         const ordered = if (b.catalog.ordered_columns) |f|
             b.sources.items.len > 0 and f(b.catalog.ctx, b.sources.items[0])
@@ -2192,11 +2208,18 @@ const Binder = struct {
     }
 
     /// Keep the column that is called `name`, or all those in the group that is.
-    fn topLevel(b: *Binder, columns: []const Name, name: []const u8, kept: []bool, order: *std.ArrayList(usize)) !bool {
+    fn topLevel(
+        b: *Binder,
+        columns: []const Name,
+        name: []const u8,
+        spelling: Spelling,
+        kept: []bool,
+        order: *std.ArrayList(usize),
+    ) !bool {
         var found: ?Name = null;
         for (columns, 0..) |column, slot| if (!column.there) {
             const top = if (column.path.len > 0) column.path[0] else column.column;
-            if (!std.ascii.eqlIgnoreCase(top, name)) continue;
+            if (!spelling.same(top, name)) continue;
             if (found) |one| if (column.path.len == 0 or one.path.len == 0 or !std.mem.eql(u8, one.path[0], top)) {
                 Diag.setColumn(b.programs.diag, name);
                 return error.AmbiguousColumn;
@@ -2214,12 +2237,14 @@ const Binder = struct {
         return if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
     }
 
-    /// `name`, or the first of `name_1`, `name_2` and so on that no item has, as DuckDB writes it to a file.
-    fn freeName(b: *Binder, items: []const Item, name: []const u8) ![]const u8 {
+    /// `name`, or the first of `name_1`, `name_2` and so on that no item has, as DuckDB writes it to a file. Letter case
+    /// alone makes no other name, except among the items from `own` on.
+    fn freeName(b: *Binder, items: []const Item, own: ?usize, name: []const u8) ![]const u8 {
         var free = name;
         var n: usize = 0;
-        while (for (items) |item| {
-            if (std.ascii.eqlIgnoreCase(item.name, free)) break true;
+        while (for (items, 0..) |item, i| {
+            const spelling: Spelling = if (i >= (own orelse items.len)) .exact else .any_case;
+            if (spelling.same(item.name, free)) break true;
         } else false) {
             n += 1;
             free = try std.fmt.allocPrint(b.arena, "{s}_{d}", .{ name, n });
@@ -2247,6 +2272,15 @@ const Binder = struct {
         inner: usize = 0,
         /// The column, if there is one, that isn't asked for its value where it stands.
         asked: ?*Node = null,
+        /// The name, if there is one, that means an item before it means a column: what ORDER BY has by itself.
+        item_first: ?*Node = null,
+        spelling: Spelling = .exact,
+
+        fn spelled(l: Lookup, spelling: Spelling) Lookup {
+            var other = l;
+            other.spelling = spelling;
+            return other;
+        }
 
         pub fn enter(l: *Lookup, node: *Node) !Walk {
             if (tree.presenceOf(node)) |column| l.asked = column;
@@ -2265,16 +2299,20 @@ const Binder = struct {
             }
             if (slotOf(node) != null) return .skip;
             const wants: c.ReadSlot.Wants = if (node == l.asked) .presence else .value;
-            const slot = try l.slotOfName(node) orelse slot: {
-                if (try l.b.pickName(node, l.items, wants)) return .skip;
-                if (try l.slotFor(node)) |found| break :slot found;
+            const slot = for (Spelling.in_order) |spelling| {
+                const now = l.spelled(spelling);
+                if (node == l.item_first and try l.b.pickName(node, l.items, spelling, wants)) return .skip;
+                if (try now.slotOfName(node)) |found| break found;
+                if (try l.b.pickName(node, l.items, spelling, wants)) return .skip;
+                if (try now.slotFor(node)) |found| break found;
+            } else {
                 var sc = l.b.outer_scope;
                 while (sc) |scope| : (sc = scope.parent) {
                     var outer_diag: Diag = .{};
                     const saved_diag = l.b.programs.diag;
                     l.b.programs.diag = &outer_diag;
                     const outer_lookup: Lookup = .{ .b = l.b, .names = scope.names, .items = &.{} };
-                    const hit = outer_lookup.slotFor(node) catch |err| {
+                    const hit = outer_lookup.find(node) catch |err| {
                         l.b.programs.diag = saved_diag;
                         return switch (err) {
                             error.AmbiguousColumn, error.NestedColumnSelected => l.b.unsupported("A correlated scalar subquery"),
@@ -2288,6 +2326,12 @@ const Binder = struct {
             };
             try l.b.use(l.names[slot], wants);
             return l.b.becomes(node, slot);
+        }
+
+        /// The column that `node` names, by its exact spelling or else in any letter case.
+        fn find(l: Lookup, node: *Node) !?usize {
+            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).slotFor(node)) |slot| return slot;
+            return null;
         }
 
         /// The column that `node` names, in the order in which names count: a column of the table in front of the
@@ -2308,7 +2352,7 @@ const Binder = struct {
         fn slotFor(l: Lookup, node: *Node) !?usize {
             if (try l.slotOfName(node)) |slot| return slot;
             const names = (try l.pathOf(node)).names;
-            for (l.names) |name| if (!name.there and name.path.len > names.len and alike(name.path[0..names.len], names)) {
+            for (l.names) |name| if (!name.there and name.path.len > names.len and l.alike(name.path[0..names.len], names)) {
                 var around = name;
                 around.path = name.path[0..names.len];
                 return l.b.isGroup(l.names, around);
@@ -2319,15 +2363,25 @@ const Binder = struct {
         /// The first column of the group that `node` names, if it names a whole one and not a group in another.
         fn groupOf(l: Lookup, node: *Node) !?Name {
             const ref = node.u.column_ref;
-            if (ref.schema != null or try l.slotOfName(node) != null) return null;
+            if (ref.schema != null) return null;
             const path = (try l.pathOf(node)).names;
             if (path.len != 1 and ref.table == null) return null;
+            for (Spelling.in_order) |spelling| {
+                const now = l.spelled(spelling);
+                if (try now.slotOfName(node) != null) return null;
+                if (try now.groupNamed(ref.table, path[path.len - 1])) |first| return first;
+                if (try now.slotFor(node) != null) return null;
+            }
+            return null;
+        }
+
+        fn groupNamed(l: Lookup, table: ?[*:0]const u8, wanted: []const u8) !?Name {
             var found: ?Name = null;
             for (l.names) |name| {
-                if (name.there or name.path.len == 0 or !std.ascii.eqlIgnoreCase(name.path[0], path[path.len - 1])) continue;
-                if (ref.table) |table| if (!std.ascii.eqlIgnoreCase(name.table, std.mem.span(table))) continue;
+                if (name.there or name.path.len == 0 or !l.spelling.same(name.path[0], wanted)) continue;
+                if (table) |one| if (!l.spelling.same(name.table, std.mem.span(one))) continue;
                 if (found) |one| if (!one.isIn(name, 1)) {
-                    Diag.setColumn(l.b.programs.diag, path[path.len - 1]);
+                    Diag.setColumn(l.b.programs.diag, wanted);
                     return error.AmbiguousColumn;
                 };
                 if (found == null) found = name;
@@ -2335,11 +2389,9 @@ const Binder = struct {
             return found;
         }
 
-        /// What a result column is called that is `node` and nothing else, if its own words don't say it.
+        /// What a result column is called that is `node` and nothing else: as its table calls it.
         fn label(l: Lookup, node: *Node) !?[]const u8 {
-            const ref = node.u.column_ref;
-            if (ref.schema == null and try l.only(.named, ref) != null) return null;
-            return if (try l.slotFor(node)) |slot| l.names[slot].column else null;
+            return if (try l.find(node)) |slot| l.names[slot].column else null;
         }
 
         fn unknown(l: Lookup, node: *Node) error{UnknownColumn} {
@@ -2369,12 +2421,17 @@ const Binder = struct {
 
         const How = enum { named, dotted, quoted, path, leaf };
 
-        /// The one column that `wanted` fits. Those from `inner` on hide the others.
+        /// The one column that `wanted` fits. Those from `inner` on hide the others, in whatever letter case.
         fn only(l: Lookup, comptime how: How, wanted: anytype) !?usize {
             for ([_][2]usize{ .{ l.inner, l.names.len }, .{ 0, l.inner } }) |range| {
                 var found: ?usize = null;
+                var hides = false;
                 for (l.names[range[0]..range[1]], range[0]..) |name, slot| {
-                    if (!try l.fits(how, name, wanted)) continue;
+                    if (!try l.spelled(.any_case).fits(how, name, wanted)) continue;
+                    if (l.spelling == .exact and !try l.fits(how, name, wanted)) {
+                        hides = true;
+                        continue;
+                    }
                     if (found != null) {
                         Diag.setColumn(l.b.programs.diag, switch (how) {
                             .named => std.mem.span(wanted.column),
@@ -2385,6 +2442,7 @@ const Binder = struct {
                     found = slot;
                 }
                 if (found) |slot| return slot;
+                if (hides) return null;
             }
             return null;
         }
@@ -2393,31 +2451,31 @@ const Binder = struct {
             if (name.there or (name.path.len > 0) != (how == .path or how == .leaf)) return false;
             return switch (how) {
                 .named => (wanted.table != null or !name.using_hidden) and
-                    std.ascii.eqlIgnoreCase(name.column, std.mem.span(wanted.column)) and
-                    (wanted.table == null or std.ascii.eqlIgnoreCase(name.table, std.mem.span(wanted.table))),
-                .dotted => !name.using_hidden and spells(name.column, wanted),
+                    l.spelling.same(name.column, std.mem.span(wanted.column)) and
+                    (wanted.table == null or l.spelling.same(name.table, std.mem.span(wanted.table))),
+                .dotted => !name.using_hidden and l.spells(name.column, wanted),
                 .quoted => !name.using_hidden and tree.isMultiSegmentQuotedPath(name.column) and
-                    alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
-                .path => alike(name.path, wanted),
-                .leaf => std.ascii.eqlIgnoreCase(name.path[name.path.len - 1], wanted),
+                    l.alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
+                .path => l.alike(name.path, wanted),
+                .leaf => l.spelling.same(name.path[name.path.len - 1], wanted),
             };
         }
 
-        fn alike(x: []const []const u8, y: []const []const u8) bool {
+        fn alike(l: Lookup, x: []const []const u8, y: []const []const u8) bool {
             if (x.len != y.len) return false;
-            for (x, y) |one, other| if (!std.ascii.eqlIgnoreCase(one, other)) return false;
+            for (x, y) |one, other| if (!l.spelling.same(one, other)) return false;
             return true;
         }
 
         /// Whether `text` is the names with dots between them.
-        fn spells(text: []const u8, names: []const []const u8) bool {
+        fn spells(l: Lookup, text: []const u8, names: []const []const u8) bool {
             var rest = text;
             for (names, 0..) |name, i| {
                 if (i > 0) {
                     if (rest.len == 0 or rest[0] != '.') return false;
                     rest = rest[1..];
                 }
-                if (!std.ascii.startsWithIgnoreCase(rest, name)) return false;
+                if (rest.len < name.len or !l.spelling.same(rest[0..name.len], name)) return false;
                 rest = rest[name.len..];
             }
             return rest.len == 0;
@@ -2438,7 +2496,7 @@ const Binder = struct {
     fn isGroup(b: *Binder, columns: []const Name, around: Name) error{NestedColumnSelected} {
         const path = if (around.whole) around.path[0..1] else around.path;
         var example: ?Name = null;
-        for (columns) |name| if (!name.there and name.path.len > path.len and Lookup.alike(name.path[0..path.len], path)) {
+        for (columns) |name| if (!name.there and name.path.len > path.len and samePath(name.path[0..path.len], path)) {
             if (example == null or (!example.?.readable() and name.readable())) example = name;
         };
         Diag.set(b.programs.diag, path[path.len - 1], .{ .nested_selected = .{
@@ -2473,16 +2531,16 @@ const Binder = struct {
     }
 
     /// An item by its name. Two columns that are called the same in their tables stay two, whatever they are called here.
-    fn pickName(b: *Binder, node: *Node, items: []const Item, wants: c.ReadSlot.Wants) !bool {
+    fn pickName(b: *Binder, node: *Node, items: []const Item, spelling: Spelling, wants: c.ReadSlot.Wants) !bool {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
         const name = std.mem.span(node.u.column_ref.column);
         const found = for (items) |item| {
-            if (!item.isThere() and std.ascii.eqlIgnoreCase(item.name, name)) break item;
+            if (!item.isThere() and spelling.same(item.name, name)) break item;
         } else return false;
         var alike: usize = 0;
         for (items) |item| if (!item.isThere()) {
             const other = if (found.column != null) item.column orelse item.name else item.name;
-            alike += @intFromBool(std.ascii.eqlIgnoreCase(other, name));
+            alike += @intFromBool(spelling.same(other, name));
         };
         if (alike > 1) {
             Diag.setColumn(b.programs.diag, name);

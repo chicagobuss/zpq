@@ -1,0 +1,166 @@
+//! What a name in a query means. The exact spelling comes first. If nothing has it, the one thing does that differs in
+//! letter case only, and two such things are ambiguous. An answer calls a column what its file or subquery calls it, and
+//! an alias as it is written.
+const std = @import("std");
+const t = std.testing;
+const query = @import("query.zig");
+
+const files = [_]query.MemoryFile{
+    .{ .name = "two.csv", .bytes = "a,A,id\n1,30,7\n2,20,8\n3,10,8\n" },
+    .{ .name = "upper.csv", .bytes = "ID,B\n7,70\n8,80\n" },
+    .{ .name = "mixed.csv", .bytes = "a,B\n1,5\n2,5\n" },
+    .{ .name = "cases.csv", .bytes = "xY,Xy\n1,2\n" },
+    .{ .name = "quotes.csv", .bytes = "\"a\"\"b\",[n]\n1,2\n" },
+    .{ .name = "it's.csv", .bytes = "a,b\n5,6\n" },
+};
+
+fn answered(a: std.mem.Allocator, source: query.Query.Source) ![]const u8 {
+    var q: query.Query = undefined;
+    q.initSource(t.allocator, source, null, .{}, null, null) catch |err| return @errorName(err);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = q.run(t.allocator, sink.sink()) catch |err| return @errorName(err);
+    return std.mem.trimEnd(u8, out.written(), "\n");
+}
+
+/// Each query with its answer, or the name of its error.
+fn expectAll(cases: []const [2][]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqualStrings(case[1], try answered(arena.allocator(), .{ .memory = .{ .sql = case[0], .files = &files } }));
+    }
+}
+
+test "names: the exact spelling comes before one that differs in letter case" {
+    try expectAll(&.{
+        .{ "SELECT a FROM 'two.csv' LIMIT 1", "{\"a\":1}" },
+        .{ "SELECT A FROM 'two.csv' LIMIT 1", "{\"A\":30}" },
+        .{ "SELECT \"A\" FROM 'two.csv' LIMIT 1", "{\"A\":30}" },
+        .{ "SELECT t.A AS x FROM 'two.csv' AS t WHERE t.a = 2", "{\"x\":20}" },
+        .{ "SELECT id, sum(A) AS s FROM 'two.csv' WHERE a > 1 GROUP BY id", "{\"id\":8,\"s\":30}" },
+        .{ "SELECT s.A FROM (SELECT * FROM 'two.csv') AS s ORDER BY s.a DESC LIMIT 1", "{\"A\":10}" },
+        .{ "WITH s(q, Q) AS (SELECT a AS x, id AS y FROM 'two.csv') SELECT Q FROM s WHERE q = 1", "{\"Q\":7}" },
+        // Both tables have one in some letter case, and only one of them has this one.
+        .{ "SELECT ID FROM 'two.csv' AS t JOIN 'upper.csv' AS u ON id = ID WHERE a = 1", "{\"ID\":7}" },
+    });
+}
+
+test "names: letter case doesn't count where nothing has the exact spelling" {
+    try expectAll(&.{
+        .{ "SELECT ID FROM 'two.csv' LIMIT 1", "{\"id\":7}" },
+        .{ "SELECT Id AS Key FROM 'two.csv' LIMIT 1", "{\"Key\":7}" },
+        .{ "SELECT T.ID FROM 'two.csv' AS t LIMIT 1", "{\"id\":7}" },
+        .{ "SELECT KEY FROM (SELECT id AS Key FROM 'two.csv') AS s LIMIT 1", "{\"Key\":7}" },
+        .{ "SELECT ID, count(*) AS n FROM 'two.csv' GROUP BY iD ORDER BY Id LIMIT 1", "{\"id\":7,\"n\":1}" },
+        .{ "SELECT count(*) AS n FROM 'two.csv' JOIN 'upper.csv' USING (Id)", "{\"n\":3}" },
+        .{ "SELECT XY FROM 'cases.csv'", "AmbiguousColumn" },
+        .{ "SELECT * FROM 'cases.csv' ORDER BY xy", "AmbiguousColumn" },
+        .{ "SELECT nope FROM 'two.csv'", "UnknownColumn" },
+    });
+}
+
+test "names: an alias and a column that differ in letter case only" {
+    try expectAll(&.{
+        .{ "SELECT a AS b, count(*) AS n FROM 'mixed.csv' GROUP BY b ORDER BY b DESC LIMIT 1", "{\"b\":2,\"n\":1}" },
+        .{ "SELECT a AS A FROM 'two.csv' ORDER BY A DESC LIMIT 1", "{\"A\":3}" },
+        .{ "SELECT id AS b FROM 'two.csv' ORDER BY A LIMIT 1", "{\"b\":8}" },
+        .{ "SELECT a AS X FROM 'two.csv' ORDER BY x DESC LIMIT 1", "{\"X\":3}" },
+    });
+}
+
+test "names: a subquery's own column hides one of the query around it in any letter case" {
+    try expectAll(&.{
+        .{
+            "SELECT a FROM 'two.csv' AS t WHERE EXISTS (SELECT 1 FROM 'upper.csv' AS u WHERE u.ID = t.id AND id > 7) ORDER BY a",
+            "{\"a\":2}\n{\"a\":3}",
+        },
+        .{ "SELECT a FROM 'two.csv' AS t WHERE EXISTS (SELECT 1 FROM 'upper.csv' AS u WHERE u.ID = t.id AND a = 3)", "{\"a\":3}" },
+    });
+}
+
+test "names: a star keeps those of one table and gives others one of their own" {
+    try expectAll(&.{
+        .{ "SELECT * FROM 'two.csv' LIMIT 1", "{\"a\":1,\"A\":30,\"id\":7}" },
+        .{ "SELECT * FROM (SELECT * FROM 'two.csv') AS s ORDER BY A LIMIT 1", "{\"a\":3,\"A\":10,\"id\":8}" },
+        .{ "SELECT *, * FROM 'two.csv' LIMIT 1", "{\"a\":1,\"A\":30,\"id\":7,\"a_1\":1,\"A_1\":30,\"id_1\":7}" },
+        .{
+            "SELECT * FROM 'two.csv' AS t JOIN 'upper.csv' AS u ON t.id = u.ID WHERE a = 1",
+            "{\"a\":1,\"A_1\":30,\"id\":7,\"ID_1\":7,\"B\":70}",
+        },
+        // Two that are asked for by name can't be told apart by letter case alone, as before.
+        .{ "SELECT a, A FROM 'two.csv'", "DuplicateOutputColumn" },
+        .{ "SELECT *, id AS ID FROM 'two.csv'", "DuplicateOutputColumn" },
+    });
+}
+
+test "names: an alias is what its quotes hold" {
+    try expectAll(&.{
+        .{
+            "SELECT id AS [n], id AS \"b c\", id AS 'd', id AS `e`, id AS \"f\"\"g\", id AS `h``i` FROM 'two.csv' LIMIT 1",
+            "{\"n\":7,\"b c\":7,\"d\":7,\"e\":7,\"f\\\"g\":7,\"h`i\":7}",
+        },
+        .{ "SELECT id AS \"[n]\", a AS \"'q'\" FROM 'two.csv' LIMIT 1", "{\"[n]\":7,\"'q'\":1}" },
+        .{ "SELECT id AS [n] FROM 'two.csv' ORDER BY [n] DESC LIMIT 1", "{\"n\":8}" },
+        .{ "SELECT id AS \"f\"\"g\" FROM 'two.csv' ORDER BY \"f\"\"g\" DESC LIMIT 1", "{\"f\\\"g\":8}" },
+        .{ "SELECT `n` FROM (SELECT id AS [n] FROM 'two.csv') AS [s] LIMIT 1", "{\"n\":7}" },
+        .{ "SELECT [s].n FROM (SELECT id AS n FROM 'two.csv') AS \"s\" LIMIT 1", "{\"n\":7}" },
+        .{ "WITH \"w\"\"1\"(\"c\"\"1\", [d]) AS (SELECT id, a FROM 'two.csv') SELECT \"c\"\"1\", d FROM \"w\"\"1\" LIMIT 1", "{\"c\\\"1\":7,\"d\":1}" },
+        .{ "SELECT \"a\"\"b\", \"[n]\" FROM 'quotes.csv'", "{\"a\\\"b\":1,\"[n]\":2}" },
+    });
+}
+
+test "names: the quotes of a table's name are taken off once" {
+    try expectAll(&.{
+        .{ "SELECT \"it's\".a FROM 'it''s.csv'", "{\"a\":5}" },
+        .{ "SELECT \"t\"\"1\".a FROM 'two.csv' AS \"t\"\"1\" LIMIT 1", "{\"a\":1}" },
+        .{ "SELECT \"\"\"q\"\"\".id FROM 'two.csv' AS \"\"\"q\"\"\" LIMIT 1", "{\"id\":7}" },
+        .{ "SELECT q.id FROM 'two.csv' AS \"\"\"q\"\"\"", "UnknownColumn" },
+        .{ "SELECT \"\"\"q\"\"\".* FROM 'it''s.csv' AS \"\"\"q\"\"\"", "{\"a\":5,\"b\":6}" },
+        .{ "WITH \"w\"\"1\" AS (SELECT a FROM 'it''s.csv') SELECT \"w\"\"1\".a FROM \"w\"\"1\"", "{\"a\":5}" },
+        .{ "SELECT \"s\"\"1\".a FROM (SELECT a FROM 'it''s.csv') AS \"s\"\"1\"", "{\"a\":5}" },
+    });
+}
+
+test "names: flags follow the same rule" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file.name, .data = file.bytes });
+    const two = try tmp.dir.realPathFileAlloc(t.io, "two.csv", a);
+    const quotes = try tmp.dir.realPathFileAlloc(t.io, "quotes.csv", a);
+    for ([_]struct { @FieldType(query.Query.Source, "flags"), []const u8 }{
+        .{ .{ .inputs = &.{two}, .columns = "A", .limit = 1 }, "{\"A\":30}" },
+        .{ .{ .inputs = &.{two}, .columns = "a,A", .limit = 1 }, "{\"a\":1,\"A\":30}" },
+        .{ .{ .inputs = &.{two}, .columns = "ID", .limit = 1 }, "{\"id\":7}" },
+        .{ .{ .inputs = &.{two}, .columns = "ID", .filter = "A < 20" }, "{\"id\":8}" },
+        .{ .{ .inputs = &.{two}, .select = "ID, A, a AS X", .limit = 1 }, "{\"id\":7,\"A\":30,\"X\":1}" },
+        .{ .{ .inputs = &.{two}, .select = "id AS \"[n]\", a AS \"\"\"q\"\"\"", .limit = 1 }, "{\"[n]\":7,\"\\\"q\\\"\":1}" },
+        .{ .{ .inputs = &.{two}, .group_by = "ID", .aggregate = "sum(A) AS s", .filter = "a = 1" }, "{\"id\":7,\"s\":30}" },
+        .{
+            .{ .inputs = &.{two}, .group_by = "ID", .aggregate = "sum(A) AS s", .filter = "a = 1", .column_order = "S,\"id\"" },
+            "{\"s\":30,\"id\":7}",
+        },
+        .{
+            .{ .inputs = &.{two}, .group_by = "id", .aggregate = "sum(A) AS s", .filter = "a = 1", .column_order = "id AS \"k k\",s" },
+            "{\"k k\":7,\"s\":30}",
+        },
+        .{ .{ .inputs = &.{quotes}, .columns = "\"a\"\"b\"" }, "{\"a\\\"b\":1}" },
+        .{ .{ .inputs = &.{quotes}, .select = "\"a\"\"b\" AS x", .filter = "\"a\"\"b\" = 1" }, "{\"x\":1}" },
+    }) |case| try t.expectEqualStrings(case[1], try answered(a, .{ .flags = case[0] }));
+}
+
+test "names: a field of a group is found by the same rule and shown as its file spells it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const nested = "ci/fixtures/parquet/struct_fields.parquet";
+    for ([_][]const u8{ "ST.A", "St.a", "x.ST.A" }) |name| {
+        const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT {s} FROM '{s}' AS x WHERE ID = 1", .{ name, nested });
+        const got = try answered(arena.allocator(), .{ .sql = sql });
+        try t.expect(std.mem.startsWith(u8, got, "{\"st.a\":"));
+    }
+}

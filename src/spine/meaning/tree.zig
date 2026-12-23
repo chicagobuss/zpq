@@ -191,16 +191,39 @@ pub fn list(nodes: lp.LpNodeList) []const *Node {
     return @ptrCast(nodes.items[0..@intCast(nodes.count)]);
 }
 
-/// A name as it is meant: without the quotes around it, and with one for every two inside.
+/// How a name in a query is compared with the name of something. Whoever looks for a name asks for the exact spelling
+/// first. Only if nothing has it does letter case not count.
+pub const Spelling = enum {
+    exact,
+    any_case,
+
+    pub const in_order = [_]Spelling{ .exact, .any_case };
+
+    pub fn same(spelling: Spelling, x: []const u8, y: []const u8) bool {
+        return switch (spelling) {
+            .exact => std.mem.eql(u8, x, y),
+            .any_case => std.ascii.eqlIgnoreCase(x, y),
+        };
+    }
+};
+
+/// The name that the parser keeps in its quotes: an alias in SELECT or of a subquery, a name in WITH, one in a list of
+/// names. All other names it hands over without them.
 pub fn unquoted(arena: std.mem.Allocator, name: [*:0]const u8) ![]const u8 {
     const all = std.mem.span(name);
     if (all.len < 2) return all;
-    const quote = all[0];
-    if ((quote != '"' and quote != '\'' and quote != '`') or all[all.len - 1] != quote) return all;
-    return std.mem.replaceOwned(u8, arena, all[1 .. all.len - 1], &.{ quote, quote }, &.{quote});
+    const close: u8 = switch (all[0]) {
+        '"', '\'', '`' => all[0],
+        '[' => ']',
+        else => return all,
+    };
+    if (all[all.len - 1] != close) return all;
+    const inner = all[1 .. all.len - 1];
+    // A quote inside stands twice. In brackets nothing does.
+    return if (close == ']') inner else std.mem.replaceOwned(u8, arena, inner, &.{ close, close }, &.{close});
 }
 
-/// The other way round.
+/// `name` in quotes, as the parser keeps it.
 pub fn quoted(arena: std.mem.Allocator, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(arena, "\"{s}\"", .{try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"")}, 0);
 }
@@ -230,12 +253,12 @@ pub fn isQuotedPath(name: []const u8) bool {
     }
 }
 
-pub fn unquoteIdent(name: []const u8) []const u8 {
+/// A name as a flag has it, without the quotes around it. A path keeps them.
+pub fn unquoteIdent(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, name, " \t");
     if (trimmed.len < 2 or trimmed[0] != '"' or trimmed[trimmed.len - 1] != '"') return trimmed;
-    const one_plain_segment = quotedSegmentLen(trimmed) == trimmed.len and std.mem.indexOf(u8, trimmed[1 .. trimmed.len - 1], "\"\"") == null;
-    if (isQuotedPath(trimmed) and !one_plain_segment) return trimmed;
-    return trimmed[1 .. trimmed.len - 1];
+    if (!isQuotedPath(trimmed)) return trimmed[1 .. trimmed.len - 1];
+    return if (isMultiSegmentQuotedPath(trimmed)) trimmed else (try quotedPathSegments(arena, trimmed))[0];
 }
 
 pub fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {

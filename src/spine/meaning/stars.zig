@@ -16,10 +16,10 @@ pub const Star = struct {
     exclude: []const *Node,
 
     /// `diag` says which column in EXCLUDE there isn't.
-    pub fn of(arena: std.mem.Allocator, node: *Node, names: []const Name, diag: ?*Diag) !Star {
+    pub fn of(node: *Node, names: []const Name, diag: ?*Diag) !Star {
         for (list(node.u.star.changes)) |change| return unsupported(diag, std.mem.span(change.u.function.name));
         const star: Star = .{
-            .table = if (node.u.star.table) |table| try tree.unquoted(arena, table) else null,
+            .table = if (node.u.star.table) |table| std.mem.span(table) else null,
             .exclude = list(node.u.star.exclude),
         };
         for (star.exclude) |one| {
@@ -120,7 +120,7 @@ const Pick = union(enum) {
         const args = list(call.u.function.args);
         if (tree.unread(call.u.function, &.{ "name", "args" }) != null or args.len != 1) return refused(diag);
         return switch (args[0].kind) {
-            lp.LP_EXPR_STAR => if (args[0].u.star.changes.count > 0) refused(diag) else .{ .star = try .of(arena, args[0], names, diag) },
+            lp.LP_EXPR_STAR => if (args[0].u.star.changes.count > 0) refused(diag) else .{ .star = try .of(args[0], names, diag) },
             lp.LP_EXPR_LITERAL_STRING => .{ .like = .{
                 .pattern = try .compile(arena, std.mem.span(args[0].u.literal.value), ""),
                 .scratch = .init(arena),

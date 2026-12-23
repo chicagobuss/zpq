@@ -13,9 +13,32 @@ const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const A = std.mem.Allocator;
 
+/// Where the pages come from. A mapped file's are copied too, since a column's dictionary has to lie right before them.
+pub const From = union(enum) {
+    object: Object,
+    mapped: []const u8,
+
+    fn len(f: From) usize {
+        return switch (f) {
+            .object => |o| o.len,
+            .mapped => |bytes| bytes.len,
+        };
+    }
+    fn read(f: From, a: A, start: usize, into: []u8) !void {
+        switch (f) {
+            .object => |o| {
+                var request = std.heap.ArenaAllocator.init(a);
+                defer request.deinit();
+                _ = try o.fetch(request.allocator(), start, into);
+            },
+            .mapped => |bytes| @memcpy(into, bytes[start..][0..into.len]),
+        }
+    }
+};
+
 pub const Strip = struct {
     a: A,
-    object: Object,
+    file: From,
     group: parquet.RowGroup,
     lanes: []Lane,
     /// The row group's chunks, changed to describe what a lane holds just before it is decoded.
@@ -24,7 +47,8 @@ pub const Strip = struct {
     goal: usize,
     total: usize,
 
-    pub fn init(a: A, object: Object, group: parquet.RowGroup, plan: C.ReadPlan) !*Strip {
+    /// `room` is for a strip's pages and their decoded values together.
+    pub fn init(a: A, file: From, group: parquet.RowGroup, plan: C.ReadPlan, room: usize) !*Strip {
         const s = try a.create(Strip);
         errdefer a.destroy(s);
         const chunks = try a.dupe(schema.ColumnChunk, group.rg.columns.items);
@@ -33,7 +57,7 @@ pub const Strip = struct {
         errdefer a.free(lanes);
         var total: usize = 0;
         for (lanes, plan.columns) |*l, id| {
-            const span = try group.chunk(plan, id, object.len) orelse {
+            const span = try group.chunk(plan, id, file.len()) orelse {
                 l.* = .{ .start = 0, .len = 0, .omitted = true };
                 continue;
             };
@@ -42,11 +66,11 @@ pub const Strip = struct {
         }
         s.* = .{
             .a = a,
-            .object = object,
+            .file = file,
             .group = group,
             .lanes = lanes,
             .chunks = chunks,
-            .goal = plan.window.bytes,
+            .goal = @intCast(@as(u128, room) * total / @max(1, total +| group.decoded(plan))),
             .total = total,
         };
         return s;
@@ -68,7 +92,7 @@ pub const Strip = struct {
         for (s.lanes) |*l| if (!l.omitted) {
             // Each lane gets the part of the goal that its chunk is of all chunks, so that they advance together.
             const share: usize = @intCast(@as(u128, s.goal) * l.len / @max(1, s.total));
-            try l.reach(s.a, s.object, from, share);
+            try l.reach(s.a, s.file, from, share);
             end = @min(end, l.first + l.rows);
         };
         const cols = try scratch.alloc(C.Column, plan.columns.len);
@@ -133,7 +157,7 @@ const Lane = struct {
     page: usize = 1024,
 
     /// Hold the page that has row `row`, and more pages after it up to `share` bytes.
-    fn reach(l: *Lane, a: A, object: Object, row: usize, share: usize) !void {
+    fn reach(l: *Lane, a: A, file: From, row: usize, share: usize) !void {
         if (row < l.first) {
             l.held.clearAndFree(a);
             l.* = .{ .start = l.start, .len = l.len, .page = l.page };
@@ -146,9 +170,7 @@ const Lane = struct {
             if (need > left) return error.UnexpectedEndOfChunk;
             const n = @min(left, @max(need, l.page, share -| l.held.items.len));
             try l.held.ensureTotalCapacityPrecise(a, l.held.items.len + n);
-            var request = std.heap.ArenaAllocator.init(a);
-            defer request.deinit();
-            _ = try object.fetch(request.allocator(), l.start + l.read, l.held.unusedCapacitySlice()[0..n]);
+            try file.read(a, l.start + l.read, l.held.unusedCapacitySlice()[0..n]);
             l.held.items.len += n;
             l.read += n;
             need = try l.count();

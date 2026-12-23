@@ -61,6 +61,8 @@ const Remote = struct {
     pieces: []Piece = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// The memory that was free when it opened.
+    free: usize,
     lock: std.Io.Mutex = .init,
     change: std.Io.Condition = .init,
     /// After a pause the driver runs one worker at a time and no pump: nothing is fetched ahead, and what was may be
@@ -123,10 +125,10 @@ const Remote = struct {
     fn admit(r: *Remote, p: *Piece, wanted: bool) bool {
         const n = p.group.size();
         const window = r.plan.window;
-        if (n > window.bytes) {
+        if (r.tooLarge(p.group)) {
             // It takes the whole window, and only when a worker wants it. Until then nothing passes it.
             if (!wanted or r.held > 0) return false;
-            const s = Strip.init(r.memory(), p.object, p.group, r.plan) catch |err| {
+            const s = Strip.init(r.memory(), .{ .object = p.object }, p.group, r.plan, r.room()) catch |err| {
                 r.fail(p, err);
                 return true;
             };
@@ -146,6 +148,17 @@ const Remote = struct {
         }
         r.change.broadcast(io);
         return true;
+    }
+    /// Whether to read it in strips from the start: if it is over the window, or if with its decoded values it takes
+    /// more than three quarters of the memory. The rest is for the steps that use them. A reader that finds no room
+    /// can try with less, but a step can't.
+    fn tooLarge(r: *const Remote, g: RowGroup) bool {
+        const n = g.size();
+        return n > r.plan.window.bytes or r.plan.mode != .raw and n +| g.decoded(r.plan) > r.free - r.free / 4;
+    }
+    /// For a strip and its decoded values.
+    fn room(r: *const Remote) usize {
+        return @min(r.plan.window.bytes, r.free / 2);
     }
     fn pay(r: *Remote, p: *Piece, n: usize) void {
         p.paid = n;
@@ -271,8 +284,8 @@ const Remote = struct {
     }
     /// A row group that fits the window can be too large with its decoded values beside it. Then it is read in strips.
     fn divide(r: *Remote, p: *Piece) !void {
-        const s = try Strip.init(r.memory(), p.object, p.group, r.plan);
-        s.goal = p.bytes.len / 2;
+        const all = p.bytes.len +| p.group.decoded(r.plan);
+        const s = try Strip.init(r.memory(), .{ .object = p.object }, p.group, r.plan, @min(all / 2, r.room()));
         r.drop(p, .waiting);
         r.pay(p, r.plan.window.bytes);
         p.strip = s;
@@ -384,9 +397,8 @@ fn join(r: *Remote) !void {
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
     for (r.pieces, 0..) |p, i| {
-        const n = p.group.size();
-        if (p.state != .waiting or n > window.bytes) continue; // strips ask for each column by itself
-        wanted +|= n;
+        if (p.state != .waiting or r.tooLarge(p.group)) continue; // strips ask for each column by itself
+        wanted +|= p.group.size();
         for (p.group.spans) |span| try chunks.append(a, .{
             .object = p.file,
             .group = std.math.cast(u32, i) orelse return error.BadMetadata,
@@ -424,7 +436,7 @@ pub fn open(
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts };
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();

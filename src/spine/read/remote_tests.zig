@@ -313,7 +313,8 @@ const Dump = struct {
     }
     /// `again`: pause after each tile, and come back to the row after it.
     fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
-        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, &.{});
+        const room = if (p.window.bytes > 0) p.window.bytes else 64 << 20;
+        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = room }, src, p, 1, &.{});
         defer r.deinit();
         defer r.close();
         var d: Dump = .{};
@@ -377,9 +378,9 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
     }
 }
 
-test "spine read: a row group larger than the window comes in strips with every value in place" {
+test "spine read: a row group too large to hold comes in strips with every value in place" {
     var whole_tiles: usize = 0;
-    var strip_tiles: usize = 0;
+    var strip_tiles: [2]usize = @splat(0);
     // They differ in codec, page version, dictionaries and NULLs.
     for ([_][]const u8{
         "census_dictionary_review",
@@ -404,17 +405,19 @@ test "spine read: a row group larger than the window comes in strips with every 
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            const strips = try Dump.all(a, &f.transport, far, p, false);
-            try t.expectEqualStrings(whole.text.items, strips.text.items);
-            whole_tiles += whole.tiles;
-            strip_tiles += strips.tiles;
-            if (bytes == 700) {
-                const paused = try Dump.all(a, &f.transport, far, p, true);
-                try t.expectEqualStrings(whole.text.items, paused.text.items);
+            for ([_]C.Source{ far, near }) |src| {
+                const strips = try Dump.all(a, &f.transport, src, p, false);
+                try t.expectEqualStrings(whole.text.items, strips.text.items);
+                whole_tiles += whole.tiles;
+                strip_tiles[@intFromBool(src.remote)] += strips.tiles;
+                if (bytes == 700) {
+                    const paused = try Dump.all(a, &f.transport, src, p, true);
+                    try t.expectEqualStrings(whole.text.items, paused.text.items);
+                }
             }
         };
     }
-    try t.expect(strip_tiles > whole_tiles);
+    for (strip_tiles) |n| try t.expect(n > whole_tiles / 2);
 }
 
 test "spine read: a strip that ran out of memory at any point is asked for again from the same row" {
@@ -466,51 +469,56 @@ test "spine read: a strip that ran out of memory at any point is asked for again
 test "spine read: short of memory, a row group comes in strips, and none of it is fetched over and over" {
     const ledger = @import("../../core/ledger.zig");
     var f: Fixture = undefined;
-    try f.serve("ci/fixtures/parquet/topn_descending.parquet");
+    const path = "ci/fixtures/parquet/topn_descending.parquet";
+    try f.serve(path);
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(&f.transport, a, url);
-    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
-    const want: Dump = try .all(a, &f.transport, src, p, false);
-    var whole: usize = 0;
-    var strips: usize = 0;
-    var refused: usize = 0;
-    // From plenty down to nothing. The window always has room for the whole row group.
-    var limit: usize = 2 << 20;
-    while (limit > 0) : (limit -= 64 << 10) {
-        var budget: ledger.SharedBudget = .{ .limit = limit };
-        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-        const before = f.server.get_bytes;
-        defer std.debug.assert(budget.used.load(.monotonic) == 0);
-        const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
-        const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
-            try t.expectEqual(error.OutOfMemory, err);
-            refused += 1;
-            continue;
-        };
-        defer r.deinit();
-        defer r.close();
-        r.pause(true);
-        r.pause(false);
-        var got: Dump = .{};
-        var row: usize = 0;
-        try t.expect(try r.segment(0, 0, 0));
-        const full = while (r.nextTile(0, .{})) |offer| {
-            const x = (offer orelse break true).tile;
-            try got.add(a, x, row);
-            row += x.len;
-        } else |err| blk: {
-            try t.expectEqual(error.OutOfMemory, err);
-            break :blk false;
-        };
-        try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
-        try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-        if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
-        if (full) try t.expectEqual(100_000, row);
+    for ([_][]const u8{ url, path }) |name| {
+        const src = try read.describe(&f.transport, a, name);
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
+        const want: Dump = try .all(a, &f.transport, src, p, false);
+        var whole: usize = 0;
+        var strips: usize = 0;
+        var refused: usize = 0;
+        // From plenty down to nothing. The window always has room for the whole row group.
+        var limit: usize = 4 << 20;
+        while (limit > 0) : (limit -= 128 << 10) {
+            var budget: ledger.SharedBudget = .{ .limit = limit };
+            var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+            const before = f.server.get_bytes;
+            defer std.debug.assert(budget.used.load(.monotonic) == 0);
+            const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
+            const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                refused += 1;
+                continue;
+            };
+            defer r.deinit();
+            defer r.close();
+            r.pause(true);
+            r.pause(false);
+            var got: Dump = .{};
+            var row: usize = 0;
+            try t.expect(try r.segment(0, 0, 0));
+            const full = while (r.nextTile(0, .{})) |offer| {
+                const x = (offer orelse break true).tile;
+                try got.add(a, x, row);
+                row += x.len;
+                // What uses the tile needs memory too.
+                if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
+            } else |err| blk: {
+                try t.expectEqual(error.OutOfMemory, err);
+                break :blk false;
+            };
+            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+            try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
+            if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
+            if (full) try t.expectEqual(100_000, row);
+        }
+        try t.expect(whole > 0 and strips > 0 and refused > 0);
     }
-    try t.expect(whole > 0 and strips > 0 and refused > 0);
 }
 
 test "spine read: a column only the filter needs is not fetched where the whole row group passes" {

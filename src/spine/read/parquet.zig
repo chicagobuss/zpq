@@ -69,6 +69,24 @@ pub const RowGroup = struct {
         return n;
     }
 
+    /// About how much memory the wanted columns take once decoded: their pages, decompressed, and a value for each row.
+    pub fn decoded(g: RowGroup, plan: C.ReadPlan) usize {
+        var n: usize = 0;
+        for (plan.columns) |id| {
+            if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
+            const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
+            const value: usize = switch (cm.type) {
+                .BOOLEAN => 1,
+                .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
+                .INT64, .DOUBLE => 8,
+                else => @sizeOf(C.Text),
+            };
+            const level = 4; // whether it is NULL
+            n +|= std.math.lossyCast(usize, cm.total_uncompressed_size) +| g.segment.rows *| (value + level);
+        }
+        return n;
+    }
+
     /// `parts` are the bytes of `spans`, one for one.
     pub fn offer(
         g: RowGroup,

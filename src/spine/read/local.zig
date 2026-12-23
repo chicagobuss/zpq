@@ -6,6 +6,7 @@ const schema = @import("../../core/schema.zig");
 const P = @import("parquet.zig");
 const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
+const Strip = @import("strip.zig").Strip;
 const snapshot = @import("snapshot.zig");
 const Scratch = @import("scratch.zig").Scratch;
 const Arena = std.heap.ArenaAllocator;
@@ -26,8 +27,20 @@ const Piece = struct { file: *const File, segment: Segment, group: P.RowGroup = 
 const Worker = struct {
     scratch: Scratch,
     n: usize = 0,
+    /// The row its next tile begins with, and the rows in the tile it has.
     from: usize = 0,
-    offered: bool = true,
+    len: usize = 0,
+    /// Set while it reads a row group too large to decode at once.
+    strip: ?*Strip = null,
+    /// Between segments, or through with one.
+    idle: bool = true,
+
+    fn letGo(w: *Worker) void {
+        w.scratch.clear();
+        if (w.strip) |s| s.deinit();
+        w.strip = null;
+        w.idle = true;
+    }
 };
 const Local = struct {
     arena: Arena,
@@ -36,7 +49,11 @@ const Local = struct {
     workers: []Worker = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// What a worker may expect to have for its tile.
+    share: usize,
     paused: std.atomic.Value(bool) = .init(false),
+    /// After a pause the driver runs one worker at a time.
+    alone: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
 
     fn get(ctx: *anyopaque) *Local {
@@ -44,39 +61,67 @@ const Local = struct {
     }
     fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
         const r = get(ctx);
-        if (r.paused.load(.acquire)) {
-            r.workers[id].scratch.clear();
-            r.workers[id].offered = true;
-            return true;
-        }
-        if (n >= r.pieces.len or r.closed.load(.acquire)) return false;
         const w = &r.workers[id];
+        w.letGo();
+        if (r.paused.load(.acquire)) return true;
+        if (n >= r.pieces.len or r.closed.load(.acquire)) return false;
         const p = &r.pieces[n];
         if (row > p.segment.rows) return error.BadCursor;
         w.n = n;
         w.from = @intCast(row);
-        w.offered = false;
+        w.len = 0;
+        w.idle = false;
         return true;
     }
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
         const r = get(ctx);
         const w = &r.workers[id];
         w.scratch.clear();
-        const done = w.offered;
-        w.offered = true;
-        if (fb.stop or done or r.closed.load(.acquire) or r.paused.load(.acquire)) return null;
+        if (w.idle) return null;
+        w.from += w.len;
+        w.len = 0;
         const p = &r.pieces[w.n];
-        if (w.from == p.segment.rows) return null;
-        if (p.segment.judge(r.cuts) == .none) return null;
+        if (fb.stop or r.closed.load(.acquire) or r.paused.load(.acquire) or
+            w.from == p.segment.rows or p.segment.judge(r.cuts) == .none)
+        {
+            w.letGo();
+            return null;
+        }
         try p.file.map.intact(p.file.path);
+        const offer = try r.decode(w, p);
+        w.len = if (offer == .tile) offer.tile.len else p.segment.rows - w.from;
+        return offer;
+    }
+    fn decode(r: *Local, w: *Worker, p: *const Piece) !C.Offer {
         const a = w.scratch.allocator();
-        if (p.csv) |b| return try b.offer(a, r.plan, w.from, r.cuts);
-        const parts = try a.alloc([]const u8, p.group.spans.len);
-        for (parts, p.group.spans) |*part, span| part.* = p.file.map.bytes[span.start..][0..span.len];
-        return try p.group.offer(a, r.plan, parts, w.from, r.cuts);
+        if (p.csv) |b| return b.offer(a, r.plan, w.from, r.cuts);
+        // Copying a row group whole decodes nothing.
+        if (w.strip == null and r.plan.mode != .raw and p.group.decoded(r.plan) > r.share) {
+            w.strip = try r.strips(p, r.share);
+        }
+        while (true) {
+            const offer = if (w.strip) |s| s.offer(a, r.plan, w.from, r.cuts) else whole: {
+                const parts = try a.alloc([]const u8, p.group.spans.len);
+                for (parts, p.group.spans) |*part, span| part.* = p.file.map.bytes[span.start..][0..span.len];
+                break :whole p.group.offer(a, r.plan, parts, w.from, r.cuts);
+            };
+            return offer catch |err| {
+                if (err != error.OutOfMemory or !r.alone.load(.acquire)) return err;
+                w.scratch.clear();
+                if (w.strip) |s| {
+                    if (!s.shrink()) return err;
+                } else w.strip = try r.strips(p, p.group.decoded(r.plan) / 2);
+                continue;
+            };
+        }
+    }
+    fn strips(r: *Local, p: *const Piece, room: usize) !*Strip {
+        return .init(r.arena.child_allocator, .{ .mapped = p.file.map.bytes }, p.group, r.plan, room);
     }
     fn pause(ctx: *anyopaque, on: bool) void {
-        get(ctx).paused.store(on, .release);
+        const r = get(ctx);
+        if (!on) r.alone.store(true, .release);
+        r.paused.store(on, .release);
     }
     fn close(ctx: *anyopaque) void {
         get(ctx).closed.store(true, .release);
@@ -84,7 +129,10 @@ const Local = struct {
     fn deinit(ctx: *anyopaque) void {
         const r = get(ctx);
         const a = r.arena.child_allocator;
-        for (r.workers) |*w| w.scratch.deinit();
+        for (r.workers) |*w| {
+            w.letGo();
+            w.scratch.deinit();
+        }
         for (r.files) |f| f.map.unmap();
         r.arena.deinit();
         a.destroy(r);
@@ -93,7 +141,13 @@ const Local = struct {
 
 pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
     const r = try lease.allocator.create(Local);
-    r.* = .{ .plan = plan, .arena = .init(lease.allocator), .cuts = cuts };
+    r.* = .{
+        .plan = plan,
+        .arena = .init(lease.allocator),
+        .cuts = cuts,
+        // Half of it. The other half is for what the steps after this one keep.
+        .share = lease.bytes / 2 / @max(1, workers),
+    };
     errdefer Local.deinit(r);
     const a = r.arena.allocator();
     const paths = if (source.paths.len == 0) &[_][]const u8{source.name} else source.paths;

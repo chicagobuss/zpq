@@ -49,6 +49,7 @@ pub const Run = struct { plan: *const Plan, attempt: Id = 0, published: bool = f
 /// Arms concatenate in plan order. The driver numbers their segments in that
 /// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.
 pub const Phase = struct { arms: []const Arm, into: Id };
+/// Arm-local projections perform bound coercions before the shared sink.
 pub const Arm = struct { read: Id, steps: []const Id };
 
 pub const Input = struct { producer: Id, mode: enum { pipe, sealed } };
@@ -81,7 +82,7 @@ pub const ProbePlan = struct {
     /// Probe consumes the sealed table even when its reader started early.
     build: Id,
     keys: []const Id,
-    kind: enum { inner, left, semi, anti },
+    kind: enum { inner, left, semi, anti, not_in },
     residual: ?Id = null,
 };
 pub const ReadPlan = struct {
@@ -110,7 +111,13 @@ pub const Plain = union(enum) {
     text: []const Text,
 };
 /// Codes are local to these values. Equal keys can have different codes.
-pub const Dictionary = struct { values: Plain, codes: []const u32 };
+pub const Dictionary = struct {
+    values: Plain,
+    codes: []const u32,
+    /// Within this pinned source and column only. Null scopes the dictionary
+    /// to one offer. Never identify a dictionary by a recycled buffer address.
+    id: ?u64 = null,
+};
 pub const Column = struct {
     /// Set bits are present. Empty means all present. Never read an absent lane.
     valid: []const u64 = &.{},
@@ -130,7 +137,16 @@ pub const Tile = struct {
     first: u64 = 0, // stream offset within this segment, including gaps
     keep: []const u64 = &.{}, // empty means all kept
 };
-pub const Frame = struct { bytes: []const u8, ordinal: u64, rows: u64 };
+/// A compatible writer borrows the reader's descriptor to relocate chunks.
+/// WORK forwards it untouched. Validate format before interpreting metadata.
+pub const Frame = struct {
+    ordinal: u64,
+    rows: u64,
+    format: []const u8 = "",
+    metadata: ?*const anyopaque = null,
+    bytes: []const u8 = &.{},
+    chunks: []const []const u8 = &.{},
+};
 pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.
@@ -184,13 +200,25 @@ pub const Feedback = struct {
     lower: ?i64 = null,
     upper: ?i64 = null,
     membership: ?Membership = null,
+    /// Null disables this cut. An empty string and a NULL group are distinct.
+    text_keys: ?[]const Text = null,
+    keep_null: bool = true,
 };
 /// Commit whole source tiles, including every match and LEFT pad. Source
 /// tiles keep gaps masked so first + len always names the next physical row.
 /// Preserve worker state and its output ordinal when resuming serially.
 pub const Cursor = struct { segment: usize, row: u64 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
-pub const Open = *const fn (?*anyopaque, Lease, Source, ReadPlan, usize) anyerror!Reader;
+/// Install initial bounds BEFORE the driver starts any pumps. For eager
+/// reads pass empty feedback. Later feedback can only narrow these bounds.
+pub const Open = *const fn (
+    ctx: ?*anyopaque,
+    lease: Lease,
+    source: Source,
+    plan: ReadPlan,
+    workers: usize,
+    initial: Feedback,
+) anyerror!Reader;
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -244,6 +272,10 @@ pub const GroupTable = struct {
 pub const JoinTable = struct {
     rows: StoredRows,
     index: *const anyopaque, // private to build/probe
+    /// Scalar WHERE NOT IN needs both facts after build filters and before
+    /// removing NULLs. A set with one NULL and an empty set have no keys.
+    build_empty: bool = false,
+    build_has_null: bool = false,
     membership: ?Membership = null,
 };
 pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable };

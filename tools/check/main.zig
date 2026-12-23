@@ -192,6 +192,8 @@ const Case = struct {
     /// Paths every point takes alike, each at all points or at none, without saying which: a route that must not
     /// depend on `-j` or the host, where same bytes alone would pass two routes whose answers happen to agree.
     took_alike: ?[]const []const u8 = null,
+    /// Set at load by `forBothEngines`: the points of a case without what only the earlier engine understands.
+    points: ?[]const Point = null,
 };
 
 const Fixture = struct {
@@ -444,7 +446,7 @@ pub fn main(init: std.process.Init) !void {
     const inputs: Inputs = if (self_test)
         .{ .files = &.{}, .contracts = verdicts.Table.init(arena) }
     else
-        try loadInputs(arena, io, case_files.items);
+        try loadInputs(arena, io, case_files.items, parity_case == null);
     // The expression program's parity check logs from the runner and every CLI it starts.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
     if (comptime case_workers.supported) {
@@ -600,7 +602,8 @@ pub fn main(init: std.process.Init) !void {
 
 const Inputs = struct { files: []const File, contracts: verdicts.Table };
 
-fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8) !Inputs {
+/// `both`: also run on the earlier engine what only that one understands (`forBothEngines`).
+fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8, both: bool) !Inputs {
     var contracts = verdicts.Table.init(arena);
     try checkStems(arena, files);
     var ids = std.StringHashMap(void).init(arena);
@@ -618,6 +621,7 @@ fn loadInputs(arena: std.mem.Allocator, io: std.Io, files: []const []const u8) !
                 try contracts.add(c.id, if (c.refuse) |r| .{ .refuses = r.@"error" } else .answers);
             }
         }
+        if (both) loaded_file.cases = try forBothEngines(arena, loaded_file.*);
         for (loaded_file.cases) |c| {
             if ((try ids.getOrPut(c.id)).found_existing) {
                 std.debug.print("duplicate case id {s}\n", .{c.id});
@@ -668,6 +672,110 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
     }
     file.cases = cases.items;
     return file;
+}
+
+// ---- two engines, until the earlier one is deleted: this part goes with it
+
+const engine_switch = "ZPQ_ENGINE";
+
+/// Some cases use what only the earlier engine understands: its switches (`force`), the names of its fast paths, its
+/// traces. Such a case becomes two. `ID` runs as a user runs it, with none of that and without the points that then
+/// repeat another. `ID:today` runs as written, on the earlier engine. A case whose `force` names an engine stays one.
+fn forBothEngines(arena: std.mem.Allocator, file: File) ![]const Case {
+    var out: std.ArrayList(Case) = .empty;
+    for (file.cases) |c| {
+        const points = try pointsOf(arena, file, c);
+        const names_engine = if (c.force) |f| f.map.contains(engine_switch) else false;
+        if (names_engine or !onlyEarlier(c, points)) {
+            try out.append(arena, c);
+            continue;
+        }
+        try out.append(arena, try asShipped(arena, c, points));
+        var earlier = c;
+        earlier.id = try std.fmt.allocPrint(arena, "{s}:today", .{c.id});
+        earlier.force = .{ .map = if (c.force) |f| try f.map.clone(arena) else .empty };
+        try earlier.force.?.map.put(arena, engine_switch, "today");
+        try out.append(arena, earlier);
+    }
+    return out.items;
+}
+
+fn onlyEarlier(c: Case, points: []const Point) bool {
+    for (points) |p| if (p.force != null or p.took != null or p.row_route != null) return true;
+    if (c.force != null or c.took_alike != null or c.known_red != null) return true;
+    const o = c.oracle orelse return false;
+    if (o.took != null or o.avoided != null or o.max_scans != null) return true;
+    for (o.stderr_has orelse &.{}) |text| if (!ofSummary(text)) return true;
+    return false;
+}
+
+/// Whether a text looked for on stderr is a field of the `--summary=json` line, which every engine prints.
+fn ofSummary(text: []const u8) bool {
+    for ([_][]const u8{ "\"row_groups_pruned\":", "\"row_groups_in\":", "\"bytes_in\":" }) |field| {
+        if (std.mem.startsWith(u8, text, field)) return true;
+    }
+    return false;
+}
+
+fn asShipped(arena: std.mem.Allocator, c: Case, points: []const Point) !Case {
+    var plain = c;
+    plain.force = null;
+    plain.took_alike = null;
+    plain.known_red = null;
+    if (plain.oracle) |*o| {
+        o.took = null;
+        o.avoided = null;
+        o.max_scans = null;
+        var texts: std.ArrayList([]const u8) = .empty;
+        for (o.stderr_has orelse &.{}) |text| if (ofSummary(text)) try texts.append(arena, text);
+        o.stderr_has = if (texts.items.len == 0) null else texts.items;
+    }
+    var kept: std.ArrayList(Point) = .empty;
+    next: for (points) |p| {
+        const point: Point = .{ .jobs = p.jobs, .max_memory = p.max_memory, .scan_all = p.scan_all, .page_cache = p.page_cache };
+        for (kept.items) |k| if (samePoint(k, point)) continue :next;
+        try kept.append(arena, point);
+    }
+    plain.points = kept.items;
+    return plain;
+}
+
+fn samePoint(a: Point, b: Point) bool {
+    const memory = if (a.max_memory) |x| (if (b.max_memory) |y| std.mem.eql(u8, x, y) else false) else b.max_memory == null;
+    return memory and a.jobs == b.jobs and a.scan_all == b.scan_all and a.page_cache == b.page_cache;
+}
+
+test "a case with switches of the earlier engine runs on both, each as it should" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = try loadFile(arena,
+        \\{"axes": {"two": [{"jobs": 1}, {"jobs": 4, "force": {"ZPQ_DENSE": "0"}}]}, "cases": [
+        \\ {"id": "plain", "sql": "SELECT 1", "same": "x", "axes": [{"jobs": 1}, {"jobs": 4}]},
+        \\ {"id": "marked", "sql": "SELECT 1", "axes": [{"jobs": 1, "took": ["row_heap"]}, {"jobs": 1, "force": {"ZPQ_ROWS_RUN": "1"}},
+        \\   {"jobs": 1, "max_memory": "1MB"}, {"jobs": 4}, {"jobs": 4, "max_memory": "1MB"}],
+        \\   "oracle": {"compare": "ordered", "sql": "SELECT 1", "took": ["row_heap"], "stderr_has": ["decision=admit", "\"bytes_in\":0"]}},
+        \\ {"id": "preset", "sql": "SELECT 1", "same": "x", "axes": "two"},
+        \\ {"id": "own:today", "sql": "SELECT 1", "same": "x", "force": {"ZPQ_ENGINE": "today", "ZPQ_DENSE": "0"}}]}
+    );
+    const cases = try forBothEngines(arena, file);
+    const want = [_][]const u8{ "plain", "marked", "marked:today", "preset", "preset:today", "own:today" };
+    try std.testing.expectEqual(want.len, cases.len);
+    for (want, cases) |id, c| try std.testing.expectEqualStrings(id, c.id);
+
+    // As shipped: one worker and four, each without a limit and with it, and nothing of the earlier engine's.
+    const shipped = try pointsOf(arena, file, cases[1]);
+    try std.testing.expectEqual(4, shipped.len);
+    try std.testing.expect(!onlyEarlier(cases[1], shipped));
+    try std.testing.expectEqualStrings("\"bytes_in\":0", cases[1].oracle.?.stderr_has.?[0]);
+    try std.testing.expectEqual(1, cases[1].oracle.?.stderr_has.?.len);
+    try std.testing.expectEqual(2, (try pointsOf(arena, file, cases[3])).len);
+
+    // On the earlier engine: as written.
+    try std.testing.expectEqualStrings("today", cases[2].force.?.map.get(engine_switch).?);
+    try std.testing.expectEqual(5, (try pointsOf(arena, file, cases[2])).len);
+    try std.testing.expectEqualStrings("row_heap", cases[2].oracle.?.took.?[0]);
+    try std.testing.expectEqual(null, cases[1].force);
 }
 
 /// Exactly one expectation, and none that is empty: a second declaration could otherwise waive the first's check.
@@ -936,6 +1044,7 @@ const Outcome = union(enum) {
 };
 
 fn pointsOf(arena: std.mem.Allocator, file: File, c: Case) ![]const Point {
+    if (c.points) |set| return set;
     if (c.axes) |axes| switch (axes) {
         .string => |name| return (file.axes orelse return error.UnknownAxes).map.get(name) orelse
             return error.UnknownAxes,
@@ -1569,6 +1678,8 @@ fn runCli(
         try env.put(entry[0..at], entry[at + 1 ..]);
     }
     if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
+    // A switch for the whole run means the earlier engine, which alone reads them.
+    if (forcing.cli_overrides.len != 0 and !forcing.isForced(engine_switch)) try env.put(engine_switch, "today");
     run.counts.spawned += 1;
     const out = try oracle_mod.captureTimed(run.gpa, run.io, argv.items, &env, c.timeout_s);
     defer run.gpa.free(out.stdout);

@@ -968,34 +968,8 @@
         ]
       }
     },
-    {
-      "id": "ec3:fault-competing",
-      "fixture": "fault2",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1
-        }
-      ],
-      "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
-    },
+    {"id": "ec3:fault-competing", "fixture": "fault2", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}},
+    {"id": "ec3:fault-competing:today", "fixture": "fault2", "cli": ["query", "--query", "SELECT sum((a // d) + (b * b)) AS v FROM '{path}'", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "64"}}, {"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "0"}}, {"jobs": 1}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}, "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "ec3:fault-competing-swapped",
       "fixture": "fault2",
@@ -1028,34 +1002,8 @@
         "exit": 1
       }
     },
-    {
-      "id": "ec3:fault-compacted",
-      "fixture": "sparse",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "64"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_EXPR_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 1
-        }
-      ],
-      "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}
-    },
+    {"id": "ec3:fault-compacted", "fixture": "sparse", "cli": ["query", "--query", "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1}], "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}},
+    {"id": "ec3:fault-compacted:today", "fixture": "sparse", "cli": ["query", "--query", "SELECT k, sum((b * b) + (a // d)) AS v FROM '{path}' WHERE id % 64 = 6 GROUP BY k ORDER BY k", "--summary=json"], "axes": [{"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "64"}}, {"jobs": 1, "force": {"ZPQ_EXPR_BATCH_ROWS": "0"}}, {"jobs": 1}], "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow", "exit": 1}, "force": {"ZPQ_ENGINE": "today"}},
     {
       "id": "ec3:filter-unguarded",
       "fixture": "ec",

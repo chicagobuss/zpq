@@ -57,6 +57,13 @@ and `force` (environment overrides) apply at every point.
 
 `axes` is a list of points (`jobs`, `max_memory` with `""` for none, `force`), or the name of a file preset; with
 none, the file's `jobs` are the points. Every point must produce identical bytes, or the same refusal and message.
+Two engines answer queries for now. A case runs on the one a user gets. What only the earlier one understands, its
+switches in `force`, the names of its fast paths (`took`, `avoided`, `took_alike`, `row_route`, `known_red`) and its
+traces, makes two cases of one when the file loads: `ID` runs without any of it, and without the points that then repeat
+another, and `ID:today` runs as written with `ZPQ_ENGINE=today`. `--only` takes either name. A case whose own `force`
+names the engine stays one; the files write `ID:today` out where the two engines are expected to answer differently.
+`--force` for a whole run means the earlier engine. All of this goes when that engine does.
+
 For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert the route at that point, independent
 of the first point's oracle. A case's `took_alike: ["path"]` asserts that every point takes each path, or none
 does, without naming the route: a route `-j` and the host may not move, where identical bytes alone would pass two routes

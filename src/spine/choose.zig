@@ -42,9 +42,9 @@ fn attempt(arena: std.mem.Allocator, bound: *const c.Bound, workers: usize, peak
     // The last phase hands rows out in order, up to a LIMIT if the query has one without ORDER BY.
     const root = bound.relations[bound.root];
     const cut: ?c.SortPlan = if (root.does == .sort and root.does.sort.keys.len == 0) root.does.sort else null;
-    const last = cut orelse c.SortPlan{};
+    const last: c.LimitPlan = if (cut) |sort| .{ .limit = sort.limit, .offset = sort.offset } else .{};
     const arms: []const Draft = if (last.limit == 0) &.{} else try p.arms(if (cut != null) root.inputs[0] else bound.root);
-    const answer = try p.phase(arms, bound.root, &.{}, .{ .sort = last });
+    const answer = try p.phase(arms, bound.root, &.{}, .{ .limit = last });
     return .{
         .steps = p.steps.items,
         .phases = p.phases.items,
@@ -74,13 +74,12 @@ const Planner = struct {
             .rows, .join, .union_all => {
                 const from = try p.passing(id);
                 if (p.readers[id] < 2) return from;
-                p.sealed[id] = try p.phase(from, id, &.{}, .store_rows);
+                p.sealed[id] = try p.phase(from, id, &.{}, .{ .sort = .{} });
             },
             .group => |grouping| p.sealed[id] = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .group = grouping.plan(.general) }),
             .window => |window| p.sealed[id] = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
             .sort => |sort| {
                 if (sort.limit == 0) return &.{};
-                if (sort.keys.len == 0) return error.UnsupportedQuery; // a LIMIT without ORDER BY inside a query
                 p.sealed[id] = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .sort = sort });
             },
         };

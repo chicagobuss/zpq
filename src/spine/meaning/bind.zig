@@ -508,7 +508,7 @@ const Binder = struct {
                 lead = i;
             };
             const spec = find.found.items[lead].spec;
-            if (spec.kind != lp.LP_WINDOW_DEF or spec.u.window_def.frame != null) return error.UnsupportedQuery;
+            if (!usualFrame(spec)) return error.UnsupportedQuery;
             const partition = try b.listText(spec.u.window_def.partition_by);
             const ordered = try b.listText(spec.u.window_def.order_by);
             var fields: std.ArrayList(c.Field) = .empty;
@@ -567,7 +567,8 @@ const Binder = struct {
     fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
         var items: std.ArrayList(Item) = .empty;
         for (list(columns)) |column| {
-            const node: *Node = column.u.result_column.expr;
+            const wrapped = column.kind == lp.LP_RESULT_COLUMN;
+            const node: *Node = if (wrapped) column.u.result_column.expr else column;
             if (node.kind == lp.LP_EXPR_STAR) {
                 const only: ?[]const u8 = if (node.u.star.table) |table| unquoted(table) else null;
                 for (input.columns, 0..) |name, slot| {
@@ -579,8 +580,9 @@ const Binder = struct {
                 }
                 continue;
             }
-            const name = if (column.u.result_column.alias) |alias|
-                unquoted(alias)
+            const alias = if (wrapped) column.u.result_column.alias else null;
+            const name = if (alias) |given|
+                unquoted(given)
             else if (node.kind == lp.LP_EXPR_COLUMN_REF)
                 unquoted(node.u.column_ref.column)
             else
@@ -763,6 +765,17 @@ const Binder = struct {
 
 /// While a group's expressions are rewritten, its slots are told apart from its input's by this offset.
 const grouped_slot = 1 << 20;
+
+/// An OVER clause without a frame of its own. The parser writes the one that is meant out in full.
+fn usualFrame(spec: *const Node) bool {
+    if (spec.kind != lp.LP_WINDOW_DEF or spec.u.window_def.base_name != null) return false;
+    const node: *const Node = spec.u.window_def.frame orelse return true;
+    const frame = node.u.window_frame;
+    const start: *const Node = frame.start orelse return false;
+    const end: *const Node = frame.end orelse return false;
+    return frame.type == lp.LP_FRAME_RANGE and frame.exclude == lp.LP_EXCLUDE_NONE and
+        start.u.frame_bound.type == lp.LP_BOUND_UNBOUNDED_PRECEDING and end.u.frame_bound.type == lp.LP_BOUND_CURRENT_ROW;
+}
 
 const Aggregate = struct { kind: @FieldType(c.Call, "kind"), arg: ?*Node };
 

@@ -11,6 +11,9 @@ const read = @import("read.zig");
 const work = @import("work.zig");
 
 pub const Explain = @import("explain.zig").Explain;
+pub const Transport = read.Transport;
+pub const jsonl = @import("output/jsonl.zig");
+pub const parquet = @import("output/parquet.zig");
 
 /// A query that is bound and planned, and can run as often as you like.
 pub const Query = struct {
@@ -19,10 +22,10 @@ pub const Query = struct {
     programs: Programs,
     bound: c.Bound,
     plan: c.Plan,
-    transport: ?*read.Transport,
+    transport: ?*Transport,
 
     /// `transport`: how to reach files that are not on this machine.
-    pub fn init(q: *Query, allocator: std.mem.Allocator, sql: []const u8, settings: choose.Settings, transport: ?*read.Transport) !void {
+    pub fn init(q: *Query, allocator: std.mem.Allocator, sql: []const u8, settings: choose.Settings, transport: ?*Transport) !void {
         q.arena = .init(allocator);
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();

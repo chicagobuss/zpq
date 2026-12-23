@@ -250,6 +250,8 @@ const QueryOptions = struct {
     select: ?[]const u8 = null,
     aggregate: ?[]const u8 = null,
     explain: bool = false,
+    /// Not in the help: answer through src/spine (cli/spine.zig).
+    spine: bool = false,
     query: ?[]const u8 = null,
     fsync: bool = zpq.output_publication.default_fsync,
     codec: ?schema.CompressionCodec = null,
@@ -340,6 +342,8 @@ const QueryOptions = struct {
                 };
             } else if (std.mem.eql(u8, tok, "--explain")) {
                 self.explain = true;
+            } else if (std.mem.eql(u8, tok, "--spine")) {
+                self.spine = true;
             } else if (std.mem.eql(u8, tok, "--aggregate") or std.mem.eql(u8, tok, "-a")) {
                 self.aggregate = iter.next() orelse {
                     diagnosticPrint("zpq query: --aggregate requires a value\n", .{});
@@ -822,7 +826,26 @@ fn runQuery(
     defer pool.deinit();
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
     if (options.query != null) options.pool_registry = &registry;
+    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, &pool);
     try runParsed(init, &options, diag, arena);
+}
+
+fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, pool: *QueryPool) !void {
+    const env = init.minimal.environ;
+    const sql = options.query orelse return error.BadArgs;
+    var transport: zpq.spine.Transport = undefined;
+    const remote = std.mem.indexOf(u8, sql, "s3://") != null;
+    if (remote) {
+        const credentials = try s3.Credentials.fromEnv(env);
+        transport = .{ .io = init.io, .pool = .of(try QueryPool.ensure(pool, gpa, credentials, "")), .credentials = credentials };
+    }
+    try @import("spine.zig").run(gpa, init.io, .{
+        .sql = sql,
+        .output = options.output,
+        .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
+        .memory = options.max_memory,
+        .explain = options.explain,
+    }, if (remote) &transport else null);
 }
 
 /// The query `options` describe. A set operation runs its branches through here too, on copies of the options.

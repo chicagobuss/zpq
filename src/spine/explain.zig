@@ -94,7 +94,7 @@ pub const Explain = struct {
                 },
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),
-                .store_rows => try e.out.writeAll("keep every row"),
+                .limit => |cut| try e.sort(.{ .limit = cut.limit, .offset = cut.offset }),
                 .copy => try e.out.writeAll("copy"),
             },
         }

@@ -358,7 +358,8 @@ pub fn meanWide(t: Wide) ?rows.Value {
     return .{ .double = nearest(t.sum.get()) / @as(f64, @floatFromInt(t.sum.n)) };
 }
 
-/// The double nearest to `x`, or the even one of two. LLVM can't convert more than 128 bits for aarch64: it aborts.
+/// The double nearest to `x`, or the even one of two. Needed until Zig 0.17.1 is replaced: its compiler aborts on such a
+/// conversion from more than 128 bits for aarch64, and later ones don't.
 fn nearest(x: i192) f64 {
     if (std.math.cast(i128, x)) |small| return @floatFromInt(small);
     const size = @abs(x);

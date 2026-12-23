@@ -253,6 +253,44 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     try t.expectEqual(200, open.bytes.?);
 }
 
+test "spine read: facts need nothing of a row group once it is added, and no column but those asked for" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const facts = @import("facts.zig");
+    const src = try read.describe(null, a, "ci/fixtures/parquet/nested_key_shape.parquet");
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const whole = src.facts.?;
+    const unsupported = try a.alloc(?[]const u8, src.schema.len);
+    @memset(unsupported, null);
+
+    // 4 is text, 5 is a double.
+    var sum: facts.Sum = try .init(a, src.schema, &.{ 4, 5 });
+    for (meta.row_groups.items) |*rg| {
+        var brief = std.heap.ArenaAllocator.init(t.allocator);
+        defer brief.deinit();
+        const columns = try brief.allocator().dupe(schema.ColumnChunk, rg.columns.items);
+        for (columns, 0..) |*c, id| if (id != 4 and id != 5) {
+            c.meta_data = null;
+        };
+        const st = &columns[4].meta_data.?.statistics.?;
+        inline for (.{ "min", "max", "min_value", "max_value" }) |name| {
+            if (@field(st, name)) |v| @field(st, name) = try brief.allocator().dupe(u8, v);
+        }
+        var one = rg.*;
+        one.columns = .fromOwnedSlice(columns);
+        try sum.add(meta, &one);
+    }
+    const some = try sum.finish(unsupported);
+    try t.expectEqual(whole.rows, some.rows);
+    try t.expectEqual(whole.segments, some.segments);
+    try t.expectEqual(null, some.bytes);
+    try t.expectEqual(src.schema.len, some.columns.len);
+    try t.expect(whole.columns[4].bounds != null);
+    for (some.columns, whole.columns, 0..) |got, all, id|
+        try t.expectEqualDeep(if (id == 4 or id == 5) all else C.ColumnFacts{}, got);
+}
+
 /// One DOUBLE column, ten rows and a hundred bytes in each row group.
 fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileMetaData {
     const leaf: schema.SchemaElement = .{

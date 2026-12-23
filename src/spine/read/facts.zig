@@ -9,77 +9,130 @@ const stats = @import("../../core/parquet/statistics.zig");
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
-/// `metas` holds one footer per path. Text bounds are copied into `a`. Of a column in `unsupported` only the size is
-/// known: its statistics are in an order that we don't know either.
+/// `metas` holds one footer per path. Of a column in `unsupported` only the size is known: its statistics are in an
+/// order that we don't know either.
 pub fn from(
     a: A,
     metas: []const schema.FileMetaData,
     fields: C.Schema,
     unsupported: []const ?[]const u8,
 ) !C.Facts {
-    const columns = try a.alloc(C.ColumnFacts, fields.len);
-    var rows: u64 = 0;
-    var segments: u64 = 0;
-    var bytes: u64 = 0;
-    for (metas) |*m| for (m.row_groups.items) |rg| {
-        segments += 1;
-        rows = try std.math.add(u64, rows, std.math.cast(u64, rg.num_rows) orelse return error.BadMetadata);
-        if (rg.columns.items.len != fields.len) return error.BadMetadata;
-    };
-    for (columns, fields, 0..) |*out, field, id| {
-        out.* = try column(a, metas, field, id, rows);
-        if (unsupported[id] != null) out.* = .{ .bytes = out.bytes, .unpacked = out.unpacked };
-        bytes = try std.math.add(u64, bytes, out.bytes.?);
-    }
-    return .{ .rows = rows, .segments = segments, .bytes = bytes, .columns = columns };
+    const ids = try a.alloc(u32, fields.len);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+    var sum: Sum = try .init(a, fields, ids);
+    for (metas) |*m| for (m.row_groups.items) |*rg| try sum.add(m, rg);
+    return sum.finish(unsupported);
 }
 
-fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, rows: u64) !C.ColumnFacts {
-    var bytes: u64 = 0;
-    var unpacked: ?u64 = 0;
-    var nulls: ?u64 = 0;
-    var bounds: Bounds = .none;
-    var nan: enum { no, unknown, yes } = .no;
-    for (metas) |*m| for (m.row_groups.items) |*rg| {
+/// Adds up the facts a row group at a time. None has to stay for the next one: what outlives it is copied into `a`.
+pub const Sum = struct {
+    a: A,
+    fields: C.Schema,
+    /// The columns to know about, ascending. Row groups need no entries for the others.
+    ids: []const u32,
+    columns: []Column,
+    rows: u64 = 0,
+    segments: u64 = 0,
+
+    pub fn init(a: A, fields: C.Schema, ids: []const u32) !Sum {
+        const columns = try a.alloc(Column, ids.len);
+        @memset(columns, .{});
+        return .{ .a = a, .fields = fields, .ids = ids, .columns = columns };
+    }
+
+    pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup) !void {
+        if (rg.columns.items.len != s.fields.len) return error.BadMetadata;
+        s.rows = try std.math.add(u64, s.rows, std.math.cast(u64, rg.num_rows) orelse return error.BadMetadata);
+        s.segments += 1;
+        for (s.columns, s.ids) |*c, id| try c.add(s.a, m, rg, id, s.fields[id]);
+    }
+
+    /// One entry for each column of the schema; those that weren't asked for are unknown.
+    pub fn finish(s: *const Sum, unsupported: []const ?[]const u8) !C.Facts {
+        const out = try s.a.alloc(C.ColumnFacts, s.fields.len);
+        @memset(out, .{});
+        var bytes: u64 = 0;
+        for (s.columns, s.ids) |*c, id| {
+            out[id] = if (unsupported[id] == null)
+                c.finish(s.fields[id].lane(), s.rows)
+            else
+                .{ .bytes = c.bytes, .unpacked = c.unpacked };
+            bytes = try std.math.add(u64, bytes, c.bytes);
+        }
+        return .{
+            .rows = s.rows,
+            .segments = s.segments,
+            .bytes = if (s.ids.len == s.fields.len) bytes else null,
+            .columns = out,
+        };
+    }
+};
+
+const Column = struct {
+    bytes: u64 = 0,
+    unpacked: ?u64 = 0,
+    nulls: ?u64 = 0,
+    bounds: Bounds = .none,
+    nan: enum { no, unknown, yes } = .no,
+    /// The text bounds, which `bounds` points into. Their room is used again when a wider one comes.
+    lower: std.ArrayList(u8) = .empty,
+    upper: std.ArrayList(u8) = .empty,
+
+    fn add(
+        c: *Column,
+        a: A,
+        m: *const schema.FileMetaData,
+        rg: *const schema.RowGroup,
+        id: usize,
+        field: C.Field,
+    ) !void {
         const cm = rg.columns.items[id].meta_data orelse return error.BadMetadata;
         const size = (chunkRange(&cm, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets).len;
-        bytes = try std.math.add(u64, bytes, size);
+        c.bytes = try std.math.add(u64, c.bytes, size);
         const plain = std.math.cast(u64, cm.total_uncompressed_size);
-        unpacked = if (unpacked != null and plain != null) unpacked.? +| plain.? else null;
-        if (rg.num_rows == 0) continue;
+        c.unpacked = if (c.unpacked != null and plain != null) c.unpacked.? +| plain.? else null;
+        if (rg.num_rows == 0) return;
         const one = chunk(m, rg, id, field).?;
         const missing = one.nulls;
-        nulls = if (nulls != null and missing != null) nulls.? + missing.? else null;
+        c.nulls = if (c.nulls != null and missing != null) c.nulls.? + missing.? else null;
         // A chunk of nothing but NULLs has no bounds and no NaN, and takes nothing away from the others'.
-        if (missing == @as(u64, @intCast(rg.num_rows))) continue;
-        bounds.widen(one.bounds);
-        if (field.lane() == .double and nan != .yes) {
-            if (one.nans) |count| {
-                if (count > 0) nan = .yes;
-            } else nan = .unknown;
+        if (missing == @as(u64, @intCast(rg.num_rows))) return;
+        c.bounds.widen(one.bounds);
+        if (c.bounds == .is and c.bounds.is == .bytes) {
+            const text = &c.bounds.is.bytes;
+            text.lower = try keep(a, &c.lower, text.lower.?);
+            text.upper = try keep(a, &c.upper, text.upper.?);
         }
-    };
-    const out: ?C.Range = switch (bounds) {
-        .none, .unknown => null,
-        .is => |r| switch (r) {
-            // The footer these point into may go before the query does.
-            .bytes => |x| .{ .bytes = .{ .lower = try a.dupe(u8, x.lower.?), .upper = try a.dupe(u8, x.upper.?) } },
-            else => r,
-        },
-    };
-    return .{
-        .bytes = bytes,
-        .unpacked = unpacked,
-        .null_count = nulls,
-        .distinct_upper = distinct(field.lane(), out, rows - (nulls orelse 0)),
-        .bounds = out,
-        .has_nan = switch (nan) {
-            .no => false,
-            .unknown => null,
-            .yes => true,
-        },
-    };
-}
+        if (field.lane() == .double and c.nan != .yes) {
+            if (one.nans) |count| {
+                if (count > 0) c.nan = .yes;
+            } else c.nan = .unknown;
+        }
+    }
+
+    fn finish(c: *const Column, lane: C.Lane, rows: u64) C.ColumnFacts {
+        const bounds: ?C.Range = if (c.bounds == .is) c.bounds.is else null;
+        return .{
+            .bytes = c.bytes,
+            .unpacked = c.unpacked,
+            .null_count = c.nulls,
+            .distinct_upper = distinct(lane, bounds, rows - (c.nulls orelse 0)),
+            .bounds = bounds,
+            .has_nan = switch (c.nan) {
+                .no => false,
+                .unknown => null,
+                .yes => true,
+            },
+        };
+    }
+
+    fn keep(a: A, to: *std.ArrayList(u8), text: []const u8) ![]const u8 {
+        if (text.ptr == to.items.ptr and text.len == to.items.len) return text;
+        to.clearRetainingCapacity();
+        try to.appendSlice(a, text);
+        return to.items;
+    }
+};
 
 /// What a footer says about one column of one row group. Null for what it leaves open.
 pub const Chunk = struct { nulls: ?u64, nans: ?u64, bounds: ?C.Range };

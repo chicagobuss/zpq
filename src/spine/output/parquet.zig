@@ -2267,11 +2267,10 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
         defer ps.deinit();
         const s = ps.sink();
         const big_sums = [_]C.Text{ &big_buf, "" };
-        try s.write(s.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+        try t.expectError(error.DecimalOverflow, s.write(s.ctx, .{ .tile = .{ .len = 2, .columns = &.{
             .{ .valid = &v1, .data = .{ .bytes = &big_sums } },
             .{ .data = .{ .int = &cnts } },
-        } } });
-        try t.expectError(error.DecimalOverflow, s.commit(s.ctx));
+        } } }));
         try t.expectEqual(@as(usize, 0), ps.bytes_written);
     }
 }

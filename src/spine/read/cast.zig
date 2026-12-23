@@ -69,6 +69,17 @@ pub const Cast = struct {
         return error.UnsupportedColumn;
     }
 
+    /// The same for the entries of a dictionary. Null if one of them has no place in the lane: that is an error only for
+    /// a row that has it, and there may be none.
+    pub fn entries(c: Cast, a: A, values: anytype) error{OutOfMemory}!?C.Plain {
+        const last = page.last_value;
+        return c.of(a, values, &.{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            page.last_value = last;
+            return null;
+        };
+    }
+
     fn integers(c: Cast, comptime To: type, a: A, values: anytype, valid: []const u64) ![]const To {
         const T = @TypeOf(values[0]);
         if (T == bool or T == f32 or T == f64) return error.UnsupportedColumn;

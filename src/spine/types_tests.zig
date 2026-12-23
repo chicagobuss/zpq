@@ -506,6 +506,22 @@ test "spine types: drifted INT32 + nullable DOUBLE glob settles to DOUBLE, inexa
         const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
         defer a.free(sql);
         try t.expectError(error.IntegerNotDouble, runJsonl(a, sql, 1));
+
+        // 3. In a dictionary it is an error only for a query that gets as far as its row.
+        var many: [8193]i64 = @splat(1);
+        many[many.len - 1] = v0[0];
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = many.len, .columns = &.{.{ .data = .{ .int = &many } }} });
+        for ([_][]const u8{ " LIMIT 1", "" }) |limit| {
+            const filtered = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet' WHERE v+1>0{s}", .{ dir_path, limit });
+            defer a.free(filtered);
+            if (limit.len == 0) {
+                try t.expectError(error.IntegerNotDouble, runJsonl(a, filtered, 1));
+                continue;
+            }
+            const got = try runJsonl(a, filtered, 1);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"v\":1}\n", got);
+        }
     }
 }
 
@@ -5159,7 +5175,8 @@ test "spine types: scalar subquery filter specialization hits SIMD and dictionar
         try t.expectEqualStrings("{\"n\":7999}\n", got_vec);
         try t.expect(shapes.rowsBy(.eval_tile_vec) >= 8000);
 
-        const q_dict_eq = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') GROUP BY k";
+        // A filter over `k` alone is asked for the entries of its dictionary, and nobody evaluates the rows.
+        const q_dict_eq = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') AND x > -1e300 GROUP BY k";
         const got_eq = try Run.mem(a, q_dict_eq, 1, scan_all);
         defer a.free(got_eq);
         try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n", got_eq);
@@ -5173,7 +5190,7 @@ test "spine types: scalar subquery filter specialization hits SIMD and dictionar
             try t.expect(single_eq >= 10_000);
         }
 
-        const q_dict_in = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k IN ((SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet'), (SELECT max(k) FROM 'ci/fixtures/parquet/group_order.parquet')) GROUP BY k ORDER BY k";
+        const q_dict_in = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k IN ((SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet'), (SELECT max(k) FROM 'ci/fixtures/parquet/group_order.parquet')) AND x > -1e300 GROUP BY k ORDER BY k";
         const got_in = try Run.mem(a, q_dict_in, 1, scan_all);
         defer a.free(got_in);
         try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n{\"k\":\"zeta\",\"n\":3233}\n", got_in);

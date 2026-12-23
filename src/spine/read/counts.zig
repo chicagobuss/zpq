@@ -15,6 +15,10 @@ pub const What = enum {
     files_opened,
     /// Columns that the planner wanted to know more about than their size.
     columns_asked_about,
+    /// Row groups whose rest was passed over, because the filter takes no value that its dictionary has.
+    ruled_out_by_filter,
+    /// How often a filter was asked for entries of a dictionary instead of rows.
+    entries_asked,
     /// Tiles whose rows were looked up in the other side of a join.
     keys_asked,
 };

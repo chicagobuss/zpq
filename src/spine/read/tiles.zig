@@ -13,8 +13,10 @@ const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const judging = @import("cuts.zig");
 const page_index = @import("pages.zig");
+const schema = @import("../../core/schema.zig");
 const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
 const counts = @import("counts.zig");
+const by_entry = @import("by_entry.zig");
 const passing = @import("../passing.zig").passing;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
@@ -51,6 +53,9 @@ pub const Tiles = struct {
     /// What evaluates the plan's filter, and the bytes it may take.
     evaluator: C.Evaluator,
     bytes: usize,
+    /// What the filter says of a dictionary, and the slot that has it if the filter reads no other.
+    answers: by_entry.Answers,
+    filtered: ?usize = null,
     /// What to ask with for each of the plan's tests. Without them those are left to their steps.
     lookups: []const C.Lookup = &.{},
     /// Of each test, what it has been good for, and those that are made in this row group.
@@ -79,6 +84,7 @@ pub const Tiles = struct {
             .rows = most,
             .evaluator = evaluator,
             .bytes = lease.bytes,
+            .answers = .init(a, lease.bytes, workers),
         };
     }
 
@@ -86,6 +92,7 @@ pub const Tiles = struct {
         t.close();
         t.pages.deinit();
         t.group.deinit();
+        t.answers.deinit();
         t.a.free(t.worth);
     }
 
@@ -118,6 +125,7 @@ pub const Tiles = struct {
     /// `close`, and give back what was kept for the next row group.
     pub fn release(t: *Tiles) void {
         t.close();
+        t.answers.deinit();
         t.pages.deinit();
         t.pages = .init(t.a);
         t.group.release();
@@ -163,8 +171,8 @@ pub const Tiles = struct {
                 scratch.clear();
                 // A smaller tile doesn't help with a store that fails.
                 if (file == .feeds) if (file.feeds.failure()) |why| return why;
-                // A lack of memory ends the attempt.
-                if (err == error.OutOfMemory or n == 1) return err;
+                // A lack of memory ends the attempt, and whoever cancels means all of it.
+                if (err == error.OutOfMemory or err == error.Canceled or n == 1) return err;
                 t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
                 continue;
             };
@@ -221,9 +229,32 @@ pub const Tiles = struct {
         };
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
         if (any and out.passed_filter == null) if (plan.filter) |filter| {
-            const passes = try t.evaluator.eval(filter.program, out, .{ .allocator = a, .bytes = t.bytes });
+            const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
             const keep = try a.alloc(u64, (n + 63) / 64);
-            any = try passing(keep, passes, out);
+            const coded = if (t.filtered) |i| if (cols[i].data == .dictionary) i else null else null;
+            const known = if (coded) |i| try t.answers.rows(t.evaluator, filter.program, room, out, i, keep) else null;
+            any = known orelse try passing(keep, try t.evaluator.eval(filter.program, out, room), out);
+            if (coded) |i| if (any) {
+                // Whoever wants its values gets them as they would have come without the filter.
+                const mine = plan.mode != .codes and !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column) and
+                    !judging.forFilterOnly(plan, plan.columns[i].column);
+                if (mine) {
+                    const some = try a.dupe(u64, keep);
+                    if (cols[i].valid.len > 0) for (some, cols[i].valid[0..some.len]) |*word, valid| {
+                        word.* &= valid;
+                    };
+                    const own = cols[i].data.dictionary;
+                    cols[i].data = try by_entry.valuesOf(a, own.values, own.codes[0..n], some);
+                }
+            } else if (known != null and from + n < g.segment.rows and
+                covers(&g.rg.columns.items[plan.columns[i].column.index()].meta_data.?) and
+                try t.answers.none(t.evaluator, filter.program, room, out, i))
+            {
+                const rest = try chunk.alloc(page_index.Range, 1);
+                rest[0] = .{ .from = from + n, .to = g.segment.rows };
+                t.out = rest;
+                counts.add(.ruled_out_by_filter);
+            };
             out.keep = keep;
             out.passed_filter = filter.program;
         };
@@ -298,6 +329,11 @@ pub const Tiles = struct {
         var tests: std.ArrayList(usize) = try .initCapacity(a, t.worth.len);
         for (t.worth, 0..) |*one, i| if (one.another()) tests.appendAssumeCapacity(i);
         t.tests = tests.items;
+        t.filtered = if (g.passed == null) onlySlot(plan) else null;
+        if (t.filtered) |i| {
+            const cm = &(g.rg.columns.items[plan.columns[i].column.index()].meta_data orelse return error.BadMetadata);
+            if (almostAsManyEntries(cm)) t.filtered = null;
+        }
         for (columns, plan.columns) |*col, slot| {
             col.wants = slot.wants;
             col.turn = t.turnOf(plan, slot.column, g.passed != null);
@@ -321,6 +357,38 @@ pub const Tiles = struct {
             if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return turn;
         }
         return t.tests.len + 1;
+    }
+
+    /// Whether a test that is made in this row group asks with the column.
+    fn isAsked(t: *const Tiles, plan: C.ReadPlan, id: C.ColumnId) bool {
+        for (t.tests) |i| if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return true;
+        return false;
+    }
+
+    /// The slot with the value of the one column that the filter reads, if it reads nothing else of that column either.
+    fn onlySlot(plan: C.ReadPlan) ?usize {
+        const filter = plan.filter orelse return null;
+        if (filter.reads.len != 1) return null;
+        var one: ?usize = null;
+        for (plan.columns, 0..) |slot, i| if (slot.column == filter.reads[0]) {
+            if (one != null or slot.wants != .value) return null;
+            one = i;
+        };
+        return one;
+    }
+
+    /// Whether a dictionary has so many numbers that asking a filter for each, and then finding the answer for each row,
+    /// is more work than asking it for the rows. By the footer, which has the size of the dictionary's page only as it
+    /// is compressed. So there can be more entries than this sees.
+    fn almostAsManyEntries(cm: *const schema.ColumnMetaData) bool {
+        const width: i64 = switch (cm.type) {
+            .INT32, .FLOAT => 4,
+            .INT64, .DOUBLE => 8,
+            // To ask for a text can take much longer than to find an answer.
+            else => return false,
+        };
+        const size = cm.data_page_offset -| (cm.dictionary_page_offset orelse return false);
+        return @divTrunc(size, width) > @max(grid, @divTrunc(cm.num_values, 16));
     }
 
     /// Whether every value of a column is in its dictionary, and a cut leaves none of those. Its page is the next that
@@ -357,10 +425,6 @@ pub const Tiles = struct {
         const a = t.group.allocator();
         for (t.columns, plan.columns, 0..) |*col, slot, i| if ((col.turn <= t.tests.len) == decide) {
             const id = slot.column;
-            // A test asks once for an entry of a dictionary, however many rows have it.
-            const asked = for (t.tests) |n| {
-                if (std.mem.indexOfScalar(C.ColumnId, plan.tests[n].columns, id) != null) break true;
-            } else false;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
                 col.full = try g.full(slot);
@@ -377,7 +441,9 @@ pub const Tiles = struct {
                 col.texts = col.cast.lane == .bytes and !col.null_type;
             }
             // Texts stay codes wherever the file has a dictionary, so a join or a later GROUP BY can use them.
-            const codes = plan.mode == .codes or slot.wants == .value and (asked or col.texts);
+            // The filter and a test ask once for an entry of a dictionary, however many rows have it.
+            const codes = plan.mode == .codes or t.filtered == i or
+                slot.wants == .value and (col.texts or t.isAsked(plan, id));
             var first: usize = 0;
             const src: RGSrc = switch (file) {
                 .parts => |parts| src: {
@@ -512,6 +578,8 @@ const Column = struct {
     behind: usize = 0,
     /// The chunk's one dictionary in the column's lane.
     dictionary: ?C.Plain = null,
+    /// An entry of it has no place in that lane, so only what rows have is converted.
+    by_row: bool = false,
 
     /// Pass over the pages that have none but rows to pass. One that can't be passed over fails who wants a row after it.
     fn passPages(col: *Column) error{OutOfMemory}!void {
@@ -543,20 +611,58 @@ const Column = struct {
                 };
                 if (col.null_type) return parquet.nulls(a, col.cast.lane, n);
                 const valid = try parquet.validity(a, levels, got.max_def, n);
-                const codes = got.codes orelse switch (try col.cast.of(a, got.values, valid)) {
-                    inline else => |values, lane| return .{
-                        .valid = valid,
-                        .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), values),
-                    },
-                };
-                if (col.dictionary == null) col.dictionary = try col.cast.of(chunk, got.dict, &.{});
+                if (got.codes != null and col.dictionary == null and !col.by_row) {
+                    col.dictionary = try col.cast.entries(chunk, got.dict);
+                    col.by_row = col.dictionary == null;
+                }
+                const codes = if (col.by_row) null else got.codes;
+                if (codes == null) {
+                    const stored = if (got.codes) |own| try taken(a, got.dict, own[0..n], valid) else got.values;
+                    switch (try col.cast.of(a, stored, valid)) {
+                        inline else => |values, lane| return .{
+                            .valid = valid,
+                            .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), values),
+                        },
+                    }
+                }
                 // The segment's number: no other dictionary of the column can have it.
                 return .{ .valid = valid, .data = .{ .dictionary = .{
                     .values = col.dictionary.?,
-                    .codes = codes,
+                    .codes = codes.?,
                     .id = segment,
                 } } };
             },
         }
     }
+
+    /// What each row has of a dictionary, as the file stores it. A row without a value gets one that says nothing.
+    fn taken(a: A, dictionary: anytype, codes: []const u32, valid: []const u64) !@TypeOf(dictionary) {
+        const T = std.meta.Elem(@TypeOf(dictionary));
+        const none = std.mem.zeroes(T);
+        const to = try a.alloc(T, codes.len);
+        for (to, codes, 0..) |*value, code, i| value.* = if (C.isSet(valid, i)) dictionary[code] else none;
+        return to;
+    }
 };
+
+test "spine read: a dictionary with almost as many numbers as there are rows is left to the rows" {
+    const million = 1 << 20;
+    for ([_]struct { schema.Type, i64, ?i64, bool }{
+        .{ .INT64, million, 131_072 * 8, true },
+        .{ .INT64, million, 60_000 * 8, false },
+        .{ .INT32, million, 131_072 * 4, true },
+        .{ .INT32, million, 60_000 * 4, false },
+        // All of a small one is asked for at once.
+        .{ .DOUBLE, 1000, 1000 * 8, false },
+        .{ .BYTE_ARRAY, million, 131_072 * 8, false },
+        .{ .INT64, million, null, false },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var cm: schema.ColumnMetaData = undefined;
+        cm.type = case[0];
+        cm.num_values = case[1];
+        cm.dictionary_page_offset = if (case[2] == null) null else 4;
+        cm.data_page_offset = 4 + (case[2] orelse 0);
+        try std.testing.expectEqual(case[3], Tiles.almostAsManyEntries(&cm));
+    }
+}

@@ -187,15 +187,16 @@ pub fn reached(path: shapes.Path) Reached {
             .workers = if (path == .limit_cuts_kept) 1 else 8,
             .tries = if (path == .limit_cuts_kept) 1 else 100,
         } },
+        // Over one column alone the reader asks for the entries of its dictionary, and nobody evaluates the rows.
         .eval_tile_vec => .{ .by = .{
-            .sql = "SELECT count(*) AS n, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE i < 300",
+            .sql = "SELECT count(*) AS n, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE i < 300 AND x > -1e300",
             .answer =
             \\{"n":3233,"s":643367}
             ,
             .rows = 12_000,
         } },
         .eval_tile_dict_subtree, .eval_tile_dict_single_code => .{ .by = .{
-            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE k = 'mu' GROUP BY k",
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE k = 'mu' AND x > -1e300 GROUP BY k",
             .answer =
             \\{"k":"mu","s":643367}
             ,

@@ -14,9 +14,11 @@ const contract = "spine/contract.zig";
 const shapes = "spine/shapes.zig";
 /// Which rows a condition lets through: a reader asks it of its filter, and the rows step of any other.
 const passing = "spine/passing.zig";
+/// What is remembered of each entry of a dictionary: by a reader for its filter, and by steps for keys.
+const per_entry = "spine/per_entry.zig";
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
-    .{ &.{ "spine/stage.zig", "spine/stored.zig", passing }, &.{contract} },
+    .{ &.{ "spine/stage.zig", "spine/stored.zig", passing, per_entry }, &.{contract} },
     .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
     // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
     .{
@@ -51,7 +53,7 @@ const rules = [_]Rule{
     // Globs and the types of a CSV file are still worked out inside the older path: hence the last two.
     .{
         &.{ "spine/read.zig", "spine/read/" },
-        &.{ contract, passing, "spine/read/", "core/", "io/", "local_fs.zig", "frontend.zig", "engine/csv_write.zig" },
+        &.{ contract, passing, per_entry, "spine/read/", "core/", "io/", "local_fs.zig", "frontend.zig", "engine/csv_write.zig" },
     },
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{

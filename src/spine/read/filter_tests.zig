@@ -17,7 +17,8 @@ const values = @import("../work/rows.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const File = helpers.File;
 
-/// A filter that goes by the number of a row.
+/// A filter that goes by the number of a row. So what it says of a value holds for that row alone. No plan has such a
+/// one: here the plan says that it reads its column twice, and then nobody asks it for the entries of a dictionary.
 const ByRow = struct {
     keep: []const bool,
     fails: ?usize = null,
@@ -48,7 +49,7 @@ const Case = struct {
     lost: std.ArrayList([2]usize) = .empty,
 
     fn init(a: A, file: File, n: usize, slot: usize) !Case {
-        const reads = try a.dupe(C.ColumnId, &.{file.columns[slot].column});
+        const reads = try a.dupe(C.ColumnId, &.{ file.columns[slot].column, file.columns[slot].column });
         var plan: C.ReadPlan = .{ .source = .of(0), .columns = file.columns, .mode = .codes };
         const good: helpers.Text = try .tiles(a, file, try file.group(a, plan, n), plan, 16 << 10, 0);
         plan.filter = .{ .program = .of(0), .reads = reads, .only = &.{}, .implied = false };
@@ -249,7 +250,7 @@ test "spine read: a dictionary that no wanted row needs may be damaged" {
     try t.expect(tried > 0);
 }
 
-/// A filter that no row meets, and how often it was asked.
+/// A filter that no row meets, and how often it was asked. See `ByRow` for what it reads.
 pub const Rejects = struct {
     asked: usize = 0,
 
@@ -268,7 +269,7 @@ pub const Rejects = struct {
         .source = .of(0),
         .columns = &.{.of(0)},
         .mode = .codes,
-        .filter = .{ .program = .of(0), .reads = &.{.of(0)}, .only = &.{}, .implied = false },
+        .filter = .{ .program = .of(0), .reads = &.{ .of(0), .of(0) }, .only = &.{}, .implied = false },
     };
 
     /// `r` comes back after each tile, reads no more once it is told to stop, and otherwise goes on to the end.
@@ -337,8 +338,25 @@ test "spine read: queries answer and fail alike with the filter in the reader an
             "id > 5000",
             "id * 9223372036854775 > 0",
         } },
+        // All but `id` are in dictionaries, and in the first row group the later values of `k` aren't.
+        .{ "dictionary_fallback.parquet", &.{
+            "k = 5002",
+            "k % 100 = 2",
+            "k % 100 = 1",
+            "k IS NULL OR k % 100 = 2",
+            "NOT (k % 3 = 0)",
+            "coalesce(k, 7) = 7",
+            "1000 // (k - 40) > 100",
+            "1000 // (k - 41) > 100",
+            "1000 // (k - 5002) < 0",
+            "1000 // (coalesce(k, 41) - 41) > 100",
+        } },
+        .{ "skew_filter.parquet", &.{ "k % 1000003 = 0", "k % 2 = 5", "k // 7 = 3", "k * 9223372 > 0" } },
         .{ "nullable_mix.parquet", &.{ "a IS NULL", "a > 1", "a > b", "s IS NULL OR b IS NULL" } },
-    }) |case| for (case[1]) |where| for ([_][]const u8{ "SELECT *", "SELECT count(*) AS c" }) |select| {
+    }) |case| for (case[1]) |where| for ([_][]const u8{
+        "SELECT *",
+        "SELECT count(*) AS c",
+    }) |select| {
         const sql = try std.fmt.allocPrint(a, "{s} FROM 'ci/fixtures/parquet/{s}' WHERE {s}", .{ select, case[0], where });
         errdefer std.debug.print("{s}\n", .{sql});
         const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
@@ -433,6 +451,17 @@ test "spine read: what a cut leaves of a dictionary is what a row by row compari
     const most: C.KeySet = .{ .range = .{ .int = .{ .upper = 8 } } };
     try t.expect(!leavesAny(&.{ least, most }, .{ .int = &.{ 1, 9 } }));
     try t.expect(leavesAny(&.{ least, most }, .{ .int = &.{ 1, 5, 9 } }));
+    // Of many entries the one that passes can be anywhere, and one near it may not pass.
+    var many: [200]i64 = @splat(9);
+    many[10] = 7;
+    const two: C.KeySet = .{ .keys = .{ .int = &.{ 5, 8 } } };
+    for (0..many.len) |i| {
+        const was = many[i];
+        defer many[i] = was;
+        try t.expect(!leavesAny(&.{ two, most }, .{ .int = &many }));
+        many[i] = 5;
+        try t.expect(leavesAny(&.{ two, most }, .{ .int = &many }));
+    }
 }
 
 test "spine read: a chunk outside of its file is refused before the first row, and only if the query needs it" {
@@ -610,4 +639,134 @@ test "spine read: rows whose keys a join has no partner for are left out, and wh
     }
     try t.expect(dictionaries > 0 and untouched > 0);
     try t.expect(counts.take(.keys_asked) > 0);
+}
+
+/// A filter that every row with a value meets. It reads slot 0, and fails as often as it is told to.
+const Meets = struct {
+    how: anyerror = error.Overflow,
+    fails: usize = 0,
+
+    fn evaluator(f: *Meets) C.Evaluator {
+        return .{ .ctx = f, .evaluate = evaluate };
+    }
+    fn evaluate(ctx: *const anyopaque, _: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+        const f: *Meets = @ptrCast(@alignCast(@constCast(ctx)));
+        if (f.fails > 0) {
+            f.fails -= 1;
+            return f.how;
+        }
+        const yes = try lease.allocator.alloc(bool, tile.len);
+        for (yes, 0..) |*y, i| y.* = values.value(tile.columns[0], i) != null;
+        return .{ .data = .{ .boolean = yes } };
+    }
+    /// It asks nothing of the keys but that there are some.
+    fn ask(_: *anyopaque, keys: []const C.Column, len: usize, _: u64, _: []u64) anyerror!void {
+        try t.expect(len > 0 and keys[0].data != .omitted);
+    }
+};
+
+/// Two files whose column `v` is a DOUBLE together. The first stores integers in a dictionary of two, 1 and one that no
+/// DOUBLE is exactly. Only its last row has that one, or none if `used` is false.
+fn unlike(a: A, dir: []const u8, used: bool) !struct { bytes: []u8, group: parquet.RowGroup, plan: C.ReadPlan } {
+    const ParquetSink = @import("../output/parquet.zig").ParquetSink;
+    var ints: [8193]i64 = @splat(1);
+    ints[ints.len - 1] = (1 << 53) + 1;
+    const tiles = [_]C.Tile{
+        .{ .len = ints.len, .columns = &.{.{ .data = .{ .int = &ints } }} },
+        .{ .len = 1, .columns = &.{.{ .data = .{ .double = &.{1.5} } }} },
+    };
+    var own: []u8 = undefined;
+    for (tiles, [_]C.Meaning{ .int64, .float64 }, 0..) |tile, meaning, i| {
+        const sink: *ParquetSink = try .init(t.allocator, &.{.{ .name = "v", .meaning = meaning }}, null);
+        defer sink.deinit();
+        sink.options.codec = .UNCOMPRESSED;
+        const s = sink.sink();
+        try s.write(s.ctx, .{ .tile = tile });
+        try s.commit(s.ctx);
+        const bytes = try a.dupe(u8, sink.committed);
+        if (i == 0) {
+            own = bytes;
+            const footer = try @import("../../core/parquet/metadata.zig").open(a, bytes);
+            const cm = footer.row_groups.items[0].columns.items[0].meta_data.?;
+            const from = cm.dictionary_page_offset.?; // or it tests nothing
+            // The last byte is the code of the last row.
+            const code = &bytes[@intCast(from + cm.total_compressed_size - 1)];
+            try t.expectEqual(1, code.*);
+            if (!used) code.* = 0;
+        }
+        const path = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ dir, i });
+        try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = bytes });
+    }
+    const src = try read.describe(null, a, t.allocator, null, try std.fmt.allocPrint(a, "{s}/*.parquet", .{dir}));
+    const meta = try a.create(@import("../../core/schema.zig").FileMetaData);
+    meta.* = @import("snapshot.zig").file(src, 0).?.meta.?.*;
+    const whole = try @import("footer_tools.zig").whole(a, src.paths[0]);
+    meta.row_groups = whole.row_groups;
+    const plan: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.of(0)},
+        .filter = .{ .program = .of(0), .reads = &.{.of(0)}, .only = &.{}, .implied = false },
+    };
+    return .{ .bytes = own, .group = try .init(a, meta, 0, &meta.row_groups.items[0], own.len, plan), .plan = plan };
+}
+
+test "spine read: an entry of a dictionary that has no place in the column's lane fails only for a row that has it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |used| {
+        const x = try unlike(a, tmp.path, used);
+        const n = x.group.segment.rows;
+        // With a filter, with a join's test of its keys, and with both.
+        for (1..4) |asks| {
+            var plan = x.plan;
+            if (asks & 1 == 0) plan.filter = null;
+            if (asks & 2 != 0) plan.tests = &.{.{ .step = .of(7), .held = .of(1), .columns = &.{.of(0)} }};
+            const g: parquet.RowGroup = try .init(a, x.group.meta, 0, x.group.rg, x.bytes.len, plan);
+            errdefer std.debug.print("used: {}, asks: {d}\n", .{ used, asks });
+            var f: Meets = .{};
+            var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 1 << 10 }, 1, f.evaluator());
+            defer tiles.deinit();
+            const lookups = [_]C.Lookup{.{ .ctx = &f, .ask = Meets.ask }};
+            try tiles.lend(lookups[0..plan.tests.len], 0);
+            var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+            defer scratch.deinit();
+            const spans = [_]parquet.Span{.{ .start = 0, .len = x.bytes.len }};
+            const from: From = .{ .parts = .{ .spans = &spans, .bytes = x.bytes } };
+            var row: usize = 0;
+            const why: ?anyerror = while (row < n) {
+                scratch.clear();
+                const step = tiles.offer(&scratch, g, from, plan, row, &.{}) catch |err| break err;
+                const tile = step.next.offer.tile;
+                for (0..tile.len) |lane| try t.expectEqual(1, values.value(tile.columns[0], lane).?.double);
+                row += step.rows;
+            } else null;
+            // Every row before the one that fails has come out.
+            try t.expectEqual(@as(?anyerror, if (used) error.IntegerNotDouble else null), why);
+            try t.expectEqual(if (used) n - 1 else n, row);
+        }
+    }
+}
+
+test "spine read: a query that is cancelled once isn't asked again with fewer rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const x = try unlike(a, tmp.path, false);
+    const spans = [_]parquet.Span{.{ .start = 0, .len = x.bytes.len }};
+    for ([_]anyerror{ error.Canceled, error.OutOfMemory, error.Overflow }) |how| {
+        var f: Meets = .{ .how = how, .fails = 1 };
+        var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 1 << 10 }, 1, f.evaluator());
+        defer tiles.deinit();
+        var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+        defer scratch.deinit();
+        const got = tiles.offer(&scratch, x.group, .{ .parts = .{ .spans = &spans, .bytes = x.bytes } }, x.plan, 0, &.{});
+        // Other errors may be a single row's.
+        if (how == error.Overflow) _ = try got else try t.expectError(how, got);
+        try t.expectEqual(0, f.fails);
+    }
 }

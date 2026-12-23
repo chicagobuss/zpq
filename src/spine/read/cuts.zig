@@ -152,13 +152,47 @@ fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64
 /// where there is one.
 pub fn leavesAny(sets: []const C.KeySet, entries: C.Plain) bool {
     switch (entries) {
-        inline else => |list, lane| for (list) |v| {
-            for (sets) |one| {
-                if (!mayHave(one, lane, v)) break;
-            } else return true;
+        inline else => |list, lane| {
+            const some = 64;
+            const within = if (lane == .int) hull(sets) else {};
+            var from: usize = 0;
+            while (from < list.len) : (from += some) {
+                const here = list[from..@min(list.len, from + some)];
+                // Most dictionaries that are asked have nothing near what is wanted, and that is quick to see.
+                if (lane == .int and here.len == some) {
+                    const V = @Vector(some, i64);
+                    const values: V = here[0..some].*;
+                    const near = @intFromBool(values >= @as(V, @splat(within.least))) &
+                        @intFromBool(values <= @as(V, @splat(within.most)));
+                    if (@reduce(.Or, near) == 0) continue;
+                }
+                for (here) |v| {
+                    for (sets) |one| {
+                        if (!mayHave(one, lane, v)) break;
+                    } else return true;
+                }
+            }
         },
     }
     return false;
+}
+
+/// No integer outside of these two passes all of `sets`. One between them may not pass either.
+fn hull(sets: []const C.KeySet) struct { least: i64, most: i64 } {
+    var least: i64 = std.math.minInt(i64);
+    var most: i64 = std.math.maxInt(i64);
+    for (sets) |one| switch (one) {
+        .range => |range| if (range == .int) {
+            if (range.int.lower) |lower| least = @max(least, lower);
+            if (range.int.upper) |upper| most = @min(most, upper);
+        },
+        .keys => |keys| if (keys == .int and keys.int.len > 0) {
+            least = @max(least, keys.int[0]);
+            most = @min(most, keys.int[keys.int.len - 1]);
+        },
+        .all, .none, .membership => {},
+    };
+    return .{ .least = least, .most = most };
 }
 
 /// Whether `v` is one of `keys`. True as well where the two can't be compared.

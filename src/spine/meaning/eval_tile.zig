@@ -18,6 +18,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const in_set = @import("../../core/filter/in_set.zig");
+const eval_arith = @import("eval_arith.zig");
 
 const stack_dict_max = 4096;
 const stack_dict_words = stack_dict_max / 64;
@@ -73,7 +74,7 @@ fn BoolOf(comptime V: type) type {
 
 /// Single definition of all six comparison operators across both scalar `T` and `@Vector(N, T)`.
 /// Lane rules (boolean ordering, float total order with NaN > +inf and -0 == +0, byte slices) live once per lane.
-inline fn cmpOp(comptime op: filter_ast.Operator, comptime T: type, a: anytype, b: anytype) BoolOf(@TypeOf(a)) {
+pub inline fn cmpOp(comptime op: filter_ast.Operator, comptime T: type, a: anytype, b: anytype) BoolOf(@TypeOf(a)) {
     if (comptime T == bool) {
         const ai = @intFromBool(a);
         const bi = @intFromBool(b);
@@ -289,15 +290,17 @@ fn lookupCmp(lane: c.Lane, op: filter_ast.Operator) *const CmpRule {
 // ============================================================
 
 /// Whether `filter` can be evaluated entirely on `Tile`s without touching `Batch.Column`.
-pub fn canEvaluateFilter(filter: filter_ast.Filter) bool {
+pub fn canEvaluateFilter(filter: filter_ast.Filter, read_meanings: []const c.Meaning) bool {
     return switch (filter) {
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => true,
+        .expr => |x| eval_arith.canCompareExpr(x, read_meanings),
+        .expr_null_check => |m| eval_arith.canEvaluateExpr(m.expr.*, read_meanings),
         .and_filter, .or_filter => |comp| blk: {
             if (comp.in_set != null) break :blk true;
-            for (comp.children) |child| if (!canEvaluateFilter(child)) break :blk false;
+            for (comp.children) |child| if (!canEvaluateFilter(child, read_meanings)) break :blk false;
             break :blk true;
         },
-        .lookup, .expr, .expr_like, .expr_in, .expr_null_check => false,
+        .lookup, .expr_like, .expr_in => false,
     };
 }
 
@@ -337,8 +340,8 @@ pub fn evaluateFilter(
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
-) Error!?c.Column {
-    if (!canEvaluateFilter(filter)) return null;
+) anyerror!?c.Column {
+    if (!canEvaluateFilter(filter, read_meanings)) return null;
     if (tile.len == 0) return .{ .data = .{ .boolean = &.{} } };
     const words = wordCount(tile.len);
     const mask = try a.alloc(u64, words);
@@ -354,7 +357,7 @@ pub const MixedAndResult = union(enum) {
     narrowed: struct { mask: []u64, remaining: []const filter_ast.Filter },
 };
 
-/// For a top-level `AND` whose leading conjuncts are tile-native (e.g. `WHERE y = 2 AND x + 1 > 10`), run only that
+/// For a top-level `AND` whose leading conjuncts are tile-native (e.g. `WHERE y = 2 AND UPPER(s) = 'A'`), run only that
 /// leading native prefix first to narrow the active set without spreading dictionaries. Never reorders a later native
 /// leaf ahead of an earlier computed (potentially faulting) child, preserving left-to-right fault semantics.
 pub fn narrowMixedAnd(
@@ -363,12 +366,12 @@ pub fn narrowMixedAnd(
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
-) Error!MixedAndResult {
+) anyerror!MixedAndResult {
     if (filter != .and_filter) return .none;
     const comp = filter.and_filter;
     if (comp.in_set != null or comp.null_member) return .none;
     var prefix: usize = 0;
-    while (prefix < comp.children.len and canEvaluateFilter(comp.children[prefix])) : (prefix += 1) {}
+    while (prefix < comp.children.len and canEvaluateFilter(comp.children[prefix], read_meanings)) : (prefix += 1) {}
     if (prefix == 0 or prefix == comp.children.len) return .none;
 
     const mask = try a.alloc(u64, wordCount(tile.len));
@@ -607,7 +610,7 @@ fn tryEvalDictSubtree(
     meaning: c.Meaning,
     mask: []u64,
     len: usize,
-) Error!bool {
+) anyerror!bool {
     if (col.data != .dictionary) return false;
     if (meaning == .null_only) {
         @memset(mask, 0);
@@ -656,7 +659,7 @@ fn evalAndChildren(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
-) Error!void {
+) anyerror!void {
     var i: usize = 0;
     while (i < children.len) {
         if (!anySet(mask)) return;
@@ -684,7 +687,7 @@ fn evalNode(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
-) Error!void {
+) anyerror!void {
     // Unified single-column dictionary rule: any infallible, null-rejecting subtree over one dictionary column
     // evaluates once on `dict.values` as a plain tile when `dict.len <= kept_rows`.
     if (singleValueCol(filter)) |local| {
@@ -764,6 +767,8 @@ fn evalNode(
             }
             @memcpy(mask, acc);
         },
+        .expr => |x| try eval_arith.evalExprCompare(a, x, reads, read_meanings, tile, mask),
+        .expr_null_check => |m| try eval_arith.evalExprNullCheck(a, m, reads, read_meanings, tile, mask),
         else => return error.UnsupportedType,
     }
 }

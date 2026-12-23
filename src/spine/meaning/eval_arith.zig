@@ -1,18 +1,22 @@
-//! Tile-native arithmetic expression evaluation and row-exact `firstExprFailure`.
+//! Tile-native arithmetic expression evaluation, filter expression comparisons, and row-exact `firstExprFailure`.
 //!
-//! Built on the same single-definition `anytype` + explicit `ExecMode`/`ScalarReason` table pattern as `eval_tile.zig`:
-//!   - `i64` `+`/`-`: `@Vector(8, i64)` with bitwise sign-bit overflow (`< 0` reduction) for 64-bit BIGINT, and wrapping
-//!     `+%`/`-%` + unsigned bias-shift check (`!= 0` reduction) for narrow SQL widths (`i8..i32`, `u8..u32`).
-//!   - `f64` `+`/`-`/`*`/`/`/`neg`: `@Vector(8, f64)` infallible IEEE arithmetic.
-//!   - `i64 *`: explicit `.scalar_only = .no_vec_mul64` (probe showed 1.4-1.5x regression if vectorized on SSE2/AVX2).
-//!   - `//`, `%`: explicit `.scalar_only = .division`.
-//!   - `i128` (`HUGEINT`): explicit `.scalar_only = .wide_128`.
-//!   - Dictionaries: infallible `f64` kernels run once over `dict.values` when `dict.len <= kept_rows`; fallible integer
-//!     kernels memoize lazily in **row order** on first use by a kept, valid row so unused/masked/NULL codes never fault.
+//! Built on the single-definition `anytype` + explicit `ExecMode`/`ScalarReason` pattern:
+//!   - Operands are `SliceSrc(T)` or `ConstSrc(T)` exposing `vec(N, i)` and `at(i)`, so left/right symmetry
+//!     is handled at comptime with one loop per execution class (no `col_on_left`, no duplicated const loops).
+//!   - Checked vectorized integer ops (`i64 +/-` and narrow SQL widths `i8..i32`, `u8..u32`) share ONE loop
+//!     `runCheckedVec`, parameterized by `CheckedRule(op, kind)` which owns both the vector/scalar overflow formula
+//!     and its reduction test (`< 0` for 64-bit sign-bit overflow, `!= 0` for narrow bias-shift overflow).
+//!   - Infallible `f64` ops (`+ - * / neg`) share ONE loop `runPureVec` (`@Vector(8, f64)`).
+//!   - Explicit `.scalar_only` ops (`i64 *`, `//`, `%`, `i128`) share ONE loop `runScalarBin`.
+//!   - Vectorized `.expr` comparisons (`WHERE x + 1 > 20`, `WHERE a < b`) share ONE loop `cmpVecLoop` calling
+//!     `eval_tile.cmpOp`.
+//!   - Dictionaries: infallible `f64` ops run once over `dict.values` when `dict.len <= kept_rows`; fallible integer
+//!     ops memoize lazily in **row order** on first use by a kept, valid row so unused/masked/NULL codes never fault.
 const std = @import("std");
 const c = @import("../contract.zig");
 const ast = @import("../../core/expr/ast.zig");
 const expr_eval = @import("../../core/expr/eval.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
 const eval_tile = @import("eval_tile.zig");
 
 const ExecMode = eval_tile.ExecMode;
@@ -27,7 +31,7 @@ const vec_width = 8;
 
 /// Narrow SQL integer widths that travel in the `.int` (`i64`) lane and check overflow via `(u64(res +% bias) >> bits) != 0`.
 const NarrowKind = enum {
-    none, // full signed i64 (checked via sign-bit overflow)
+    none, // full signed i64 (checked via sign-bit overflow, `< 0` reduction)
     i8,
     i16,
     i32,
@@ -88,6 +92,7 @@ const NarrowKind = enum {
     }
 };
 
+/// Explicit execution mode per `(lane, op)`: every non-vectorized op declares its reason at compile time.
 pub fn arithMode(comptime lane: c.Lane, comptime op: ast.Op) ExecMode {
     return switch (lane) {
         .int => switch (op) {
@@ -106,6 +111,274 @@ pub fn arithMode(comptime lane: c.Lane, comptime op: ast.Op) ExecMode {
         .boolean => unreachable,
     };
 }
+
+// ============================================================
+// Generic operand sources & single-definition operator rules
+// ============================================================
+
+fn SliceSrc(comptime T: type) type {
+    return struct {
+        vals: []const T,
+        pub inline fn vec(self: @This(), comptime N: usize, i: usize) @Vector(N, T) {
+            return self.vals[i..][0..N].*;
+        }
+        pub inline fn at(self: @This(), i: usize) T {
+            return self.vals[i];
+        }
+    };
+}
+
+fn ConstSrc(comptime T: type) type {
+    return struct {
+        val: T,
+        pub inline fn vec(self: @This(), comptime N: usize, _: usize) @Vector(N, T) {
+            return @splat(self.val);
+        }
+        pub inline fn at(self: @This(), _: usize) T {
+            return self.val;
+        }
+    };
+}
+
+/// Checked vectorized integer rule: owns both the overflow computation (scalar + vector) and its reduction test.
+fn CheckedRule(comptime op: ast.Op, comptime kind: NarrowKind) type {
+    return struct {
+        pub const OvElem = if (kind == .none) i64 else u64;
+        pub const err = if (op == .add) error.IntegerOverflowAdd else error.IntegerOverflowSub;
+
+        pub inline fn eval(
+            comptime V: type,
+            a: V,
+            b: V,
+        ) struct { V, if (@typeInfo(V) == .vector) @Vector(@typeInfo(V).vector.len, OvElem) else OvElem } {
+            const res = if (op == .add) a +% b else a -% b;
+            if (comptime kind == .none) {
+                const ov = if (op == .add) (a ^ res) & (b ^ res) else (a ^ b) & (a ^ res);
+                return .{ res, ov };
+            }
+            const is_vec = @typeInfo(V) == .vector;
+            const U = if (is_vec) @Vector(@typeInfo(V).vector.len, u64) else u64;
+            const S = if (is_vec) @Vector(@typeInfo(V).vector.len, u6) else u6;
+            const bias: V = if (is_vec) @splat(kind.bias()) else kind.bias();
+            const sh: S = if (is_vec) @splat(kind.shift()) else kind.shift();
+            return .{ res, @as(U, @bitCast(res +% bias)) >> sh };
+        }
+
+        pub inline fn faulted(reduced: OvElem) bool {
+            return if (comptime kind == .none) reduced < 0 else reduced != 0;
+        }
+    };
+}
+
+inline fn vecDoubleOp(comptime op: ast.Op, comptime V: type, a: V, b: V) V {
+    return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .neg => -b,
+        else => comptime unreachable,
+    };
+}
+
+fn applyIntScalar(op: ast.Op, kind: NarrowKind, a: i64, b: i64) anyerror!i64 {
+    switch (op) {
+        .add => {
+            const res, const ov = @addWithOverflow(a, b);
+            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowAdd;
+            return res;
+        },
+        .sub => {
+            const res, const ov = @subWithOverflow(a, b);
+            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowSub;
+            return res;
+        },
+        .mul => {
+            const res, const ov = @mulWithOverflow(a, b);
+            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowMul;
+            return res;
+        },
+        .intdiv, .div => {
+            if (b == 0) return error.DivisionByZero;
+            if (a == kind.minVal() and b == -1) return error.IntegerOverflowDiv;
+            return @divTrunc(a, b);
+        },
+        .mod => {
+            if (b == 0) return error.DivisionByZero;
+            if (b == -1) return 0;
+            return @rem(a, b);
+        },
+        else => return error.TypeMismatch,
+    }
+}
+
+fn applyDoubleScalar(op: ast.Op, a: f64, b: f64) anyerror!f64 {
+    return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .neg => -b,
+        .intdiv => if (b == 0) error.DivisionByZero else a / b,
+        .mod => expr_eval.floatRem(f64, a, b),
+        .concat => error.TypeMismatch,
+    };
+}
+
+fn applyWideScalar(op: ast.Op, a: i128, b: i128) anyerror!i128 {
+    return switch (op) {
+        .add => std.math.add(i128, a, b) catch error.IntegerOverflowAdd,
+        .sub => std.math.sub(i128, a, b) catch error.IntegerOverflowSub,
+        .mul => std.math.mul(i128, a, b) catch error.IntegerOverflowMul,
+        .intdiv, .div => {
+            if (b == 0) return error.DivisionByZero;
+            if (a == std.math.minInt(i128) and b == -1) return error.IntegerOverflowDiv;
+            return @divTrunc(a, b);
+        },
+        .mod => {
+            if (b == 0) return error.DivisionByZero;
+            if (b == -1) return 0;
+            return @rem(a, b);
+        },
+        else => error.TypeMismatch,
+    };
+}
+
+// ============================================================
+// The four shared execution loops (each written once)
+// ============================================================
+
+/// 1. Checked vectorized integer loop (1K-chunked when unmasked, `@select`-masked on partial words, scalar tail).
+fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []i64) anyerror!void {
+    const V = @Vector(vec_width, i64);
+    const Ov = @Vector(vec_width, Rule.OvElem);
+    const B = @Vector(vec_width, bool);
+    const zero: Ov = @splat(0);
+    const len = out.len;
+
+    if (active == null) {
+        var start: usize = 0;
+        while (start < len) {
+            const end = @min(start + gather_chunk, len);
+            var any_ov: Ov = zero;
+            var i = start;
+            while (i + vec_width <= end) : (i += vec_width) {
+                const res, const ov = Rule.eval(V, lhs.vec(vec_width, i), rhs.vec(vec_width, i));
+                out[i..][0..vec_width].* = res;
+                any_ov |= ov;
+            }
+            if (Rule.faulted(@reduce(.Or, any_ov))) return Rule.err;
+            while (i < end) : (i += 1) {
+                const res, const ov = Rule.eval(i64, lhs.at(i), rhs.at(i));
+                if (Rule.faulted(ov)) return Rule.err;
+                out[i] = res;
+            }
+            start = end;
+        }
+        return;
+    }
+
+    const mask = active.?;
+    var any_ov: Ov = zero;
+    const full_words = len / 64;
+    for (0..full_words) |w| {
+        const word = mask[w];
+        if (word == 0) continue;
+        const base = w * 64;
+        if (word == ~@as(u64, 0)) {
+            var k: usize = 0;
+            while (k < 64) : (k += vec_width) {
+                const res, const ov = Rule.eval(V, lhs.vec(vec_width, base + k), rhs.vec(vec_width, base + k));
+                out[base + k ..][0..vec_width].* = res;
+                any_ov |= ov;
+            }
+        } else {
+            var k: usize = 0;
+            var rem = word;
+            while (k < 64) : ({
+                k += vec_width;
+                rem >>= vec_width;
+            }) {
+                const byte: u8 = @truncate(rem);
+                if (byte == 0) continue;
+                const res, const ov = Rule.eval(V, lhs.vec(vec_width, base + k), rhs.vec(vec_width, base + k));
+                out[base + k ..][0..vec_width].* = res;
+                const act: B = @bitCast(byte);
+                any_ov |= @select(Rule.OvElem, act, ov, zero);
+            }
+        }
+    }
+    if (Rule.faulted(@reduce(.Or, any_ov))) return Rule.err;
+    if (full_words * 64 < len) {
+        const base = full_words * 64;
+        var bits = mask[full_words];
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const idx = base + bi;
+            const res, const ov = Rule.eval(i64, lhs.at(idx), rhs.at(idx));
+            if (Rule.faulted(ov)) return Rule.err;
+            out[idx] = res;
+        }
+    }
+}
+
+/// 2. Infallible vectorized `f64` loop (`+ - * / neg` across plain+plain, plain+const, const+plain, and dict values).
+fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) void {
+    comptime std.debug.assert(arithMode(.double, op) == .vector);
+    const V = @Vector(vec_width, f64);
+    var i: usize = 0;
+    while (i + vec_width <= out.len) : (i += vec_width) {
+        out[i..][0..vec_width].* = vecDoubleOp(op, V, lhs.vec(vec_width, i), rhs.vec(vec_width, i));
+    }
+    while (i < out.len) : (i += 1) out[i] = vecDoubleOp(op, f64, lhs.at(i), rhs.at(i));
+}
+
+/// 3. Shared scalar binary loop for all explicitly `.scalar_only` ops (`i64 *`, `//`, `%`, `f64 // %`, `i128`).
+fn runScalarBin(comptime T: type, ctx: anytype, comptime kernel: anytype, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []T) anyerror!void {
+    if (active == null) {
+        for (0..out.len) |i| out[i] = try kernel(ctx, lhs.at(i), rhs.at(i));
+        return;
+    }
+    const mask = active.?;
+    const words = wordCount(out.len);
+    for (0..words) |w| {
+        var bits = mask[w];
+        const base = w * 64;
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const idx = base + bi;
+            out[idx] = try kernel(ctx, lhs.at(idx), rhs.at(idx));
+        }
+    }
+}
+
+/// 4. Shared 64-wide SIMD comparison loop for `.expr` comparisons (`i64` / `f64`, plain or const on either side).
+fn cmpVecLoop(comptime op: filter_ast.Operator, comptime T: type, lhs: anytype, rhs: anytype, len: usize, mask: []u64) void {
+    const full_words = len / 64;
+    for (0..full_words) |w| {
+        const word = mask[w];
+        if (word == 0) continue;
+        const base = w * 64;
+        const va = lhs.vec(64, base);
+        const vb = rhs.vec(64, base);
+        mask[w] = word & @as(u64, @bitCast(eval_tile.cmpOp(op, T, va, vb)));
+    }
+    if (full_words * 64 < len) {
+        const base = full_words * 64;
+        var bits = mask[full_words];
+        var out: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const idx = base + bi;
+            out |= @as(u64, @intFromBool(eval_tile.cmpOp(op, T, lhs.at(idx), rhs.at(idx)))) << bi;
+        }
+        mask[full_words] = out;
+    }
+}
+
+// ============================================================
+// Public entry points (`canEvaluateExpr`, `evaluateExpr`, `firstExprFailure`)
+// ============================================================
 
 /// Whether `e` can be evaluated completely on `Tile`s by `eval_arith`.
 pub fn canEvaluateExpr(e: ast.Expr, read_meanings: []const c.Meaning) bool {
@@ -231,7 +504,18 @@ fn evalScalarRow(
             if (col.data == .omitted) return error.ColumnNotRead;
             if (read_meanings[cr.col_idx] == .null_only) return .null_;
             if (col.valid.len > 0 and !c.isSet(col.valid, row)) return .null_;
-            return readTileRow(col, row);
+            return switch (col.data) {
+                .int => |vs| .{ .int = vs[row] },
+                .wide => |vs| .{ .wide = vs[row] },
+                .double => |vs| .{ .double = vs[row] },
+                .dictionary => |d| switch (d.values) {
+                    .int => |vs| .{ .int = vs[d.codes[row]] },
+                    .wide => |vs| .{ .wide = vs[d.codes[row]] },
+                    .double => |vs| .{ .double = vs[d.codes[row]] },
+                    else => error.UnsupportedType,
+                },
+                else => error.UnsupportedType,
+            };
         },
         .binop => |b| {
             if (b.op == .neg) {
@@ -253,135 +537,8 @@ fn evalScalarRow(
     }
 }
 
-fn readTileRow(col: c.Column, row: usize) anyerror!ScalarRow {
-    return switch (col.data) {
-        .int => |vs| .{ .int = vs[row] },
-        .wide => |vs| .{ .wide = vs[row] },
-        .double => |vs| .{ .double = vs[row] },
-        .dictionary => |d| blk: {
-            const code = d.codes[row];
-            break :blk switch (d.values) {
-                .int => |vs| .{ .int = vs[code] },
-                .wide => |vs| .{ .wide = vs[code] },
-                .double => |vs| .{ .double = vs[code] },
-                else => error.UnsupportedType,
-            };
-        },
-        else => error.UnsupportedType,
-    };
-}
-
 // ============================================================
-// Single-definition vector + scalar arithmetic kernels
-// ============================================================
-
-inline fn vecAddSubSignOv(comptime op: ast.Op, comptime V: type, a: V, b: V) struct { V, V } {
-    return switch (op) {
-        .add => blk: {
-            const res = a +% b;
-            break :blk .{ res, (a ^ res) & (b ^ res) };
-        },
-        .sub => blk: {
-            const res = a -% b;
-            break :blk .{ res, (a ^ b) & (a ^ res) };
-        },
-        else => comptime unreachable,
-    };
-}
-
-inline fn vecAddSubNarrowOv(
-    comptime op: ast.Op,
-    comptime kind: NarrowKind,
-    comptime V: type,
-    a: V,
-    b: V,
-) struct { V, if (@typeInfo(V) == .vector) @Vector(@typeInfo(V).vector.len, u64) else u64 } {
-    const is_vec = @typeInfo(V) == .vector;
-    const U = if (is_vec) @Vector(@typeInfo(V).vector.len, u64) else u64;
-    const S = if (is_vec) @Vector(@typeInfo(V).vector.len, u6) else u6;
-    const bias: V = if (is_vec) @splat(kind.bias()) else kind.bias();
-    const sh: S = if (is_vec) @splat(kind.shift()) else kind.shift();
-    const res = if (op == .add) a +% b else a -% b;
-    const ov: U = @as(U, @bitCast(res +% bias)) >> sh;
-    return .{ res, ov };
-}
-
-inline fn vecDoubleOp(comptime op: ast.Op, comptime V: type, a: V, b: V) V {
-    return switch (op) {
-        .add => a + b,
-        .sub => a - b,
-        .mul => a * b,
-        .div => a / b,
-        .neg => -b,
-        else => comptime unreachable,
-    };
-}
-
-fn applyIntScalar(op: ast.Op, kind: NarrowKind, a: i64, b: i64) anyerror!i64 {
-    switch (op) {
-        .add => {
-            const res, const ov = @addWithOverflow(a, b);
-            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowAdd;
-            return res;
-        },
-        .sub => {
-            const res, const ov = @subWithOverflow(a, b);
-            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowSub;
-            return res;
-        },
-        .mul => {
-            const res, const ov = @mulWithOverflow(a, b);
-            if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowMul;
-            return res;
-        },
-        .intdiv, .div => {
-            if (b == 0) return error.DivisionByZero;
-            if (a == kind.minVal() and b == -1) return error.IntegerOverflowDiv;
-            return @divTrunc(a, b);
-        },
-        .mod => {
-            if (b == 0) return error.DivisionByZero;
-            if (b == -1) return 0;
-            return @rem(a, b);
-        },
-        else => return error.TypeMismatch,
-    }
-}
-
-fn applyDoubleScalar(op: ast.Op, a: f64, b: f64) anyerror!f64 {
-    return switch (op) {
-        .add => a + b,
-        .sub => a - b,
-        .mul => a * b,
-        .div => a / b,
-        .neg => -b,
-        .intdiv => if (b == 0) error.DivisionByZero else a / b,
-        .mod => expr_eval.floatRem(f64, a, b),
-        .concat => error.TypeMismatch,
-    };
-}
-
-fn applyWideScalar(op: ast.Op, a: i128, b: i128) anyerror!i128 {
-    return switch (op) {
-        .add => std.math.add(i128, a, b) catch error.IntegerOverflowAdd,
-        .sub => std.math.sub(i128, a, b) catch error.IntegerOverflowSub,
-        .mul => std.math.mul(i128, a, b) catch error.IntegerOverflowMul,
-        .intdiv, .div => {
-            if (b == 0) return error.DivisionByZero;
-            if (a == std.math.minInt(i128) and b == -1) return error.IntegerOverflowDiv;
-            return @divTrunc(a, b);
-        },
-        .mod => {
-            if (b == 0) return error.DivisionByZero;
-            if (b == -1) return 0;
-            return @rem(a, b);
-        },
-        else => error.TypeMismatch,
-    };
-}
-
-// ============================================================
-// Tile-level evaluation
+// Tile-level evaluation & dispatch
 // ============================================================
 
 const Val = union(enum) {
@@ -439,7 +596,6 @@ fn evalVal(
             const lv = try evalVal(a, b.left.*, reads, read_meanings, tile, keep);
             const rv = try evalVal(a, b.right.*, reads, read_meanings, tile, keep);
             if (lv == .null_const or rv == .null_const) return .null_const;
-
             return switch (b.result_type) {
                 .i64 => evalIntBinOp(a, b.op, NarrowKind.fromIntType(b.int), lv, rv, tile.len, keep),
                 .f64 => evalDoubleBinOp(a, b.op, lv, rv, tile.len, keep),
@@ -537,7 +693,6 @@ fn buildActiveMask(
     return mask;
 }
 
-/// Build the output validity bitmap intersecting `v1` and `v2` (preserving `len` tail cleanliness).
 fn intersectOutValid(a: std.mem.Allocator, len: usize, v1: []const u64, v2: []const u64) ![]const u64 {
     if (v1.len == 0) return v2;
     if (v2.len == 0) return v1;
@@ -557,8 +712,25 @@ fn countActive(active: ?[]const u64, len: usize) usize {
 }
 
 // ============================================================
-// i64 arithmetic (vectorized +/- with sign-ov / narrow shift-ov; scalar */div/mod; lazy row-order dict)
+// Integer dispatch
 // ============================================================
+
+fn dispatchIntBin(op: ast.Op, kind: NarrowKind, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []i64) anyerror!void {
+    switch (op) {
+        inline .add, .sub => |aop| switch (kind) {
+            inline else => |nk| try runCheckedVec(CheckedRule(aop, nk), lhs, rhs, active, out),
+        },
+        else => {
+            const Ctx = struct { op: ast.Op, kind: NarrowKind };
+            const k = struct {
+                fn f(ctx: Ctx, a: i64, b: i64) anyerror!i64 {
+                    return applyIntScalar(ctx.op, ctx.kind, a, b);
+                }
+            }.f;
+            try runScalarBin(i64, Ctx{ .op = op, .kind = kind }, k, lhs, rhs, active, out);
+        },
+    }
+}
 
 fn evalIntBinOp(
     a: std.mem.Allocator,
@@ -572,7 +744,6 @@ fn evalIntBinOp(
     if (lv == .int_const and rv == .int_const) {
         return .{ .int_const = try applyIntScalar(op, kind, lv.int_const, rv.int_const) };
     }
-    // dict op const or const op dict -> lazy memoized in row order.
     if (lv == .column and lv.column.data == .dictionary and rv == .int_const) {
         return .{ .column = try evalIntDictConst(a, op, kind, lv.column, rv.int_const, true, len, keep) };
     }
@@ -587,21 +758,13 @@ fn evalIntBinOp(
     const out_valid = try intersectOutValid(a, len, v1, v2);
 
     if (lv == .column and rv == .int_const) {
-        try runIntPlainConst(op, kind, lv.column.data.int, rv.int_const, true, active, out);
-        return .{ .column = .{ .valid = out_valid, .data = .{ .int = out } } };
-    }
-    if (rv == .column and lv == .int_const) {
-        try runIntPlainConst(op, kind, rv.column.data.int, lv.int_const, false, active, out);
-        return .{ .column = .{ .valid = out_valid, .data = .{ .int = out } } };
-    }
-
-    // column op column: plain+plain directly, or gather dictionary inputs in 1,024-row stack chunks.
-    const lc = lv.column;
-    const rc = rv.column;
-    if (lc.data == .int and rc.data == .int) {
-        try runIntPlainPlain(op, kind, lc.data.int, rc.data.int, active, out);
+        try dispatchIntBin(op, kind, SliceSrc(i64){ .vals = lv.column.data.int }, ConstSrc(i64){ .val = rv.int_const }, active, out);
+    } else if (rv == .column and lv == .int_const) {
+        try dispatchIntBin(op, kind, ConstSrc(i64){ .val = lv.int_const }, SliceSrc(i64){ .vals = rv.column.data.int }, active, out);
+    } else if (lv.column.data == .int and rv.column.data == .int) {
+        try dispatchIntBin(op, kind, SliceSrc(i64){ .vals = lv.column.data.int }, SliceSrc(i64){ .vals = rv.column.data.int }, active, out);
     } else {
-        try runIntGathered(op, kind, lc, rc, active, out);
+        try runIntGathered(op, kind, lv.column, rv.column, active, out);
     }
     return .{ .column = .{ .valid = out_valid, .data = .{ .int = out } } };
 }
@@ -623,7 +786,6 @@ fn evalIntDictConst(
     const active = try buildActiveMask(a, len, keep, col.valid, &.{});
     const kept = countActive(active, len);
 
-    // Sparse tile (`dict.len > kept`): compute directly into a plain column on active bits in row order.
     if (dvals.len == 0 or dvals.len > kept) {
         const out = try a.alloc(i64, len);
         @memset(out, 0);
@@ -636,15 +798,12 @@ fn evalIntDictConst(
                 const bi: u6 = @intCast(@ctz(bits));
                 const row = base + bi;
                 const dv = dvals[d.codes[row]];
-                const lhs = if (col_on_left) dv else const_val;
-                const rhs = if (col_on_left) const_val else dv;
-                out[row] = try applyIntScalar(op, kind, lhs, rhs);
+                out[row] = try applyIntScalar(op, kind, if (col_on_left) dv else const_val, if (col_on_left) const_val else dv);
             }
         }
         return .{ .valid = col.valid, .data = .{ .int = out } };
     }
 
-    // Memoize on first kept, valid row use in input order.
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
     @memset(seen, false);
@@ -661,9 +820,7 @@ fn evalIntDictConst(
             const code = d.codes[base + bi];
             if (!seen[code]) {
                 const dv = dvals[code];
-                const lhs = if (col_on_left) dv else const_val;
-                const rhs = if (col_on_left) const_val else dv;
-                dict_out[code] = try applyIntScalar(op, kind, lhs, rhs);
+                dict_out[code] = try applyIntScalar(op, kind, if (col_on_left) dv else const_val, if (col_on_left) const_val else dv);
                 seen[code] = true;
             }
         }
@@ -671,443 +828,17 @@ fn evalIntDictConst(
     return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .int = dict_out }, .codes = d.codes } } };
 }
 
-fn runIntPlainPlain(
-    op: ast.Op,
-    kind: NarrowKind,
-    ls: []const i64,
-    rs: []const i64,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    switch (op) {
-        inline .add, .sub => |aop| switch (kind) {
-            .none => try runIntAddSubFull(aop, ls, rs, active, out),
-            inline else => |nk| try runIntAddSubNarrow(aop, nk, ls, rs, active, out),
-        },
-        else => try runIntScalarLoop(op, kind, ls, rs, active, out),
-    }
-}
-
-fn runIntPlainConst(
-    op: ast.Op,
-    kind: NarrowKind,
-    xs: []const i64,
-    const_val: i64,
-    col_on_left: bool,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    switch (op) {
-        inline .add, .sub => |aop| switch (kind) {
-            .none => try runIntAddSubFullConst(aop, xs, const_val, col_on_left, active, out),
-            inline else => |nk| try runIntAddSubNarrowConst(aop, nk, xs, const_val, col_on_left, active, out),
-        },
-        else => {
-            const len = xs.len;
-            const words = wordCount(len);
-            if (active == null) {
-                for (xs, out) |x, *dst| {
-                    dst.* = try applyIntScalar(op, kind, if (col_on_left) x else const_val, if (col_on_left) const_val else x);
-                }
-                return;
-            }
-            const mask = active.?;
-            for (0..words) |w| {
-                var bits = mask[w];
-                const base = w * 64;
-                if (bits == 0) continue;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const bi: u6 = @intCast(@ctz(bits));
-                    const idx = base + bi;
-                    const x = xs[idx];
-                    out[idx] = try applyIntScalar(op, kind, if (col_on_left) x else const_val, if (col_on_left) const_val else x);
-                }
-            }
-        },
-    }
-}
-
-fn runIntScalarLoop(
-    op: ast.Op,
-    kind: NarrowKind,
-    ls: []const i64,
-    rs: []const i64,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    if (active == null) {
-        for (ls, rs, out) |l, r, *dst| dst.* = try applyIntScalar(op, kind, l, r);
-        return;
-    }
-    const mask = active.?;
-    const words = wordCount(ls.len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        const base = w * 64;
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            out[idx] = try applyIntScalar(op, kind, ls[idx], rs[idx]);
-        }
-    }
-}
-
-/// Vectorized 64-bit signed `+`/`-` with bitwise sign-bit overflow (`< 0` reduction), 1K chunked when unmasked,
-/// `@select` masked when nullable/filtered so poisoned inactive lanes never trigger false positives.
-fn runIntAddSubFull(
-    comptime op: ast.Op,
-    ls: []const i64,
-    rs: []const i64,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    comptime std.debug.assert(arithMode(.int, op) == .vector);
-    const V = @Vector(vec_width, i64);
-    const ov_err = if (op == .add) error.IntegerOverflowAdd else error.IntegerOverflowSub;
-    const len = ls.len;
-
-    if (active == null) {
-        var start: usize = 0;
-        while (start < len) {
-            const end = @min(start + gather_chunk, len);
-            var any_ov: V = @splat(0);
-            var i = start;
-            while (i + vec_width <= end) : (i += vec_width) {
-                const res, const ov = vecAddSubSignOv(op, V, ls[i..][0..vec_width].*, rs[i..][0..vec_width].*);
-                out[i..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-            if (@reduce(.Or, any_ov) < 0) return ov_err;
-            while (i < end) : (i += 1) {
-                const res, const ov = vecAddSubSignOv(op, i64, ls[i], rs[i]);
-                if (ov < 0) return ov_err;
-                out[i] = res;
-            }
-            start = end;
-        }
-        return;
-    }
-
-    const mask = active.?;
-    const B = @Vector(vec_width, bool);
-    const zero: V = @splat(0);
-    var any_ov: V = zero;
-    const full_words = len / 64;
-    for (0..full_words) |w| {
-        const word = mask[w];
-        if (word == 0) continue;
-        const base = w * 64;
-        if (word == ~@as(u64, 0)) {
-            var k: usize = 0;
-            while (k < 64) : (k += vec_width) {
-                const res, const ov = vecAddSubSignOv(op, V, ls[base + k ..][0..vec_width].*, rs[base + k ..][0..vec_width].*);
-                out[base + k ..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-        } else {
-            var k: usize = 0;
-            var rem = word;
-            while (k < 64) : ({
-                k += vec_width;
-                rem >>= vec_width;
-            }) {
-                const byte: u8 = @truncate(rem);
-                if (byte == 0) continue;
-                const res, const ov = vecAddSubSignOv(op, V, ls[base + k ..][0..vec_width].*, rs[base + k ..][0..vec_width].*);
-                out[base + k ..][0..vec_width].* = res;
-                const act: B = @bitCast(byte);
-                any_ov |= @select(i64, act, ov, zero);
-            }
-        }
-    }
-    if (@reduce(.Or, any_ov) < 0) return ov_err;
-    if (full_words * 64 < len) {
-        const base = full_words * 64;
-        var bits = mask[full_words];
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            const res, const ov = vecAddSubSignOv(op, i64, ls[idx], rs[idx]);
-            if (ov < 0) return ov_err;
-            out[idx] = res;
-        }
-    }
-}
-
-fn runIntAddSubFullConst(
-    comptime op: ast.Op,
-    xs: []const i64,
-    const_val: i64,
-    col_on_left: bool,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    const V = @Vector(vec_width, i64);
-    const cv: V = @splat(const_val);
-    const ov_err = if (op == .add) error.IntegerOverflowAdd else error.IntegerOverflowSub;
-    const len = xs.len;
-
-    if (active == null) {
-        var start: usize = 0;
-        while (start < len) {
-            const end = @min(start + gather_chunk, len);
-            var any_ov: V = @splat(0);
-            var i = start;
-            while (i + vec_width <= end) : (i += vec_width) {
-                const vx: V = xs[i..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubSignOv(op, V, vx, cv) else vecAddSubSignOv(op, V, cv, vx);
-                out[i..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-            if (@reduce(.Or, any_ov) < 0) return ov_err;
-            while (i < end) : (i += 1) {
-                const res, const ov = if (col_on_left) vecAddSubSignOv(op, i64, xs[i], const_val) else vecAddSubSignOv(op, i64, const_val, xs[i]);
-                if (ov < 0) return ov_err;
-                out[i] = res;
-            }
-            start = end;
-        }
-        return;
-    }
-
-    const mask = active.?;
-    const B = @Vector(vec_width, bool);
-    const zero: V = @splat(0);
-    var any_ov: V = zero;
-    const full_words = len / 64;
-    for (0..full_words) |w| {
-        const word = mask[w];
-        if (word == 0) continue;
-        const base = w * 64;
-        if (word == ~@as(u64, 0)) {
-            var k: usize = 0;
-            while (k < 64) : (k += vec_width) {
-                const vx: V = xs[base + k ..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubSignOv(op, V, vx, cv) else vecAddSubSignOv(op, V, cv, vx);
-                out[base + k ..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-        } else {
-            var k: usize = 0;
-            var rem = word;
-            while (k < 64) : ({
-                k += vec_width;
-                rem >>= vec_width;
-            }) {
-                const byte: u8 = @truncate(rem);
-                if (byte == 0) continue;
-                const vx: V = xs[base + k ..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubSignOv(op, V, vx, cv) else vecAddSubSignOv(op, V, cv, vx);
-                out[base + k ..][0..vec_width].* = res;
-                const act: B = @bitCast(byte);
-                any_ov |= @select(i64, act, ov, zero);
-            }
-        }
-    }
-    if (@reduce(.Or, any_ov) < 0) return ov_err;
-    if (full_words * 64 < len) {
-        const base = full_words * 64;
-        var bits = mask[full_words];
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            const res, const ov = if (col_on_left) vecAddSubSignOv(op, i64, xs[idx], const_val) else vecAddSubSignOv(op, i64, const_val, xs[idx]);
-            if (ov < 0) return ov_err;
-            out[idx] = res;
-        }
-    }
-}
-
-/// Vectorized narrow SQL integer `+`/`-` (`i8..i32`, `u8..u32` in `i64` lane) using unsigned bias-shift check with
-/// `!= 0` reduction (never `< 0`: e.g. `INT32_MAX + 1` shifts to `1`, whose sign bit is 0).
-fn runIntAddSubNarrow(
-    comptime op: ast.Op,
-    comptime kind: NarrowKind,
-    ls: []const i64,
-    rs: []const i64,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    const V = @Vector(vec_width, i64);
-    const U = @Vector(vec_width, u64);
-    const ov_err = if (op == .add) error.IntegerOverflowAdd else error.IntegerOverflowSub;
-    const len = ls.len;
-
-    if (active == null) {
-        var start: usize = 0;
-        while (start < len) {
-            const end = @min(start + gather_chunk, len);
-            var any_ov: U = @splat(0);
-            var i = start;
-            while (i + vec_width <= end) : (i += vec_width) {
-                const res, const ov = vecAddSubNarrowOv(op, kind, V, ls[i..][0..vec_width].*, rs[i..][0..vec_width].*);
-                out[i..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-            if (@reduce(.Or, any_ov) != 0) return ov_err;
-            while (i < end) : (i += 1) {
-                const res, const ov = vecAddSubNarrowOv(op, kind, i64, ls[i], rs[i]);
-                if (ov != 0) return ov_err;
-                out[i] = res;
-            }
-            start = end;
-        }
-        return;
-    }
-
-    const mask = active.?;
-    const B = @Vector(vec_width, bool);
-    const zero: U = @splat(0);
-    var any_ov: U = zero;
-    const full_words = len / 64;
-    for (0..full_words) |w| {
-        const word = mask[w];
-        if (word == 0) continue;
-        const base = w * 64;
-        if (word == ~@as(u64, 0)) {
-            var k: usize = 0;
-            while (k < 64) : (k += vec_width) {
-                const res, const ov = vecAddSubNarrowOv(op, kind, V, ls[base + k ..][0..vec_width].*, rs[base + k ..][0..vec_width].*);
-                out[base + k ..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-        } else {
-            var k: usize = 0;
-            var rem = word;
-            while (k < 64) : ({
-                k += vec_width;
-                rem >>= vec_width;
-            }) {
-                const byte: u8 = @truncate(rem);
-                if (byte == 0) continue;
-                const res, const ov = vecAddSubNarrowOv(op, kind, V, ls[base + k ..][0..vec_width].*, rs[base + k ..][0..vec_width].*);
-                out[base + k ..][0..vec_width].* = res;
-                const act: B = @bitCast(byte);
-                any_ov |= @select(u64, act, ov, zero);
-            }
-        }
-    }
-    if (@reduce(.Or, any_ov) != 0) return ov_err;
-    if (full_words * 64 < len) {
-        const base = full_words * 64;
-        var bits = mask[full_words];
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            const res, const ov = vecAddSubNarrowOv(op, kind, i64, ls[idx], rs[idx]);
-            if (ov != 0) return ov_err;
-            out[idx] = res;
-        }
-    }
-}
-
-fn runIntAddSubNarrowConst(
-    comptime op: ast.Op,
-    comptime kind: NarrowKind,
-    xs: []const i64,
-    const_val: i64,
-    col_on_left: bool,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
-    const V = @Vector(vec_width, i64);
-    const U = @Vector(vec_width, u64);
-    const cv: V = @splat(const_val);
-    const ov_err = if (op == .add) error.IntegerOverflowAdd else error.IntegerOverflowSub;
-    const len = xs.len;
-
-    if (active == null) {
-        var start: usize = 0;
-        while (start < len) {
-            const end = @min(start + gather_chunk, len);
-            var any_ov: U = @splat(0);
-            var i = start;
-            while (i + vec_width <= end) : (i += vec_width) {
-                const vx: V = xs[i..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubNarrowOv(op, kind, V, vx, cv) else vecAddSubNarrowOv(op, kind, V, cv, vx);
-                out[i..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-            if (@reduce(.Or, any_ov) != 0) return ov_err;
-            while (i < end) : (i += 1) {
-                const res, const ov = if (col_on_left) vecAddSubNarrowOv(op, kind, i64, xs[i], const_val) else vecAddSubNarrowOv(op, kind, i64, const_val, xs[i]);
-                if (ov != 0) return ov_err;
-                out[i] = res;
-            }
-            start = end;
-        }
-        return;
-    }
-
-    const mask = active.?;
-    const B = @Vector(vec_width, bool);
-    const zero: U = @splat(0);
-    var any_ov: U = zero;
-    const full_words = len / 64;
-    for (0..full_words) |w| {
-        const word = mask[w];
-        if (word == 0) continue;
-        const base = w * 64;
-        if (word == ~@as(u64, 0)) {
-            var k: usize = 0;
-            while (k < 64) : (k += vec_width) {
-                const vx: V = xs[base + k ..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubNarrowOv(op, kind, V, vx, cv) else vecAddSubNarrowOv(op, kind, V, cv, vx);
-                out[base + k ..][0..vec_width].* = res;
-                any_ov |= ov;
-            }
-        } else {
-            var k: usize = 0;
-            var rem = word;
-            while (k < 64) : ({
-                k += vec_width;
-                rem >>= vec_width;
-            }) {
-                const byte: u8 = @truncate(rem);
-                if (byte == 0) continue;
-                const vx: V = xs[base + k ..][0..vec_width].*;
-                const res, const ov = if (col_on_left) vecAddSubNarrowOv(op, kind, V, vx, cv) else vecAddSubNarrowOv(op, kind, V, cv, vx);
-                out[base + k ..][0..vec_width].* = res;
-                const act: B = @bitCast(byte);
-                any_ov |= @select(u64, act, ov, zero);
-            }
-        }
-    }
-    if (@reduce(.Or, any_ov) != 0) return ov_err;
-    if (full_words * 64 < len) {
-        const base = full_words * 64;
-        var bits = mask[full_words];
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            const res, const ov = if (col_on_left) vecAddSubNarrowOv(op, kind, i64, xs[idx], const_val) else vecAddSubNarrowOv(op, kind, i64, const_val, xs[idx]);
-            if (ov != 0) return ov_err;
-            out[idx] = res;
-        }
-    }
-}
-
-/// Gather dictionary operands into 1,024-row stack chunks (never reading inactive codes!) and call `runIntPlainPlain`.
-fn runIntGathered(
-    op: ast.Op,
-    kind: NarrowKind,
-    lc: c.Column,
-    rc: c.Column,
-    active: ?[]const u64,
-    out: []i64,
-) anyerror!void {
+fn runIntGathered(op: ast.Op, kind: NarrowKind, lc: c.Column, rc: c.Column, active: ?[]const u64, out: []i64) anyerror!void {
     var lbuf: [gather_chunk]i64 = undefined;
     var rbuf: [gather_chunk]i64 = undefined;
-    const len = out.len;
     var start: usize = 0;
-    while (start < len) {
-        const n = @min(gather_chunk, len - start);
+    while (start < out.len) {
+        const n = @min(gather_chunk, out.len - start);
         const w0 = start / 64;
-        const nw = wordCount(n);
-        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + wordCount(n)] else null;
         gatherIntChunk(lc, start, n, sub_active, lbuf[0..n]);
         gatherIntChunk(rc, start, n, sub_active, rbuf[0..n]);
-        try runIntPlainPlain(op, kind, lbuf[0..n], rbuf[0..n], sub_active, out[start..][0..n]);
+        try dispatchIntBin(op, kind, SliceSrc(i64){ .vals = lbuf[0..n] }, SliceSrc(i64){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n]);
         start += n;
     }
 }
@@ -1123,8 +854,7 @@ fn gatherIntChunk(col: c.Column, start: usize, n: usize, sub_active: ?[]const u6
                 return;
             }
             const mask = sub_active.?;
-            const nw = wordCount(n);
-            for (0..nw) |w| {
+            for (0..wordCount(n)) |w| {
                 const base = w * 64;
                 const rem = @min(64, n - base);
                 const word = mask[w] & fullMask(rem);
@@ -1147,8 +877,22 @@ fn gatherIntChunk(col: c.Column, start: usize, n: usize, sub_active: ?[]const u6
 }
 
 // ============================================================
-// f64 arithmetic (explicit @Vector(8, f64) for +/-/*/div/neg; scalar for // and %)
+// Double dispatch
 // ============================================================
+
+fn dispatchDoubleBin(op: ast.Op, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []f64) anyerror!void {
+    switch (op) {
+        inline .add, .sub, .mul, .div, .neg => |dop| runPureVec(dop, lhs, rhs, out),
+        else => {
+            const k = struct {
+                fn f(sop: ast.Op, a: f64, b: f64) anyerror!f64 {
+                    return applyDoubleScalar(sop, a, b);
+                }
+            }.f;
+            try runScalarBin(f64, op, k, lhs, rhs, active, out);
+        },
+    }
+}
 
 fn evalDoubleNeg(a: std.mem.Allocator, col: c.Column, len: usize, keep: []const u64) anyerror!c.Column {
     if (col.data == .dictionary) {
@@ -1158,61 +902,38 @@ fn evalDoubleNeg(a: std.mem.Allocator, col: c.Column, len: usize, keep: []const 
         if (dlen > 0 and dlen <= countActive(active, len)) {
             const d_in = try plainToDouble(a, d.values);
             const d_out = try a.alloc(f64, dlen);
-            runDoubleNegVec(d_in, d_out);
+            runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = d_in }, d_out);
             return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes } } };
         }
     }
     const vals = try colToDouble(a, col, len, keep);
     const out = try a.alloc(f64, len);
-    runDoubleNegVec(vals, out);
+    runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = vals }, out);
     return .{ .valid = col.valid, .data = .{ .double = out } };
 }
 
-fn runDoubleNegVec(in: []const f64, out: []f64) void {
-    const V = @Vector(vec_width, f64);
-    var i: usize = 0;
-    while (i + vec_width <= in.len) : (i += vec_width) {
-        out[i..][0..vec_width].* = vecDoubleOp(.neg, V, @as(V, @splat(0)), in[i..][0..vec_width].*);
-    }
-    while (i < in.len) : (i += 1) out[i] = -in[i];
-}
-
-fn evalDoubleBinOp(
-    a: std.mem.Allocator,
-    op: ast.Op,
-    lv: Val,
-    rv: Val,
-    len: usize,
-    keep: []const u64,
-) anyerror!Val {
+fn evalDoubleBinOp(a: std.mem.Allocator, op: ast.Op, lv: Val, rv: Val, len: usize, keep: []const u64) anyerror!Val {
     const l_const = valAsDoubleConst(lv);
     const r_const = valAsDoubleConst(rv);
     if (l_const != null and r_const != null) {
         return .{ .double_const = try applyDoubleScalar(op, l_const.?, r_const.?) };
     }
-    // Infallible dict op const: evaluate once over dict.values when dict.len <= kept_rows.
     const infallible = op == .add or op == .sub or op == .mul or op == .div;
-    if (infallible and lv == .column and lv.column.data == .dictionary and r_const != null) {
-        const col = lv.column;
+    if (infallible and ((lv == .column and lv.column.data == .dictionary and r_const != null) or
+        (rv == .column and rv.column.data == .dictionary and l_const != null)))
+    {
+        const col = if (r_const != null) lv.column else rv.column;
         const d = col.data.dictionary;
         const active = try buildActiveMask(a, len, keep, col.valid, &.{});
         const dlen = dictLenPlain(d.values);
         if (dlen > 0 and dlen <= countActive(active, len)) {
             const d_in = try plainToDouble(a, d.values);
             const d_out = try a.alloc(f64, dlen);
-            runDoubleConstVec(op, d_in, r_const.?, true, d_out);
-            return .{ .column = .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes } } } };
-        }
-    }
-    if (infallible and rv == .column and rv.column.data == .dictionary and l_const != null) {
-        const col = rv.column;
-        const d = col.data.dictionary;
-        const active = try buildActiveMask(a, len, keep, col.valid, &.{});
-        const dlen = dictLenPlain(d.values);
-        if (dlen > 0 and dlen <= countActive(active, len)) {
-            const d_in = try plainToDouble(a, d.values);
-            const d_out = try a.alloc(f64, dlen);
-            runDoubleConstVec(op, d_in, l_const.?, false, d_out);
+            if (r_const) |rc| {
+                try dispatchDoubleBin(op, SliceSrc(f64){ .vals = d_in }, ConstSrc(f64){ .val = rc }, null, d_out);
+            } else {
+                try dispatchDoubleBin(op, ConstSrc(f64){ .val = l_const.? }, SliceSrc(f64){ .vals = d_in }, null, d_out);
+            }
             return .{ .column = .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes } } } };
         }
     }
@@ -1223,102 +944,18 @@ fn evalDoubleBinOp(
     const out_valid = try intersectOutValid(a, len, v1, v2);
     const out = try a.alloc(f64, len);
 
-    if (lv == .column and r_const != null) {
+    if (r_const) |rc| {
         const xs = try colToDouble(a, lv.column, len, active orelse &.{});
-        if (infallible) {
-            runDoubleConstVec(op, xs, r_const.?, true, out);
-        } else {
-            try runDoubleConstScalar(op, xs, r_const.?, true, active, out);
-        }
-        return .{ .column = .{ .valid = out_valid, .data = .{ .double = out } } };
-    }
-    if (rv == .column and l_const != null) {
+        try dispatchDoubleBin(op, SliceSrc(f64){ .vals = xs }, ConstSrc(f64){ .val = rc }, active, out);
+    } else if (l_const) |lc| {
         const xs = try colToDouble(a, rv.column, len, active orelse &.{});
-        if (infallible) {
-            runDoubleConstVec(op, xs, l_const.?, false, out);
-        } else {
-            try runDoubleConstScalar(op, xs, l_const.?, false, active, out);
-        }
-        return .{ .column = .{ .valid = out_valid, .data = .{ .double = out } } };
-    }
-
-    const ls = try colToDouble(a, lv.column, len, active orelse &.{});
-    const rs = try colToDouble(a, rv.column, len, active orelse &.{});
-    if (infallible) {
-        runDoublePlainVec(op, ls, rs, out);
+        try dispatchDoubleBin(op, ConstSrc(f64){ .val = lc }, SliceSrc(f64){ .vals = xs }, active, out);
     } else {
-        try runDoublePlainScalar(op, ls, rs, active, out);
+        const ls = try colToDouble(a, lv.column, len, active orelse &.{});
+        const rs = try colToDouble(a, rv.column, len, active orelse &.{});
+        try dispatchDoubleBin(op, SliceSrc(f64){ .vals = ls }, SliceSrc(f64){ .vals = rs }, active, out);
     }
     return .{ .column = .{ .valid = out_valid, .data = .{ .double = out } } };
-}
-
-fn runDoublePlainVec(op: ast.Op, ls: []const f64, rs: []const f64, out: []f64) void {
-    const V = @Vector(vec_width, f64);
-    switch (op) {
-        inline .add, .sub, .mul, .div => |dop| {
-            var i: usize = 0;
-            while (i + vec_width <= ls.len) : (i += vec_width) {
-                out[i..][0..vec_width].* = vecDoubleOp(dop, V, ls[i..][0..vec_width].*, rs[i..][0..vec_width].*);
-            }
-            while (i < ls.len) : (i += 1) out[i] = vecDoubleOp(dop, f64, ls[i], rs[i]);
-        },
-        else => unreachable,
-    }
-}
-
-fn runDoubleConstVec(op: ast.Op, xs: []const f64, const_val: f64, col_on_left: bool, out: []f64) void {
-    const V = @Vector(vec_width, f64);
-    const cv: V = @splat(const_val);
-    switch (op) {
-        inline .add, .sub, .mul, .div => |dop| {
-            var i: usize = 0;
-            while (i + vec_width <= xs.len) : (i += vec_width) {
-                const vx: V = xs[i..][0..vec_width].*;
-                out[i..][0..vec_width].* = if (col_on_left) vecDoubleOp(dop, V, vx, cv) else vecDoubleOp(dop, V, cv, vx);
-            }
-            while (i < xs.len) : (i += 1) {
-                out[i] = if (col_on_left) vecDoubleOp(dop, f64, xs[i], const_val) else vecDoubleOp(dop, f64, const_val, xs[i]);
-            }
-        },
-        else => unreachable,
-    }
-}
-
-fn runDoubleConstScalar(op: ast.Op, xs: []const f64, const_val: f64, col_on_left: bool, active: ?[]const u64, out: []f64) anyerror!void {
-    if (active == null) {
-        for (xs, out) |x, *dst| dst.* = try applyDoubleScalar(op, if (col_on_left) x else const_val, if (col_on_left) const_val else x);
-        return;
-    }
-    const mask = active.?;
-    const words = wordCount(xs.len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        const base = w * 64;
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            const x = xs[idx];
-            out[idx] = try applyDoubleScalar(op, if (col_on_left) x else const_val, if (col_on_left) const_val else x);
-        }
-    }
-}
-
-fn runDoublePlainScalar(op: ast.Op, ls: []const f64, rs: []const f64, active: ?[]const u64, out: []f64) anyerror!void {
-    if (active == null) {
-        for (ls, rs, out) |l, r, *dst| dst.* = try applyDoubleScalar(op, l, r);
-        return;
-    }
-    const mask = active.?;
-    const words = wordCount(ls.len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        const base = w * 64;
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            out[idx] = try applyDoubleScalar(op, ls[idx], rs[idx]);
-        }
-    }
 }
 
 fn valAsDoubleConst(v: Val) ?f64 {
@@ -1389,17 +1026,33 @@ fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const 
 }
 
 // ============================================================
-// i128 (HUGEINT) arithmetic — explicitly `.scalar_only = .wide_128`
+// i128 (HUGEINT) dispatch — explicitly `.scalar_only = .wide_128`
 // ============================================================
 
-fn evalWideBinOp(
-    a: std.mem.Allocator,
-    op: ast.Op,
-    lv: Val,
-    rv: Val,
-    len: usize,
-    keep: []const u64,
-) anyerror!Val {
+fn WideColSrc(comptime _: void) type {
+    return struct {
+        val: Val,
+        pub inline fn at(self: @This(), row: usize) i128 {
+            return switch (self.val) {
+                .wide_const => |x| x,
+                .int_const => |x| x,
+                .column => |col| switch (col.data) {
+                    .wide => |vs| vs[row],
+                    .int => |vs| vs[row],
+                    .dictionary => |d| switch (d.values) {
+                        .wide => |vs| vs[d.codes[row]],
+                        .int => |vs| vs[d.codes[row]],
+                        else => unreachable,
+                    },
+                    else => unreachable,
+                },
+                else => unreachable,
+            };
+        }
+    };
+}
+
+fn evalWideBinOp(a: std.mem.Allocator, op: ast.Op, lv: Val, rv: Val, len: usize, keep: []const u64) anyerror!Val {
     comptime std.debug.assert(arithMode(.wide, .add) == .scalar_only);
     const l_const = valAsWideConst(lv);
     const r_const = valAsWideConst(rv);
@@ -1411,20 +1064,12 @@ fn evalWideBinOp(
     const active = try buildActiveMask(a, len, keep, v1, v2);
     const out_valid = try intersectOutValid(a, len, v1, v2);
     const out = try a.alloc(i128, len);
-
-    const words = wordCount(len);
-    for (0..words) |w| {
-        const base = w * 64;
-        const rem = @min(64, len - base);
-        var bits = if (active) |m| m[w] else fullMask(rem);
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const row = base + bi;
-            const l = if (l_const) |v| v else try readWideAt(lv.column, row);
-            const r = if (r_const) |v| v else try readWideAt(rv.column, row);
-            out[row] = try applyWideScalar(op, l, r);
+    const k = struct {
+        fn f(wop: ast.Op, x: i128, y: i128) anyerror!i128 {
+            return applyWideScalar(wop, x, y);
         }
-    }
+    }.f;
+    try runScalarBin(i128, op, k, WideColSrc({}){ .val = lv }, WideColSrc({}){ .val = rv }, active, out);
     return .{ .column = .{ .valid = out_valid, .data = .{ .wide = out } } };
 }
 
@@ -1436,16 +1081,295 @@ fn valAsWideConst(v: Val) ?i128 {
     };
 }
 
-fn readWideAt(col: c.Column, row: usize) anyerror!i128 {
-    return switch (col.data) {
-        .wide => |vs| vs[row],
-        .int => |vs| vs[row],
-        .dictionary => |d| switch (d.values) {
-            .wide => |vs| vs[d.codes[row]],
-            .int => |vs| vs[d.codes[row]],
-            else => error.UnsupportedType,
+// ============================================================
+// Tile-native filter expression comparisons (`WHERE x + 1 > 20`, `WHERE a < b`) and `expr IS [NOT] NULL`
+// ============================================================
+
+fn canCompareSide(e: ast.Expr, read_meanings: []const c.Meaning) bool {
+    if (canEvaluateExpr(e, read_meanings)) return true;
+    if (e == .col_ref) {
+        const cr = e.col_ref;
+        if (cr.col_idx >= read_meanings.len) return false;
+        const m = read_meanings[cr.col_idx];
+        if (m == .null_only) return true;
+        if (cr.dec != null and !e.isInt96()) return false;
+        return switch (m.lane()) {
+            .int, .wide, .double, .bytes => true,
+            .boolean => false,
+        };
+    }
+    return e == .literal and e.literal == .str;
+}
+
+/// Whether `x` (`left op right`) can be evaluated directly on `Tile`s without touching `Batch.Column`.
+pub fn canCompareExpr(x: filter_ast.ExprCompare, read_meanings: []const c.Meaning) bool {
+    if (x.left.isDecimal() or x.right.isDecimal()) return false;
+    if (x.left.isBoolean() or x.right.isBoolean()) return false;
+    const lt = x.left.temporal();
+    const rt = x.right.temporal();
+    if (lt != rt) return false;
+    if (lt != null and (x.left.isInt96() != x.right.isInt96())) return false;
+    const l_lane = x.left.typeOf();
+    const r_lane = x.right.typeOf();
+    const promoted = ast.Type.promote(l_lane, r_lane) orelse return false;
+    if (promoted == .f64) {
+        const l_f32 = x.left.float32() != .none;
+        const r_f32 = x.right.float32() != .none;
+        const float32 = (l_lane != .f64 or l_f32) and (r_lane != .f64 or r_f32);
+        if (float32 and (l_lane != .f64 or r_lane != .f64)) return false;
+    }
+    return canCompareSide(x.left.*, read_meanings) and canCompareSide(x.right.*, read_meanings);
+}
+
+fn evalCompareSide(
+    a: std.mem.Allocator,
+    e: ast.Expr,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []const u64,
+) anyerror!Val {
+    if (e == .col_ref) {
+        const col = tile.columns[reads[e.col_ref.col_idx]];
+        if (col.data == .omitted) return error.ColumnNotRead;
+        if (read_meanings[e.col_ref.col_idx] == .null_only) return .null_const;
+        return .{ .column = col };
+    }
+    return evalVal(a, e, reads, read_meanings, tile, mask);
+}
+
+/// Evaluate `x` (`left op right`) directly on `tile`, clearing non-matching bits in `mask`.
+/// Only rows active in `mask` are evaluated, so dropped rows never fault.
+pub fn evalExprCompare(
+    a: std.mem.Allocator,
+    x: filter_ast.ExprCompare,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    if (tile.len == 0) return;
+    if (x.left.typeOf() == .str or x.right.typeOf() == .str) {
+        try evalStrCompare(x, reads, read_meanings, tile, mask);
+        return;
+    }
+    const lv = try evalCompareSide(a, x.left.*, reads, read_meanings, tile, mask);
+    const rv = try evalCompareSide(a, x.right.*, reads, read_meanings, tile, mask);
+    if (lv == .null_const or rv == .null_const) {
+        @memset(mask, 0);
+        return;
+    }
+    const v1 = if (lv == .column) lv.column.valid else &.{};
+    const v2 = if (rv == .column) rv.column.valid else &.{};
+    if (v1.len > 0) for (mask, v1[0..mask.len]) |*m, v| {
+        m.* &= v;
+    };
+    if (v2.len > 0) for (mask, v2[0..mask.len]) |*m, v| {
+        m.* &= v;
+    };
+
+    const promoted = ast.Type.promote(x.left.typeOf(), x.right.typeOf()) orelse return error.TypeMismatch;
+    if (promoted == .f64) {
+        try cmpDoubleVals(a, x.op, lv, rv, tile.len, mask);
+        return;
+    }
+    if (promoted == .dec or valIsWide(lv) or valIsWide(rv)) {
+        cmpWideVals(x.op, lv, rv, tile.len, mask);
+        return;
+    }
+    cmpIntVals(x.op, lv, rv, tile.len, mask);
+}
+
+/// Evaluate `(expr) IS [NOT] NULL` directly on `tile` into `mask`.
+pub fn evalExprNullCheck(
+    a: std.mem.Allocator,
+    m: filter_ast.ExprNullCheck,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    if (tile.len == 0) return;
+    const val = try evalVal(a, m.expr.*, reads, read_meanings, tile, mask);
+    switch (val) {
+        .null_const => {
+            if (m.is_not) @memset(mask, 0);
         },
-        else => error.UnsupportedType,
+        .int_const, .wide_const, .double_const => {
+            if (!m.is_not) @memset(mask, 0);
+        },
+        .column => |col| {
+            if (col.valid.len == 0) {
+                if (!m.is_not) @memset(mask, 0);
+                return;
+            }
+            if (m.is_not) {
+                for (mask, col.valid[0..mask.len]) |*w, v| w.* &= v;
+            } else {
+                for (mask, col.valid[0..mask.len]) |*w, v| w.* &= ~v;
+            }
+        },
+    }
+}
+
+fn valIsWide(v: Val) bool {
+    return switch (v) {
+        .wide_const => true,
+        .column => |col| switch (col.data) {
+            .wide => true,
+            .dictionary => |d| d.values == .wide,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn cmpIntVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) void {
+    switch (op) {
+        inline else => |cop| {
+            if (lv == .int_const and rv == .int_const) {
+                if (!eval_tile.cmpOp(cop, i64, lv.int_const, rv.int_const)) @memset(mask, 0);
+            } else if (lv == .column and lv.column.data == .int and rv == .column and rv.column.data == .int) {
+                cmpVecLoop(cop, i64, SliceSrc(i64){ .vals = lv.column.data.int }, SliceSrc(i64){ .vals = rv.column.data.int }, len, mask);
+            } else if (lv == .column and lv.column.data == .int and rv == .int_const) {
+                cmpVecLoop(cop, i64, SliceSrc(i64){ .vals = lv.column.data.int }, ConstSrc(i64){ .val = rv.int_const }, len, mask);
+            } else if (rv == .column and rv.column.data == .int and lv == .int_const) {
+                cmpVecLoop(cop, i64, ConstSrc(i64){ .val = lv.int_const }, SliceSrc(i64){ .vals = rv.column.data.int }, len, mask);
+            } else {
+                // Active-row fallback for dictionary operands (never reads inactive codes).
+                for (0..wordCount(len)) |w| {
+                    var bits = mask[w];
+                    if (bits == 0) continue;
+                    const base = w * 64;
+                    var out: u64 = 0;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const bi: u6 = @intCast(@ctz(bits));
+                        const row = base + bi;
+                        out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, i64, readIntValAt(lv, row), readIntValAt(rv, row)))) << bi;
+                    }
+                    mask[w] = out;
+                }
+            }
+        },
+    }
+}
+
+fn readIntValAt(v: Val, row: usize) i64 {
+    return switch (v) {
+        .int_const => |x| x,
+        .column => |col| switch (col.data) {
+            .int => |vs| vs[row],
+            .dictionary => |d| d.values.int[d.codes[row]],
+            else => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+fn cmpDoubleVals(a: std.mem.Allocator, op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) anyerror!void {
+    const l_const = valAsDoubleConst(lv);
+    const r_const = valAsDoubleConst(rv);
+    switch (op) {
+        inline else => |cop| {
+            if (l_const != null and r_const != null) {
+                if (!eval_tile.cmpOp(cop, f64, l_const.?, r_const.?)) @memset(mask, 0);
+            } else if (r_const) |rc| {
+                const ls = try colToDouble(a, lv.column, len, mask);
+                cmpVecLoop(cop, f64, SliceSrc(f64){ .vals = ls }, ConstSrc(f64){ .val = rc }, len, mask);
+            } else if (l_const) |lc| {
+                const rs = try colToDouble(a, rv.column, len, mask);
+                cmpVecLoop(cop, f64, ConstSrc(f64){ .val = lc }, SliceSrc(f64){ .vals = rs }, len, mask);
+            } else {
+                const ls = try colToDouble(a, lv.column, len, mask);
+                const rs = try colToDouble(a, rv.column, len, mask);
+                cmpVecLoop(cop, f64, SliceSrc(f64){ .vals = ls }, SliceSrc(f64){ .vals = rs }, len, mask);
+            }
+        },
+    }
+}
+
+fn cmpWideVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) void {
+    const ls: WideColSrc({}) = .{ .val = lv };
+    const rs: WideColSrc({}) = .{ .val = rv };
+    switch (op) {
+        inline else => |cop| {
+            for (0..wordCount(len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, i128, ls.at(row), rs.at(row)))) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+    }
+}
+
+fn evalStrCompare(
+    x: filter_ast.ExprCompare,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    const l_lit: ?c.Text = if (x.left.* == .literal and x.left.literal == .str) x.left.literal.str else null;
+    const r_lit: ?c.Text = if (x.right.* == .literal and x.right.literal == .str) x.right.literal.str else null;
+    const l_col: ?c.Column = if (x.left.* == .col_ref) blk: {
+        const ci = x.left.col_ref.col_idx;
+        if (read_meanings[ci] == .null_only) {
+            @memset(mask, 0);
+            return;
+        }
+        const col = tile.columns[reads[ci]];
+        if (col.data == .omitted) return error.ColumnNotRead;
+        if (col.valid.len > 0) for (mask, col.valid[0..mask.len]) |*m, v| {
+            m.* &= v;
+        };
+        break :blk col;
+    } else null;
+    const r_col: ?c.Column = if (x.right.* == .col_ref) blk: {
+        const ci = x.right.col_ref.col_idx;
+        if (read_meanings[ci] == .null_only) {
+            @memset(mask, 0);
+            return;
+        }
+        const col = tile.columns[reads[ci]];
+        if (col.data == .omitted) return error.ColumnNotRead;
+        if (col.valid.len > 0) for (mask, col.valid[0..mask.len]) |*m, v| {
+            m.* &= v;
+        };
+        break :blk col;
+    } else null;
+
+    switch (x.op) {
+        inline else => |cop| {
+            for (0..wordCount(tile.len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    const l = l_lit orelse readBytesAt(l_col.?, row);
+                    const r = r_lit orelse readBytesAt(r_col.?, row);
+                    out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, c.Text, l, r))) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+    }
+}
+
+fn readBytesAt(col: c.Column, row: usize) c.Text {
+    return switch (col.data) {
+        .bytes => |vs| vs[row],
+        .dictionary => |d| d.values.bytes[d.codes[row]],
+        else => unreachable,
     };
 }
 
@@ -1465,7 +1389,6 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
     const words = wordCount(n);
     const reads = [_]usize{0};
 
-    // Test both full BIGINT (sign-bit < 0) and narrow INT32 / UINT32 (shift != 0).
     const Spec = struct {
         meaning: c.Meaning,
         int_type: ast.IntType,
@@ -1495,23 +1418,19 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
             @memset(xs, sp.good);
             const valid = try a.alloc(u64, words);
             const keep = try a.alloc(u64, words);
-            // Set ALL bits including dirty tail bits 2..63 of the final word!
             @memset(valid, ~@as(u64, 0));
             @memset(keep, ~@as(u64, 0));
 
-            // Earlier poisoned rows: lane 0 is NULL, lane 5 is unkept. Neither may trigger overflow.
             xs[0] = sp.poison;
             valid[0] &= ~@as(u64, 1 << 0);
             xs[5] = sp.poison;
             keep[0] &= ~@as(u64, 1 << 5);
 
-            // Clean tile with only poisoned inactive/NULL lanes must succeed!
             const clean_tile: c.Tile = .{ .len = n, .keep = keep, .columns = &.{.{ .valid = valid, .data = .{ .int = xs } }} };
             const ok = (try evaluateExpr(a, expr, sp.meaning, &reads, &meanings, clean_tile)).?;
             try testing.expectEqual(if (sp.op == .add) sp.good + sp.rhs else sp.good - sp.rhs, ok.data.int[1]);
             try testing.expectEqual(@as(?Failure, null), try firstExprFailure(expr, &reads, &meanings, clean_tile));
 
-            // Now poison `bad_lane` (kept and valid): eval errors and firstExprFailure names exact `bad_lane`.
             xs[bad_lane] = sp.poison;
             const bad_tile: c.Tile = .{ .len = n, .keep = keep, .columns = &.{.{ .valid = valid, .data = .{ .int = xs } }} };
             try testing.expectError(sp.want_err, evaluateExpr(a, expr, sp.meaning, &reads, &meanings, bad_tile));
@@ -1527,7 +1446,6 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Dictionary [1, INT32_MAX]: row 0..3 all use code 0 -> unused MAX never faults.
     const dict_a = [_]i64{ 1, std.math.maxInt(i32) };
     const codes_ok = [_]u32{ 0, 0, 0, 0 };
     var lhs_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .int_type = .i32 } };
@@ -1541,9 +1459,8 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     try testing.expectEqual(@as(i64, 2), out.data.dictionary.values.int[0]);
     try testing.expectEqual(@as(?Failure, null), try firstExprFailure(add1, &reads, &meanings, ok_tile));
 
-    // Row order vs dictionary order: dict = [0, -1], expression `INT32_MIN // x`.
-    // Code 0 causes DivisionByZero, code 1 causes IntegerOverflowDiv.
-    // Row 0 uses code 1 (IntegerOverflowDiv) and row 1 uses code 0 (DivisionByZero): row 0 MUST win!
+    // Row order vs dictionary order: dict = [0, -1], `INT32_MIN // x`.
+    // Row 0 uses code 1 (IntegerOverflowDiv), row 1 uses code 0 (DivisionByZero): row 0 wins!
     const dict_div = [_]i64{ 0, -1 };
     const codes_order = [_]u32{ 1, 0, 1, 0 };
     var lit_min: ast.Expr = .{ .literal = .{ .i64 = std.math.minInt(i32) } };
@@ -1555,7 +1472,6 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     try testing.expectEqual(@as(usize, 0), f0.row);
     try testing.expectEqual(error.IntegerOverflowDiv, f0.err);
 
-    // Mask out row 0: now row 1 (code 0 -> DivisionByZero) is the first kept row and MUST win!
     const masked_tile: c.Tile = .{ .len = 4, .keep = &.{0b1110}, .columns = order_tile.columns };
     try testing.expectError(error.DivisionByZero, evaluateExpr(a, div_expr, c.Meaning.int32, &reads, &meanings, masked_tile));
     const f1 = (try firstExprFailure(div_expr, &reads, &meanings, masked_tile)).?;
@@ -1563,7 +1479,7 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     try testing.expectEqual(error.DivisionByZero, f1.err);
 }
 
-test "eval_arith: independent SQL boundaries (intdiv/mod minInt/-1, i128, f64 neg -0.0 and mod -nan)" {
+test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1611,5 +1527,19 @@ test "eval_arith: independent SQL boundaries (intdiv/mod minInt/-1, i128, f64 ne
     const fmod0: ast.Expr = .{ .binop = .{ .op = .mod, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } };
     const fmod_out = (try evaluateExpr(a, fmod0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile)).?;
     try testing.expect(std.math.isNan(fmod_out.data.double[1]));
-    try testing.expect(std.math.signbit(fmod_out.data.double[1])); // negative quiet NaN
+    try testing.expect(std.math.signbit(fmod_out.data.double[1]));
+
+    // Tile-native column-vs-column comparison `d1 < d2` (TPC-H DATE shape) across 66 rows + NULLs.
+    var d1: [66]i64 = undefined;
+    var d2: [66]i64 = undefined;
+    for (0..66) |i| {
+        d1[i] = @intCast(i);
+        d2[i] = @intCast(if (i % 3 == 0) i + 1 else i);
+    }
+    var ref_d1: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
+    var ref_d2: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
+    const date_cmp: filter_ast.Filter = .{ .expr = .{ .op = .Lt, .left = &ref_d1, .right = &ref_d2 } };
+    const dtile: c.Tile = .{ .len = 66, .columns = &.{ .{ .data = .{ .int = &d1 } }, .{ .data = .{ .int = &d2 } } } };
+    const date_out = (try eval_tile.evaluateFilter(a, date_cmp, &.{ 0, 1 }, &.{ .date, .date }, dtile)).?;
+    for (0..66) |i| try testing.expectEqual(i % 3 == 0, date_out.data.boolean[i]);
 }

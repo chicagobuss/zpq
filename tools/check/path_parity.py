@@ -290,6 +290,7 @@ def run(args):
                 assert cid not in cases, f"duplicate case id: {cid}"
                 cases[cid] = path
     env = {k: v for k, v in os.environ.items() if k not in names}
+    env["ZPQ_ENGINE"] = "today"  # every switch registered here chooses between two ways of that engine
     shutil.rmtree(args.out, ignore_errors=True)  # scratch: a rerun never reads an earlier run's outputs
     args.out.mkdir(parents=True)
     records = []

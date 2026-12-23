@@ -79,6 +79,7 @@ class Outcome:
 def run(binary, path, sql, jobs, force, budget=None, trace_path=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}
     env["ZPQ_IO_PROFILE"] = "mmap"
+    env["ZPQ_ENGINE"] = "today"
     env.update(force)
     cmd = [str(binary), "query", "--query", sql.replace("{path}", str(path)), "-j", str(jobs), "--summary=json",
            "--profile-summary=json"]

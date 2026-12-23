@@ -530,6 +530,7 @@ def build_matrix_fixtures(fdir: Path):
 def run_cli(binary: str, sql: str, out_path: str | None, rewrite: bool, trace: bool, fmt=None, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_STAGE_")}
     env["ZPQ_STAGE_REWRITE"] = "1" if rewrite else "0"
+    env["ZPQ_ENGINE"] = "today"
     if trace:
         env["ZPQ_STAGE_TRACE"] = "1"
     cmd = [binary, "query", "--query", sql]

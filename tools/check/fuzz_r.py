@@ -177,6 +177,7 @@ def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: Optional
     env = dict(os.environ)
     env.pop("ZPQ_STAGE_REWRITE", None)
     env.pop("ZPQ_STAGE_TRACE", None)
+    env["ZPQ_ENGINE"] = "today"
     if rewrite_on is not None:
         env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
     if rewrite_on:

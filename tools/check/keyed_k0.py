@@ -367,6 +367,7 @@ def check_exhaustive_nan(binary, directory, references=None):
     def run_map(bin_path, fixture_path, jobs, tag, require_paths):
         out = directory / f"exh-{tag}-{jobs}.parquet"
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}
+        env["ZPQ_ENGINE"] = "today"
         cmd = [str(bin_path), "query", "--query", exh_sql.replace("{path}", str(fixture_path)),
                "-j", str(jobs), "--max-memory", "4G", "--summary=json", "--format", "parquet", "-o", str(out)]
         proc = subprocess.run(cmd, capture_output=True, check=True, env=env)
@@ -419,6 +420,7 @@ def main():
     if args.pin_binary:
         require_distinct_binaries(args.binary, args.pin_binary)
     args.workdir.mkdir(parents=True, exist_ok=True)
+    os.environ["ZPQ_ENGINE"] = "today"  # the block orders compared here are that engine's
     # These numbered files are owned by this fixture; stale copies change the work list and its block bounds.
     for pattern in (r"wide-\d+\.parquet", r"special-(?:coded|plain)-\d+\.parquet",
                     r"fault-\d+\.parquet", r"exh-(?:coded|plain)\.parquet"):

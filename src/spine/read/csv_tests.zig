@@ -25,7 +25,7 @@ test "spine read: a CSV column that is only asked which rows have a value may ho
     const fields: C.Schema = &.{ .{ .name = "k", .meaning = int }, .{ .name = "h", .meaning = int, .nullable = true } };
     const batches = try csv.Batch.split(a, "k,h\n1,10\n2,\n3,ten\n", fields);
     var plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
-    try t.expectError(error.BadInt, batches[0].offer(a, plan, &.{}));
+    try t.expectError(error.CsvTypeChanged, batches[0].offer(a, plan, &.{}));
     plan.columns = &.{ .{ .column = .of(1), .wants = .presence }, .of(0) };
     const tile = (try batches[0].offer(a, plan, &.{})).tile;
     try t.expectEqual(0b101, tile.columns[0].valid[0]);
@@ -103,4 +103,60 @@ test "spine read: a CSV record that is not whole is refused under the name that 
     const batches = try csv.Batch.split(a, "k,t\n1,\"a\"b\n", fields);
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(1)} };
     try t.expectError(error.CsvMalformed, batches[0].offer(a, plan, &.{}));
+}
+
+test "spine read: CSV numbers, days and times are whole numbers in their column's unit, and an empty line is no record" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields: C.Schema = &.{
+        .{ .name = "n", .meaning = .{ .decimal = .{ .precision = 4, .scale = 2 } }, .nullable = true },
+        .{ .name = "wide", .meaning = .{ .decimal = .{ .precision = 21, .scale = 1 } }, .nullable = true },
+        .{ .name = "day", .meaning = .date, .nullable = true },
+        .{ .name = "at", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+        .{ .name = "exact", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .nullable = true },
+    };
+    const batches = try csv.Batch.split(a, "n,wide,day,at,exact\n\n" ++
+        "1.5,12345678901234567890.5,1970-01-02,1970-01-02,1970-01-01T01:00:00.000000001+01:00\n\n\r\n,,,,\n-22.25,-3,1969-12-31,1970-01-01 00:00:01.5,\n\n", fields);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2), .of(3), .of(4) } };
+    try t.expectEqual(1, batches.len);
+    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    try t.expectEqual(3, tile.len);
+    for (tile.columns[0..4]) |column| try t.expectEqual(0b101, column.valid[0]);
+    try t.expectEqual(0b001, tile.columns[4].valid[0]);
+    try t.expectEqualSlices(i64, &.{ 150, 0, -2225 }, tile.columns[0].data.int);
+    try t.expectEqualSlices(i128, &.{ 123456789012345678905, 0, -30 }, tile.columns[1].data.wide);
+    try t.expectEqualSlices(i64, &.{ 1, 0, -1 }, tile.columns[2].data.int);
+    try t.expectEqualSlices(i64, &.{ 86_400_000_000, 0, 1_500_000 }, tile.columns[3].data.int);
+    try t.expectEqualSlices(i64, &.{ 1, 0, 0 }, tile.columns[4].data.int);
+}
+
+test "spine read: what is wrong first in a CSV file is found with its line, and a value only in the column asked for" {
+    const fields: C.Schema = &.{
+        .{ .name = "k", .meaning = .int64, .nullable = true },
+        .{ .name = "n", .meaning = .{ .decimal = .{ .precision = 3, .scale = 1 } }, .nullable = true },
+    };
+    const Kind = @import("../../engine/csv_write.zig").Failure.Kind;
+    for ([_]struct { []const u8, ?usize, ?Kind, u64, u64, usize }{
+        .{ "k,n\n1,2\n", 1, null, 0, 0, 0 },
+        .{ "k,n\n1,2\n\n3\n", null, .field_count, 4, 9, 1 },
+        .{ "k,n\n1,2\n3,4,5\n", null, .field_count, 3, 8, 2 },
+        .{ "k,n\n\"1\n\",2\n3,a\"\n", null, .malformed, 4, 13, 1 },
+        .{ "k,n\n1,2.25\nx,100.5\n", 1, .type_changed, 2, 6, 1 },
+        .{ "k,n\n1,99.5\nx,100.5\n", 1, .type_changed, 3, 13, 1 },
+        .{ "k,n\n1,99.5\nx,100.5\n", 0, .type_changed, 3, 11, 0 },
+        .{ "k,n\n1,99.5\nx,100.5\n", null, null, 0, 0, 0 },
+    }) |case| {
+        const text, const column, const kind, const line, const byte, const at = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        const found = csv.firstFailure(t.allocator, text, fields, .{}, if (column) |i| .of(i) else null) orelse {
+            try t.expect(kind == null);
+            continue;
+        };
+        try t.expectEqual(kind, found.kind);
+        try t.expectEqual(line, found.line);
+        try t.expectEqual(byte, found.offset);
+        try t.expectEqual(at, found.column.?);
+        if (found.kind == .type_changed) try t.expectEqualStrings(if (line == 2) "2.25" else if (at == 0) "x" else "100.5", found.valueText());
+    }
 }

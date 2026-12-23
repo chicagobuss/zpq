@@ -43,6 +43,11 @@ pub const describeMemory = @import("read/describe.zig").describeMemory;
 pub const learn = @import("read/learn.zig").learn;
 pub const sourceElements = @import("read/snapshot.zig").sourceElements;
 
+/// Which record of a CSV file is wrong, for `Diag`. Nothing for other files.
+pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anyerror, diag: *Diag) void {
+    if (comptime has_host) local.explainCsv(a, source, at, err, diag);
+}
+
 pub fn isCsv(src: C.Source) bool {
     return (@import("read/snapshot.zig").file(src, 0) orelse return false).csv != null;
 }

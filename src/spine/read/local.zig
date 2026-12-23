@@ -5,7 +5,9 @@ const fs = host.Fs;
 const metadata = @import("../../core/parquet/metadata.zig");
 const footers = @import("footer.zig");
 const P = @import("parquet.zig");
-const Batch = @import("csv.zig").Batch;
+const csv = @import("csv.zig");
+const Batch = csv.Batch;
+const Diag = @import("../../core/diag.zig").Diag;
 const Segment = @import("cuts.zig").Segment;
 const tiles = @import("tiles.zig");
 const snapshot = @import("snapshot.zig");
@@ -39,6 +41,18 @@ pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
     errdefer m.unmap();
     if (seen) |v| if (!std.mem.eql(u8, v, &version(m.stamp))) return error.SourceChanged;
     return m;
+}
+
+/// Say what is wrong in a CSV file that couldn't be read to its end: it is read again up to there.
+pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anyerror, diag: *Diag) void {
+    const cfg = (snapshot.file(source, at.file) orelse return).csv orelse return;
+    const file = map(if (source.paths.len == 0) source.name else source.paths[at.file], snapshot.version(source, at.file)) catch return;
+    defer file.unmap();
+    const failure = csv.firstFailure(a, file.bytes, source.schema, cfg, at.column) orelse return;
+    const names = a.alloc([]const u8, source.schema.len) catch return;
+    defer a.free(names);
+    for (names, source.schema) |*name, field| name.* = field.name;
+    @import("../../engine/csv_write.zig").explain(diag, err, &failure, names, cfg.strict);
 }
 
 const Backing = union(enum) {
@@ -134,7 +148,10 @@ const Local = struct {
     fn note(r: *Local, id: usize, err: anyerror) anyerror {
         const p = r.workers[id].piece;
         const file = (@intFromPtr(p.file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
-        r.lent.fail(id, if (p.csv != null) .{ .file = file } else P.placeOf(err, file, p.at));
+        r.lent.fail(id, if (p.csv) |batch| .{
+            .file = file,
+            .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType) batch.unfitColumn(r.arena.child_allocator, r.plan) else null,
+        } else P.placeOf(err, file, p.at));
         return err;
     }
     fn enter(r: *Local, w: *Worker, n: usize) !bool {
@@ -259,7 +276,7 @@ pub fn open(
         const bytes = f.backing.slice();
         const is_csv = if (snap) |s| s.csv != null else blk: {
             const fmt = if (ctx) |p| @as(*const host.Transport, @ptrCast(@alignCast(p))).input_format else .auto;
-            break :blk @import("describe.zig").isCsv(path, fmt);
+            break :blk @import("describe.zig").isCsv(path, bytes, fmt);
         };
         if (is_csv) {
             const cfg: snapshot.CsvConfig = if (snap) |s| s.csv.? else .{};

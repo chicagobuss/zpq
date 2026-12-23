@@ -15,6 +15,10 @@ pub const CsvConfig = struct {
     dialect: csv_scan.Dialect = .{},
     header: bool = true,
     nulls: []const []const u8 = &.{},
+    /// The columns whose type was given and not inferred, by place in the file. None if empty.
+    pinned: []const bool = &.{},
+    /// Only a sample gave the types of the others.
+    strict: bool = false,
 };
 
 /// One per path, in order.

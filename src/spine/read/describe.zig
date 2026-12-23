@@ -8,18 +8,20 @@ const decimal = @import("../../core/parquet/decimal.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const csv = @import("../../engine/csv_write.zig");
+const csv_reader = @import("csv.zig");
 const store = @import("object.zig");
 const Snapshot = @import("snapshot.zig");
 const learn = @import("learn.zig");
 const footer = @import("footer.zig");
 const A = std.mem.Allocator;
 
-pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
-    return switch (input_format) {
-        .csv => true,
-        .parquet => false,
-        .auto => std.ascii.endsWithIgnoreCase(path, ".csv"),
-    };
+/// If nobody said what the files are, Parquet is what begins and ends like it, and otherwise the name tells.
+pub fn isCsv(path: []const u8, bytes: []const u8, input_format: Snapshot.InputFormat) bool {
+    if (input_format != .auto) return input_format == .csv;
+    const named = for ([_][]const u8{ ".csv", ".tsv", ".txt" }) |ending| {
+        if (std.ascii.endsWithIgnoreCase(path, ending)) break true;
+    } else false;
+    return named and !(bytes.len >= 8 and std.mem.startsWith(u8, bytes, "PAR1") and std.mem.endsWith(u8, bytes, "PAR1"));
 }
 
 pub const MemoryFile = struct {
@@ -47,9 +49,9 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     const metas = try arena.alloc(schema.FileMetaData, 1);
     const columns = try arena.alloc(Columns, 1);
     files[0] = .{ .len = found.bytes.len, .whole = found.bytes };
-    const footers = !isCsv(name, .auto);
+    const footers = !isCsv(name, found.bytes, .auto);
     if (!footers) {
-        columns[0] = try describeCsvBytes(arena, found.bytes, .{}, &files[0]);
+        columns[0] = try describeCsvBytes(arena, found.bytes, .{}, &files[0], null);
     } else {
         const bytes = try metadata.footerOf(found.bytes);
         metas[0] = try footer.schemaOf(arena, bytes, null);
@@ -61,8 +63,8 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, null);
 }
 
-fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File) !Columns {
-    const described = try csvFields(arena, bytes, csv_opts);
+fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File, diag: ?*Diag) !Columns {
+    const described = try csvFields(arena, bytes, csv_opts, diag);
     kept.csv = described.cfg;
     const types = try arena.alloc(?[]const u8, described.fields.len);
     @memset(types, null);
@@ -82,6 +84,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     for (inputs[1..]) |inp| {
         if (store.isRemote(inp) != first_remote) return error.UnsupportedQuery;
     }
+    if (first_remote and input_format == .csv) return error.CsvRemoteInput;
     const cloud = if (first_remote) try store.Transport.of(transport) else null;
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
@@ -132,13 +135,14 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
             if (obj.whole) |all| keep -= all.len else try t.keepFooter(addr, obj.version, bytes);
             continue;
         }
-        const file = @import("local.zig").map(path, null) catch |err| return unopened(diag, path, err);
+        const file = @import("local.zig").map(path, null) catch |err|
+            return if (err == error.EmptyFile and input_format == .csv) error.CsvEmpty else unopened(diag, path, err);
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
         kept.* = .{ .len = file.bytes.len };
-        if (isCsv(path, input_format)) {
+        if (isCsv(path, file.bytes, input_format)) {
             footers = false;
-            own.* = try describeCsvBytes(arena, file.bytes, csv_opts, kept);
+            own.* = try describeCsvBytes(arena, file.bytes, csv_opts, kept, diag);
         } else {
             const bytes = metadata.footerOf(file.bytes) catch |err| return footer.invalid(diag, path, err);
             meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
@@ -365,35 +369,69 @@ fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
 
 const CsvDescribed = struct { fields: []C.Field, cfg: Snapshot.CsvConfig };
 
-fn csvFields(a: A, bytes: []const u8, csv_opts: csv.Options) !CsvDescribed {
-    var failure: csv.Failure = undefined;
-    var opts = csv_opts;
-    if (!opts.strict) opts.sample_bytes = bytes.len;
-    const p = try csv.plan(a, bytes, opts, &failure);
+fn csvFields(a: A, bytes: []const u8, csv_opts: csv.Options, diag: ?*Diag) !CsvDescribed {
+    var failure: csv.Failure = .{};
+    // A query has one schema, so nothing can widen a column's type while it runs: all values are looked at first.
+    var all = csv_opts;
+    all.sample_bytes = bytes.len;
+    const p = csv.plan(a, bytes, all, &failure) catch |err| {
+        if (diag) |d| csv.explain(d, err, &failure, &.{}, all.strict);
+        return err;
+    };
+    // Whoever is strict has the types of a sample. A DECIMAL still gets as many digits as all of its values need.
+    const sampled = if (csv_opts.strict and csv_opts.sample_bytes < bytes.len) (try csv.plan(a, bytes, csv_opts, &failure)).types else p.types;
     const fields = try a.alloc(C.Field, p.names.len);
-    for (fields, p.names, p.types) |*f, name, t| {
-        f.* = .{ .name = name, .nullable = true, .meaning = switch (t.kind) {
-            .boolean => .boolean,
-            .int64 => C.Meaning.int64,
-            .float64 => C.Meaning.float64,
-            .null_only, .string => .text,
-            else => return error.UnsupportedColumn,
-        } };
+    for (fields, p.names, p.types, sampled) |*f, name, whole, sample| {
+        const same = whole.kind == sample.kind and whole.scale == sample.scale and whole.decimalInt64() == sample.decimalInt64();
+        f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(if (same and whole.kind == .decimal) whole else sample) };
     }
     const nulls = try a.alloc([]const u8, p.nulls.len);
     for (nulls, p.nulls) |*dst, tok| dst.* = try a.dupe(u8, tok);
     return .{
         .fields = fields,
-        .cfg = .{ .dialect = p.dialect, .header = p.header, .nulls = nulls },
+        .cfg = .{ .dialect = p.dialect, .header = p.header, .nulls = nulls, .pinned = p.pinned, .strict = csv_opts.strict },
     };
 }
 
 test "spine read: CSV inference uses all nonempty values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const f = (try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n", .{})).fields;
+    const f = (try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n", .{}, null)).fields;
     try std.testing.expectEqualStrings("k2", f[1].name);
     try std.testing.expect(f[0].lane() == .int and f[1].lane() == .bytes and f[2].lane() == .int and f[2].nullable);
+}
+
+test "spine read: every type that a CSV file can have means something, and a sample's holds if nobody may widen it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const t = std.testing;
+    const a = arena.allocator();
+    const head = "n,wide,day,at,exact,instant,no\n";
+    const one = "1.5,12345678901234567890.5,2024-01-02,2024-01-02 03:04:05,2024-01-02 03:04:05.123456789,2024-01-02T03:04:05Z,\n";
+    const f = (try csvFields(a, head ++ one ++ "-22.25,1,,2024-01-03,,,\n", .{}, null)).fields;
+    for (f, [_]C.Meaning{
+        .{ .decimal = .{ .precision = 4, .scale = 2 } },
+        .{ .decimal = .{ .precision = 21, .scale = 1 } },
+        .date,
+        .{ .timestamp = .{ .unit = .micros, .utc = false } },
+        .{ .timestamp = .{ .unit = .nanos, .utc = false } },
+        .{ .timestamp = .{ .unit = .micros, .utc = true } },
+        .text,
+    }) |field, meaning| try t.expectEqual(meaning, field.meaning);
+
+    const sample: csv.Options = .{ .strict = true, .sample_bytes = 6 };
+    const more = try csvFields(a, "n\n1.5\n100.5\n", sample, null);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 4, .scale = 1 } }, more.fields[0].meaning);
+    for ([_][]const u8{ "n\n1.5\n2.25\n", "n\n1.5\nx\n", "n\n1.5\n1e5\n" }) |bytes|
+        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 2, .scale = 1 } }, (try csvFields(a, bytes, sample, null)).fields[0].meaning);
+    const pinned: csv.Options = .{ .types = &.{.{ .column = "n", .type = .{ .kind = .decimal, .int_digits = 8, .scale = 2 } }} };
+    const given = try csvFields(a, "k,n\n1,1.5\n", pinned, null);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, given.fields[1].meaning);
+    try t.expectEqualSlices(bool, &.{ false, true }, given.cfg.pinned);
+
+    var diag: Diag = .{};
+    try t.expectError(error.CsvMalformed, csvFields(a, "a\"b,c\n", .{}, &diag));
+    try t.expectEqual(1, diag.detail.csv.line);
 }
 
 test "spine read: a column of an unknown type keeps its place and says what it is" {

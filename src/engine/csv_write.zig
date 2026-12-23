@@ -1786,8 +1786,12 @@ pub fn writeQuery(ctx: Context, args: QueryArgs, path: []const u8, out_path: []c
 
 /// A refusal's place and reason, for the frontend's message.
 pub fn describe(d: *Diag, args: QueryArgs, path: []const u8, err: anyerror, report: *const Report) void {
-    const f = &report.failure;
     d.input = @import("../core/remote_url.zig").stripQuery(path);
+    explain(d, err, &report.failure, report.fields, args.csv.strict);
+}
+
+/// The place and the reason alone, of `fields`, all of the file's.
+pub fn explain(d: *Diag, err: anyerror, f: *const Failure, fields: []const []const u8, strict: bool) void {
     const reason: []const u8 = switch (err) {
         error.CsvMalformed => f.malformed.describe(),
         error.CsvFieldCount => "field count",
@@ -1806,12 +1810,12 @@ pub fn describe(d: *Diag, args: QueryArgs, path: []const u8, err: anyerror, repo
         .expected = f.expected_fields,
         .got = f.got_fields,
         .has_column = f.column != null,
-        .strict = args.csv.strict,
+        .strict = strict,
     } };
     if (f.column) |c| {
         var nb: [32]u8 = undefined;
         // Refused while sampling, before the header named the columns: by position, as `column0` names one.
-        d.column.set(if (c < report.fields.len) report.fields[c] else std.fmt.bufPrint(&nb, "column{d}", .{c}) catch "");
+        d.column.set(if (c < fields.len) fields[c] else std.fmt.bufPrint(&nb, "column{d}", .{c}) catch "");
     }
     d.detail.csv.value.set(f.valueText());
     var buf: [64]u8 = undefined;

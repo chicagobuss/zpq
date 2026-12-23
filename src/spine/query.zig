@@ -290,17 +290,18 @@ pub const Query = struct {
                 .requested = at.requested,
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
-            } }) else if (state.failed) |failed| q.locate(err, failed.source, failed.at);
+            } }) else if (state.failed) |failed| q.locate(allocator, err, failed.source, failed.at);
             return err;
         };
         return state.attempt;
     }
 
     /// Tell the frontend which file couldn't be read, and where in it a page is damaged.
-    fn locate(q: *const Query, err: anyerror, id: c.SourceId, at: c.Place) void {
+    fn locate(q: *const Query, allocator: std.mem.Allocator, err: anyerror, id: c.SourceId, at: c.Place) void {
         const diag = q.programs.diag orelse return;
         const source = &q.bound.sources[id.index()];
         diag.keepInput(if (source.paths.len == 0) source.name else source.paths[at.file], err);
+        read.explainCsv(allocator, source.*, at, err, diag);
         const row_group = at.row_group orelse return;
         const column = at.column orelse return;
         diag.detail = .{ .decode = .{

@@ -146,6 +146,33 @@ test "spine errors: a file that can't be opened or isn't one is named, and so is
     }
 }
 
+test "spine errors: a CSV file is named with the line where it goes wrong" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.writeAll("k,n\n");
+    for (0..5000) |i| try text.writer.print("{d},{d}.5\n", .{ i, i });
+    for ([_]struct { []const u8, anyerror, []const u8 }{
+        .{ "1\n", error.CsvFieldCount, "n" },
+        .{ "1,2.5,3\n", error.CsvFieldCount, "column2" },
+        .{ "1,\"2.5\"3\n", error.CsvMalformed, "n" },
+    }) |case| for ([_]usize{ 1, 8 }) |workers| for ([_][]const u8{ "sum(n)", "count(*)" }) |sum| {
+        if (std.mem.eql(u8, sum, "count(*)") and case[1] == error.CsvMalformed) continue;
+        errdefer std.debug.print("{s}, {s}, {d} workers\n", .{ case[0], sum, workers });
+        try tmp.dir.writeFile(io, .{ .sub_path = "f.csv", .data = try std.mem.concat(a, u8, &.{ text.written(), case[0], "1,2.5\n" }) });
+        var diag: Diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS s FROM '{s}/f.csv'", .{ sum, dir });
+        try t.expectError(case[1], answer(a, sql, .{ .workers = workers, .all_workers = true }, &diag));
+        try t.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "f.csv" }), diag.input.?);
+        try t.expectEqual(5002, diag.detail.csv.line);
+        try t.expectEqualStrings(case[2], diag.column.get());
+    };
+}
+
 test "spine errors: a long name is cut off, and one with a signature loses it" {
     var diag: Diag = .{};
     const long: [5000]u8 = @splat('n');

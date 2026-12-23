@@ -425,6 +425,56 @@ test "spine read: a strip that ran out of memory at any point is asked for again
     try t.expect(failed > 20);
 }
 
+test "spine read: short of memory, a row group comes in strips, and none of it is fetched over and over" {
+    const ledger = @import("../../core/ledger.zig");
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try read.describe(&f.transport, a, url);
+    const p: C.ReadPlan = .{ .source = 0, .columns = &.{ 0, 1, 2 }, .window = .{ .bytes = 64 << 20 } };
+    const want: Dump = try .all(a, &f.transport, src, p, false);
+    var whole: usize = 0;
+    var strips: usize = 0;
+    var refused: usize = 0;
+    // From plenty down to nothing. The window always has room for the whole row group.
+    var limit: usize = 1 << 20;
+    while (limit > 0) : (limit -= 8 << 10) {
+        var budget: ledger.SharedBudget = .{ .limit = limit };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        const before = f.server.get_bytes;
+        defer std.debug.assert(budget.used.load(.monotonic) == 0);
+        const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
+        const r = read.open(&f.transport, lease, src, p, 1, .{}) catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            refused += 1;
+            continue;
+        };
+        defer r.deinit();
+        defer r.close();
+        r.pause(true);
+        r.pause(false);
+        var got: Dump = .{};
+        var row: usize = 0;
+        try t.expect(try r.segment(0, 0, 0));
+        const full = while (r.nextTile(0, .{})) |offer| {
+            const x = (offer orelse break true).tile;
+            try got.add(a, x, row);
+            row += x.len;
+        } else |err| blk: {
+            try t.expectEqual(error.OutOfMemory, err);
+            break :blk false;
+        };
+        try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+        try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
+        if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
+        if (full) try t.expectEqual(2048, row);
+    }
+    try t.expect(whole > 0 and strips > 0 and refused > 0);
+}
+
 test "spine read: a column only the filter needs is not fetched where the whole row group passes" {
     var f: Fixture = undefined;
     try f.start();

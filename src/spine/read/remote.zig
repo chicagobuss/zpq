@@ -132,6 +132,17 @@ const State = struct {
         p.failed_at = std.math.maxInt(usize);
         p.state = .pending;
     }
+    /// A row group that fits the window can be too large with its decoded values beside it. Then it is read in strips.
+    fn divide(r: *State, p: *Piece) !bool {
+        if (p.bytes.len == 0) return false;
+        const s = try Strip.init(r.arena.child_allocator, p.object, p.group, r.plan);
+        s.goal = p.bytes.len / 2;
+        r.arena.child_allocator.free(p.bytes);
+        r.bytes = r.bytes - p.bytes.len + r.plan.window.bytes;
+        p.bytes = &.{};
+        p.strip = s;
+        return true;
+    }
     /// Make room for the only worker left, at the price of asking again later. False if nothing was held for later.
     fn surrender(r: *State, n: usize) bool {
         var any = false;
@@ -295,7 +306,9 @@ const State = struct {
                     if (err != error.OutOfMemory or !r.serial) return err;
                     _ = w.scratch.reset(.free_all);
                     if (r.surrender(n)) continue;
-                    if (p.strip) |s| if (s.shrink()) continue;
+                    if (p.strip) |s| {
+                        if (s.shrink()) continue;
+                    } else if (try r.divide(p)) continue;
                     return err;
                 }
             }

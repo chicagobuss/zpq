@@ -3320,6 +3320,15 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END FROM t", .{}));
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT t.a + 1 FROM t", .{}));
 
+    // BOOLEAN supports sum/avg/avg_state in aggregates (matching today's engine), while window sum/avg keep refusing.
+    var p_bool: Programs = .{ .arena = a, .parse = parse };
+    const b_bool = try bind.bind(a, &p_bool, .{ .describe = describe }, "SELECT sum(f) AS s, avg(f) AS m FROM t", .{});
+    const out_bool = b_bool.relations[b_bool.relations.len - 1].schema;
+    try t.expectEqual(c.Meaning.int128, out_bool[0].meaning);
+    try t.expectEqual(c.Meaning.float64, out_bool[1].meaning);
+    try t.expectError(error.WindowArgumentType, bind.bind(a, &p_bool, .{ .describe = describe }, "SELECT sum(f) OVER () AS s FROM t", .{}));
+    try t.expectError(error.WindowArgumentType, bind.bind(a, &p_bool, .{ .describe = describe }, "SELECT avg(f) OVER () AS m FROM t", .{}));
+
     // 4. IN / NOT IN (SELECT ...) coerces keys through shared alignKeys / commonMeaning.
     const Sub = struct {
         const s_narrow: c.Schema = &.{.{ .name = "a", .meaning = .{ .int = .{ .bits = 32, .signed = true } } }};
@@ -5057,8 +5066,13 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
     }
     diag = .{};
     try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(s) AS m FROM tbl", .{}));
-    diag = .{};
-    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(b) AS m FROM tbl", .{}));
+    // BOOLEAN avg_state is supported and matches today's engine (integer sum/count, non-decimal shape).
+    {
+        const b_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(b) AS m FROM tbl", .{});
+        try t.expect(b_bound.shape != null);
+        try t.expect(b_bound.shape.?[0].is == .avg_state);
+        try t.expectEqual(@as(?i8, null), b_bound.shape.?[0].is.avg_state.decimal_scale);
+    }
     diag = .{};
     try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT DISTINCT avg_state(x) AS m FROM tbl", .{}));
 }

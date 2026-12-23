@@ -1847,6 +1847,11 @@ fn coercePlain(
                 return .{ .int = out };
             }
             if (to.lane() == .int and src == .int) return src;
+            if (to.lane() == .int and src == .boolean) {
+                const out = try a.alloc(i64, src.boolean.len);
+                for (out, src.boolean, 0..) |*dst, v, i| dst.* = if (c.isSet(keep, i) and c.isSet(valid, i) and v) 1 else 0;
+                return .{ .int = out };
+            }
             if (to.lane() == .wide and src == .int) {
                 const out = try a.alloc(i128, src.int.len);
                 for (out, src.int, 0..) |*dst, v, i| dst.* = if (c.isSet(keep, i) and c.isSet(valid, i)) v else 0;

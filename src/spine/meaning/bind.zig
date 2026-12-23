@@ -2651,8 +2651,9 @@ const Binder = struct {
         const diag = b.programs.diag;
         const rules = b.programs.rules;
         const arg_meaning: c.Meaning = if (arg) |id| b.programs.of(id).field.meaning else c.Meaning.int64;
-        // A sum of nothing but NULLs still has a type.
+        // A sum of nothing but NULLs still has a type; BOOLEAN sums/averages as 1/0.
         if (arg_meaning == .null_only and (of.kind == .sum or of.kind == .avg or of.kind == .quantile_cont)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
+        if (arg_meaning == .boolean and (of.kind == .sum or of.kind == .avg)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
         if (arg_meaning == .null_only and of.kind == .string_agg) arg = try b.programs.coerce(arg.?, .text);
         const meaning: c.Meaning = switch (of.kind) {
             .count => meaning: {
@@ -2919,7 +2920,12 @@ const Binder = struct {
         const what: @FieldType(c.WindowCall, "what"), const field: c.Field = switch (of.function) {
             .total => |kind| total: {
                 const arg: ?*Node = if (args.len == 0 or args[0].kind == lp.LP_EXPR_STAR) null else args[0];
-                if (arg) |expr| _ = try b.value(relation, expr);
+                if (arg) |expr| {
+                    const arg_id = try b.value(relation, expr);
+                    if ((kind == .sum or kind == .avg) and b.programs.of(arg_id).field.meaning == .boolean) {
+                        return error.WindowArgumentType;
+                    }
+                }
                 const called = if (arg) |expr|
                     try std.fmt.allocPrint(b.arena, "{t}({s}) over", .{ kind, try tree.readable(b.arena, b.programs.parse, expr, b.schemaOf(relation), try b.scalarFields()) })
                 else
@@ -4225,7 +4231,7 @@ fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
 
 fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
     return switch (arg) {
-        .int => c.Meaning.int128,
+        .int, .boolean => c.Meaning.int128,
         .float => c.Meaning.float64,
         .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
         .date, .time, .timestamp, .int96 => if (temporalAggRaw(.sum, rules))
@@ -4244,7 +4250,7 @@ fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
 
 fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
     return switch (arg) {
-        .int => c.Meaning.float64,
+        .int, .boolean => c.Meaning.float64,
         .float => c.Meaning.float64,
         .decimal => |d| blk: {
             const grow: u8 = @min(4, 38 - d.precision);

@@ -4141,3 +4141,186 @@ test "spine cli: circular CTE refuses with CteCircular" {
     }, &transport, &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.detail.refused.get(), "reads itself") != null);
 }
+
+test "spine cli: sum, avg, and avg_state over BOOLEAN match today in SQL and flags" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+            rg_rows: usize,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            ps.options.cuts.rows = rg_rows;
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const schema: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+    };
+    const gs = [_]i64{ 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3 };
+    const bs = [_]bool{ true, false, true, false, false, true, true, true, false, false, false, false };
+    // Rows 2, 5, 10, 11 are NULL (g=3 is all-NULL).
+    const valid = [_]u64{0b0011_1101_1011};
+    try writeRg(a, io, tmp.dir, "bools.parquet", schema, &.{.{
+        .len = gs.len,
+        .columns = &.{
+            .{ .data = .{ .int = @constCast(&gs) } },
+            .{ .valid = &valid, .data = .{ .boolean = @constCast(&bs) } },
+        },
+    }}, 4);
+    const p = try std.fmt.allocPrint(a, "{s}/bools.parquet", .{dir_path});
+    defer a.free(p);
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            if (opts.sql) |sql| {
+                try q.initSource(alloc, .{ .sql = sql }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            } else {
+                try q.initSource(alloc, .{ .flags = opts.flags.? }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            }
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodaySql(alloc: std.mem.Allocator, io_: std.Io, paths: []const []const u8, sql: []const u8) ![]u8 {
+            var arena_ = std.heap.ArenaAllocator.init(alloc);
+            defer arena_.deinit();
+            const aa_ = arena_.allocator();
+            const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa_, sql);
+            defer pq.deinit(aa_);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = paths,
+                .plan_source = try zpq.engine.meaning_plan.sqlSource(aa_, pq.syntax.?, pq.result_order),
+                .select_cols = pq.select_cols,
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodayFlags(alloc: std.mem.Allocator, io_: std.Io, fq: spine.FlagQuery) ![]u8 {
+            var arena_ = std.heap.ArenaAllocator.init(alloc);
+            defer arena_.deinit();
+            const aa_ = arena_.allocator();
+            const parsed = try aa_.create(zpq.core.meaning.ParsedQuery);
+            parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(aa_, .{
+                .aggregate = fq.aggregate,
+                .group_by = fq.group_by,
+                .filter = fq.filter,
+                .column_order = fq.column_order,
+                .rules = zpq.core.meaning.Rules.flags,
+            });
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = fq.inputs,
+                .plan_source = zpq.engine.meaning_plan.source(parsed),
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const sql_cases = [_][]u8{
+        try std.fmt.allocPrint(a, "SELECT sum(b) AS s, avg(b) AS m, avg_state(b) AS st, min(b) AS mn, max(b) AS mx, count(b) AS c FROM '{s}'", .{p}),
+        try std.fmt.allocPrint(a, "SELECT g, sum(b) AS s, avg(b) AS m, avg_state(b) AS st FROM '{s}' GROUP BY g ORDER BY g", .{p}),
+        try std.fmt.allocPrint(a, "SELECT sum(b) FILTER (WHERE g = 0) AS s0, avg(b) FILTER (WHERE g = 2) AS m2, sum(b) FILTER (WHERE g = 3) AS s3, avg(b) FILTER (WHERE g = 3) AS m3 FROM '{s}'", .{p}),
+        try std.fmt.allocPrint(a, "SELECT sum(b) AS s, avg(b) AS m FROM '{s}' WHERE g < 0", .{p}),
+        try std.fmt.allocPrint(a, "SELECT sum(b) AS s, avg(b) AS m FROM '{s}' WHERE g = 3", .{p}),
+    };
+    defer for (sql_cases) |sql| a.free(sql);
+
+    for (sql_cases) |sql| {
+        const want = try Helpers.runTodaySql(a, io, &.{p}, sql);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = workers, .memory = null, .explain = false, .summary = false });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // Flags (--aggregate) match today for scalar and grouped.
+    for ([_]spine.FlagQuery{
+        .{ .inputs = &.{p}, .aggregate = "sum(b) AS s, avg(b) AS m, min(b) AS mn, max(b) AS mx, count(b) AS c" },
+        .{ .inputs = &.{p}, .group_by = "g", .aggregate = "sum(b) AS s, avg(b) AS m" },
+    }) |fq| {
+        const want = try Helpers.runTodayFlags(a, io, fq);
+        defer a.free(want);
+        for ([_]usize{ 1, 3 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{ .flags = fq, .output = null, .workers = workers, .memory = null, .explain = false, .summary = false });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // Parquet output writes INT64 for sum(BOOLEAN) and DOUBLE for avg(BOOLEAN).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT sum(b) AS s, avg(b) AS m FROM '{s}'", .{p});
+        defer a.free(sql);
+        const pq_path = try std.fmt.allocPrint(a, "{s}/out_bool.parquet", .{dir_path});
+        defer a.free(pq_path);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{ .sql = sql, .output = pq_path, .format = .parquet, .fsync = false, .workers = 2, .memory = null, .explain = false, .summary = false }, &tr, &dg);
+        const bytes = try tmp.dir.readFileAlloc(io, "out_bool.parquet", a, .limited(1 << 20));
+        defer a.free(bytes);
+        var meta = try zpq.core.parquet.metadata.open(a, bytes);
+        defer meta.deinit(a);
+        try std.testing.expectEqual(@as(usize, 3), meta.schema.items.len);
+        try std.testing.expectEqualStrings("s", meta.schema.items[1].name);
+        try std.testing.expectEqual(zpq.core.schema.Type.INT64, meta.schema.items[1].type.?);
+        try std.testing.expectEqualStrings("m", meta.schema.items[2].name);
+        try std.testing.expectEqual(zpq.core.schema.Type.DOUBLE, meta.schema.items[2].type.?);
+    }
+
+    // Window sum/avg over BOOLEAN keep returning WindowArgumentType.
+    for ([_][]const u8{
+        "SELECT sum(b) OVER () AS s FROM '",
+        "SELECT avg(b) OVER () AS m FROM '",
+    }) |prefix| {
+        const sql = try std.fmt.allocPrint(a, "{s}{s}'", .{ prefix, p });
+        defer a.free(sql);
+        try std.testing.expectError(error.WindowArgumentType, Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false }));
+    }
+}

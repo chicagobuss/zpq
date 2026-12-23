@@ -455,6 +455,38 @@ test "spine read: a row group too large to hold comes in strips with every value
     for (strip_tiles) |n| try t.expect(n > whole_tiles / 2);
 }
 
+test "spine read: DECIMAL and INT96 columns come in strips too" {
+    const parquet = @import("parquet.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each of the nine columns has a page of 1024 rows and one of 476 in each row group.
+    const path = "ci/fixtures/parquet/decimal_int96_page_index.parquet";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, a, .limited(1 << 20));
+    const src = try read.describe(null, a, path);
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const columns = try a.alloc(C.ColumnId, src.schema.len);
+    for (columns, 0..) |*id, i| id.* = .of(i);
+    for ([_]bool{ false, true }) |codes| {
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .mode = if (codes) .codes else .decoded };
+        const want: Dump = try .all(a, null, src, p, false);
+        var got: Dump = .{};
+        for (meta.row_groups.items, 0..) |*rg, n| {
+            const group: parquet.RowGroup = try .init(a, meta, n, rg, bytes.len, p);
+            const s = try @import("strip.zig").Strip.init(t.allocator, .{ .mapped = bytes }, group, p, 1);
+            defer s.deinit();
+            _ = try s.offer(a, p, 0, &.{});
+            try t.expect(s.shrink(0)); // to a page of each
+            for ([_]usize{ 0, 1024 }, [_]usize{ 1024, 476 }) |from, len| {
+                const x = (try s.offer(a, p, from, &.{})).tile;
+                try t.expectEqual(len, x.len);
+                try got.add(a, x, from);
+            }
+        }
+        try t.expectEqualStrings(want.text.items, got.text.items);
+    }
+}
+
 test "spine read: a strip that ran out of memory at any point is asked for again from the same row" {
     var f: Fixture = undefined;
     try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");

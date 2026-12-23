@@ -162,7 +162,8 @@ pub const RowGroup = struct {
         return g.passed != null and forFilterOnly(plan, id);
     }
 
-    /// Rows `from` to `from + n` of one column.
+    /// Rows `from` to `from + n` of one column, counted from where the bytes begin. That can be inside the segment
+    /// (strip.zig), and then `rg` says how many rows they hold.
     pub fn column(
         g: RowGroup,
         a: A,
@@ -190,7 +191,7 @@ pub const RowGroup = struct {
             const n_leaves: usize = std.math.cast(usize, cm.num_values) orelse return error.BadMetadata;
             var col = try int96.decodeColumnAsI128Nanos(a, src.bytes[buf_off..][0..want.len], cm.codec, levels, n_leaves, chunk_opts.page_bytes_limit);
             if (g.meta.widened(cm.path_in_schema.items)) |w| col = try decode.liftLevels(a, col, w.lift);
-            if (col.max_rep != 0 or col.values.len != g.segment.rows) return error.UnsupportedColumn;
+            if (col.max_rep != 0 or col.values.len != g.rg.num_rows) return error.UnsupportedColumn;
             const sliced_col = try (filter_eval.Batch.Column{ .i128 = col }).sliceRows(from, n);
             const c128 = sliced_col.i128;
             const valid = try validity(a, c128.def_levels, c128.max_def, n);
@@ -224,7 +225,7 @@ pub const RowGroup = struct {
                 const exact_rows = switch (exact_col) {
                     inline else => |c| c.rowCount(),
                 };
-                if (exact_rows != g.segment.rows) return error.ColumnRowCountMismatch;
+                if (exact_rows != g.rg.num_rows) return error.ColumnRowCountMismatch;
                 const exact_sliced = try exact_col.sliceRows(from, n);
                 return switch (exact_sliced) {
                     inline .i32, .i64, .i128 => |col, tag| blk: {

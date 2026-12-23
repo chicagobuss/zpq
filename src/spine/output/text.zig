@@ -219,7 +219,11 @@ fn Rows(comptime Format: type) type {
                 if (w.lane == 0) return left;
                 _ = w.rest.reset(.retain_capacity);
                 const keep = try w.rest.allocator().alloc(u64, std.math.divCeil(usize, left.len, 64) catch unreachable);
-                if (left.keep.len == 0) @memset(keep, ~@as(u64, 0)) else @memcpy(keep, left.keep[0..keep.len]);
+                if (left.keep.len == 0) {
+                    @memset(keep, ~@as(u64, 0));
+                    const after: u6 = @intCast(left.len % 64);
+                    if (after > 0) keep[keep.len - 1] = (@as(u64, 1) << after) - 1;
+                } else @memcpy(keep, left.keep);
                 @memset(keep[0 .. w.lane / 64], 0);
                 keep[w.lane / 64] &= ~@as(u64, 0) << @intCast(w.lane % 64);
                 left.keep = keep;

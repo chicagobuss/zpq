@@ -4,7 +4,12 @@
 const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
+const parquet = @import("output/parquet.zig");
+const column = @import("../core/consumer/column.zig");
+const filter_eval = @import("../core/filter/eval.zig");
+const fast = @import("../core/writer/fastpath.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const schema = @import("../core/schema.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const Settings = @import("choose.zig").Settings;
 
@@ -90,6 +95,10 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         .{ "SELECT count(st) AS n FROM $", "NestedColumnSelected" },
         .{ "SELECT id FROM $ WHERE st = 1", "NestedColumnSelected" },
         .{ "SELECT st.deep FROM $", "NestedColumnSelected" },
+        .{ "SELECT req FROM $ UNION ALL SELECT req FROM $", "NestedColumnSelected" },
+        .{ "SELECT req FROM $ UNION ALL SELECT req.n, st.a FROM $", "NestedColumnSelected" },
+        .{ "SELECT req.n, st.a FROM $ UNION ALL SELECT req FROM $", "NestedColumnSelected" },
+        .{ "SELECT n FROM (SELECT id AS n, req FROM $ UNION ALL SELECT id, req.n, st.a FROM $) q", "NestedColumnSelected" },
         .{ "SELECT \"st.a\" FROM $", "UnknownColumn" },
         .{ "SELECT st.b FROM $", "UnknownColumn" },
         .{ "SELECT q.st.a FROM $ q", "UnknownColumn" },
@@ -99,7 +108,9 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         // The answer of a subquery has columns with names of their own.
         .{ "SELECT a FROM (SELECT st.a FROM $) q", "UnknownColumn" },
         .{ "SELECT \"st\".\"a\" FROM (SELECT st.a FROM $) q", "UnknownColumn" },
-        .{ "SELECT k FROM (SELECT * FROM $) q(k, l) WHERE l = 2", "{\"k\":2}\n" },
+        // A group is one column to who names them all, and its fields go by its new name.
+        .{ "SELECT k FROM (SELECT * FROM $) q(k, l) WHERE l = 2", "NestedColumnSelected" },
+        .{ "SELECT k, l.a FROM (SELECT * FROM $) q(k, l) WHERE l.a = 2", "{\"k\":2,\"l.a\":2}\n" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], nested) }, .{}, null));
@@ -215,32 +226,287 @@ test "spine nested: statistics of a field spare the row groups that have none of
     try t.expect(std.mem.indexOfScalar(u8, got, '{') == null);
 }
 
-test "spine nested: a field isn't written as a flat column" {
+/// What a query writes as a Parquet file, by the engine's own encoder and by copying.
+const Written = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    a: std.mem.Allocator,
+    copied: usize = 0,
+
+    fn write(ctx: *anyopaque, bytes: []const u8) !void {
+        const w: *Written = @ptrCast(@alignCast(ctx));
+        try w.bytes.appendSlice(w.a, bytes);
+    }
+
+    fn of(a: std.mem.Allocator, words: []const u8, settings: Settings) !Written {
+        var q: query.Query = undefined;
+        var copies = settings;
+        copies.copies = true;
+        try q.init(t.allocator, words, copies, null, null);
+        defer q.deinit();
+        var w: Written = .{ .a = a };
+        var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &w, .write = write });
+        defer sink.deinit();
+        _ = try q.run(t.allocator, sink.sink());
+        w.copied = sink.raw_rgs_copied;
+        return w;
+    }
+
+    /// Its columns and groups: `?` if they may be missing, `!` if not.
+    fn fields(w: Written) ![]const u8 {
+        var meta = try metadata.open(w.a, w.bytes.items);
+        defer meta.deinit(w.a);
+        var out: std.Io.Writer.Allocating = .init(w.a);
+        var at: usize = 0;
+        try element(meta.schema.items, &at, &out.writer);
+        return out.written();
+    }
+
+    /// For each row its `id`, and the definition level of the column whose own name is `leaf`.
+    fn levels(w: Written, leaf: []const u8) ![]const [2]i64 {
+        var meta = try metadata.open(w.a, w.bytes.items);
+        defer meta.deinit(w.a);
+        var out: std.ArrayList([2]i64) = .empty;
+        for (meta.row_groups.items) |rg| {
+            const ids = (try w.decode(&meta, rg, "id")).values;
+            const got = try w.decode(&meta, rg, leaf);
+            for (ids, 0..) |id, i| try out.append(w.a, .{ id, if (got.def_levels) |all| all[i] else got.max_def });
+        }
+        return out.items;
+    }
+
+    fn decode(w: Written, meta: *const schema.FileMetaData, rg: anytype, leaf: []const u8) !filter_eval.ColumnT(i64) {
+        for (rg.columns.items) |one| {
+            const cm = &one.meta_data.?;
+            const path = cm.path_in_schema.items;
+            if (!std.mem.eql(u8, path[path.len - 1], leaf)) continue;
+            const at = fast.chunkRange(cm, w.bytes.items.len).?;
+            const rows: usize = @intCast(rg.num_rows);
+            return column.decodeColumnT(i64, w.a, w.bytes.items[at.start..][0..at.len], cm.codec, meta.storedLevels(path), rows);
+        }
+        return error.UnknownColumn;
+    }
+
+    fn element(all: []const schema.SchemaElement, at: *usize, out: *std.Io.Writer) !void {
+        const one = all[at.*];
+        const root = at.* == 0;
+        at.* += 1;
+        if (!root) try out.print("{s}{s}", .{ one.name, if (one.repetition_type == .OPTIONAL) "?" else "!" });
+        const count: usize = @intCast(one.num_children orelse return);
+        if (!root) try out.writeAll("{");
+        for (0..count) |i| {
+            if (i > 0) try out.writeAll(" ");
+            try element(all, at, out);
+        }
+        if (!root) try out.writeAll("}");
+    }
+};
+
+const st_fields = "st?{a? s? deep?{x? r!} f?}";
+const all_fields = "id! " ++ st_fields ++ " req!{n! o?}";
+const everything = "SELECT id, st.a, st.s, st.deep.x, st.deep.r, st.f, req.n, req.o";
+
+test "spine nested: a query writes whole groups" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]struct { []const u8, bool }{
-        .{ "SELECT * FROM $", false },
-        .{ "SELECT * FROM $ LIMIT 0", false },
-        .{ "SELECT st.a FROM $", false },
-        .{ "SELECT st.a AS q FROM $ WHERE id = 1", false },
-        .{ "SELECT id, st.s FROM $ ORDER BY st.s LIMIT 3", false },
-        .{ "SELECT DISTINCT st.s FROM $", false },
-        .{ "SELECT * FROM (SELECT * FROM $) q WHERE id = 1", false },
-        .{ "SELECT q.id, st.a FROM $ q JOIN (SELECT id AS k FROM $) r ON q.id = r.k", false },
-        .{ "SELECT r.id, st.a FROM (SELECT id FROM $) r JOIN $ q ON q.id = r.id", false },
-        .{ "SELECT id FROM $ UNION ALL SELECT st.a FROM $", false },
-        .{ "SELECT id FROM $ WHERE st.a = 1", true },
-        .{ "SELECT id FROM $ ORDER BY st.a LIMIT 3", true },
-        .{ "SELECT max(st.a) AS m FROM $", true },
-        .{ "SELECT id, st.a + 1 AS v FROM $", true },
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const source: Written = .{ .a = a, .bytes = .fromOwnedSlice(try std.Io.Dir.cwd().readFileAlloc(t.io, nested, a, .unlimited)) };
+    // What to write, its fields, and the rows it comes from: `everything` has to be the same over both.
+    for ([_][3][]const u8{
+        .{ "SELECT * FROM $", all_fields, "$" },
+        .{ "SELECT * FROM $ WHERE id % 5 <> 1", all_fields, "$ WHERE id % 5 <> 1" },
+        .{ "SELECT * FROM $ LIMIT 0", all_fields, "$ WHERE id < 0" },
+        .{ "SELECT * FROM $ ORDER BY id DESC", all_fields, "$" },
+        .{ "SELECT * FROM $ ORDER BY st.a, id LIMIT 40 OFFSET 3", all_fields, "(SELECT * FROM $ ORDER BY st.a, id LIMIT 40 OFFSET 3) q" },
+        .{ "SELECT req, st, id FROM $", "req!{n! o?} " ++ st_fields ++ " id!", "$" },
+        .{ "SELECT q.st, id, q.req FROM $ q WHERE st.a IS NOT NULL", st_fields ++ " id! req!{n! o?}", "$ WHERE st.a IS NOT NULL" },
+        .{ "SELECT * FROM (SELECT * FROM $) q WHERE st.deep.r IS NULL", all_fields, "$ WHERE st.deep.r IS NULL" },
+        .{ "WITH q AS (SELECT * FROM $), r AS (SELECT id, st, req FROM q) SELECT * FROM r", all_fields, "$" },
+        .{ "SELECT DISTINCT * FROM $", all_fields, "$" },
+        .{ "SELECT DISTINCT * FROM (SELECT * FROM $ UNION ALL SELECT * FROM $) q", all_fields, "$" },
+        .{ "SELECT q.* FROM $ q JOIN (SELECT id AS k FROM $) r ON q.id = r.k WHERE k > 90", all_fields, "$ WHERE id > 90" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        var q: query.Query = undefined;
-        const made = q.init(t.allocator, try over(a, case[0], nested), .{ .copies = true }, null, null);
-        if (case[1]) {
-            try made;
-            q.deinit();
-        } else try t.expectError(error.UnsupportedColumn, made);
+        for ([_]Settings{ .{ .workers = 1 }, .{ .workers = 3, .all_workers = true } }) |settings| {
+            const w = try Written.of(a, try over(a, case[0], nested), settings);
+            try t.expectEqualStrings(case[1], try w.fields());
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "w.parquet", .data = w.bytes.items });
+            const path = try tmp.dir.realPathFileAlloc(t.io, "w.parquet", a);
+            const want = try std.fmt.allocPrint(a, "{s} FROM {s} ORDER BY id", .{ everything, case[2] });
+            const have = try std.fmt.allocPrint(a, "{s} FROM '{s}' ORDER BY id", .{ everything, path });
+            try t.expectEqualStrings(
+                try answer(a, .{ .sql = try over(a, want, nested) }, .{}, null),
+                try answer(a, .{ .sql = have }, .{}, null),
+            );
+            // The rows don't say whether a group is NULL or has nothing but NULL in it. The levels do.
+            for ([_][]const u8{ "a", "x", "r", "n", "o" }) |leaf| {
+                const own = try source.levels(leaf);
+                for (try w.levels(leaf)) |row| try t.expectEqual(own[@intCast(row[0])], row);
+            }
+        }
+    }
+    // Row groups that come through whole are still copied as they are.
+    const w = try Written.of(a, "SELECT * FROM '" ++ nested ++ "'", .{});
+    try t.expectEqual(3, w.copied);
+}
+
+test "spine nested: a written group is called by its alias, and what a LEFT join finds nothing for is NULL" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source: Written = .{ .a = a, .bytes = .fromOwnedSlice(try std.Io.Dir.cwd().readFileAlloc(t.io, nested, a, .unlimited)) };
+    const renamed = try Written.of(a, try over(a, "SELECT id, st AS q FROM $", nested), .{});
+    try t.expectEqualStrings("id! q?{a? s? deep?{x? r!} f?}", try renamed.fields());
+    try t.expectEqualDeep(try source.levels("x"), try renamed.levels("x"));
+    // `req` is there in every row of its file, but not in every row of the join. In `st` the file has NULL as well.
+    const words = "SELECT l.id, r.req, r.st FROM (SELECT id FROM $ WHERE id < 9) l " ++
+        "LEFT JOIN (SELECT id AS k, req, st FROM $ WHERE id <> 1) r ON l.id = r.k ORDER BY l.id";
+    const joined = try Written.of(a, try over(a, words, nested), .{});
+    try t.expectEqualStrings("id! req?{n! o?} " ++ st_fields, try joined.fields());
+    const st = try source.levels("r");
+    for (try joined.levels("n"), try joined.levels("r"), 0..) |n, r, i| {
+        const id: i64 = @intCast(i);
+        try t.expectEqual([2]i64{ id, @intFromBool(id != 1) }, n);
+        try t.expectEqual([2]i64{ id, if (id == 1) 0 else st[i][1] }, r);
+    }
+    // A dot in a name is no path: both columns of this file are called `a.b`.
+    const w = try Written.of(a, "SELECT * FROM '" ++ twin ++ "' ORDER BY a.b DESC", .{});
+    try t.expectEqualStrings("a.b? a?{b?}", try w.fields());
+}
+
+test "spine nested: a whole group is written beside a subquery's value and behind a comparison with one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try Written.of(a, try over(a, "SELECT * FROM $", nested), .{ .workers = 1 });
+    var most: i64 = 0;
+    for (try source.levels("r")) |row| most = @max(most, row[0]);
+    for ([_][]const u8{
+        "SELECT id, st, (SELECT max(id) FROM $) AS m FROM $",
+        "SELECT (SELECT max(id) FROM $ WHERE st.a IS NOT NULL OR id > 0) AS m, st, id FROM $ WHERE id <= (SELECT max(id) FROM $)",
+        "SELECT q.st, q.id, (SELECT max(k) FROM (SELECT id AS k, st AS other FROM $) p) AS m FROM (SELECT id, st FROM $) q",
+    }) |words| for ([_]usize{ 1, 8 }) |workers| {
+        errdefer std.debug.print("{s}\n", .{words});
+        const w = try Written.of(a, try over(a, words, nested), .{ .workers = workers, .all_workers = true });
+        for ([_][]const u8{ "a", "x", "r" }) |leaf| try t.expectEqualDeep(try source.levels(leaf), try w.levels(leaf));
+        var meta = try metadata.open(a, w.bytes.items);
+        for (meta.row_groups.items) |rg| {
+            for ((try w.decode(&meta, rg, "m")).values) |m| try t.expectEqual(most, m);
+        }
+    };
+}
+
+test "spine nested: a group that only one file requires is written the same whichever file comes first" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const required = try Written.of(a, try over(a, "SELECT id, req FROM $ WHERE id < 50", nested), .{});
+    try t.expectEqualStrings("id! req!{n! o?}", try required.fields());
+    const words = "SELECT l.id, r.req FROM (SELECT id FROM $ WHERE id >= 50 AND id < 99) l " ++
+        "LEFT JOIN (SELECT id AS k, req FROM $ WHERE id % 3 <> 0) r ON l.id = r.k";
+    const optional = try Written.of(a, try over(a, words, nested), .{});
+    try t.expectEqualStrings("id! req?{n! o?}", try optional.fields());
+    const source: Written = .{ .a = a, .bytes = .fromOwnedSlice(try std.Io.Dir.cwd().readFileAlloc(t.io, nested, a, .unlimited)) };
+    const o = try source.levels("o");
+    for ([_][2]Written{ .{ required, optional }, .{ optional, required } }, [_][]const u8{ "x", "y" }) |files, name| {
+        try tmp.dir.createDir(t.io, name, .default_dir);
+        for (files, 0..) |file, i|
+            try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ name, i }), .data = file.bytes.items });
+        const all = try std.fmt.allocPrint(a, "{s}/*.parquet", .{try tmp.dir.realPathFileAlloc(t.io, name, a)});
+        for ([_][]const u8{ "SELECT * FROM $", "SELECT id, req FROM $ ORDER BY id" }) |text| {
+            errdefer std.debug.print("{s} {s}\n", .{ name, text });
+            const w = try Written.of(a, try over(a, text, all), .{});
+            try t.expectEqualStrings("id! req?{n! o?}", try w.fields());
+            const got = try w.levels("o");
+            try t.expectEqual(99, got.len);
+            for (got) |row| {
+                const missing = row[0] >= 50 and @mod(row[0], 3) == 0;
+                try t.expectEqual(if (missing) 0 else 1 + o[@intCast(row[0])][1], row[1]);
+            }
+        }
+    }
+}
+
+test "spine nested: a sort is charged for the groups it carries along" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // The rows of the file many times over.
+    var path: []const u8 = nested;
+    for ([_][]const u8{ "1.parquet", "2.parquet", "3.parquet" }) |name| {
+        const again = " UNION ALL SELECT * FROM $";
+        const more = try Written.of(a, try over(a, "SELECT * FROM $" ++ again ++ again ++ again, path), .{});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = more.bytes.items });
+        path = try tmp.dir.realPathFileAlloc(t.io, name, a);
+    }
+    // The least limit, in steps of an eighth, from which on each answers.
+    var need = [_]usize{ 0, 0 };
+    for ([_][2][]const u8{
+        .{ "SELECT id FROM $ ORDER BY id DESC", "id" },
+        .{ "SELECT id, st, req FROM $ ORDER BY id DESC", "r" },
+    }, &need) |case, *least| {
+        const words, const leaf = case;
+        const sql = try over(a, words, path);
+        var free: std.heap.ArenaAllocator = .init(t.allocator);
+        defer free.deinit();
+        const want = try (try Written.of(free.allocator(), sql, .{ .workers = 1 })).levels(leaf);
+        var limit: usize = 64 << 10;
+        while (limit < 64 << 20) : (limit += limit / 8) {
+            errdefer std.debug.print("{d} bytes: {s}\n", .{ limit, words });
+            var scratch: std.heap.ArenaAllocator = .init(t.allocator);
+            defer scratch.deinit();
+            const got = Written.of(scratch.allocator(), sql, .{ .workers = 1, .memory = limit });
+            if (got) |w| {
+                if (least.* == 0) least.* = limit;
+                try t.expectEqualDeep(want, try w.levels(leaf));
+            } else |err| {
+                try t.expectEqual(error.ExceededMemoryBudget, err);
+                try t.expectEqual(0, least.*);
+            }
+        }
+    }
+    try t.expect(need[0] > 0 and need[1] > need[0] + 300 * 64 * 8);
+}
+
+test "spine nested: a field is written as a flat column where it is named, and a part of different groups isn't at all" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "SELECT st.a FROM $", "st.a?" },
+        .{ "SELECT st.a AS q, st.deep.r FROM $ WHERE id = 1", "q? st.deep.r?" },
+        .{ "SELECT id, req.n FROM $ ORDER BY st.s LIMIT 3", "id! req.n!" },
+        .{ "SELECT DISTINCT st.s FROM $", "st.s?" },
+        .{ "SELECT q.id, st.a FROM $ q JOIN (SELECT id AS k FROM $) r ON q.id = r.k", "id! st.a?" },
+        .{ "SELECT id FROM $ UNION ALL SELECT req.n FROM $", "id!" },
+        .{ "SELECT st, id FROM $ UNION ALL SELECT st, req.n FROM $", st_fields ++ " id!" },
+        .{ "SELECT id, st.a + 1 AS v FROM $", "id! v?" },
+        .{ "SELECT id AS \"st.deep\", st FROM $ ORDER BY \"st.deep\"", "st.deep! " ++ st_fields },
+        .{ "SELECT st, (SELECT max(id) FROM $) AS m FROM $", st_fields ++ " m?" },
+        .{ "SELECT (SELECT max(st.a) FROM $) AS m, req, id FROM $ WHERE st.a < (SELECT max(st.a) FROM $)", "m? req!{n! o?} id!" },
+        .{ "SELECT id, st FROM $ UNION ALL SELECT id, q FROM (SELECT id, st AS q FROM $) r", "id! " ++ st_fields },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqualStrings(case[1], try (try Written.of(a, try over(a, case[0], nested), .{})).fields());
+    }
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT st FROM $ UNION ALL SELECT id, st.s, req.n, req.o, st.f FROM $", error.UnsupportedColumn },
+        .{ "SELECT req FROM $ UNION ALL SELECT req.n, st.a FROM $", error.UnsupportedColumn },
+        .{ "SELECT req.n, st.a FROM $ UNION ALL SELECT req FROM $", error.UnsupportedColumn },
+        .{ "SELECT id, req.n, st.a FROM $ UNION ALL SELECT * FROM (SELECT id, req FROM $) q", error.UnsupportedColumn },
+        .{ "SELECT req FROM $ UNION ALL SELECT st FROM $", error.UnsupportedQuery },
+        .{ "SELECT st, id AS st FROM $", error.DuplicateOutputColumn },
+        .{ "SELECT max(st) AS m FROM $", error.NestedColumnSelected },
+        .{ "SELECT st, (SELECT req FROM $) AS m FROM $", error.NestedColumnSelected },
+        .{ "SELECT id, (SELECT max(k) FROM (SELECT id AS k FROM $) q WHERE k = req.n) AS m FROM $", error.UnsupportedQuery },
+        .{ "SELECT st, count(*) AS n FROM $ GROUP BY st", error.NestedColumnSelected },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectError(case[1], Written.of(a, try over(a, case[0], nested), .{}));
     }
 }

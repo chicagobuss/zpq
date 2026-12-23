@@ -10,7 +10,6 @@ const bind = @import("meaning/bind.zig");
 const flags = @import("meaning/flags.zig");
 const tree = @import("meaning/tree.zig");
 const joins = @import("meaning/joins.zig");
-const fields = @import("meaning/fields.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
@@ -112,7 +111,7 @@ pub const Query = struct {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
                 if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
-                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null);
+                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
             .flags => |fq_in| {
                 var fq = fq_in;
@@ -123,20 +122,19 @@ pub const Query = struct {
                 q.programs.rules = Programs.Rules.flags;
                 const built = try flags.build(arena, q.parse, fq, q.programs.diag);
                 files.inputs = fq.inputs;
-                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set);
+                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set, settings.copies);
             },
         }
-        if (settings.copies) try fields.refuse(&q.bound, &q.programs);
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
-        const sources = try arena.alloc(?parquet.Element, q.answer.len);
+        const sources = try arena.alloc([]const parquet.Element, q.answer.len);
         for (sources, 0..) |*dst, slot| {
             const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
-            dst.* = if (orig) |o| read.sourceElement(q.bound.sources[o.source.index()], o.column) else null;
+            dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
         }
-        q.parquet_layout = try parquet.buildLayout(arena, q.answer, sources);
+        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
     }
@@ -211,7 +209,8 @@ pub const Query = struct {
     ) ?struct { source: c.SourceId, column: c.ColumnId } {
         const rel = bound.relations[id.index()];
         return switch (rel.does) {
-            .source => |s| .{ .source = s.id, .column = s.columns[slot].column },
+            // What says where a group is there isn't a column of the file.
+            .source => |s| if (s.columns[slot].wants == .group) null else .{ .source = s.id, .column = s.columns[slot].column },
             .rows => |r| blk: {
                 const proj = r.project orelse break :blk originOf(bound, programs, rel.inputs[0], slot);
                 const prog = programs.of(proj[slot]);

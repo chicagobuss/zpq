@@ -1949,7 +1949,7 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
         fn go(alloc: std.mem.Allocator, mem: *lp.arena_t, fq: flags.FlagQuery, dg: *Diag) !struct { bound: c.Bound, programs: Programs } {
             var p: Programs = .{ .arena = alloc, .parse = mem, .diag = dg, .rules = Rules.flags };
             const built = try flags.build(alloc, mem, fq, dg);
-            const bound = try bind.bindNode(alloc, &p, .{ .describe = FlagTbl.desc }, built.node, built.column_set);
+            const bound = try bind.bindNode(alloc, &p, .{ .describe = FlagTbl.desc }, built.node, built.column_set, false);
             return .{ .bound = bound, .programs = p };
         }
     }.go;
@@ -2050,7 +2050,7 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     const sql_no_lim = try admit.parseOne(a, parse, "SELECT id FROM ft", .{});
     try tree.attachLimit(a, parse, sql_no_lim, 3);
     var p_lim: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
-    const b_lim = try bind.bindNode(a, &p_lim, .{ .describe = FlagTbl.desc }, sql_no_lim, null);
+    const b_lim = try bind.bindNode(a, &p_lim, .{ .describe = FlagTbl.desc }, sql_no_lim, null, false);
     var saw_sort_lim = false;
     for (b_lim.relations) |rel| {
         if (rel.does == .sort and rel.does.sort.limit == 3) saw_sort_lim = true;

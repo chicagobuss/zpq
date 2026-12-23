@@ -15,6 +15,7 @@ const Place = programs_mod.Place;
 const scalar_slot = programs_mod.scalar_slot;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
+const shape = @import("shape.zig");
 const diag_mod = @import("../../core/diag.zig");
 const Diag = diag_mod.Diag;
 
@@ -66,27 +67,36 @@ pub fn bind(
     sql: []const u8,
     admit_opts: ?Admit,
 ) !c.Bound {
-    return bindNode(arena, programs, catalog, try admit.parseOne(arena, programs.parse, sql, admit_opts), null);
+    return bindNode(arena, programs, catalog, try admit.parseOne(arena, programs.parse, sql, admit_opts), null, false);
 }
 
-/// Bind an already-parsed `LP_STMT_SELECT` / `LP_COMPOUND_SELECT` tree (from SQL or CLI flags).
+/// Bind an already-parsed `LP_STMT_SELECT` / `LP_COMPOUND_SELECT` tree (from SQL or CLI flags). `groups`: whether the
+/// answer goes to a format that has them.
 pub fn bindNode(
     arena: std.mem.Allocator,
     programs: *Programs,
     catalog: Catalog,
     root: *Node,
     column_set: ?[]const []const u8,
+    groups: bool,
 ) !c.Bound {
-    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set };
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set, .as_rows = !groups };
     const table = try b.query(root);
+    if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
+    for (table.columns) |name| try b.use(name, .presence);
+    const wanted = try shape.wanted(arena, table.columns, b.schemaOf(table.relation), groups);
     const kept = try needed(arena, b.relations.items, table.relation, b.scalars.items);
-    try prune(arena, b.sources.items, kept.relations, kept.root, programs, b.scalars.items);
+    const places = try prune(arena, b.sources.items, kept.relations, kept.root, programs, wanted, b.scalars.items);
+    const slots = try arena.alloc(?usize, places.len);
+    for (slots, places) |*slot, place| slot.* = if (place) |one| one.slot else null;
+    const answer = kept.relations[kept.root.index()].schema;
     return .{
         .sources = b.sources.items,
         .relations = kept.relations,
         .scalars = b.scalars.items,
         .evaluator = programs.evaluator(),
         .root = kept.root,
+        .shape = if (groups) try shape.of(arena, programs.diag, table.columns, answer, slots) else null,
     };
 }
 
@@ -141,21 +151,22 @@ const Need = enum {
 /// Drop unused columns from every bound relation and compact slot indices in place, allocating fresh schema slices so
 /// relations that originally shared a backing slice (`result` project/sort/final-project) never alias. A source's column
 /// that is only asked whether it has a value becomes a presence slot, whoever passes it on. One whose files disagree on
-/// its type can be nothing else.
+/// its type can be nothing else. Of the last relation only the slots that are `wanted` stay. Returns their places.
 fn prune(
     arena: std.mem.Allocator,
     sources: []const c.Source,
     relations: []c.Bound.Relation,
     root: c.RelationId,
     programs: *Programs,
+    wanted: []const bool,
     scalars: []c.Bound.Scalar,
-) !void {
+) ![]const ?Place {
     const needs = try arena.alloc([]Need, relations.len);
     for (relations, needs) |rel, *own| {
         own.* = try arena.alloc(Need, rel.schema.len);
         @memset(own.*, .nothing);
     }
-    @memset(needs[root.index()], .value);
+    for (needs[root.index()], wanted) |*need, want| need.* = if (want) .value else .nothing;
     for (scalars) |s| needs[s.relation.index()][0] = .value;
 
     var changed = true;
@@ -245,12 +256,21 @@ fn prune(
             .source => |*src| {
                 const columns = try arena.alloc(c.ReadSlot, kept);
                 for (src.columns, map.*) |one, to| if (to) |place| {
-                    columns[place.slot] = .{ .column = one.column, .wants = if (place.presence) .presence else .value };
+                    columns[place.slot] = one;
+                    if (one.wants != .group) columns[place.slot].wants = if (place.presence) .presence else .value;
                 };
                 src.columns = columns;
-                for (sources[src.id.index()].unsupported) |one| for (columns) |slot| {
-                    if (slot.column != one.column or slot.wants == .presence) continue;
-                    Diag.setColumn(programs.diag, sources[src.id.index()].schema[one.column.index()].name);
+                const from = sources[src.id.index()];
+                belowGroups(from.nested, columns);
+                for (from.unsupported) |one| for (columns) |slot| {
+                    if (slot.column != one.column or slot.wants == .group) continue;
+                    const name = from.schema[one.column.index()].name;
+                    if (one.reason == .unsupported) {
+                        Diag.set(programs.diag, name, .{ .unsupported_type = .of(one.type) });
+                        return error.UnsupportedColumn;
+                    }
+                    if (slot.wants == .presence) continue;
+                    Diag.setColumn(programs.diag, name);
                     return error.SchemaMismatch;
                 };
             },
@@ -302,41 +322,87 @@ fn prune(
         rel.schema = new_schema;
     }
     for (scalars) |*s| s.field.meaning = relations[s.relation.index()].schema[0].meaning;
+    return maps[root.index()];
 }
 
-/// A relation, and the names its columns can be called by.
+/// Whether a group is there can be seen from any column below it. If one is read anyway, take that.
+fn belowGroups(nested: []const c.Source.Nested, columns: []c.ReadSlot) void {
+    for (columns) |*slot| if (slot.wants == .group) {
+        const own = pathOfColumn(nested, slot.column)[0..slot.wants.group];
+        for (columns) |other| {
+            if (other.wants == .group) continue;
+            const path = pathOfColumn(nested, other.column);
+            if (path.len <= own.len or !samePath(path[0..own.len], own)) continue;
+            slot.column = other.column;
+            break;
+        }
+    };
+}
+
+/// Without the path of a repeated column, whose levels say more than which groups are there.
+fn pathOfColumn(nested: []const c.Source.Nested, column: c.ColumnId) []const []const u8 {
+    for (nested) |one| if (one.column == column and !one.repeated) return one.path;
+    return &.{};
+}
+
+fn samePath(x: []const []const u8, y: []const []const u8) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |one, other| if (!std.mem.eql(u8, one, other)) return false;
+    return true;
+}
+
+/// A relation, and the names its columns can be called by, one for each slot.
 const Table = struct {
     relation: c.RelationId,
     columns: []const Name,
+};
 
-    const Name = struct {
-        table: []const u8 = "",
-        /// Its one name, or for a column in a group of its file the label to show it by.
-        column: []const u8,
-        /// See `Source.nested`. What a subquery hands on has a name of its own and no path.
-        path: []const []const u8 = &.{},
-        repeated: bool = false,
-        /// The type of a column that no query can use yet, as its file calls it.
-        unsupported: ?[]const u8 = null,
-        /// Its files disagree on the type. A query may pass it on and ask which rows have a value, but not for the value.
-        conflicting: bool = false,
-        /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
-        using_hidden: bool = false,
-        /// Which leaf table/subquery in FROM produced this column.
-        origin: usize = 0,
-        /// True if a LEFT or RIGHT JOIN may leave this column's table without a match.
-        optional: bool = false,
+/// What a column of a table can be called by.
+pub const Name = struct {
+    table: []const u8 = "",
+    /// Its one name, or for a column in a group of its file the label to show it by.
+    column: []const u8,
+    /// See `Source.nested`. A subquery that hands on a whole group, by its name or by `*`, hands on the paths.
+    /// A field that it names has a name of its own and no path.
+    path: []const []const u8 = &.{},
+    /// For each name of the path whether it can be missing where what is around it is there.
+    lacks: []const bool = &.{},
+    /// Which of its table's groups that is, if it has a path.
+    group: usize = 0,
+    /// This is no column that a query can name. It is TRUE where the group that the path leads to is there. In a
+    /// table such slots come after all columns.
+    there: bool = false,
+    /// The SELECT that made this table named the whole group.
+    whole: bool = false,
+    /// It was in a group, but those that UNION ALL put together had different ones.
+    lost: bool = false,
+    repeated: bool = false,
+    /// The type of a column that no query can use yet, as its file calls it.
+    unsupported: ?[]const u8 = null,
+    /// Its files disagree on the type. A query may pass it on and ask which rows have a value, but not for the value.
+    conflicting: bool = false,
+    /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
+    using_hidden: bool = false,
+    /// Which leaf table/subquery in FROM produced this column.
+    origin: usize = 0,
+    /// True if a LEFT or RIGHT JOIN may leave this column's table without a match.
+    optional: bool = false,
 
-        fn readable(name: Name) bool {
-            return name.unsupported == null and !name.conflicting;
-        }
-    };
+    fn readable(name: Name) bool {
+        return name.unsupported == null and !name.conflicting;
+    }
+
+    /// Whether both are in the same group, the one that the first `depth` names lead to.
+    pub fn isIn(name: Name, other: Name, depth: usize) bool {
+        return name.path.len >= depth and other.path.len >= depth and name.origin == other.origin and
+            name.group == other.group and samePath(name.path[0..depth], other.path[0..depth]);
+    }
 };
 
 const Does = @FieldType(c.Bound.Relation, "does");
 
 const With = struct { name: []const u8, table: Table, before: ?*const With };
-const OuterScope = struct { names: []const Table.Name, parent: ?*const OuterScope = null };
+const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = null };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -354,6 +420,9 @@ const Binder = struct {
     unnamed_select: bool = false,
     /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
     root_columns: ?[]const []const u8 = null,
+    /// The answer goes to a format without groups.
+    as_rows: bool,
+    groups: usize = 0,
     next_origin: usize = 0,
 
     // ---- what is refused ----
@@ -430,8 +499,17 @@ const Binder = struct {
         return acc;
     }
 
-    fn combineUnionAll(b: *Binder, left: Table, right: Table) !Table {
-        for ([_][]const Table.Name{ left.columns, right.columns }) |columns| for (columns) |name| try b.use(name, .value);
+    fn combineUnionAll(b: *Binder, left_: Table, right_: Table) !Table {
+        for ([_][]const Name{ left_.columns, right_.columns }) |columns| for (columns) |name| try b.use(name, .value);
+        // They go by position, so a group may have another name on the right. What is in it has to be the same.
+        const alike = left_.columns.len == right_.columns.len and for (left_.columns, right_.columns, 0..) |x, y, i| {
+            if (x.there != y.there or x.path.len != y.path.len) break false;
+            if (x.path.len == 0) continue;
+            if (!samePath(x.path[1..], y.path[1..])) break false;
+            if (i > 0 and x.isIn(left_.columns[i - 1], 1) != y.isIn(right_.columns[i - 1], 1)) break false;
+        } else true;
+        const left = if (alike) left_ else try b.withoutGroups(left_);
+        const right = if (alike) right_ else try b.withoutGroups(right_);
         const l = b.schemaOf(left.relation);
         const r = b.schemaOf(right.relation);
         if (l.len != r.len) return b.unsupported("UNION ALL of different numbers of columns");
@@ -447,7 +525,37 @@ const Binder = struct {
         }
         const l_rel = if (coerce_l) try b.coerceRelation(left.relation, schema) else left.relation;
         const r_rel = if (coerce_r) try b.coerceRelation(right.relation, schema) else right.relation;
-        return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = left.columns };
+        const columns = try b.arena.dupe(Name, left.columns);
+        for (columns, right.columns) |*name, other| {
+            name.whole = name.whole or other.whole;
+            name.lost = name.lost or other.lost;
+            const lacks = try b.arena.dupe(bool, name.lacks);
+            for (lacks, other.lacks) |*one, too| one.* = one.* or too;
+            name.lacks = lacks;
+        }
+        return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = columns };
+    }
+
+    /// The same columns, each by itself. As rows, a group that a SELECT named is refused while it is still known as one.
+    fn withoutGroups(b: *Binder, table: Table) !Table {
+        const all = b.schemaOf(table.relation);
+        var columns: std.ArrayList(Name) = .empty;
+        var kept: std.ArrayList(c.Field) = .empty;
+        var project: std.ArrayList(c.ProgramId) = .empty;
+        for (table.columns, all, 0..) |name, field, slot| if (!name.there) {
+            if (b.as_rows and name.whole) return b.isGroup(table.columns, name);
+            var flat = name;
+            flat.whole = false;
+            flat.path = &.{};
+            flat.lacks = &.{};
+            flat.lost = name.lost or name.path.len > 0;
+            try columns.append(b.arena, flat);
+            try kept.append(b.arena, field);
+            try project.append(b.arena, try b.programs.column(all, slot));
+        };
+        if (columns.items.len == table.columns.len) return .{ .relation = table.relation, .columns = columns.items };
+        const relation = try b.add(&.{table.relation}, kept.items, .{ .rows = .{ .project = project.items } });
+        return .{ .relation = relation, .columns = columns.items };
     }
 
     fn coerceRelation(b: *Binder, input: c.RelationId, target: c.Schema) !c.RelationId {
@@ -505,8 +613,8 @@ const Binder = struct {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
             var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node };
             try walk(item.node, &lookup);
-            if (slotOf(item.node)) |slot| if (slot < scalar_slot) {
-                item.conflicting = input.columns[slot].conflicting;
+            if (item.from == null) if (slotOf(item.node)) |slot| if (slot < scalar_slot) {
+                item.from = .{ .column = item.name, .conflicting = input.columns[slot].conflicting };
             };
         }
         if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
@@ -571,12 +679,13 @@ const Binder = struct {
     fn result(b: *Binder, input: c.RelationId, items: []const Item, order: []const *Node, limit: ?*Node) !Table {
         var project: std.ArrayList(c.ProgramId) = .empty;
         var fields: std.ArrayList(c.Field) = .empty;
-        const names = try b.arena.alloc(Table.Name, items.len);
+        const names = try b.arena.alloc(Name, items.len);
         for (items, names) |item, *name| {
             const program = try b.value(input, item.node);
             var field = b.programs.of(program).field;
             field.name = item.name;
-            name.* = .{ .column = item.name, .conflicting = item.conflicting };
+            name.* = item.from orelse .{ .column = "" };
+            name.column = item.name;
             try project.append(b.arena, program);
             try fields.append(b.arena, field);
         }
@@ -707,7 +816,7 @@ const Binder = struct {
         return find.found;
     }
 
-    fn findUsingColumn(columns: []const Table.Name, col_name: []const u8) !usize {
+    fn findUsingColumn(columns: []const Name, col_name: []const u8) !usize {
         var found: ?usize = null;
         for (columns, 0..) |name, slot| {
             if (name.using_hidden) continue;
@@ -750,7 +859,7 @@ const Binder = struct {
         return b.join(kind, left, right, on.items, right_hidden.items);
     }
 
-    fn singleTableFactor(b: *Binder, node: *Node, all_cols: []const Table.Name, slot_factor: []const usize) !?usize {
+    fn singleTableFactor(b: *Binder, node: *Node, all_cols: []const Name, slot_factor: []const usize) !?usize {
         const used = try b.slots(node);
         if (used.len == 0) return null;
         const first = used[0];
@@ -763,7 +872,7 @@ const Binder = struct {
         return factor;
     }
 
-    fn whereJoinKey(b: *Binder, node: *Node, step_i: usize, all_cols: []const Table.Name, slot_factor: []const usize) !bool {
+    fn whereJoinKey(b: *Binder, node: *Node, step_i: usize, all_cols: []const Name, slot_factor: []const usize) !bool {
         if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return false;
         const lf = try b.singleTableFactor(node.u.binary.left, all_cols, slot_factor) orelse return false;
         const rf = try b.singleTableFactor(node.u.binary.right, all_cols, slot_factor) orelse return false;
@@ -798,7 +907,7 @@ const Binder = struct {
 
         const m = factor_nodes.items.len;
         const factors = try b.arena.alloc(Table, m);
-        var all_cols_list: std.ArrayList(Table.Name) = .empty;
+        var all_cols_list: std.ArrayList(Name) = .empty;
         var slot_factor_list: std.ArrayList(usize) = .empty;
         for (factor_nodes.items, factors, 0..) |fn_node, *tbl, fi| {
             tbl.* = try b.fromWithWhere(fn_node, where_conj, used_where);
@@ -855,50 +964,106 @@ const Binder = struct {
         const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
         try b.sources.append(b.arena, described);
 
-        const columns = try b.arena.alloc(c.ReadSlot, described.schema.len);
-        const fields = try b.arena.dupe(c.Field, described.schema);
-        const names = try b.arena.alloc(Table.Name, described.schema.len);
+        var columns: std.ArrayList(c.ReadSlot) = .empty;
+        var schema: std.ArrayList(c.Field) = .empty;
+        var names: std.ArrayList(Name) = .empty;
         var nested = described.nested;
-        for (fields, columns, names, 0..) |*field, *col, *nm, i| {
-            col.* = .of(i);
-            const place: ?c.Source.Nested = if (nested.len > 0 and nested[0].column == col.column) place: {
+        for (described.schema, 0..) |field, i| {
+            const place: ?c.Source.Nested = if (nested.len > 0 and nested[0].column.index() == i) place: {
                 defer nested = nested[1..];
                 break :place nested[0];
             } else null;
             const refused = for (described.unsupported) |one| {
                 if (one.column.index() == i) break one;
             } else null;
-            nm.* = .{
+            const path = if (place) |one| one.path else &.{};
+            const last: ?Name = names.getLastOrNull();
+            if (path.len > 0 and (last == null or last.?.path.len == 0 or !samePath(last.?.path[0..1], path[0..1]))) b.groups += 1;
+            const nm: Name = .{
                 .table = called,
                 .column = field.name,
-                .path = if (place) |one| one.path else &.{},
+                .path = path,
+                .lacks = if (place) |one| if (one.optional.len > 0) one.optional else try b.allTrue(path.len) else &.{},
+                .group = b.groups,
                 .repeated = if (place) |one| one.repeated else false,
                 .unsupported = if (refused) |one| if (one.reason == .unsupported) one.type else null else null,
                 .conflicting = if (refused) |one| one.reason == .mismatch else false,
                 .origin = origin,
             };
+            try names.append(b.arena, nm);
+            try columns.append(b.arena, .of(i));
+            try schema.append(b.arena, field);
             // No type that goes by which file comes first.
-            if (nm.conflicting) field.meaning = .boolean;
+            if (nm.conflicting) schema.items[i].meaning = .boolean;
         }
-        const does: Does = .{ .source = .{ .id = .of(id), .columns = columns } };
-        return .{ .relation = try b.add(&.{}, fields, does), .columns = names };
+        // For each group what says where it is there. `prune` drops those that nobody writes.
+        var last: Name = .{ .column = "" };
+        for (0..described.schema.len) |i| {
+            const nm = names.items[i];
+            if (nm.path.len == 0 or nm.repeated) continue;
+            for (1..nm.path.len) |depth| {
+                if (last.isIn(nm, depth)) continue;
+                const label = try std.mem.join(b.arena, ".", nm.path[0..depth]);
+                try names.append(b.arena, .{
+                    .table = called,
+                    .column = label,
+                    .path = nm.path[0..depth],
+                    .lacks = nm.lacks[0..depth],
+                    .group = nm.group,
+                    .there = true,
+                    .origin = origin,
+                });
+                try columns.append(b.arena, .{ .column = .of(i), .wants = .{ .group = @intCast(depth) } });
+                const nullable = std.mem.indexOfScalar(bool, nm.lacks[0..depth], true) != null;
+                try schema.append(b.arena, .{ .name = label, .meaning = .boolean, .nullable = nullable });
+            }
+            last = nm;
+        }
+        const does: Does = .{ .source = .{ .id = .of(id), .columns = columns.items } };
+        return .{ .relation = try b.add(&.{}, schema.items, does), .columns = names.items };
+    }
+
+    fn allTrue(b: *Binder, n: usize) ![]const bool {
+        const all = try b.arena.alloc(bool, n);
+        @memset(all, true);
+        return all;
     }
 
     fn aliasColumns(b: *Binder, table: Table, cols: lp.LpNodeList) !Table {
         const aliases = list(cols);
         if (aliases.len == 0) return table;
-        const columns = try b.arena.dupe(Table.Name, table.columns);
-        for (aliases[0..@min(aliases.len, columns.len)], 0..) |node, i| {
-            columns[i].column = unquoted(node.u.column_ref.column);
-            columns[i].path = &.{};
+        const columns = try b.arena.dupe(Name, table.columns);
+        var i: usize = 0;
+        for (aliases) |node| {
+            if (i == columns.len or columns[i].there) break;
+            const alias = unquoted(node.u.column_ref.column);
+            const first = table.columns[i];
+            if (first.path.len == 0) {
+                columns[i].column = alias;
+                i += 1;
+                continue;
+            }
+            // A group is one column here.
+            for (columns, table.columns, 0..) |*name, before, slot| if (before.isIn(first, 1)) {
+                name.path = try b.under(alias, before.path);
+                name.column = try std.mem.join(b.arena, ".", name.path);
+                if (!name.there) i = slot + 1;
+            };
         }
         return .{ .relation = table.relation, .columns = columns };
+    }
+
+    /// `path` with another name for the outermost group.
+    fn under(b: *Binder, top: []const u8, path: []const []const u8) ![]const []const u8 {
+        const names = try b.arena.dupe([]const u8, path);
+        names[0] = top;
+        return names;
     }
 
     fn rename(b: *Binder, table: Table, called: []const u8) !Table {
         const origin = b.next_origin;
         b.next_origin += 1;
-        const columns = try b.arena.dupe(Table.Name, table.columns);
+        const columns = try b.arena.dupe(Name, table.columns);
         for (columns) |*column| {
             column.table = called;
             column.origin = origin;
@@ -926,7 +1091,7 @@ const Binder = struct {
             fields[lw + i] = swapped_fields[i];
             proj[lw + i] = try b.programs.column(swapped_fields, i);
         }
-        const columns = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        const columns = try std.mem.concat(b.arena, Name, &.{ left.columns, right_.columns });
         for (columns[0..lw]) |*name| name.optional = true;
         return .{
             .relation = try b.add(&.{swapped.relation}, fields, .{ .rows = .{ .project = proj } }),
@@ -940,7 +1105,7 @@ const Binder = struct {
         var l = left.relation;
         var r = right_.relation;
         const width = left.columns.len;
-        const pair = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        const pair = try std.mem.concat(b.arena, Name, &.{ left.columns, right_.columns });
         for (right_hidden) |r_slot| pair[width + r_slot].using_hidden = true;
         const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(l), b.schemaOf(r) });
         var left_keys: std.ArrayList(c.ProgramId) = .empty;
@@ -1041,7 +1206,7 @@ const Binder = struct {
                 switch (expr.kind) {
                     lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
                     lp.LP_EXPR_COLUMN_REF => {
-                        const pair = try std.mem.concat(b.arena, Table.Name, &.{ table.columns, right.columns });
+                        const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, right.columns });
                         const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
                         if (try all.slotFor(expr) == null) return all.unknown(expr);
                     },
@@ -1444,8 +1609,70 @@ const Binder = struct {
         name: []const u8,
         /// What a column beside a `*` is called in its table.
         column: ?[]const u8 = null,
-        /// See `Table.Name`.
-        conflicting: bool = false,
+        /// If it is a column just as it is: what that hands on beside its name.
+        from: ?Name = null,
+
+        fn isThere(item: Item) bool {
+            return if (item.from) |one| one.there else false;
+        }
+    };
+
+    /// The groups that a SELECT hands on. Each gets a number of its own there, as it may take one twice.
+    const Groups = struct {
+        b: *Binder,
+        input: Table,
+        all: std.ArrayList(Group) = .empty,
+
+        const Group = struct { first: Name, top: []const u8, number: usize, last: usize };
+
+        /// Column `slot` as it is. `top`: another name for its group.
+        fn item(g: *Groups, slot: usize, top: ?[]const u8, by_name: bool) !Item {
+            const name = g.input.columns[slot];
+            if (name.path.len == 0) return g.take(slot, null, by_name);
+            // Its columns come in order, so one that comes again belongs to the next.
+            const own = for (g.all.items) |*one| {
+                if (one.first.isIn(name, 1) and one.last < slot) break one;
+            } else own: {
+                g.b.groups += 1;
+                const one = try g.all.addOne(g.b.arena);
+                one.* = .{ .first = name, .top = top orelse name.path[0], .number = g.b.groups, .last = slot };
+                break :own one;
+            };
+            own.last = slot;
+            return g.take(slot, own.*, by_name);
+        }
+
+        fn take(g: *Groups, slot: usize, own: ?Group, by_name: bool) !Item {
+            const node = lp.lp_node_alloc(g.b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            _ = try g.b.becomes(node, slot);
+            var name = g.input.columns[slot];
+            if (own) |one| {
+                if (!std.mem.eql(u8, one.top, name.path[0])) {
+                    name.path = try g.b.under(one.top, name.path);
+                    name.column = try std.mem.join(g.b.arena, ".", name.path);
+                }
+                name.group = one.number;
+            }
+            name.table = "";
+            name.origin = 0;
+            name.optional = false;
+            name.using_hidden = false;
+            name.whole = by_name;
+            return .{ .node = node, .name = name.column, .column = name.column, .from = name };
+        }
+
+        /// After all columns come the slots that say where their groups are there.
+        fn finish(g: *Groups, items: *std.ArrayList(Item)) !void {
+            const columns = items.items.len;
+            for (g.all.items) |own| for (g.input.columns, 0..) |name, slot| {
+                if (!name.there or !own.first.isIn(name, 1)) continue;
+                const there = try g.take(slot, own, false);
+                for (items.items[0..columns]) |column| if (column.from) |one| {
+                    if (one.isIn(there.from.?, name.path.len)) break;
+                } else continue;
+                try items.append(g.b.arena, there);
+            };
+        }
     };
 
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
@@ -1455,6 +1682,8 @@ const Binder = struct {
         if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
         var default_names: std.ArrayList(?[]const u8) = .empty;
+        var groups: Groups = .{ .b = b, .input = input };
+        const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
         const starred = for (list(columns)) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
         } else false;
@@ -1468,16 +1697,23 @@ const Binder = struct {
                     if (only) |table| {
                         if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
                     } else if (name.using_hidden) continue;
-                    const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
-                    _ = try b.becomes(one, slot);
-                    try b.use(name, .presence);
-                    const free = try b.freeName(items.items, name.column);
-                    try items.append(b.arena, .{ .node = one, .name = free, .column = name.column });
+                    if (name.there) continue;
+                    var one = try groups.item(slot, null, false);
+                    one.name = try b.freeName(items.items, name.column);
+                    try items.append(b.arena, one);
                     try default_names.append(b.arena, null);
                 }
                 continue;
             }
             const alias = if (wrapped) column.u.result_column.alias else null;
+            if (node.kind == lp.LP_EXPR_COLUMN_REF) if (try known.groupOf(node)) |first| {
+                const top = if (alias) |given| unquoted(given) else first.path[0];
+                for (input.columns, 0..) |name, slot| if (!name.there and name.isIn(first, 1)) {
+                    try items.append(b.arena, try groups.item(slot, top, true));
+                    try default_names.append(b.arena, null);
+                };
+                continue;
+            };
             var item: Item = .{ .node = node, .name = undefined };
             var dflt: ?[]const u8 = null;
             if (alias) |given| {
@@ -1486,7 +1722,6 @@ const Binder = struct {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
                 item.name = try b.textOf(node);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
-                const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
                 item.name = try known.label(node) orelse std.mem.span(node.u.column_ref.column);
                 if (starred) item.column = item.name;
                 if (starred) item.name = try b.freeName(items.items, item.name);
@@ -1531,6 +1766,7 @@ const Binder = struct {
             Diag.setColumn(b.programs.diag, item.name);
             return error.DuplicateOutputColumn;
         };
+        try groups.finish(&items);
         return items.items;
     }
 
@@ -1555,20 +1791,16 @@ const Binder = struct {
             return error.UnknownColumn;
         }
         var items: std.ArrayList(Item) = .empty;
-        for (input.columns, kept, 0..) |name, keep, slot| {
-            if (!keep) continue;
-            try b.use(name, .presence);
-            const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
-            _ = try b.becomes(one, slot);
-            try items.append(b.arena, .{ .node = one, .name = name.column, .column = name.column });
-        }
+        var groups: Groups = .{ .b = b, .input = input };
+        for (kept, 0..) |keep, slot| if (keep) try items.append(b.arena, try groups.item(slot, null, false));
+        try groups.finish(&items);
         return items.items;
     }
 
     /// Keep the column that is called `name`, or all those in the group that is.
-    fn topLevel(b: *Binder, columns: []const Table.Name, name: []const u8, kept: []bool) !bool {
-        var found: ?Table.Name = null;
-        for (columns, 0..) |column, slot| {
+    fn topLevel(b: *Binder, columns: []const Name, name: []const u8, kept: []bool) !bool {
+        var found: ?Name = null;
+        for (columns, 0..) |column, slot| if (!column.there) {
             const top = if (column.path.len > 0) column.path[0] else column.column;
             if (!std.ascii.eqlIgnoreCase(top, name)) continue;
             if (found) |one| if (column.path.len == 0 or one.path.len == 0 or !std.mem.eql(u8, one.path[0], top)) {
@@ -1577,7 +1809,7 @@ const Binder = struct {
             };
             found = column;
             kept[slot] = true;
-        }
+        };
         return found != null;
     }
 
@@ -1600,20 +1832,20 @@ const Binder = struct {
 
     /// Replace every name under `node` by the slot it means. `items`: aliases that stand for their expression where no
     /// column has that name.
-    fn resolve(b: *Binder, node: *Node, names: []const Table.Name, items: []const Item) !void {
+    fn resolve(b: *Binder, node: *Node, names: []const Name, items: []const Item) !void {
         var lookup: Lookup = .{ .b = b, .names = names, .items = items };
         try walk(node, &lookup);
     }
 
     /// The same with two scopes: a name is one of the columns from `width` on if any of them has it.
-    fn resolveInner(b: *Binder, node: *Node, names: []const Table.Name, width: usize) !void {
+    fn resolveInner(b: *Binder, node: *Node, names: []const Name, width: usize) !void {
         var lookup: Lookup = .{ .b = b, .names = names, .items = &.{}, .inner = width };
         try walk(node, &lookup);
     }
 
     const Lookup = struct {
         b: *Binder,
-        names: []const Table.Name,
+        names: []const Name,
         items: []const Item,
         inner: usize = 0,
         /// The column, if there is one, that isn't asked for its value where it stands.
@@ -1672,19 +1904,31 @@ const Binder = struct {
         fn slotFor(l: Lookup, node: *Node) !?usize {
             if (try l.slotOfName(node)) |slot| return slot;
             const names = (try l.pathOf(node)).names;
-            // The first field that can be read is an example of what to write instead, or else the first one.
-            var around: ?Table.Name = null;
-            for (l.names) |name| if (name.path.len > names.len and alike(name.path[0..names.len], names)) {
-                if (around == null or (!around.?.readable() and name.readable())) around = name;
+            for (l.names) |name| if (!name.there and name.path.len > names.len and alike(name.path[0..names.len], names)) {
+                var around = name;
+                around.path = name.path[0..names.len];
+                return l.b.isGroup(l.names, around);
             };
-            if (around) |name| {
-                Diag.set(l.b.programs.diag, names[names.len - 1], .{ .nested_selected = .{
-                    .example = .of(name.column),
-                    .repeated = name.repeated,
-                } });
-                return error.NestedColumnSelected;
-            }
             return if (names.len == 1) l.only(.leaf, names[0]) else null;
+        }
+
+        /// The first column of the group that `node` names, if it names a whole one and not a group in another.
+        fn groupOf(l: Lookup, node: *Node) !?Name {
+            const ref = node.u.column_ref;
+            if (ref.schema != null or try l.slotOfName(node) != null) return null;
+            const path = (try l.pathOf(node)).names;
+            if (path.len != 1 and ref.table == null) return null;
+            var found: ?Name = null;
+            for (l.names) |name| {
+                if (name.there or name.path.len == 0 or !std.ascii.eqlIgnoreCase(name.path[0], path[path.len - 1])) continue;
+                if (ref.table) |table| if (!std.ascii.eqlIgnoreCase(name.table, std.mem.span(table))) continue;
+                if (found) |one| if (!one.isIn(name, 1)) {
+                    Diag.setColumn(l.b.programs.diag, path[path.len - 1]);
+                    return error.AmbiguousColumn;
+                };
+                if (found == null) found = name;
+            }
+            return found;
         }
 
         /// What a result column is called that is `node` and nothing else, if its own words don't say it.
@@ -1741,8 +1985,8 @@ const Binder = struct {
             return null;
         }
 
-        fn fits(l: Lookup, comptime how: How, name: Table.Name, wanted: anytype) !bool {
-            if ((name.path.len > 0) != (how == .path or how == .leaf)) return false;
+        fn fits(l: Lookup, comptime how: How, name: Name, wanted: anytype) !bool {
+            if (name.there or (name.path.len > 0) != (how == .path or how == .leaf)) return false;
             return switch (how) {
                 .named => (wanted.table != null or !name.using_hidden) and
                     std.ascii.eqlIgnoreCase(name.column, std.mem.span(wanted.column)) and
@@ -1777,7 +2021,7 @@ const Binder = struct {
     };
 
     /// The query names this column. If it asks no value of it here, `prune` finds out whether anyone does.
-    fn use(b: *Binder, name: Table.Name, wants: c.ReadSlot.Wants) !void {
+    fn use(b: *Binder, name: Name, wants: c.ReadSlot.Wants) !void {
         if (name.unsupported) |ty| {
             Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
             return error.UnsupportedColumn;
@@ -1788,17 +2032,43 @@ const Binder = struct {
         }
     }
 
-    /// `ORDER BY 2`, `GROUP BY 1`: the item itself.
+    /// A query wants a value where it names `group`, or rows can't show it. The first field that can be read is an
+    /// example of what to write instead, or else the first one.
+    fn isGroup(b: *Binder, columns: []const Name, around: Name) error{NestedColumnSelected} {
+        const path = if (around.whole) around.path[0..1] else around.path;
+        var example: ?Name = null;
+        for (columns) |name| if (!name.there and name.path.len > path.len and Lookup.alike(name.path[0..path.len], path)) {
+            if (example == null or (!example.?.readable() and name.readable())) example = name;
+        };
+        Diag.set(b.programs.diag, path[path.len - 1], .{ .nested_selected = .{
+            .example = .of(example.?.column),
+            .repeated = example.?.repeated,
+        } });
+        return error.NestedColumnSelected;
+    }
+
+    /// `ORDER BY 2`, `GROUP BY 1`: the item itself. A group that is named is one item.
     fn pickItem(b: *Binder, node: *Node, items: []const Item) !bool {
         if (node.kind != lp.LP_EXPR_LITERAL_INT) return false;
         const number = std.mem.span(node.u.literal.value);
         const n = std.fmt.parseInt(usize, number, 10) catch 0;
-        if (n == 0 or n > items.len) {
-            Diag.setColumn(b.programs.diag, number);
-            return error.UnknownColumn;
+        var at: usize = 0;
+        for (items, 0..) |item, i| {
+            const named = if (item.from) |one| one.whole else false;
+            const more = named and i > 0 and if (items[i - 1].from) |last| last.isIn(item.from.?, 1) else false;
+            if (item.isThere()) break;
+            if (!more) at += 1;
+            if (at != n) continue;
+            if (named) {
+                const fields = try b.arena.alloc(Name, items.len - i);
+                for (fields, items[i..]) |*field, one| field.* = one.from orelse .{ .column = one.name };
+                return b.isGroup(fields, item.from.?);
+            }
+            try b.standsFor(node, item.node);
+            return true;
         }
-        try b.standsFor(node, items[n - 1].node);
-        return true;
+        Diag.setColumn(b.programs.diag, number);
+        return error.UnknownColumn;
     }
 
     /// An item by its name. Two columns that are called the same in their tables stay two, whatever they are called here.
@@ -1806,18 +2076,18 @@ const Binder = struct {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
         const name = std.mem.span(node.u.column_ref.column);
         const found = for (items) |item| {
-            if (std.ascii.eqlIgnoreCase(item.name, name)) break item;
+            if (!item.isThere() and std.ascii.eqlIgnoreCase(item.name, name)) break item;
         } else return false;
         var alike: usize = 0;
-        for (items) |item| {
+        for (items) |item| if (!item.isThere()) {
             const other = if (found.column != null) item.column orelse item.name else item.name;
             alike += @intFromBool(std.ascii.eqlIgnoreCase(other, name));
-        }
+        };
         if (alike > 1) {
             Diag.setColumn(b.programs.diag, name);
             return error.AmbiguousColumn;
         }
-        if (found.conflicting) try b.use(.{ .column = found.name, .conflicting = true }, wants);
+        if (found.from) |one| try b.use(one, wants);
         try b.standsFor(node, found.node);
         return true;
     }
@@ -1840,7 +2110,7 @@ const Binder = struct {
         return b.relations.items[relation.index()].schema;
     }
 
-    fn bindScalarSubquery(b: *Binder, node: *Node, outer_names: []const Table.Name) !Walk {
+    fn bindScalarSubquery(b: *Binder, node: *Node, outer_names: []const Name) !Walk {
         const sub_parts = try b.parts(node.u.subquery, &.{"select"});
         const saved_relations_len = b.relations.items.len;
         const saved_sources_len = b.sources.items.len;
@@ -1867,6 +2137,7 @@ const Binder = struct {
 
         const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
         const sub = try b.query(inner_copy);
+        for (sub.columns) |name| if (name.whole) return b.isGroup(sub.columns, name);
         if (sub.columns.len != 1) return error.SubqueryNotSupported;
         try b.use(sub.columns[0], .value);
         const sub_field = b.schemaOf(sub.relation)[0];

@@ -303,6 +303,7 @@ const Planner = struct {
             const facts: c.Facts = source.facts orelse .{};
             var bytes: ?u64 = 0;
             for (plan.columns) |slot| {
+                if (slot.wants == .group) continue; // read along with a column below it
                 const id = slot.column;
                 const unpacked = factsOf(source, id).unpacked orelse {
                     bytes = null;
@@ -735,13 +736,38 @@ const Planner = struct {
         try p.narrow(from, group.inputs[0], p.programs.of(grouping.keys[0]).does.column, .{ .keys_of = found });
     }
 
+    /// Whether `one`, inside `depth` groups, has the columns that come `next` in the file, and in groups like there. A
+    /// slot that says where a group is comes out of the same file.
+    fn asInFile(p: *const Planner, root: c.RelationId, one: c.Bound.Shape, depth: usize, next: *usize) bool {
+        switch (one.is) {
+            .column => |column| {
+                defer next.* += 1;
+                return p.isNext(root, column.slot, next.*, depth);
+            },
+            .group => |group| {
+                for (group.fields) |field| if (!p.asInFile(root, field, depth + 1, next)) return false;
+                return true;
+            },
+        }
+    }
+
+    /// Whether `slot` of the answer is column `id` of its file just as it is, `depth` groups deep there too.
+    fn isNext(p: *const Planner, root: c.RelationId, slot: usize, id: usize, depth: usize) bool {
+        const place = p.origin(root, slot) orelse return false;
+        if (place.column.index() != id) return false;
+        for (p.sourceAt(p.relationAt(place.relation).does.source.id).nested) |one| if (one.column == place.column) return one.path.len == depth + 1;
+        return depth == 0;
+    }
+
     /// The answer is every column of one source, in order, and its rows are all those that pass the reader's cuts. So a
     /// row group that passes as a whole can be copied without a look inside.
     fn whole(p: *const Planner, root: c.RelationId) !bool {
-        const width = p.relationAt(root).schema.len;
-        for (0..width) |slot| {
-            const place = p.origin(root, slot) orelse return false;
-            if (place.column.index() != slot) return false;
+        var width: usize = 0;
+        if (p.bound.shape) |all| {
+            for (all) |one| if (!p.asInFile(root, one, 0, &width)) return false;
+        } else {
+            width = p.relationAt(root).schema.len;
+            for (0..width) |slot| if (!p.isNext(root, slot, slot, 0)) return false;
         }
         var has_filter = false;
         var id = root;

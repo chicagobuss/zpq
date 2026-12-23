@@ -24,4 +24,4 @@ fn dispatch(
 pub const describe = @import("read/describe.zig").describe;
 pub const describeMany = @import("read/describe.zig").describeMany;
 pub const learn = @import("read/learn.zig").learn;
-pub const sourceElement = @import("read/snapshot.zig").sourceElement;
+pub const sourceElements = @import("read/snapshot.zig").sourceElements;

@@ -1,6 +1,7 @@
 //! What describe read once and every open of the same source uses again. It lives in the bound query's arena and holds
 //! no mapping, connection or credentials, so nothing has to be closed. Its footers belong to `Source.versions`: bytes
 //! read later must come from the same versions.
+const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const Footer = @import("footer.zig").Footer;
@@ -56,12 +57,27 @@ pub fn address(src: C.Source, i: usize) store.Address {
     return .of(path);
 }
 
-/// Settled Parquet `SchemaElement` of source column `col` (file 0, already settled across all files by `describe`),
-/// or null for CSV or sources without a Parquet snapshot.
-pub fn sourceElement(src: C.Source, col: C.ColumnId) ?schema.SchemaElement {
-    const f = file(src, 0) orelse return null;
-    const meta = f.meta orelse return null;
+/// Settled Parquet `SchemaElement`s of source column `col` and before it of the groups around it, from the outermost
+/// (file 0, already settled across all files by `describe`). None for CSV or sources without a Parquet snapshot.
+pub fn sourceElements(a: std.mem.Allocator, src: C.Source, col: C.ColumnId) ![]const schema.SchemaElement {
+    const f = file(src, 0) orelse return &.{};
+    const meta = f.meta orelse return &.{};
+    const items = meta.schema.items;
     var walk: schema.LeafIterator = undefined;
-    const leaf = meta.leafAt(col.index(), &walk) orelse return null;
-    return leaf.element.*;
+    const leaf = meta.leafAt(col.index(), &walk) orelse return &.{};
+    const own = (@intFromPtr(leaf.element) - @intFromPtr(items.ptr)) / @sizeOf(schema.SchemaElement);
+    var out: std.ArrayList(schema.SchemaElement) = .empty;
+    for (leaf.top..own) |at| if (after(items, at) > own) try out.append(a, items[at]);
+    try out.append(a, items[own]);
+    return out.items;
+}
+
+/// Where the first element is that isn't in the group at `at`, or is behind that column.
+fn after(items: []const schema.SchemaElement, at: usize) usize {
+    var next = at + 1;
+    for (0..@intCast(@max(0, items[at].num_children orelse 0))) |_| {
+        if (next >= items.len) break;
+        next = after(items, next);
+    }
+    return next;
 }

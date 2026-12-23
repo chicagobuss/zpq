@@ -95,7 +95,7 @@ test "spine presence: files may disagree on the type of a column that is only as
             "SELECT count(v) AS n FROM (SELECT @k AS k, @h AS v FROM $ ORDER BY @k LIMIT 3) q",
             "SELECT count(v) AS n FROM (SELECT @h AS v, @k AS k FROM $) q WHERE k > 1",
             "SELECT count(w) AS n FROM (SELECT v AS w FROM (SELECT @h AS v, @k AS k FROM $) p WHERE v IS NOT NULL) q",
-            "SELECT count(v) AS n, count(k) AS m FROM (SELECT * FROM $) q(k, v)",
+            "SELECT count(v) AS n, count(k) AS m FROM (SELECT @k, @h FROM $) q(k, v)",
             "WITH q AS (SELECT @k AS k, @h AS v FROM $) SELECT count(x.v) AS n, count(y.v) AS m FROM q x JOIN q y ON x.k = y.k",
             "SELECT count(y.v) AS n, count(*) AS c FROM (SELECT @k AS k FROM $) x LEFT JOIN " ++
                 "(SELECT @k AS k, @h AS v FROM $ WHERE @k < 4) y ON x.k = y.k",

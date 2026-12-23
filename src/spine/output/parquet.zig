@@ -29,9 +29,36 @@ const Allocator = std.mem.Allocator;
 pub const parquet_rg_format = frame.format;
 pub const RawRowGroup = frame.RawRowGroup;
 pub const Element = schema.SchemaElement;
-/// Fixed Parquet output schema elements (`[0]` is root `"schema"`, `[1..]` match `out_schema` 1-to-1),
-/// settled before the first row from the plan's names/types/nullability and pass-through source storage.
-pub const Layout = []const schema.SchemaElement;
+/// The file's schema, settled before the first row from the plan's names, types and nullability and from how the
+/// sources store what passes through.
+pub const Layout = struct {
+    /// The root `schema`, and then what is in it, each group before its own.
+    elements: []const schema.SchemaElement,
+    /// Its columns, in order.
+    leaves: []const Leaf,
+
+    pub const Leaf = struct {
+        /// Which slot of the answer it is, and which element.
+        slot: usize,
+        element: usize,
+        path: []const []const u8,
+        /// The slots that say whether the groups around it are there, from the outermost, for those that may not be.
+        around: []const usize = &.{},
+        nullable: bool,
+
+        fn maxLevel(leaf: Leaf) u32 {
+            return @intCast(leaf.around.len + @intFromBool(leaf.nullable));
+        }
+
+        /// The definition level in row `row`. A group that isn't there ends it, whatever is said of those inside.
+        fn level(leaf: Leaf, tiles: *const rows.RowSet, row: usize) !u32 {
+            for (leaf.around, 0..) |slot, n| if (tiles.value(slot, row) == null) return @intCast(n);
+            if (tiles.value(leaf.slot, row) != null) return leaf.maxLevel();
+            if (!leaf.nullable) return error.SchemaMismatch;
+            return @intCast(leaf.around.len);
+        }
+    };
+};
 pub const default_rg_rows: usize = 122_880;
 pub const default_rg_bytes: usize = 64 * 1024 * 1024;
 const min_rg_bytes: usize = 64 * 1024;
@@ -70,6 +97,8 @@ pub const ParquetSink = struct {
     /// Attempt-scoped allocations (all backed by `self.alloc()`, freed on BOTH `commit` and `abort`).
     footer_arena: ?std.heap.ArenaAllocator = null,
     out_elems: ?[]schema.SchemaElement = null,
+    /// Settled along with them.
+    leaves: []const Layout.Leaf = &.{},
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
     cur_tiles: ?rows.RowSet = null,
     ends: Ends = .{},
@@ -192,9 +221,13 @@ pub const ParquetSink = struct {
         if (self.out_elems) |elems| return elems;
         const fa = self.footerAllocator();
         const elems = if (self.layout) |lay|
-            try frame.cloneSchema(fa, lay)
-        else
-            try buildSchemaElements(fa, self.out_schema);
+            try frame.cloneSchema(fa, lay.elements)
+        else built: {
+            const flat = try flatLayout(fa, self.out_schema);
+            self.leaves = flat.leaves;
+            break :built @constCast(flat.elements);
+        };
+        if (self.layout) |lay| self.leaves = lay.leaves;
         self.out_elems = elems;
         return elems;
     }
@@ -267,19 +300,20 @@ pub const ParquetSink = struct {
     fn writeRowGroup(self: *ParquetSink, f: C.Frame, g: *const frame.RawRowGroup) !void {
         const out_elems = try self.resolvedSchema();
         // Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
-        try checkFrameSchema(g.meta.schema.items, self.out_schema, out_elems);
+        try checkFrameSchema(g.meta.schema.items, self.out_schema, out_elems, self.leaves);
         try self.flushTiles();
         const fa = self.footerAllocator();
 
         // Pass 1: validate every column chunk's pages and prepare footer metadata BEFORE emitting any bytes.
         const src_cols = g.rg.columns.items;
+        if (src_cols.len != self.leaves.len) return error.SchemaMismatch;
         for (src_cols) |*src_col| {
             _, const bytes = try chunkOf(f, g, src_col);
             try validateChunkPages(bytes);
         }
         try self.row_groups.ensureUnusedCapacity(self.alloc(), 1);
         const rg_clone = try frame.cloneRowGroup(fa, g.rg);
-        for (src_cols, rg_clone.columns.items, self.out_schema) |*src_col, *dst_col, field| {
+        for (src_cols, rg_clone.columns.items, self.leaves) |*src_col, *dst_col, leaf| {
             const policy = fastpath.writerPolicy(src_col, g.meta);
             if (dst_col.meta_data) |*dm| {
                 if (policy != .trust) {
@@ -291,8 +325,8 @@ pub const ParquetSink = struct {
                         if (!policy.accepts(pair[0], pair[1])) dm.statistics = null;
                     }
                 }
-                const path = try fa.alloc([]const u8, 1);
-                path[0] = try fa.dupe(u8, field.name);
+                const path = try fa.alloc([]const u8, leaf.path.len);
+                for (path, leaf.path) |*to, name| to.* = try fa.dupe(u8, name);
                 dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
             }
         }
@@ -355,19 +389,18 @@ pub const ParquetSink = struct {
         const aa = encode_arena.allocator();
 
         // Encode all columns first (charged to Lease) so validation/overflow errors fail before writing bytes.
-        const encoded_cols = try aa.alloc(encoder.EncodedColumn, self.out_schema.len);
-        for (self.out_schema, encoded_cols, 0..) |field, *dst_enc, ci| {
-            const elem = &out_elems[ci + 1];
-            const nullable = elem.repetition_type == .OPTIONAL or field.nullable;
-            var any_null = false;
-            for (0..n) |r| if (tiles.value(ci, r) == null) {
-                any_null = true;
-                break;
-            };
-            if (any_null and !nullable) return error.SchemaMismatch;
-            const defs: ?[]const u32 = if (nullable and any_null) blk: {
+        const encoded_cols = try aa.alloc(encoder.EncodedColumn, self.leaves.len);
+        for (self.leaves, encoded_cols) |leaf, *dst_enc| {
+            const ci = leaf.slot;
+            const field = self.out_schema[ci];
+            const elem = &out_elems[leaf.element];
+            const max_def = leaf.maxLevel();
+            const any_null = for (0..n) |r| {
+                if (try leaf.level(tiles, r) < max_def) break true;
+            } else false;
+            const defs: ?[]const u32 = if (any_null) blk: {
                 const d = try aa.alloc(u32, n);
-                for (d, 0..) |*o, r| o.* = @intFromBool(tiles.value(ci, r) != null);
+                for (d, 0..) |*o, r| o.* = try leaf.level(tiles, r);
                 break :blk d;
             } else null;
 
@@ -379,19 +412,17 @@ pub const ParquetSink = struct {
                         .wide => |x| x,
                         else => return error.SchemaMismatch,
                     } else 0;
-                    break :blk .{ .i128 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .i128 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .boolean => blk: {
                     const vals = try aa.alloc(bool, n);
                     for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.boolean else false;
-                    break :blk .{ .boolean = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .boolean = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .null_only => blk: {
-                    const null_defs = try aa.alloc(u32, n);
-                    @memset(null_defs, 0);
                     const vals = try aa.alloc(i32, n);
                     @memset(vals, 0);
-                    break :blk .{ .i32 = .{ .values = vals, .def_levels = null_defs, .max_def = 1, .has_nulls = n > 0 } };
+                    break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .int => |int_spec| blk: {
                     if (elem.type == .INT32) {
@@ -408,7 +439,7 @@ pub const ParquetSink = struct {
                                 o.* = @bitCast(u);
                             }
                         }
-                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                     }
                     const vals = try aa.alloc(i64, n);
                     for (vals, 0..) |*o, r| {
@@ -425,7 +456,7 @@ pub const ParquetSink = struct {
                             o.* = v.int;
                         }
                     }
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .float => blk: {
                     if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
@@ -436,26 +467,26 @@ pub const ParquetSink = struct {
                             std.mem.writeInt(u16, buf, @bitCast(half), .little);
                             o.* = buf;
                         }
-                        break :blk .{ .string = .{ .values = slices, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        break :blk .{ .string = .{ .values = slices, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                     }
                     if (elem.type == .FLOAT) {
                         const vals = try aa.alloc(f32, n);
                         for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
-                        break :blk .{ .f32 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        break :blk .{ .f32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                     }
                     const vals = try aa.alloc(f64, n);
                     for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.double else 0;
-                    break :blk .{ .f64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .f64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .date, .time, .timestamp => blk: {
                     if (elem.type == .INT32) {
                         const vals = try aa.alloc(i32, n);
                         for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| std.math.cast(i32, v.int) orelse return error.Overflow else 0;
-                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                     }
                     const vals = try aa.alloc(i64, n);
                     for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.int else 0;
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .int96 => blk: {
                     if (elem.type == .INT96) return error.INT96ReencodeNotSupported;
@@ -466,20 +497,19 @@ pub const ParquetSink = struct {
                         else
                             0;
                     }
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
                 .text, .binary, .uuid, .interval => blk: {
                     const strs = try aa.alloc([]const u8, n);
                     for (strs, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.bytes else "";
-                    break :blk .{ .string = .{ .values = strs, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                    break :blk .{ .string = .{ .values = strs, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
             };
-            const path = try aa.alloc([]const u8, 1);
-            path[0] = elem.name;
             dst_enc.* = try encoder.encodeColumn(aa, .{
                 .values = batch_col,
                 .schema_elem = elem,
-                .path_in_schema = path,
+                .path_in_schema = leaf.path,
+                .in_optional_group = leaf.around.len > 0,
                 .dictionary_bloom = false,
             });
         }
@@ -487,7 +517,7 @@ pub const ParquetSink = struct {
         // Compute final chunk offsets and clone footer metadata BEFORE writing external bytes so
         // an OOM here cannot leave half-written bytes without a RowGroup entry.
         try self.row_groups.ensureUnusedCapacity(a, 1);
-        const chunks = try aa.alloc(schema.ColumnChunk, self.out_schema.len);
+        const chunks = try aa.alloc(schema.ColumnChunk, encoded_cols.len);
         var next_pos: usize = if (self.header_written) self.bytes_written else self.bytes_written + magic.len;
         for (encoded_cols, chunks) |enc, *dst_chunk| {
             const dest_pos: i64 = @intCast(next_pos);
@@ -654,17 +684,17 @@ fn estimatedRowSetBytes(tiles: *const rows.RowSet, out_schema: C.Schema) usize {
 fn checkFrameSchema(
     frame_elems: []const schema.SchemaElement,
     out_schema: C.Schema,
-    prev_schema: ?[]const schema.SchemaElement,
+    elements: []const schema.SchemaElement,
+    leaves: []const Layout.Leaf,
 ) !void {
-    if (prev_schema) |prev| {
-        if (prev.len != frame_elems.len) return error.SchemaMismatch;
-        for (prev[1..], frame_elems[1..]) |*a, *b| {
-            if (!samePhysicalAndLogical(a, b)) return error.SchemaMismatch;
-        }
+    if (elements.len != frame_elems.len) return error.SchemaMismatch;
+    for (elements[1..], frame_elems[1..]) |*a, *b| {
+        if ((a.num_children orelse 0) != (b.num_children orelse 0) or !samePhysicalAndLogical(a, b)) return error.SchemaMismatch;
     }
-    if (frame_elems.len != out_schema.len + 1) return error.SchemaMismatch;
-    for (frame_elems[1..], out_schema) |*e, f| {
-        if (!frameElemMatchesField(e, f)) return error.SchemaMismatch;
+    for (leaves) |leaf| {
+        const e = &frame_elems[leaf.element];
+        if ((e.repetition_type != .REQUIRED) != leaf.nullable) return error.SchemaMismatch;
+        if (!storageMatchesField(e, out_schema[leaf.slot])) return error.SchemaMismatch;
     }
 }
 
@@ -687,12 +717,6 @@ fn samePhysicalAndLogical(a: *const schema.SchemaElement, b: *const schema.Schem
     }
     if (a.type == .FIXED_LEN_BYTE_ARRAY and a.type_length != b.type_length) return false;
     return true;
-}
-
-fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
-    const nullable = e.repetition_type != .REQUIRED;
-    if (nullable != f.nullable) return false;
-    return storageMatchesField(e, f);
 }
 
 fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
@@ -792,52 +816,118 @@ fn canEncodeAs(e: *const schema.SchemaElement, f: C.Field) bool {
 
 /// Settle the Parquet output schema once before the first row: names, types, and nullability come from `out_schema`,
 /// while physical storage and annotations (e.g. FLBA decimals, GEOMETRY) come from matching pass-through sources.
-pub fn buildLayout(arena: Allocator, out_schema: C.Schema, sources: []const ?schema.SchemaElement) !Layout {
+/// `sources`: for each slot what its file has for it, and before that for the groups around it.
+pub fn buildLayout(
+    arena: Allocator,
+    out_schema: C.Schema,
+    shape: ?[]const C.Bound.Shape,
+    sources: []const []const Element,
+) !Layout {
     std.debug.assert(sources.len == out_schema.len);
-    const elems = try arena.alloc(schema.SchemaElement, out_schema.len + 1);
-    elems[0] = .{
-        .type = null,
-        .type_length = null,
-        .repetition_type = null,
-        .name = "schema",
-        .num_children = @intCast(out_schema.len),
-        .converted_type = null,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
+    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources };
+    const all = shape orelse flat: {
+        const all = try arena.alloc(C.Bound.Shape, out_schema.len);
+        for (all, out_schema, 0..) |*one, field, slot|
+            one.* = .{ .name = field.name, .is = .{ .column = .{ .slot = slot, .nullable = field.nullable } } };
+        break :flat all;
     };
-    for (out_schema, sources, elems[1..]) |field, src_opt, *dst| {
-        if (src_opt) |src| {
-            if (storageMatchesField(&src, field) and canEncodeAs(&src, field)) {
-                var e = src;
-                e.name = field.name;
-                e.repetition_type = if (field.nullable) .OPTIONAL else .REQUIRED;
-                e.num_children = null;
-                if (src.logical_type_raw.len > 0) e.logical_type_raw = try arena.dupe(u8, src.logical_type_raw);
-                dst.* = e;
-                continue;
-            }
-        }
-        dst.* = buildSchemaElement(field);
-    }
-    return elems;
+    try build.elements.append(arena, groupElement("schema", null, all.len));
+    for (all) |one| _ = try build.add(one);
+    return .{ .elements = build.elements.items, .leaves = build.leaves.items };
 }
 
-fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElement {
-    const elems = try aa.alloc(schema.SchemaElement, out_schema.len + 1);
-    elems[0] = .{
+/// For an answer none of whose columns come from a file.
+fn flatLayout(arena: Allocator, out_schema: C.Schema) !Layout {
+    const none = try arena.alloc([]const Element, out_schema.len);
+    @memset(none, &.{});
+    return buildLayout(arena, out_schema, null, none);
+}
+
+const Build = struct {
+    arena: Allocator,
+    out_schema: C.Schema,
+    sources: []const []const Element,
+    elements: std.ArrayList(schema.SchemaElement) = .empty,
+    leaves: std.ArrayList(Layout.Leaf) = .empty,
+    path: std.ArrayList([]const u8) = .empty,
+    around: std.ArrayList(usize) = .empty,
+
+    /// Returns the slot of its first column.
+    fn add(b: *Build, one: C.Bound.Shape) !usize {
+        try b.path.append(b.arena, one.name);
+        defer _ = b.path.pop();
+        switch (one.is) {
+            .column => |column| {
+                if (column.slot >= b.out_schema.len) return error.BadColumn;
+                var field = b.out_schema[column.slot];
+                field.name = one.name;
+                field.nullable = column.nullable;
+                try b.leaves.append(b.arena, .{
+                    .slot = column.slot,
+                    .element = b.elements.items.len,
+                    .path = try b.arena.dupe([]const u8, b.path.items),
+                    .around = try b.arena.dupe(usize, b.around.items),
+                    .nullable = field.nullable or field.meaning == .null_only,
+                });
+                try b.elements.append(b.arena, try elementOf(b.arena, field, b.sources[column.slot]));
+                return column.slot;
+            },
+            .group => |group| {
+                if (group.fields.len == 0) return error.BadColumn;
+                if (group.there) |slot| {
+                    if (slot >= b.out_schema.len or b.out_schema[slot].meaning != .boolean) return error.BadColumn;
+                    try b.around.append(b.arena, slot);
+                }
+                defer if (group.there != null) {
+                    _ = b.around.pop();
+                };
+                const at = b.elements.items.len;
+                const how: schema.FieldRepetitionType = if (group.there == null) .REQUIRED else .OPTIONAL;
+                try b.elements.append(b.arena, groupElement(one.name, how, group.fields.len));
+                var first: ?usize = null;
+                for (group.fields) |field| {
+                    const slot = try b.add(field);
+                    if (first == null) first = slot;
+                }
+                // What else its file says of the group.
+                const own = b.sources[first.?];
+                if (own.len > b.path.items.len) {
+                    var e = own[b.path.items.len - 1];
+                    e.name = one.name;
+                    e.repetition_type = how;
+                    e.num_children = @intCast(group.fields.len);
+                    b.elements.items[at] = e;
+                }
+                return first.?;
+            },
+        }
+    }
+};
+
+fn groupElement(name: []const u8, how: ?schema.FieldRepetitionType, fields: usize) schema.SchemaElement {
+    return .{
         .type = null,
         .type_length = null,
-        .repetition_type = null,
-        .name = "schema",
-        .num_children = @intCast(out_schema.len),
+        .repetition_type = how,
+        .name = name,
+        .num_children = @intCast(fields),
         .converted_type = null,
         .scale = null,
         .precision = null,
         .field_id = null,
     };
-    for (out_schema, elems[1..]) |f, *e| e.* = buildSchemaElement(f);
-    return elems;
+}
+
+fn elementOf(arena: Allocator, field: C.Field, own: []const Element) !schema.SchemaElement {
+    if (own.len == 0) return buildSchemaElement(field);
+    const src = own[own.len - 1];
+    if (!storageMatchesField(&src, field) or !canEncodeAs(&src, field)) return buildSchemaElement(field);
+    var e = src;
+    e.name = field.name;
+    e.repetition_type = if (field.nullable) .OPTIONAL else .REQUIRED;
+    e.num_children = null;
+    if (src.logical_type_raw.len > 0) e.logical_type_raw = try arena.dupe(u8, src.logical_type_raw);
+    return e;
 }
 
 fn buildSchemaElement(f: C.Field) schema.SchemaElement {
@@ -1007,6 +1097,10 @@ fn makeFrameForRg(
     };
 }
 
+fn flatElements(arena: Allocator, out_schema: C.Schema) ![]schema.SchemaElement {
+    return arena.dupe(schema.SchemaElement, (try flatLayout(arena, out_schema)).elements);
+}
+
 fn makeTestParquet3Rgs(a: Allocator, out_schema: C.Schema) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1016,7 +1110,7 @@ fn makeTestParquet3Rgs(a: Allocator, out_schema: C.Schema) ![]u8 {
     errdefer out.deinit(a);
     try out.appendSlice(a, &magic);
 
-    const elems = try buildSchemaElements(aa, out_schema);
+    const elems = try flatElements(aa, out_schema);
     var rgs: std.ArrayList(schema.RowGroup) = .empty;
     var total_rows: i64 = 0;
 
@@ -1613,7 +1707,7 @@ test "parquet output: raw copy rejects truncated pages and strips untrusted page
             try hdr_w.writeStructEnd();
 
             const chunk = try std.mem.concat(aa, u8, &.{ hdr_w.bytes(), payload });
-            const elems = try buildSchemaElements(aa, &out_schema);
+            const elems = try flatElements(aa, &out_schema);
             const path = try aa.alloc([]const u8, 1);
             path[0] = "s";
             var encs = std.ArrayList(schema.Encoding).empty;
@@ -1757,7 +1851,7 @@ test "parquet output: untrusted multi-RG raw copy streams without buffering row 
     defer file_buf.deinit(a);
     try file_buf.appendSlice(a, &magic);
 
-    const elems = try buildSchemaElements(aa, &out_schema);
+    const elems = try flatElements(aa, &out_schema);
     var rgs = std.ArrayList(schema.RowGroup).empty;
     for (0..num_rgs) |_| {
         const pos: i64 = @intCast(file_buf.items.len);

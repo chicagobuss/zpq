@@ -980,3 +980,41 @@ test "spine read: S3 says where a page is damaged, also if its pages come one at
         try t.expectEqual(@as(u32, @intFromBool(chunk.dictionary_page_offset != null)), at.page);
     }
 }
+
+test "spine read: to find the first keys that appear S3 is asked for the first rows alone" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = "{\"id\":0}\n{\"id\":16}\n{\"id\":32}\n";
+    const groups_ = "{\"id\":0,\"n\":1}\n{\"id\":16,\"n\":1}\n{\"id\":32,\"n\":1}\n";
+    for ([_]struct { []const u8, []const u8, usize }{
+        // Where the groups are nothing but keys, that is all.
+        .{ "SELECT DISTINCT id FROM '" ++ url ++ "' LIMIT 3", keys, 1 },
+        .{ "SELECT id FROM '" ++ url ++ "' GROUP BY id LIMIT 3", keys, 1 },
+        // All eight row groups may have more rows of these.
+        .{ "SELECT id, count(*) AS n FROM '" ++ url ++ "' GROUP BY id LIMIT 3", groups_, 1 + 8 },
+    }) |case| {
+        const sql, const want, const gets = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        for ([_]bool{ false, true }) |ahead| {
+            var q: query.Query = undefined;
+            const workers: usize = if (ahead) 3 else 1;
+            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
+            defer q.deinit();
+            const before = f.server.gets;
+            var out: std.Io.Writer.Allocating = .init(a);
+            if (ahead) {
+                var lines: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+                _ = try q.run(t.allocator, lines.sink());
+            } else _ = try runOne(a, &q, 0, 1 << 20, &out.writer);
+            try t.expectEqualStrings(want, out.written());
+            // The next row group may be on its way before a worker has seen that the first is enough. A column comes in
+            // more than one part if several requests may be under way.
+            const cost = f.server.gets - before;
+            if (ahead) try t.expect(cost <= 3 * gets) else try t.expectEqual(gets, cost);
+        }
+    }
+}

@@ -1,5 +1,5 @@
-//! Groups in the order of their key with a LIMIT: a first read finds which keys can be among them, and the groups of all
-//! others are never made. Nobody may notice, neither by the answer nor by an error.
+//! Groups with a LIMIT, in the order of their key or in none: a first read finds which keys can be among them, and the
+//! groups of all others are never made. Nobody may notice, neither by the answer nor by an error.
 const std = @import("std");
 const c = @import("contract.zig");
 const parquet = @import("output/parquet.zig");
@@ -129,6 +129,25 @@ test "first groups: the same as when all groups are made" {
         "SELECT k, sum(v) FILTER (WHERE v < 100) AS s FROM '{s}' GROUP BY k ORDER BY k LIMIT 3",
         "SELECT sum(v) AS s FROM '{s}' WHERE k > 700 GROUP BY k ORDER BY k LIMIT 3",
         "SELECT k FROM '{s}' WHERE v > 5000 GROUP BY k ORDER BY k LIMIT 3",
+        // Those that appear first.
+        "SELECT k, sum(v) AS s FROM '{s}' GROUP BY k LIMIT 3",
+        "SELECT k, sum(v) AS s FROM '{s}' GROUP BY k LIMIT 30 OFFSET 70", // a NULL is among them
+        "SELECT d, sum(v) AS s FROM '{s}' GROUP BY d LIMIT 900", // in more than one row group
+        "SELECT d, sum(v) AS s FROM '{s}' GROUP BY d LIMIT 2500", // more than there are
+        "SELECT d, count(*) AS n FROM '{s}' GROUP BY d LIMIT 60",
+        "SELECT s, count(DISTINCT v) AS n FROM '{s}' GROUP BY s LIMIT 5",
+        "SELECT s, k, max(d) AS m FROM '{s}' GROUP BY s, k LIMIT 9",
+        "SELECT k, sum(v) AS s FROM '{s}' WHERE v < 100 GROUP BY k LIMIT 40",
+        "SELECT k, sum(v) FILTER (WHERE v < 100) AS s FROM '{s}' GROUP BY k LIMIT 3",
+        "SELECT k, sum(v) AS s FROM '{s}' WHERE v > 5000 GROUP BY k LIMIT 3",
+        "SELECT s FROM (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k LIMIT 5) ORDER BY s",
+        // Groups that are nothing but keys.
+        "SELECT k FROM '{s}' GROUP BY k LIMIT 7",
+        "SELECT DISTINCT d FROM '{s}' LIMIT 60 OFFSET 5",
+        "SELECT DISTINCT k FROM '{s}' LIMIT 900",
+        "SELECT DISTINCT d FROM '{s}' LIMIT 2500",
+        "SELECT DISTINCT s, d, k FROM '{s}' LIMIT 20",
+        "SELECT DISTINCT k FROM '{s}' WHERE v < 100 LIMIT 40",
     }) |form| {
         errdefer std.debug.print("in {s}\n", .{form});
         const a = file.arena.allocator();
@@ -136,6 +155,56 @@ test "first groups: the same as when all groups are made" {
         const want = try run(a, sql, .{ .workers = 1, .scan_all = true }, null);
         try t.expect(!want.failed and !want.first);
         for ([_]usize{ 1, 4 }) |workers| for ([_]?usize{ null, 32 << 20 }) |memory| {
+            const got = try run(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true }, null);
+            try t.expectEqualStrings(want.said, got.said);
+            try t.expect(got.first);
+        };
+    }
+}
+
+test "first groups: if the first rows don't have enough of them, the others are looked at too" {
+    var file: File = undefined;
+    try file.init();
+    defer file.deinit();
+    const a = file.arena.allocator();
+    // Longer than the first look: the second key comes after it, in the last of four row groups.
+    const len = 50_000;
+    const same = 3 * len + 100;
+    try t.expect(same > c.GroupPlan.First.look);
+    const out = try parquet.ParquetSink.init(a, &.{ .{ .name = "k", .meaning = .{ .int = .{} } }, .{
+        .name = "v",
+        .meaning = .{ .int = .{} },
+    } }, null);
+    defer out.deinit();
+    out.options.cuts.rows = len;
+    const sink = out.sink();
+    const ks = try a.alloc(i64, len);
+    const vs = try a.alloc(i64, len);
+    for (0..4) |group| {
+        for (ks, vs, group * len..) |*k, *v, i| {
+            k.* = if (i < same) 7 else @intCast(i);
+            v.* = if (i < same) 1 else @intCast(i % 5);
+        }
+        try sink.write(sink.ctx, .{ .tile = .{ .len = len, .columns = &.{
+            .{ .data = .{ .int = ks } },
+            .{ .data = .{ .int = vs } },
+        } } });
+    }
+    try sink.commit(sink.ctx);
+    try file.tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = out.committed });
+    for ([_][]const u8{
+        "SELECT DISTINCT k, v FROM '{s}' LIMIT 1",
+        "SELECT DISTINCT k, v FROM '{s}' LIMIT 2",
+        "SELECT DISTINCT k FROM '{s}' LIMIT 5 OFFSET 1",
+        "SELECT k, count(*) AS n FROM '{s}' GROUP BY k LIMIT 1",
+        "SELECT k, count(*) AS n FROM '{s}' GROUP BY k LIMIT 2",
+        "SELECT v, k, count(*) AS n FROM '{s}' GROUP BY v, k LIMIT 3",
+    }) |form| {
+        errdefer std.debug.print("in {s}\n", .{form});
+        const sql = try file.of(form);
+        const want = try run(a, sql, .{ .workers = 1, .scan_all = true }, null);
+        try t.expect(!want.failed and !want.first);
+        for ([_]usize{ 1, 8 }) |workers| for ([_]?usize{ null, 40 << 20 }) |memory| {
             const got = try run(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true }, null);
             try t.expectEqualStrings(want.said, got.said);
             try t.expect(got.first);
@@ -154,6 +223,12 @@ test "first groups: what fails for a group that nobody asked for still fails" {
         .{ "SELECT x FROM (SELECT k, 1 // k AS x FROM '{s}' GROUP BY k) ORDER BY k DESC NULLS LAST LIMIT 1", true },
         .{ "SELECT k, sum(1 // k) AS x FROM '{s}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 1", true },
         .{ "SELECT k, sum(v) AS x FROM '{s}' WHERE 1 // k = 0 GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 1", true },
+        // A key after those that are wanted fails: in the WHERE, in the SELECT below, in a call or by itself.
+        .{ "SELECT k, count(*) AS n FROM '{s}' WHERE 1 // (k - 1400) < 5 GROUP BY k LIMIT 1", true },
+        .{ "SELECT DISTINCT k FROM '{s}' WHERE 1 // (k - 1400) < 5 LIMIT 1", true },
+        .{ "SELECT k, sum(y) AS n FROM (SELECT k, 1 // (k - 1400) AS y FROM '{s}') GROUP BY k LIMIT 1", true },
+        .{ "SELECT k, sum(1 // (k - 1400)) AS n FROM '{s}' GROUP BY k LIMIT 1", true },
+        .{ "SELECT DISTINCT k, 1 // (k - 1400) AS y FROM '{s}' LIMIT 1", true },
         // This can't fail, but the plan only knows it of plain columns.
         .{ "SELECT v % 3 AS r, k, count(*) AS n FROM '{s}' GROUP BY v % 3, k ORDER BY k, r LIMIT 9", false },
         // Counts of texts are looked for in much the same way. One text comes only once.
@@ -184,18 +259,21 @@ test "first groups: with a wrong footer the answer is the same at every memory l
         const from: i64 = @intCast(group * 5 % groups * 200);
         one.* = if (group == 0) .{ 5000, 6000 } else .{ from, from + 499 };
     }
-    for ([_][]const u8{
-        "SELECT k, count(*) AS n FROM '{s}' GROUP BY k ORDER BY k LIMIT 2",
+    for ([_]struct { []const u8, bool }{
+        .{ "SELECT k, count(*) AS n FROM '{s}' GROUP BY k ORDER BY k LIMIT 2", true },
         // Here the last phase, whose rows go out, reads a file too.
-        "SELECT v FROM '{s}' WHERE k = (SELECT k FROM '{s}' GROUP BY k ORDER BY k LIMIT 1)",
-        "SELECT v FROM '{s}' WHERE k = (SELECT k FROM '{s}' ORDER BY k LIMIT 1)",
-    }) |form| {
+        .{ "SELECT v FROM '{s}' WHERE k = (SELECT k FROM '{s}' GROUP BY k ORDER BY k LIMIT 1)", true },
+        .{ "SELECT v FROM '{s}' WHERE k = (SELECT k FROM '{s}' ORDER BY k LIMIT 1)", true },
+        // Which keys come first is up to the rows. The footer isn't asked, nor whether it has those that were found.
+        .{ "SELECT k, count(*) AS n FROM '{s}' GROUP BY k LIMIT 2", false },
+    }) |case| {
+        const form, const misled = case;
         errdefer std.debug.print("in {s}\n", .{form});
         const sql = try file.of(form);
         const right = try run(a, sql, .{ .workers = 1, .scan_all = true }, &claims);
         const want = try run(a, sql, .{ .workers = 1 }, &claims);
         try t.expect(!right.failed and !want.failed);
-        try t.expect(!std.mem.eql(u8, right.said, want.said)); // else this shows nothing
+        try t.expectEqual(misled, !std.mem.eql(u8, right.said, want.said)); // else this shows nothing
         var refused: usize = 0;
         var answered: usize = 0;
         // What can't be taken back begins with another attempt if there is a limit.

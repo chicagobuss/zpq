@@ -293,6 +293,9 @@ pub fn open(
     var group_arena: Arena = .init(lease.allocator);
     defer group_arena.deinit();
     var i: usize = 0;
+    // The end of what is read, and how many rows there are up to it.
+    var end: usize = 0;
+    var before: usize = 0;
     for (files, 0..) |*f, path| {
         if (f.batches) |bs| {
             for (bs, 0..) |b, at| {
@@ -301,6 +304,8 @@ pub fn open(
                 r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = b, .nothing = segment.judge(cuts) == .none };
                 if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
                 i += 1;
+                if (plan.reaches(before)) end = i;
+                if (!r.pieces[i - 1].nothing) before +|= b.rows;
             }
             continue;
         }
@@ -314,8 +319,11 @@ pub fn open(
             r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
+            if (plan.reaches(before)) end = i;
+            if (left) |segment| before +|= segment.rows;
         }
     }
+    r.pieces = r.pieces[0..end];
     if (by) |one| if (total > 0) {
         if (try best.visits(a, one, source.schema, looks)) |visits| {
             const pieces = try a.alloc(Piece, total);

@@ -28,6 +28,7 @@ const tables = [_]c.Source{
     .{ .name = "dim", .schema = dim, .versions = &.{"1"}, .replayable = true },
     .{ .name = "far", .schema = columns, .versions = &.{"1"}, .replayable = true, .remote = true },
     .{ .name = "unpinned", .schema = columns, .replayable = true },
+    .{ .name = "once", .schema = columns },
     .{ .name = "few", .schema = columns, .versions = &.{"1"}, .replayable = true, .facts = .{
         .segments = 100,
         .about = known(&.{ .{}, .{ .distinct_upper = 40 }, .{}, .{} }),
@@ -2096,6 +2097,43 @@ test "plan: the first groups by a key are made only once it is known which keys 
     );
 }
 
+test "plan: groups in no order are looked for in the first rows, and that is all if they are nothing but keys" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const a = arena.allocator();
+    const by_two = "SELECT a, b, sum(d) AS s FROM t GROUP BY a, b LIMIT 3 OFFSET 2";
+    const some = try explained(a, parse, by_two, .{ .workers = 2 });
+    try expectBegins(some, "attempt 0",
+        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 2 if memory runs out
+        \\  phase 0, 1 worker
+        \\    from [1] t (a), about the first 131072 rows
+        \\    =>    [2] group by a, only the first 5 to appear
+        \\  phase 1
+        \\    from [0] t (a, b, d), a only as found in [2]
+        \\    =>    [3] group by a, b: sum(d), general loop
+        \\
+    );
+    const all = try explained(a, parse, "SELECT DISTINCT a, b FROM t WHERE a > 1 LIMIT 3", .{ .workers = 2 });
+    try expectBegins(all, "attempt 0",
+        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 2 if memory runs out
+        \\  phase 0, 1 worker
+        \\    from [0] t (a, b) as codes, about the first 131072 rows, a > 1; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [2] group by a, b, only the first 3 to appear
+        \\  phase 1, 1 worker or more, as what it reads is worth
+        \\    from [2] what it holds
+        \\
+    );
+}
+
+/// What is said from the line that begins with `from` on.
+fn expectBegins(said: []const u8, from: []const u8, want: []const u8) !void {
+    const got = said[std.mem.indexOf(u8, said, from).?..];
+    try t.expectEqualStrings(want, got[0..@min(want.len, got.len)]);
+}
+
 /// Whether the plan first looks for which groups there can be: by their key, or by their count.
 fn quickLoop(sql: []const u8) !std.meta.Tag(c.GroupPlan.Loop) {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -2120,6 +2158,29 @@ test "plan: groups are left out only where nobody can tell" {
         .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 4096", .first },
         .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 4097", .general },
         .{ "SELECT b, sum(d) AS s FROM few GROUP BY b ORDER BY b LIMIT 9", .first },
+        // The same for those that appear first. With several keys, one that has enough values does.
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a LIMIT 5", .first },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a LIMIT 4097", .general },
+        .{ "SELECT b, sum(d) AS s FROM few GROUP BY b LIMIT 9", .first },
+        .{ "SELECT b, sum(d) AS s FROM few GROUP BY b LIMIT 10", .coded },
+        .{ "SELECT b, a, sum(d) AS s FROM few GROUP BY b, a LIMIT 10", .first },
+        .{ "SELECT a + 1 AS k, sum(d) AS s FROM t GROUP BY a + 1 LIMIT 5", .general },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a HAVING sum(d) > 1 LIMIT 5", .general },
+        .{ "SELECT a, sum(d) AS s FROM unpinned GROUP BY a LIMIT 5", .general },
+        .{ "SELECT a, sum(d) AS s FROM t WHERE 1 // a > 0 GROUP BY a LIMIT 5", .general },
+        .{ "SELECT a, 1 // a AS x FROM t GROUP BY a LIMIT 5", .general },
+        // Nothing but keys: there is no second read that the first has to agree with.
+        .{ "SELECT DISTINCT b, a FROM t LIMIT 5", .first },
+        .{ "SELECT DISTINCT a + 1 AS x FROM t LIMIT 5", .general },
+        .{ "SELECT DISTINCT a FROM unpinned LIMIT 5", .first },
+        .{ "SELECT DISTINCT a FROM unpinned ORDER BY a LIMIT 5", .first },
+        // But if there are too few, the rows are read again from the beginning.
+        .{ "SELECT DISTINCT a FROM once LIMIT 5", .general },
+        .{ "SELECT DISTINCT a FROM once ORDER BY a LIMIT 5", .general },
+        .{ "SELECT a FROM once GROUP BY a LIMIT 5", .general },
+        .{ "SELECT DISTINCT a FROM t WHERE 1 // a > 0 LIMIT 5", .general },
+        .{ "SELECT DISTINCT b FROM few LIMIT 40", .first },
+        .{ "SELECT DISTINCT b FROM few LIMIT 41", .coded },
         // The key isn't a column of the file, or others need the groups too, or some of them drop out.
         .{ "SELECT a + 1 AS k, sum(d) AS s FROM t GROUP BY a + 1 ORDER BY k LIMIT 5", .general },
         .{ "SELECT a, sum(d) AS s FROM t GROUP BY a HAVING sum(d) > 1 ORDER BY a LIMIT 5", .general },

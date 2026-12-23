@@ -151,6 +151,7 @@ pub const Explain = struct {
                 }
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
+                if (read.first_rows) |rows_| try e.out.print(", about the first {d} rows", .{rows_});
                 for (read.cuts) |cut| try e.leftOut(source, cut);
                 if (read.best_first) |by| try e.out.print("; {s} {s} first{s}", .{
                     if (by.direction == .asc) "smallest" else "largest",
@@ -167,11 +168,14 @@ pub const Explain = struct {
                     try e.group(g.keys, g.totals);
                     switch (g.loop) {
                         .candidates => |wanted| try e.out.print(", only candidates for the {d} largest", .{wanted}),
-                        .first => |first| try e.out.print(", only the {s} {d}{s}", .{
-                            if (first.direction == .asc) "smallest" else "largest",
-                            first.wanted,
-                            if (first.nulls == .first) ", null before them" else "",
-                        }),
+                        .first => |first| switch (first.order) {
+                            .appearance => try e.out.print(", only the first {d} to appear", .{first.wanted}),
+                            .by_value => |by| try e.out.print(", only the {s} {d}{s}", .{
+                                if (by.direction == .asc) "smallest" else "largest",
+                                first.wanted,
+                                if (by.nulls == .first) ", null before them" else "",
+                            }),
+                        },
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
                     if (g.enough) |enough| {

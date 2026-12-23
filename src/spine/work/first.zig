@@ -8,6 +8,10 @@
 //! And where many rows have only a few keys, this isn't worth it. What a footer promises need not be true, and what is
 //! never read can't be damaged, so neither may depend on which worker was quick. Hence each segment's keys stay by
 //! themselves until all segments before it are in, and only those before it have a say.
+//!
+//! Without the ORDER BY the first three groups are those whose first rows come first. Then the first few rows are
+//! likely to have them all, and the read ends in the middle of a segment. If there aren't enough among the first so
+//! many rows, it isn't worth it either.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -19,9 +23,10 @@ const Lock = @import("turns.zig").Lock;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const mark = @import("../shapes.zig").mark;
 const Part = groups.Part;
+const look = c.GroupPlan.First.look;
 
-/// If so many rows that are kept don't have as many keys as are wanted, there are only a few in all. Then it is no use to
-/// look for the first of them, and another plan takes over.
+/// By value: if so many rows that are kept don't have as many keys as are wanted, there are only a few in all. Then it
+/// is no use to look for the first of them, and another plan takes over.
 const many_rows = 128 << 10;
 /// So many keys more than are wanted come together, at the least, before the last of them are dropped.
 const least_more = 64;
@@ -32,7 +37,11 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     errdefer a.destroy(s);
     const plan = step.op.group;
     s.* = .{
-        .key = .{ .expr = plan.keys[0], .direction = plan.loop.first.direction, .nulls = plan.loop.first.nulls },
+        .keys = plan.keys,
+        .by = switch (plan.loop.first.order) {
+            .appearance => null,
+            .by_value => |by| .{ .expr = plan.keys[0], .direction = by.direction, .nulls = by.nulls },
+        },
         .wanted = plan.loop.first.wanted,
         .evaluator = evaluator,
         .a = a,
@@ -50,7 +59,9 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
 
 const First = struct {
     const Reply = stage.Reply(@This());
-    key: c.SortKey,
+    keys: []const c.ProgramId,
+    /// What their order goes by if that is the value of the only one.
+    by: ?c.SortKey,
     wanted: usize,
     evaluator: c.Evaluator,
     a: std.mem.Allocator,
@@ -71,7 +82,7 @@ const First = struct {
     /// Doing that again could say something else.
     over: bool = false,
 
-    const Segment = struct { kept: Part, seen: u64, rest: c.Rest };
+    const Segment = struct { kept: Part, seen: u64, late: bool, rest: c.Rest };
 
     pub const Worker = struct {
         shared: *First,
@@ -82,30 +93,54 @@ const First = struct {
         full: bool = false,
         /// How many rows of the segment were kept.
         seen: u64 = 0,
+        /// By appearance: whether one of them comes after those that are looked at.
+        late: bool = false,
 
         pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             w.scratch.clear();
-            const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = 0 };
-            const key: [1]c.Column = .{try s.evaluator.eval(s.key.expr, input, lease)};
+            const a = w.scratch.allocator();
+            const keys = try a.alloc(c.Column, s.keys.len);
+            const lease: c.Lease = .{ .allocator = a, .bytes = 0 };
+            for (keys, s.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
             var from: usize = 0;
             while (from < input.len) : (from += rows.block) {
+                if (s.by == null and (w.late or w.kept.len() >= s.wanted)) break;
                 const n = @min(rows.block, input.len - from);
                 var room: [rows.block]u32 = undefined;
-                const some = w.wanted(&key, input.keep, from, n, &room);
+                var some = w.wanted(keys, input.keep, from, n, &room);
+                if (s.by == null) while (some.len > 0 and input.first + some[some.len - 1] >= look) {
+                    w.late = true;
+                    some.len -= 1;
+                };
                 if (some.len == 0) continue;
                 const lanes: rows.Lanes = .of(some);
                 var hashes: [rows.block]u64 = undefined;
                 var numbers: [rows.block]u32 = undefined;
-                rows.hash(.{ .columns = &key }, lanes.indices(), .equal, hashes[0..some.len], null);
-                try w.kept.findAll(&key, input, lanes, hashes[0..some.len], numbers[0..some.len]);
+                rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes[0..some.len], null);
+                try w.kept.findAll(keys, input, lanes, hashes[0..some.len], numbers[0..some.len]);
+                if (s.by == null) continue;
                 const most = if (w.full) s.wanted +| @max(s.wanted, least_more) else s.wanted;
                 if (w.kept.len() >= most) {
                     try s.drop(&w.kept);
                     w.full = true;
                 }
             }
-            return .{};
+            return if (s.by == null) w.passOn(input.segment) else .{};
+        }
+
+        /// By appearance: if all segments before this one are in, its keys count at once.
+        fn passOn(w: *Worker, segment: u64) !Reply {
+            const s = w.shared;
+            s.lock.take();
+            defer s.lock.give();
+            if (s.over or segment != s.next) return .{};
+            errdefer s.over = true;
+            try s.join(&w.kept);
+            const reply: Reply = if (s.enough()) .{ .enough = segment } else //
+                if (w.late) .{ .flow = .{ .not_proven = .proof } } else return .{};
+            s.over = true;
+            return reply;
         }
 
         /// The lanes, among `n` from `from` on, whose key can still be one of the first.
@@ -122,7 +157,8 @@ const First = struct {
             var some: [rows.block / 64]u64 = undefined;
             const left = if (w.full) left: {
                 mark(.first_keys_only, n);
-                sort.filterChunk((&s.key)[0..1], key, &w.kept, s.wanted - 1, from, n, all[0..words], true, some[0..words]);
+                const by = (&s.by.?)[0..1];
+                sort.filterChunk(by, key, &w.kept, s.wanted - 1, from, n, all[0..words], true, some[0..words]);
                 break :left &some;
             } else &all;
             var len: usize = 0;
@@ -143,10 +179,11 @@ const First = struct {
             if (s.over) return .{};
             const n: usize = @intCast(segment - s.next);
             while (s.waiting.items.len <= n) try s.waiting.append(s.a, null);
-            s.waiting.items[n] = .{ .kept = w.kept, .seen = w.seen, .rest = rest orelse .{} };
+            s.waiting.items[n] = .{ .kept = w.kept, .seen = w.seen, .late = w.late, .rest = rest orelse .{} };
             w.kept = .init(s.a, &s.layout);
             w.full = false;
             w.seen = 0;
+            w.late = false;
             // A segment that found no room to wait here fails alone. Those before it may still be enough.
             errdefer s.over = true;
             const reply = try s.settle();
@@ -160,17 +197,17 @@ const First = struct {
         const found = &s.found.list[0];
         while (s.waiting.items.len > 0) {
             const segment = if (s.waiting.items[0]) |*segment| segment else return .{};
-            for (0..segment.kept.len()) |group| _ = try found.take(&segment.kept, group);
-            if (found.len() >= s.wanted) try s.drop(found);
+            try s.join(&segment.kept);
             s.seen += segment.seen;
+            const late = segment.late;
             const best = segment.rest.best;
-            segment.kept.deinit();
             _ = s.waiting.orderedRemove(0);
             s.next += 1;
-            if (found.len() < s.wanted) {
-                if (s.seen >= many_rows) return .{ .flow = .{ .not_proven = .proof } };
+            if (!s.enough()) {
+                if (if (s.by == null) late else s.seen >= many_rows) return .{ .flow = .{ .not_proven = .proof } };
                 continue;
             }
+            if (s.by == null) return .{ .enough = s.next - 1 };
             const column = best orelse continue;
             // Another row with the last key changes nothing.
             if (s.order(found.value(0, s.wanted - 1), rows.value(column, 0)) != .gt) return .{ .enough = s.next - 1 };
@@ -178,8 +215,23 @@ const First = struct {
         return .{};
     }
 
+    /// Add the first keys of the segment that is next, or of its next rows, and leave none there.
+    fn join(s: *First, kept: *Part) !void {
+        const found = &s.found.list[0];
+        for (0..kept.len()) |group| {
+            if (s.by == null and s.enough()) break;
+            _ = try found.take(kept, group);
+        }
+        if (s.by != null and s.enough()) try s.drop(found);
+        kept.deinit();
+    }
+
+    fn enough(s: *const First) bool {
+        return s.found.list[0].len() >= s.wanted;
+    }
+
     fn order(s: *const First, x: ?rows.Value, y: ?rows.Value) std.math.Order {
-        return rows.order(x, y, s.key.direction == .desc, s.key.nulls == .first);
+        return rows.order(x, y, s.by.?.direction == .desc, s.by.?.nulls == .first);
     }
 
     /// Drop all but the first `wanted` keys, and number those in their order.
@@ -203,6 +255,8 @@ const First = struct {
     pub fn seal(s: *First) !c.Outcome {
         // What still waits, or is with a worker, comes after there was enough.
         std.debug.assert(s.over or s.waiting.items.len == 0);
+        // The read may have ended before the source did.
+        if (s.by == null and !s.enough()) return .{ .not_proven = .proof };
         s.letGo();
         try s.found.list[0].finish();
         try s.found.count(s.a);
@@ -307,6 +361,20 @@ fn Input(comptime lane: c.Lane) type {
             return firstOf(all.items, by, wanted);
         }
 
+        /// The first keys to appear, in that order. Null if there aren't enough among the rows that are looked at.
+        fn appearing(input: Self, a: std.mem.Allocator, wanted: usize) !?[]const ?rows.Value {
+            var all: std.ArrayList(?rows.Value) = .empty;
+            for (input.segments) |segment| for (segment, 0..) |key, i| if (kept(i)) {
+                if (i >= look) return null;
+                const new = for (all.items) |one| {
+                    if (rows.order(one, value(key), false, false) == .eq) break false;
+                } else true;
+                if (new) try all.append(a, value(key));
+                if (all.items.len == wanted) return all.items;
+            };
+            return null;
+        }
+
         fn kept(i: usize) bool {
             return i % 5 != 3;
         }
@@ -326,7 +394,8 @@ fn Input(comptime lane: c.Lane) type {
             return .{ .valid = valid, .data = .{ .dictionary = .{ .codes = codes, .values = plain } } };
         }
 
-        fn begin(a: std.mem.Allocator, by: c.SortKey, wanted: usize, workers: usize) !c.RunningStep {
+        /// Without `by` the first keys are those that appear first.
+        fn begin(a: std.mem.Allocator, by: ?c.SortKey, wanted: usize, workers: usize) !c.RunningStep {
             const step: c.Step = .{
                 .relation = .of(0),
                 .inputs = &.{},
@@ -337,9 +406,15 @@ fn Input(comptime lane: c.Lane) type {
                     else => comptime unreachable,
                 }, .nullable = true }},
                 .op = .{ .group = .{
-                    .keys = &.{by.expr},
+                    .keys = &.{.of(0)},
                     .totals = &.{},
-                    .loop = .{ .first = .{ .wanted = wanted, .direction = by.direction, .nulls = by.nulls } },
+                    .loop = .{ .first = .{
+                        .wanted = wanted,
+                        .order = if (by) |own|
+                            .{ .by_value = .{ .direction = own.direction, .nulls = own.nulls } }
+                        else
+                            .appearance,
+                    } },
                 } },
             };
             return start(step, &.{}, .{ .allocator = a, .bytes = 0 }, workers, .{ .ctx = "", .evaluate = passOn });
@@ -352,7 +427,7 @@ fn Input(comptime lane: c.Lane) type {
             arena: std.mem.Allocator,
             a: std.mem.Allocator,
             r: std.Random,
-            by: c.SortKey,
+            by: ?c.SortKey,
             wanted: usize,
             workers: usize,
             bests: bool,
@@ -383,24 +458,34 @@ fn Input(comptime lane: c.Lane) type {
                 for (0..len) |i| if (kept(at[n].row + i)) {
                     keep[i / 64] |= @as(u64, 1) << @intCast(i % 64);
                 };
-                _ = try w.tile(w.ctx, .{
+                const reply = try w.tile(w.ctx, .{
                     .columns = &.{try column(arena, all[at[n].row..][0..len], segment % 2 == 1)},
                     .len = len,
                     .segment = segment,
                     .first = at[n].row,
                     .keep = keep,
                 });
+                if (reply.flow == .not_proven) return .{ .outcome = null, .last = segment };
+                if (reply.enough) |enough| {
+                    // Nobody goes on in a segment that isn't needed to its end.
+                    last = @min(last, @as(usize, @intCast(enough)));
+                    for (at) |*one| if (one.segment != null and one.segment.? >= last) {
+                        one.segment = null;
+                    };
+                    continue;
+                }
                 at[n].row += len;
                 if (at[n].row < all.len) continue;
                 at[n].segment = null;
-                const rest: c.Rest = if (segment + 1 == input.segments.len) .{} else //
+                const rest: ?c.Rest = if (!bests) null else if (segment + 1 == input.segments.len) .{} else //
                     .{ .best = try column(arena, input.best[segment + 1 ..][0..1], false) };
-                const answer = try w.endSegment(w.ctx, segment, if (bests) rest else null);
+                const answer = try w.endSegment(w.ctx, segment, rest);
                 if (answer.flow == .not_proven) return .{ .outcome = null, .last = segment };
                 if (answer.enough) |enough| last = @min(last, @as(usize, @intCast(enough)));
             }
             const table = switch (try store.seal(store.ctx)) {
                 .sealed => |product| product.groups,
+                .not_proven => return .{ .outcome = null, .last = last },
                 else => return error.UnexpectedOutcome,
             };
             const numbers = try arena.alloc(usize, table.len);
@@ -414,7 +499,7 @@ fn Input(comptime lane: c.Lane) type {
                     text.bytes = try arena.dupe(u8, text.bytes);
                 };
             }
-            const sorted = try firstOf(values, by, wanted);
+            const sorted = if (by) |own| try firstOf(values, own, wanted) else values;
             try t.expectEqual(values.len, sorted.len); // no key twice, and no more than are wanted
             return .{ .outcome = sorted, .last = last };
         }
@@ -559,7 +644,58 @@ test "first keys: a segment that finds no room to wait doesn't keep those before
     try t.expect(fails > 2);
 }
 
-fn short(a: std.mem.Allocator, input: Input(.bytes), by: c.SortKey) !void {
+test "first keys to appear: the same as from going through the rows one after another" {
+    var prng: std.Random.DefaultPrng = .init(14);
+    const r = prng.random();
+    var early: usize = 0;
+    inline for (.{ .int, .double, .bytes }) |lane| for (0..40) |round| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const wanted = ([_]usize{ 1, 3, 70, 500, 900 })[round % 5];
+        const any: c.SortKey = .{ .expr = .of(0), .direction = .asc, .nulls = .last };
+        const input: Input(lane) = try .random(a, r, any, 1200, true);
+        const want = try input.appearing(a, wanted);
+        for ([_]usize{ 1, 3, 9 }) |workers| {
+            const got = try input.found(a, t.allocator, r, null, wanted, workers, false);
+            try t.expectEqual(want == null, got.outcome == null);
+            if (want) |keys| try expectSame(keys, got.outcome.?);
+            early += @intFromBool(got.last == 0);
+        }
+    };
+    try t.expect(early > 100);
+}
+
+test "first keys to appear: they have to be among so many rows of a segment, whoever reads it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(15);
+    const r = prng.random();
+    const long = try a.alloc(?i64, look + 3000);
+    const other = try a.dupe(?i64, &.{ 1, 7, 8 });
+    for ([_]usize{ 5, look - 1, look, look + 2500 }) |second| {
+        @memset(long, 1);
+        long[second] = 2;
+        for ([_][]const []const ?i64{
+            &.{ long, other },
+            &.{ long[0..10], long, other },
+            &.{ other[0..1], long, long, other },
+        }) |segments| {
+            const input: Input(.int) = .{ .segments = segments, .best = &.{} };
+            const want = try input.appearing(a, 2);
+            const soon = segments[0].len == 10 and second == 5;
+            try t.expectEqual(second < look or soon, want != null);
+            for ([_]usize{ 1, 2, 4 }) |workers| for (0..5) |_| {
+                const got = try input.found(a, t.allocator, r, null, 2, workers, false);
+                try t.expectEqual(want == null, got.outcome == null);
+                if (want) |keys| try expectSame(keys, got.outcome.?);
+            };
+        }
+    }
+}
+
+fn short(a: std.mem.Allocator, input: Input(.bytes), by: ?c.SortKey) !void {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var prng: std.Random.DefaultPrng = .init(1);
@@ -573,5 +709,5 @@ test "first keys: running out of memory anywhere loses nothing" {
     const by: c.SortKey = .{ .expr = .of(0), .direction = .asc, .nulls = .first };
     var input: Input(.bytes) = try .random(arena.allocator(), prng.random(), by, 40, true);
     input.segments = input.segments[0..3];
-    try t.checkAllAllocationFailures(t.allocator, short, .{ input, by });
+    for ([_]?c.SortKey{ by, null }) |order| try t.checkAllAllocationFailures(t.allocator, short, .{ input, order });
 }

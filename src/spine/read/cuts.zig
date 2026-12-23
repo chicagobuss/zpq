@@ -180,13 +180,79 @@ fn match(a: A, values: C.Plain, valid: []const u64, keys: C.Plain) ![]const u64 
             const bits = try a.alloc(u64, @max(1, (list.len + 63) / 64));
             @memset(bits, 0);
             const T = @TypeOf(list[0]);
-            for (list, 0..) |v, i| if (C.isSet(valid, i)) {
-                if (std.sort.binarySearch(T, wanted, v, order(T)) != null) set(bits, i);
-            };
+            const sieve: Sieve = try .init(a, T, wanted, list.len);
+            for (bits[0 .. (list.len + 63) / 64], 0..) |*word, k| {
+                var maybe: u64 = 0;
+                const some = list[k * 64 .. @min(list.len, (k + 1) * 64)];
+                for (some, 0..) |v, i| {
+                    // Where there is a NULL this can be anything, and so no text to look at.
+                    if (T == C.Text and !C.isSet(valid, k * 64 + i)) continue;
+                    maybe |= sieve.mayHave(T, v) << @intCast(i);
+                }
+                if (valid.len > 0) maybe &= valid[k];
+                while (maybe != 0) : (maybe &= maybe - 1) {
+                    const i: u6 = @intCast(@ctz(maybe));
+                    if (std.sort.binarySearch(T, wanted, some[i], order(T)) != null) word.* |= @as(u64, 1) << i;
+                }
+            }
             return bits;
         },
     }
 }
+
+/// Says of most values that aren't among some keys that they aren't, with a look at one bit. To search the keys takes
+/// a branch for every bit of their number, and about half of those are guessed incorrectly.
+const Sieve = struct {
+    bits: []u64,
+    shift: u6,
+
+    /// Of so many bits each key has one. More of them let fewer values through.
+    const bits_a_key = 32;
+    /// It has to stay in the smallest cache. With more keys it lets more through, up to all.
+    const most_bits = 16 << 13;
+
+    /// For so many values. With more keys than that, making it is more work than it saves, and it lets all pass.
+    fn init(a: A, comptime T: type, keys: []const T, values: usize) !Sieve {
+        const use = keys.len <= values;
+        const n = if (use) std.math.clamp(keys.len * bits_a_key, 64, most_bits) else 64;
+        const log: u7 = std.math.log2_int_ceil(usize, n);
+        const bits = try a.alloc(u64, @as(usize, 1) << @intCast(log - 6));
+        @memset(bits, if (use) 0 else ~@as(u64, 0));
+        const sieve: Sieve = .{ .bits = bits, .shift = @intCast(64 - log) };
+        if (use) for (keys) |key| {
+            const at = sieve.place(T, key);
+            sieve.bits[at >> 6] |= @as(u64, 1) << @truncate(at);
+        };
+        return sieve;
+    }
+
+    /// One if it may be a key, or zero.
+    inline fn mayHave(sieve: Sieve, comptime T: type, v: T) u64 {
+        const at = sieve.place(T, v);
+        return sieve.bits[at >> 6] >> @truncate(at) & 1;
+    }
+
+    inline fn place(sieve: Sieve, comptime T: type, v: T) usize {
+        // What is equal by `order` is the same number here.
+        const number: u64 = switch (T) {
+            C.Text => endsOf(v) +% v.len,
+            bool => @intFromBool(v),
+            f64 => if (std.math.isNan(v)) 1 else if (v == 0) 0 else @bitCast(v),
+            i64 => @bitCast(v),
+            else => @truncate(@as(u128, @bitCast(v))),
+        };
+        return @intCast((number *% 0x9e37_79b9_7f4a_7c15) >> sieve.shift);
+    }
+
+    /// The first bytes and the last ones, as far as there are any.
+    inline fn endsOf(v: []const u8) u64 {
+        if (v.len >= 8) return std.mem.readInt(u64, v[0..8], .little) ^
+            std.math.rotl(u64, std.mem.readInt(u64, v[v.len - 8 ..][0..8], .little), 23);
+        var all: u64 = 0;
+        for (v) |byte| all = all << 8 | byte;
+        return all;
+    }
+};
 
 /// The order keys come in: the filter's own. Text goes byte by byte, NaN is one value above every number, and the two
 /// zeros are equal.
@@ -204,6 +270,68 @@ fn order(comptime T: type) fn (T, T) std.math.Order {
             };
         }
     }.f;
+}
+
+test "of many values those are found that are among some keys, as by a search for each" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var random: std.Random.DefaultPrng = .init(41);
+    const r = random.random();
+    const nan = std.math.nan(f64);
+    inline for (.{ i64, i128, f64, C.Text, bool }) |T| for ([_]usize{ 0, 1, 2, 40, 900, 5000 }) |n| {
+        for ([_]usize{ 1, 63, 64, 1000 }) |len| {
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+            const Make = struct {
+                fn one(from: A, by: std.Random) !T {
+                    const i = by.intRangeLessThan(i64, -1500, 1500);
+                    return switch (T) {
+                        C.Text => if (@mod(i, 3) == 0)
+                            try std.fmt.allocPrint(from, "a longer one {d}", .{i})
+                        else
+                            try std.fmt.allocPrint(from, "{d}", .{i}),
+                        bool => @mod(i, 2) == 0,
+                        f64 => switch (@mod(i, 9)) {
+                            0 => if (i > 0) nan else -nan,
+                            1 => if (i > 0) 0.0 else -0.0,
+                            else => @as(f64, @floatFromInt(i)) / 8,
+                        },
+                        i128 => @as(i128, i) << 64 | 5,
+                        else => i * 1_000_003,
+                    };
+                }
+            };
+            const keys = try a.alloc(T, n);
+            for (keys) |*key| key.* = try Make.one(a, r);
+            std.mem.sort(T, keys, {}, struct {
+                fn before(_: void, x: T, y: T) bool {
+                    return order(T)(x, y) == .lt;
+                }
+            }.before);
+            const values = try a.alloc(T, len);
+            const valid = try a.alloc(u64, (len + 63) / 64);
+            for (valid) |*word| word.* = r.int(u64) | r.int(u64);
+            for (values, 0..) |*v, i| {
+                v.* = try Make.one(a, r);
+                // Nobody may look there.
+                if (T == C.Text and !C.isSet(valid, i)) v.* = @as([*]const u8, @ptrFromInt(8))[0..100];
+            }
+            const tag = switch (T) {
+                i64 => "int",
+                i128 => "wide",
+                f64 => "double",
+                C.Text => "bytes",
+                else => "boolean",
+            };
+            const got = try match(a, @unionInit(C.Plain, tag, values), valid, @unionInit(C.Plain, tag, keys));
+            for (values, 0..) |v, i| {
+                const want = C.isSet(valid, i) and for (keys) |key| {
+                    if (order(T)(key, v) == .eq) break true;
+                } else false;
+                try std.testing.expectEqual(want, C.isSet(got, i));
+            }
+        }
+    };
 }
 
 pub const Footer = struct {

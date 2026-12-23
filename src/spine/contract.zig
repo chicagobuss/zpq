@@ -487,13 +487,26 @@ pub const GroupPlan = struct {
         /// Seal only the first so many different values of the one key, NULL
         /// among them. If there are too few to be worth it, report a failed
         /// proof. Then group the same snapshot, of which only the rows with
-        /// these keys matter.
+        /// these keys matter. Where groups are nothing but their keys, all of
+        /// them can be asked for at once by appearance, and no more is needed.
         first: First,
     };
     pub const First = struct {
         wanted: usize,
-        direction: @FieldType(SortKey, "direction"),
-        nulls: @FieldType(SortKey, "nulls"),
+        order: union(enum) {
+            /// As their first rows come. That says something of a prefix of
+            /// the input only, so nothing below may fail on a row after it.
+            appearance,
+            by_value: struct {
+                direction: @FieldType(SortKey, "direction"),
+                nulls: @FieldType(SortKey, "nulls"),
+            },
+        },
+
+        /// By appearance they have to be among about so many rows. If they
+        /// aren't, few of the keys are different, and then there are so few
+        /// groups that it is no use to leave any out.
+        pub const look = 128 << 10;
     };
     keys: []const ProgramId,
     /// What each group keeps (deduplicated across calls that share a total, e.g. SUM and AVG).
@@ -653,6 +666,12 @@ pub const ReadPlan = struct {
     /// No step looks at these columns in this read, though its relation has
     /// slots for them. READ may leave them out.
     unread: []const ColumnId = &.{},
+    /// If set, the keeper looks at no more than about the first so many rows.
+    /// READ may end with the segment that has the last of them, counting only
+    /// segments that the cuts leave. A keeper that needs more reports a failed
+    /// proof, since it can't tell this end from that of the source. Never
+    /// together with best_first.
+    first_rows: ?usize = null,
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
     /// on the columns it reads, and then leave the others undecoded where no
@@ -691,6 +710,11 @@ pub const ReadPlan = struct {
     /// fails. A reader that knows no bounds may ignore it.
     best_first: ?BestFirst = null,
     window: Window = .{},
+
+    /// Whether the segment is read that has so many rows before it.
+    pub fn reaches(plan: ReadPlan, rows: usize) bool {
+        return if (plan.first_rows) |most| rows < most else true;
+    }
 };
 pub const KeyTest = struct {
     /// The probe. No step before it can fail on a row.

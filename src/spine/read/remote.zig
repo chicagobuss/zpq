@@ -510,6 +510,9 @@ pub fn open(
     const files = try a.alloc(File, paths.len);
     var pieces: std.ArrayList(Piece) = .empty;
     var looks: std.ArrayList(best.Look) = .empty;
+    // So many of the pieces are read, and so many rows are in those so far.
+    var reached: usize = 0;
+    var before: usize = 0;
     for (files, paths, 0..) |*f, _, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         _ = brief_arena.reset(.free_all);
@@ -551,9 +554,11 @@ pub fn open(
             });
             if (plan.best_first) |by|
                 try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
+            if (plan.reaches(before)) reached = n + 1;
+            if (left) |g| before +|= g.segment.rows;
         }
     }
-    r.pieces = pieces.items;
+    r.pieces = pieces.items[0..reached];
     if (plan.best_first) |by| if (try best.visits(a, by, src.schema, looks.items)) |visits| {
         r.pieces = try a.alloc(Piece, pieces.items.len);
         for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];

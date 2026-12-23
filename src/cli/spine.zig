@@ -804,17 +804,15 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const aa = arena.allocator();
-            const pq = try zpq.core.expr.sql_parser.parseSqlQuery(aa, sql);
+            const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
             defer pq.deinit(aa);
-            const parsed = try aa.create(zpq.core.meaning.ParsedQuery);
-            parsed.* = zpq.core.meaning.ParsedQuery.fromSyntax(pq.syntax.?, zpq.core.meaning.Rules.sql, pq.result_order, null);
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
             var dg: zpq.core.diag.Diag = .{};
             const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
             var res = try zpq.engine.runQuery(ctx, .{
                 .inputs = paths,
-                .plan_source = zpq.engine.meaning_plan.source(parsed),
+                .plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order),
                 .select_cols = pq.select_cols,
                 .text_output = .{ .format = .jsonl, .sink = &aw.writer },
                 .parallelism = 1,
@@ -868,8 +866,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
         // Grouped MIN, MAX, AVG, bool_and, bool_or, FILTER (including group 3 where all rows fail i > 0), DISTINCT, HAVING, ORDER BY.
         try std.fmt.allocPrint(a, "SELECT g, min(i), max(i), avg(i), min(s) AS mn_s, max(dt) AS mx_dt, bool_and(b) AS ba, bool_or(b) AS bo, count(DISTINCT i) AS di FROM '{s}' GROUP BY g ORDER BY g", .{glob}),
         try std.fmt.allocPrint(a, "SELECT g, count(*) FILTER (WHERE i > 0) AS cf, sum(i) FILTER (WHERE i > 0) AS sf, min(i) FILTER (WHERE i > 0) AS mnf, max(i) FILTER (WHERE i > 0) AS mxf, avg(i) FILTER (WHERE i > 0) AS avf, bool_and(b) FILTER (WHERE i > 0) AS baf, bool_or(b) FILTER (WHERE i > 0) AS bof, count(DISTINCT i) FILTER (WHERE i > 0) AS cdf FROM '{s}' GROUP BY g ORDER BY g", .{glob}),
-        try std.fmt.allocPrint(a, "SELECT g, max(i) AS hi, min(i) AS lo FROM '{s}' GROUP BY g HAVING max(i) >= 0 ORDER BY hi - lo, g", .{glob}),
-        try std.fmt.allocPrint(a, "SELECT g, bool_and(b) AS ba FROM '{s}' GROUP BY g HAVING bool_and(b) ORDER BY g", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT g, max(i) AS hi, min(i) AS lo FROM '{s}' GROUP BY g HAVING max(i) >= 0 ORDER BY max(i) - min(i), g", .{glob}),
     };
     defer for (sql_queries) |q| a.free(q);
 
@@ -888,6 +885,35 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
             defer a.free(got);
             try std.testing.expectEqualStrings(want, got);
         }
+    }
+
+    // What today's engine refuses: names of the output within an expression, and a bare BOOLEAN in HAVING.
+    const only_here = [_]struct { rest: []const u8, want: []const u8 }{
+        .{ .rest = "g, max(i) AS hi, min(i) AS lo FROM '{s}' GROUP BY g ORDER BY hi - lo", .want =
+        \\{"g":null,"hi":7,"lo":7}
+        \\{"g":3,"hi":0,"lo":-3}
+        \\{"g":1,"hi":20,"lo":10}
+        \\{"g":2,"hi":10,"lo":-5}
+        \\
+        },
+        .{ .rest = "g, bool_and(b) AS ba FROM '{s}' GROUP BY g HAVING bool_and(b) ORDER BY g", .want =
+        \\{"g":1,"ba":true}
+        \\
+        },
+    };
+    inline for (only_here) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT " ++ case.rest, .{glob});
+        defer a.free(sql);
+        const got = try Helpers.runSpineJsonl(a, io, .{
+            .sql = sql,
+            .output = null,
+            .workers = 3,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        });
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
     }
 
     // Flag-based aggregate parity (including Rules.flags raw_ticks AVG over DATE).
@@ -946,14 +972,14 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
     try std.testing.expect(std.mem.indexOf(u8, first_distinct.?, "\"sdd\":1.67") != null);
 
     // Type refusals match today's engine error tags.
-    const bad_cases = [_]struct { fmt_sql: []const u8, err: anyerror }{
-        .{ .fmt_sql = "SELECT bool_and(i) FROM '{s}'", .err = error.TypeMismatch },
-        .{ .fmt_sql = "SELECT bool_or(i) FROM '{s}'", .err = error.TypeMismatch },
-        .{ .fmt_sql = "SELECT avg(s) FROM '{s}'", .err = error.UnsupportedAggType },
-        .{ .fmt_sql = "SELECT avg(dt) FROM '{s}'", .err = error.TypeMismatch },
+    const bad_cases = [_]struct { column: []const u8, err: anyerror }{
+        .{ .column = "bool_and(i)", .err = error.TypeMismatch },
+        .{ .column = "bool_or(i)", .err = error.TypeMismatch },
+        .{ .column = "avg(s)", .err = error.UnsupportedAggType },
+        .{ .column = "avg(dt)", .err = error.TypeMismatch },
     };
     for (bad_cases) |bc| {
-        const sql = try std.fmt.allocPrint(a, bc.fmt_sql, .{glob});
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ bc.column, glob });
         defer a.free(sql);
         try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{
             .sql = sql,

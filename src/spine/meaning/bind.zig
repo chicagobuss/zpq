@@ -306,6 +306,7 @@ const Table = struct {
         column: []const u8,
         /// See `Source.nested`. What a subquery hands on has a name of its own and no path.
         path: []const []const u8 = &.{},
+        repeated: bool = false,
         /// The type of a column that no query can use yet, as its file calls it.
         unsupported: ?[]const u8 = null,
         /// Why `unsupported` is refused when referenced.
@@ -825,17 +826,18 @@ const Binder = struct {
         var nested = described.nested;
         for (described.schema, columns, names, 0..) |field, *col, *nm, i| {
             col.* = .of(i);
-            const path: []const []const u8 = if (nested.len > 0 and nested[0].column == col.*) path: {
+            const place: ?c.Source.Nested = if (nested.len > 0 and nested[0].column == col.*) place: {
                 defer nested = nested[1..];
-                break :path nested[0].path;
-            } else &.{};
+                break :place nested[0];
+            } else null;
             const refused = for (described.unsupported) |one| {
                 if (one.column.index() == i) break one;
             } else null;
             nm.* = .{
                 .table = called,
                 .column = field.name,
-                .path = path,
+                .path = if (place) |one| one.path else &.{},
+                .repeated = if (place) |one| one.repeated else false,
                 .unsupported = if (refused) |one| one.type else null,
                 .unsupported_reason = if (refused) |one| one.reason else .unsupported,
                 .origin = origin,
@@ -1583,15 +1585,15 @@ const Binder = struct {
         fn slotFor(l: Lookup, node: *Node) !?usize {
             if (try l.slotOfName(node)) |slot| return slot;
             const names = (try l.pathOf(node)).names;
-            // The first field that can be read is an example of what to write instead.
+            // The first field that can be read is an example of what to write instead, or else the first one.
             var around: ?Table.Name = null;
             for (l.names) |name| if (name.path.len > names.len and alike(name.path[0..names.len], names)) {
-                if (around == null or around.?.unsupported != null) around = name;
+                if (around == null or (around.?.unsupported != null and name.unsupported == null)) around = name;
             };
             if (around) |name| {
                 Diag.set(l.b.programs.diag, names[names.len - 1], .{ .nested_selected = .{
                     .example = .of(name.column),
-                    .repeated = name.unsupported != null,
+                    .repeated = name.repeated,
                 } });
                 return error.NestedColumnSelected;
             }
@@ -1658,8 +1660,8 @@ const Binder = struct {
                 .named => (wanted.table != null or !name.using_hidden) and
                     std.ascii.eqlIgnoreCase(name.column, std.mem.span(wanted.column)) and
                     (wanted.table == null or std.ascii.eqlIgnoreCase(name.table, std.mem.span(wanted.table))),
-                .dotted => spells(name.column, wanted),
-                .quoted => tree.isMultiSegmentQuotedPath(name.column) and
+                .dotted => !name.using_hidden and spells(name.column, wanted),
+                .quoted => !name.using_hidden and tree.isMultiSegmentQuotedPath(name.column) and
                     alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
                 .path => alike(name.path, wanted),
                 .leaf => std.ascii.eqlIgnoreCase(name.path[name.path.len - 1], wanted),

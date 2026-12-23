@@ -80,7 +80,12 @@ pub const Source = struct {
     };
     /// `path` has the names from the top level down, at least two. A column in
     /// a LIST or MAP is listed too, and it is in `unsupported` as well.
-    pub const Nested = struct { column: ColumnId, path: []const []const u8 };
+    pub const Nested = struct {
+        column: ColumnId,
+        path: []const []const u8,
+        /// It lies in a LIST or MAP, or is one.
+        repeated: bool = false,
+    };
 
     /// A later scan may rely on earlier results only for the same input.
     pub fn canReplayPinned(s: Source) bool {

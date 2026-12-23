@@ -251,7 +251,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         if (labels.nested[i]) {
             const path = try a.alloc([]const u8, leaf.path.len);
             for (path, leaf.path) |*to, name| to.* = try a.dupe(u8, name);
-            try nested.append(a, .{ .column = .of(i), .path = path });
+            try nested.append(a, .{ .column = .of(i), .path = path, .repeated = repeated });
         }
     }
     out.nested = nested.items;

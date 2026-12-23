@@ -125,6 +125,13 @@ test "spine nested: a field is called by its path, its group is none, and quotes
     try t.expectEqualStrings("st", diag.column.get());
     try t.expectEqualStrings("st.a", diag.detail.nested_selected.example.get());
     try t.expect(!diag.detail.nested_selected.repeated);
+    const list = "SELECT l FROM '" ++ dir ++ "list_int64.parquet'";
+    try t.expectEqualStrings("NestedColumnSelected", try answer(a, .{ .sql = list }, .{}, &diag));
+    try t.expectEqualStrings("l.list.element", diag.detail.nested_selected.example.get());
+    try t.expect(diag.detail.nested_selected.repeated);
+    // The column that USING hides isn't found by way of its dot either.
+    const using = "SELECT count(a.b) AS n FROM $ x JOIN $ y USING (\"a.b\")";
+    try t.expectEqualStrings("{\"n\":2}\n", try answer(a, .{ .sql = try over(a, using, twin) }, .{}, null));
 }
 
 test "spine nested: flags name fields as SQL does, and a group in --columns is all its fields" {

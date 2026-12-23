@@ -142,22 +142,31 @@ fn match(a: A, values: C.Plain, valid: []const u64, keys: C.Plain) ![]const u64 
             // At least one word: `has` reads no words as all set.
             const bits = try a.alloc(u64, @max(1, (list.len + 63) / 64));
             @memset(bits, 0);
-            for (list, 0..) |v, i| if (has(valid, i)) for (wanted) |key| if (same(v, key)) {
-                set(bits, i);
-                break;
+            const T = @TypeOf(list[0]);
+            for (list, 0..) |v, i| if (has(valid, i)) {
+                if (std.sort.binarySearch(T, wanted, v, order(T)) != null) set(bits, i);
             };
             return bits;
         },
     }
 }
 
-/// Equal as group keys are: NaN is one value.
-fn same(x: anytype, y: @TypeOf(x)) bool {
-    return switch (@TypeOf(x)) {
-        C.Text => std.mem.eql(u8, x, y),
-        f64 => x == y or (std.math.isNan(x) and std.math.isNan(y)),
-        else => x == y,
-    };
+/// The order keys come in: the filter's own. Text goes byte by byte, NaN is one value above every number, and the two
+/// zeros are equal.
+fn order(comptime T: type) fn (T, T) std.math.Order {
+    return struct {
+        fn f(x: T, y: T) std.math.Order {
+            return switch (T) {
+                C.Text => std.mem.order(u8, x, y),
+                bool => std.math.order(@intFromBool(x), @intFromBool(y)),
+                f64 => if (std.math.isNan(x) or std.math.isNan(y))
+                    std.math.order(@intFromBool(std.math.isNan(x)), @intFromBool(std.math.isNan(y)))
+                else
+                    std.math.order(x, y),
+                else => std.math.order(x, y),
+            };
+        }
+    }.f;
 }
 
 pub const Footer = struct {
@@ -174,14 +183,7 @@ pub const Footer = struct {
                     .both(g.end(id, if (span.upper_inclusive) .LtEq else .Lt, span.upper)),
             },
             .keys => |keys| switch (keys) {
-                inline else => |list| blk: {
-                    var any: Verdict = .none;
-                    for (list) |key| {
-                        any = any.either(g.compare(id, .Eq, key));
-                        if (any != .none) break;
-                    }
-                    break :blk any;
-                },
+                inline else => |list| g.oneOf(id, list),
             },
             .membership => |m| g.member(id, m),
         };
@@ -194,6 +196,36 @@ pub const Footer = struct {
             .none => values,
             .some => .some,
         };
+    }
+
+    /// Keys come sorted and there can be very many, so this asks about a few of them: the first that isn't below the
+    /// whole chunk decides, since a later one is further away.
+    fn oneOf(g: Footer, id: usize, keys: anytype) Verdict {
+        const T = @TypeOf(keys[0]);
+        if (T == bool) {
+            var any: Verdict = .none;
+            for (keys) |key| any = any.either(g.compare(id, .Eq, key));
+            return any;
+        }
+        if (keys.len == 0) return .none;
+        // NaN sorts last, and no bound says that a chunk has it.
+        if (T == f64 and std.math.isNan(keys[keys.len - 1])) {
+            if (g.compare(id, .Eq, keys[keys.len - 1]) != .none) return .some;
+            return g.oneOf(id, keys[0 .. keys.len - 1]);
+        }
+        var lo: usize = 0;
+        var hi = keys.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (g.compare(id, .LtEq, keys[mid]) == .none) lo = mid + 1 else hi = mid;
+        }
+        if (lo == keys.len) return .none;
+        const first = g.compare(id, .Eq, keys[lo]);
+        // No FLOAT equals this one, but the next key may still be inside the bounds.
+        if (T == f64 and first == .none and lo + 1 < keys.len and g.physical(id) == .FLOAT and
+            @as(f32, @floatCast(keys[lo])) != keys[lo])
+            return if (g.compare(id, .GtEq, keys[lo]) == .none) .none else .some;
+        return first;
     }
 
     fn present(g: Footer, id: usize) Verdict {

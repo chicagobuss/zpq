@@ -2,7 +2,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const cuts = @import("cuts.zig");
 const schema = @import("../../core/schema.zig");
-const Set = @FieldType(@FieldType(C.Cut, "column"), "set");
+const Set = C.KeySet;
 
 const Fixture = struct {
     a: std.mem.Allocator,
@@ -74,9 +74,15 @@ test "spine read: integer cuts skip, stay open or cover, and NULL decides with k
     try f.expect(.none, .{ .range = .{ .int = .{ .lower = 20, .lower_inclusive = false } } }, false);
     try f.expect(.none, .{ .range = .{ .int = .{ .lower = 1 << 40 } } }, false);
     try f.expect(.every, .{ .range = .{ .int = .{ .upper = 1 << 40 } } }, false);
-    try f.expect(.none, .{ .keys = .{ .int = &.{ 9, 21, 1 << 40 } } }, false);
+    try f.expect(.none, .{ .keys = .{ .int = &.{ -(1 << 40), 9, 21, 1 << 40 } } }, false);
     try f.expect(.some, .{ .keys = .{ .int = &.{ 9, 15 } } }, false);
     try f.expect(.none, .{ .keys = .{ .int = &.{} } }, false);
+    var many: [100_000]i64 = undefined;
+    for (&many, 0..) |*k, i| k.* = @as(i64, @intCast(i)) * 7 - 350_000 + @as(i64, if (i > 50_000) 18 else 0);
+    // Around 10 to 20 lie 0 and 25, or with the gap moved down, 14.
+    try f.expect(.none, .{ .keys = .{ .int = &many } }, false);
+    many[50_001] = 14;
+    try f.expect(.some, .{ .keys = .{ .int = &many } }, false);
     try f.expect(.none, .{ .membership = .{ .sorted = &.{ 9, 21 } } }, false);
     try f.expect(.some, .{ .membership = .{ .sorted = &.{12} } }, false);
     try f.expect(.none, .none, true);
@@ -118,6 +124,14 @@ test "spine read: a float cut skips past the bounds only without NaN, and never 
     try f.expect(.some, .{ .range = .{ .double = .{ .lower = 0.1, .lower_inclusive = false } } }, false);
     try f.expect(.none, .{ .range = .{ .double = .{ .upper = 0.1 } } }, false);
     try f.expect(.none, .{ .range = .{ .double = .{ .lower = 1e300 } } }, false);
+    // The first key inside the bounds is no FLOAT, a later one is.
+    f = .{ .a = f.a, .ty = .FLOAT, .min = le(@as(f32, 0.25)), .max = le(@as(f32, 0.75)), .nans = 0 };
+    try f.expect(.some, .{ .keys = .{ .double = &.{ 0.1, 0.3, 0.5 } } }, false);
+    try f.expect(.none, .{ .keys = .{ .double = &.{ 0.1, 0.8, 2 } } }, false);
+    // Only a NaN among the keys keeps a chunk whose NaN count is unknown.
+    f.nans = null;
+    try f.expect(.none, .{ .keys = .{ .double = &.{ 0, 1 } } }, false);
+    try f.expect(.some, .{ .keys = .{ .double = &.{ 0, 1, std.math.nan(f64) } } }, false);
 }
 
 test "spine read: text and boolean cuts, and several cuts together" {
@@ -161,7 +175,7 @@ test "spine read: positions keep their rows alone, and awaited keys keep theirs 
     try std.testing.expectError(error.BadPosition, short.lanes(a, plan, &.{}, 0, 4, &.{&list}));
 
     const nan = std.math.nan(f64);
-    const two: C.Plain = .{ .double = &.{ nan, 2 } };
+    const two: C.Plain = .{ .double = &.{ 2, nan } };
     const keys: [1]C.Cut = .{.{ .column = .{ .id = 7, .set = .{ .keys = two }, .keep_null = true } }};
     const values: C.Column = .{ .valid = &.{0b10111}, .data = .{ .double = &.{ 1, 2, nan, 0, 3 } } };
     const codes: C.Column = .{ .valid = &.{0b10111}, .data = .{ .dictionary = .{

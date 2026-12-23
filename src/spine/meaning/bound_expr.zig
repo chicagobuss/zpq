@@ -43,6 +43,8 @@ pub const BoundExpr = union(enum) {
     pub const Col = struct {
         local: usize,
         meaning: c.Meaning,
+        /// True when this slot reads an aggregate output directly above GROUP BY (or HAVING/QUALIFY over it).
+        from_agg: bool = false,
     };
 
     pub const Call = struct {
@@ -119,11 +121,37 @@ pub const BoundExpr = union(enum) {
         } else null;
     }
 
+    /// True iff this expression reads at least one aggregate output slot from the current query level.
+    pub fn fromAgg(self: BoundExpr) bool {
+        return switch (self) {
+            .literal, .legacy => false,
+            .col => |col| col.from_agg,
+            .call => |cl| for (cl.args) |arg| {
+                if (arg.fromAgg()) break true;
+            } else false,
+            .case_ => |cs| blk: {
+                for (cs.whens) |w| if (w.then) |th| if (th.fromAgg()) break :blk true;
+                if (cs.else_) |el| if (el.fromAgg()) break :blk true;
+                break :blk false;
+            },
+            .coalesce => |co| for (co.args) |arg| {
+                if (arg.fromAgg()) break true;
+            } else false,
+            .least_greatest => |lg| for (lg.args) |arg| {
+                if (arg.fromAgg()) break true;
+            } else false,
+            .concat_ws => |cw| for (cw.args) |arg| {
+                if (arg.fromAgg()) break true;
+            } else false,
+        };
+    }
+
     pub fn operand(self: BoundExpr) Operand {
         return .{
             .meaning = self.meaning(),
             .int_lit = if (self == .literal) self.literal.int_lit else null,
             .interval_lit = if (self == .literal) self.literal.interval_lit else null,
+            .from_agg = self.fromAgg(),
         };
     }
 
@@ -204,6 +232,7 @@ const BindCtx = struct {
     read_meanings: []const c.Meaning,
     rules: expressions.Rules,
     diag: ?*Diag,
+    post_agg: []const bool = &.{},
 
     fn legacy(self: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
         const bound = try expressions.bindSyntaxInWith(self.arena, syn, self.sr.resolver(), self.rules, self.diag, depth);
@@ -234,12 +263,25 @@ pub fn bindSyntax(
     rules: expressions.Rules,
     diag: ?*Diag,
 ) anyerror!BoundExpr {
+    return bindSyntaxWith(arena, syn, sr, read_meanings, rules, diag, &.{});
+}
+
+pub fn bindSyntaxWith(
+    arena: std.mem.Allocator,
+    syn: syntax.Expr,
+    sr: *const resolver_mod.SchemaResolver,
+    read_meanings: []const c.Meaning,
+    rules: expressions.Rules,
+    diag: ?*Diag,
+    post_agg: []const bool,
+) anyerror!BoundExpr {
     const ctx: BindCtx = .{
         .arena = arena,
         .sr = sr,
         .read_meanings = read_meanings,
         .rules = rules,
         .diag = diag,
+        .post_agg = post_agg,
     };
     const res = try bindNode(ctx, syn, 0);
     if (res == .literal and res.literal.interval_lit != null) return error.IntervalNotSupported;
@@ -259,7 +301,11 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
         .column => |name| {
             const rc = try ctx.sr.resolver().resolveName(name, ctx.diag);
             if (rc.repeated) return error.NestedNotSupported;
-            return .{ .col = .{ .local = rc.slot, .meaning = ctx.read_meanings[rc.slot] } };
+            return .{ .col = .{
+                .local = rc.slot,
+                .meaning = ctx.read_meanings[rc.slot],
+                .from_agg = rc.slot < ctx.post_agg.len and ctx.post_agg[rc.slot],
+            } };
         },
         .plus => |inner| {
             var cur = inner.*;

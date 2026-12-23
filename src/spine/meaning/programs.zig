@@ -587,6 +587,17 @@ pub const Programs = struct {
         reads: []const usize,
         scalar_fields: c.Schema,
     ) !c.ProgramId {
+        return p.valueWithScalarsPostAgg(fields, node, reads, scalar_fields, &.{});
+    }
+
+    pub fn valueWithScalarsPostAgg(
+        p: *Programs,
+        fields: c.Schema,
+        node: *const tree.Node,
+        reads: []const usize,
+        scalar_fields: c.Schema,
+        post_agg: []const bool,
+    ) !c.ProgramId {
         if (node.kind == lp.LP_EXPR_COLUMN_REF) {
             if (tree.slotOf(node)) |slot| if (slot >= scalar_slot) {
                 const sid: c.ScalarId = .of(slot - scalar_slot);
@@ -607,7 +618,7 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
-        const bound = bound_expr.bindSyntax(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag) catch |err|
+        const bound = bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg) catch |err|
             return p.named(rw.fields, err);
         const meaning = bound.resultMeaning();
         return p.add(.{

@@ -108,6 +108,8 @@ pub const Operand = struct {
     int_lit: ?i128 = null,
     /// Set when the operand is a constant SQL `INTERVAL` literal (`DATE/TIMESTAMP ± INTERVAL`).
     interval_lit: ?calendar.Interval = null,
+    /// True when the operand comes from an aggregate output at the current query level.
+    from_agg: bool = false,
 };
 
 pub fn BindResult(comptime Ctx: type) type {
@@ -1431,16 +1433,34 @@ fn intIdKernel(comptime T: type) fn (void, T) T {
     }.f;
 }
 
-fn bindRoundInt(comptime T: type) fn (Operand, CallExtra) ?BindResult(void) {
+const IntRoundCtx = struct {
+    kind: ast.IntType,
+    digits: i32,
+};
+
+fn bindRoundInt(comptime T: type) fn (Operand, CallExtra) ?BindResult(IntRoundCtx) {
     return struct {
-        fn f(a: Operand, extra: CallExtra) ?BindResult(void) {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(IntRoundCtx) {
             const digits = switch (extra) {
                 .round_digits => |d| d,
                 else => return null,
             };
-            if (digits < 0) return null;
-            if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
-            return .{ .meaning = a.meaning, .ctx = {} };
+            if (a.meaning != .int or a.meaning.lane() != laneOf(T)) return null;
+            if (isUnsigned64(a.meaning) and !a.from_agg) return null;
+            if (digits < 0 and !a.from_agg) return null;
+            const kind = ast.IntType.ofMeaning(a.meaning) orelse return null;
+            return .{ .meaning = a.meaning, .ctx = .{ .kind = kind, .digits = digits } };
+        }
+    }.f;
+}
+
+fn roundIntKernel(comptime T: type) fn (IntRoundCtx, T) anyerror!T {
+    return struct {
+        fn f(ctx: IntRoundCtx, x: T) anyerror!T {
+            if (ctx.digits >= 0) return x;
+            const r = ast.roundDecimal(@as(i128, x), 0, ctx.digits) catch return error.IntegerOverflowRound;
+            if (!ctx.kind.holds(r)) return error.IntegerOverflowRound;
+            return @intCast(r);
         }
     }.f;
 }
@@ -2552,8 +2572,8 @@ pub const rules = blk: {
             rule(.decimal, .{ .func = .trunc }, bindFloorCeilTruncDec(i128), truncDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
 
             rule(.double, .{ .func = .round }, bindRoundFloat, roundFloatKernel, .{ .scalar_only = .division }, null),
-            rule(.int, .{ .func = .round }, bindRoundInt(i64), intIdKernel(i64), .{ .scalar_only = .division }, null),
-            rule(.wide, .{ .func = .round }, bindRoundInt(i128), intIdKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .{ .func = .round }, bindRoundInt(i64), roundIntKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.wide, .{ .func = .round }, bindRoundInt(i128), roundIntKernel(i128), .{ .scalar_only = .wide_128 }, null),
             rule(.decimal, .{ .func = .round }, bindRoundDec(i64, i64), roundDecKernel(i64, i64), .{ .scalar_only = .wide_128 }, null),
             rule(.decimal, .{ .func = .round }, bindRoundDec(i64, i128), roundDecKernel(i64, i128), .{ .scalar_only = .wide_128 }, null),
             rule(.decimal, .{ .func = .round }, bindRoundDec(i128, i128), roundDecKernel(i128, i128), .{ .scalar_only = .wide_128 }, null),

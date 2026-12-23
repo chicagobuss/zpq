@@ -573,6 +573,9 @@ const Binder = struct {
     filter_floor: usize = 0,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
+    /// First output slot index holding aggregate outputs (past keys and ROLLUP `GROUPING(...)` marks) for grouped relations
+    /// and any HAVING/QUALIFY filter directly above them. Never propagated across subqueries or derived tables.
+    agg_from: std.AutoHashMapUnmanaged(c.RelationId, usize) = .empty,
     with: ?*const With = null,
     outer_scope: ?*const OuterScope = null,
     /// A name inside a subquery was found only in the query around it.
@@ -1118,7 +1121,9 @@ const Binder = struct {
         if (s.qualify != null) {
             if (relation == unwindowed)
                 return b.refusedWindow("a window function must appear in the select list or in QUALIFY", .{});
-            relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
+            const next = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
+            if (b.agg_from.get(relation)) |start| try b.agg_from.put(b.arena, next, start);
+            relation = next;
         }
         if (s.distinct != 0) {
             for (items) |item| if (item.avg_state != null) return b.unsupported("DISTINCT with avg_state");
@@ -2056,7 +2061,10 @@ const Binder = struct {
     fn filter(b: *Binder, relation: c.RelationId, node: *Node) !c.RelationId {
         const cond = try b.condition(relation, node);
         if (!b.programs.canFail(cond)) {
-            if (try b.pushBelow(relation, node, false, false, 0)) |pushed| return pushed;
+            if (try b.pushBelow(relation, node, false, false, 0)) |pushed| {
+                if (b.agg_from.get(relation)) |start| try b.agg_from.put(b.arena, pushed, start);
+                return pushed;
+            }
         }
         return b.attachFilter(relation, node, cond, false);
     }
@@ -2073,6 +2081,7 @@ const Binder = struct {
         const cond = cond_opt orelse try b.condition(input, node);
         const can_fail = (if (earlier) |some| some.can_fail else false) or b.programs.canFail(cond);
         const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
+        if (b.agg_from.get(input)) |start| try b.agg_from.put(b.arena, made, start);
         try b.filters.put(b.arena, made, .{ .all = all, .bound = earlier == null, .can_fail = can_fail });
         return made;
     }
@@ -2416,8 +2425,12 @@ const Binder = struct {
         };
         const grouping: c.Grouping = .{ .keys = key_ids.items, .calls = calls.items };
         const wanted = several orelse {
-            if (replace.once == .arg) if (try b.overValues(input, out.items, grouping)) |made| return made;
-            return try b.add(&.{input}, out.items, .{ .group = grouping });
+            const grouped = if (replace.once == .arg)
+                (try b.overValues(input, out.items, grouping)) orelse try b.add(&.{input}, out.items, .{ .group = grouping })
+            else
+                try b.add(&.{input}, out.items, .{ .group = grouping });
+            try b.agg_from.put(b.arena, grouped, replace.before);
+            return grouped;
         };
         const sets = try b.arena.alloc(sets_.Set, wanted.len);
         for (sets, wanted) |*set, written| {
@@ -2426,7 +2439,9 @@ const Binder = struct {
                 set.* |= sets_.bitOf(place);
             };
         }
-        return try b.groupSets(input, sets, grouping, marks, out.items);
+        const grouped = try b.groupSets(input, sets, grouping, marks, out.items);
+        try b.agg_from.put(b.arena, grouped, replace.before);
+        return grouped;
     }
 
     /// What GROUPING is asked for: each time the keys, by number.
@@ -3706,7 +3721,13 @@ const Binder = struct {
     }
 
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.valueWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
+        const reads = try b.slots(node);
+        const post_agg: []const bool = if (b.agg_from.get(relation)) |start| blk: {
+            const flags = try b.arena.alloc(bool, reads.len);
+            for (reads, flags) |slot, *flag| flag.* = slot >= start;
+            break :blk flags;
+        } else &.{};
+        return b.programs.valueWithScalarsPostAgg(b.schemaOf(relation), node, reads, try b.scalarFields(), post_agg) catch |err|
             b.misplaced(err, node, b.schemaOf(relation));
     }
 

@@ -23,8 +23,8 @@ fn check(a: A, src: C.Source, by: C.BestFirst, cuts: []const C.Cut, seen: *Seen)
         while (try r.nextTile(0, .{})) |offer| {
             const x = offer.tile;
             const been = try places.getOrPut(a, x.segment);
-            try t.expect(!been.found_existing); // each of these comes in one tile
-            seen.moved += @intFromBool(x.segment != n);
+            try t.expectEqual(x.first > 0, been.found_existing);
+            seen.moved += @intFromBool(x.segment != n and x.first == 0);
             for (0..x.len) |i| for (bests.items) |best| if (best) |one| {
                 const value = rows.value(x.columns[0], i);
                 try t.expect(rows.order(rows.value(one, 0), value, by.direction == .desc, by.nulls == .first) != .gt);

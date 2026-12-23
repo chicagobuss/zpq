@@ -13,7 +13,7 @@ const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const A = std.mem.Allocator;
 
-/// Where the pages come from. A mapped file's are copied too, since a column's dictionary has to lie right before them.
+/// Where the pages come from. Only tests have them in memory; a local file is read by tiles.zig.
 pub const From = union(enum) {
     object: Object,
     mapped: []const u8,
@@ -290,15 +290,17 @@ const Lane = struct {
     }
 };
 
-const Page = struct {
+pub const Page = struct {
     /// Header and payload.
     size: usize,
     /// What decompressing it takes.
     opened: usize,
     rows: usize,
     dictionary: bool,
+    /// Its values are there themselves, not as codes.
+    plain: bool,
 
-    fn read(bytes: []const u8) !Page {
+    pub fn read(bytes: []const u8) !Page {
         var r = thrift.Reader.init(bytes);
         const h = schema.PageHeader.read(&r) catch return error.BadPageHeader;
         const payload = std.math.cast(usize, h.compressed_page_size) orelse return error.NegativeSize;
@@ -308,6 +310,9 @@ const Page = struct {
             .DATA_PAGE_V2 => (h.data_page_header_v2 orelse return error.BadPageHeader).num_rows,
             .DICTIONARY_PAGE, .INDEX_PAGE => 0,
         };
+        const encoding: ?schema.Encoding = if (h.data_page_header) |x|
+            x.encoding
+        else if (h.data_page_header_v2) |x| x.encoding else null;
         var opened = std.math.cast(usize, h.uncompressed_page_size) orelse return error.NegativeSize;
         if (h.data_page_header_v2) |v2| {
             // Levels are never compressed.
@@ -320,6 +325,7 @@ const Page = struct {
             .opened = opened,
             .rows = std.math.cast(usize, rows) orelse return error.BadPageCount,
             .dictionary = h.type == .DICTIONARY_PAGE,
+            .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,
         };
     }
 };

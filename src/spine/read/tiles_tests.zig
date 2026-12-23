@@ -1,0 +1,485 @@
+const std = @import("std");
+const t = std.testing;
+const A = std.mem.Allocator;
+const C = @import("../contract.zig");
+const read = @import("../read.zig");
+const snapshot = @import("snapshot.zig");
+const parquet = @import("parquet.zig");
+const rows = @import("../work/rows.zig");
+const schema = @import("../../core/schema.zig");
+const ledger = @import("../../core/ledger.zig");
+const Page = @import("strip.zig").Page;
+const Tiles = @import("tiles.zig").Tiles;
+const Scratch = @import("../../core/scratch.zig").Scratch;
+
+const File = struct {
+    name: []const u8,
+    bytes: []u8,
+    meta: *const schema.FileMetaData,
+    columns: []const C.ColumnId,
+
+    fn open(a: A, name: []const u8) !File {
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
+        const src = try read.describe(null, a, path);
+        var columns: std.ArrayList(C.ColumnId) = .empty;
+        for (src.schema, 0..) |_, id| {
+            for (src.unsupported) |u| {
+                if (u.column.index() == id) break;
+            } else try columns.append(a, .of(id));
+        }
+        return .{
+            .name = name,
+            .bytes = try @import("../../local_fs.zig").readFile(a, path),
+            .meta = snapshot.file(src, 0).?.meta.?,
+            .columns = columns.items,
+        };
+    }
+    fn group(f: File, a: A, plan: C.ReadPlan, n: usize) !parquet.RowGroup {
+        return .init(a, f.meta, n, &f.meta.row_groups.items[n], f.bytes.len, plan);
+    }
+};
+
+/// The rows of one row group as text, and the error that ended them.
+const Text = struct {
+    out: std.ArrayList(u8) = .empty,
+    /// Where each row begins.
+    starts: std.ArrayList(usize) = .empty,
+    failed: ?anyerror = null,
+    ids: usize = 0,
+    parts: usize = 0,
+
+    fn add(d: *Text, a: A, x: C.Tile) !void {
+        try t.expectEqual(d.starts.items.len, x.first);
+        for (x.columns) |col| if (col.data == .dictionary) {
+            if (col.data.dictionary.id != null) d.ids += 1;
+        };
+        for (0..x.len) |i| {
+            try d.starts.append(a, d.out.items.len);
+            for (x.columns) |col| {
+                const v = rows.value(col, i) orelse {
+                    try d.out.appendSlice(a, "NULL|");
+                    continue;
+                };
+                switch (v) {
+                    .bytes => |b| try d.out.print(a, "{x}|", .{b}),
+                    .double => |f| try d.out.print(a, "{x}|", .{@as(u64, @bitCast(f))}),
+                    inline else => |other| try d.out.print(a, "{}|", .{other}),
+                }
+            }
+            try d.out.append(a, '\n');
+        }
+    }
+    /// The row group decoded at once.
+    fn whole(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan) !Text {
+        var d: Text = .{};
+        const parts = try a.alloc([]const u8, g.spans.len);
+        for (parts, g.spans) |*p, span| p.* = f.bytes[span.start..][0..span.len];
+        if (g.offer(a, plan, parts, 0, &.{})) |offer| try d.add(a, offer.tile) else |err| d.failed = err;
+        return d;
+    }
+    /// The same in tiles of at most `most` rows, from row `from` on. All rows before it are left empty.
+    fn tiles(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
+        var d: Text = .{};
+        for (0..from) |_| try d.starts.append(a, 0);
+        var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20 }, most, 1);
+        defer x.deinit();
+        var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+        defer scratch.deinit();
+        while (d.starts.items.len < g.segment.rows) {
+            scratch.clear();
+            const offer = x.offer(&scratch, g, f.bytes, plan, d.starts.items.len, &.{}) catch |err| {
+                d.failed = err;
+                break;
+            };
+            try t.expect(offer.tile.len <= most and offer.tile.first % most + offer.tile.len <= most);
+            d.parts += 1;
+            try d.add(a, offer.tile);
+        }
+        return d;
+    }
+};
+
+/// Compares a file's tiles with its row groups decoded whole. Returns how many comparisons there were.
+const Compared = struct {
+    same: usize = 0,
+    failed: usize = 0,
+    ids: usize = 0,
+    /// Any error will do, as long as there is one.
+    lax: bool = false,
+
+    fn all(seen: *Compared, a: A, f: File) !void {
+        if (f.columns.len == 0) return;
+        for ([_]@FieldType(C.ReadPlan, "mode"){ .codes, .decoded }) |mode| for (0..@min(f.meta.row_groups.items.len, 2)) |n| {
+            // A damaged column would hide the others, so each is read alone, and then all are together.
+            for (0..f.columns.len + 1) |k| {
+                const plan: C.ReadPlan = .{
+                    .source = .of(0),
+                    .columns = if (k < f.columns.len) f.columns[k..][0..1] else f.columns,
+                    .mode = mode,
+                };
+                const g = f.group(a, plan, n) catch continue;
+                if (g.segment.rows > 40_000) continue;
+                errdefer std.debug.print("{s} column {d} group {d} {t}\n", .{ f.name, k, n, mode });
+                const want: Text = try .whole(a, f, g, plan);
+                var first: ?Text = null;
+                for ([_]usize{ 16 << 10, 256, if (g.segment.rows <= 300) 1 else 32 }) |most| {
+                    const got: Text = try .tiles(a, f, g, plan, most, 0);
+                    if (seen.lax) {
+                        try t.expectEqual(want.failed == null, got.failed == null);
+                    } else try t.expectEqual(want.failed, got.failed);
+                    if (want.failed == null) {
+                        try t.expectEqualStrings(want.out.items, got.out.items);
+                    } else seen.failed += 1;
+                    if (first) |one| {
+                        try t.expectEqualStrings(one.out.items, got.out.items);
+                    } else first = got;
+                    seen.ids += got.ids;
+                    seen.same += 1;
+                }
+            }
+        };
+    }
+};
+
+test "spine read: tiles hold the values of the whole row group, whatever their size, and fail where it does" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(t.io, "ci/fixtures/parquet", .{ .iterate = true });
+    defer dir.close(t.io);
+    var files = dir.iterate();
+    var seen: Compared = .{};
+    while (try files.next(t.io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".parquet")) continue;
+        _ = arena.reset(.retain_capacity);
+        const f = File.open(arena.allocator(), entry.name) catch continue;
+        try seen.all(arena.allocator(), f);
+    }
+    try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100);
+}
+
+/// What the same column may be in the other files of a query.
+const Other = enum {
+    bigint,
+    double,
+    decimal,
+    optional,
+    null_type,
+    /// Here it is the file read that has the type without values.
+    from_null_type,
+
+    fn of(o: Other, e: schema.SchemaElement) schema.SchemaElement {
+        var x = e;
+        x.repetition_type = .OPTIONAL;
+        if (o == .optional) return x;
+        x.converted_type = null;
+        x.logical_type = null;
+        x.logical_type_raw = &.{};
+        if (o == .bigint or o == .double) x.type_length = null;
+        switch (o) {
+            .bigint => x.type = .INT64,
+            .double => x.type = .DOUBLE,
+            .decimal => {
+                const k = @import("../../core/parquet/decimal.zig").kindFromSchema(&e);
+                const scale = 2 + if (k) |one| one.scale else 0;
+                const precision = @min(38, 4 + if (k) |one| one.precision else 20);
+                x.type = .FIXED_LEN_BYTE_ARRAY;
+                x.type_length = 16;
+                x.logical_type = .{ .DECIMAL = .{ .scale = @intCast(scale), .precision = @intCast(precision) } };
+            },
+            .null_type, .from_null_type => x.logical_type = .UNKNOWN,
+            .optional => unreachable,
+        }
+        return x;
+    }
+};
+
+test "spine read: tiles hold a column's values in the type that all files agree on" {
+    const column_types = @import("../../core/parquet/column_types.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var converted: [@typeInfo(Other).@"enum".field_names.len]usize = @splat(0);
+    var seen: Compared = .{};
+    for ([_][]const u8{
+        "sql_uints",
+        "decimal_exact",
+        "decimal_int_dictionary",
+        "legacy_decimal_s2",
+        "mixed_int96",
+        "mixed_float16",
+        "mixed_bigint",
+        "mixed_null_type",
+        "dba_flba_len6",
+        "nullable_mix",
+        "sql_epoch_limits",
+        "lambda_int8",
+        "decimal_int96_page_index",
+        "sql_sign_decimal",
+    }) |name| for (std.enums.values(Other)) |other| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var f: File = try .open(a, try std.fmt.allocPrint(a, "{s}.parquet", .{name}));
+        const elements = try a.dupe(schema.SchemaElement, f.meta.schema.items);
+        for (elements) |*e| if (e.type != null) {
+            e.* = other.of(e.*);
+        };
+        var far = f.meta.*;
+        far.schema = .fromOwnedSlice(elements);
+        far.schema_bytes = &.{};
+        far.leaf_index = null;
+        var near = f.meta.*;
+        near.leaf_index = null; // it knows the schema from before
+        const metas: [2]schema.FileMetaData = if (other == .from_null_type) .{ far, near } else .{ near, far };
+        const settled = try column_types.settle(a, &metas);
+        f.meta = &settled[0];
+        for (f.columns) |id| {
+            const path = f.meta.row_groups.items[0].columns.items[id.index()].meta_data.?.path_in_schema.items;
+            if (f.meta.widened(path) != null) converted[@backingInt(other)] += 1;
+        }
+        errdefer std.debug.print("{t}: ", .{other});
+        // Values in a type that has none: decoded whole, some are taken for a page cut short.
+        seen.lax = other == .from_null_type;
+        try seen.all(a, f);
+    };
+    // The type without values gives way to any other, so a file's own is never changed to it.
+    for (converted, 0..) |n, other| try t.expect((n > 0) == (other != @backingInt(Other.null_type)));
+    try t.expect(seen.failed > 0 and seen.failed < seen.same / 2);
+}
+
+/// A file of nine columns, each with a page of 1024 rows and one of 476 in each row group.
+fn paged(a: A) !File {
+    return .open(a, "decimal_int96_page_index.parquet");
+}
+/// Where page `n` of the data pages of a column is.
+fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, id: C.ColumnId, n: usize) ![]u8 {
+    const span = (try g.chunk(plan, id, f.bytes.len)).?;
+    var at = span.start;
+    var left = n;
+    while (true) {
+        const p = try Page.read(f.bytes[at .. span.start + span.len]);
+        if (!p.dictionary) {
+            if (left == 0) return f.bytes[at..][0..p.size];
+            left -= 1;
+        }
+        at += p.size;
+    }
+}
+
+test "spine read: the rows before a damaged page come out, and the error only when it is asked for" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try paged(a);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
+    const g = try f.group(a, plan, 0);
+    const good: Text = try .tiles(a, f, g, plan, 16 << 10, 0);
+    try t.expectEqual(1500, good.starts.items.len);
+    // In the first column, one in the middle, and the last: those before it have then gone on.
+    for ([_]usize{ 0, 4, f.columns.len - 1 }) |k| {
+        const second = try page(f, g, plan, f.columns[k], 1);
+        const kept = try a.dupe(u8, second);
+        @memset(second[0..8], 0xff);
+        var why: ?anyerror = null;
+        for ([_]usize{ 16 << 10, 1024, 512, 64, 1 }) |most| {
+            const got: Text = try .tiles(a, f, g, plan, most, 0);
+            try t.expectEqual(1024, got.starts.items.len);
+            try t.expectEqualStrings(good.out.items[0..good.starts.items[1024]], got.out.items);
+            try t.expect(got.failed != null);
+            if (why) |err| try t.expectEqual(err, got.failed.?);
+            why = got.failed;
+        }
+        @memcpy(second, kept);
+
+        // Going on after a page that has nothing to say any more doesn't open it.
+        const first = try page(f, g, plan, f.columns[k], 0);
+        const intact = try a.dupe(u8, first);
+        const payload = first.len - first.len / 2;
+        @memset(first[payload..], 0xff);
+        const after: Text = try .tiles(a, f, g, plan, 256, 1024);
+        try t.expectEqual(null, after.failed);
+        try t.expectEqualStrings(good.out.items[good.starts.items[1024]..], after.out.items);
+        @memcpy(first, intact);
+    }
+}
+
+test "spine read: tiles go on from any row" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try paged(a);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
+    const g = try f.group(a, plan, 1);
+    const all: Text = try .tiles(a, f, g, plan, 16 << 10, 0);
+    for ([_]usize{ 1, 63, 255, 256, 1023, 1024, 1025, 1499 }) |from| for ([_]usize{ 16 << 10, 256 }) |most| {
+        const got: Text = try .tiles(a, f, g, plan, most, from);
+        try t.expectEqualStrings(all.out.items[all.starts.items[from]..], got.out.items);
+    };
+}
+
+/// Two row groups of 20,000 rows. A page of texts has 8,193 of them, and the last text of the first is very long.
+const texts = "text_page_ends.parquet";
+
+test "spine read: a page of plain texts ends a tile too, and in smaller tiles it still does" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: File = try .open(a, texts);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
+    const g = try f.group(a, plan, 0);
+    var opened: usize = 0;
+    for (0..3) |n| opened = @max(opened, (try Page.read(try page(f, g, plan, f.columns[0], n))).opened);
+    var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
+    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10 }, 16 << 10, 1);
+    defer x.deinit();
+    var scratch: Scratch = .of(charged.allocator(), 64 << 10, 1);
+    defer scratch.deinit();
+    var row: usize = 0;
+    // The first page is followed by a multiple of 16K, the second and third come too soon or not at all.
+    for ([_]usize{ 8193, 16384, 20000 }) |end| {
+        scratch.clear();
+        const tile = (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile;
+        try t.expectEqual(row, tile.first);
+        row += tile.len;
+        try t.expectEqual(end, row);
+    }
+    x.release();
+    scratch.release();
+
+    // The long text is in no page together with another, and no copy of it is made.
+    x.most = 1024;
+    x.rows = 1024;
+    row = 0;
+    var ends: usize = 0;
+    budget.limit = opened + (128 << 10);
+    while (row < g.segment.rows) {
+        scratch.clear();
+        row += (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile.len;
+        try t.expect(row % 1024 == 0 or row == 8193 or row == 20000);
+        ends += @intFromBool(row == 8193);
+    }
+    try t.expectEqual(1, ends);
+}
+
+test "spine read: a limit that ends with a page doesn't open the next one" {
+    const query = @import("../query.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const f: File = try .open(a, texts);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns };
+    @memset((try page(f, try f.group(a, plan, 0), plan, f.columns[0], 1))[0..8], 0xff);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = f.bytes });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]usize{ 1, 8 }) |workers| for ([_]usize{ 8193, 8194 }) |limit| {
+        const sql = try std.fmt.allocPrint(a, "SELECT s, n FROM '{s}/x.parquet' LIMIT {d}", .{ dir, limit });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        const ran = q.run(t.allocator, sink.sink());
+        if (limit == 8194) {
+            if (ran) |_| return error.TestExpectedError else |_| {}
+        } else {
+            _ = try ran;
+            try t.expectEqual(8193, std.mem.countScalar(u8, out.written(), '\n'));
+        }
+    };
+}
+
+/// Fails one allocation and then goes on, or fails every one from it on.
+const Short = struct {
+    left: usize = std.math.maxInt(usize),
+    once: bool,
+    failed: bool = false,
+
+    fn allocator(s: *Short) A {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn refuses(s: *Short) bool {
+        if (s.left > 0) {
+            s.left -= 1;
+            return false;
+        }
+        s.failed = true;
+        if (s.once) s.left = std.math.maxInt(usize);
+        return true;
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const s: *Short = @ptrCast(@alignCast(ctx));
+        return if (s.refuses()) null else t.allocator.rawAlloc(len, alignment, ret);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        return t.allocator.rawResize(memory, alignment, len, ret);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        return t.allocator.rawRemap(memory, alignment, len, ret);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        t.allocator.rawFree(memory, alignment, ret);
+    }
+};
+
+test "spine read: after memory ran out at any point, the same row can be asked for again" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try paged(a);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
+    const g = try f.group(a, plan, 0);
+    const want: Text = try .tiles(a, f, g, plan, 1024, 0);
+    for ([_]bool{ true, false }) |once| {
+        var after: usize = 0;
+        while (true) : (after += 1) {
+            var short: Short = .{ .once = once };
+            var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20 }, 1024, 1);
+            defer x.deinit();
+            var scratch: Scratch = .of(short.allocator(), 64 << 20, 1);
+            defer scratch.deinit();
+            short.left = after;
+            var got: Text = .{};
+            while (got.starts.items.len < g.segment.rows) {
+                scratch.clear();
+                const offer = x.offer(&scratch, g, f.bytes, plan, got.starts.items.len, &.{}) catch |err| {
+                    try t.expectEqual(error.OutOfMemory, err);
+                    short.left = std.math.maxInt(usize);
+                    continue;
+                };
+                try got.add(a, offer.tile);
+            }
+            try t.expectEqualStrings(want.out.items, got.out.items);
+            if (!short.failed) break;
+        }
+        try t.expect(after > 50);
+    }
+}
+
+test "spine read: a worker holds a page and a tile, not the row group" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: File = try .open(a, "topn_descending.parquet");
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns };
+    const g = try f.group(a, plan, 0);
+    try t.expectEqual(100_000, g.segment.rows);
+    var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
+    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 20 }, 16 << 10, 1);
+    defer x.deinit();
+    var scratch: Scratch = .of(charged.allocator(), 64 << 20, 1);
+    defer scratch.deinit();
+    var row: usize = 0;
+    var most: usize = 0;
+    while (row < g.segment.rows) {
+        scratch.clear();
+        row += (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile.len;
+        most = @max(most, budget.used.load(.monotonic));
+    }
+    try t.expect(most < g.decoded(plan) / 3);
+    x.release();
+    scratch.release();
+    try t.expectEqual(0, budget.used.load(.monotonic));
+}

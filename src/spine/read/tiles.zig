@@ -1,0 +1,239 @@
+//! A Parquet row group a tile at a time. Each column has a reader that keeps its place, also inside a page, so a worker
+//! holds one page and the dictionary of each column, and the values of one tile, however large the row group is.
+//!
+//! Where tiles end depends on the file alone, never on memory or on how many workers there are.
+const std = @import("std");
+const C = @import("../contract.zig");
+const Cast = @import("cast.zig").Cast;
+const Page = @import("strip.zig").Page;
+const parquet = @import("parquet.zig");
+const lanesKept = @import("cuts.zig").lanesKept;
+const Scratch = @import("../../core/scratch.zig").Scratch;
+const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
+const SliceScratch = @import("../../core/parquet/page.zig").SliceScratch;
+const A = std.mem.Allocator;
+
+/// Every multiple of this many rows ends a tile. Its values then stay in the cache from one step to the next.
+pub const grid = 16 << 10;
+/// A page of plain texts ends one too, if that has at least so many rows. The texts are then lent from the page, where
+/// a tile that goes on into the next page has to copy them.
+const least = 4 << 10;
+
+pub const Tiles = struct {
+    a: A,
+    /// The readers' pages and dictionaries. What one row group leaves, the next one uses again.
+    pages: SliceScratch,
+    /// What lives as long as the readers do: their places, and dictionaries in the lane of their column.
+    group: Scratch,
+    columns: []Column = &.{},
+    /// The row the readers are at. Null when there are none.
+    at: ?usize = null,
+    /// The most rows in a tile, a power of two. With fewer than `grid` its tiles are divided, and all their ends stay.
+    most: usize,
+    /// The same, but less where a page is damaged.
+    rows: usize,
+    /// The tile that was looked for last, undivided.
+    cut: struct { from: usize = 0, to: usize = 0 } = .{},
+
+    pub fn init(lease: C.Lease, most: usize, workers: usize) Tiles {
+        const a = lease.allocator;
+        return .{ .a = a, .pages = .init(a), .group = .of(a, lease.bytes, workers), .most = most, .rows = most };
+    }
+
+    pub fn deinit(t: *Tiles) void {
+        t.close();
+        t.pages.deinit();
+        t.group.deinit();
+    }
+
+    /// The row group is done with.
+    pub fn close(t: *Tiles) void {
+        t.drop();
+        t.rows = t.most;
+    }
+
+    fn drop(t: *Tiles) void {
+        for (t.columns) |*col| if (col.reader) |*r| r.deinit();
+        t.columns = &.{};
+        t.at = null;
+        t.cut = .{};
+        t.group.clear();
+        t.pages.trimAbove(t.group.most);
+    }
+
+    /// `close`, and give back what was kept for the next row group.
+    pub fn release(t: *Tiles) void {
+        t.close();
+        t.pages.deinit();
+        t.pages = .init(t.a);
+        t.group.release();
+    }
+
+    /// The rows from `from` on, at least one. `scratch` holds this tile and nothing else. The tile also borrows from
+    /// the readers until the next call.
+    ///
+    /// Rows before the one that can't be read still come out, however large the tiles are. What is the matter with
+    /// that one is only said once it is asked for. After an error any row can be asked for again.
+    pub fn offer(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: []const u8,
+        plan: C.ReadPlan,
+        from: usize,
+        cuts: []const C.Cut,
+    ) !C.Offer {
+        if (from >= g.segment.rows) return error.BadCursor;
+        while (true) {
+            if (t.at != from) t.open(g, file, plan, from) catch |err| {
+                t.drop();
+                return err;
+            };
+            const n = @min(g.segment.rows, t.end(from), from - from % t.rows + t.rows) - from;
+            return t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
+                // Some of the readers may have gone on, and others not.
+                t.drop();
+                scratch.clear();
+                // Memory that is short is for the driver, which starts again with less of everything.
+                if (err == error.OutOfMemory or n == 1) return err;
+                t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
+                continue;
+            };
+        }
+    }
+
+    /// Where the tile that has row `from` ends.
+    fn end(t: *Tiles, from: usize) usize {
+        while (t.cut.to <= from) {
+            const start = t.cut.to;
+            var to = start - start % grid + grid;
+            for (t.columns) |*col| if (col.text) |*pages| {
+                to = @min(to, pages.after(start + least, to) orelse continue);
+            };
+            t.cut = .{ .from = start, .to = to };
+        }
+        return t.cut.to;
+    }
+
+    fn tile(
+        t: *Tiles,
+        a: A,
+        g: parquet.RowGroup,
+        plan: C.ReadPlan,
+        from: usize,
+        n: usize,
+        cuts: []const C.Cut,
+    ) !C.Offer {
+        const cols = try a.alloc(C.Column, plan.columns.len);
+        for (cols, t.columns) |*out, *col| out.* = try col.next(a, t.group.allocator(), g.segment.n, n);
+        const keep = try lanesKept(a, plan, cols, n, cuts);
+        t.at = from + n;
+        return .{ .tile = .{
+            .columns = cols,
+            .len = n,
+            .segment = g.segment.n,
+            .first = from,
+            .keep = keep,
+            .passed_filter = g.passed,
+        } };
+    }
+
+    fn open(t: *Tiles, g: parquet.RowGroup, file: []const u8, plan: C.ReadPlan, from: usize) !void {
+        t.drop();
+        const a = t.group.allocator();
+        t.pages.rewind();
+        try t.pages.reserve(plan.columns.len);
+        const columns = try a.alloc(Column, plan.columns.len);
+        @memset(columns, .{ .behind = from });
+        t.columns = columns;
+        const codes = plan.mode == .codes;
+        for (columns, plan.columns) |*col, id| {
+            const span = try g.chunk(plan, id, file.len) orelse continue; // nobody will look at it
+            const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+            if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
+            const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+            const own = g.meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+            col.cast = try .init(&own.element, &settled);
+            if (col.cast.lane == .bytes and !col.cast.null_type) col.text = .{ .rest = file[span.start..][0..span.len] };
+            col.reader = try SliceReader.initPooled(a, t.a, g.rg, g.meta, .{ .bytes = file, .byte_origin = 0 }, id.index(), .{
+                .encoded = codes,
+                .any_dictionary = codes,
+                .fast_levels = true,
+            }, &t.pages) orelse return error.UnsupportedColumn;
+            const r = &col.reader.?;
+            r.borrow_page = true;
+            // It would go by way of a DOUBLE, or lose the years that 64 bits of nanoseconds don't reach.
+            r.dec = null;
+            r.int96 = false;
+            r.float16 = false;
+            r.wide = null;
+        }
+    }
+};
+
+/// Goes from page to page of a column by their headers.
+const Pages = struct {
+    rest: []const u8,
+    /// The rows in all pages before `rest`.
+    rows: usize = 0,
+    plain: bool = false,
+
+    /// The first end of a plain page between the two rows, if there is one. `row` is never less than the last time.
+    fn after(p: *Pages, row: usize, until: usize) ?usize {
+        while (p.rows < row or !p.plain) {
+            if (p.rows >= until) return null;
+            // What is the matter with a page is said by who reads it.
+            const one = Page.read(p.rest) catch return null;
+            if (one.size > p.rest.len) return null;
+            p.rest = p.rest[one.size..];
+            p.rows +|= one.rows;
+            p.plain = one.plain;
+        }
+        return p.rows;
+    }
+};
+
+const Column = struct {
+    /// Null if nobody will look at it.
+    reader: ?SliceReader = null,
+    cast: Cast = undefined,
+    /// Where its pages end, if it has texts.
+    text: ?Pages = null,
+    /// Rows the reader has yet to pass before the next one that is wanted. Whole pages of them are never opened.
+    behind: usize,
+    /// The chunk's one dictionary in the column's lane.
+    dictionary: ?C.Plain = null,
+
+    /// `a` is for the tile, `chunk` for as long as the reader lives.
+    fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize) !C.Column {
+        const r = if (col.reader) |*r| r else return .{ .data = .omitted };
+        if (col.behind > 0) {
+            try r.skip(a, col.behind);
+            col.behind = 0;
+        }
+        switch (try r.next(a, n)) {
+            inline else => |got| {
+                const levels = if (got.has_nulls or col.cast.null_type) got.def_levels else null;
+                if (col.cast.null_type) {
+                    // The format has no value for it to hold.
+                    for (levels orelse return error.UnexpectedPage) |d| if (d >= got.max_def) return error.UnexpectedPage;
+                    return parquet.nulls(a, col.cast.lane, n);
+                }
+                const valid = try parquet.validity(a, levels, got.max_def, n);
+                const codes = got.codes orelse switch (try col.cast.of(a, got.values, valid)) {
+                    inline else => |values, lane| return .{
+                        .valid = valid,
+                        .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), values),
+                    },
+                };
+                if (col.dictionary == null) col.dictionary = try col.cast.of(chunk, got.dict, &.{});
+                // The segment's number: no other dictionary of the column can have it.
+                return .{ .valid = valid, .data = .{ .dictionary = .{
+                    .values = col.dictionary.?,
+                    .codes = codes,
+                    .id = segment,
+                } } };
+            },
+        }
+    }
+};

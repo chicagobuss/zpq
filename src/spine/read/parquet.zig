@@ -114,6 +114,21 @@ pub const RowGroup = struct {
         return n;
     }
 
+    /// For a raw copy: the row group as it is in the file, if every row of it is wanted. `bytes` are those of its span.
+    pub fn whole(g: RowGroup, a: A, bytes: []const u8, from: usize, cuts: []const C.Cut) !?C.Offer {
+        if (from != 0 or g.segment.judge(cuts) != .every or column_types.converted(g.meta, null)) return null;
+        const raw = try a.create(frame.RawRowGroup);
+        raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
+        return .{ .frame = .{
+            .segment = g.segment.n,
+            .rows = g.segment.rows,
+            .format = frame.format,
+            .metadata = raw,
+            .bytes = bytes,
+            .retain = retain,
+        } };
+    }
+
     /// `parts` are the bytes of `spans`, one for one.
     pub fn offer(
         g: RowGroup,
@@ -125,18 +140,7 @@ pub const RowGroup = struct {
     ) !C.Offer {
         const n = g.segment.rows;
         if (from >= n) return error.BadCursor;
-        if (plan.mode == .raw and from == 0 and g.segment.judge(cuts) == .every and !column_types.converted(g.meta, null)) {
-            const raw = try a.create(frame.RawRowGroup);
-            raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
-            return .{ .frame = .{
-                .segment = g.segment.n,
-                .rows = n,
-                .format = frame.format,
-                .metadata = raw,
-                .bytes = parts[0],
-                .retain = retain,
-            } };
-        }
+        if (plan.mode == .raw) if (try g.whole(a, parts[0], from, cuts)) |f| return f;
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (cols, plan.columns) |*out, id| out.* = try g.column(a, plan, parts, id, from, n - from);
         const keep = try lanesKept(a, plan, cols, n - from, cuts);
@@ -322,7 +326,7 @@ fn as(meaning: C.Meaning, col: C.Column) !C.Column {
 }
 
 /// `n` rows that are all NULL.
-fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
+pub fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
     const valid = try a.alloc(u64, (n + 63) / 64);
     @memset(valid, 0);
     switch (lane) {
@@ -350,7 +354,7 @@ pub fn retain(f: C.Frame, a: A) !C.Frame {
 }
 
 /// The levels of most columns that may be NULL say that no row is. Then nobody needs bits.
-fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
+pub fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
     const def = levels orelse return &.{};
     if (def.len != n) return error.BadColumn;
     if (n == 0 or std.mem.min(u32, def) >= present) return &.{};

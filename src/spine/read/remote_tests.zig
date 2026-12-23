@@ -456,7 +456,7 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
 
 test "spine read: a row group too large to hold comes in strips with every value in place" {
     var whole_tiles: usize = 0;
-    var strip_tiles: [2]usize = @splat(0);
+    var strip_tiles: usize = 0;
     // They differ in codec, page version, dictionaries and NULLs.
     for ([_][]const u8{
         "census_dictionary_review",
@@ -481,19 +481,17 @@ test "spine read: a row group too large to hold comes in strips with every value
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            for ([_]C.Source{ far, near }) |src| {
-                const strips = try Dump.all(a, &f.transport, src, p, false);
-                try t.expectEqualStrings(whole.text.items, strips.text.items);
-                whole_tiles += whole.tiles;
-                strip_tiles[@intFromBool(src.remote)] += strips.tiles;
-                if (bytes == 700) {
-                    const paused = try Dump.all(a, &f.transport, src, p, true);
-                    try t.expectEqualStrings(whole.text.items, paused.text.items);
-                }
+            const strips = try Dump.all(a, &f.transport, far, p, false);
+            try t.expectEqualStrings(whole.text.items, strips.text.items);
+            whole_tiles += whole.tiles;
+            strip_tiles += strips.tiles;
+            if (bytes == 700) {
+                const paused = try Dump.all(a, &f.transport, far, p, true);
+                try t.expectEqualStrings(whole.text.items, paused.text.items);
             }
         };
     }
-    for (strip_tiles) |n| try t.expect(n > whole_tiles / 2);
+    try t.expect(strip_tiles > whole_tiles / 2);
 }
 
 test "spine read: DECIMAL and INT96 columns come in strips too" {
@@ -583,8 +581,8 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ url, path }) |name| {
-        const src = try read.describe(&f.transport, a, name);
+    {
+        const src = try read.describe(&f.transport, a, url);
         const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
         const want: Dump = try .all(a, &f.transport, src, p, false);
         var whole: usize = 0;

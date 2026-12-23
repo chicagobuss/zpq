@@ -957,17 +957,15 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer a.free(got_grp);
         try t.expect(got_grp.len > 0);
 
-        // INT96 is never copied raw: both unfiltered and ordered outputs write INT64 TIMESTAMP(NANOS).
+        // INT96 stays what it is where all rows are copied. Rows in another order are written with INT64 TIMESTAMP(NANOS).
         const raw_pq = try runParquet(a, "SELECT * FROM 'ci/fixtures/parquet/mixed_int96.parquet'", true, 2);
         defer a.free(raw_pq.bytes);
-        try t.expectEqual(@as(usize, 0), raw_pq.raw_rgs);
-        try t.expectEqual(@as(usize, 1), raw_pq.tile_rgs);
+        try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+        try t.expectEqual(@as(usize, 0), raw_pq.tile_rgs);
         {
             var meta = try metadata.open(a, raw_pq.bytes);
             defer meta.deinit(a);
-            try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
-            const lt = meta.schema.items[1].effectiveLogicalType().?.TIMESTAMP;
-            try t.expect(!lt.isAdjustedToUTC and lt.unit == .NANOS);
+            try t.expectEqual(schema.Type.INT96, meta.schema.items[1].type.?);
         }
         const enc_pq = try runParquet(a, "SELECT h, g FROM 'ci/fixtures/parquet/mixed_int96.parquet' ORDER BY g", false, 2);
         defer a.free(enc_pq.bytes);
@@ -2864,7 +2862,7 @@ test "spine types: Parquet layout fixes names, annotations, and storage before f
             }
         }
 
-        // INT96: 4 row groups x 10 rows -> always INT64 TIMESTAMP(NANOS, utc=false) and raw_rgs == 0.
+        // INT96: 4 row groups x 10 rows. Under a filter all are written as INT64 TIMESTAMP(NANOS, utc=false), whole ones too.
         const int96_elems = [_]schema.SchemaElement{
             .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
             .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "i", .num_children = null, .scale = null, .precision = null, .field_id = null },

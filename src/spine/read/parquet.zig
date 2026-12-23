@@ -364,11 +364,17 @@ pub fn forgetPlace() void {
 }
 
 /// Whether a read has a column that may leave the file only with its whole row group. Then it hands out frames alone.
+/// INT96 is such a column where all rows are copied: nobody writes one from its values.
 pub fn mustCopy(source: C.Source, plan: C.ReadPlan) !bool {
     for (source.unsupported) |one| if (one.reason == .copy_only) for (plan.columns) |slot| {
         if (slot.column == one.column) return if (plan.mode == .raw) true else error.UnsupportedColumn;
     };
-    return false;
+    if (plan.mode != .raw or plan.filter != null or plan.cuts.len > 0) return false;
+    return for (plan.columns) |slot| {
+        const id = slot.column.index();
+        if (id >= source.schema.len or source.schema[id].meaning != .int96 or slot.wants != .value) continue;
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, slot.column) == null) break true;
+    } else false;
 }
 
 /// Whether every row group of such a file can be written as it is, next to rows that were encoded.
@@ -377,7 +383,6 @@ pub fn canCopyMeta(meta: *const schema.FileMetaData) bool {
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
         const e = leaf.element;
-        if (e.type == .INT96) return false;
         if (decimal.kindFromSchema(e) != null) {
             if (e.type == .BYTE_ARRAY) return false;
             if (e.type == .FIXED_LEN_BYTE_ARRAY and ((e.type_length orelse 0) < 1 or (e.type_length orelse 0) > 16))

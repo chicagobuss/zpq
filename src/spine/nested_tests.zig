@@ -514,10 +514,18 @@ test "spine nested: a field is written as a flat column where it is named, and a
 
 /// Every chunk of a file, one after another: what a copy may not change.
 fn chunks(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    return chunksOf(a, bytes, null);
+}
+
+/// The same for the columns and groups with these names at the top of the file.
+fn chunksOf(a: std.mem.Allocator, bytes: []const u8, names: ?[]const []const u8) ![]const u8 {
     var meta = try metadata.open(a, bytes);
     defer meta.deinit(a);
     var out: std.ArrayList(u8) = .empty;
     for (meta.row_groups.items) |rg| for (rg.columns.items) |one| {
+        if (names) |some| for (some) |name| {
+            if (std.mem.eql(u8, name, one.meta_data.?.path_in_schema.items[0])) break;
+        } else continue;
         const at = fast.chunkRange(&one.meta_data.?, bytes.len).?;
         try out.appendSlice(a, bytes[at.start..][0..at.len]);
     };
@@ -579,6 +587,39 @@ test "spine nested: a file with lists is written as it is, and only as a whole" 
         }
         // Rows have no place for a list.
         try t.expectEqualStrings("UnsupportedColumn", try answer(a, .{ .sql = try over(a, "SELECT * FROM $", file) }, .{}, null));
+    }
+    // Some of the columns are copied too, in the order of the file and with groups whole.
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        .{ "format_repeated.parquet", "SELECT Int32_list, group_of_lists FROM $", &.{ "Int32_list", "group_of_lists" } },
+        .{ "format_repeated_group.parquet", "SELECT phoneNumbers FROM $", &.{"phoneNumbers"} },
+        .{ "int96_from_spark.parquet", "SELECT a FROM $", &.{"a"} },
+        .{ "int96_from_spark.parquet", "SELECT a AS b FROM (SELECT * FROM $) q", &.{"a"} },
+    }) |case| {
+        errdefer std.debug.print("{s} over {s}\n", .{ case[1], case[0] });
+        const file = try std.fmt.allocPrint(a, "{s}{s}", .{ dir, case[0] });
+        const before = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 20));
+        const after: Written = try .of(a, try over(a, case[1], file), .{});
+        try t.expectEqual(1, after.copied);
+        try t.expectEqualSlices(u8, try chunksOf(a, before, case[2]), try chunks(a, after.bytes.items));
+    }
+    for ([_]struct { []const u8, usize }{
+        .{ "SELECT s, x AS y FROM $", 8 },
+        .{ "SELECT cat FROM $ WHERE id >= 0", 8 },
+        .{ "SELECT x, s FROM $", 0 },
+        .{ "SELECT s, s AS again FROM $", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const file = dir ++ "bloom_keys.parquet";
+        const after: Written = try .of(a, try over(a, case[0], file), .{});
+        try t.expectEqual(case[1], after.copied);
+        var free = t.tmpDir(.{});
+        defer free.cleanup();
+        try free.dir.writeFile(io, .{ .sub_path = "w.parquet", .data = after.bytes.items });
+        const have = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{try free.dir.realPathFileAlloc(io, "w.parquet", a)});
+        try t.expectEqualStrings(
+            try answer(a, .{ .sql = try over(a, case[0], file) }, .{}, null),
+            try answer(a, .{ .sql = have }, .{}, null),
+        );
     }
     const group = dir ++ "format_repeated_group.parquet";
     // Single rows of a list can't be written yet, so neither can those that a filter leaves.

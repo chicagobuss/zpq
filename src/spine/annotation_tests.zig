@@ -65,5 +65,6 @@ fn writes(sql: []const u8, copied: usize) !void {
 test "annotations: one that nobody knows is written again, with the row group or with its rows" {
     try writes("SELECT * FROM '" ++ file ++ "'", 1);
     try writes("SELECT * FROM '" ++ file ++ "' LIMIT 2", 0);
-    try writes("SELECT \"column with unknown type\" FROM '" ++ file ++ "'", 0);
+    try writes("SELECT \"column with unknown type\" FROM '" ++ file ++ "'", 1);
+    try writes("SELECT \"column with unknown type\" FROM '" ++ file ++ "' LIMIT 2", 0);
 }

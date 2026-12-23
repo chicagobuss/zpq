@@ -1057,39 +1057,61 @@ const Planner = struct {
         return none.items;
     }
 
-    /// Whether `one`, inside `depth` groups, has the columns that come `next` in the file, and in groups like there. A
-    /// slot that says where a group is comes out of the same file.
-    fn asInFile(p: *const Planner, root: c.RelationId, one: c.Bound.Shape, depth: usize, next: *usize) bool {
+    /// The columns of the file that make up the answer, if it has them just as they are there: in the same order, and
+    /// groups only as a whole.
+    fn asInFile(p: *const Planner, root: c.RelationId) !?[]const c.ColumnId {
+        var columns: std.ArrayList(c.ColumnId) = .empty;
+        if (p.bound.shape) |all| {
+            for (all) |one| {
+                const at = columns.items.len;
+                if (!try p.addColumns(root, one, 0, &columns)) return null;
+                if (one.is == .group and !p.isWholeGroup(root, columns.items[at..])) return null;
+            }
+        } else for (0..p.relationAt(root).schema.len) |slot| {
+            if (!try p.addColumn(root, slot, 0, &columns)) return null;
+        }
+        for (columns.items, 0..) |column, i| if (i > 0 and column.index() <= columns.items[i - 1].index()) return null;
+        return if (columns.items.len > 0) columns.items else null;
+    }
+
+    fn addColumns(p: *const Planner, root: c.RelationId, one: c.Bound.Shape, depth: usize, to: *std.ArrayList(c.ColumnId)) !bool {
         switch (one.is) {
-            .column => |column| {
-                defer next.* += 1;
-                return p.isNext(root, column.slot, next.*, depth);
-            },
+            .column => |column| return p.addColumn(root, column.slot, depth, to),
             .group => |group| {
-                for (group.fields) |field| if (!p.asInFile(root, field, depth + 1, next)) return false;
+                for (group.fields) |field| if (!try p.addColumns(root, field, depth + 1, to)) return false;
                 return true;
             },
         }
     }
 
-    /// Whether `slot` of the answer is column `id` of its file just as it is, `depth` groups deep there too.
-    fn isNext(p: *const Planner, root: c.RelationId, slot: usize, id: usize, depth: usize) bool {
+    /// Whether `slot` of the answer is a column of its file just as it is, `depth` groups deep there too.
+    fn addColumn(p: *const Planner, root: c.RelationId, slot: usize, depth: usize, to: *std.ArrayList(c.ColumnId)) !bool {
         const place = p.origin(root, slot) orelse return false;
-        if (place.column.index() != id) return false;
-        for (p.sourceAt(p.relationAt(place.relation).does.source.id).nested) |one| if (one.column == place.column) return one.path.len == depth + 1;
+        try to.append(p.arena, place.column);
+        for (p.sourceOf(place.relation).nested) |one| if (one.column == place.column) return one.path.len == depth + 1;
         return depth == 0;
     }
 
-    /// The answer is every column of one source, in order, and its rows are all those that pass the reader's cuts. So a
-    /// row group that passes as a whole can be copied without a look inside.
+    /// Whether the columns are all those of one group at the top of the file.
+    fn isWholeGroup(p: *const Planner, root: c.RelationId, columns: []const c.ColumnId) bool {
+        var below = root;
+        while (p.relationAt(below).does != .source) below = p.relationAt(below).inputs[0];
+        const nested = p.sourceOf(below).nested;
+        const name = for (nested) |one| {
+            if (columns.len > 0 and one.column == columns[0]) break one.path[0];
+        } else return false;
+        var n: usize = 0;
+        for (nested) |one| if (std.mem.eql(u8, one.path[0], name)) {
+            if (n == columns.len or one.column != columns[n]) return false;
+            n += 1;
+        };
+        return n == columns.len;
+    }
+
+    /// The answer is columns of one source as they are, and its rows are all those that pass the reader's cuts. So the
+    /// chunks of a row group that passes as a whole can be copied without a look inside.
     fn whole(p: *const Planner, root: c.RelationId) !bool {
-        var width: usize = 0;
-        if (p.bound.shape) |all| {
-            for (all) |one| if (!p.asInFile(root, one, 0, &width)) return false;
-        } else {
-            width = p.relationAt(root).schema.len;
-            for (0..width) |slot| if (!p.isNext(root, slot, slot, 0)) return false;
-        }
+        const columns = try p.asInFile(root) orelse return false;
         var has_filter = false;
         var id = root;
         while (true) : (id = p.relationAt(id).inputs[0]) switch (p.relationAt(id).does) {
@@ -1102,17 +1124,32 @@ const Planner = struct {
             },
             .source => |source| {
                 const s = p.sourceAt(source.id);
-                if (s.schema.len != width) return false;
-                if (has_filter) for (s.unsupported) |one| if (one.reason == .copy_only) return false;
-                // INT96 is always written as INT64 nanoseconds, never copied as pages.
-                for (s.schema) |field| if (field.meaning == .int96) return false;
-                // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
-                if (has_filter) {
-                    for (s.schema) |field| if (field.meaning == .float and field.meaning.float == .f16) return false;
+                for (columns) |column| {
+                    for (s.unsupported) |one| if (one.column == column) {
+                        if (one.reason != .copy_only) return false;
+                        if (has_filter) return false;
+                    };
+                    switch (s.schema[column.index()].meaning) {
+                        // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
+                        .float => |float| if (has_filter and float == .f16) return false,
+                        // From values it is only written as INT64 nanoseconds. So it's all or nothing.
+                        .int96 => if (has_filter or !alwaysCopied(s)) return false,
+                        else => {},
+                    }
                 }
                 return true;
             },
             else => return false,
         };
+    }
+
+    /// Whether a reader is sure to copy each row group that is wanted as a whole. Several files may disagree on a type,
+    /// and there are ways to store a decimal or nothing but NULLs that it doesn't copy.
+    fn alwaysCopied(source: c.Source) bool {
+        if (source.paths.len > 1) return false;
+        for (source.unsupported) |one| if (one.reason != .copy_only) return false;
+        return for (source.schema) |field| {
+            if (field.meaning == .decimal or field.meaning == .null_only) break false;
+        } else true;
     }
 };

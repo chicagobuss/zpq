@@ -324,6 +324,35 @@ test "plan: row groups are copied undecoded only if the cuts are the whole filte
         \\
         ,
     );
+    // Of some columns as well, in the order that the file has them in.
+    try expect(
+        "SELECT a, d AS e FROM t WHERE b > 'k'",
+        .{ .copies = true },
+        \\0: t (a, b, d)
+        \\1: 0 -> where b > 'k'
+        \\2: 1 -> select a, d
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d) as raw, b > 'k'; the filter asks no more than this
+        \\    [1] where b > 'k'
+        \\    [2] select a, d
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+    try expect(
+        "SELECT d, a FROM t",
+        .{ .copies = true },
+        \\0: t (a, d)
+        \\1: 0 -> select d, a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, d)
+        \\    [1] select d, a
+        \\    =>    [2] in input order
+        \\
+        ,
+    );
     try expect(
         "SELECT * FROM t LIMIT 3",
         .{ .copies = true },

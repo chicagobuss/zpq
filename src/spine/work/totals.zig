@@ -1238,6 +1238,13 @@ pub fn Quantile(comptime lane: c.Lane) type {
             const frn: usize = @intFromFloat(@floor(rn));
             const crn: usize = @intFromFloat(@ceil(rn));
             if (frn == crn) return .{ .double = xs[frn] };
+            // NaNs sort last; return either NaN endpoint directly so FMA NaN propagation
+            // doesn't pick different bit patterns on x86 vs ARM.
+            if (std.math.isNan(xs[frn])) return .{ .double = xs[frn] };
+            if (std.math.isNan(xs[crn])) return .{ .double = xs[crn] };
+            if (std.math.isInf(xs[frn]) and std.math.isInf(xs[crn]) and xs[frn] != xs[crn]) {
+                return .{ .double = std.math.nan(f64) };
+            }
             const d = rn - @as(f64, @floatFromInt(frn));
             return .{ .double = @mulAdd(f64, xs[frn], 1.0 - d, xs[crn] * d) };
         }
@@ -1293,8 +1300,24 @@ test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and 
     }
     try t.expect(std.math.signbit(d1.at(0.0).?.double));
     try t.expect(!std.math.signbit(d1.at(0.25).?.double));
+    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(d1.at(0.5).?.double)));
     try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(d1.at(0.75).?.double)));
     try t.expectEqual(@as(u64, @bitCast(neg_nan)), @as(u64, @bitCast(d1.at(1.0).?.double)));
+
+    // Only crn is a negative payload-bearing NaN: preserve its exact bits.
+    const custom_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0123));
+    var dn: Quantile(.double) = .{};
+    defer dn.deinit(a);
+    try dn.addAll(a, &.{ 1.0, custom_nan });
+    try dn.finish(a);
+    try t.expectEqual(@as(u64, @bitCast(custom_nan)), @as(u64, @bitCast(dn.at(0.5).?.double)));
+
+    // Interpolating between -Inf and +Inf returns canonical NaN bits.
+    var di: Quantile(.double) = .{};
+    defer di.deinit(a);
+    try di.addAll(a, &.{ -std.math.inf(f64), std.math.inf(f64) });
+    try di.finish(a);
+    try t.expectEqual(@as(u64, @bitCast(std.math.nan(f64))), @as(u64, @bitCast(di.at(0.5).?.double)));
 
     // Const-donor merge and OOM.
     const RunOom = struct {

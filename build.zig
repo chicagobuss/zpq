@@ -1036,6 +1036,8 @@ fn generateTestRoots(b: *std.Build) void {
     while (walker.next(io) catch @panic("src")) |e| {
         if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig") or std.mem.endsWith(u8, e.path, "tests.gen.zig")) continue;
         const text = src.readFileAlloc(io, e.path, b.allocator, .limited(64 << 20)) catch @panic("src");
+        if (@import("tools/check/import_order.zig").broken(b.allocator, e.path, text) catch @panic("OOM")) |target|
+            std.process.fatal("src/{s} may not import src/{s}: tools/check/import_order.zig says what each part may use", .{ e.path, target });
         if (!declaresTest(text)) continue;
         var owner: usize = 0;
         for (roots[1..], 1..) |r, i| if (std.mem.startsWith(u8, e.path, r.dir)) {

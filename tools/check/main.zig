@@ -2392,6 +2392,7 @@ test {
     _ = verdict;
     _ = verdicts;
     _ = receipt;
+    _ = @import("import_order.zig");
 }
 
 test "a list variable splices into a template list and nests elsewhere" {

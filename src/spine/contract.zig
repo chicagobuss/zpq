@@ -17,6 +17,7 @@ pub const Source = struct {
 pub const Bound = struct {
     sources: []const Source,
     relations: []const Relation,
+    evaluator: Evaluator,
     root: Id,
     pub const Relation = struct { inputs: []const Id, schema: Schema, program: Id };
 };
@@ -60,21 +61,54 @@ pub const Step = struct {
     op: Op,
     pub const Op = union(enum) {
         read: ReadPlan,
-        rows: Id,
+        rows: RowsPlan,
         group: GroupPlan,
         build: BuildPlan,
         probe: ProbePlan,
         store_rows,
         union_all,
-        sort: Id,
-        window: Id,
+        sort: SortPlan,
+        window: WindowPlan,
         copy,
-        finish: Id,
+        finish: RowsPlan,
     };
 };
+/// Filter first, then evaluate projections against the surviving input lanes.
+/// Empty project preserves the input. HAVING is a filter on completed groups
+/// before sorting. Finish can drop hidden sort columns after the cut.
+pub const RowsPlan = struct {
+    filter: ?Id = null,
+    project: []const Id = &.{},
+};
+pub const SortKey = struct {
+    expr: Id,
+    direction: enum { asc, desc },
+    nulls: enum { first, last },
+};
+/// Empty keys mean a streaming LIMIT in logical input order. The cut applies
+/// once across all segments. A worker must never take its own local LIMIT.
+pub const SortPlan = struct {
+    keys: []const SortKey = &.{},
+    limit: ?usize = null,
+    offset: usize = 0,
+};
+/// Append results in call order. Rank compares only the order expressions.
+/// A partition sum includes all peers and all other rows in the partition,
+/// even when it shares a sort with rank.
+pub const WindowPlan = struct {
+    partition: []const Id,
+    order: []const SortKey,
+    calls: []const WindowCall,
+};
+pub const WindowCall = union(enum) { rank, partition_sum: Id };
+pub const Call = struct {
+    kind: enum { count, sum },
+    arg: ?Id = null, // absent only for count(*)
+};
+/// Output columns are keys then calls, each in declaration order.
 pub const GroupPlan = struct {
     keys: []const Id,
-    calls: []const Id,
+    calls: []const Call,
     loop: enum { general, coded, candidates, recount } = .general,
 };
 pub const BuildPlan = struct { keys: []const Id, unique: bool = false };
@@ -83,6 +117,7 @@ pub const ProbePlan = struct {
     build: Id,
     keys: []const Id,
     kind: enum { inner, left, semi, anti, not_in },
+    /// Evaluate on candidate pairs (probe columns then build columns) before padding.
     residual: ?Id = null,
 };
 pub const ReadPlan = struct {
@@ -290,9 +325,29 @@ pub const Reply = struct {
     output: ?Offer = null,
     flow: union(enum) { next: Feedback, more, not_proven: Reason } = .{ .next = .{} },
 };
+/// The binder owns immutable programs for the query lifetime. Workers may
+/// call concurrently. Evaluate only kept lanes, preserving input indices.
+/// A result borrows the tile and the caller's scratch until either expires.
+pub const Evaluator = struct {
+    ctx: *const anyopaque,
+    evaluate: *const fn (*const anyopaque, Id, Tile, Lease) anyerror!Column,
+
+    pub fn eval(e: Evaluator, program: Id, tile: Tile, scratch: Lease) !Column {
+        return e.evaluate(e.ctx, program, tile, scratch);
+    }
+};
+
 /// Start once per step. One worker state per worker. The driver calls drain
 /// on each state, joins, then seals shared state once.
-pub const Start = *const fn (Step, []const Product, Lease, usize) anyerror!Store;
+/// products[i] corresponds to the i-th sealed entry in step.inputs, skipping pipes.
+/// The driver passes plan.bound.evaluator unchanged to every step.
+pub const Start = *const fn (
+    step: Step,
+    products: []const Product,
+    lease: Lease,
+    workers: usize,
+    evaluator: Evaluator,
+) anyerror!Store;
 pub const Store = struct {
     ctx: *anyopaque,
     worker: *const fn (*anyopaque, usize) Worker,
@@ -318,3 +373,25 @@ pub const Sink = struct {
 pub const Bind = *const fn ([]const u8, Lease) anyerror!Bound;
 pub const Choose = *const fn (*const Bound, Lease) anyerror!Plan;
 pub const Execute = *const fn (*Run, Lease, Sink) anyerror!void;
+
+test "a step can evaluate a bound projection without knowing its representation" {
+    const Programs = struct {
+        slot: usize,
+        fn lookup(ctx: *const anyopaque, id: Id, tile: Tile, _: Lease) !Column {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (id != 42) return error.UnknownExpression;
+            return tile.columns[self.slot];
+        }
+    };
+    const programs: Programs = .{ .slot = 1 };
+    const evaluator: Evaluator = .{ .ctx = &programs, .evaluate = Programs.lookup };
+    const rows: RowsPlan = .{ .project = &.{42} };
+    const tile: Tile = .{ .len = 1, .columns = &.{
+        .{ .data = .{ .boolean = &.{true} } },
+        .{ .data = .{ .int = &.{19} } },
+    } };
+    const scratch: Lease = .{ .allocator = std.testing.failing_allocator, .bytes = 0 };
+    const column = try evaluator.eval(rows.project[0], tile, scratch);
+    try std.testing.expectEqual(19, column.data.int[0]);
+    try std.testing.expectError(error.UnknownExpression, evaluator.eval(0, tile, scratch));
+}

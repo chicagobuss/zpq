@@ -387,7 +387,13 @@ pub const Reader = struct {
     pub fn pump(r: Reader) void {
         if (r.vtable.pump) |f| f(r.ctx);
     }
-    /// The driver marks the arm paused before calling pause(true) once.
+    /// The driver sets tight before calling pause(true) once. The reader must
+    /// store its pause flag with .release, and workers and pumps must load it
+    /// with .acquire, or protect all accesses with the same mutex. Observing
+    /// the pause then makes prior writes visible, including the driver's
+    /// .monotonic tight update. Otherwise a worker could mistake null for
+    /// the end of a segment and discard its unread rows.
+    ///
     /// Wake all waiters, stop admitting ranges and let pumps exit. Preserve
     /// active borrows until returned. While paused, segment and nextTile
     /// release the caller's borrow and return true and null respectively.

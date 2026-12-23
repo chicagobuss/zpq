@@ -12,6 +12,8 @@ const Case = struct {
     answer: []const u8,
     /// At least so many rows go through the loop. Those of an attempt that was given up don't count.
     rows: u64,
+    /// Another loop that so many then go through too.
+    also: ?shapes.Path = null,
     workers: usize = 1,
     memory: ?usize = null,
     /// How often it's tried where the loop is only needed if one worker is ahead of another.
@@ -190,7 +192,16 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 6000,
         } },
-        .join_by_code => .{ .not_yet = no_codes },
+        .join_by_code => .{ .by = .{
+            .sql = "SELECT a.k, count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN (SELECT k FROM " ++ F ++
+                "group_order.parquet' GROUP BY k) b ON a.k = b.k GROUP BY a.k ORDER BY a.k LIMIT 2",
+            .answer =
+            \\{"k":"alpha","n":2233}
+            \\{"k":"beta","n":1067}
+            ,
+            .rows = 12_000,
+            .also = .group_by_code,
+        } },
         .join_by_hash => .{ .by = .{
             .sql = "SELECT count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN " ++ F ++
                 "group_order.parquet' b ON a.x = b.x",
@@ -231,7 +242,7 @@ test "every fast loop is one that some query gets to, and the answer is right" {
         };
         for (0..case.tries) |_| {
             const got = answer(arena.allocator(), case) catch |err| @errorName(err);
-            const enough = shapes.rowsBy(path) >= case.rows;
+            const enough = shapes.rowsBy(path) >= case.rows and shapes.rowsBy(case.also orelse path) >= case.rows;
             // The one that says why no query gets there has to go once a query does.
             for (std.enums.values(shapes.Path)) |other| if (reached(other) == .not_yet and shapes.rowsBy(other) > 0) {
                 std.debug.print("{t} isn't out of reach any more: {s}\n", .{ other, case.sql });

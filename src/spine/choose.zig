@@ -577,7 +577,11 @@ const Planner = struct {
         }
         for (from) |one| {
             if (p.stepAt(one.read).op != .read) return false;
-            for (one.steps.items) |sid| if (p.stepAt(sid).op != .rows) return false;
+            // A join where no row goes out twice passes the codes of its left side on.
+            for (one.steps.items) |sid| switch (p.stepAt(sid).op) {
+                .rows, .probe => {},
+                else => return false,
+            };
         }
         return true;
     }

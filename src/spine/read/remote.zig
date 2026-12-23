@@ -276,15 +276,16 @@ const Remote = struct {
             if (err != error.OutOfMemory or r.mode != .alone) return err;
             w.scratch.clear();
             if (r.dropOthers(p)) return null;
-            if (p.strip) |s| return if (s.shrink()) null else err;
+            if (p.strip) |s| return if (s.shrink(w.from)) null else err;
             if (p.bytes.len == 0) return err;
             try r.divide(p);
             return null;
         }
     }
-    /// A row group that fits the window can be too large with its decoded values beside it. Then it is read in strips.
+    /// A row group that fits the window can be too large for memory, by itself or with its decoded values beside it.
+    /// Then it is read in strips.
     fn divide(r: *Remote, p: *Piece) !void {
-        const all = p.bytes.len +| p.group.decoded(r.plan);
+        const all = p.group.size() +| p.group.decoded(r.plan);
         const s = try Strip.init(r.memory(), .{ .object = p.object }, p.group, r.plan, @min(all / 2, r.room()));
         r.drop(p, .waiting);
         r.pay(p, r.plan.window.bytes);
@@ -331,8 +332,8 @@ const Remote = struct {
             .here => if (try r.lend(w, p)) |offer| return offer,
             .failed => {
                 const err = p.err.?;
-                if (err != error.OutOfMemory or r.mode != .alone or !r.dropOthers(p)) return err;
-                r.drop(p, .waiting);
+                if (err != error.OutOfMemory or r.mode != .alone) return err;
+                if (r.dropOthers(p)) r.drop(p, .waiting) else try r.divide(p);
             },
             .waiting, .coming => {
                 if (r.claim(n)) |q| {

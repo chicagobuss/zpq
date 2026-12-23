@@ -61,7 +61,10 @@ pub const Strip = struct {
                 l.* = .{ .start = 0, .len = 0, .omitted = true };
                 continue;
             };
-            l.* = .{ .start = span.start, .len = span.len };
+            l.* = .{
+                .start = span.start,
+                .len = span.len,
+            };
             total = try std.math.add(usize, total, span.len);
         }
         s.* = .{
@@ -129,13 +132,15 @@ pub const Strip = struct {
         } };
     }
 
-    /// Keep no more than the page each column is at, and read less at once from now on. False when that is all there is
-    /// already: then the page itself doesn't fit, and asking for it again would not help.
-    pub fn shrink(s: *Strip) bool {
+    /// Keep no more than the page of row `from` in each column, and read less at once from now on. False when that is
+    /// all there is already: then the pages themselves don't fit, and asking for them again would not help.
+    pub fn shrink(s: *Strip, from: usize) bool {
         var any = false;
-        for (s.lanes) |*l| any = l.trim(s.a) or any;
-        s.goal /= 2;
-        return any;
+        for (s.lanes) |*l| any = l.trim(s.a, from) or any;
+        // With nothing to give back, the read itself may have been too large. One last try asks for single pages.
+        const goal = s.goal;
+        s.goal = if (any) goal / 2 else 0;
+        return any or goal > 0;
     }
 };
 
@@ -170,6 +175,8 @@ const Lane = struct {
             if (need > left) return error.UnexpectedEndOfChunk;
             const n = @min(left, @max(need, l.page, share -| l.held.items.len));
             try l.held.ensureTotalCapacityPrecise(a, l.held.items.len + n);
+            // Room nothing was read into is no progress: `trim` must not find it and have the same read tried forever.
+            errdefer l.held.shrinkAndFree(a, l.held.items.len);
             try file.read(a, l.start + l.read, l.held.unusedCapacitySlice()[0..n]);
             l.held.items.len += n;
             l.read += n;
@@ -227,18 +234,28 @@ const Lane = struct {
         l.rows -= rows;
     }
 
-    /// Let go of all that follows the first held page. It is read again when it is due.
-    fn trim(l: *Lane, a: A) bool {
-        if (l.rows == 0) return false;
-        const p = Page.read(l.held.items[l.dictionary..l.whole]) catch return false;
-        const keep = l.dictionary + p.size;
-        if (l.held.items.len == keep) return false;
-        l.read -= l.held.items.len - keep;
-        l.held.shrinkAndFree(a, keep);
-        l.whole = keep;
-        l.rows = p.rows;
-        l.page = p.size;
-        return true;
+    /// Let go of all but the page of row `from`. What follows it is read again when it is due. False if there was
+    /// nothing to give back.
+    fn trim(l: *Lane, a: A, from: usize) bool {
+        const before = l.held.capacity;
+        var size: usize = 0;
+        var rows: usize = 0;
+        const page: ?Page = while (l.dictionary + size < l.whole) {
+            const p = Page.read(l.held.items[l.dictionary + size .. l.whole]) catch return false;
+            if (l.first + rows + p.rows > from) break p;
+            size += p.size;
+            rows += p.rows;
+        } else null;
+        l.drop(size, rows);
+        if (page) |p| {
+            l.whole = l.dictionary + p.size;
+            l.rows = p.rows;
+            l.page = p.size;
+            l.read -= l.held.items.len - l.whole;
+            l.held.items.len = l.whole;
+        } else l.page = 1024; // enough for the header, which says what the page takes
+        l.held.shrinkAndFree(a, l.held.items.len);
+        return l.held.capacity < before;
     }
 };
 

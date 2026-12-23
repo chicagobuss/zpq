@@ -109,7 +109,7 @@ const Local = struct {
                 if (err != error.OutOfMemory or !r.alone.load(.acquire)) return err;
                 w.scratch.clear();
                 if (w.strip) |s| {
-                    if (!s.shrink()) return err;
+                    if (!s.shrink(w.from)) return err;
                 } else w.strip = try r.strips(p, p.group.decoded(r.plan) / 2);
                 continue;
             };

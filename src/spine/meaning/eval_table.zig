@@ -150,19 +150,24 @@ fn FloatCastSrc(comptime Inner: type) type {
     };
 }
 
-/// Two-way runtime source for `.scalar_only` rules so each scalar rule compiles one loop instead of per-form loops.
-fn ScalarSrc(comptime T: type) type {
-    if (T == void) return struct {
-        pub inline fn at(_: @This(), _: usize) void {}
-    };
-    return union(enum) {
-        slice: []const T,
-        scalar: T,
+/// Branchless runtime slice/scalar input for block-dispatched `.scalar_only` rules.
+fn SliceArg(comptime T: type) type {
+    if (T == void) return void;
+    return struct {
+        ptr: [*]const T,
+        /// `~@as(usize, 0)` for a plain slice, `0` for a broadcast scalar (1-element pointer).
+        idx_mask: usize,
+
+        pub inline fn slice(s: []const T) @This() {
+            return .{ .ptr = s.ptr, .idx_mask = std.math.maxInt(usize) };
+        }
+
+        pub inline fn scalar(v: *const T) @This() {
+            return .{ .ptr = @ptrCast(v), .idx_mask = 0 };
+        }
+
         pub inline fn at(self: @This(), i: usize) T {
-            return switch (self) {
-                .slice => |s| s[i],
-                .scalar => |v| v,
-            };
+            return self.ptr[i & self.idx_mask];
         }
     };
 }
@@ -364,51 +369,6 @@ pub fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) v
     while (i < out.len) : (i += 1) out[i] = vecDoubleOp(op, f64, lhs.at(i), rhs.at(i));
 }
 
-/// Shared scalar execution loop across arities 1, 2, and 3, supporting optional `?Out` returns and `scratch: Allocator`.
-fn runScalar(
-    comptime Rule: type,
-    ctx: Rule.Ctx,
-    s0: ScalarSrc(Rule.A0),
-    s1: ScalarSrc(Rule.A1),
-    s2: ScalarSrc(Rule.A2),
-    active: ?[]const u64,
-    out: []Rule.Out,
-    out_valid: ?[]u64,
-    scratch: std.mem.Allocator,
-) anyerror!void {
-    if (active == null) {
-        for (0..out.len) |i| {
-            if (try Rule.call(ctx, s0.at(i), s1.at(i), s2.at(i), scratch)) |v| {
-                out[i] = v;
-            } else {
-                out[i] = zeroOf(Rule.Out);
-                if (comptime Rule.optional) {
-                    out_valid.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
-                }
-            }
-        }
-        return;
-    }
-    const mask = active.?;
-    const words = wordCount(out.len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        const base = w * 64;
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const idx = base + bi;
-            if (try Rule.call(ctx, s0.at(idx), s1.at(idx), s2.at(idx), scratch)) |v| {
-                out[idx] = v;
-            } else {
-                out[idx] = zeroOf(Rule.Out);
-                if (comptime Rule.optional) {
-                    out_valid.?[w] &= ~(@as(u64, 1) << bi);
-                }
-            }
-        }
-    }
-}
-
 // ============================================================
 // Single compile-time rule generator across arities 1, 2, and 3
 // ============================================================
@@ -508,6 +468,82 @@ pub fn rule(
             };
             const val = if (is_fallible) try raw else raw;
             return if (is_optional) val else @as(?OutT, val);
+        }
+
+        /// Tight block loop monomorphized per rule: 1 indirect call per tile / dictionary / gather chunk,
+        /// with `kernel_fn` directly inlined so dense loops optimize and auto-vectorize at native speed.
+        pub fn runSlice(
+            ctx_bytes: *const [max_ctx_size]u8,
+            s0: SliceArg(A0T),
+            s1: SliceArg(A1T),
+            s2: SliceArg(A2T),
+            active: ?[]const u64,
+            out: []OutT,
+            out_valid: ?[]u64,
+            scratch: std.mem.Allocator,
+        ) anyerror!void {
+            const ctx: Ctx = if (Ctx == void) {} else if (@sizeOf(Ctx) == 0) .{} else std.mem.bytesToValue(Ctx, ctx_bytes[0..@sizeOf(Ctx)]);
+            if (active == null) {
+                if (comptime arity_val == 1) {
+                    if (s0.idx_mask != 0) {
+                        const p0 = s0.ptr;
+                        for (0..out.len) |i| {
+                            if (try call(ctx, p0[i], {}, {}, scratch)) |v| {
+                                out[i] = v;
+                            } else {
+                                out[i] = zeroOf(OutT);
+                                if (comptime is_optional) out_valid.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                            }
+                        }
+                        return;
+                    }
+                } else if (comptime arity_val == 2) {
+                    if (s0.idx_mask != 0 and s1.idx_mask != 0) {
+                        const p0 = s0.ptr;
+                        const p1 = s1.ptr;
+                        for (0..out.len) |i| {
+                            if (try call(ctx, p0[i], p1[i], {}, scratch)) |v| {
+                                out[i] = v;
+                            } else {
+                                out[i] = zeroOf(OutT);
+                                if (comptime is_optional) out_valid.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                            }
+                        }
+                        return;
+                    }
+                }
+                for (0..out.len) |i| {
+                    const a0 = s0.at(i);
+                    const a1 = if (comptime arity_val >= 2) s1.at(i) else {};
+                    const a2 = if (comptime arity_val >= 3) s2.at(i) else {};
+                    if (try call(ctx, a0, a1, a2, scratch)) |v| {
+                        out[i] = v;
+                    } else {
+                        out[i] = zeroOf(OutT);
+                        if (comptime is_optional) out_valid.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                    }
+                }
+                return;
+            }
+            const mask = active.?;
+            const words = wordCount(out.len);
+            for (0..words) |w| {
+                var bits = mask[w];
+                const base = w * 64;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const idx = base + bi;
+                    const a0 = s0.at(idx);
+                    const a1 = if (comptime arity_val >= 2) s1.at(idx) else {};
+                    const a2 = if (comptime arity_val >= 3) s2.at(idx) else {};
+                    if (try call(ctx, a0, a1, a2, scratch)) |v| {
+                        out[idx] = v;
+                    } else {
+                        out[idx] = zeroOf(OutT);
+                        if (comptime is_optional) out_valid.?[w] &= ~(@as(u64, 1) << bi);
+                    }
+                }
+            }
         }
     };
 }
@@ -1934,7 +1970,10 @@ pub fn countActive(active: ?[]const u64, len: usize) usize {
     return total;
 }
 
-/// Evaluate a bound rule (arity 1, 2, or 3) over a tile using the single shared dispatch.
+/// Evaluate a bound rule (arity 1, 2, or 3) over a tile:
+/// - `.vector` rules keep their direct-inlined SIMD path (`evalVectorRuleTile`) for zero overhead.
+/// - `.scalar_only` rules share one `ScalarDispatch(A0, A1, A2, Out, optional)` per lane signature
+///   calling `Rule.runSlice` once per tile / dictionary / gather chunk (inlined kernel, ~300 B/rule).
 pub fn evalTileRule(
     bound: BoundRule,
     a: std.mem.Allocator,
@@ -1942,9 +1981,20 @@ pub fn evalTileRule(
     len: usize,
     keep: []const u64,
 ) anyerror!Val {
+    @setEvalBranchQuota(20_000);
     inline for (rules, 0..) |Rule, idx| {
         if (bound.rule_idx == idx) {
-            return evalRuleTile(Rule, bound.getCtx(Rule.Ctx), a, args, len, keep);
+            if (comptime Rule.mode == .vector) {
+                return evalVectorRuleTile(Rule, bound.getCtx(Rule.Ctx), a, args, len, keep);
+            }
+            return ScalarDispatch(Rule.A0, Rule.A1, Rule.A2, Rule.Out, Rule.optional).evalTile(
+                Rule.runSlice,
+                &bound.ctx_bytes,
+                a,
+                args,
+                len,
+                keep,
+            );
         }
     }
     unreachable;
@@ -1958,137 +2008,450 @@ fn evalRuleTile(
     len: usize,
     keep: []const u64,
 ) anyerror!Val {
-    // Skip empty branches completely, even for constant-only expressions (`1 / 0` in an unchosen CASE branch).
+    if (comptime Rule.mode == .vector) {
+        return evalVectorRuleTile(Rule, ctx, a, args, len, keep);
+    }
+    const ctx_bytes = BoundRule.putCtx(Rule.Ctx, ctx);
+    return ScalarDispatch(Rule.A0, Rule.A1, Rule.A2, Rule.Out, Rule.optional).evalTile(
+        Rule.runSlice,
+        &ctx_bytes,
+        a,
+        args,
+        len,
+        keep,
+    );
+}
+
+/// Shared scalar tile dispatch monomorphized once per `(A0, A1, A2, Out, optional)` lane signature.
+fn ScalarDispatch(
+    comptime A0: type,
+    comptime A1: type,
+    comptime A2: type,
+    comptime Out: type,
+    comptime optional: bool,
+) type {
+    const arity: usize = if (A1 == void) 1 else if (A2 == void) 2 else 3;
+    const BlockFn = *const fn (
+        *const [max_ctx_size]u8,
+        SliceArg(A0),
+        SliceArg(A1),
+        SliceArg(A2),
+        ?[]const u64,
+        []Out,
+        ?[]u64,
+        std.mem.Allocator,
+    ) anyerror!void;
+
+    return struct {
+        fn argType(comptime slot: usize) type {
+            return switch (slot) {
+                0 => A0,
+                1 => A1,
+                2 => A2,
+                else => comptime unreachable,
+            };
+        }
+
+        noinline fn evalTile(
+            run_slice: BlockFn,
+            ctx_bytes: *const [max_ctx_size]u8,
+            a: std.mem.Allocator,
+            args: [3]Val,
+            len: usize,
+            keep: []const u64,
+        ) anyerror!Val {
+            if (!hasAnyKept(keep, len)) return .null_const;
+
+            const c0 = valAsConst(A0, args[0]);
+            const c1 = valAsConst(A1, args[1]);
+            const c2 = valAsConst(A2, args[2]);
+            if (c0 != null and c1 != null and c2 != null) {
+                const v0 = c0.?;
+                const v1 = c1.?;
+                const v2 = c2.?;
+                var out_one: [1]Out = undefined;
+                var valid_one = [1]u64{1};
+                try run_slice(
+                    ctx_bytes,
+                    SliceArg(A0).scalar(&v0),
+                    if (comptime arity >= 2) SliceArg(A1).scalar(&v1) else {},
+                    if (comptime arity >= 3) SliceArg(A2).scalar(&v2) else {},
+                    null,
+                    &out_one,
+                    if (comptime optional) &valid_one else null,
+                    a,
+                );
+                if (comptime optional) {
+                    if ((valid_one[0] & 1) == 0) return .null_const;
+                }
+                return wrapConstVal(Out, out_one[0]);
+            }
+
+            if (comptime arity == 1) {
+                if (args[0] == .column and args[0].column.data == .dictionary) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, {}, {}, len, keep) };
+                }
+            } else if (comptime arity == 2) {
+                if (args[0] == .column and args[0].column.data == .dictionary and c1 != null) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, c1.?, {}, len, keep) };
+                }
+                if (args[1] == .column and args[1].column.data == .dictionary and c0 != null) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 1, args[1].column, c0.?, {}, len, keep) };
+                }
+            } else {
+                if (args[0] == .column and args[0].column.data == .dictionary and c1 != null and c2 != null) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, c1.?, c2.?, len, keep) };
+                }
+                if (args[1] == .column and args[1].column.data == .dictionary and c0 != null and c2 != null) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 1, args[1].column, c0.?, c2.?, len, keep) };
+                }
+                if (args[2] == .column and args[2].column.data == .dictionary and c0 != null and c1 != null) {
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 2, args[2].column, c0.?, c1.?, len, keep) };
+                }
+            }
+
+            const v0: []const u64 = if (args[0] == .column) args[0].column.valid else &.{};
+            const v1: []const u64 = if (arity >= 2 and args[1] == .column) args[1].column.valid else &.{};
+            const v2: []const u64 = if (arity >= 3 and args[2] == .column) args[2].column.valid else &.{};
+            const active = try buildActiveMask3(a, len, keep, v0, v1, v2);
+            const base_valid = try intersectOutValid3(a, len, v0, v1, v2);
+            const out_valid_mut: ?[]u64 = if (comptime optional) try privateOutValid(a, len, base_valid) else null;
+            const out_valid: []const u64 = if (out_valid_mut) |m| m else base_valid;
+            const out = try a.alloc(Out, len);
+
+            if (comptime arity == 1) {
+                if (active != null) @memset(out, zeroOf(Out));
+                const s0 = SliceArg(A0).slice(plainSlice(A0, args[0].column.data).?[0..len]);
+                try run_slice(ctx_bytes, s0, {}, {}, active, out, out_valid_mut, a);
+            } else if (comptime arity == 2) {
+                const p0 = if (args[0] == .column) plainSlice(A0, args[0].column.data) else null;
+                const p1 = if (args[1] == .column) plainSlice(A1, args[1].column.data) else null;
+                if ((c0 != null or p0 != null) and (c1 != null or p1 != null)) {
+                    if (active != null) @memset(out, zeroOf(Out));
+                    const sc0 = c0 orelse zeroOf(A0);
+                    const sc1 = c1 orelse zeroOf(A1);
+                    const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else SliceArg(A0).slice(p0.?[0..len]);
+                    const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else SliceArg(A1).slice(p1.?[0..len]);
+                    try run_slice(ctx_bytes, s0, s1, {}, active, out, out_valid_mut, a);
+                } else {
+                    try runGathered2(run_slice, ctx_bytes, args[0].column, args[1].column, active, out, out_valid_mut, a);
+                }
+            } else {
+                const p0 = if (args[0] == .column) plainSlice(A0, args[0].column.data) else null;
+                const p1 = if (args[1] == .column) plainSlice(A1, args[1].column.data) else null;
+                const p2 = if (args[2] == .column) plainSlice(A2, args[2].column.data) else null;
+                if ((c0 != null or p0 != null) and (c1 != null or p1 != null) and (c2 != null or p2 != null)) {
+                    if (active != null) @memset(out, zeroOf(Out));
+                    const sc0 = c0 orelse zeroOf(A0);
+                    const sc1 = c1 orelse zeroOf(A1);
+                    const sc2 = c2 orelse zeroOf(A2);
+                    const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else SliceArg(A0).slice(p0.?[0..len]);
+                    const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else SliceArg(A1).slice(p1.?[0..len]);
+                    const s2 = if (c2 != null) SliceArg(A2).scalar(&sc2) else SliceArg(A2).slice(p2.?[0..len]);
+                    try run_slice(ctx_bytes, s0, s1, s2, active, out, out_valid_mut, a);
+                } else {
+                    try runGathered3(run_slice, ctx_bytes, args, active, out, out_valid_mut, a);
+                }
+            }
+            return .{ .column = .{ .valid = out_valid, .data = wrapColData(Out, out) } };
+        }
+
+        fn evalOneDict(
+            run_slice: BlockFn,
+            ctx_bytes: *const [max_ctx_size]u8,
+            a: std.mem.Allocator,
+            comptime dict_slot: usize,
+            col: c.Column,
+            other_a: anytype,
+            other_b: anytype,
+            len: usize,
+            keep: []const u64,
+        ) anyerror!c.Column {
+            const ColT = argType(dict_slot);
+            const d = col.data.dictionary;
+            const dvals = dictPlainSlice(ColT, d.values);
+            const active = try buildActiveMask(a, len, keep, col.valid, &.{});
+            const kept = countActive(active, len);
+            const out_valid_mut: ?[]u64 = if (comptime optional) try privateOutValid(a, len, col.valid) else null;
+            const out_valid: []const u64 = if (out_valid_mut) |m| m else col.valid;
+
+            if (kept == 0) {
+                const out = try a.alloc(Out, len);
+                @memset(out, zeroOf(Out));
+                return .{ .valid = out_valid, .data = wrapColData(Out, out) };
+            }
+
+            const oa_val = other_a;
+            const ob_val = other_b;
+            const callChunk = struct {
+                inline fn go(
+                    f: BlockFn,
+                    cb: *const [max_ctx_size]u8,
+                    src: []const ColT,
+                    oa: *const @TypeOf(oa_val),
+                    ob: *const @TypeOf(ob_val),
+                    mask: ?[]const u64,
+                    dst: []Out,
+                    dst_valid: ?[]u64,
+                    scratch: std.mem.Allocator,
+                ) anyerror!void {
+                    switch (arity) {
+                        1 => try f(cb, SliceArg(A0).slice(src), {}, {}, mask, dst, dst_valid, scratch),
+                        2 => if (dict_slot == 0)
+                            try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), {}, mask, dst, dst_valid, scratch)
+                        else
+                            try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), {}, mask, dst, dst_valid, scratch),
+                        3 => switch (dict_slot) {
+                            0 => try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch),
+                            1 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch),
+                            2 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).scalar(ob), SliceArg(A2).slice(src), mask, dst, dst_valid, scratch),
+                            else => comptime unreachable,
+                        },
+                        else => comptime unreachable,
+                    }
+                }
+            }.go;
+
+            // Sparse path: gather active rows into 64-row chunks -> 1 block call per 64 kept rows.
+            if (dvals.len > kept) {
+                const out = try a.alloc(Out, len);
+                @memset(out, zeroOf(Out));
+                var in_buf: [gather_chunk]ColT = undefined;
+                var row_buf: [gather_chunk]usize = undefined;
+                var out_buf: [gather_chunk]Out = undefined;
+                var k: usize = 0;
+                const words = wordCount(len);
+                for (0..words) |w| {
+                    const base = w * 64;
+                    const rem = @min(64, len - base);
+                    var bits = if (active) |m| m[w] else fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const bi: u6 = @intCast(@ctz(bits));
+                        const row = base + bi;
+                        in_buf[k] = dvals[d.codes[row]];
+                        row_buf[k] = row;
+                        k += 1;
+                        if (k == gather_chunk) {
+                            var v_chunk = [1]u64{~@as(u64, 0)};
+                            try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
+                            for (0..k) |j| {
+                                const r = row_buf[j];
+                                out[r] = out_buf[j];
+                                if (comptime optional) {
+                                    if ((v_chunk[0] & (@as(u64, 1) << @intCast(j))) == 0) {
+                                        out_valid_mut.?[r / 64] &= ~(@as(u64, 1) << @intCast(r % 64));
+                                    }
+                                }
+                            }
+                            k = 0;
+                        }
+                    }
+                }
+                if (k > 0) {
+                    var v_chunk = [1]u64{~@as(u64, 0)};
+                    try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
+                    for (0..k) |j| {
+                        const r = row_buf[j];
+                        out[r] = out_buf[j];
+                        if (comptime optional) {
+                            if ((v_chunk[0] & (@as(u64, 1) << @intCast(j))) == 0) {
+                                out_valid_mut.?[r / 64] &= ~(@as(u64, 1) << @intCast(r % 64));
+                            }
+                        }
+                    }
+                }
+                return .{ .valid = out_valid, .data = wrapColData(Out, out) };
+            }
+
+            // Lazy dictionary path: collect bitmask of codes referenced by active rows, then
+            // evaluate all referenced dictionary entries in ONE single `run_slice` call.
+            shapes.mark(.eval_arith_dict_lazy, len);
+            const dwords = wordCount(dvals.len);
+            var stack_used: [stack_dict_max / 64]u64 = undefined;
+            const used_mask: []u64 = if (dwords <= stack_used.len) stack_used[0..dwords] else try a.alloc(u64, dwords);
+            @memset(used_mask, 0);
+
+            const words = wordCount(len);
+            for (0..words) |w| {
+                const base = w * 64;
+                const rem = @min(64, len - base);
+                var bits = if (active) |m| m[w] else fullMask(rem);
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const code = d.codes[base + bi];
+                    used_mask[code >> 6] |= @as(u64, 1) << @as(u6, @truncate(code));
+                }
+            }
+
+            const dict_out = try a.alloc(Out, dvals.len);
+            @memset(dict_out, zeroOf(Out));
+            var stack_dvalid: [stack_dict_max / 64]u64 = undefined;
+            const dvalid: ?[]u64 = if (comptime optional) blk: {
+                const dv = if (dwords <= stack_dvalid.len) stack_dvalid[0..dwords] else try a.alloc(u64, dwords);
+                @memset(dv, ~@as(u64, 0));
+                break :blk dv;
+            } else null;
+
+            try callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a);
+
+            if (comptime optional) {
+                const dv = dvalid.?;
+                for (0..words) |w| {
+                    const base = w * 64;
+                    const rem = @min(64, len - base);
+                    var bits = if (active) |m| m[w] else fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const bi: u6 = @intCast(@ctz(bits));
+                        const code = d.codes[base + bi];
+                        if ((dv[code >> 6] & (@as(u64, 1) << @as(u6, @truncate(code)))) == 0) {
+                            out_valid_mut.?[w] &= ~(@as(u64, 1) << bi);
+                        }
+                    }
+                }
+            }
+            return .{ .valid = out_valid, .data = .{ .dictionary = .{ .values = wrapPlain(Out, dict_out), .codes = d.codes[0..len] } } };
+        }
+
+        fn runGathered2(
+            run_slice: BlockFn,
+            ctx_bytes: *const [max_ctx_size]u8,
+            lc: c.Column,
+            rc: c.Column,
+            active: ?[]const u64,
+            out: []Out,
+            out_valid: ?[]u64,
+            scratch: std.mem.Allocator,
+        ) anyerror!void {
+            shapes.mark(.eval_arith_gathered, out.len);
+            var lbuf: [gather_chunk]A0 = undefined;
+            var rbuf: [gather_chunk]A1 = undefined;
+            var start: usize = 0;
+            while (start < out.len) {
+                const n = @min(gather_chunk, out.len - start);
+                const w0 = start / 64;
+                const nw = wordCount(n);
+                const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+                const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
+                if (sub_active != null) @memset(out[start..][0..n], zeroOf(Out));
+                gatherChunk(A0, lc, start, n, sub_active, lbuf[0..n]);
+                gatherChunk(A1, rc, start, n, sub_active, rbuf[0..n]);
+                try run_slice(ctx_bytes, SliceArg(A0).slice(lbuf[0..n]), SliceArg(A1).slice(rbuf[0..n]), {}, sub_active, out[start..][0..n], sub_valid, scratch);
+                start += n;
+            }
+        }
+
+        fn runGathered3(
+            run_slice: BlockFn,
+            ctx_bytes: *const [max_ctx_size]u8,
+            args: [3]Val,
+            active: ?[]const u64,
+            out: []Out,
+            out_valid: ?[]u64,
+            scratch: std.mem.Allocator,
+        ) anyerror!void {
+            shapes.mark(.eval_arith_gathered, out.len);
+            var b0: [gather_chunk]A0 = undefined;
+            var b1: [gather_chunk]A1 = undefined;
+            var b2: [gather_chunk]A2 = undefined;
+            var start: usize = 0;
+            while (start < out.len) {
+                const n = @min(gather_chunk, out.len - start);
+                const w0 = start / 64;
+                const nw = wordCount(n);
+                const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+                const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
+                if (sub_active != null) @memset(out[start..][0..n], zeroOf(Out));
+                const c0 = valAsConst(A0, args[0]);
+                const c1 = valAsConst(A1, args[1]);
+                const c2 = valAsConst(A2, args[2]);
+                const sc0 = c0 orelse zeroOf(A0);
+                const sc1 = c1 orelse zeroOf(A1);
+                const sc2 = c2 orelse zeroOf(A2);
+                const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else blk: {
+                    gatherChunk(A0, args[0].column, start, n, sub_active, b0[0..n]);
+                    break :blk SliceArg(A0).slice(b0[0..n]);
+                };
+                const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else blk: {
+                    gatherChunk(A1, args[1].column, start, n, sub_active, b1[0..n]);
+                    break :blk SliceArg(A1).slice(b1[0..n]);
+                };
+                const s2 = if (c2 != null) SliceArg(A2).scalar(&sc2) else blk: {
+                    gatherChunk(A2, args[2].column, start, n, sub_active, b2[0..n]);
+                    break :blk SliceArg(A2).slice(b2[0..n]);
+                };
+                try run_slice(ctx_bytes, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch);
+                start += n;
+            }
+        }
+    };
+}
+
+/// Direct-inlined tile dispatch for `.vector` rules (arity 1 or 2, non-optional) so SIMD hot loops pay zero overhead.
+noinline fn evalVectorRuleTile(
+    comptime Rule: type,
+    ctx: Rule.Ctx,
+    a: std.mem.Allocator,
+    args: [3]Val,
+    len: usize,
+    keep: []const u64,
+) anyerror!Val {
+    comptime std.debug.assert(Rule.mode == .vector and !Rule.optional and Rule.arity <= 2);
     if (!hasAnyKept(keep, len)) return .null_const;
 
     const c0 = valAsConst(Rule.A0, args[0]);
     const c1 = valAsConst(Rule.A1, args[1]);
-    const c2 = valAsConst(Rule.A2, args[2]);
-    if (c0 != null and c1 != null and c2 != null) {
-        const res = try Rule.call(ctx, c0.?, c1.?, c2.?, a);
+    if (c0 != null and c1 != null) {
+        const res = try Rule.call(ctx, c0.?, c1.?, {}, a);
         return if (res) |v| wrapConstVal(Rule.Out, v) else .null_const;
     }
 
-    // One-dictionary-plus-constants fast path (never caches over multi-varying tuples).
     if (comptime Rule.arity == 1) {
         if (args[0] == .column and args[0].column.data == .dictionary) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, {}, {}, len, keep) };
+            return .{ .column = try evalOneDictVector(Rule, ctx, a, 0, args[0].column, {}, len, keep) };
         }
-    } else if (comptime Rule.arity == 2) {
+    } else {
         if (args[0] == .column and args[0].column.data == .dictionary and c1 != null) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, c1.?, {}, len, keep) };
+            return .{ .column = try evalOneDictVector(Rule, ctx, a, 0, args[0].column, c1.?, len, keep) };
         }
         if (args[1] == .column and args[1].column.data == .dictionary and c0 != null) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 1, args[1].column, c0.?, {}, len, keep) };
-        }
-    } else if (comptime Rule.arity == 3) {
-        if (args[0] == .column and args[0].column.data == .dictionary and c1 != null and c2 != null) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, c1.?, c2.?, len, keep) };
-        }
-        if (args[1] == .column and args[1].column.data == .dictionary and c0 != null and c2 != null) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 1, args[1].column, c0.?, c2.?, len, keep) };
-        }
-        if (args[2] == .column and args[2].column.data == .dictionary and c0 != null and c1 != null) {
-            return .{ .column = try evalOneDict(Rule, ctx, a, 2, args[2].column, c0.?, c1.?, len, keep) };
+            return .{ .column = try evalOneDictVector(Rule, ctx, a, 1, args[1].column, c0.?, len, keep) };
         }
     }
 
     const v0: []const u64 = if (args[0] == .column) args[0].column.valid else &.{};
     const v1: []const u64 = if (Rule.arity >= 2 and args[1] == .column) args[1].column.valid else &.{};
-    const v2: []const u64 = if (Rule.arity >= 3 and args[2] == .column) args[2].column.valid else &.{};
-    const active = try buildActiveMask3(a, len, keep, v0, v1, v2);
-    const base_valid = try intersectOutValid3(a, len, v0, v1, v2);
-    const out_valid_mut: ?[]u64 = if (comptime Rule.optional) try privateOutValid(a, len, base_valid) else null;
-    const out_valid: []const u64 = if (out_valid_mut) |m| m else base_valid;
+    const active = try buildActiveMask(a, len, keep, v0, v1);
+    const out_valid = try intersectOutValid(a, len, v0, v1);
     const out = try a.alloc(Rule.Out, len);
 
     if (comptime Rule.arity == 1) {
         const s0 = plainSlice(Rule.A0, args[0].column.data).?[0..len];
-        try runSources1(Rule, ctx, SliceSrc(Rule.A0){ .vals = s0 }, active, out, out_valid_mut, a);
-    } else if (comptime Rule.arity == 2) {
-        if (args[0] == .column and c1 != null) {
-            const ls = plainSlice(Rule.A0, args[0].column.data).?[0..len];
-            try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = ls }, ConstSrc(Rule.A1){ .val = c1.? }, active, out, out_valid_mut, a);
-        } else if (args[1] == .column and c0 != null) {
-            const rs = plainSlice(Rule.A1, args[1].column.data).?[0..len];
-            try runSources2(Rule, ctx, ConstSrc(Rule.A0){ .val = c0.? }, SliceSrc(Rule.A1){ .vals = rs }, active, out, out_valid_mut, a);
-        } else {
-            const l_plain = plainSlice(Rule.A0, args[0].column.data);
-            const r_plain = plainSlice(Rule.A1, args[1].column.data);
-            if (l_plain != null and r_plain != null) {
-                try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = l_plain.?[0..len] }, SliceSrc(Rule.A1){ .vals = r_plain.?[0..len] }, active, out, out_valid_mut, a);
-            } else {
-                try runGathered2(Rule, ctx, args[0].column, args[1].column, active, out, out_valid_mut, a);
-            }
-        }
+        try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = s0 }, active, out);
+    } else if (args[0] == .column and c1 != null) {
+        const ls = plainSlice(Rule.A0, args[0].column.data).?[0..len];
+        try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = ls }, ConstSrc(Rule.A1){ .val = c1.? }, active, out);
+    } else if (args[1] == .column and c0 != null) {
+        const rs = plainSlice(Rule.A1, args[1].column.data).?[0..len];
+        try Rule.vec.run(ctx, ConstSrc(Rule.A0){ .val = c0.? }, SliceSrc(Rule.A1){ .vals = rs }, active, out);
     } else {
-        const p0 = if (args[0] == .column) plainSlice(Rule.A0, args[0].column.data) else null;
-        const p1 = if (args[1] == .column) plainSlice(Rule.A1, args[1].column.data) else null;
-        const p2 = if (args[2] == .column) plainSlice(Rule.A2, args[2].column.data) else null;
-        const all_plain_or_const = (c0 != null or p0 != null) and (c1 != null or p1 != null) and (c2 != null or p2 != null);
-        if (all_plain_or_const) {
-            if (active != null) @memset(out, zeroOf(Rule.Out));
-            const s0: ScalarSrc(Rule.A0) = if (c0) |v| .{ .scalar = v } else .{ .slice = p0.?[0..len] };
-            const s1: ScalarSrc(Rule.A1) = if (c1) |v| .{ .scalar = v } else .{ .slice = p1.?[0..len] };
-            const s2: ScalarSrc(Rule.A2) = if (c2) |v| .{ .scalar = v } else .{ .slice = p2.?[0..len] };
-            try runScalar(Rule, ctx, s0, s1, s2, active, out, out_valid_mut, a);
+        const l_plain = plainSlice(Rule.A0, args[0].column.data);
+        const r_plain = plainSlice(Rule.A1, args[1].column.data);
+        if (l_plain != null and r_plain != null) {
+            try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = l_plain.?[0..len] }, SliceSrc(Rule.A1){ .vals = r_plain.?[0..len] }, active, out);
         } else {
-            try runGathered3(Rule, ctx, args, active, out, out_valid_mut, a);
+            try runGathered2Vector(Rule, ctx, args[0].column, args[1].column, active, out);
         }
     }
     return .{ .column = .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) } };
 }
 
-fn runSources1(
-    comptime Rule: type,
-    ctx: Rule.Ctx,
-    s0: anytype,
-    active: ?[]const u64,
-    out: []Rule.Out,
-    out_valid: ?[]u64,
-    scratch: std.mem.Allocator,
-) anyerror!void {
-    if (comptime Rule.mode == .vector) {
-        try Rule.vec.run(ctx, s0, active, out);
-    } else {
-        if (active != null) @memset(out, zeroOf(Rule.Out));
-        const sc0: ScalarSrc(Rule.A0) = .{ .slice = s0.vals };
-        try runScalar(Rule, ctx, sc0, .{}, .{}, active, out, out_valid, scratch);
-    }
-}
-
-fn runSources2(
-    comptime Rule: type,
-    ctx: Rule.Ctx,
-    lhs: anytype,
-    rhs: anytype,
-    active: ?[]const u64,
-    out: []Rule.Out,
-    out_valid: ?[]u64,
-    scratch: std.mem.Allocator,
-) anyerror!void {
-    if (comptime Rule.mode == .vector) {
-        try Rule.vec.run(ctx, lhs, rhs, active, out);
-    } else {
-        if (active != null) @memset(out, zeroOf(Rule.Out));
-        const ls: ScalarSrc(Rule.A0) = if (@TypeOf(lhs) == SliceSrc(Rule.A0)) .{ .slice = lhs.vals } else .{ .scalar = lhs.val };
-        const rs: ScalarSrc(Rule.A1) = if (@TypeOf(rhs) == SliceSrc(Rule.A1)) .{ .slice = rhs.vals } else .{ .scalar = rhs.val };
-        try runScalar(Rule, ctx, ls, rs, .{}, active, out, out_valid, scratch);
-    }
-}
-
-/// Shared one-dictionary-plus-constants handler across arities 1, 2, and 3:
-/// - Infallible non-optional vector rules evaluate once over `dict.values` when `dict.len <= kept`.
-/// - Fallible or optional rules memoize lazily in **row order** on first active use so unused/masked/NULL codes
-///   never fault; optional rules allocate private `out_valid` bits and clear every repeated cached NULL hit.
-fn evalOneDict(
+fn evalOneDictVector(
     comptime Rule: type,
     ctx: Rule.Ctx,
     a: std.mem.Allocator,
     comptime dict_slot: usize,
     col: c.Column,
     other_a: anytype,
-    other_b: anytype,
     len: usize,
     keep: []const u64,
 ) anyerror!c.Column {
@@ -2097,26 +2460,16 @@ fn evalOneDict(
     const dvals = dictPlainSlice(ColT, d.values);
     const active = try buildActiveMask(a, len, keep, col.valid, &.{});
     const kept = countActive(active, len);
-    const out_valid_mut: ?[]u64 = if (comptime Rule.optional) try privateOutValid(a, len, col.valid) else null;
-    const out_valid: []const u64 = if (out_valid_mut) |m| m else col.valid;
-
     if (kept == 0) {
         const out = try a.alloc(Rule.Out, len);
         @memset(out, zeroOf(Rule.Out));
-        return .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) };
+        return .{ .valid = col.valid, .data = wrapColData(Rule.Out, out) };
     }
-
     const callOne = struct {
-        inline fn go(c_ctx: Rule.Ctx, dv: ColT, oa: @TypeOf(other_a), ob: @TypeOf(other_b), scratch: std.mem.Allocator) anyerror!?Rule.Out {
+        inline fn go(c_ctx: Rule.Ctx, dv: ColT, oa: @TypeOf(other_a), scratch: std.mem.Allocator) anyerror!?Rule.Out {
             return switch (Rule.arity) {
                 1 => Rule.call(c_ctx, dv, {}, {}, scratch),
                 2 => if (dict_slot == 0) Rule.call(c_ctx, dv, oa, {}, scratch) else Rule.call(c_ctx, oa, dv, {}, scratch),
-                3 => switch (dict_slot) {
-                    0 => Rule.call(c_ctx, dv, oa, ob, scratch),
-                    1 => Rule.call(c_ctx, oa, dv, ob, scratch),
-                    2 => Rule.call(c_ctx, oa, ob, dv, scratch),
-                    else => comptime unreachable,
-                },
                 else => comptime unreachable,
             };
         }
@@ -2133,28 +2486,20 @@ fn evalOneDict(
             while (bits != 0) : (bits &= bits - 1) {
                 const bi: u6 = @intCast(@ctz(bits));
                 const row = base + bi;
-                const dv = dvals[d.codes[row]];
-                if (try callOne(ctx, dv, other_a, other_b, a)) |v| {
-                    out[row] = v;
-                } else {
-                    out[row] = zeroOf(Rule.Out);
-                    if (comptime Rule.optional) out_valid_mut.?[w] &= ~(@as(u64, 1) << bi);
-                }
+                out[row] = (try callOne(ctx, dvals[d.codes[row]], other_a, a)).?;
             }
         }
-        return .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) };
+        return .{ .valid = col.valid, .data = wrapColData(Rule.Out, out) };
     }
 
     const dict_out = try a.alloc(Rule.Out, dvals.len);
-    if (comptime !Rule.fallible and !Rule.optional and Rule.mode == .vector) {
+    if (comptime !Rule.fallible) {
         if (comptime Rule.arity == 1) {
             try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = dvals }, null, dict_out);
-        } else if (comptime Rule.arity == 2) {
-            if (dict_slot == 0) {
-                try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = dvals }, ConstSrc(Rule.A1){ .val = other_a }, null, dict_out);
-            } else {
-                try Rule.vec.run(ctx, ConstSrc(Rule.A0){ .val = other_a }, SliceSrc(Rule.A1){ .vals = dvals }, null, dict_out);
-            }
+        } else if (dict_slot == 0) {
+            try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = dvals }, ConstSrc(Rule.A1){ .val = other_a }, null, dict_out);
+        } else {
+            try Rule.vec.run(ctx, ConstSrc(Rule.A0){ .val = other_a }, SliceSrc(Rule.A1){ .vals = dvals }, null, dict_out);
         }
         return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
     }
@@ -2163,13 +2508,7 @@ fn evalOneDict(
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
     @memset(seen, false);
-    var stack_dvalid: [stack_dict_max]bool = undefined;
-    const dvalid: []bool = if (comptime Rule.optional)
-        (if (dvals.len <= stack_dict_max) stack_dvalid[0..dvals.len] else try a.alloc(bool, dvals.len))
-    else
-        &.{};
     @memset(dict_out, zeroOf(Rule.Out));
-
     const words = wordCount(len);
     for (0..words) |w| {
         const base = w * 64;
@@ -2179,32 +2518,21 @@ fn evalOneDict(
             const bi: u6 = @intCast(@ctz(bits));
             const code = d.codes[base + bi];
             if (!seen[code]) {
-                if (try callOne(ctx, dvals[code], other_a, other_b, a)) |v| {
-                    dict_out[code] = v;
-                    if (comptime Rule.optional) dvalid[code] = true;
-                } else {
-                    dict_out[code] = zeroOf(Rule.Out);
-                    if (comptime Rule.optional) dvalid[code] = false;
-                }
+                dict_out[code] = (try callOne(ctx, dvals[code], other_a, a)).?;
                 seen[code] = true;
-            }
-            if (comptime Rule.optional) {
-                if (!dvalid[code]) out_valid_mut.?[w] &= ~(@as(u64, 1) << bi);
             }
         }
     }
-    return .{ .valid = out_valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
+    return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
 }
 
-fn runGathered2(
+fn runGathered2Vector(
     comptime Rule: type,
     ctx: Rule.Ctx,
     lc: c.Column,
     rc: c.Column,
     active: ?[]const u64,
     out: []Rule.Out,
-    out_valid: ?[]u64,
-    scratch: std.mem.Allocator,
 ) anyerror!void {
     shapes.mark(.eval_arith_gathered, out.len);
     var lbuf: [gather_chunk]Rule.A0 = undefined;
@@ -2215,48 +2543,9 @@ fn runGathered2(
         const w0 = start / 64;
         const nw = wordCount(n);
         const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
-        const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
         gatherChunk(Rule.A0, lc, start, n, sub_active, lbuf[0..n]);
         gatherChunk(Rule.A1, rc, start, n, sub_active, rbuf[0..n]);
-        try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = lbuf[0..n] }, SliceSrc(Rule.A1){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n], sub_valid, scratch);
-        start += n;
-    }
-}
-
-fn runGathered3(
-    comptime Rule: type,
-    ctx: Rule.Ctx,
-    args: [3]Val,
-    active: ?[]const u64,
-    out: []Rule.Out,
-    out_valid: ?[]u64,
-    scratch: std.mem.Allocator,
-) anyerror!void {
-    shapes.mark(.eval_arith_gathered, out.len);
-    var b0: [gather_chunk]Rule.A0 = undefined;
-    var b1: [gather_chunk]Rule.A1 = undefined;
-    var b2: [gather_chunk]Rule.A2 = undefined;
-    var start: usize = 0;
-    while (start < out.len) {
-        const n = @min(gather_chunk, out.len - start);
-        const w0 = start / 64;
-        const nw = wordCount(n);
-        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
-        const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
-        if (sub_active != null) @memset(out[start..][0..n], zeroOf(Rule.Out));
-        const s0: ScalarSrc(Rule.A0) = if (valAsConst(Rule.A0, args[0])) |v| .{ .scalar = v } else blk: {
-            gatherChunk(Rule.A0, args[0].column, start, n, sub_active, b0[0..n]);
-            break :blk .{ .slice = b0[0..n] };
-        };
-        const s1: ScalarSrc(Rule.A1) = if (valAsConst(Rule.A1, args[1])) |v| .{ .scalar = v } else blk: {
-            gatherChunk(Rule.A1, args[1].column, start, n, sub_active, b1[0..n]);
-            break :blk .{ .slice = b1[0..n] };
-        };
-        const s2: ScalarSrc(Rule.A2) = if (valAsConst(Rule.A2, args[2])) |v| .{ .scalar = v } else blk: {
-            gatherChunk(Rule.A2, args[2].column, start, n, sub_active, b2[0..n]);
-            break :blk .{ .slice = b2[0..n] };
-        };
-        try runScalar(Rule, ctx, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch);
+        try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = lbuf[0..n] }, SliceSrc(Rule.A1){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n]);
         start += n;
     }
 }

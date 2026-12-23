@@ -17,6 +17,8 @@ pub const Settings = struct {
     memory: ?usize = null,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
+    /// The columns were asked for as those of the file, with `--columns`. So a copy may have only some of them.
+    some_columns: bool = false,
     /// Start every worker, however little there is to do.
     all_workers: bool = false,
     /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
@@ -40,6 +42,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         .bound = bound,
         .programs = programs,
         .copies = settings.copies,
+        .some_columns = settings.some_columns,
         .scan_all = settings.scan_all,
         .workers = @max(1, settings.workers),
         .all_workers = settings.all_workers,
@@ -100,6 +103,7 @@ const Planner = struct {
     bound: *const c.Bound,
     programs: *const Programs,
     copies: bool,
+    some_columns: bool,
     scan_all: bool,
     workers: usize,
     all_workers: bool,
@@ -134,8 +138,9 @@ const Planner = struct {
         }
         // LIMIT 0 needs no input to know its answer.
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
-        if (p.copies and arms_.len > 0 and try p.whole(p.bound.root)) {
-            p.stepAt(arms_[0].read).op.read.mode = .raw;
+        if (p.copies and arms_.len == 1) {
+            const target = p.stepAt(arms_[0].read);
+            if (target.op == .read and try p.whole(p.bound.root, target.op.read)) target.op.read.mode = .raw;
         }
         _ = try p.phase(arms_, p.bound.root, &.{}, last);
         return .{
@@ -1108,32 +1113,39 @@ const Planner = struct {
         return n == columns.len;
     }
 
-    /// The answer is columns of one source as they are, and its rows are all those that pass the reader's cuts. So the
-    /// chunks of a row group that passes as a whole can be copied without a look inside.
-    fn whole(p: *const Planner, root: c.RelationId) !bool {
+    /// The answer is columns of one source as they are, and its rows are all those that `plan`, the read of that source,
+    /// can't leave out. So the chunks of a row group that passes as a whole can be copied without a look inside.
+    fn whole(p: *const Planner, root: c.RelationId, plan: c.ReadPlan) !bool {
         const columns = try p.asInFile(root) orelse return false;
-        var has_filter = false;
+        if (!handsOut(plan, columns)) return false;
+        var filter: ?c.ProgramId = null;
         var id = root;
         while (true) : (id = p.relationAt(id).inputs[0]) switch (p.relationAt(id).does) {
             .rows => |rows| {
                 // Nobody evaluates anything over a copy. A column that fails has to, even if the answer leaves it out.
                 if (rows.project) |all| for (all) |program| if (p.programs.canFail(program)) return false;
-                const filter = rows.filter orelse continue;
-                has_filter = true;
-                if (!(try p.programs.demands(p.arena, filter)).exact) return false;
+                const one = rows.filter orelse continue;
+                // Nor does anybody filter a copy. So the reader has to know the whole filter, and it knows no more than
+                // one, over the columns of its file.
+                if (filter != null or p.relationAt(p.relationAt(id).inputs[0]).does != .source) return false;
+                filter = one;
             },
             .source => |source| {
                 const s = p.sourceAt(source.id);
+                if (columns.len != s.schema.len and !p.copiesSome(s, columns)) return false;
+                if (filter) |one| {
+                    if (columns.len != s.schema.len or !try p.isWholeFilter(source.columns, plan, one)) return false;
+                } else if (plan.filter != null or plan.cuts.len > 0) return false;
                 for (columns) |column| {
                     for (s.unsupported) |one| if (one.column == column) {
                         if (one.reason != .copy_only) return false;
-                        if (has_filter) return false;
+                        if (filter != null) return false;
                     };
                     switch (s.schema[column.index()].meaning) {
                         // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
-                        .float => |float| if (has_filter and float == .f16) return false,
+                        .float => |float| if (filter != null and float == .f16) return false,
                         // From values it is only written as INT64 nanoseconds. So it's all or nothing.
-                        .int96 => if (has_filter or !alwaysCopied(s)) return false,
+                        .int96 => if (filter != null or !alwaysCopied(s)) return false,
                         else => {},
                     }
                 }
@@ -1141,6 +1153,40 @@ const Planner = struct {
             },
             else => return false,
         };
+    }
+
+    /// Whether these columns are copied though the file has more: if they were asked for with `--columns`, or if there are
+    /// groups or lists among them. Others that a query selects are encoded again.
+    fn copiesSome(p: *const Planner, source: c.Source, columns: []const c.ColumnId) bool {
+        if (p.some_columns or p.bound.shape != null) return true;
+        return for (source.unsupported) |one| {
+            if (one.reason == .copy_only and std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) break true;
+        } else false;
+    }
+
+    /// Whether a copy by this read has just these columns, in this order.
+    fn handsOut(plan: c.ReadPlan, columns: []const c.ColumnId) bool {
+        if (plan.filter) |filter| if (filter.only.len > 0) return false;
+        var n: usize = 0;
+        for (plan.columns) |slot| {
+            if (slot.wants != .value or std.mem.indexOfScalar(c.ColumnId, plan.unread, slot.column) != null) continue;
+            if (n == columns.len or slot.column != columns[n]) return false;
+            n += 1;
+        }
+        return n == columns.len;
+    }
+
+    /// Whether the read knows all of `filter`: it was told of it, and each condition is one of its cuts.
+    fn isWholeFilter(p: *const Planner, slots: []const c.ReadSlot, plan: c.ReadPlan, filter: c.ProgramId) !bool {
+        const told = plan.filter orelse return false; // which is so if nothing may be left out unread
+        if (told.program != filter or !told.implied) return false;
+        const demands = try p.programs.demands(p.arena, filter);
+        if (!demands.exact or demands.scalars.items.len > 0) return false;
+        if (demands.list.items.len == 0 or demands.list.items.len != plan.cuts.len) return false;
+        return for (demands.list.items, plan.cuts) |asked, cut| {
+            if (cut != .column or cut.column.id != slots[asked.slot].column) break false;
+            if (cut.column.keep_null != asked.keep_null or std.meta.activeTag(cut.column.set) != asked.set) break false;
+        } else true;
     }
 
     /// Whether a reader is sure to copy each row group that is wanted as a whole. Several files may disagree on a type,

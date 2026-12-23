@@ -588,7 +588,7 @@ test "spine nested: a file with lists is written as it is, and only as a whole" 
         // Rows have no place for a list.
         try t.expectEqualStrings("UnsupportedColumn", try answer(a, .{ .sql = try over(a, "SELECT * FROM $", file) }, .{}, null));
     }
-    // Some of the columns are copied too, in the order of the file and with groups whole.
+    // Some of the columns are copied too if there are groups among them, in the order of the file and with groups whole.
     for ([_]struct { []const u8, []const u8, []const []const u8 }{
         .{ "format_repeated.parquet", "SELECT Int32_list, group_of_lists FROM $", &.{ "Int32_list", "group_of_lists" } },
         .{ "format_repeated_group.parquet", "SELECT phoneNumbers FROM $", &.{"phoneNumbers"} },
@@ -603,8 +603,8 @@ test "spine nested: a file with lists is written as it is, and only as a whole" 
         try t.expectEqualSlices(u8, try chunksOf(a, before, case[2]), try chunks(a, after.bytes.items));
     }
     for ([_]struct { []const u8, usize }{
-        .{ "SELECT s, x AS y FROM $", 8 },
-        .{ "SELECT cat FROM $ WHERE id >= 0", 8 },
+        .{ "SELECT s, x AS y FROM $", 0 },
+        .{ "SELECT cat FROM $ WHERE id >= 0", 0 },
         .{ "SELECT x, s FROM $", 0 },
         .{ "SELECT s, s AS again FROM $", 0 },
     }) |case| {

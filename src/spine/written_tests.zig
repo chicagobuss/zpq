@@ -131,6 +131,111 @@ test "written files: several workers write what one does" {
     try t.expect(Counted.kept.load(.monotonic) > 100);
 }
 
+/// The file that a query over other files makes, and how many of their row groups it has as they were.
+const Copied = struct {
+    bytes: []const u8,
+    groups: usize,
+
+    fn of(a: std.mem.Allocator, source: query.Query.Source, workers: usize, scan_all: bool) !Copied {
+        var q: query.Query = undefined;
+        try q.initSource(t.allocator, source, null, .{ .workers = workers, .all_workers = true, .copies = true, .scan_all = scan_all }, null, null);
+        defer q.deinit();
+        const sink = try parquet.ParquetSink.init(t.allocator, q.schema(), q.parquetLayout());
+        defer sink.deinit();
+        _ = try q.run(t.allocator, sink.sink());
+        return .{ .bytes = try a.dupe(u8, sink.committed), .groups = sink.raw_rgs_copied };
+    }
+};
+
+/// The rows of a query, looked at one by one.
+fn rowsOf(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 1, .scan_all = true }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return out.written();
+}
+
+test "written files: a copy has the rows that the filter leaves and no others" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // Row groups of the ids 0 and 1, 2 to 4, 5 and 6. The columns `k` and `s` have a NULL in row 3.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = try fileOf(a, &.{ 2, 3, 2 }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.parquet", .data = try fileOf(a, &.{ 2, 1 }) });
+    // How many row groups are copied, and how many if nothing may be left out unread.
+    for ([_]struct { []const u8, usize, usize }{
+        // The footer proves for two groups that all their rows pass, and the third isn't read or has its rows looked at.
+        .{ "SELECT * FROM {a} WHERE id >= 2", 2, 0 },
+        .{ "SELECT * FROM {a} WHERE id > 0", 2, 0 },
+        .{ "SELECT id AS i, k, s, d AS e FROM {a} WHERE id >= 2 AND d < 0.6", 1, 0 },
+        .{ "SELECT * FROM {a} WHERE k IS NOT NULL", 2, 0 },
+        .{ "SELECT * FROM {a} WHERE id < 0", 0, 0 },
+        .{ "SELECT * FROM {a} WHERE id >= 0", 3, 0 },
+        .{ "SELECT * FROM {a} WHERE id > 0 AND d > 0.5", 1, 0 },
+        .{ "SELECT id, d FROM {a} WHERE id > 0", 0, 0 },
+        .{ "SELECT id FROM {a} WHERE id > 100", 0, 0 },
+        .{ "SELECT * FROM {a}", 3, 3 },
+        // Conditions on what isn't in the file. All of them can be exact, and no footer has a word on them.
+        .{ "SELECT id, k, s, d FROM (SELECT *, 0 AS x FROM {a}) q WHERE x = 1", 0, 0 },
+        .{ "SELECT id, k, s, d FROM (SELECT *, 0 AS x FROM {a}) q WHERE x = 0", 0, 0 },
+        .{ "SELECT id, k, s, d FROM (SELECT *, NULL AS x FROM {a}) q WHERE x > 0", 0, 0 },
+        .{ "SELECT id, k, s, d FROM (SELECT *, id + 1 AS x FROM {a}) q WHERE x = 1", 0, 0 },
+        .{ "SELECT id, k, s, d FROM (SELECT *, id + 1 AS x FROM {a}) q WHERE x = 1 AND id >= 0", 0, 0 },
+        .{ "SELECT id FROM (SELECT id, 0 AS x FROM {a}) q WHERE x = 1", 0, 0 },
+        // Two filters, of which the reader knows one.
+        .{ "SELECT * FROM (SELECT * FROM {a} WHERE id >= 0) q WHERE d > 0.3", 0, 0 },
+        .{ "SELECT id, k, s, d FROM (SELECT *, 0 AS x FROM {a} WHERE id >= 0) q WHERE x = 1", 0, 0 },
+        // Conditions that no cut says exactly.
+        .{ "SELECT * FROM {a} WHERE id <> 1", 0, 0 },
+        .{ "SELECT * FROM {a} WHERE id >= 0 AND id % 2 = 0", 0, 0 },
+        .{ "SELECT * FROM {a} WHERE id > (SELECT max(id) FROM {b})", 0, 0 },
+        .{ "SELECT * FROM {a} WHERE 0 = 1", 0, 0 },
+        // Some of the columns are encoded again.
+        .{ "SELECT id, s AS t FROM {a}", 0, 0 },
+        .{ "SELECT k, d FROM (SELECT * FROM {a}) q", 0, 0 },
+        .{ "SELECT k, d FROM {a} WHERE id >= 0", 0, 0 },
+        .{ "SELECT k, d FROM {a} WHERE k IS NOT NULL", 0, 0 },
+    }) |case| {
+        const sql = try replaced(a, case[0], dir);
+        const want = try rowsOf(a, sql);
+        for ([_]bool{ false, true }, [_]usize{ case[1], case[2] }) |all, groups| {
+            errdefer std.debug.print("{s}{s}\n", .{ sql, if (all) ", all read" else "" });
+            const alone = try Copied.of(a, .{ .sql = sql }, 1, all);
+            try tmp.dir.writeFile(io, .{ .sub_path = "out.parquet", .data = alone.bytes });
+            try t.expectEqualStrings(want, try rowsOf(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/out.parquet'", .{dir})));
+            try t.expectEqual(groups, alone.groups);
+            try t.expectEqualSlices(u8, alone.bytes, (try Copied.of(a, .{ .sql = sql }, 8, all)).bytes);
+        }
+    }
+    // Unless they were asked for as the file's own, and all their rows are wanted.
+    const file = try replaced(a, "{a}", dir);
+    for ([_]struct { []const u8, ?[]const u8, []const u8, usize }{
+        .{ "s,id", null, "SELECT id, s FROM {a}", 3 },
+        .{ "k,d", null, "SELECT k, d FROM {a}", 3 },
+        .{ "k,d", "id >= 0", "SELECT k, d FROM {a} WHERE id >= 0", 0 },
+        .{ "k,d", "id > 0", "SELECT k, d FROM {a} WHERE id > 0", 0 },
+        .{ "id,k,s,d", "id > 0", "SELECT * FROM {a} WHERE id > 0", 2 },
+        .{ "k,d", "k IS NOT NULL", "SELECT k, d FROM {a} WHERE k IS NOT NULL", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[2]});
+        const want = try rowsOf(a, try replaced(a, case[2], dir));
+        const source: query.Query.Source = .{ .flags = .{ .inputs = &.{file[1 .. file.len - 1]}, .columns = case[0], .filter = case[1] } };
+        for ([_]bool{ false, true }) |all| {
+            const alone = try Copied.of(a, source, 1, all);
+            try tmp.dir.writeFile(io, .{ .sub_path = "out.parquet", .data = alone.bytes });
+            try t.expectEqualStrings(want, try rowsOf(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/out.parquet'", .{dir})));
+            try t.expectEqual(if (all and case[1] != null) 0 else case[3], alone.groups);
+            try t.expectEqualSlices(u8, alone.bytes, (try Copied.of(a, source, 8, all)).bytes);
+        }
+    }
+}
+
 fn replaced(a: std.mem.Allocator, form: []const u8, dir: []const u8) ![]const u8 {
     var out = form;
     for ([_][]const u8{ "a", "b" }) |name| {

@@ -225,7 +225,9 @@ pub const RowGroup = struct {
         return n == g.rg.columns.items.len;
     }
 
-    fn copyable(g: RowGroup, cuts: []const C.Cut) bool {
+    /// Nobody filters a copy, so the footer has to prove that every row passes the whole filter.
+    fn copyable(g: RowGroup, plan: C.ReadPlan, cuts: []const C.Cut) bool {
+        if (plan.filter != null and g.passed == null) return false;
         return g.segment.judge(cuts) == .every and canCopyMeta(g.meta);
     }
 
@@ -233,7 +235,7 @@ pub const RowGroup = struct {
     /// be copied faithfully alongside encoded rows. `file` has the pages, and also the
     /// indexes and Bloom filters that go with them. A frame with all columns has its pages in one piece too.
     pub fn whole(g: RowGroup, a: A, plan: C.ReadPlan, file: Parts, cuts: []const C.Cut, its: Origin) !?C.Offer {
-        if (!g.copyable(cuts)) return null;
+        if (!g.copyable(plan, cuts)) return null;
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, plan.columns.len);
         var n: usize = 0;
         for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {
@@ -278,7 +280,7 @@ pub const RowGroup = struct {
     /// The spans, and if `whole` will copy them, the places of the indexes and Bloom filters. The file has `len` bytes.
     /// Older writers don't say how long a filter is, so it is asked for by itself (`Origin.filter`).
     pub fn beside(g: RowGroup, a: A, plan: C.ReadPlan, cuts: []const C.Cut, len: usize) ![]const Span {
-        if (plan.mode != .raw or !g.copyable(cuts)) return a.dupe(Span, g.spans);
+        if (plan.mode != .raw or !g.copyable(plan, cuts)) return a.dupe(Span, g.spans);
         var spans: std.ArrayList(Span) = try .initCapacity(a, g.spans.len + 3 * plan.columns.len);
         spans.appendSliceAssumeCapacity(g.spans);
         for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {

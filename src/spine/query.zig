@@ -127,6 +127,7 @@ pub const Query = struct {
         const arena = q.arena.allocator();
         // What is given back before planning goes on counts too while it is there.
         const brief = q.charged.allocator();
+        var chosen = settings;
         var files: Files = .{
             .transport = q.transport,
             .brief = brief,
@@ -148,6 +149,7 @@ pub const Query = struct {
                 q.programs.rules = Programs.Rules.flags;
                 const built = try flags.build(arena, q.parse, fq, q.programs.diag);
                 files.inputs = fq.inputs;
+                chosen.some_columns = built.column_set != null;
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set, settings.copies);
             },
             .memory => |m| {
@@ -165,7 +167,7 @@ pub const Query = struct {
             dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
         }
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
-        q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
+        q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, q.isPlainCopy());

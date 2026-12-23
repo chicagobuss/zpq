@@ -107,6 +107,7 @@ fn feed(store: c.RunningStep, input: []const Row, per: usize, workers: usize, ra
                     else => {},
                 }
             };
+            _ = try worker.endSegment(worker.ctx, segment, null);
         };
     }
     try drain(store, workers);
@@ -442,6 +443,19 @@ test "running out of memory anywhere in a grouping loses nothing" {
 
 /// `texts[i]` stands `counts[i]` times in a segment of its own dictionary.
 fn countIn(store: c.RunningStep, segment: u64, texts: []const c.Text, counts: []const usize, nulls: usize) !c.Reply {
+    return countInTiles(store, segment, texts, counts, nulls, 1, null);
+}
+
+/// The same segment as `parts` tiles or fewer. Each has a copy of the texts that is gone when the next one comes.
+fn countInTiles(
+    store: c.RunningStep,
+    segment: u64,
+    texts: []const c.Text,
+    counts: []const usize,
+    nulls: usize,
+    parts: usize,
+    id: ?u64,
+) !c.Reply {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -452,13 +466,28 @@ fn countIn(store: c.RunningStep, segment: u64, texts: []const c.Text, counts: []
     const valid = try a.alloc(u64, wordCount(codes.items.len));
     @memset(valid, 0);
     for (0..present) |i| setBit(valid, i);
-    const names_of: c.Column = .{
-        .valid = valid,
-        .data = .{ .dictionary = .{ .values = .{ .bytes = texts }, .codes = codes.items } },
-    };
-    const tile: c.Tile = .{ .columns = &.{names_of}, .len = codes.items.len, .segment = segment };
     const worker = store.worker(store.ctx, segment % 2);
-    return worker.tile(worker.ctx, tile);
+    // Every tile has all rows and keeps every `parts`th, so that each code is in as many of them as it can be.
+    for (0..parts) |part| {
+        var lent: std.heap.ArenaAllocator = .init(t.allocator);
+        defer lent.deinit();
+        const its_texts = try lent.allocator().alloc(c.Text, texts.len);
+        for (its_texts, texts) |*text, from| text.* = try lent.allocator().dupe(u8, from);
+        const keep = try lent.allocator().alloc(u64, valid.len);
+        @memset(keep, 0);
+        for (codes.items, 0..) |_, i| if (i % parts == part) setBit(keep, i);
+        const dictionary: c.Dictionary = .{ .values = .{ .bytes = its_texts }, .codes = codes.items, .id = id };
+        const names_of: c.Column = .{ .valid = valid, .data = .{ .dictionary = dictionary } };
+        const reply = try worker.tile(worker.ctx, .{
+            .columns = &.{names_of},
+            .len = codes.items.len,
+            .segment = segment,
+            .first = part * codes.items.len,
+            .keep = keep,
+        });
+        if (reply.flow != .next) return reply;
+    }
+    return worker.endSegment(worker.ctx, segment, null);
 }
 
 test "candidates are proven only if what was left out cannot win" {
@@ -467,15 +496,16 @@ test "candidates are proven only if what was left out cannot win" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     for (&texts, 0..) |*text, i| text.* = try std.fmt.allocPrint(arena.allocator(), "{d}", .{i});
-    for ([_]usize{ 1, 2, 3, 4 }) |lead| {
+    // Tiles of a segment that name their dictionary are counted together, so they make the same proof as a single tile.
+    for ([_]usize{ 1, 2, 3, 4 }) |lead| for ([_]usize{ 1, 2, 3 }) |tiles| {
         const store = try candidates.start(countOf(1), &.{}, .{ .allocator = t.allocator, .bytes = 0 }, 2, evaluator);
         defer store.deinit(store.ctx);
         var counts: [100]usize = @splat(1);
         counts[0] = lead;
         // In each of two segments one row of any other text can have been left out: two in all.
-        _ = try countIn(store, 0, &texts, &counts, 0);
+        _ = try countInTiles(store, 0, &texts, &counts, 0, tiles, 4);
         counts[0] = 0;
-        _ = try countIn(store, 1, &texts, &counts, 0);
+        _ = try countInTiles(store, 1, &texts, &counts, 0, tiles, 4);
         switch (try store.seal(store.ctx)) {
             .sealed => |product| {
                 try t.expect(lead > 2);
@@ -487,7 +517,30 @@ test "candidates are proven only if what was left out cannot win" {
             },
             .streamed => unreachable,
         }
-    }
+    };
+}
+
+test "candidates count a dictionary that goes on, and never two that only have the same name" {
+    for ([_]?u64{ null, 0, 9 }) |id| for ([_]usize{ 1, 2, 5 }) |tiles| {
+        const store = try candidates.start(countOf(3), &.{}, .{ .allocator = t.allocator, .bytes = 0 }, 2, evaluator);
+        defer store.deinit(store.ctx);
+        _ = try countInTiles(store, 0, &.{ "x", "y", "z" }, &.{ 4, 1, 0 }, 3, tiles, id);
+        _ = try countInTiles(store, 2, &.{ "z", "x", "y" }, &.{ 7, 2, 1 }, 1, tiles, id); // the same worker
+        _ = try countInTiles(store, 3, &.{ "y", "x" }, &.{ 5, 1 }, 0, tiles, id);
+        const table = (try store.seal(store.ctx)).sealed.groups;
+        try t.expectEqual(4, table.len);
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const got = try table.gather(table.ctx, &.{ 0, 1, 2, 3 }, .{ .allocator = arena.allocator(), .bytes = 0 });
+        for (0..4) |i| {
+            const want: i64 = if (rows.value(got.columns[0], i)) |text| switch (text.bytes[0]) {
+                'z' => 0 + 7,
+                'x' => 4 + 2 + 1,
+                else => 1 + 1 + 5,
+            } else 3 + 1;
+            try expectValue(.{ .int = want }, got.columns[1], i);
+        }
+    };
 }
 
 test "candidates need a dictionary that names each text once, and count NULL as a key" {

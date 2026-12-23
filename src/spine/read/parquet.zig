@@ -4,73 +4,92 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const Segment = @import("cuts.zig").Segment;
-const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const lanesKept = @import("cuts.zig").lanesKept;
+const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const decode = @import("../../core/consumer/column.zig");
 const DecodeOptions = @import("../../core/parquet/column.zig").DecodeOptions;
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const fast = @import("../../core/writer/fastpath.zig");
 const A = std.mem.Allocator;
 
-pub const Group = struct {
+pub const Span = fast.ByteRange;
+
+pub const RowGroup = struct {
     meta: *const schema.FileMetaData,
     rg: *const schema.RowGroup,
     segment: Segment,
     /// The filter every row is known to pass. The columns only it needs are then neither fetched nor decoded.
     passed: ?C.ProgramId = null,
-    bytes: fast.ByteRange,
+    /// The parts of the file that hold what the plan wants, by offset: at first each column's chunk by itself. A reader
+    /// that pays for each request joins some of them (remote.zig). A raw copy wants the row group in one piece.
+    spans: []const Span,
 
     pub fn init(
+        a: A,
         meta: *const schema.FileMetaData,
         n: usize,
         rg: *const schema.RowGroup,
         len: usize,
         plan: C.ReadPlan,
-    ) !Group {
+    ) !RowGroup {
         const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
         const segment: Segment = .{ .n = n, .rows = rows, .footer = .{ .meta = meta, .rg = rg } };
         const passed = segment.passes(plan);
-        var lo = len;
-        var hi: usize = 0;
+        var g: RowGroup = .{ .meta = meta, .rg = rg, .segment = segment, .passed = passed, .spans = &.{} };
         if (plan.mode == .raw) {
-            const span = try fast.rowGroupByteRange(rg, len) orelse return error.InvalidColumnOffsets;
-            lo = span.start;
-            hi = lo + span.len;
-        } else for (plan.columns) |id| {
-            if (id.index() >= rg.columns.items.len) return error.BadColumn;
-            if (passed != null and forFilterOnly(plan, id)) continue;
-            const cm = rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
-            const span = fast.chunkRange(&cm, len) orelse return error.InvalidColumnOffsets;
-            lo = @min(lo, span.start);
-            hi = @max(hi, span.start + span.len);
+            const all = try fast.rowGroupByteRange(rg, len) orelse return error.InvalidColumnOffsets;
+            g.spans = try a.dupe(Span, &.{all});
+            return g;
         }
-        return .{
-            .meta = meta,
-            .rg = rg,
-            .segment = segment,
-            .passed = passed,
-            .bytes = .{ .start = lo, .len = hi -| lo },
-        };
+        var spans: std.ArrayList(Span) = try .initCapacity(a, plan.columns.len);
+        for (plan.columns) |id| {
+            const span = try g.chunk(plan, id, len) orelse continue;
+            if (span.len > 0) spans.appendAssumeCapacity(span);
+        }
+        std.mem.sort(Span, spans.items, {}, struct {
+            fn before(_: void, x: Span, y: Span) bool {
+                return x.start < y.start;
+            }
+        }.before);
+        g.spans = spans.items;
+        return g;
     }
 
+    /// Where the file of `len` bytes holds a column. Null when nobody will read it.
+    pub fn chunk(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId, len: usize) !?Span {
+        if (id.index() >= g.rg.columns.items.len) return error.BadColumn;
+        if (g.omits(plan, id)) return null;
+        const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+        return fast.chunkRange(&cm, len) orelse error.InvalidColumnOffsets;
+    }
+
+    pub fn size(g: RowGroup) usize {
+        var n: usize = 0;
+        for (g.spans) |span| n +|= span.len;
+        return n;
+    }
+
+    /// `parts` are the bytes of `spans`, one for one.
     pub fn offer(
-        g: Group,
+        g: RowGroup,
         a: A,
         plan: C.ReadPlan,
-        buf: []const u8,
+        parts: []const []const u8,
         from: usize,
         cuts: []const C.Cut,
     ) !C.Offer {
         const n = g.segment.rows;
         if (from >= n) return error.BadCursor;
         if (plan.mode == .raw and from == 0 and g.segment.judge(cuts) == .every) {
+            const start = g.spans[0].start;
+            const buf = parts[0];
             const desc = try a.create(frame.RawRowGroup);
-            desc.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.bytes.start };
+            desc.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = start };
             const chunks = try a.alloc([]const u8, g.rg.columns.items.len);
             for (chunks, g.rg.columns.items) |*dst, col| {
                 const cm = col.meta_data orelse return error.BadMetadata;
-                const span = fast.chunkRange(&cm, g.bytes.start + buf.len) orelse return error.BadRange;
-                dst.* = buf[span.start - g.bytes.start ..][0..span.len];
+                const span = fast.chunkRange(&cm, start + buf.len) orelse return error.BadRange;
+                dst.* = buf[span.start - start ..][0..span.len];
             }
             return .{ .frame = .{
                 .format = frame.format,
@@ -82,7 +101,7 @@ pub const Group = struct {
             } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, plan.columns) |*out, id| out.* = try g.column(a, plan, buf, id, from, n - from);
+        for (cols, plan.columns) |*out, id| out.* = try g.column(a, plan, parts, id, from, n - from);
         const keep = try lanesKept(a, plan, cols, n - from, cuts);
         return .{ .tile = .{
             .columns = cols,
@@ -93,16 +112,28 @@ pub const Group = struct {
         } };
     }
 
-    pub fn omits(g: Group, plan: C.ReadPlan, id: C.ColumnId) bool {
+    pub fn omits(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId) bool {
         return g.passed != null and forFilterOnly(plan, id);
     }
 
-    /// Rows `from` to `from + n` of one column, out of the row group's bytes from `g.bytes.start` on.
-    pub fn column(g: Group, a: A, plan: C.ReadPlan, buf: []const u8, id: C.ColumnId, from: usize, n: usize) !C.Column {
+    /// Rows `from` to `from + n` of one column.
+    pub fn column(
+        g: RowGroup,
+        a: A,
+        plan: C.ReadPlan,
+        parts: []const []const u8,
+        id: C.ColumnId,
+        from: usize,
+        n: usize,
+    ) !C.Column {
         if (g.omits(plan, id)) return .{ .data = .omitted };
         const codes = plan.mode == .codes;
         const options: DecodeOptions = .{ .encoded = codes, .any_dictionary = codes };
-        const src: RGSrc = .{ .bytes = buf, .byte_origin = g.bytes.start };
+        const want = try g.chunk(plan, id, std.math.maxInt(usize)) orelse return error.BadColumn;
+        const src: RGSrc = for (g.spans, parts) |span, bytes| {
+            if (span.start > want.start or want.start - span.start + want.len > span.len) continue;
+            break .{ .bytes = bytes, .byte_origin = span.start };
+        } else return error.BadRange;
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
         switch (try all.sliceRows(from, n)) {
             inline else => |col, tag| {

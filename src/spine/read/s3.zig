@@ -34,8 +34,8 @@ pub const Object = struct {
             .into = into,
         });
         if (version) |etag| {
+            // Gone, or replaced since. `verify` looks at nothing else; `Part.from` refuses all other failures.
             if (resp.status == 404) return error.SourceChanged;
-            // It fails for another version alone: any other status passes here and is refused below.
             (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
         }
         return .from(resp);

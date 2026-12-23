@@ -21,7 +21,7 @@ const File = struct {
     meta: *const schema.FileMetaData = undefined,
     batches: ?[]const Batch = null,
 };
-const Piece = struct { file: *const File, segment: Segment, group: P.Group = undefined, csv: ?Batch = null };
+const Piece = struct { file: *const File, segment: Segment, group: P.RowGroup = undefined, csv: ?Batch = null };
 const Worker = struct {
     scratch: Arena,
     n: usize = 0,
@@ -70,9 +70,9 @@ const Local = struct {
         try p.file.map.intact(p.file.path);
         const a = w.scratch.allocator();
         if (p.csv) |b| return try b.offer(a, r.plan, w.from, r.cuts);
-        const g = p.group;
-        const bytes = p.file.map.bytes[g.bytes.start..][0..g.bytes.len];
-        return try g.offer(a, r.plan, bytes, w.from, r.cuts);
+        const parts = try a.alloc([]const u8, p.group.spans.len);
+        for (parts, p.group.spans) |*part, span| part.* = p.file.map.bytes[span.start..][0..span.len];
+        return try p.group.offer(a, r.plan, parts, w.from, r.cuts);
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         get(ctx).paused.store(on, .release);
@@ -139,7 +139,7 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
             continue;
         }
         for (f.meta.row_groups.items) |*rg| {
-            const g = try P.Group.init(f.meta, i, rg, f.map.bytes.len, plan);
+            const g = try P.RowGroup.init(a, f.meta, i, rg, f.map.bytes.len, plan);
             r.pieces[i] = .{ .file = f, .group = g, .segment = g.segment };
             i += 1;
         }

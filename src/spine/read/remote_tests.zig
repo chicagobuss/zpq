@@ -336,6 +336,49 @@ const Dump = struct {
     }
 };
 
+test "spine read: only wanted chunks are fetched, and a gap between them only to save requests" {
+    const parquet = @import("parquet.zig");
+    var f: Fixture = undefined;
+    try f.start(); // 8 row groups with chunks of about 2064, 2624, 95 and 2027 bytes
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(&f.transport, a, url);
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const Case = struct { columns: []const C.ColumnId, jobs: usize, gets: usize, gaps: bool = false };
+    for ([_]Case{
+        // The first and the last column: two requests for each row group.
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
+        // Neighbours come together.
+        .{ .columns = &.{ .of(0), .of(1) }, .jobs = 16, .gets = 8 },
+        // With more requests than go out at once, what lies between is read along.
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1, .gets = 8, .gaps = true },
+        // But not everywhere if that came to more than what is wanted.
+        .{ .columns = &.{ .of(2), .of(0) }, .jobs = 1, .gets = 10, .gaps = true },
+    }) |case| {
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = case.columns,
+            .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = case.jobs },
+        };
+        var wanted: usize = 0;
+        for (meta.row_groups.items, 0..) |*rg, i| {
+            wanted += (try parquet.RowGroup.init(a, meta, i, rg, f.bytes.len, p)).size();
+        }
+        const gets = f.server.gets;
+        const bytes = f.server.get_bytes;
+        const want: Dump = try .all(a, null, near, p, false);
+        const got: Dump = try .all(a, &f.transport, src, p, false);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        try t.expectEqual(case.gets, f.server.gets - gets);
+        const read_bytes = f.server.get_bytes - bytes;
+        try t.expect(read_bytes <= 2 * wanted and read_bytes >= wanted);
+        try t.expectEqual(case.gaps, read_bytes > wanted);
+    }
+}
+
 test "spine read: a row group larger than the window comes in strips with every value in place" {
     var whole_tiles: usize = 0;
     var strip_tiles: usize = 0;

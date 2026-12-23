@@ -8,16 +8,15 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
 const Object = @import("object.zig").Object;
+const lanesKept = @import("cuts.zig").lanesKept;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
-const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
-const lanesKept = @import("cuts.zig").lanesKept;
 const A = std.mem.Allocator;
 
 pub const Strip = struct {
     a: A,
     object: Object,
-    group: parquet.Group,
+    group: parquet.RowGroup,
     lanes: []Lane,
     /// The row group's chunks, changed to describe what a lane holds just before it is decoded.
     chunks: []schema.ColumnChunk,
@@ -25,7 +24,7 @@ pub const Strip = struct {
     goal: usize,
     total: usize,
 
-    pub fn init(a: A, object: Object, group: parquet.Group, plan: C.ReadPlan) !*Strip {
+    pub fn init(a: A, object: Object, group: parquet.RowGroup, plan: C.ReadPlan) !*Strip {
         const s = try a.create(Strip);
         errdefer a.destroy(s);
         const chunks = try a.dupe(schema.ColumnChunk, group.rg.columns.items);
@@ -34,11 +33,10 @@ pub const Strip = struct {
         errdefer a.free(lanes);
         var total: usize = 0;
         for (lanes, plan.columns) |*l, id| {
-            if (id.index() >= chunks.len) return error.BadColumn;
-            l.* = .{ .start = 0, .len = 0, .omitted = true };
-            if (group.omits(plan, id)) continue;
-            const cm = chunks[id.index()].meta_data orelse return error.BadMetadata;
-            const span = chunkRange(&cm, object.len) orelse return error.InvalidColumnOffsets;
+            const span = try group.chunk(plan, id, object.len) orelse {
+                l.* = .{ .start = 0, .len = 0, .omitted = true };
+                continue;
+            };
             l.* = .{ .start = span.start, .len = span.len };
             total = try std.math.add(usize, total, span.len);
         }
@@ -89,13 +87,13 @@ pub const Strip = struct {
             cm.total_compressed_size = @intCast(part.bytes);
             cm.num_values = @intCast(part.rows);
             cm.statistics = null; // they speak of the whole chunk
-            const group: parquet.Group = .{
+            const group: parquet.RowGroup = .{
                 .meta = s.group.meta,
                 .rg = &rg,
                 .segment = s.group.segment,
-                .bytes = .{ .start = 0, .len = part.bytes },
+                .spans = &.{.{ .start = 0, .len = part.bytes }},
             };
-            col.* = try group.column(scratch, plan, l.held.items[0..part.bytes], id, from - l.first, end - from);
+            col.* = try group.column(scratch, plan, &.{l.held.items[0..part.bytes]}, id, from - l.first, end - from);
         }
         const keep = try lanesKept(scratch, plan, cols, end - from, cuts);
         return .{ .tile = .{

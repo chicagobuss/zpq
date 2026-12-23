@@ -212,23 +212,36 @@ pub fn stripQuery(path: []const u8) []const u8 {
     return path;
 }
 
-/// Yields consecutive slices of `text` with `?query` omitted from every embedded HTTP(S) URL and with everything from
-/// the first `?` omitted from any embedded Azure scheme URL (`az://`, `azure://`, `abfs://`, `abfss://`) when `sig=`
-/// appears anywhere after it. Used to scrub free-form strings such as profile metadata (`meta.query`) without allocating.
+/// Yields consecutive slices of `text` with secrets omitted:
+/// 1. Signature-driven (generous, no scheme required): inside any quote-delimited span (`'...'` with SQL `''`
+///    ignored, `"..."`, `` `...` ``, or JSON `\"...\"`, or unquoted text), if `sig=` (`containsSigParam`) occurs
+///    anywhere after a `?` (or JSON `\u003f`), everything from that first `?` up to the next quote (or end of text)
+///    is omitted. This catches blob names containing spaces, parentheses, commas, or other punctuation, as well as
+///    spaces inside a damaged signature.
+/// 2. HTTP(S) without `sig=`: keeps cutting `?query` from `https://` / `http://` URLs up to whitespace or quote.
+/// Used to scrub free-form strings such as SQL diagnostics and profile metadata (`meta.query`) without allocating.
 pub const RedactedSlices = struct {
     text: []const u8,
     pos: usize = 0,
+    in_single: bool = false,
 
-    const schemes = [_][]const u8{ "https://", "http://", "az://", "azure://", "abfs://", "abfss://" };
-
-    fn isStop(c: u8) bool {
-        return c <= 0x20 or switch (c) {
-            '"', '\'', '`', '<', '>', ')', ']', '}', ',', ';' => true,
-            else => false,
-        };
+    fn quoteLen(s: []const u8, idx: usize, in_single: bool) usize {
+        if (s[idx] == '\\' and idx + 1 < s.len and s[idx + 1] == '"') return 2;
+        if (s[idx] == '"' or s[idx] == '`') return 1;
+        if (s[idx] == '\'') {
+            if (in_single and idx + 1 < s.len and s[idx + 1] == '\'') return 0;
+            return 1;
+        }
+        return 0;
     }
 
-    fn isQueryStop(c: u8) bool {
+    fn questionLen(s: []const u8, idx: usize) usize {
+        if (s[idx] == '?') return 1;
+        if (s[idx] == '\\' and idx + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "\\u003f")) return 6;
+        return 0;
+    }
+
+    fn isHttpStop(c: u8) bool {
         return c <= 0x20 or switch (c) {
             '"', '\'', '`' => true,
             else => false,
@@ -241,45 +254,74 @@ pub const RedactedSlices = struct {
         return idx + 1 >= s.len or (s[idx + 1] != 'u' and s[idx + 1] != 'U' and s[idx + 1] != '/');
     }
 
-    const SchemeMatch = struct { len: usize, is_http: bool };
-
-    fn matchScheme(s: []const u8, idx: usize) ?SchemeMatch {
-        for (schemes, 0..) |scheme, si| {
-            if (idx + scheme.len <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], scheme)) {
-                return .{ .len = scheme.len, .is_http = si < 2 };
-            }
+    fn matchHttpScheme(s: []const u8, idx: usize) ?usize {
+        for ([_][]const u8{ "https://", "http://" }) |scheme| {
+            if (idx + scheme.len <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], scheme)) return scheme.len;
         }
         return null;
     }
 
     pub fn next(self: *RedactedSlices) ?[]const u8 {
-        if (self.pos >= self.text.len) return null;
-        const start = self.pos;
         const s = self.text;
+        if (self.pos >= s.len) return null;
+        const start = self.pos;
         var i = start;
         while (i < s.len) {
-            if (matchScheme(s, i)) |m| {
-                var j = i + m.len;
-                while (j < s.len and !isStop(s[j]) and !isBackslashStop(s, j)) {
-                    const is_q = s[j] == '?';
-                    const is_u_q = s[j] == '\\' and j + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[j..], "\\u003f");
-                    if (is_q or is_u_q) {
-                        const q_start = if (is_u_q) j + 6 else j + 1;
-                        var end = q_start;
-                        while (end < s.len and !isQueryStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
-                        if (m.is_http or containsSigParam(s[q_start..end])) {
-                            self.pos = end;
-                            return s[start..j];
-                        }
-                        j = q_start;
-                        continue;
-                    }
-                    j += 1;
+            const qlen = quoteLen(s, i, self.in_single);
+            if (qlen > 0) {
+                if (qlen == 1 and s[i] == '\'') {
+                    self.in_single = !self.in_single;
+                } else {
+                    self.in_single = false;
                 }
-                i = j;
+                i += qlen;
                 continue;
             }
-            i += 1;
+
+            // Scan one quote-delimited segment `[seg_start, seg_end)`.
+            const seg_start = i;
+            var seg_end = i;
+            while (seg_end < s.len) {
+                if (self.in_single and s[seg_end] == '\'' and seg_end + 1 < s.len and s[seg_end + 1] == '\'') {
+                    seg_end += 2;
+                    continue;
+                }
+                if (quoteLen(s, seg_end, self.in_single) > 0) break;
+                seg_end += 1;
+            }
+
+            // 1. Signature-driven hiding: any `?` followed anywhere in this segment by `sig=` cuts to `seg_end`.
+            var j = seg_start;
+            while (j < seg_end) : (j += 1) {
+                const ql = questionLen(s, j);
+                if (ql > 0 and containsSigParam(s[j + ql .. seg_end])) {
+                    self.pos = seg_end;
+                    return s[start..j];
+                }
+            }
+
+            // 2. HTTP(S) without `sig=`: cut `?query` up to whitespace or quote.
+            j = seg_start;
+            while (j < seg_end) {
+                if (matchHttpScheme(s, j)) |slen| {
+                    var k = j + slen;
+                    while (k < seg_end and !isHttpStop(s[k]) and !isBackslashStop(s, k)) {
+                        const ql = questionLen(s, k);
+                        if (ql > 0) {
+                            var end = k + ql;
+                            while (end < seg_end and !isHttpStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
+                            self.pos = end;
+                            return s[start..k];
+                        }
+                        k += 1;
+                    }
+                    j = k;
+                    continue;
+                }
+                j += 1;
+            }
+
+            i = seg_end;
         }
         self.pos = s.len;
         return s[start..];
@@ -430,4 +472,96 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         "{\"literal\":\"az://c/report?v2.parquet\",\"signed\":\"az://c/f.parquet\",\"u3f\":\"az://c/f.parquet\"}",
         az_redacted,
     );
+
+    // Signature-driven hiding in free text: blob names with parens, commas, spaces, and spaces inside the signature,
+    // tested in single quotes, double quotes, JSON (including escaped `\"`), unquoted at end of text, SQL `''`, and two addresses.
+    const free_cases = [_]struct { addr: []const u8, clean: []const u8 }{
+        .{
+            .addr = "https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=1&sig=MARKER",
+            .clean = "https://exampleaccount.blob.core.windows.net/c/a.parquet",
+        },
+        .{
+            .addr = "https://exampleaccount.blob.core.windows.net/c/a(1).parquet?sv=1&sig=MARKER",
+            .clean = "https://exampleaccount.blob.core.windows.net/c/a(1).parquet",
+        },
+        .{
+            .addr = "https://exampleaccount.blob.core.windows.net/c/a,b.parquet?sv=1&sig=MARKER",
+            .clean = "https://exampleaccount.blob.core.windows.net/c/a,b.parquet",
+        },
+        .{
+            .addr = "az://c/my dir/a.parquet?sv=1&sig=MARKER",
+            .clean = "az://c/my dir/a.parquet",
+        },
+        .{
+            .addr = "az://c/a.parquet?sv=1&sig=AB MARKER",
+            .clean = "az://c/a.parquet",
+        },
+    };
+    for (free_cases) |fc| {
+        // 1. Single quotes (SQL)
+        {
+            const in = try std.fmt.allocPrint(testing.allocator, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{fc.addr});
+            defer testing.allocator.free(in);
+            const want = try std.fmt.allocPrint(testing.allocator, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{fc.clean});
+            defer testing.allocator.free(want);
+            const got = try redactQueriesAlloc(testing.allocator, in);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+            try testing.expect(std.mem.indexOf(u8, got, "MARKER") == null);
+        }
+        // 2. Double quotes
+        {
+            const in = try std.fmt.allocPrint(testing.allocator, "path=\"{s}\" ok", .{fc.addr});
+            defer testing.allocator.free(in);
+            const want = try std.fmt.allocPrint(testing.allocator, "path=\"{s}\" ok", .{fc.clean});
+            defer testing.allocator.free(want);
+            const got = try redactQueriesAlloc(testing.allocator, in);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+            try testing.expect(std.mem.indexOf(u8, got, "MARKER") == null);
+        }
+        // 3. JSON (both plain JSON string and JSON-escaped `\"` inside a string)
+        {
+            const in = try std.fmt.allocPrint(testing.allocator, "{{\"url\":\"{s}\",\"sql\":\"FROM \\\"{s}\\\"\"}}", .{ fc.addr, fc.addr });
+            defer testing.allocator.free(in);
+            const want = try std.fmt.allocPrint(testing.allocator, "{{\"url\":\"{s}\",\"sql\":\"FROM \\\"{s}\\\"\"}}", .{ fc.clean, fc.clean });
+            defer testing.allocator.free(want);
+            const got = try redactQueriesAlloc(testing.allocator, in);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+            try testing.expect(std.mem.indexOf(u8, got, "MARKER") == null);
+        }
+        // 4. Unquoted at end of text
+        {
+            const in = try std.fmt.allocPrint(testing.allocator, "failed on {s}", .{fc.addr});
+            defer testing.allocator.free(in);
+            const want = try std.fmt.allocPrint(testing.allocator, "failed on {s}", .{fc.clean});
+            defer testing.allocator.free(want);
+            const got = try redactQueriesAlloc(testing.allocator, in);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+            try testing.expect(std.mem.indexOf(u8, got, "MARKER") == null);
+        }
+    }
+    // 5. SQL `''` does not end a single-quoted string; two signed addresses in one text are both hidden.
+    {
+        const got_sq = try redactQueriesAlloc(
+            testing.allocator,
+            "SELECT * FROM 'az://c/it''s.parquet?sv=1&sig=AB''MARKER'",
+        );
+        defer testing.allocator.free(got_sq);
+        try testing.expectEqualStrings("SELECT * FROM 'az://c/it''s.parquet'", got_sq);
+        try testing.expect(std.mem.indexOf(u8, got_sq, "MARKER") == null);
+
+        const got_two = try redactQueriesAlloc(
+            testing.allocator,
+            "SELECT * FROM 'https://exampleaccount.blob.core.windows.net/c/a(1).parquet?sv=1&sig=MARKER1' JOIN 'az://c/my dir/a,b.parquet?sv=1&sig=AB MARKER2'",
+        );
+        defer testing.allocator.free(got_two);
+        try testing.expectEqualStrings(
+            "SELECT * FROM 'https://exampleaccount.blob.core.windows.net/c/a(1).parquet' JOIN 'az://c/my dir/a,b.parquet'",
+            got_two,
+        );
+        try testing.expect(std.mem.indexOf(u8, got_two, "MARKER") == null);
+    }
 }

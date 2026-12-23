@@ -2521,6 +2521,44 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
 
+        // Exact lead repro cases: blob names with parens, commas, spaces, and spaces inside the signature,
+        // in SQL syntax diagnostics quoting the query (`SELECT id FROM 'f' WHERE id = 1 '<addr>'`).
+        const punct_cases = [_]struct { addr: []const u8, clean: []const u8 }{
+            .{
+                .addr = "https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=1&sig=" ++ marker,
+                .clean = "https://exampleaccount.blob.core.windows.net/c/a.parquet",
+            },
+            .{
+                .addr = "https://exampleaccount.blob.core.windows.net/c/a(1).parquet?sv=1&sig=" ++ marker,
+                .clean = "https://exampleaccount.blob.core.windows.net/c/a(1).parquet",
+            },
+            .{
+                .addr = "https://exampleaccount.blob.core.windows.net/c/a,b.parquet?sv=1&sig=" ++ marker,
+                .clean = "https://exampleaccount.blob.core.windows.net/c/a,b.parquet",
+            },
+            .{
+                .addr = "az://c/my dir/a.parquet?sv=1&sig=" ++ marker,
+                .clean = "az://c/my dir/a.parquet",
+            },
+            .{
+                .addr = "az://c/a.parquet?sv=1&sig=AB " ++ marker,
+                .clean = "az://c/a.parquet",
+            },
+        };
+        for (punct_cases) |pc| {
+            diagnostic_len = 0;
+            const sql_text = try std.fmt.allocPrint(a, "SELECT id FROM 'f' WHERE id = 1 '{s}'", .{pc.addr});
+            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
+                return error.TestUnexpectedResult
+            else |e|
+                e;
+            var diag: Diag = .{};
+            zpq.frontend.queryError(err, &diag);
+            const captured = diagnostic_buffer[0..diagnostic_len];
+            try std.testing.expect(std.mem.indexOf(u8, captured, pc.clean) != null);
+            try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        }
+
         // Queries that name the signed address and fail once the blob is open.
         if (comptime !zpq.test_skip.lacks(.posix)) {
             const schema_mod = zpq.core.schema;

@@ -2392,7 +2392,7 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     try std.testing.expectEqual(@as(u8, 1), queryExitCode(error.UnsupportedQuery, true));
 }
 
-test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
+test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     const marker = "SAS_MARKER_DO_NOT_PRINT";
@@ -2429,7 +2429,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
         };
         for (sql_syntax_cases) |sql_text| {
             diagnostic_len = 0;
-            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text, .{})) |_|
+            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
                 return error.TestUnexpectedResult
             else |e|
                 e;
@@ -2500,7 +2500,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
 
             diagnostic_len = 0;
             const bad_col_sql = try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{sas_url});
-            const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, bad_col_sql, .{});
+            const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, bad_col_sql);
             var diag: Diag = .{};
             const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
             const err = if (engine.runPrintTo(ctx, .{

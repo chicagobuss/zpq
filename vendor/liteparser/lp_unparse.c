@@ -734,7 +734,9 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
     }
 
     /* GROUP BY */
-    if (node->u.select.group_by.count > 0) {
+    if (node->u.select.group_by_all) {
+        lp_buf_puts(out, " GROUP BY ALL");
+    } else if (node->u.select.group_by.count > 0) {
         lp_buf_puts(out, " GROUP BY ");
         for (int i = 0; i < node->u.select.group_by.count; i++) {
             if (i > 0) lp_buf_puts(out, ", ");

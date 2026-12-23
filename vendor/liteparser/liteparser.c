@@ -1748,6 +1748,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             NE(a->u.select.from, b->u.select.from);
             NE(a->u.select.where, b->u.select.where);
             LE(a->u.select.group_by, b->u.select.group_by);
+            IE(a->u.select.group_by_all, b->u.select.group_by_all);
             NE(a->u.select.having, b->u.select.having);
             LE(a->u.select.order_by, b->u.select.order_by);
             NE(a->u.select.limit, b->u.select.limit);
@@ -2625,6 +2626,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.select.from = CN(node->u.select.from);
             n->u.select.where = CN(node->u.select.where);
             n->u.select.group_by = CL(node->u.select.group_by);
+            n->u.select.group_by_all = node->u.select.group_by_all;
             n->u.select.having = CN(node->u.select.having);
             n->u.select.order_by = CL(node->u.select.order_by);
             n->u.select.limit = CN(node->u.select.limit);

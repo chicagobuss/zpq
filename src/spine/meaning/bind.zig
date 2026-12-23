@@ -34,12 +34,14 @@ pub const Catalog = struct {
 pub const Error = error{
     AmbiguousColumn,
     AmbiguousOutputColumn,
+    ColumnMustBeGrouped,
     ColumnNotInGroupBy,
     CteDuplicate,
     DuplicateOutputColumn,
     DuplicateTable,
     EmptyColumnList,
     GroupKeyAliasRequired,
+    MixedSelectNotSupported,
     SchemaMismatch,
     SelectAliasRequired,
     SqlParseError,
@@ -436,7 +438,7 @@ const Binder = struct {
 
     fn select(b: *Binder, node: *Node) !Table {
         const s = try b.parts(node.u.select, &.{
-            "with", "distinct", "result_columns", "from", "where", "group_by", "having", "order_by", "limit",
+            "with", "distinct", "result_columns", "from", "where", "group_by", "group_by_all", "having", "order_by", "limit",
         });
         const outer = b.with;
         defer b.with = outer;
@@ -465,12 +467,43 @@ const Binder = struct {
 
         const column_set = b.root_columns;
         b.root_columns = null;
+        if (s.group_by_all != 0) for (list(s.result_columns)) |col| {
+            if (expression(col).kind == lp.LP_EXPR_STAR) return error.ColumnMustBeGrouped;
+        };
         const joined = s.from != null and s.from.*.kind == lp.LP_JOIN_CLAUSE;
-        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0, joined);
-        const keys = list(s.group_by);
+        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0 or s.group_by_all != 0, joined);
+        const explicit_keys = list(s.group_by);
         const order = list(s.order_by);
         for (items) |item| try b.resolve(item.node, input.columns, &.{});
-        for (keys) |key| {
+        var all_keys: Nodes = .empty;
+        if (s.group_by_all != 0) {
+            var key_texts: std.ArrayList([]const u8) = .empty;
+            var any_key = false;
+            var any_agg = false;
+            var any_const = false;
+            for (items) |item| {
+                const has_agg = try b.anyAggregate(&.{item.node});
+                if (has_agg or try hasWindowOrSubquery(item.node)) {
+                    any_agg = any_agg or has_agg;
+                    continue;
+                }
+                if (try hasColumnRef(item.node)) {
+                    any_key = true;
+                    const text = try b.textOf(item.node);
+                    const seen = for (key_texts.items) |k| {
+                        if (std.mem.eql(u8, k, text)) break true;
+                    } else false;
+                    if (!seen) {
+                        try key_texts.append(b.arena, text);
+                        try all_keys.append(b.arena, item.node);
+                    }
+                } else {
+                    any_const = true;
+                }
+            }
+            if (!any_key and any_const and any_agg) return error.MixedSelectNotSupported;
+        }
+        for (explicit_keys) |key| {
             _ = try b.pickItem(key, items);
             try b.resolve(key, input.columns, items);
         }
@@ -486,6 +519,7 @@ const Binder = struct {
         for (order) |term| try after.append(b.arena, term.u.order_term.expr);
         if (s.having != null) try after.append(b.arena, s.having);
 
+        const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
         var relation = input.relation;
         if (try b.group(relation, keys, after.items)) |grouped| relation = grouped;
         const having: ?c.ProgramId = if (s.having != null) try b.condition(relation, s.having) else null;
@@ -1180,6 +1214,49 @@ const Binder = struct {
         }
         for (items, item_slots) |item, slot| _ = try b.becomes(item.node, slot);
         return b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids.items, .calls = &.{} } });
+    }
+
+    fn hasColumnRef(root: *Node) !bool {
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), n: *Node) !Walk {
+                if (n.kind == lp.LP_EXPR_COLUMN_REF) {
+                    f.found = true;
+                    return .stop;
+                }
+                return .children;
+            }
+        };
+        var find: Find = .{};
+        try walk(root, &find);
+        return find.found;
+    }
+
+    fn hasWindowOrSubquery(root: *Node) !bool {
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), n: *Node) !Walk {
+                switch (n.kind) {
+                    lp.LP_EXPR_FUNCTION => if (n.u.function.over != null) {
+                        f.found = true;
+                        return .stop;
+                    },
+                    lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => {
+                        f.found = true;
+                        return .stop;
+                    },
+                    lp.LP_EXPR_IN => if (n.u.in.select != null) {
+                        f.found = true;
+                        return .stop;
+                    },
+                    else => {},
+                }
+                return .children;
+            }
+        };
+        var find: Find = .{};
+        try walk(root, &find);
+        return find.found;
     }
 
     fn anyAggregate(b: *Binder, nodes: []const *Node) !bool {

@@ -2599,3 +2599,71 @@ test "plan: native :: cast respects unary precedence, DOUBLE PRECISION, params, 
         try t.expectError(case.err, bind.bind(a, &p, .{ .describe = CastTbl.desc }, case.sql, .{}));
     }
 }
+
+test "plan: native GROUP BY ALL parses, unparses, binds, and refuses star and constant-with-aggregate" {
+    const admit = @import("meaning/admit.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. AST + unparse.
+    const parsed = try admit.parseOne(a, parse, "SELECT g, count(*) AS c FROM t GROUP BY ALL ORDER BY g", .{});
+    try t.expect(parsed.u.select.group_by_all == 1);
+    try t.expectEqual(@as(c_int, 0), parsed.u.select.group_by.count);
+    try t.expectEqualStrings(
+        "SELECT g, count(*) AS c FROM t GROUP BY ALL ORDER BY g",
+        std.mem.span(lp.lp_ast_to_sql(parsed, parse)),
+    );
+
+    const G = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "n", .meaning = c.Meaning.int64 },
+            .{ .name = "__zpq_group_all", .meaning = .text },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    // 2. Bind cases: keys+agg, expr key, agg-only, constant+key, marker column, CASE key, post-agg division.
+    for ([_][]const u8{
+        "SELECT g, count(*) AS c FROM t GROUP BY ALL ORDER BY g",
+        "SELECT g, n - 1 AS m, sum(id) AS tot FROM t GROUP BY ALL ORDER BY g, m",
+        "SELECT count(*) AS c, sum(n) AS s FROM t GROUP BY ALL",
+        "SELECT 1 AS one, g, sum(n) AS tot FROM t GROUP BY ALL ORDER BY g",
+        "SELECT __zpq_group_all, count(*) AS n FROM t GROUP BY ALL",
+        "SELECT CASE WHEN n = 1 THEN 'a' ELSE 'a' END AS a, count(*) AS c FROM t GROUP BY ALL",
+        "SELECT g, sum(n) / count(*) AS r FROM t GROUP BY ALL ORDER BY g",
+    }) |sql| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const b = try bind.bind(a, &p, .{ .describe = G.desc }, sql, .{});
+        var saw_group = false;
+        for (b.relations) |rel| {
+            if (rel.does == .group) saw_group = true;
+        }
+        try t.expect(saw_group);
+    }
+
+    // 3. Constant-only GROUP BY ALL creates NO group relation (keeps every input row).
+    {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const b = try bind.bind(a, &p, .{ .describe = G.desc }, "SELECT 1 AS one FROM t GROUP BY ALL", .{});
+        for (b.relations) |rel| try t.expect(rel.does != .group);
+    }
+
+    // 4. Refusals: SELECT * and constant beside aggregate.
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT * FROM t GROUP BY ALL", .err = error.ColumnMustBeGrouped },
+        .{ .sql = "SELECT 1 AS one, count(*) AS n FROM t GROUP BY ALL", .err = error.MixedSelectNotSupported },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(case.err, bind.bind(a, &p, .{ .describe = G.desc }, case.sql, .{}));
+    }
+}

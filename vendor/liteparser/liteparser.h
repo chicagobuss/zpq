@@ -311,6 +311,7 @@ struct LpNode {
             LpNode       *from;
             LpNode       *where;
             LpNodeList    group_by;
+            int           group_by_all;
             LpNode       *having;
             LpNodeList    order_by;
             LpNode       *limit;

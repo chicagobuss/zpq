@@ -432,12 +432,14 @@ multiselect_op(A) ::= INTERSECT.         {A = LP_COMPOUND_INTERSECT;}
 oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
                  groupby_opt(P) having_opt(Q)
                  orderby_opt(Z) limit_opt(L). {
-  A = lp_make_select(ctx, D, W, X, Y, P, Q, Z, L);
+  A = lp_make_select(ctx, D, W, X, Y, P.list, Q, Z, L);
+  if(A) A->u.select.group_by_all = P.all;
 }
 oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
                  groupby_opt(P) having_opt(Q) window_clause(R)
                  orderby_opt(Z) limit_opt(L). {
-  A = lp_make_select_with_window(ctx, D, W, X, Y, P, Q, R, Z, L);
+  A = lp_make_select_with_window(ctx, D, W, X, Y, P.list, Q, R, Z, L);
+  if(A) A->u.select.group_by_all = P.all;
 }
 
 // VALUES clause
@@ -701,9 +703,10 @@ nulls(A) ::= NULLS LAST.        {A = LP_SORT_DESC;}
 nulls(A) ::= .                  {A = LP_SORT_UNDEFINED;}
 
 // GROUP BY / HAVING
-%type groupby_opt {LpNodeList*}
-groupby_opt(A) ::= .                      {A = 0;}
-groupby_opt(A) ::= GROUP BY nexprlist(X).  {A = X;}
+%type groupby_opt {struct {LpNodeList *list; int all;}}
+groupby_opt(A) ::= .                       {A.list = 0; A.all = 0;}
+groupby_opt(A) ::= GROUP BY nexprlist(X).  {A.list = X; A.all = 0;}
+groupby_opt(A) ::= GROUP BY ALL.           {A.list = 0; A.all = 1;}
 
 %type having_opt {LpNode*}
 having_opt(A) ::= .                {A = 0;}

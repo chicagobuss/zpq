@@ -2074,3 +2074,44 @@ test "spine types: native :: casts run end-to-end on Parquet" {
         try runJsonl(a, q, 2),
     );
 }
+
+test "spine types: native GROUP BY ALL runs end-to-end on Parquet" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cols: C.Schema = &.{
+        .{ .name = "g", .meaning = .text },
+        .{ .name = "n", .meaning = C.Meaning.int64 },
+    };
+    try writeParquetFile(a, tmp.dir, "gba.parquet", cols, .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .bytes = &.{ "a", "b", "a", "a" } } },
+            .{ .data = .{ .int = &.{ 10, 5, 20, 30 } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "gba.parquet", a);
+    defer a.free(path);
+
+    const q1 = try std.fmt.allocPrint(a, "SELECT g, count(*) AS c, sum(n) AS s FROM '{s}' GROUP BY ALL ORDER BY g", .{path});
+    try t.expectEqualStrings("{\"g\":\"a\",\"c\":3,\"s\":60}\n{\"g\":\"b\",\"c\":1,\"s\":5}\n", try runJsonl(a, q1, 2));
+
+    const q2 = try std.fmt.allocPrint(a, "SELECT count(*) AS c, sum(n) AS s FROM '{s}' GROUP BY ALL", .{path});
+    try t.expectEqualStrings("{\"c\":4,\"s\":65}\n", try runJsonl(a, q2, 2));
+
+    const q3 = try std.fmt.allocPrint(a, "SELECT 1 AS one, g, sum(n) AS s FROM '{s}' GROUP BY ALL ORDER BY g", .{path});
+    try t.expectEqualStrings("{\"one\":1,\"g\":\"a\",\"s\":60}\n{\"one\":1,\"g\":\"b\",\"s\":5}\n", try runJsonl(a, q3, 2));
+
+    const q4 = try std.fmt.allocPrint(a, "SELECT 1 AS one FROM '{s}' GROUP BY ALL", .{path});
+    try t.expectEqualStrings("{\"one\":1}\n{\"one\":1}\n{\"one\":1}\n{\"one\":1}\n", try runJsonl(a, q4, 2));
+
+    const q5 = try std.fmt.allocPrint(a, "SELECT 1 AS one FROM '{s}' WHERE n < 0 GROUP BY ALL", .{path});
+    try t.expectEqualStrings("", try runJsonl(a, q5, 2));
+
+    const q6 = try std.fmt.allocPrint(a, "SELECT g, count(*) AS c FROM '{s}' GROUP BY ALL HAVING count(*) > 1 ORDER BY c DESC", .{path});
+    try t.expectEqualStrings("{\"g\":\"a\",\"c\":3}\n", try runJsonl(a, q6, 2));
+}

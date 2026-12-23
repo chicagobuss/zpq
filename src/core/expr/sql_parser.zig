@@ -381,10 +381,14 @@ fn constantOnly(root: *const c.LpNode) bool {
 /// the aggregates form one group and a query of constants alone keeps one row per input row, as in DuckDB.
 fn groupByAll(root: *c.LpNode, lp_arena: *c.arena_t, marker: []const u8) !void {
     const sel = &root.*.u.select;
-    if (sel.group_by.count != 1) return;
-    const term = sel.group_by.items[0] orelse return;
-    if (term.*.kind != c.LP_EXPR_COLUMN_REF or term.*.u.column_ref.table != null or term.*.u.column_ref.column == null) return;
-    if (term.*.u.column_ref.quoted != 0 or !std.mem.eql(u8, std.mem.span(term.*.u.column_ref.column), marker)) return;
+    if (sel.group_by_all != 0) {
+        sel.group_by_all = 0;
+    } else {
+        if (sel.group_by.count != 1) return;
+        const term = sel.group_by.items[0] orelse return;
+        if (term.*.kind != c.LP_EXPR_COLUMN_REF or term.*.u.column_ref.table != null or term.*.u.column_ref.column == null) return;
+        if (term.*.u.column_ref.quoted != 0 or !std.mem.eql(u8, std.mem.span(term.*.u.column_ref.column), marker)) return;
+    }
     sel.group_by.count = 0;
     var any_key = false;
     var any_agg = false;

@@ -86,6 +86,7 @@ pub fn bindNode(
     const table = try b.query(root);
     if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
     for (table.columns) |name| try b.use(name, .presence);
+    try b.bindFilters(table.relation);
     const wanted = try shape.wanted(arena, table.columns, b.schemaOf(table.relation), groups);
     const kept = try needed(arena, b.relations.items, table.relation, b.scalars.items);
     const places = try prune(arena, b.sources.items, kept.relations, kept.root, programs, wanted, b.scalars.items);
@@ -104,8 +105,8 @@ pub fn bindNode(
 
 const Kept = struct { relations: []c.Bound.Relation, root: c.RelationId };
 
-/// What `root` and every scalar subquery are made of, inputs first. A filter that moved below a join left the old join behind.
-fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId, scalars: []c.Bound.Scalar) !Kept {
+/// Which relations `root` and every scalar subquery are made of. A filter that moved below a join left the old join behind.
+fn reached(arena: std.mem.Allocator, all: []const c.Bound.Relation, root: c.RelationId, scalars: []const c.Bound.Scalar) ![]const bool {
     const wanted = try arena.alloc(bool, all.len);
     @memset(wanted, false);
     wanted[root.index()] = true;
@@ -117,6 +118,12 @@ fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId,
             wanted[input.index()] = true;
         };
     }
+    return wanted;
+}
+
+/// Those alone, inputs first.
+fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId, scalars: []c.Bound.Scalar) !Kept {
+    const wanted = try reached(arena, all, root, scalars);
     const place = try arena.alloc(c.RelationId, wanted.len);
     var kept: std.ArrayList(c.Bound.Relation) = .empty;
     for (all[0..wanted.len], wanted, place) |relation, is_wanted, *new| if (is_wanted) {
@@ -406,6 +413,9 @@ const Does = @FieldType(c.Bound.Relation, "does");
 const With = struct { name: []const u8, table: Table, before: ?*const With };
 const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = null };
 
+/// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
+const Filter = struct { all: *Node, bound: bool };
+
 const Binder = struct {
     arena: std.mem.Allocator,
     programs: *Programs,
@@ -414,7 +424,7 @@ const Binder = struct {
     relations: std.ArrayList(c.Bound.Relation) = .empty,
     scalars: std.ArrayList(c.Bound.Scalar) = .empty,
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
-    filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
+    filters: std.AutoHashMapUnmanaged(c.RelationId, Filter) = .empty,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     with: ?*const With = null,
@@ -1252,11 +1262,24 @@ const Binder = struct {
         const r = b.relations.items[relation.index()];
         const earlier = if (!b.shared.contains(relation)) b.filters.get(relation) else null;
         const input = if (earlier == null) relation else r.inputs[0];
-        const all = try tree.both(b.programs.parse, earlier, node);
-        const cond = if (earlier == null) (cond_opt orelse try b.condition(input, all)) else try b.condition(input, all);
+        const all = try tree.both(b.programs.parse, if (earlier) |some| some.all else null, node);
+        const cond = cond_opt orelse try b.condition(input, node);
         const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
-        try b.filters.put(b.arena, made, all);
+        try b.filters.put(b.arena, made, .{ .all = all, .bound = earlier == null });
         return made;
+    }
+
+    /// Bind the conditions that have come together, now that no more will come. Binding them all again with each new one
+    /// would take the square of their number, in time and in memory.
+    fn bindFilters(b: *Binder, root: c.RelationId) !void {
+        for (try reached(b.arena, b.relations.items, root, b.scalars.items), 0..) |is_wanted, i| {
+            if (!is_wanted) continue;
+            const found = b.filters.getPtr(.of(i)) orelse continue;
+            if (found.bound) continue;
+            const relation = &b.relations.items[i];
+            relation.does.rows.filter = try b.condition(relation.inputs[0], found.all);
+            found.bound = true;
+        }
     }
 
     fn pushBelow(b: *Binder, relation: c.RelationId, node: *Node) anyerror!?c.RelationId {
@@ -2152,6 +2175,7 @@ const Binder = struct {
 
         const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
         const sub = try b.query(inner_copy);
+        try b.bindFilters(sub.relation); // as long as its own `filters` are there
         for (sub.columns) |name| if (name.whole) return b.isGroup(sub.columns, name);
         if (sub.columns.len != 1) return error.SubqueryNotSupported;
         try b.use(sub.columns[0], .value);

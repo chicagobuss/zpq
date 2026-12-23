@@ -28,14 +28,14 @@ comptime {
     // Adding a field to any plan/call struct must update the shared program visitor below.
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
-    std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 7);
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 4);
-    std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 1);
     std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
@@ -157,7 +157,10 @@ pub const Programs = struct {
             .rows => |rows| _ = try forEachRows(.visit, {}, rows, cb),
             .group => |g| {
                 _ = try forEachIds(.visit, {}, g.keys, .first, cb);
-                for (g.totals) |total| try forEachOptId(.visit, total.arg, .first, cb);
+                for (g.totals) |total| {
+                    try forEachOptId(.visit, total.arg, .first, cb);
+                    try forEachOptId(.visit, total.filter, .first, cb);
+                }
             },
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {
@@ -222,13 +225,18 @@ pub const Programs = struct {
         cb: anytype,
     ) anyerror!(if (mode == .map) []const c.Call else void) {
         if (mode == .visit) {
-            for (calls) |call| _ = try forEachOptId(.visit, call.arg, .first, cb);
+            for (calls) |call| {
+                _ = try forEachOptId(.visit, call.arg, .first, cb);
+                _ = try forEachOptId(.visit, call.filter, .first, cb);
+            }
             return;
         }
         const out = try arena.alloc(c.Call, calls.len);
         for (calls, out) |call, *dst| dst.* = .{
             .kind = call.kind,
             .arg = try forEachOptId(.map, call.arg, .first, cb),
+            .filter = try forEachOptId(.map, call.filter, .first, cb),
+            .distinct = call.distinct,
         };
         return out;
     }

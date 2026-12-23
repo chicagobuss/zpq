@@ -161,7 +161,14 @@ pub const Explain = struct {
                 .min_bool, .min_int, .min_wide, .min_double, .min_bytes => "min",
                 .max_bool, .max_int, .max_wide, .max_double, .max_bytes => "max",
             };
-            try e.out.print("{s}{s}({s})", .{ if (i > 0) ", " else ": ", name, if (call.arg) |arg| e.text(arg) else "*" });
+            const is_distinct = if (@TypeOf(call) == c.Call) call.distinct else call.distinct != null;
+            try e.out.print("{s}{s}({s}{s})", .{
+                if (i > 0) ", " else ": ",
+                name,
+                if (is_distinct) "distinct " else "",
+                if (call.arg) |arg| e.text(arg) else "*",
+            });
+            if (call.filter) |filter| try e.out.print(" filter (where {s})", .{e.text(filter)});
         }
     }
 

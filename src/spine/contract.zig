@@ -291,6 +291,8 @@ pub const WindowCall = union(enum) { rank, partition_sum: ProgramId };
 pub const Call = struct {
     kind: enum { count, sum, min, max, avg },
     arg: ?ProgramId = null, // absent only for count(*)
+    filter: ?ProgramId = null,
+    distinct: bool = false,
 };
 /// Output columns are keys then calls, each in declaration order.
 pub const Grouping = struct {
@@ -318,6 +320,9 @@ pub const Total = struct {
         max_bytes,
     },
     arg: ?ProgramId = null, // absent only for count(*)
+    filter: ?ProgramId = null,
+    /// Non-null for DISTINCT aggregates: deduplicate non-NULL argument values per group in this lane.
+    distinct: ?Lane = null,
 };
 /// How one output column of a grouping is read from its kept totals.
 pub const Answer = struct {

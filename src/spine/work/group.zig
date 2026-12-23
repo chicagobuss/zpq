@@ -123,12 +123,64 @@ const Group = struct {
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
-            const args = try a.alloc(?c.Column, s.plan.totals.len);
-            for (args, s.plan.totals) |*arg, total| {
-                arg.* = if (total.arg) |program| try s.evaluator.eval(program, input, lease) else null;
+
+            // Evaluate per-total FILTER masks (deduplicated by ProgramId) and mask `arg` evaluation so filtered-out
+            // rows never trigger expression errors (e.g. `SUM(1 / x) FILTER (WHERE x != 0)`).
+            const has_filters = for (s.plan.totals) |total| {
+                if (total.filter != null) break true;
+            } else false;
+            const filter_keeps: [][]const u64 = if (has_filters) try a.alloc([]const u64, s.plan.totals.len) else &.{};
+            const filter_any: []bool = if (has_filters) try a.alloc(bool, s.plan.totals.len) else &.{};
+            if (has_filters) {
+                for (s.plan.totals, 0..) |total, i| {
+                    const fprog = total.filter orelse {
+                        filter_keeps[i] = &.{};
+                        filter_any[i] = true;
+                        continue;
+                    };
+                    if (findEarlierFilter(s.plan.totals[0..i], fprog)) |prev| {
+                        filter_keeps[i] = filter_keeps[prev];
+                        filter_any[i] = filter_any[prev];
+                        continue;
+                    }
+                    const fcol = try s.evaluator.eval(fprog, input, lease);
+                    const words = try a.alloc(u64, (input.len + 63) / 64);
+                    @memset(words, 0);
+                    var any = false;
+                    const vals: rows.Values(bool) = .of(fcol);
+                    switch (vals) {
+                        inline else => |from| for (0..input.len) |row| {
+                            if (rows.valid(input.keep, row) and rows.valid(from.valid, row) and from.at(row)) {
+                                words[row >> 6] |= @as(u64, 1) << @truncate(row);
+                                any = true;
+                            }
+                        },
+                    }
+                    filter_keeps[i] = words;
+                    filter_any[i] = any;
+                }
             }
 
-            if (w.lends) return w.lend(keys, args, input, 0);
+            const args = try a.alloc(?c.Column, s.plan.totals.len);
+            for (args, s.plan.totals, 0..) |*arg, total, i| {
+                const program = total.arg orelse {
+                    arg.* = null;
+                    continue;
+                };
+                if (has_filters and !filter_any[i]) {
+                    arg.* = null;
+                    continue;
+                }
+                if (findEarlierArg(s.plan.totals[0..i], program, total.filter)) |prev| {
+                    arg.* = args[prev];
+                    continue;
+                }
+                var eval_tile = input;
+                if (has_filters and filter_keeps[i].len > 0) eval_tile.keep = filter_keeps[i];
+                arg.* = try s.evaluator.eval(program, eval_tile, lease);
+            }
+
+            if (w.lends) return w.lend(keys, args, filter_keeps, input, 0);
 
             const known = if (w.codes) |*codes| try codes.start(a, keys, input.len) else null;
             var from: usize = 0;
@@ -136,17 +188,22 @@ const Group = struct {
             while (nextBlock(input, &from, &buffer)) |lanes| {
                 _ = try input.position(lanes[lanes.len - 1]); // the largest, so none of the others overflows either
                 if (keys.len == 0) {
-                    for (args, 0..) |arg, which| try w.own.foldInto(which, 0, lanes, arg);
+                    try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
+                    const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
+                    if (s.locks.len > 0 and w.own.size() > most) {
+                        try w.handOver();
+                        return w.lend(keys, args, filter_keeps, input, from);
+                    }
                     continue;
                 }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.len];
                 try w.find(if (known) |*by_code| by_code else null, keys, input, lanes, groups);
-                for (args, 0..) |arg, which| try w.own.fold(which, groups, lanes, arg);
+                try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                 if (known == null and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
-                    return w.lend(keys, args, input, from);
+                    return w.lend(keys, args, filter_keeps, input, from);
                 }
             }
             return .{};
@@ -169,8 +226,26 @@ const Group = struct {
         }
 
         /// Sort the rows from `first` on by share, and add each share's to its groups while no other worker does.
-        fn lend(w: *Worker, keys: []const c.Column, args: []const ?c.Column, input: c.Tile, first: usize) !c.Reply {
+        fn lend(
+            w: *Worker,
+            keys: []const c.Column,
+            args: []const ?c.Column,
+            filter_keeps: []const []const u64,
+            input: c.Tile,
+            first: usize,
+        ) !c.Reply {
             const s = w.shared;
+            if (keys.len == 0) {
+                var from = first;
+                var buffer: [rows.block]u32 = undefined;
+                while (nextBlock(input, &from, &buffer)) |some| {
+                    const lock = &s.locks[0].mutex;
+                    lock.lockUncancelable(io);
+                    defer lock.unlock(io);
+                    try s.foldBlock(&s.parts.list[0], null, some, args, filter_keeps);
+                }
+                return .{};
+            }
             const a = w.scratch.allocator();
             const lanes = try a.alloc(u32, @min(input.len, at_once));
             const hashes = try a.alloc(u64, lanes.len);
@@ -211,7 +286,7 @@ const Group = struct {
                         defer lock.unlock(io);
                         const its_first = if (share == 0) 0 else ends[share - 1];
                         const its_lanes = sorted_lanes[its_first..ends[share]];
-                        try s.addTo(share, keys, args, input, its_lanes, sorted_hashes[its_first..ends[share]]);
+                        try s.addTo(share, keys, args, filter_keeps, input, its_lanes, sorted_hashes[its_first..ends[share]]);
                     }
                     if (n == left.len) {
                         const lock = &s.locks[left[0]].mutex;
@@ -298,6 +373,7 @@ const Group = struct {
         share: usize,
         keys: []const c.Column,
         args: []const ?c.Column,
+        filter_keeps: []const []const u64,
         input: c.Tile,
         lanes: []const u32,
         hashes: []const u64,
@@ -309,8 +385,66 @@ const Group = struct {
             var room: [rows.block]u32 = undefined;
             const groups = room[0 .. to - from];
             try part.findAll(keys, input, lanes[from..to], hashes[from..to], groups);
-            for (args, 0..) |arg, which| try part.fold(which, groups, lanes[from..to], arg);
+            try s.foldBlock(part, groups, lanes[from..to], args, filter_keeps);
         }
+    }
+
+    fn foldBlock(
+        s: *const Group,
+        part: *Part,
+        groups: ?[]const u32,
+        lanes: []const u32,
+        args: []const ?c.Column,
+        filter_keeps: []const []const u64,
+    ) !void {
+        var f_lanes: [rows.block]u32 = undefined;
+        var f_groups: [rows.block]u32 = undefined;
+        for (args, 0..) |arg, which| {
+            if (s.layout.isDistinct(which)) continue;
+            const mask = if (filter_keeps.len > 0) filter_keeps[which] else &.{};
+            const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
+            if (eff.groups) |gs|
+                try part.fold(which, gs, eff.lanes, arg)
+            else
+                try part.foldInto(which, 0, eff.lanes, arg);
+        }
+        for (s.layout.distinct, 0..) |spec, ds_idx| {
+            const rep = spec.first_total;
+            const mask = if (filter_keeps.len > 0) filter_keeps[rep] else &.{};
+            const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
+            try part.foldDistinct(ds_idx, eff.groups, eff.lanes, args[rep].?);
+        }
+    }
+
+    fn applyMask(
+        mask: []const u64,
+        groups: ?[]const u32,
+        lanes: []const u32,
+        group_buf: *[rows.block]u32,
+        lane_buf: *[rows.block]u32,
+    ) ?struct { groups: ?[]const u32, lanes: []const u32 } {
+        if (mask.len == 0) return .{ .groups = groups, .lanes = lanes };
+        var n: usize = 0;
+        for (lanes, 0..) |lane, i| if (c.isSet(mask, lane)) {
+            lane_buf[n] = lane;
+            if (groups) |gs| group_buf[n] = gs[i];
+            n += 1;
+        };
+        if (n == 0) return null;
+        return .{
+            .groups = if (groups != null) group_buf[0..n] else null,
+            .lanes = lane_buf[0..n],
+        };
+    }
+
+    fn findEarlierFilter(totals: []const c.Total, fprog: c.ProgramId) ?usize {
+        for (totals, 0..) |t, i| if (t.filter == fprog) return i;
+        return null;
+    }
+
+    fn findEarlierArg(totals: []const c.Total, arg: c.ProgramId, filter: ?c.ProgramId) ?usize {
+        for (totals, 0..) |t, i| if (t.arg == arg and t.filter == filter) return i;
+        return null;
     }
 
     pub fn seal(s: *Group) !c.Outcome {

@@ -586,30 +586,37 @@ test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and A
             .{ .name = "max_w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
         };
         // Notice total 0 (.int on col 1) is SHARED by both `sum_i` and `avg_i`!
-        const step_spec: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = out_schema, .op = .{ .group = .{
-            .keys = &.{.of(0)},
-            .totals = &.{
-                .{ .keep = .int, .arg = .of(1) }, // 0: sum(i)
-                .{ .keep = .count, .arg = .of(1) }, // 1: count(i)
-                .{ .keep = .min_bytes, .arg = .of(2) }, // 2: min(s)
-                .{ .keep = .max_bytes, .arg = .of(2) }, // 3: max(s)
-                .{ .keep = .wide, .arg = .of(3) }, // 4: DecSum(d38) — AVG only (SUM would overflow!)
-                .{ .keep = .int, .arg = .of(4) }, // 5: sum(d9)
-                .{ .keep = .count, .arg = .of(4) }, // 6: count(d9)
-                .{ .keep = .min_wide, .arg = .of(3) }, // 7: min(d38)
-                .{ .keep = .max_wide, .arg = .of(3) }, // 8: max(d38)
+        const step_spec: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = out_schema,
+            .op = .{
+                .group = .{
+                    .keys = &.{.of(0)},
+                    .totals = &.{
+                        .{ .keep = .int, .arg = .of(1) }, // 0: sum(i)
+                        .{ .keep = .count, .arg = .of(1) }, // 1: count(i)
+                        .{ .keep = .min_bytes, .arg = .of(2) }, // 2: min(s)
+                        .{ .keep = .max_bytes, .arg = .of(2) }, // 3: max(s)
+                        .{ .keep = .wide, .arg = .of(3) }, // 4: DecSum(d38) — AVG only (SUM would overflow!)
+                        .{ .keep = .int, .arg = .of(4) }, // 5: sum(d9)
+                        .{ .keep = .count, .arg = .of(4) }, // 6: count(d9)
+                        .{ .keep = .min_wide, .arg = .of(3) }, // 7: min(d38)
+                        .{ .keep = .max_wide, .arg = .of(3) }, // 8: max(d38)
+                    },
+                    .answers = &.{
+                        .{ .of = 0, .as = .itself },
+                        .{ .of = 0, .count = 1, .as = .mean },
+                        .{ .of = 2, .as = .itself },
+                        .{ .of = 3, .as = .itself },
+                        .{ .of = 4, .as = .{ .dec_mean = .{ .shift = 0, .narrow = false } } },
+                        .{ .of = 5, .count = 6, .as = .{ .dec_mean = .{ .shift = 4, .narrow = true } } },
+                        .{ .of = 7, .as = .itself },
+                        .{ .of = 8, .as = .itself },
+                    },
+                },
             },
-            .answers = &.{
-                .{ .of = 0, .as = .itself },
-                .{ .of = 0, .count = 1, .as = .mean },
-                .{ .of = 2, .as = .itself },
-                .{ .of = 3, .as = .itself },
-                .{ .of = 4, .as = .{ .dec_mean = .{ .shift = 0, .narrow = false } } },
-                .{ .of = 5, .count = 6, .as = .{ .dec_mean = .{ .shift = 4, .narrow = true } } },
-                .{ .of = 7, .as = .itself },
-                .{ .of = 8, .as = .itself },
-            },
-        } } };
+        };
 
         for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
             const st = try group.start(step_spec, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
@@ -674,4 +681,391 @@ test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and A
             for (1..9) |ci| try expectValue(null, got.columns[ci], 1);
         };
     }
+}
+
+test "FILTER: nullable predicate, all-filtered group preserved, masked arg eval avoids spurious errors" {
+    const a = t.allocator;
+    // Evaluator where program 3 (`100 / x` on col 1) errors DivisionByZero if any active lane has col 1 == 0.
+    const GuardedEval = struct {
+        fn eval(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, lease: c.Lease) anyerror!c.Column {
+            if (id.index() < 3) return tile.columns[id.index()];
+            const xs = tile.columns[1].data.int;
+            const out = try lease.allocator.alloc(i64, tile.len);
+            for (0..tile.len) |i| {
+                if (!rows.valid(tile.keep, i)) {
+                    out[i] = 0;
+                    continue;
+                }
+                if (xs[i] == 0) return error.DivisionByZero;
+                out[i] = @divTrunc(@as(i64, 100), xs[i]);
+            }
+            return .{ .valid = tile.columns[1].valid, .data = .{ .int = out } };
+        }
+    };
+    const guarded: c.Evaluator = .{ .ctx = &{}, .evaluate = GuardedEval.eval };
+
+    const out_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "cnt_all", .meaning = c.Meaning.int64 },
+        .{ .name = "cnt_f", .meaning = c.Meaning.int64 },
+        .{ .name = "sum_div_f", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "avg_div_f", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    // col 0: k (i64), col 1: x (i64), col 2: pred (bool, nullable), prog 3: 100 / x
+    const step_spec: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = out_schema,
+        .op = .{
+            .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{
+                    .{ .keep = .count }, // 0: count(*)
+                    .{ .keep = .count, .filter = .of(2) }, // 1: count(*) FILTER (WHERE pred)
+                    .{ .keep = .int, .arg = .of(3), .filter = .of(2) }, // 2: sum(100/x) FILTER (WHERE pred)
+                    .{ .keep = .count, .arg = .of(3), .filter = .of(2) }, // 3: count(100/x) FILTER (WHERE pred)
+                },
+                .answers = &.{
+                    .{ .of = 0, .as = .itself },
+                    .{ .of = 1, .as = .itself },
+                    .{ .of = 2, .as = .itself },
+                    .{ .of = 2, .count = 3, .as = .mean },
+                },
+            },
+        },
+    };
+
+    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
+        const st = try group.start(step_spec, &.{}, .{ .allocator = a, .bytes = mem }, workers, guarded);
+        defer st.deinit(st.ctx);
+
+        // Tile 0: k=1 has x=5 (pred=true -> 20), x=0 (pred=false -> skipped!), x=0 (pred=NULL -> skipped!).
+        //         k=2 has x=0 (pred=false -> group k=2 must STILL appear with cnt_all=1, cnt_f=0, sum=NULL!).
+        const k0 = [_]i64{ 1, 1, 1, 2 };
+        const x0 = [_]i64{ 5, 0, 0, 0 };
+        const p0 = [_]bool{ true, false, true, false };
+        const p0_valid = [_]u64{0b1011}; // row 2 pred is NULL!
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+            .columns = &.{
+                .{ .data = .{ .int = &k0 } },
+                .{ .data = .{ .int = &x0 } },
+                .{ .valid = &p0_valid, .data = .{ .boolean = &p0 } },
+            },
+            .len = 4,
+            .segment = 0,
+        });
+
+        // Tile 1: ALL rows filtered out (pred=false and x=0) — must not evaluate prog 3 at all!
+        const k1 = [_]i64{ 2, 3 };
+        const x1 = [_]i64{ 0, 0 };
+        const p1 = [_]bool{ false, false };
+        const w1 = st.worker(st.ctx, workers - 1);
+        _ = try w1.tile(w1.ctx, .{
+            .columns = &.{
+                .{ .data = .{ .int = &k1 } },
+                .{ .data = .{ .int = &x1 } },
+                .{ .data = .{ .boolean = &p1 } },
+            },
+            .len = 2,
+            .segment = 1,
+        });
+
+        // Tile 2: k=1 gets x=10 (pred=true -> 10) => sum_div_f=30, avg_div_f=15.0
+        const k2 = [_]i64{1};
+        const x2 = [_]i64{10};
+        const p2 = [_]bool{true};
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+            .columns = &.{
+                .{ .data = .{ .int = &k2 } },
+                .{ .data = .{ .int = &x2 } },
+                .{ .data = .{ .boolean = &p2 } },
+            },
+            .len = 1,
+            .segment = 2,
+        });
+
+        try drain(st, workers);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        try t.expectEqual(@as(usize, 3), tbl.len);
+
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const got = try tbl.gather(tbl.ctx, &.{ 0, 1, 2 }, .{ .allocator = arena.allocator(), .bytes = 0 });
+        // Group 0: k=1 -> cnt_all=4, cnt_f=2, sum=30, avg=15.0
+        try expectValue(.{ .int = 1 }, got.columns[0], 0);
+        try expectValue(.{ .int = 4 }, got.columns[1], 0);
+        try expectValue(.{ .int = 2 }, got.columns[2], 0);
+        try expectValue(.{ .wide = 30 }, got.columns[3], 0);
+        try expectValue(.{ .double = 15.0 }, got.columns[4], 0);
+        // Group 1: k=2 -> cnt_all=2, cnt_f=0, sum=NULL, avg=NULL
+        try expectValue(.{ .int = 2 }, got.columns[0], 1);
+        try expectValue(.{ .int = 2 }, got.columns[1], 1);
+        try expectValue(.{ .int = 0 }, got.columns[2], 1);
+        try expectValue(null, got.columns[3], 1);
+        try expectValue(null, got.columns[4], 1);
+        // Group 2: k=3 -> cnt_all=1, cnt_f=0, sum=NULL, avg=NULL
+        try expectValue(.{ .int = 3 }, got.columns[0], 2);
+        try expectValue(.{ .int = 1 }, got.columns[1], 2);
+        try expectValue(.{ .int = 0 }, got.columns[2], 2);
+        try expectValue(null, got.columns[3], 2);
+        try expectValue(null, got.columns[4], 2);
+    };
+}
+
+test "DISTINCT across all five lanes, shared sets, FILTER+DISTINCT, ungrouped handOver, and OOM" {
+    const a = t.allocator;
+    // Columns: 0=k(i64), 1=b(bool), 2=i(i64), 3=w(i128), 4=d(f64), 5=s(bytes), 6=pred(bool)
+    const out_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "cd_b", .meaning = c.Meaning.int64 },
+        .{ .name = "cd_i", .meaning = c.Meaning.int64 },
+        .{ .name = "sd_i", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "ad_i", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "sd_w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+        .{ .name = "cd_d", .meaning = c.Meaning.int64 },
+        .{ .name = "sd_d", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "cd_s", .meaning = c.Meaning.int64 },
+        .{ .name = "cd_if", .meaning = c.Meaning.int64 },
+    };
+    const step_spec: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = out_schema,
+        .op = .{
+            .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{
+                    .{ .keep = .count, .arg = .of(1), .distinct = .boolean }, // 0: count(distinct b)
+                    .{ .keep = .count, .arg = .of(2), .distinct = .int }, // 1: count(distinct i) -- shared with 2
+                    .{ .keep = .int, .arg = .of(2), .distinct = .int }, // 2: sum(distinct i) -- shared with 1
+                    .{ .keep = .wide, .arg = .of(3), .distinct = .wide }, // 3: sum(distinct w)
+                    .{ .keep = .count, .arg = .of(4), .distinct = .double }, // 4: count(distinct d) -- shared with 5
+                    .{ .keep = .double, .arg = .of(4), .distinct = .double }, // 5: sum(distinct d) -- shared with 4
+                    .{ .keep = .count, .arg = .of(5), .distinct = .bytes }, // 6: count(distinct s)
+                    .{ .keep = .count, .arg = .of(2), .filter = .of(6), .distinct = .int }, // 7: count(distinct i) FILTER (WHERE pred)
+                },
+                .answers = &.{
+                    .{ .of = 0, .as = .itself },
+                    .{ .of = 1, .as = .itself },
+                    .{ .of = 2, .as = .itself },
+                    .{ .of = 2, .count = 1, .as = .mean },
+                    .{ .of = 3, .as = .itself },
+                    .{ .of = 4, .as = .itself },
+                    .{ .of = 5, .as = .itself },
+                    .{ .of = 6, .as = .itself },
+                    .{ .of = 7, .as = .itself },
+                },
+            },
+        },
+    };
+
+    // Split duplicate values across two tiles on different workers so cross-part deduplication is exercised!
+    // Group k=1:
+    //   tile 0 (worker 0): (b=true, i=10, w=100, d=1e20, s="a", pred=false), (b=true, i=20, w=200, d=-0.0, s="", pred=true)
+    //   tile 1 (worker last): (b=false, i=10, w=100, d=-1e20, s="a", pred=true), (b=NULL, i=NULL, w=NULL, d=0.0, s=NULL, pred=true),
+    //                         (b=false, i=20, w=300, d=1.0, s="bb", pred=false)
+    // Expected for k=1:
+    //   cd_b=2 (true, false), cd_i=2 (10, 20), sd_i=30, ad_i=15.0, sd_w=600 (100+200+300),
+    //   cd_d=4 (1e20, 0.0 == -0.0, -1e20, 1.0), sd_d=1.0 (exact!), cd_s=3 ("a", "", "bb"),
+    //   cd_if=2 (i=20 from tile0 pred=true, i=10 from tile1 pred=true — i=10 in tile0 was filtered out so tile1 still counts it!).
+    // Group k=2 (all NULL args): cd_*=0, sd_*=NULL, ad_*=NULL.
+    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
+        const st = try group.start(step_spec, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
+        defer st.deinit(st.ctx);
+
+        const k0 = [_]i64{ 1, 1, 2 };
+        const b0 = [_]bool{ true, true, false };
+        const i0_vals = [_]i64{ 10, 20, 0 };
+        const w0_vals = [_]i128{ 100, 200, 0 };
+        const d0 = [_]f64{ 1e20, -0.0, 0.0 };
+        const s0 = [_]c.Text{ "a", "", "" };
+        const p0 = [_]bool{ false, true, true };
+        const v0 = [_]u64{0b011}; // row 2 (k=2) has NULL args
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+            .columns = &.{
+                .{ .data = .{ .int = &k0 } },
+                .{ .valid = &v0, .data = .{ .boolean = &b0 } },
+                .{ .valid = &v0, .data = .{ .int = &i0_vals } },
+                .{ .valid = &v0, .data = .{ .wide = &w0_vals } },
+                .{ .valid = &v0, .data = .{ .double = &d0 } },
+                .{ .valid = &v0, .data = .{ .bytes = &s0 } },
+                .{ .data = .{ .boolean = &p0 } },
+            },
+            .len = 3,
+            .segment = 0,
+        });
+
+        const k1 = [_]i64{ 1, 1, 1 };
+        const b1 = [_]bool{ false, false, false };
+        const i1_vals = [_]i64{ 10, 0, 20 };
+        const w1_vals = [_]i128{ 100, 0, 300 };
+        const d1 = [_]f64{ -1e20, 0.0, 1.0 };
+        const s1 = [_]c.Text{ "a", "", "bb" };
+        const p1 = [_]bool{ true, true, false };
+        const v1 = [_]u64{0b101}; // row 1 has NULL b, i, w, s (d=0.0 is valid -> equals -0.0 from tile 0!)
+        const lw = st.worker(st.ctx, workers - 1);
+        _ = try lw.tile(lw.ctx, .{
+            .columns = &.{
+                .{ .data = .{ .int = &k1 } },
+                .{ .valid = &v1, .data = .{ .boolean = &b1 } },
+                .{ .valid = &v1, .data = .{ .int = &i1_vals } },
+                .{ .valid = &v1, .data = .{ .wide = &w1_vals } },
+                .{ .data = .{ .double = &d1 } },
+                .{ .valid = &v1, .data = .{ .bytes = &s1 } },
+                .{ .data = .{ .boolean = &p1 } },
+            },
+            .len = 3,
+            .segment = 1,
+        });
+
+        try drain(st, workers);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        try t.expectEqual(@as(usize, 2), tbl.len);
+
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const got = try tbl.gather(tbl.ctx, &.{ 0, 1 }, .{ .allocator = arena.allocator(), .bytes = 0 });
+        try expectValue(.{ .int = 1 }, got.columns[0], 0);
+        try expectValue(.{ .int = 2 }, got.columns[1], 0);
+        try expectValue(.{ .int = 2 }, got.columns[2], 0);
+        try expectValue(.{ .wide = 30 }, got.columns[3], 0);
+        try expectValue(.{ .double = 15.0 }, got.columns[4], 0);
+        try expectValue(.{ .wide = 600 }, got.columns[5], 0);
+        try expectValue(.{ .int = 4 }, got.columns[6], 0);
+        try expectValue(.{ .double = 1.0 }, got.columns[7], 0);
+        try expectValue(.{ .int = 3 }, got.columns[8], 0);
+        try expectValue(.{ .int = 2 }, got.columns[9], 0);
+
+        try expectValue(.{ .int = 2 }, got.columns[0], 1);
+        try expectValue(.{ .int = 0 }, got.columns[1], 1);
+        try expectValue(.{ .int = 0 }, got.columns[2], 1);
+        try expectValue(null, got.columns[3], 1);
+        try expectValue(null, got.columns[4], 1);
+        try expectValue(null, got.columns[5], 1);
+        try expectValue(.{ .int = 0 }, got.columns[6], 1);
+        try expectValue(null, got.columns[7], 1);
+        try expectValue(.{ .int = 0 }, got.columns[8], 1);
+        try expectValue(.{ .int = 0 }, got.columns[9], 1);
+    };
+
+    // Ungrouped (keys.len == 0) COUNT(DISTINCT) + SUM(DISTINCT) with multiple workers and bytes=0 (forces handOver + lend).
+    {
+        const ug_schema: c.Schema = &.{
+            .{ .name = "cd", .meaning = c.Meaning.int64 },
+            .{ .name = "sd", .meaning = c.Meaning.int128, .nullable = true },
+        };
+        const ug_step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = ug_schema, .op = .{ .group = .{
+            .keys = &.{},
+            .totals = &.{
+                .{ .keep = .count, .arg = .of(0), .distinct = .int },
+                .{ .keep = .int, .arg = .of(0), .distinct = .int },
+            },
+            .answers = &.{ .{ .of = 0, .as = .itself }, .{ .of = 1, .as = .itself } },
+        } } };
+        for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
+            const st = try group.start(ug_step, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
+            defer st.deinit(st.ctx);
+            const t0 = [_]i64{ 7, 8, 7 };
+            const t1 = [_]i64{ 8, 9, 7 };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{.{ .data = .{ .int = &t0 } }},
+                .len = 3,
+                .segment = 0,
+            });
+            const lw = st.worker(st.ctx, workers - 1);
+            _ = try lw.tile(lw.ctx, .{
+                .columns = &.{.{ .data = .{ .int = &t1 } }},
+                .len = 3,
+                .segment = 1,
+            });
+            try drain(st, workers);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 1), tbl.len);
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
+            try expectValue(.{ .int = 3 }, got.columns[0], 0);
+            try expectValue(.{ .wide = 24 }, got.columns[1], 0);
+        };
+    }
+
+    // Signed zero in SUM(DISTINCT) and AVG(DISTINCT): canonicalized +0.0 across 1, 3, and 8 workers,
+    // whether the input has -0.0 alone or both -0.0 and +0.0 in either order.
+    {
+        const z_schema: c.Schema = &.{
+            .{ .name = "s", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "a", .meaning = c.Meaning.float64, .nullable = true },
+        };
+        const z_step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = z_schema, .op = .{ .group = .{
+            .keys = &.{},
+            .totals = &.{
+                .{ .keep = .double, .arg = .of(0), .distinct = .double },
+                .{ .keep = .count, .arg = .of(0), .distinct = .double },
+            },
+            .answers = &.{
+                .{ .of = 0, .as = .itself },
+                .{ .of = 0, .count = 1, .as = .mean },
+            },
+        } } };
+        const cases = [_][]const f64{
+            &.{-0.0},
+            &.{ -0.0, 0.0 },
+            &.{ 0.0, -0.0 },
+        };
+        const pos_zero: u64 = @bitCast(@as(f64, 0.0));
+        for (cases) |vals| for ([_]usize{ 1, 3, 8 }) |workers| {
+            const st = try group.start(z_step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, evaluator);
+            defer st.deinit(st.ctx);
+            for (vals, 0..) |v, seg| {
+                const one = [_]f64{v};
+                const w = st.worker(st.ctx, seg % workers);
+                _ = try w.tile(w.ctx, .{
+                    .columns = &.{.{ .data = .{ .double = &one } }},
+                    .len = 1,
+                    .segment = seg,
+                });
+            }
+            try drain(st, workers);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 1), tbl.len);
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
+            try t.expectEqual(pos_zero, @as(u64, @bitCast(got.columns[0].data.double[0])));
+            try t.expectEqual(pos_zero, @as(u64, @bitCast(got.columns[1].data.double[0])));
+        };
+    }
+
+    // OOM at every allocation across DistinctSet + Part.take + finish.
+    const RunOom = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const st = try group.start(.{ .relation = .of(0), .inputs = &.{}, .schema = &.{
+                .{ .name = "k", .meaning = c.Meaning.int64 },
+                .{ .name = "cd", .meaning = c.Meaning.int64 },
+            }, .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .count, .arg = .of(1), .distinct = .bytes }},
+                .answers = &.{.{ .of = 0, .as = .itself }},
+            } } }, &.{}, .{ .allocator = alloc, .bytes = 1 << 20 }, 2, evaluator);
+            defer st.deinit(st.ctx);
+            const ks0 = [_]i64{ 1, 1, 2 };
+            const ss0 = [_]c.Text{ "alpha", "beta", "gamma" };
+            const ks1 = [_]i64{ 1, 2 };
+            const ss1 = [_]c.Text{ "beta", "delta" };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks0 } }, .{ .data = .{ .bytes = &ss0 } } },
+                .len = 3,
+                .segment = 0,
+            });
+            _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks1 } }, .{ .data = .{ .bytes = &ss1 } } },
+                .len = 2,
+                .segment = 1,
+            });
+            try drain(st, 2);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 2), tbl.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
 }

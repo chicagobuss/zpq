@@ -1057,3 +1057,107 @@ test "plan: chooser deduplicates shared totals across SUM, COUNT, AVG and picks 
     try t.expectEqual(@FieldType(c.Total, "keep").min_bool, gp.totals[5].keep);
     try t.expectEqual(@FieldType(c.Total, "keep").max_bytes, gp.totals[6].keep);
 }
+
+test "plan: chooser shares DISTINCT totals, strips DISTINCT on MIN/MAX, and skips candidates on FILTER" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const a = arena.allocator();
+    var programs: Programs = .{ .arena = a, .parse = parse };
+
+    const src_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .text },
+        .{ .name = "i", .meaning = c.Meaning.int64 },
+        .{ .name = "p", .meaning = .boolean },
+    };
+    const p_k = try programs.column(src_schema, 0);
+    const p_i = try programs.column(src_schema, 1);
+    const p_p = try programs.column(src_schema, 2);
+
+    const out_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .text },
+        .{ .name = "sdi", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "adi", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "cdi", .meaning = c.Meaning.int64 },
+        .{ .name = "sdif", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "mini", .meaning = c.Meaning.int64, .nullable = true },
+        .{ .name = "mindi", .meaning = c.Meaning.int64, .nullable = true },
+    };
+    const sources = [_]c.Source{.{ .name = "t", .schema = src_schema, .versions = &.{"1"}, .replayable = true }};
+    const rels = [_]c.Bound.Relation{
+        .{ .inputs = &.{}, .schema = src_schema, .does = .{ .source = .{ .id = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } } } },
+        .{
+            .inputs = &.{.of(0)},
+            .schema = out_schema,
+            .does = .{ .group = .{
+                .keys = &.{p_k},
+                .calls = &.{
+                    .{ .kind = .sum, .arg = p_i, .distinct = true },
+                    .{ .kind = .avg, .arg = p_i, .distinct = true },
+                    .{ .kind = .count, .arg = p_i, .distinct = true },
+                    .{ .kind = .sum, .arg = p_i, .filter = p_p, .distinct = true },
+                    .{ .kind = .min, .arg = p_i },
+                    .{ .kind = .min, .arg = p_i, .distinct = true },
+                },
+            } },
+        },
+    };
+    const bound: c.Bound = .{ .sources = &sources, .relations = &rels, .evaluator = programs.evaluator(), .root = .of(1) };
+    const plan = try choose.choose(a, &bound, &programs, .{});
+    const gp = for (plan.attempts[0].steps) |step| {
+        if (step.op == .group) break step.op.group;
+    } else return error.NoGroup;
+
+    // 6 calls collapse to 4 totals:
+    //   0: sum(distinct i) [.int, distinct=.int]   -- shared by calls 0 and 1
+    //   1: count(distinct i) [.count, distinct=.int] -- shared by calls 1 and 2
+    //   2: sum(distinct i) filter p [.int, filter=p, distinct=.int]
+    //   3: min(i) [.min_int, distinct=null]        -- shared by calls 4 and 5 (DISTINCT stripped)
+    try t.expectEqual(@as(usize, 4), gp.totals.len);
+    try t.expectEqual(@as(?c.Lane, .int), gp.totals[0].distinct);
+    try t.expectEqual(@as(?c.Lane, .int), gp.totals[1].distinct);
+    try t.expectEqual(@as(?c.ProgramId, p_p), gp.totals[2].filter);
+    try t.expectEqual(@as(?c.Lane, null), gp.totals[3].distinct);
+    try t.expectEqual(@as(u32, 0), gp.answers[0].of);
+    try t.expectEqual(@as(u32, 0), gp.answers[1].of);
+    try t.expectEqual(@as(?u32, 1), gp.answers[1].count);
+    try t.expectEqual(@as(u32, 1), gp.answers[2].of);
+    try t.expectEqual(@as(u32, 3), gp.answers[4].of);
+    try t.expectEqual(@as(u32, 3), gp.answers[5].of);
+
+    // Filtered count(*) + ORDER BY DESC LIMIT must not pick the `.candidates` two-pass plan.
+    const rels_cand = [_]c.Bound.Relation{
+        .{ .inputs = &.{}, .schema = src_schema, .does = .{ .source = .{ .id = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } } } },
+        .{
+            .inputs = &.{.of(0)},
+            .schema = &.{
+                .{ .name = "k", .meaning = .text },
+                .{ .name = "n", .meaning = c.Meaning.int64 },
+            },
+            .does = .{ .group = .{
+                .keys = &.{p_k},
+                .calls = &.{.{ .kind = .count, .filter = p_p }},
+            } },
+        },
+        .{
+            .inputs = &.{.of(1)},
+            .schema = &.{
+                .{ .name = "k", .meaning = .text },
+                .{ .name = "n", .meaning = c.Meaning.int64 },
+            },
+            .does = .{ .sort = .{
+                .keys = &.{.{ .expr = try programs.column(&.{
+                    .{ .name = "k", .meaning = .text },
+                    .{ .name = "n", .meaning = c.Meaning.int64 },
+                }, 1), .direction = .desc, .nulls = .last }},
+                .limit = 5,
+            } },
+        },
+    };
+    const bound_cand: c.Bound = .{ .sources = &sources, .relations = &rels_cand, .evaluator = programs.evaluator(), .root = .of(2) };
+    const plan_cand = try choose.choose(a, &bound_cand, &programs, .{ .workers = 2 });
+    for (plan_cand.attempts[0].steps) |step| {
+        if (step.op == .group) try t.expect(step.op.group.loop != .candidates);
+    }
+}

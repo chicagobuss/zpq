@@ -1792,6 +1792,14 @@ fn addWasm(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
             .link_libc = true,
         }) });
         const link = b.createModule(.{ .target = target, .optimize = optimize, .single_threaded = true, .link_libc = true, .link_libcpp = true });
+        // Place the lock object before codec archives so its thread-safe `__cxa_guard_*` hooks satisfy
+        // `libsnappy.a` before `wasm-ld` can extract single-threaded `cxa_guard.o` from `libc++abi.a`.
+        link.addObject(b.addObject(.{ .name = "zpq-wasm-lock", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_lock.zig"),
+            .target = target,
+            .optimize = optimize,
+            .single_threaded = false,
+        }) }));
         // Keep codec archives on the final link. build-obj with archives produces
         // an archive rather than the standalone engine object required here.
         link.link_objects.appendSlice(b.allocator, core.zpq.link_objects.items) catch @panic("OOM");
@@ -1800,12 +1808,6 @@ fn addWasm(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
         deps.snappy.link_objects.clearRetainingCapacity();
         link.addObject(engine);
         link.addObject(heap);
-        link.addObject(b.addObject(.{ .name = "zpq-wasm-lock", .root_module = b.createModule(.{
-            .root_source_file = b.path("src/wasm_lock.zig"),
-            .target = target,
-            .optimize = optimize,
-            .single_threaded = false,
-        }) }));
         break :blk b.addExecutable(.{ .name = "zpq-wasm", .root_module = link });
     } else b.addExecutable(.{ .name = "zpq-wasm", .root_module = root });
     exe.entry = .disabled;

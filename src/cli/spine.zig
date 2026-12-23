@@ -2286,7 +2286,7 @@ test "spine cli: approx_count_distinct matches today's engine across types, INT3
         ) !void {
             const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const sink = ps.sink();
             for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
             try sink.commit(sink.ctx);
@@ -2652,7 +2652,7 @@ test "spine cli: median and quantile_cont match today's engine across types, mul
         ) !void {
             const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const sink = ps.sink();
             for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
             try sink.commit(sink.ctx);
@@ -2897,7 +2897,7 @@ test "spine cli: string_agg matches today across row groups, files, joins, empty
         ) !void {
             const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const sink = ps.sink();
             for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
             try sink.commit(sink.ctx);
@@ -3194,7 +3194,7 @@ test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide
         ) !void {
             const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const sink = ps.sink();
             for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
             try sink.commit(sink.ctx);
@@ -3434,7 +3434,7 @@ test "spine cli: exact variance and stddev cover all types, Astra edge cases, wo
         ) !void {
             const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const sink = ps.sink();
             for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
             try sink.commit(sink.ctx);

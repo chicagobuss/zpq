@@ -441,7 +441,7 @@ pub const ParquetSink = struct {
         const a = self.alloc();
         const fa = self.footerAllocator();
         if (self.source_schema == null) {
-            self.source_schema = try buildSchemaElements(fa, self.out_schema);
+            self.source_schema = try buildSchemaElements(fa, self.out_schema, self.copy_segments);
         }
         const out_elems = self.source_schema.?;
 
@@ -677,7 +677,7 @@ pub const ParquetSink = struct {
         try self.ensureHeader();
 
         const fa = self.footerAllocator();
-        const out_elems = if (self.source_schema) |ss| ss else try buildSchemaElements(fa, self.out_schema);
+        const out_elems = if (self.source_schema) |ss| ss else try buildSchemaElements(fa, self.out_schema, self.copy_segments);
 
         var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
         defer footer_buf_arena.deinit();
@@ -858,7 +858,7 @@ fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
     };
 }
 
-fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElement {
+fn buildSchemaElements(aa: Allocator, out_schema: C.Schema, preserve_f16: bool) ![]schema.SchemaElement {
     const elems = try aa.alloc(schema.SchemaElement, out_schema.len + 1);
     elems[0] = .{
         .type = null,
@@ -899,10 +899,14 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
                 }
             },
             .float => |fl| switch (fl) {
-                .f16 => {
+                // Re-encoded FLOAT16 writes as DOUBLE (matching `engine/write.zig:coerceFloat16LeavesToDouble`).
+                // Copy plans keep FLOAT16 so decoded tiles and raw FLOAT16 frames share one schema in any order.
+                .f16 => if (preserve_f16) {
                     e.type = .FIXED_LEN_BYTE_ARRAY;
                     e.type_length = 2;
                     e.logical_type = .{ .FLOAT16 = .{} };
+                } else {
+                    e.type = .DOUBLE;
                 },
                 .f32 => e.type = .FLOAT,
                 .f64 => e.type = .DOUBLE,
@@ -1053,7 +1057,7 @@ fn makeTestParquet3Rgs(a: Allocator, out_schema: C.Schema) ![]u8 {
     errdefer out.deinit(a);
     try out.appendSlice(a, &magic);
 
-    const elems = try buildSchemaElements(aa, out_schema);
+    const elems = try buildSchemaElements(aa, out_schema, false);
     var rgs: std.ArrayList(schema.RowGroup) = .empty;
     var total_rows: i64 = 0;
 

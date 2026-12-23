@@ -18,9 +18,21 @@ const frame = @import("../core/parquet/frame.zig");
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
+    return writeParquetFileMode(a, dir, name, fields, tile, false);
+}
+
+fn writeParquetFileMode(
+    a: std.mem.Allocator,
+    dir: std.Io.Dir,
+    name: []const u8,
+    fields: C.Schema,
+    tile: C.Tile,
+    copy_segments: bool,
+) !void {
     const ps = try parquet_out.ParquetSink.init(a, fields);
     defer ps.deinit();
     const s = ps.sink();
+    if (copy_segments) try s.begin.?(s.ctx, .{ .allocator = a, .bytes = std.math.maxInt(usize) }, true);
     try s.write(s.ctx, .{ .tile = tile });
     try s.commit(s.ctx);
     var file = try dir.createFile(futex_io, name, .{ .truncate = true });
@@ -889,77 +901,154 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         }
     }
 
-    // 3. FLOAT16: SELECT, WHERE with pruning cut, GROUP BY, SUM, ORDER BY, Parquet round-trip, and FLOAT16+DOUBLE drift.
+    // 3. FLOAT16: real fixture (`float16_rows.parquet`) — SELECT, WHERE, GROUP BY, raw-copy FLOAT16,
+    //    decoded-tile DOUBLE (matching today's engine), and FLOAT16+DOUBLE drift.
     {
-        const s_f16 = [_]C.Field{
-            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
-            .{ .name = "h", .meaning = C.Meaning.float16, .nullable = true },
-        };
-        const ks = [_]i64{ 1, 2, 3, 4 };
-        const hs = [_]f64{ 2.5, -1.5, 0.0, 2.5 };
-        const h_valid = [_]u64{0b1011};
-        try writeParquetFile(a, tmp.dir, "f16.parquet", &s_f16, .{
-            .len = 4,
-            .columns = &.{
-                .{ .data = .{ .int = &ks } },
-                .{ .valid = &h_valid, .data = .{ .double = &hs } },
-            },
-        });
-        const path = try tmp.dir.realPathFileAlloc(futex_io, "f16.parquet", a);
-        defer a.free(path);
-
-        const sql_f = try std.fmt.allocPrint(a, "SELECT k, h FROM '{s}' WHERE h > 0 ORDER BY k", .{path});
-        defer a.free(sql_f);
-        const got_f = try runJsonl(a, sql_f, 2);
+        const fix = "ci/fixtures/parquet/float16_rows.parquet";
+        const got_f = try runJsonl(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 8 ORDER BY id", 2);
         defer a.free(got_f);
-        try t.expectEqualStrings("{\"k\":1,\"h\":2.5}\n{\"k\":4,\"h\":2.5}\n", got_f);
+        try t.expectEqualStrings("{\"id\":8,\"h\":8.5}\n{\"id\":9,\"h\":9.5}\n", got_f);
 
-        const sql_g = try std.fmt.allocPrint(a, "SELECT h, count(*) AS c, sum(h) AS s FROM '{s}' GROUP BY h ORDER BY h NULLS LAST", .{path});
-        defer a.free(sql_g);
-        const got_g = try runJsonl(a, sql_g, 2);
+        const got_g = try runJsonl(a, "SELECT h, count(*) AS c, sum(h) AS s FROM '" ++ fix ++ "' WHERE id < 2 GROUP BY h ORDER BY h", 2);
         defer a.free(got_g);
-        try t.expectEqualStrings(
-            "{\"h\":-1.5,\"c\":1,\"s\":-1.5}\n{\"h\":2.5,\"c\":2,\"s\":5}\n{\"h\":null,\"c\":1,\"s\":null}\n",
-            got_g,
-        );
+        try t.expectEqualStrings("{\"h\":0.5,\"c\":1,\"s\":0.5}\n{\"h\":1.5,\"c\":1,\"s\":1.5}\n", got_g);
 
-        const pq = try runParquet(a, sql_f, false, 2);
+        // Re-encoded FLOAT16 tiles write as DOUBLE (matching today's engine); raw-copied frames keep FLOAT16.
+        const pq = try runParquet(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 3 ORDER BY id", false, 2);
         defer a.free(pq.bytes);
         var meta = try metadata.open(a, pq.bytes);
         defer meta.deinit(a);
-        try t.expect(schema.isFloat16(meta.schema.items[2]));
+        try t.expectEqual(schema.Type.DOUBLE, meta.schema.items[2].type.?);
+        try t.expect(meta.schema.items[2].logical_type == null);
+
+        const pq_raw = try runParquet(a, "SELECT id, h FROM '" ++ fix ++ "'", true, 2);
+        defer a.free(pq_raw.bytes);
+        try t.expectEqual(@as(usize, 2), pq_raw.raw_rgs);
+        var meta_raw = try metadata.open(a, pq_raw.bytes);
+        defer meta_raw.deinit(a);
+        try t.expect(schema.isFloat16(meta_raw.schema.items[2]));
+
+        // LIMIT and filtered SELECT * over FLOAT16 widen to DOUBLE (matching today's engine), even with copies=true.
+        for ([_][]const u8{
+            "SELECT * FROM '" ++ fix ++ "' LIMIT 3",
+            "SELECT * FROM '" ++ fix ++ "' WHERE id > 2",
+            "SELECT * FROM '" ++ fix ++ "' WHERE id < 7",
+        }) |sql_widen| {
+            const pq_w = try runParquet(a, sql_widen, true, 2);
+            defer a.free(pq_w.bytes);
+            try t.expectEqual(@as(usize, 0), pq_w.raw_rgs);
+            var mw = try metadata.open(a, pq_w.bytes);
+            defer mw.deinit(a);
+            try t.expectEqual(schema.Type.DOUBLE, mw.schema.items[2].type.?);
+            try t.expect(mw.schema.items[2].logical_type == null);
+        }
+
+        // Two FLOAT16 files where one has to be decoded and the second can be copied, in both orders:
+        // (a) filtered copy (`WHERE id > 2`): widens to DOUBLE in both orders (matching today's engine).
+        // (b) unfiltered copy with a drifted non-FLOAT16 column (`INT32` vs `INT64`): mixes decoded tile and
+        //     raw FLOAT16 frame without SchemaMismatch in both orders.
+        const s_f16_i64 = [_]C.Field{
+            .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "h", .meaning = C.Meaning.float16, .nullable = false },
+        };
+        const s_f16_i32 = [_]C.Field{
+            .{ .name = "id", .meaning = C.Meaning.int32, .nullable = false },
+            .{ .name = "h", .meaning = C.Meaning.float16, .nullable = false },
+        };
+        const lo_ids = [_]i64{ 0, 1, 2, 3, 4 };
+        const lo_hs = [_]f64{ 0.5, 1.5, 2.5, 3.5, 4.5 };
+        const hi_ids = [_]i64{ 5, 6, 7, 8, 9 };
+        const hi_hs = [_]f64{ 5.5, 6.5, 7.5, 8.5, 9.5 };
+        for ([_]bool{ false, true }) |swap_order| {
+            const dir_f = if (swap_order) "f16_filt_ba" else "f16_filt_ab";
+            try tmp.dir.createDir(futex_io, dir_f, .default_dir);
+            var df = try tmp.dir.openDir(futex_io, dir_f, .{});
+            defer df.close(futex_io);
+            try writeParquetFileMode(a, df, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i64, .{
+                .len = 5,
+                .columns = &.{ .{ .data = .{ .int = &lo_ids } }, .{ .data = .{ .double = &lo_hs } } },
+            }, true);
+            try writeParquetFileMode(a, df, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
+                .len = 5,
+                .columns = &.{ .{ .data = .{ .int = &hi_ids } }, .{ .data = .{ .double = &hi_hs } } },
+            }, true);
+            const df_path = try tmp.dir.realPathFileAlloc(futex_io, dir_f, a);
+            defer a.free(df_path);
+            const sql_mf = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet' WHERE id > 2", .{df_path});
+            defer a.free(sql_mf);
+            const pq_mf = try runParquet(a, sql_mf, true, 2);
+            defer a.free(pq_mf.bytes);
+            try t.expectEqual(@as(usize, 0), pq_mf.raw_rgs);
+            var mmf = try metadata.open(a, pq_mf.bytes);
+            defer mmf.deinit(a);
+            try t.expectEqual(schema.Type.DOUBLE, mmf.schema.items[2].type.?);
+            try t.expectEqual(@as(i64, 7), mmf.num_rows);
+
+            const dir_m = if (swap_order) "f16_mix_ba" else "f16_mix_ab";
+            try tmp.dir.createDir(futex_io, dir_m, .default_dir);
+            var dm = try tmp.dir.openDir(futex_io, dir_m, .{});
+            defer dm.close(futex_io);
+            try writeParquetFileMode(a, dm, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i32, .{
+                .len = 2,
+                .columns = &.{ .{ .data = .{ .int = lo_ids[0..2] } }, .{ .data = .{ .double = lo_hs[0..2] } } },
+            }, true);
+            try writeParquetFileMode(a, dm, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
+                .len = 2,
+                .columns = &.{ .{ .data = .{ .int = hi_ids[0..2] } }, .{ .data = .{ .double = hi_hs[0..2] } } },
+            }, true);
+            const dm_path = try tmp.dir.realPathFileAlloc(futex_io, dir_m, a);
+            defer a.free(dm_path);
+            const sql_mm = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{dm_path});
+            defer a.free(sql_mm);
+            const pq_mm = try runParquet(a, sql_mm, true, 2);
+            defer a.free(pq_mm.bytes);
+            try t.expectEqual(@as(usize, 1), pq_mm.raw_rgs);
+            try t.expectEqual(@as(usize, 1), pq_mm.tile_rgs);
+            var mmm = try metadata.open(a, pq_mm.bytes);
+            defer mmm.deinit(a);
+            try t.expect(schema.isFloat16(mmm.schema.items[2]));
+            try t.expectEqual(@as(i64, 4), mmm.num_rows);
+            // Round-trip check: the mixed-output Parquet file reads back with exact values.
+            const out_name = if (swap_order) "mix_ba_out.parquet" else "mix_ab_out.parquet";
+            var out_f = try tmp.dir.createFile(futex_io, out_name, .{ .truncate = true });
+            defer out_f.close(futex_io);
+            try out_f.writeStreamingAll(futex_io, pq_mm.bytes);
+            const out_p = try tmp.dir.realPathFileAlloc(futex_io, out_name, a);
+            defer a.free(out_p);
+            const sql_rt = try std.fmt.allocPrint(a, "SELECT id, h FROM '{s}' ORDER BY id", .{out_p});
+            defer a.free(sql_rt);
+            const got_rt = try runJsonl(a, sql_rt, 2);
+            defer a.free(got_rt);
+            try t.expectEqualStrings("{\"id\":0,\"h\":0.5}\n{\"id\":1,\"h\":1.5}\n{\"id\":5,\"h\":5.5}\n{\"id\":6,\"h\":6.5}\n", got_rt);
+        }
 
         // Drifted glob: FLOAT16 + DOUBLE settles to DOUBLE.
         try tmp.dir.createDir(futex_io, "f16_f64", .default_dir);
         var d = try tmp.dir.openDir(futex_io, "f16_f64", .{});
         defer d.close(futex_io);
-        try writeParquetFile(a, d, "0.parquet", &s_f16, .{
-            .len = 2,
-            .columns = &.{
-                .{ .data = .{ .int = ks[0..2] } },
-                .{ .valid = &h_valid, .data = .{ .double = hs[0..2] } },
-            },
-        });
+        const f16_bytes = try std.Io.Dir.cwd().readFileAlloc(futex_io, fix, a, .unlimited);
+        defer a.free(f16_bytes);
+        try d.writeFile(futex_io, .{ .sub_path = "0.parquet", .data = f16_bytes });
         const s_f64 = [_]C.Field{
-            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
             .{ .name = "h", .meaning = C.Meaning.float64, .nullable = false },
         };
-        const ks3 = [_]i64{5};
-        const hs3 = [_]f64{0.125};
+        const ids2 = [_]i64{99};
+        const hs2 = [_]f64{0.125};
         try writeParquetFile(a, d, "1.parquet", &s_f64, .{
             .len = 1,
             .columns = &.{
-                .{ .data = .{ .int = &ks3 } },
-                .{ .data = .{ .double = &hs3 } },
+                .{ .data = .{ .int = &ids2 } },
+                .{ .data = .{ .double = &hs2 } },
             },
         });
         const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "f16_f64", a);
         defer a.free(dir_path);
-        const sql_d = try std.fmt.allocPrint(a, "SELECT k, h FROM '{s}/*.parquet' ORDER BY k", .{dir_path});
+        const sql_d = try std.fmt.allocPrint(a, "SELECT id, h FROM '{s}/*.parquet' WHERE id IN (0, 99) ORDER BY id", .{dir_path});
         defer a.free(sql_d);
         const got_d = try runJsonl(a, sql_d, 2);
         defer a.free(got_d);
-        try t.expectEqualStrings("{\"k\":1,\"h\":2.5}\n{\"k\":2,\"h\":-1.5}\n{\"k\":5,\"h\":0.125}\n", got_d);
+        try t.expectEqualStrings("{\"id\":0,\"h\":0.5}\n{\"id\":99,\"h\":0.125}\n", got_d);
     }
 }
 

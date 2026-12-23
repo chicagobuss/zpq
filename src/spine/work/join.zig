@@ -229,17 +229,23 @@ const HeldCols = struct {
     }
 
     fn deinit(self: *HeldCols) void {
+        self.release();
+        if (self.cols.len > 0) self.allocator.free(self.cols);
+        self.* = undefined;
+    }
+
+    /// Give back all rows.
+    fn release(self: *HeldCols) void {
         for (self.cols) |*c| {
             c.nulls.deinit(self.allocator);
-            c.boolean.deinit(self.allocator);
-            c.int.deinit(self.allocator);
-            c.wide.deinit(self.allocator);
-            c.double.deinit(self.allocator);
-            c.bytes.deinit(self.allocator);
+            c.boolean.clearAndFree(self.allocator);
+            c.int.clearAndFree(self.allocator);
+            c.wide.clearAndFree(self.allocator);
+            c.double.clearAndFree(self.allocator);
+            c.bytes.clearAndFree(self.allocator);
         }
-        if (self.cols.len > 0) self.allocator.free(self.cols);
-        self.text_bytes.deinit(self.allocator);
-        self.* = undefined;
+        self.text_bytes.clearAndFree(self.allocator);
+        self.len = 0;
     }
 
     fn value(self: *const HeldCols, col_idx: usize, row: usize) ?R.Value {
@@ -463,6 +469,13 @@ const BuildStore = struct {
             return .{};
         }
 
+        /// All workers' rows are in one tile by now. Keeping them here too would take the same memory again for as long
+        /// as the other side is read.
+        fn release(w: *Worker) void {
+            w.payload.release();
+            if (w.keys) |*keys| keys.release();
+        }
+
         pub fn drain(w: *Worker) !C.Drained {
             const s = w.store;
             w.drains += 1;
@@ -478,6 +491,7 @@ const BuildStore = struct {
                 return .again;
             }
             if (w.drains == 3) {
+                w.release();
                 if (w.n == 0) try s.makeIndex();
                 return .again;
             }
@@ -490,6 +504,7 @@ const BuildStore = struct {
         if (s.prepared) return;
         try s.allocBuild();
         for (0..s.workers.len) |n| s.copyBuild(n);
+        for (s.workers) |*w| w.release();
         try s.makeIndex();
     }
 

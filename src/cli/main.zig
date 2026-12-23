@@ -1024,7 +1024,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     const inputs = if (sql) |b| b.inputs else inputs_list.items;
     if (options.collect_inputs) |list| if (mem_input_tbl == null) for (inputs) |p| try list.append(arena, p);
     if (options.refuse_output) |out| if (mem_input_tbl == null) for (inputs) |in| {
-        if (std.mem.startsWith(u8, in, "s3://")) continue;
+        if (zpq.core.remote_url.isRemoteUrl(in)) continue;
         if (local_fs.sameFile(in, out) catch false) {
             diagnosticPrint("zpq query: input and output must be different files\n", .{});
             return error.BadArgs;
@@ -1105,8 +1105,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
         return error.BadArgs;
     }
-    if (!explain and fmt != .parquet and output != null and std.mem.startsWith(u8, output.?, "s3://")) {
-        diagnosticPrint("zpq query: text output does not support S3 destinations\n", .{});
+    if (!explain and fmt != .parquet and output != null and zpq.core.remote_url.isRemoteUrl(output.?)) {
+        diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
         return error.BadArgs;
     }
     if (!explain and (fmt == .parquet or fmt == .arrow) and to_stdout and try std.Io.File.stdout().isTty(io)) {
@@ -1330,8 +1330,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
             mem_input_tbl = null;
         }
-        if (!to_stdout and std.mem.startsWith(u8, engine_output.?, "s3://")) {
-            diagnosticPrint("zpq query: this output format does not support S3 destinations\n", .{});
+        if (!to_stdout and zpq.core.remote_url.isRemoteUrl(engine_output.?)) {
+            diagnosticPrint("zpq query: this output format does not support remote destinations\n", .{});
             return error.BadArgs;
         }
         const fd: local_fs.fd_t = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl;
@@ -1971,7 +1971,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     defer if (file_bytes) |fb| gpa.free(fb);
 
     var meta: schema.FileMetaData = undefined;
-    if (std.mem.startsWith(u8, path, "s3://")) {
+    if (zpq.core.remote_url.isRemoteUrl(path)) {
         meta = engine.fetchS3Schema(.{
             .gpa = gpa,
             .env = init.minimal.environ,

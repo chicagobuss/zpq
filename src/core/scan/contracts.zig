@@ -30,7 +30,7 @@ pub const Input = struct {
 
     /// A local file read in behind gates (`io/local_reader.zig`), its mapping beside it; not an S3 input's window.
     pub fn readerBacked(self: Input) bool {
-        return self.gate != null and self.plan_bytes != null and !std.mem.startsWith(u8, self.name, "s3://");
+        return self.gate != null and self.plan_bytes != null and !@import("../remote_url.zig").isRemoteUrl(self.name);
     }
 
     /// Readable again from the start, as a scan run again after a refusal must read it (`runMultiAggregate`).

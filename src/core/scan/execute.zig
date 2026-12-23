@@ -1207,7 +1207,7 @@ fn probeAggregateInputs(
             const bytes = if (waits) input.bytes else input.plan_bytes orelse input.bytes;
             file.* = .{
                 .bytes = bytes,
-                .local = !std.mem.startsWith(u8, input.name, "s3://") and (input.gate == null or probed) and
+                .local = !@import("../remote_url.zig").isRemoteUrl(input.name) and (input.gate == null or probed) and
                     (input.logical_size == 0 or input.logical_size == bytes.len),
                 .probed = probed,
                 .wait = if (probed and waits) input.dict_wait else null,

@@ -1124,16 +1124,16 @@ fn uploadTrace(
     max_bytes: usize,
 ) !zpq.profile.TraceStats {
     const url = s3.Url.parse(url_str) catch return error.BadProfileUrl;
-    var creds = s3.Credentials.fromEnv(env) catch return error.NoCredentials;
-    creds.path_style = true;
     var trace: std.Io.Writer.Allocating = .init(allocator);
     defer trace.deinit();
     const st = try p.writeTraceCapped(allocator, &trace.writer, max_bytes);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
+    var creds = s3.Credentials.fromEnvForUrl(arena_state.allocator(), env, url) catch return error.NoCredentials;
+    if (!creds.isAzure()) creds.path_style = true;
     const inner = try pool.ensureForBucket(allocator, creds, url.bucket);
     const resp = try s3.putViaPool(io, inner, arena_state.allocator(), creds, url, trace.written());
-    if (resp.status != 200) return error.TraceUploadFailed;
+    if (resp.status != 200 and !(creds.isAzure() and resp.status == 201)) return error.TraceUploadFailed;
     return st;
 }
 

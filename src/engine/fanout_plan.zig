@@ -382,7 +382,7 @@ fn spansOf(a: std.mem.Allocator, meta: *const schema.FileMetaData, key: []const 
 
 const KeyFile = struct { spans: []const KeySpan, snapshot: types.SourceSnapshot };
 fn keyFile(ctx: types.Context, a: std.mem.Allocator, args: types.QueryArgs, path: []const u8, key: []const u8) !KeyFile {
-    if (!std.mem.startsWith(u8, path, "s3://")) return error.AlignedJoinNeedsS3;
+    if (!@import("../core/remote_url.zig").isRemoteUrl(path)) return error.AlignedJoinNeedsS3;
     var footer_args = args;
     footer_args.inputs = &.{path};
     footer_args.filter = null;

@@ -38,6 +38,8 @@ const work_cursor = @import("work_cursor.zig");
 const AtomicWorkCursor = work_cursor.AtomicWorkCursor;
 const http = @import("http.zig");
 const sigv4 = @import("sigv4.zig");
+const azure_auth = @import("azure_auth.zig");
+const remote_url = @import("../core/remote_url.zig");
 const pool_mod = @import("pool.zig");
 const retry = @import("retry.zig");
 const clock = @import("../clock.zig");
@@ -47,6 +49,10 @@ const diag_mod = @import("../core/diag.zig");
 pub const Pool = pool_mod.Pool;
 pub const PoolCriteria = pool_mod.Criteria;
 pub const AnyPool = pool_mod.AnyPool;
+pub const Provider = remote_url.Provider;
+pub const isRemoteUrl = remote_url.isRemoteUrl;
+pub const isAzureUrl = remote_url.isAzureUrl;
+pub const isS3Url = remote_url.isS3Url;
 
 /// Maximum concurrent in-flight requests against S3 (multipart parts
 /// or split sub-range fetches). Larger pools increase memory and TLS
@@ -192,6 +198,33 @@ pub const Credentials = struct {
     path_style: bool = false,
     /// Set only on credentials returned by CreateSession.
     express_session: bool = false,
+    /// When set, requests speak the native Azure Blob Storage REST API instead of S3/SigV4.
+    azure: ?azure_auth.Config = null,
+
+    pub fn isAzure(self: Credentials) bool {
+        return self.azure != null;
+    }
+
+    pub fn provider(self: Credentials) Provider {
+        return if (self.azure != null) .azure else .s3;
+    }
+
+    pub fn fromEnvForUrl(arena: std.mem.Allocator, env: std.process.Environ, url: Url) Error!Credentials {
+        if (url.provider == .s3) return fromEnv(env);
+        const az = azure_auth.Config.fromEnvForUrl(arena, env, url.account, url.host, url.sas) catch |err| switch (err) {
+            error.BadAzureUrl => return error.BadS3Url,
+            error.NoCredentials => return error.NoCredentials,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return .{
+            .access_key = "",
+            .secret_key = "",
+            .region = "azure",
+            .endpoint = az.host,
+            .timeouts = az.timeouts,
+            .azure = az,
+        };
+    }
 
     pub fn signer(self: Credentials) sigv4.SigV4 {
         return .{
@@ -304,6 +337,7 @@ fn defaultPort(use_tls: bool) u16 {
 /// bucket without dots: AWS's certificate covers `*.s3.<region>.amazonaws.com`, one label, so `my.bucket.s3...` fails
 /// hostname verification and dotted buckets go path-style, as the AWS SDKs send them.
 pub fn virtualHosted(creds: Credentials, bucket: []const u8) bool {
+    if (creds.azure != null) return false;
     if (creds.endpoint == null and directoryBucketZone(bucket) != null) return true;
     if (creds.path_style) return false;
     return creds.endpoint == null and std.mem.indexOfScalar(u8, bucket, '.') == null;
@@ -314,6 +348,7 @@ pub fn virtualHosted(creds: Credentials, bucket: []const u8) bool {
 /// `s3.<region>.amazonaws.com` for a dotted bucket (path-style).
 /// Custom endpoint: the endpoint host (path-style; bucket is in the path).
 pub fn hostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8) ![]u8 {
+    if (creds.azure) |az| return arena.dupe(u8, az.host);
     if (creds.endpointAuthority()) |h| {
         return arena.dupe(u8, h);
     }
@@ -321,6 +356,7 @@ pub fn hostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8)
 }
 
 pub fn connectHostFor(arena: std.mem.Allocator, creds: Credentials, bucket: []const u8) ![]u8 {
+    if (creds.azure) |az| return arena.dupe(u8, az.connect_host);
     if (creds.endpointHost()) |h| {
         return arena.dupe(u8, h);
     }
@@ -362,10 +398,12 @@ test "directory bucket zonal host and virtual path" {
 }
 
 pub fn portFor(creds: Credentials) u16 {
+    if (creds.azure) |az| return az.port;
     return creds.endpointPort();
 }
 
 pub fn useTls(creds: Credentials) bool {
+    if (creds.azure) |az| return az.use_tls;
     return creds.endpointUseTls();
 }
 
@@ -412,17 +450,39 @@ pub fn pathFor(
     key: []const u8,
 ) ![]u8 {
     const encoded_key = try buildEncodedPath(arena, key);
+    if (creds.azure) |az| {
+        if (az.path_prefix.len > 0) return std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ az.path_prefix, bucket, encoded_key });
+        return std.fmt.allocPrint(arena, "/{s}{s}", .{ bucket, encoded_key });
+    }
     if (virtualHosted(creds, bucket)) return encoded_key;
     // Path-style: prefix with /<bucket>. encoded_key already starts with `/`.
     return std.fmt.allocPrint(arena, "/{s}{s}", .{ bucket, encoded_key });
 }
 
 pub const Url = struct {
+    provider: Provider = .s3,
     bucket: []const u8,
     key: []const u8,
+    /// Azure storage account name (empty for S3 or `az://<container>/<blob>` without host).
+    account: []const u8 = "",
+    /// Azure host when carried in the URL (e.g. `acct.blob.core.windows.net`).
+    host: []const u8 = "",
+    /// Inline SAS query string (without leading `?`), if present on an Azure HTTPS URL.
+    sas: []const u8 = "",
 
-    /// Parse an `s3://bucket/key` URL.
+    /// Parse an `s3://bucket/key` or Azure Blob URL (`az://`, `azure://`, `abfs://`, `abfss://`, `https://*.blob.core.*`).
     pub fn parse(s: []const u8) Error!Url {
+        if (remote_url.isAzureUrl(s)) {
+            const az = azure_auth.parseUrl(s) catch return error.BadS3Url;
+            return .{
+                .provider = .azure,
+                .bucket = az.container,
+                .key = az.blob,
+                .account = az.account,
+                .host = az.host,
+                .sas = az.sas,
+            };
+        }
         const prefix = "s3://";
         if (!std.mem.startsWith(u8, s, prefix)) return error.BadS3Url;
         const rest = s[prefix.len..];
@@ -439,6 +499,22 @@ pub const Url = struct {
         }
         for (key) |ch| if (ch < 0x20 or ch == 0x7f) return error.BadS3Url;
         return .{ .bucket = bucket, .key = key };
+    }
+
+    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts with the same container never collide.
+    pub fn cacheBucket(self: Url, buf: []u8) []const u8 {
+        if (self.provider == .s3) return self.bucket;
+        const scope = if (self.host.len > 0) self.host else self.account;
+        if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}", .{self.bucket}) catch self.bucket;
+        return std.fmt.bufPrint(buf, "az:{s}/{s}", .{ scope, self.bucket }) catch self.bucket;
+    }
+
+    /// Whether two URLs share one provider, storage account/host, and bucket/container.
+    pub fn sameTarget(self: Url, other: Url) bool {
+        return self.provider == other.provider and
+            std.mem.eql(u8, self.bucket, other.bucket) and
+            std.mem.eql(u8, self.account, other.account) and
+            std.mem.eql(u8, self.host, other.host);
     }
 };
 
@@ -491,7 +567,7 @@ pub fn sessionCredentialsWithIo(io: Io, arena: std.mem.Allocator, base: Credenti
 }
 
 fn sessionCredentialsWait(io: ?Io, arena: std.mem.Allocator, base: Credentials, bucket: []const u8, mode: SessionMode) (Error || Io.Cancelable)!Credentials {
-    if (directoryBucketZone(bucket) == null or base.express_session) return base;
+    if (base.azure != null or directoryBucketZone(bucket) == null or base.express_session) return base;
     if (base.access_key.len == 0) return error.NoCredentials;
     session_mutex.lockUncancelable(session_io);
     defer session_mutex.unlock(session_io);
@@ -742,6 +818,7 @@ pub const Client = struct {
         }
         const response = try buildAndSend(
             req_arena,
+            null,
             &self.conn.?,
             creds,
             self.host,
@@ -765,13 +842,14 @@ pub const Client = struct {
         max_keys: u32,
         continuation_token: ?[]const u8,
     ) Error!ListPage {
-        if (directoryBucketZone(self.bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/")) {
+        if (self.creds.azure == null and directoryBucketZone(self.bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/")) {
             diag_mod.setS3Failure(self.diag, transportFailure(.ListObjectsV2, self.bucket, prefix, error.DirectoryBucketInvalidPrefix));
             return error.DirectoryBucketInvalidPrefix;
         }
         if (self.conn == null) {
             self.conn = try connect(self.client_arena, self.creds, self.addrs, self.host);
         }
+        if (self.creds.azure != null) return try sendAzureList(req_arena, self, prefix, max_keys, continuation_token);
         return try sendListV2(req_arena, self, prefix, max_keys, continuation_token);
     }
 };
@@ -993,7 +1071,7 @@ pub fn getViaPoolWithOpts(
         opts: GetOpts,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_only);
-            return buildAndSend(a, conn, request_creds, self.host, self.url.bucket, self.url.key, self.opts);
+            return buildAndSend(a, self.io, conn, request_creds, self.host, self.url.bucket, self.url.key, self.opts);
         }
     };
     // A suffix range has no start until the object's size is known: its span shows [0, n).
@@ -1003,7 +1081,7 @@ pub fn getViaPoolWithOpts(
     const tag: [2]u64 = if (r) |rr| (if (is_suffix) .{ 0, rr.end } else .{ rr.start, rr.end + 1 }) else .{ 0, 0 };
     return requestViaPool(io, p, arena, criteria, .{
         .idempotent = true,
-        .method = .GET,
+        .method = opts.method,
         .prof = opts.prof,
         .tag = tag,
         .bytes = bytes,
@@ -1122,8 +1200,9 @@ pub fn requestViaPool(
                     (opts.detect_if_match_rejection and ifMatchRejected(out.status)))
                     return out;
                 retry_status = out.status;
-                const code = out.header("x-amz-error-code") orelse extractTag(out.body, "<Code>", "</Code>") orelse "";
-                slow_down = std.mem.eql(u8, std.mem.trim(u8, code, " \t\r\n"), "SlowDown");
+                const code = out.header("x-amz-error-code") orelse out.header("x-ms-error-code") orelse extractTag(out.body, "<Code>", "</Code>") orelse "";
+                const trimmed = std.mem.trim(u8, code, " \t\r\n");
+                slow_down = std.mem.eql(u8, trimmed, "SlowDown") or std.mem.eql(u8, trimmed, "ServerBusy");
                 throttled = out;
                 break :blk .transient;
             } else |err| {
@@ -1164,7 +1243,7 @@ pub fn putViaPool(
         body: []const u8,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_write);
-            return sendPut(a, conn, request_creds, self.host, self.url.bucket, self.url.key, self.body);
+            return sendPutWithIo(a, self.io, conn, request_creds, self.host, self.url.bucket, self.url.key, self.body);
         }
     };
     return requestViaPool(io, p, arena, criteria, .{ .idempotent = true }, Put{ .io = io, .creds = creds, .host = host, .url = url, .body = body }, Put.send);
@@ -1179,7 +1258,32 @@ fn sendPut(
     key: []const u8,
     body: []const u8,
 ) Error!http.Response {
+    return sendPutWithIo(arena, null, conn, creds, host, bucket, key, body);
+}
+
+fn sendPutWithIo(
+    arena: std.mem.Allocator,
+    io: ?Io,
+    conn: *tls.Connection,
+    creds: Credentials,
+    host: []const u8,
+    bucket: []const u8,
+    key: []const u8,
+    body: []const u8,
+) Error!http.Response {
     const path = try pathFor(arena, creds, bucket, key);
+    if (creds.azure) |az| {
+        const extra = [_]http.Header{.{ .name = "x-ms-blob-type", .value = "BlockBlob" }};
+        const auth = azure_auth.authorizeRequest(arena, io, az, "PUT", path, null, &extra, body.len, .{}) catch |err|
+            return mapAzureAuthError(err);
+        return withAzureSecret(try http.sendRequest(arena, conn, .{
+            .method = .PUT,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .body = body,
+        }), auth.secret);
+    }
 
     const signer = creds.signer();
 
@@ -1507,7 +1611,7 @@ fn fetchOneTask(io: Io, ctx: *FetchCtx) Io.Cancelable!void {
             error.Canceled => return error.Canceled,
             else => {
                 ctx.err = err;
-                ctx.failure = transportFailure(.GetObject, ctx.bucket, ctx.key, err);
+                ctx.failure = transportFailureFor(.GetObject, ctx.creds.provider(), ctx.bucket, ctx.key, err);
                 return;
             },
         };
@@ -1543,6 +1647,21 @@ fn doFetch(ctx: *FetchCtx, arena: std.mem.Allocator, conn: *tls.Connection) !htt
     var range_buf: [64]u8 = undefined;
     const inclusive: Range = .{ .start = ctx.range.start, .end = ctx.range.end - 1 };
     const range_header = try inclusive.writeHeader(&range_buf);
+    const on_headers: ?http.OnHeaders = if (ctx.wave != null) .{ .ctx = ctx, .f = noteDataHeader } else null;
+
+    if (creds.azure) |az| {
+        var extra: std.ArrayList(http.Header) = .empty;
+        try extra.append(arena, .{ .name = "Range", .value = range_header });
+        if (ctx.if_match) |etag| try extra.append(arena, .{ .name = "If-Match", .value = etag });
+        const auth = azure_auth.authorizeRequest(arena, ctx.io, az, "GET", path, null, extra.items, 0, .{}) catch |err|
+            return mapAzureAuthError(err);
+        return withAzureSecret(try http.sendRequestInto(arena, conn, .{
+            .method = .GET,
+            .host = ctx.host,
+            .path = auth.target,
+            .headers = auth.headers,
+        }, ctx.target, on_headers), auth.secret);
+    }
 
     const signer = creds.signer();
 
@@ -1560,7 +1679,7 @@ fn doFetch(ctx: *FetchCtx, arena: std.mem.Allocator, conn: *tls.Connection) !htt
         .host = ctx.host,
         .path = path,
         .headers = headers.items,
-    }, ctx.target, if (ctx.wave != null) .{ .ctx = ctx, .f = noteDataHeader } else null), creds);
+    }, ctx.target, on_headers), creds);
 }
 
 fn noteDataHeader(ctx: *anyopaque) void {
@@ -1596,6 +1715,24 @@ pub fn withRequestSecrets(response: http.Response, creds: Credentials) http.Resp
     return result;
 }
 
+pub fn withAzureSecret(response: http.Response, secret: ?[]const u8) http.Response {
+    var result = response;
+    if (secret) |s| result.request_secrets = .{
+        .access_key = "",
+        .secret_key = "",
+        .session_token = s,
+    };
+    return result;
+}
+
+pub fn mapAzureAuthError(err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoCredentials => error.NoCredentials,
+        else => error.SignFailed,
+    };
+}
+
 fn secretAt(text: []const u8, secret: []const u8) ?usize {
     if (secret.len == 0 or !std.mem.startsWith(u8, text, secret)) return null;
     return secret.len;
@@ -1614,7 +1751,8 @@ fn redactFieldAt(text: []const u8) ?RedactField {
     const markers = [_][]const u8{
         "x-amz-credential=",     "credential=",            "x-amz-signature=", "signature=",
         "x-amz-security-token=", "x-amz-s3session-token=", "security-token=",  "awsaccesskeyid=",
-        "canonicalrequest=",     "authorization:",
+        "canonicalrequest=",     "authorization:",         "sig=",             "bearer ",
+        "sharedkey ",
     };
     for (markers) |marker| {
         if (!std.ascii.startsWithIgnoreCase(text, marker)) continue;
@@ -1658,6 +1796,16 @@ fn redactInto(dst: *diag_mod.Text, text: []const u8, creds: Credentials, secrets
         } else if (if (creds.session_token) |token| secretAt(text[i..], token) else null) |len| {
             copyRedacted(&out, &at, "[redacted]");
             i += len;
+        } else if (if (creds.azure) |az|
+            secretAt(text[i..], az.bearer_token) orelse
+                secretAt(text[i..], az.shared_key) orelse
+                secretAt(text[i..], az.sas_token) orelse
+                secretAt(text[i..], az.client_secret)
+        else
+            null) |len|
+        {
+            copyRedacted(&out, &at, "[redacted]");
+            i += len;
         } else if (if (secrets) |s| secretAt(text[i..], s.access_key) orelse secretAt(text[i..], s.secret_key) orelse (if (s.session_token) |token| secretAt(text[i..], token) else null) else null) |len| {
             copyRedacted(&out, &at, "[redacted]");
             i += len;
@@ -1685,17 +1833,19 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
     var failure: S3Failure = .{
         .op = op,
         .phase = .response,
+        .provider = creds.provider(),
         .status = resp.status,
         .bucket = .of(bucket),
         .key = .of(key),
     };
     const code_raw = std.mem.trim(u8, extractTag(resp.body, "<Code>", "</Code>") orelse
+        resp.header("x-ms-error-code") orelse
         (if (resp.body_failure != null) resp.header("x-amz-error-code") else null) orelse "", " \t\r\n");
     const message_raw = if (extractTag(resp.body, "<Message>", "</Message>")) |message| std.mem.trim(u8, message, " \t\r\n") else "";
     if (resp.header("x-amz-bucket-region")) |region| failure.region.set(std.mem.trim(u8, region, " \t\r\n"));
 
     const redirect = resp.status == 301 or resp.status == 307 or resp.status == 308;
-    const unsupported = directoryBucketZone(bucket) != null and
+    const unsupported = creds.azure == null and directoryBucketZone(bucket) != null and
         (std.mem.eql(u8, code_raw, "NotImplemented") or std.mem.eql(u8, code_raw, "UnsupportedOperation") or
             (std.mem.eql(u8, code_raw, "InvalidRequest") and
                 (std.mem.indexOf(u8, message_raw, "not supported") != null or std.mem.indexOf(u8, message_raw, "Not supported") != null)));
@@ -1704,13 +1854,19 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
     else if (redirect or std.mem.eql(u8, code_raw, "AuthorizationHeaderMalformed") or
         std.mem.eql(u8, code_raw, "PermanentRedirect") or std.mem.eql(u8, code_raw, "TemporaryRedirect"))
         error.WrongRegion
-    else if (std.mem.eql(u8, code_raw, "NoSuchKey"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchKey") or std.mem.eql(u8, code_raw, "BlobNotFound"))
         error.NoSuchKey
-    else if (std.mem.eql(u8, code_raw, "NoSuchBucket"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchBucket") or std.mem.eql(u8, code_raw, "ContainerNotFound"))
         error.NoSuchBucket
-    else if (std.mem.eql(u8, code_raw, "NoSuchUpload"))
+    else if (std.mem.eql(u8, code_raw, "NoSuchUpload") or std.mem.eql(u8, code_raw, "InvalidBlockId") or std.mem.eql(u8, code_raw, "InvalidBlockList"))
         error.NoSuchUpload
-    else if (std.mem.eql(u8, code_raw, "AccessDenied"))
+    else if (std.mem.eql(u8, code_raw, "AccessDenied") or
+        std.mem.eql(u8, code_raw, "AuthorizationFailure") or
+        std.mem.eql(u8, code_raw, "AuthenticationFailed") or
+        std.mem.eql(u8, code_raw, "AuthorizationPermissionMismatch") or
+        std.mem.eql(u8, code_raw, "AuthorizationResourceTypeMismatch") or
+        std.mem.eql(u8, code_raw, "PublicAccessNotPermitted") or
+        std.mem.eql(u8, code_raw, "AccountIsDisabled"))
         error.AccessDenied
     else if (std.mem.eql(u8, code_raw, "InvalidAccessKeyId"))
         error.InvalidAccessKeyId
@@ -1720,7 +1876,7 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
         error.InvalidAccessKeyId
     else if (std.mem.eql(u8, code_raw, "InvalidRequest") and std.mem.indexOf(u8, message_raw, "region") != null)
         error.WrongRegion
-    else if (std.mem.eql(u8, code_raw, "SlowDown") or resp.status == 429)
+    else if (std.mem.eql(u8, code_raw, "SlowDown") or std.mem.eql(u8, code_raw, "ServerBusy") or std.mem.eql(u8, code_raw, "OperationTimedOut") or resp.status == 429)
         error.SlowDown
     else if (resp.status == 404)
         switch (op) {
@@ -1728,7 +1884,7 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
             .UploadPart, .CompleteMultipartUpload, .AbortMultipartUpload => error.NoSuchUpload,
             else => error.NoSuchBucket,
         }
-    else if (resp.status == 403)
+    else if (resp.status == 403 or resp.status == 401)
         error.AccessDenied
     else if (resp.status >= 500)
         error.S3ServerError
@@ -1750,6 +1906,10 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
 
 /// A request that never got an answer: its operation, bucket and key, and what failed.
 pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, err: anyerror) S3Failure {
+    return transportFailureFor(op, .s3, bucket, key, err);
+}
+
+pub fn transportFailureFor(op: diag_mod.S3Failure.Op, provider: Provider, bucket: []const u8, key: []const u8, err: anyerror) S3Failure {
     const before_send = switch (err) {
         error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.HandshakeFailed, error.HandshakeTimeout, error.CertificateRejected, error.SocketFailed, error.NonCanonicalIpEndpoint, error.Ipv6EndpointUnsupported => true,
         else => false,
@@ -1757,6 +1917,7 @@ pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []co
     return .{
         .op = op,
         .phase = if (before_send) .connect else .request,
+        .provider = provider,
         .bucket = .of(bucket),
         .key = .of(key),
         .err = err,
@@ -1765,6 +1926,7 @@ pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []co
 
 fn buildAndSend(
     req_arena: std.mem.Allocator,
+    io: ?Io,
     conn: *tls.Connection,
     creds: Credentials,
     host: []const u8,
@@ -1779,6 +1941,23 @@ fn buildAndSend(
         r.writeHeader(&range_buf) catch return error.BadResponse
     else
         null;
+
+    if (creds.azure) |az| {
+        var extra: std.ArrayList(http.Header) = .empty;
+        defer extra.deinit(req_arena);
+        if (range_header_value) |rv| try extra.append(req_arena, .{ .name = "Range", .value = rv });
+        if (opts.if_none_match) |etag| try extra.append(req_arena, .{ .name = "If-None-Match", .value = etag });
+        if (opts.if_match) |etag| try extra.append(req_arena, .{ .name = "If-Match", .value = etag });
+        const auth = azure_auth.authorizeRequest(req_arena, io, az, @tagName(opts.method), path, null, extra.items, 0, .{}) catch |err|
+            return mapAzureAuthError(err);
+        return withAzureSecret(try http.sendRequest(req_arena, conn, .{
+            .method = opts.method,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .keep_error_status = opts.range != null,
+        }), auth.secret);
+    }
 
     const signer = creds.signer();
 
@@ -1883,6 +2062,80 @@ fn sendListV2(
     }
 
     return parseListV2Body(req_arena, resp.body);
+}
+
+/// Issue an Azure Blob `List Blobs` request (`?comp=list&restype=container`) and parse `<Blob>` entries plus `<NextMarker>`.
+fn sendAzureList(
+    req_arena: std.mem.Allocator,
+    client: *Client,
+    prefix: []const u8,
+    max_keys: u32,
+    marker: ?[]const u8,
+) Error!ListPage {
+    const az = client.creds.azure.?;
+    const host = client.host;
+    const bucket = client.bucket;
+    const list_path: []const u8 = if (az.path_prefix.len > 0)
+        try std.fmt.allocPrint(req_arena, "{s}/{s}", .{ az.path_prefix, bucket })
+    else
+        try std.fmt.allocPrint(req_arena, "/{s}", .{bucket});
+
+    // Query params sorted alphabetically by key (comp, marker, maxresults, prefix, restype).
+    var q: std.ArrayList(u8) = .empty;
+    try q.appendSlice(req_arena, "comp=list");
+    if (marker) |tok| {
+        try q.appendSlice(req_arena, "&marker=");
+        try q.appendSlice(req_arena, try urlEncodeForQuery(req_arena, tok));
+    }
+    try q.print(req_arena, "&maxresults={d}", .{@min(max_keys, 5000)});
+    if (prefix.len > 0) {
+        try q.appendSlice(req_arena, "&prefix=");
+        try q.appendSlice(req_arena, try urlEncodeForQuery(req_arena, prefix));
+    }
+    try q.appendSlice(req_arena, "&restype=container");
+
+    const auth = azure_auth.authorizeRequest(req_arena, null, az, "GET", list_path, q.items, &.{}, 0, .{}) catch |err|
+        return mapAzureAuthError(err);
+
+    const resp = withAzureSecret(try http.sendRequest(req_arena, &client.conn.?, .{
+        .method = .GET,
+        .host = host,
+        .path = auth.target,
+        .headers = auth.headers,
+    }), auth.secret);
+    if (resp.status != 200) {
+        const r = refusal(.ListObjectsV2, bucket, prefix, resp, client.creds);
+        diag_mod.setS3Failure(client.diag, r.failure);
+        return r.err;
+    }
+    return parseAzureListBody(req_arena, resp.body);
+}
+
+fn parseAzureListBody(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+    var entries: std.ArrayList(ListEntry) = .empty;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, body, pos, "<Blob>")) |start| {
+        const block_end = std.mem.indexOfPos(u8, body, start, "</Blob>") orelse break;
+        const block = body[start..block_end];
+        const name = extractTag(block, "<Name>", "</Name>") orelse {
+            pos = block_end + "</Blob>".len;
+            continue;
+        };
+        const size_s = extractTag(block, "<Content-Length>", "</Content-Length>") orelse "0";
+        const size = std.fmt.parseInt(u64, std.mem.trim(u8, size_s, " \t\r\n"), 10) catch 0;
+        try entries.append(arena, .{
+            .key = try arena.dupe(u8, try xmlUnescape(arena, name)),
+            .size = size,
+        });
+        pos = block_end + "</Blob>".len;
+    }
+
+    var next_token: ?[]const u8 = null;
+    if (extractTag(body, "<NextMarker>", "</NextMarker>")) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+        if (trimmed.len > 0) next_token = try arena.dupe(u8, try xmlUnescape(arena, trimmed));
+    }
+    return .{ .entries = entries.items, .next_token = next_token };
 }
 
 /// SigV4 canonical-query URL encoding: RFC 3986 unreserved chars

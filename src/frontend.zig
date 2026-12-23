@@ -88,7 +88,7 @@ pub const JoinSchemas = struct {
     /// What `expandGlob` says of `pattern`; an S3 pattern is listed the first time only. The listing names objects and
     /// nothing else (no ETag or size is kept), and the engine opens each one itself, so there is no check to carry.
     pub fn listing(self: *JoinSchemas, pattern: []const u8) ![][]const u8 {
-        if (!std.mem.startsWith(u8, pattern, "s3://")) return expandGlob(self.arena, self.io, pattern, self.env, self.diag);
+        if (!zpq.core.remote_url.isRemoteUrl(pattern)) return expandGlob(self.arena, self.io, pattern, self.env, self.diag);
         if (self.listed.get(pattern)) |names| return names;
         const names = expandGlob(self.arena, self.io, pattern, self.env, self.diag);
         // The map outlives this bind (`JoinMemo`), and `pattern` may not outlive the parse.
@@ -103,7 +103,7 @@ pub const JoinSchemas = struct {
         var want: std.ArrayList([]const u8) = .empty;
         var dedup: std.StringHashMapUnmanaged(void) = .empty;
         for (paths) |path| {
-            if (!std.mem.startsWith(u8, path, "s3://")) continue;
+            if (!zpq.core.remote_url.isRemoteUrl(path)) continue;
             const names = self.listing(path) catch return;
             for (names) |name| {
                 if (self.local.remote.contains(name) or dedup.contains(name)) continue;
@@ -1121,9 +1121,9 @@ fn causeName(diag: *const Diag) []const u8 {
 /// the duckdb-style `prefix/*.parquet` shape we want for the demo.
 /// The paths returned are in `arena`, a plain one's copy included: callers keep them in maps and diagnostics.
 pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag) ![][]const u8 {
-    // s3:// patterns: handled separately. Plain s3 URLs (no glob char)
-    // pass through; globbed s3 URLs go through ListObjectsV2.
-    if (std.mem.startsWith(u8, pattern, "s3://")) {
+    // Remote URL patterns (s3:// or Azure Blob): plain URLs pass through;
+    // globbed URLs go through S3 ListObjectsV2 or Azure List Blobs.
+    if (zpq.core.remote_url.isRemoteUrl(pattern)) {
         return expandS3Glob(arena, pattern, env, diag);
     }
 
@@ -1207,40 +1207,45 @@ fn expandS3Glob(
     env: std.process.Environ,
     diag: ?*Diag,
 ) ![][]const u8 {
-    if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
+    // Preserve any trailing `?sas` query string on Azure HTTPS URLs across glob expansion.
+    const is_https = std.mem.startsWith(u8, pattern, "https://");
+    const qmark = if (is_https) std.mem.indexOfScalar(u8, pattern, '?') else null;
+    const pat_path = if (qmark) |q| pattern[0..q] else pattern;
+    const pat_query = if (qmark) |q| pattern[q..] else "";
+
+    if (std.mem.indexOfScalar(u8, pat_path, '*') == null) {
         const single = try arena.alloc([]const u8, 1);
         single[0] = try arena.dupe(u8, pattern);
         return single;
     }
 
-    // Split: s3://bucket/<prefix><basename-glob>. Find last '/' that
+    // Split: <scheme-and-container>/<prefix><basename-glob>. Find last '/' that
     // sits before the wildcard.
-    const star_pos = std.mem.indexOfScalar(u8, pattern, '*').?;
-    const last_slash = std.mem.lastIndexOfScalar(u8, pattern[0..star_pos], '/') orelse {
-        diagnosticPrint("zpq query: s3 glob needs a prefix path: {s}\n", .{pattern});
+    const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
+    const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
+        diagnosticPrint("zpq query: remote glob needs a prefix path: {s}\n", .{pattern});
         return error.BadArgs;
     };
-    if (std.mem.indexOfScalar(u8, pattern[last_slash + 1 ..], '/') != null) {
-        diagnosticPrint("zpq query: s3 glob in directory portion not supported: {s}\n", .{pattern});
+    if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
+        diagnosticPrint("zpq query: remote glob in directory portion not supported: {s}\n", .{pattern});
         return error.BadArgs;
     }
-    const prefix_part = pattern[0 .. last_slash + 1]; // includes trailing '/'
-    const basename_glob = pattern[last_slash + 1 ..];
+    const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
+    const basename_glob = pat_path[last_slash + 1 ..];
 
-    // Parse out bucket + prefix-after-bucket. prefix_part starts
-    // with "s3://" so let the existing parser handle the URL structure.
-    const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder", .{prefix_part});
+    const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
     const url = s3.Url.parse(url_for_prefix) catch |err| {
-        diagnosticPrint("zpq query: bad s3 url {s}: {s}\n", .{ pattern, @errorName(err) });
+        diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ pattern, @errorName(err) });
         return err;
     };
     const list_prefix = url.key[0 .. url.key.len - "placeholder".len];
 
-    const creds = s3.Credentials.fromEnv(env) catch |err| {
-        diagnosticPrint(
-            "zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n",
-            .{@errorName(err)},
-        );
+    const creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| {
+        if (url.provider == .azure) {
+            diagnosticPrint("zpq query: azure glob requires Azure credentials: {s}\n", .{@errorName(err)});
+        } else {
+            diagnosticPrint("zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n", .{@errorName(err)});
+        }
         return err;
     };
     var client = try s3.Client.init(arena, creds, url.bucket);
@@ -1251,11 +1256,12 @@ fn expandS3Glob(
     var out: std.ArrayList([]const u8) = .empty;
     for (entries) |e| {
         if (!s3GlobMatches(list_prefix, basename_glob, e.key)) continue;
-        const full = try std.fmt.allocPrint(arena, "s3://{s}/{s}", .{ url.bucket, e.key });
+        const rel = e.key[list_prefix.len..];
+        const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix_part, rel, pat_query });
         try out.append(arena, full);
     }
     if (out.items.len == 0) {
-        diagnosticPrint("zpq query: s3 glob matched no objects under prefix {s}\n", .{list_prefix});
+        diagnosticPrint("zpq query: remote glob matched no objects under prefix {s}\n", .{list_prefix});
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {

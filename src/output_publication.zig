@@ -29,7 +29,7 @@ pub const OutputPublication = struct {
 
     pub fn prepare(self: *OutputPublication, io: std.Io, output: ?[]const u8, inputs: []const []const u8) !?[]const u8 {
         const target = output orelse return null;
-        if (std.mem.startsWith(u8, target, "s3://")) {
+        if (@import("core/remote_url.zig").isRemoteUrl(target)) {
             for (inputs) |input| if (std.mem.eql(u8, input, target)) {
                 return error.InputOutputSame;
             };
@@ -42,7 +42,7 @@ pub const OutputPublication = struct {
                 return error.OutputNotRegular;
             }
             for (inputs) |input| {
-                if (std.mem.startsWith(u8, input, "s3://")) continue;
+                if (@import("core/remote_url.zig").isRemoteUrl(input)) continue;
                 const same = local_fs.sameFile(input, target) catch continue;
                 if (same) {
                     return error.InputOutputSame;

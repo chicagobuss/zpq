@@ -46,7 +46,7 @@ pub const LocalSchemas = struct {
 
     pub fn footer(raw: *const anyopaque, path: []const u8) anyerror!*const schema.FileMetaData {
         const self: *LocalSchemas = @ptrCast(@alignCast(@constCast(raw)));
-        const is_remote = std.mem.startsWith(u8, path, "s3://");
+        const is_remote = s3.isRemoteUrl(path);
         if (is_remote) self.remote_seen = true;
         if (is_remote) {
             if (self.remote.get(path)) |entry| return &entry.meta;
@@ -881,7 +881,7 @@ fn build(t: *Task, edge: Edge, build_syntax: syntax.Build, kind: lookup.Kind, al
     const p = t.p;
     const diag = &t.diag;
     try t.maps.ensureUnusedCapacity(arena, 1);
-    const file = (if (std.mem.startsWith(u8, b.path, "s3://")) openRemote(t, b, aligned) else open(arena, b.path)) catch |err| {
+    const file = (if (s3.isRemoteUrl(b.path)) openRemote(t, b, aligned) else open(arena, b.path)) catch |err| {
         Diag.setInput(diag, b.path, err);
         return err;
     };
@@ -1144,7 +1144,7 @@ test "a build store gives each large array its own allocation and frees it all" 
 /// The lookup consumes a compact file too: existing S3 fetch/rebase selects only its columns, without pruning rows
 /// the lookup itself will filter. Nested dimensions retain their own replicated allocator and complete input.
 fn openRemote(t: *Task, b: syntax.Build, aligned: ?types.AlignedJoin) !Opened {
-    if (!std.mem.startsWith(u8, b.path, "s3://")) return error.ReplicatedJoinNeedsS3;
+    if (!s3.isRemoteUrl(b.path)) return error.ReplicatedJoinNeedsS3;
     if (aligned) |selection| if (selection.build.of != null) return error.AlignedJoinBadRange;
     var ctx = t.ctx;
     ctx.diag = &t.diag;
@@ -1171,7 +1171,8 @@ fn openRemote(t: *Task, b: syntax.Build, aligned: ?types.AlignedJoin) !Opened {
     const metas = try input.materializeMetas(t.arena.allocator(), opened, &t.diag, null);
     const snapshot = opened.snapshots[0] orelse return error.JoinBuildNoSnapshot;
     if (snapshot.etag.len == 0 or std.mem.startsWith(u8, snapshot.etag, "W/")) return error.JoinBuildNoSnapshot;
-    const creds = try s3.Credentials.fromEnv(t.ctx.env);
+    const parsed_url = s3.Url.parse(b.path) catch return error.BadInputUrl;
+    const creds = try s3.Credentials.fromEnvForUrl(t.arena.allocator(), t.ctx.env, parsed_url);
     snapshotObject(&t.snapshot, creds.endpoint orelse creds.region, b.path, snapshot.etag, snapshot.size);
     try t.opened.append(t.arena.allocator(), opened);
     if (aligned != null) for (opened.s3_buffers) |bytes| {

@@ -227,7 +227,7 @@ fn inlineBitmapAnswer(
     if (strings) {
         if (@sizeOf(usize) < 8 or key.expr_type != .str or key.physical_type != .BYTE_ARRAY or
             plan.query.filter != null or args.grouped_distinct_bitmap != .auto) return null;
-        for (args.inputs) |in| if (std.mem.startsWith(u8, in.name, "s3://")) return null;
+        for (args.inputs) |in| if (@import("../remote_url.zig").isRemoteUrl(in.name)) return null;
     } else if (x.physical_type != .INT64 or x.expr_type != .i64 or x.unsigned_64 or key.expr_type != .i64 or
         (key.physical_type != .INT32 and key.physical_type != .INT64)) return null;
     const outputs = outputs_opt orelse return null;
@@ -340,7 +340,7 @@ fn bitmapAnswer(
     const files = try a.alloc(ndv.File, args.inputs.len);
     for (files, args.inputs) |*f, in| f.* = .{
         .bytes = in.plan_bytes orelse in.bytes,
-        .local = !std.mem.startsWith(u8, in.name, "s3://"),
+        .local = !@import("../remote_url.zig").isRemoteUrl(in.name),
     };
     const row_bytes = minimum.words * @sizeOf(u64);
     // Header bounds reject expensive identity probes; they are only a cost gate, never group presence evidence.
@@ -566,7 +566,7 @@ pub fn inlinePairAnswer(
     for (args.inputs, files) |input, *file| {
         const bytes = input.plan_bytes orelse input.bytes;
         if (input.logical_size != 0 and input.logical_size != bytes.len) return null;
-        file.* = .{ .bytes = bytes, .local = !std.mem.startsWith(u8, input.name, "s3://") };
+        file.* = .{ .bytes = bytes, .local = !@import("../remote_url.zig").isRemoteUrl(input.name) };
     }
     const q: PairQuery = .{
         .gpa = gpa,
@@ -749,7 +749,7 @@ fn pairLocalSetWork(
     const files = try arena.alloc(ndv.File, args.inputs.len);
     for (args.inputs, files) |input, *file| file.* = .{
         .bytes = input.plan_bytes orelse input.bytes,
-        .local = !std.mem.startsWith(u8, input.name, "s3://"),
+        .local = !@import("../remote_url.zig").isRemoteUrl(input.name),
     };
     // Headers only: neither decompress nor build another union to decide whether to avoid this owner.
     const stat = try ndv.collect(gpa, arena, files, metas, keys, workers, args.max_memory, false);

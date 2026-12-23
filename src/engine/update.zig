@@ -133,7 +133,7 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     defer footer_state.deinit();
     var summary: Summary = .{};
 
-    if (std.mem.startsWith(u8, req.target, "s3://") or (req.output != null and std.mem.startsWith(u8, req.output.?, "s3://"))) {
+    if (@import("../core/remote_url.zig").isRemoteUrl(req.target) or (req.output != null and @import("../core/remote_url.zig").isRemoteUrl(req.output.?))) {
         problem.set("UPDATE needs a local file; S3 objects cannot be renamed over", .{});
         return error.UpdateRefused;
     }

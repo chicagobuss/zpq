@@ -4,6 +4,7 @@
 //! query, so it describes that one.
 
 const std = @import("std");
+const remote_url = @import("remote_url.zig");
 
 pub const Diag = struct {
     /// The column or output name the error is about.
@@ -143,6 +144,7 @@ pub const LocalIoFailure = struct {
 pub const S3Failure = struct {
     op: Op,
     phase: Phase,
+    provider: remote_url.Provider = .s3,
     bucket: Text = .{},
     key: Text = .{},
     /// The error, for the `connect` and `request` phases.
@@ -194,7 +196,8 @@ pub const S3Failure = struct {
     pub fn format(self: S3Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.op.name());
         if (self.bucket.len > 0) {
-            try w.print(" s3://{s}", .{self.bucket.get()});
+            const prefix = if (self.provider == .azure) "az://" else "s3://";
+            try w.print(" {s}{s}", .{ prefix, self.bucket.get() });
             if (self.key.len > 0) try w.print("/{s}", .{self.key.get()});
         }
         try w.writeAll(": ");
@@ -202,7 +205,8 @@ pub const S3Failure = struct {
             .connect => try w.writeAll("failed while connecting"),
             .request => try w.writeAll("failed after the request was sent"),
             .response => {
-                const code = if (self.code.len > 0) self.code.get() else "(no S3 error code)";
+                const no_code = if (self.provider == .azure) "(no Azure error code)" else "(no S3 error code)";
+                const code = if (self.code.len > 0) self.code.get() else no_code;
                 try w.print("{d} {s}", .{ self.status, code });
                 if (self.message.len > 0) try w.print(": {s}", .{self.message.get()});
             },

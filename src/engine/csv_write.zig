@@ -1208,7 +1208,7 @@ pub fn run(
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    if (std.mem.startsWith(u8, path, "s3://")) return error.CsvRemoteInput;
+    if (@import("../core/remote_url.zig").isRemoteUrl(path)) return error.CsvRemoteInput;
     const t_open = nowMonoNs();
     const mapped = local_fs.mapFile(path) catch |e| switch (e) {
         error.EmptyFile => {
@@ -1649,7 +1649,7 @@ pub const InputFormat = engine_types.InputFormat;
 /// (`NotParquet`, with its cause). An S3 path is Parquet unless forced to CSV.
 pub fn inputFormat(path: []const u8, forced: InputFormat) !InputFormat {
     if (forced != .auto) return forced;
-    if (std.mem.startsWith(u8, path, "s3://")) return .parquet;
+    if (@import("../core/remote_url.zig").isRemoteUrl(path)) return .parquet;
     const ext = std.fs.path.extension(path);
     // Named so, it is read as Parquet and refused as Parquet if it is not: no open for the common case.
     if (std.ascii.eqlIgnoreCase(ext, ".parquet")) return .parquet;

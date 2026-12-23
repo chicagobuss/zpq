@@ -291,7 +291,7 @@ fn runWriteOver(
     const whole: input.WholeDecode = .{ .cols = fetch_arr, .share = window_mod.producerShareFloor(ctx, args) };
     // A local output is made here, before the read policy, so the filesystem can be asked whether it shares blocks.
     // Until the sink owns it, a failure removes it.
-    const out_is_s3 = std.mem.startsWith(u8, out_path, "s3://");
+    const out_is_s3 = s3.isRemoteUrl(out_path);
     var made_fd: ?local_fs.fd_t = if (!out_is_s3 and args.output_fd == null) try createFile(out_path) else null;
     errdefer if (made_fd) |fd| {
         local_fs.close(fd);
@@ -1173,9 +1173,12 @@ pub const Output = struct {
     pub const Local = struct { fd: ?local_fs.fd_t = null, share: bool = false };
 
     pub fn open(o: *Output, ctx: Context, arena: std.mem.Allocator, args: QueryArgs, local: Local) !void {
-        if (std.mem.startsWith(u8, o.path, "s3://")) {
+        if (s3.isRemoteUrl(o.path)) {
             const out_url = s3.Url.parse(o.path) catch return error.BadOutputUrl;
-            const creds = try credentialsFromEnv(ctx.env);
+            const creds = input.credentialsFromEnvForUrl(arena, ctx.env, out_url) catch |err| switch (err) {
+                error.BadInputUrl => return error.BadOutputUrl,
+                else => |e| return e,
+            };
             const out_criteria = try s3.poolCriteria(arena, creds, out_url.bucket);
             const borrowed: ?*OutputLane = if (ctx.pool_registry) |reg| borrowed: {
                 const ensure = reg.ensure_output orelse break :borrowed null;

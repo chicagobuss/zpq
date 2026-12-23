@@ -135,6 +135,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     };
     source.schema = all.fields;
     source.unsupported = unsupported.items;
+    source.nested = all.nested;
     return source;
 }
 
@@ -188,6 +189,7 @@ const Columns = struct {
     unsupported: []?[]const u8,
     /// True when `unsupported[i]` is a multi-file type conflict rather than an unsupported type.
     mismatch: []bool,
+    nested: []const C.Source.Nested = &.{},
 
     /// The files' own may be shared.
     fn dupe(c: Columns, a: A) !Columns {
@@ -195,11 +197,15 @@ const Columns = struct {
             .fields = try a.dupe(C.Field, c.fields),
             .unsupported = try a.dupe(?[]const u8, c.unsupported),
             .mismatch = try a.dupe(bool, c.mismatch),
+            .nested = c.nested,
         };
     }
 
     fn merge(all: Columns, next: Columns) !void {
-        if (all.fields.len != next.fields.len) return error.SchemaMismatch;
+        if (all.fields.len != next.fields.len or all.nested.len != next.nested.len) return error.SchemaMismatch;
+        // `"a.b"` and field `b` of `a` may be labelled alike.
+        for (all.nested, next.nested) |x, y|
+            if (x.column != y.column or !schema.pathEql(x.path, y.path)) return error.SchemaMismatch;
         for (all.fields, all.unsupported, all.mismatch, next.fields, next.unsupported) |*f, *ty, *mm, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
             if (ty.* == null and other != null) {
@@ -219,12 +225,13 @@ const Columns = struct {
 
 fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     const labels = try metadata.leafLabels(a, meta);
-    const out: Columns = .{
+    var out: Columns = .{
         .fields = try a.alloc(C.Field, labels.names.len),
         .unsupported = try a.alloc(?[]const u8, labels.names.len),
         .mismatch = try a.alloc(bool, labels.names.len),
     };
     @memset(out.mismatch, false);
+    var nested: std.ArrayList(C.Source.Nested) = .empty;
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
         const i = leaf.index;
@@ -238,7 +245,13 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
             .nullable = top.repetition_type != .REQUIRED,
         };
         out.unsupported[i] = if (meaning == null) try nameOf(a, top) else null;
+        if (labels.nested[i]) {
+            const path = try a.alloc([]const u8, leaf.path.len);
+            for (path, leaf.path) |*to, name| to.* = try a.dupe(u8, name);
+            try nested.append(a, .{ .column = .of(i), .path = path });
+        }
     }
+    out.nested = nested.items;
     return out;
 }
 

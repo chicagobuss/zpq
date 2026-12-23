@@ -19,6 +19,14 @@ pub fn setSlot(arena: std.mem.Allocator, node: *Node, slot: usize) !void {
     node.u = .{ .column_ref = .{ .schema = null, .table = null, .column = try slotName(arena, slot), .quoted = slot_mark } };
 }
 
+/// A reference to a column by a name in one piece, as flags have it. It may be a path.
+pub fn columnRef(memory: Memory, arena: std.mem.Allocator, name: []const u8) !*Node {
+    const node: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+    const column = try arena.dupeSentinel(u8, name, 0);
+    node.u = .{ .column_ref = .{ .schema = null, .table = null, .column = column.ptr, .quoted = 0 } };
+    return node;
+}
+
 pub fn slotOf(node: *const Node) ?usize {
     if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.quoted != slot_mark) return null;
     return std.fmt.parseInt(usize, std.mem.span(node.u.column_ref.column)["slot".len..], 10) catch unreachable;

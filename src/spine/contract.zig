@@ -60,6 +60,10 @@ pub const Source = struct {
     /// unused. The binder refuses a query that uses one, so neither steps nor
     /// readers see it.
     unsupported: []const Unsupported = &.{},
+    /// Columns that lie in a group of the file, in order. Any other column has
+    /// one literal name, even if that contains a dot. Field.name is a label to
+    /// show, and queries name such a column by its path. Bound owns the names.
+    nested: []const Nested = &.{},
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,
@@ -74,6 +78,9 @@ pub const Source = struct {
 
         pub const Reason = enum { unsupported, mismatch };
     };
+    /// `path` has the names from the top level down, at least two. A column in
+    /// a LIST or MAP is listed too, and it is in `unsupported` as well.
+    pub const Nested = struct { column: ColumnId, path: []const []const u8 };
 
     /// A later scan may rely on earlier results only for the same input.
     pub fn canReplayPinned(s: Source) bool {

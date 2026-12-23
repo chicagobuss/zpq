@@ -540,15 +540,7 @@ fn flagToken(arena: std.mem.Allocator, mem: Memory, lit: syntax.Literal) !*Node 
 }
 
 fn makeColumnRef(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {
-    const name = tree.unquoteIdent(std.mem.trim(u8, raw, " \t\r\n"));
-    const node = try allocNode(mem, lp.LP_EXPR_COLUMN_REF);
-    node.u = .{ .column_ref = .{
-        .schema = null,
-        .table = null,
-        .column = (try arena.dupeSentinel(u8, name, 0)).ptr,
-        .quoted = 0,
-    } };
-    return node;
+    return tree.columnRef(mem, arena, tree.unquoteIdent(std.mem.trim(u8, raw, " \t\r\n")));
 }
 
 fn makeResultCol(arena: std.mem.Allocator, mem: Memory, expr: *Node, alias: ?[]const u8) !*Node {

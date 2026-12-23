@@ -302,7 +302,10 @@ const Table = struct {
 
     const Name = struct {
         table: []const u8 = "",
+        /// Its one name, or for a column in a group of its file the label to show it by.
         column: []const u8,
+        /// See `Source.nested`. What a subquery hands on has a name of its own and no path.
+        path: []const []const u8 = &.{},
         /// The type of a column that no query can use yet, as its file calls it.
         unsupported: ?[]const u8 = null,
         /// Why `unsupported` is refused when referenced.
@@ -673,7 +676,7 @@ const Binder = struct {
         var found: ?usize = null;
         for (columns, 0..) |name, slot| {
             if (name.using_hidden) continue;
-            if (!std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
+            if (name.path.len > 0 or !std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
             if (found != null) return error.AmbiguousColumn;
             found = slot;
         }
@@ -819,14 +822,20 @@ const Binder = struct {
 
         const columns = try b.arena.alloc(c.ColumnId, described.schema.len);
         const names = try b.arena.alloc(Table.Name, described.schema.len);
+        var nested = described.nested;
         for (described.schema, columns, names, 0..) |field, *col, *nm, i| {
             col.* = .of(i);
+            const path: []const []const u8 = if (nested.len > 0 and nested[0].column == col.*) path: {
+                defer nested = nested[1..];
+                break :path nested[0].path;
+            } else &.{};
             const refused = for (described.unsupported) |one| {
                 if (one.column.index() == i) break one;
             } else null;
             nm.* = .{
                 .table = called,
                 .column = field.name,
+                .path = path,
                 .unsupported = if (refused) |one| one.type else null,
                 .unsupported_reason = if (refused) |one| one.reason else .unsupported,
                 .origin = origin,
@@ -842,6 +851,7 @@ const Binder = struct {
         const columns = try b.arena.dupe(Table.Name, table.columns);
         for (aliases[0..@min(aliases.len, columns.len)], 0..) |node, i| {
             columns[i].column = unquoted(node.u.column_ref.column);
+            columns[i].path = &.{};
         }
         return .{ .relation = table.relation, .columns = columns };
     }
@@ -1002,11 +1012,9 @@ const Binder = struct {
                 switch (expr.kind) {
                     lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
                     lp.LP_EXPR_COLUMN_REF => {
-                        const ref = expr.u.column_ref;
-                        if (try Lookup.find(right.columns, ref, b.programs.diag) != null) continue;
-                        if (try Lookup.find(table.columns, ref, b.programs.diag) != null) continue;
-                        Diag.setColumn(b.programs.diag, std.mem.span(ref.column));
-                        return error.UnknownColumn;
+                        const pair = try std.mem.concat(b.arena, Table.Name, &.{ table.columns, right.columns });
+                        const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
+                        if (try all.slotFor(expr) == null) return all.unknown(expr);
                     },
                     // An aggregate function would make one row of none.
                     else => return b.unsupported("An expression in the SELECT list of EXISTS"),
@@ -1411,7 +1419,8 @@ const Binder = struct {
             if (alias) |given| {
                 item.name = unquoted(given);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
-                item.name = std.mem.span(node.u.column_ref.column);
+                const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
+                item.name = try known.label(node) orelse std.mem.span(node.u.column_ref.column);
                 if (starred) item.column = item.name;
                 if (starred) item.name = try b.freeName(items.items, item.name);
             } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
@@ -1465,38 +1474,15 @@ const Binder = struct {
         @memset(kept, false);
         for (wanted) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (try matchExactColumn(input.columns, trimmed, b.programs.diag)) |slot| {
+            // The exact name of a column or of a whole group comes first, quotes in it included.
+            if (try b.topLevel(input.columns, trimmed, kept)) continue;
+            const bare = tree.unquoteIdent(trimmed);
+            if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, kept)) continue;
+            const one = try tree.columnRef(b.programs.parse, b.arena, bare);
+            const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
+            if (try known.slotFor(one)) |slot| {
                 kept[slot] = true;
                 continue;
-            }
-            const multi_quoted = tree.isMultiSegmentQuotedPath(trimmed);
-            if (!multi_quoted) {
-                const unq = tree.unquoteIdent(trimmed);
-                if (unq.len != trimmed.len) {
-                    if (try matchExactColumn(input.columns, unq, b.programs.diag)) |slot| {
-                        kept[slot] = true;
-                        continue;
-                    }
-                }
-            }
-            if (multi_quoted) {
-                const joined = try std.mem.join(b.arena, ".", try tree.quotedPathSegments(b.arena, trimmed));
-                for (input.columns) |name| {
-                    if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
-                    if (std.ascii.eqlIgnoreCase(name.column, joined)) try b.use(name);
-                }
-            } else {
-                const lookup = tree.unquoteIdent(trimmed);
-                for (input.columns) |name| {
-                    if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
-                    const dotted_match = name.column.len > lookup.len and name.column[lookup.len] == '.' and
-                        std.ascii.eqlIgnoreCase(name.column[0..lookup.len], lookup);
-                    const quoted_match = if (tree.isMultiSegmentQuotedPath(name.column)) blk: {
-                        const segs = try tree.quotedPathSegments(b.arena, name.column);
-                        break :blk std.ascii.eqlIgnoreCase(segs[0], lookup);
-                    } else false;
-                    if (dotted_match or quoted_match) try b.use(name);
-                }
             }
             Diag.setColumn(b.programs.diag, trimmed);
             return error.UnknownColumn;
@@ -1512,17 +1498,20 @@ const Binder = struct {
         return items.items;
     }
 
-    fn matchExactColumn(columns: []const Table.Name, col_name: []const u8, diag: ?*Diag) !?usize {
-        var matched: ?usize = null;
-        for (columns, 0..) |name, slot| {
-            if (!std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
-            if (matched != null) {
-                Diag.setColumn(diag, col_name);
+    /// Keep the column that is called `name`, or all those in the group that is.
+    fn topLevel(b: *Binder, columns: []const Table.Name, name: []const u8, kept: []bool) !bool {
+        var found: ?Table.Name = null;
+        for (columns, 0..) |column, slot| {
+            const top = if (column.path.len > 0) column.path[0] else column.column;
+            if (!std.ascii.eqlIgnoreCase(top, name)) continue;
+            if (found) |one| if (column.path.len == 0 or one.path.len == 0 or !std.mem.eql(u8, one.path[0], top)) {
+                Diag.setColumn(b.programs.diag, name);
                 return error.AmbiguousColumn;
-            }
-            matched = slot;
+            };
+            found = column;
+            kept[slot] = true;
         }
-        return matched;
+        return found != null;
     }
 
     fn expression(column: *Node) *Node {
@@ -1568,81 +1557,133 @@ const Binder = struct {
                 else => return .children,
             }
             if (slotOf(node) != null) return .skip;
-            const ref = try l.b.parts(node.u.column_ref, &.{ "table", "column", "quoted" });
-            const col = std.mem.span(ref.column);
-            const slot = if (try find(l.names[l.inner..], ref, l.b.programs.diag)) |inner|
-                l.inner + inner
-            else
-                try find(l.names[0..l.inner], ref, l.b.programs.diag) orelse dotted: {
-                    if (ref.table) |table| {
-                        const tbl = std.mem.span(table);
-                        if (try findDottedUnsupported(l.b.arena, l.names[l.inner..], tbl, col, l.b.programs.diag)) |inner| break :dotted l.inner + inner;
-                        if (try findDottedUnsupported(l.b.arena, l.names[0..l.inner], tbl, col, l.b.programs.diag)) |outer| break :dotted outer;
-                    } else if (tree.isMultiSegmentQuotedPath(col)) {
-                        const joined = try std.mem.join(l.b.arena, ".", try tree.quotedPathSegments(l.b.arena, col));
-                        if (try findNamedUnsupported(l.names[l.inner..], joined, l.b.programs.diag)) |inner| break :dotted l.inner + inner;
-                        if (try findNamedUnsupported(l.names[0..l.inner], joined, l.b.programs.diag)) |outer| break :dotted outer;
-                    }
-                    if (try l.b.pickName(node, l.items)) return .skip;
-                    Diag.setColumn(l.b.programs.diag, col);
-                    return error.UnknownColumn;
-                };
+            const slot = try l.slotOfName(node) orelse slot: {
+                if (try l.b.pickName(node, l.items)) return .skip;
+                break :slot try l.slotFor(node) orelse return l.unknown(node);
+            };
             try l.b.use(l.names[slot]);
             return l.b.becomes(node, slot);
         }
 
-        fn find(names: []const Table.Name, ref: anytype, diag: ?*Diag) !?usize {
+        /// The column that `node` names, in the order in which names count: a column of the table in front of the
+        /// dot, a column whose one name has the dot in it, a field of a group. With quotes, `"a"."b"` can't mean
+        /// column `a.b`.
+        fn slotOfName(l: Lookup, node: *Node) !?usize {
+            const ref = try l.b.parts(node.u.column_ref, &.{ "schema", "table", "column", "quoted" });
+            if (ref.schema == null) {
+                if (try l.only(.named, ref)) |slot| return slot;
+            }
+            const path = try l.pathOf(node);
+            if (path.names.len < 2) return null;
+            const flat = if (path.quoted) try l.only(.quoted, path.names) else try l.only(.dotted, path.names);
+            return flat orelse l.only(.path, path.names);
+        }
+
+        /// The same, or else the one field that is called so, whatever group it is in. A group itself is no column.
+        fn slotFor(l: Lookup, node: *Node) !?usize {
+            if (try l.slotOfName(node)) |slot| return slot;
+            const names = (try l.pathOf(node)).names;
+            // The first field that can be read is an example of what to write instead.
+            var around: ?Table.Name = null;
+            for (l.names) |name| if (name.path.len > names.len and alike(name.path[0..names.len], names)) {
+                if (around == null or around.?.unsupported != null) around = name;
+            };
+            if (around) |name| {
+                Diag.set(l.b.programs.diag, names[names.len - 1], .{ .nested_selected = .{
+                    .example = .of(name.column),
+                    .repeated = name.unsupported != null,
+                } });
+                return error.NestedColumnSelected;
+            }
+            return if (names.len == 1) l.only(.leaf, names[0]) else null;
+        }
+
+        /// What a result column is called that is `node` and nothing else, if its own words don't say it.
+        fn label(l: Lookup, node: *Node) !?[]const u8 {
+            const ref = node.u.column_ref;
+            if (ref.schema == null and try l.only(.named, ref) != null) return null;
+            return if (try l.slotFor(node)) |slot| l.names[slot].column else null;
+        }
+
+        fn unknown(l: Lookup, node: *Node) error{UnknownColumn} {
+            Diag.setColumn(l.b.programs.diag, std.mem.span(node.u.column_ref.column));
+            return error.UnknownColumn;
+        }
+
+        const Path = struct { names: []const []const u8, quoted: bool };
+
+        /// SQL has its parts apart. A flag has it in one piece.
+        fn pathOf(l: Lookup, node: *Node) !Path {
+            const ref = node.u.column_ref;
             const column = std.mem.span(ref.column);
-            var found: ?usize = null;
-            for (names, 0..) |name, slot| {
-                if (ref.table == null and name.using_hidden) continue;
-                if (!std.ascii.eqlIgnoreCase(name.column, column)) continue;
-                if (ref.table) |table| if (!std.ascii.eqlIgnoreCase(name.table, std.mem.span(table))) continue;
-                if (found != null) {
-                    Diag.setColumn(diag, column);
-                    return error.AmbiguousColumn;
-                }
-                found = slot;
+            var names: std.ArrayList([]const u8) = .empty;
+            if (ref.table == null and ref.quoted == 0) {
+                if (tree.isMultiSegmentQuotedPath(column))
+                    return .{ .names = try tree.quotedPathSegments(l.b.arena, column), .quoted = true };
+                var each = std.mem.splitScalar(u8, column, '.');
+                while (each.next()) |name| try names.append(l.b.arena, name);
+            } else {
+                if (ref.schema) |name| try names.append(l.b.arena, std.mem.span(name));
+                if (ref.table) |name| try names.append(l.b.arena, std.mem.span(name));
+                try names.append(l.b.arena, column);
             }
-            return found;
+            return .{ .names = names.items, .quoted = ref.quoted != 0 };
         }
 
-        fn findNamedUnsupported(names: []const Table.Name, joined: []const u8, diag: ?*Diag) !?usize {
-            var found: ?usize = null;
-            for (names, 0..) |name, slot| {
-                if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
-                if (!std.ascii.eqlIgnoreCase(name.column, joined)) continue;
-                if (found != null) {
-                    Diag.setColumn(diag, name.column);
-                    return error.AmbiguousColumn;
+        const How = enum { named, dotted, quoted, path, leaf };
+
+        /// The one column that `wanted` fits. Those from `inner` on hide the others.
+        fn only(l: Lookup, comptime how: How, wanted: anytype) !?usize {
+            for ([_][2]usize{ .{ l.inner, l.names.len }, .{ 0, l.inner } }) |range| {
+                var found: ?usize = null;
+                for (l.names[range[0]..range[1]], range[0]..) |name, slot| {
+                    if (!try l.fits(how, name, wanted)) continue;
+                    if (found != null) {
+                        Diag.setColumn(l.b.programs.diag, switch (how) {
+                            .named => std.mem.span(wanted.column),
+                            else => name.column,
+                        });
+                        return error.AmbiguousColumn;
+                    }
+                    found = slot;
                 }
-                found = slot;
+                if (found) |slot| return slot;
             }
-            return found;
+            return null;
         }
 
-        fn findDottedUnsupported(arena: std.mem.Allocator, names: []const Table.Name, table: []const u8, column: []const u8, diag: ?*Diag) !?usize {
-            var found: ?usize = null;
-            for (names, 0..) |name, slot| {
-                if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
-                const dotted_match = name.column.len == table.len + 1 + column.len and
-                    name.column[table.len] == '.' and
-                    std.ascii.eqlIgnoreCase(name.column[0..table.len], table) and
-                    std.ascii.eqlIgnoreCase(name.column[table.len + 1 ..], column);
-                const quoted_match = if (tree.isMultiSegmentQuotedPath(name.column)) blk: {
-                    const segs = try tree.quotedPathSegments(arena, name.column);
-                    break :blk segs.len == 2 and
-                        std.ascii.eqlIgnoreCase(segs[0], table) and
-                        std.ascii.eqlIgnoreCase(segs[1], column);
-                } else false;
-                if (!dotted_match and !quoted_match) continue;
-                if (found != null) {
-                    Diag.setColumn(diag, name.column);
-                    return error.AmbiguousColumn;
+        fn fits(l: Lookup, comptime how: How, name: Table.Name, wanted: anytype) !bool {
+            if ((name.path.len > 0) != (how == .path or how == .leaf)) return false;
+            return switch (how) {
+                .named => (wanted.table != null or !name.using_hidden) and
+                    std.ascii.eqlIgnoreCase(name.column, std.mem.span(wanted.column)) and
+                    (wanted.table == null or std.ascii.eqlIgnoreCase(name.table, std.mem.span(wanted.table))),
+                .dotted => spells(name.column, wanted),
+                .quoted => tree.isMultiSegmentQuotedPath(name.column) and
+                    alike(try tree.quotedPathSegments(l.b.arena, name.column), wanted),
+                .path => alike(name.path, wanted),
+                .leaf => std.ascii.eqlIgnoreCase(name.path[name.path.len - 1], wanted),
+            };
+        }
+
+        fn alike(x: []const []const u8, y: []const []const u8) bool {
+            if (x.len != y.len) return false;
+            for (x, y) |one, other| if (!std.ascii.eqlIgnoreCase(one, other)) return false;
+            return true;
+        }
+
+        /// Whether `text` is the names with dots between them.
+        fn spells(text: []const u8, names: []const []const u8) bool {
+            var rest = text;
+            for (names, 0..) |name, i| {
+                if (i > 0) {
+                    if (rest.len == 0 or rest[0] != '.') return false;
+                    rest = rest[1..];
                 }
-                found = slot;
+                if (!std.ascii.startsWithIgnoreCase(rest, name)) return false;
+                rest = rest[name.len..];
             }
-            return found;
+            return rest.len == 0;
         }
     };
 

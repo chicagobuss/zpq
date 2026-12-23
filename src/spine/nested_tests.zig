@@ -148,6 +148,20 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], nameless) }, .{}, &said));
         if (case[1][0] == 'U') try t.expectEqualStrings("\"a\".\"b\"", said.column.get());
     }
+    // Here the path of field `"b"` of the group `"a"`, dotted, is how field `b` of the group `a` is written in quotes, and
+    // its own path in quotes is a column at the top.
+    const quotes = dir ++ "quoted_names.parquet";
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM $", "UnlabelledColumn" },
+        .{ "SELECT \"\"\"b\"\"\" FROM $", "UnlabelledColumn" },
+        .{ "SELECT \"\"\"b\"\"\" AS x, \"a\".\"b\" FROM $", "{\"x\":2,\"a.b\":1}\n" },
+        .{ "SELECT \"\"\"a\"\"\".\"\"\"b\"\"\" AS x FROM $", "{\"x\":3}\n" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var said: Diag = .{};
+        try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], quotes) }, .{}, &said));
+        if (case[1][0] == 'U') try t.expectEqualStrings("\"\"\"a\"\"\".\"\"\"b\"\"\"", said.column.get());
+    }
     // Here two fields have the same path and nobody else is called that, so they are told apart like two such columns
     // at the top.
     const same = dir ++ "same_path.parquet";

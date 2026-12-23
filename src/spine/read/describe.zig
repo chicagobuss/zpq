@@ -411,7 +411,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
                 may_lack.* = own > level;
                 level = own;
             }
-            const nameless = if (labels.names[i] == null and labels.taken[i]) try metadata.quotePath(a, leaf.path) else null;
+            const nameless = if (labels.names[i] == null and !labels.repeated[i]) try metadata.quotePath(a, leaf.path) else null;
             try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated, .nameless = nameless });
         }
     }

@@ -624,22 +624,18 @@ fn coercePlain(
             }
             return .{ .wide = out };
         },
-        .float => {
-            const len = plainLen(src);
-            const out = try a.alloc(f64, len);
-            const from_scale: u8 = switch (from) {
-                .decimal => |fd| @intCast(fd.scale),
-                else => 0,
-            };
+        .float => |width| {
+            const out = try a.alloc(f64, plainLen(src));
             for (out, 0..) |*dst, i| {
-                if (!c.isSet(keep, i) or !c.isSet(valid, i)) {
-                    dst.* = 0;
-                    continue;
-                }
+                dst.* = 0;
+                if (!c.isSet(keep, i) or !c.isSet(valid, i)) continue;
                 dst.* = switch (src) {
                     .double => |v| v[i],
-                    .int => |v| if (from == .decimal) ast.decimalToDouble(v[i], from_scale) else @floatFromInt(v[i]),
-                    .wide => |v| if (from == .decimal) ast.decimalToDouble(v[i], from_scale) else @floatFromInt(v[i]),
+                    inline .int, .wide => |v| switch (from) {
+                        .decimal => |d| ast.decimalToDouble(v[i], @intCast(d.scale)),
+                        // Rounded once: by way of a DOUBLE an integer could end up beside the nearest FLOAT.
+                        else => if (width == .f64) @floatFromInt(v[i]) else @as(f32, @floatFromInt(v[i])),
+                    },
                     else => return error.UnsupportedType,
                 };
             }

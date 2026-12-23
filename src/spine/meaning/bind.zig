@@ -51,11 +51,6 @@ pub fn bind(arena: std.mem.Allocator, programs: *Programs, catalog: Catalog, sql
 
     var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .known = first.sources.items };
     const table = try b.query(try parse(arena, programs.parse, sql));
-    for (table.columns, 0..) |name, i| for (table.columns[0..i]) |other| {
-        if (!std.ascii.eqlIgnoreCase(name.column, other.column)) continue;
-        Diag.setColumn(programs.diag, name.column);
-        return error.DuplicateOutputColumn;
-    };
     const sources = try arena.alloc(c.Source, b.sources.items.len);
     for (sources, b.sources.items) |*source, read| source.* = read.source;
     const relations = try needed(arena, b.relations.items, table.relation);
@@ -419,7 +414,7 @@ const Binder = struct {
                     const lm = b.programs.of(lk).field.meaning;
                     const rm = b.programs.of(rk).field.meaning;
                     if (!lm.eql(rm)) {
-                        const common = commonMeaning(lm, rm) orelse return error.UnsupportedType;
+                        const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
                         lk = try b.programs.coerce(lk, common);
                         rk = try b.programs.coerce(rk, common);
                     }
@@ -708,7 +703,8 @@ const Binder = struct {
     };
 
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
-    /// a `*` nobody can say what a column is to be called, so there it takes a free name.
+    /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
+    /// refused, in a subquery too.
     fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
         var items: std.ArrayList(Item) = .empty;
         const starred = for (list(columns)) |column| {
@@ -741,6 +737,11 @@ const Binder = struct {
             } else item.name = try sql_names.of(b.arena, node);
             try items.append(b.arena, item);
         }
+        for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
+            if (!std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
+            Diag.setColumn(b.programs.diag, item.name);
+            return error.DuplicateOutputColumn;
+        };
         return items.items;
     }
 
@@ -1019,62 +1020,50 @@ fn sumMeaning(arg: c.Meaning) error{UnsupportedType}!c.Meaning {
     };
 }
 
-fn intDigitsForBits(i: c.Meaning.Int) u16 {
-    return switch (i.bits) {
-        8 => 3,
-        16 => 5,
-        32 => 10,
-        else => if (i.signed) 19 else 20,
-    };
-}
+/// Digits before and after the point.
+const Digits = struct {
+    whole: u8,
+    scale: i8,
 
-fn commonDecimal(a_whole: u16, a_scale: i8, b_whole: u16, b_scale: i8) ?c.Meaning {
-    const scale = @max(a_scale, b_scale);
-    const whole = @max(a_whole, b_whole);
-    const prec = whole + @as(u16, @intCast(scale));
-    if (prec > 38) return null;
-    return .{ .decimal = .{ .precision = @intCast(@max(prec, 1)), .scale = scale } };
-}
+    fn of(m: c.Meaning) Digits {
+        return switch (m) {
+            .int => |i| .{ .scale = 0, .whole = switch (i.bits) {
+                8 => 3,
+                16 => 5,
+                32 => 10,
+                64 => if (i.signed) 19 else 20,
+                else => 38,
+            } },
+            .decimal => |d| .{ .scale = d.scale, .whole = d.precision - @as(u8, @intCast(d.scale)) },
+            else => unreachable,
+        };
+    }
+};
 
+/// The type two columns are compared or combined as, null where we have none. `Programs.coerce` takes them there.
 fn commonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
     if (a.eql(b)) return a;
-    switch (a) {
-        .int => |ai| switch (b) {
-            .int => |bi| {
-                if (ai.signed == bi.signed) return .{ .int = .{ .bits = @max(ai.bits, bi.bits), .signed = ai.signed } };
-                if ((!ai.signed and ai.bits == 64) or (!bi.signed and bi.bits == 64)) return null;
-                return c.Meaning.int64;
-            },
-            .decimal => |bd| return commonDecimal(
-                intDigitsForBits(ai),
-                0,
-                @as(u16, bd.precision) - @as(u16, @intCast(bd.scale)),
-                bd.scale,
-            ),
-            .float => return c.Meaning.float64,
-            else => return null,
-        },
-        .decimal => |ad| switch (b) {
-            .decimal => |bd| return commonDecimal(
-                @as(u16, ad.precision) - @as(u16, @intCast(ad.scale)),
-                ad.scale,
-                @as(u16, bd.precision) - @as(u16, @intCast(bd.scale)),
-                bd.scale,
-            ),
-            .int => |bi| return commonDecimal(
-                @as(u16, ad.precision) - @as(u16, @intCast(ad.scale)),
-                ad.scale,
-                intDigitsForBits(bi),
-                0,
-            ),
-            .float => return c.Meaning.float64,
-            else => return null,
-        },
-        .float => |af| switch (b) {
-            .float => |bf| return .{ .float = if (af == .f64 or bf == .f64) .f64 else if (af == .f32 or bf == .f32) .f32 else .f16 },
-            .int, .decimal => return c.Meaning.float64,
-            else => return null,
-        },
-        else => return null,
+    if (a == .int and b == .int) {
+        if (a.int.signed == b.int.signed) return if (a.int.bits > b.int.bits) a else b;
+        const signed, const unsigned = if (a.int.signed) .{ a.int, b.int } else .{ b.int, a.int };
+        return if (signed.bits > 64 or unsigned.bits == 64) c.Meaning.int128 else c.Meaning.int64;
     }
+    const exact = (a == .int or a == .decimal) and (b == .int or b == .decimal);
+    if (exact) {
+        const x: Digits = .of(a);
+        const y: Digits = .of(b);
+        const scale = @max(x.scale, y.scale);
+        const precision = @max(x.whole, y.whole) + @as(u8, @intCast(scale));
+        return if (precision > 38) null else .{ .decimal = .{ .precision = precision, .scale = scale } };
+    }
+    if (a != .float and b != .float) return null;
+    const float, const other = if (a == .float) .{ a.float, b } else .{ b.float, a };
+    return switch (other) {
+        .float => |f| if (float == .f64 or f == .f64) c.Meaning.float64 else c.Meaning.float32,
+        // An integer is rounded to the FLOAT it is compared with, as a condition does it and as DuckDB does.
+        .int => if (float == .f64) c.Meaning.float64 else c.Meaning.float32,
+        // Engines differ in how they round a DECIMAL to a FLOAT, so only a DOUBLE takes one.
+        .decimal => if (float == .f64) c.Meaning.float64 else null,
+        else => null,
+    };
 }

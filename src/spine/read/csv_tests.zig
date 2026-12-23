@@ -19,9 +19,9 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
 }
 test "spine read: CSV projection through the driver contract" {
     const fields: C.Schema = &.{
-        .{ .name = "id", .meaning = .{ .int = .{} } },  .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "s", .meaning = .text },
-        .{ .name = "u", .meaning = .{ .int = .{} } },   .{ .name = "f", .meaning = .{ .float = .f64 } },                .{ .name = "dec", .meaning = .text },
-        .{ .name = "ts", .meaning = .text }, .{ .name = "c", .meaning = .text },
+        .{ .name = "id", .meaning = .{ .int = .{} } }, .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "s", .meaning = .text },
+        .{ .name = "u", .meaning = .{ .int = .{} } },  .{ .name = "f", .meaning = .{ .float = .f64 } },                .{ .name = "dec", .meaning = .text },
+        .{ .name = "ts", .meaning = .text },           .{ .name = "c", .meaning = .text },
     };
     const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{});
     defer r.deinit();

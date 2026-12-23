@@ -433,14 +433,20 @@ test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and C
     defer a.free(got_txt);
     try t.expectEqualStrings("{\"f\":0.1,\"s\":\"0.1\"}\n", got_txt);
 
-    // 2. WHERE f = i on FLOAT(16777216.0) vs BIGINT(16777217): both widen to f32 in SQL/DuckDB or compare per core/filter!
-    // Check f = 16777216 matches row 1 and f = 16777217 (comparing FLOAT against BIGINT column i):
-    const sql_cmp = try std.fmt.allocPrint(a, "SELECT i FROM '{s}' WHERE f = i", .{path});
-    defer a.free(sql_cmp);
-    const got_cmp = try runJsonl(a, sql_cmp, 1);
-    defer a.free(got_cmp);
-    // In DuckDB & zpq core/filter, comparing FLOAT against BIGINT promotes BIGINT to FLOAT (f32), so 16777217 == 16777216.0f!
-    try t.expectEqualStrings("{\"i\":16777217}\n", got_cmp);
+    // 2. A FLOAT compared with a BIGINT rounds it to a FLOAT, as DuckDB does: 16777217 equals 16777216.0. A join of
+    // the two says the same, and so does what UNION ALL makes of them.
+    for ([_][2][]const u8{
+        .{ "SELECT i FROM '{s}' WHERE f = i", "{\"i\":16777217}\n" },
+        .{ "SELECT y.i FROM '{s}' AS x JOIN '{s}' AS y ON x.f = y.i", "{\"i\":16777217}\n" },
+        .{ "SELECT y.i FROM '{s}' AS x JOIN '{s}' AS y ON y.i = x.f", "{\"i\":16777217}\n" },
+        .{ "SELECT f AS v FROM '{s}' WHERE i = 0 UNION ALL SELECT i FROM '{s}' WHERE i > 0", "{\"v\":0.1}\n{\"v\":16777216}\n" },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", path);
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
 }
 
 test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, Parquet round-trip, and drift" {
@@ -514,7 +520,7 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         got_grp,
     );
 
-    // 4. Cross-width JOIN (u32 = u64) and UNION ALL (u32 + u64) via binder coercion (zero bind.zig edits!).
+    // 4. Cross-width JOIN (u32 = u64) and UNION ALL (u32 + u64) through the binder's coercion.
     const sql_join = try std.fmt.allocPrint(
         a,
         "SELECT a.u32, b.u64 FROM '{s}' a JOIN '{s}' b ON a.u32 = b.u64",
@@ -534,6 +540,15 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
     const got_union = try runJsonl(a, sql_union, 2);
     defer a.free(got_union);
     try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":18446744073709551615}\n", got_union);
+
+    // A BIGINT and a UBIGINT have only a wider type in common.
+    const signed = try std.mem.replaceOwned(u8, a,
+        \\SELECT b.u64 FROM (SELECT CAST(u32 AS BIGINT) AS n FROM '{s}') AS a JOIN '{s}' AS b ON a.n = b.u64
+    , "{s}", path);
+    defer a.free(signed);
+    const got_signed = try runJsonl(a, signed, 2);
+    defer a.free(got_signed);
+    try t.expectEqualStrings("{\"u64\":0}\n", got_signed);
 
     // 5. Parquet output preserves exact unsigned logical types (UINT8/16/32/64).
     const sql_pq = try std.fmt.allocPrint(a, "SELECT u8, u16, u32, u64 FROM '{s}'", .{path});

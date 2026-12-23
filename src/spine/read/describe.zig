@@ -21,43 +21,39 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const versions = try arena.alloc([]const u8, paths.len);
     const files = try arena.alloc(Snapshot.File, paths.len);
     const metas = try arena.alloc(schema.FileMetaData, paths.len);
-    var all: Columns = undefined;
+    const columns = try arena.alloc(Columns, paths.len);
     var footers = true;
-    var any_csv = false;
-    for (paths, files, metas, 0..) |path, *kept, *meta, i| {
+    for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         if (cloud) |t| {
             const obj = try store.Object.open(t, arena, path, meta, null);
             versions[i] = obj.version;
             kept.* = .{ .meta = meta, .len = obj.len };
+            continue;
+        }
+        const file = try fs.mapFile(path);
+        defer file.unmap();
+        versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
+        kept.* = .{ .len = file.bytes.len };
+        if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
+            footers = false;
+            const fields = try csvFields(arena, file.bytes);
+            const types = try arena.alloc(?[]const u8, fields.len);
+            @memset(types, null);
+            own.* = .{ .fields = fields, .unsupported = types };
         } else {
-            const file = try fs.mapFile(path);
-            defer file.unmap();
-            versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
-            kept.* = .{ .len = file.bytes.len };
-            if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
-                footers = false;
-                any_csv = true;
-                const fields = try csvFields(arena, file.bytes);
-                const types = try arena.alloc(?[]const u8, fields.len);
-                @memset(types, null);
-                const next: Columns = .{ .fields = fields, .unsupported = types };
-                if (i == 0) all = next else try all.merge(next);
-            } else {
-                meta.* = try parse(arena, try footerOf(arena, file.bytes));
-                kept.meta = meta;
-            }
-            file.intact(path) catch return error.SourceChanged;
-        }
-    }
-    if (any_csv and footers) return error.SchemaMismatch;
-    const settled = if (footers) try column_types.settle(arena, metas) else metas;
-    if (footers) {
-        for (settled, files, 0..) |*meta, *kept, i| {
+            meta.* = try parse(arena, try footerOf(arena, file.bytes));
             kept.meta = meta;
-            const next = try parquetColumns(arena, meta);
-            if (i == 0) all = next else try all.merge(next);
         }
+        file.intact(path) catch return error.SourceChanged;
     }
+    // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
+    const settled = if (footers) try column_types.settle(arena, metas) else metas;
+    for (settled, files, columns) |*meta, *kept, *own| if (kept.meta != null) {
+        kept.meta = meta;
+        own.* = try parquetColumns(arena, meta);
+    };
+    const all = columns[0];
+    for (columns[1..]) |next| try all.merge(next);
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
     for (all.unsupported, 0..) |ty, id| if (ty) |name_in_file| {
         try unsupported.append(arena, .{ .column = .of(id), .type = name_in_file });
@@ -224,5 +220,23 @@ test "spine read: a column of an unknown type keeps its place and says what it i
         }
         try t.expectEqualStrings(case.columns, text.items[0..@min(text.items.len, case.columns.len)]);
         try t.expect(src.facts != null);
+    }
+}
+
+test "spine read: a folder may hold CSV and Parquet files, whichever comes first" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const flat = try std.Io.Dir.cwd().readFileAlloc(io, "ci/fixtures/parquet/list_int64.parquet", a, .unlimited);
+    for ([_][2][]const u8{ .{ "a.csv", "b.parquet" }, .{ "b.csv", "a.parquet" } }) |names| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = names[0], .data = "id\n1\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = names[1], .data = flat });
+        const all = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*" });
+        // The other columns are missing from the CSV file, which only a look at both can tell.
+        try t.expectError(error.SchemaMismatch, describe(null, a, all));
     }
 }

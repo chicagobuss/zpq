@@ -204,25 +204,47 @@ test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 mode
             .statistics = .{ .min_value = le(@as(i32, 10)), .max_value = le(@as(i32, 10)), .null_count = 0 },
         } });
         const root: schema.SchemaElement = .{
-            .type = null, .type_length = null, .repetition_type = null, .name = "schema",
-            .num_children = 1, .scale = null, .precision = null, .field_id = null,
+            .type = null,
+            .type_length = null,
+            .repetition_type = null,
+            .name = "schema",
+            .num_children = 1,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
         };
         const stored_leaf: schema.SchemaElement = .{
-            .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "d",
-            .num_children = null, .scale = 1, .precision = 9, .field_id = null,
+            .type = .INT32,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "d",
+            .num_children = null,
+            .scale = 1,
+            .precision = 9,
+            .field_id = null,
             .logical_type = .{ .DECIMAL = .{ .scale = 1, .precision = 9 } },
         };
         const settled_leaf: schema.SchemaElement = .{
-            .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "d",
-            .num_children = null, .scale = 2, .precision = 10, .field_id = null,
+            .type = .INT64,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "d",
+            .num_children = null,
+            .scale = 2,
+            .precision = 10,
+            .field_id = null,
             .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 10 } },
         };
         var settled_elems: std.ArrayList(schema.SchemaElement) = .empty;
         try settled_elems.appendSlice(a, &.{ root, settled_leaf });
         const stored_elems = try a.dupe(schema.SchemaElement, &.{ root, stored_leaf });
         const meta: schema.FileMetaData = .{
-            .version = 2, .schema = settled_elems, .stored = stored_elems,
-            .num_rows = 4, .created_by = null, .row_groups = .empty,
+            .version = 2,
+            .schema = settled_elems,
+            .stored = stored_elems,
+            .num_rows = 4,
+            .created_by = null,
+            .row_groups = .empty,
         };
         const seg: cuts.Segment = .{ .n = 0, .rows = 4, .footer = .{ .meta = &meta, .rg = &rg } };
         // Cut for 1.00 (= 100 in settled scale-2) matches 1.0 (= 10 in stored scale-1) and keeps the chunk!
@@ -239,25 +261,48 @@ test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 mode
         var path: std.ArrayList([]const u8) = .empty;
         try path.append(a, "u");
         const root: schema.SchemaElement = .{
-            .type = null, .type_length = null, .repetition_type = null, .name = "schema",
-            .num_children = 1, .scale = null, .precision = null, .field_id = null,
+            .type = null,
+            .type_length = null,
+            .repetition_type = null,
+            .name = "schema",
+            .num_children = 1,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
         };
         const u32_leaf: schema.SchemaElement = .{
-            .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "u",
-            .num_children = null, .scale = null, .precision = null, .field_id = null,
+            .type = .INT32,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "u",
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
             .logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } },
         };
         var elems: std.ArrayList(schema.SchemaElement) = .empty;
         try elems.appendSlice(a, &.{ root, u32_leaf });
         const meta: schema.FileMetaData = .{
-            .version = 2, .schema = elems, .num_rows = 4, .created_by = null, .row_groups = .empty,
+            .version = 2,
+            .schema = elems,
+            .num_rows = 4,
+            .created_by = null,
+            .row_groups = .empty,
         };
 
         var rg_mod: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
         try rg_mod.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
-            .type = .INT32, .encodings = .empty, .path_in_schema = path, .codec = .UNCOMPRESSED,
-            .num_values = 4, .total_uncompressed_size = 0, .total_compressed_size = 0,
-            .data_page_offset = 0, .index_page_offset = null, .dictionary_page_offset = null,
+            .type = .INT32,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 4,
+            .total_uncompressed_size = 0,
+            .total_compressed_size = 0,
+            .data_page_offset = 0,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
             .statistics = .{
                 .min_value = le(@as(u32, 0)),
                 .max_value = le(@as(u32, std.math.maxInt(u32))),
@@ -272,9 +317,16 @@ test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 mode
         // Deprecated min/max on unsigned column: ignored -> conservative .some.
         var rg_dep: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
         try rg_dep.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
-            .type = .INT32, .encodings = .empty, .path_in_schema = path, .codec = .UNCOMPRESSED,
-            .num_values = 4, .total_uncompressed_size = 0, .total_compressed_size = 0,
-            .data_page_offset = 0, .index_page_offset = null, .dictionary_page_offset = null,
+            .type = .INT32,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 4,
+            .total_uncompressed_size = 0,
+            .total_compressed_size = 0,
+            .data_page_offset = 0,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
             .statistics = .{
                 .min = le(@as(i32, -1)),
                 .max = le(@as(i32, 10)),

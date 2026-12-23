@@ -2,7 +2,7 @@
 //! which columns a query reads (learn.zig).
 const std = @import("std");
 const C = @import("../contract.zig");
-const fs = @import("../../local_fs.zig");
+const fs = @import("host.zig").Fs;
 const schema = @import("../../core/schema.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
@@ -22,9 +22,52 @@ pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
     };
 }
 
+pub const MemoryFile = struct {
+    name: []const u8,
+    bytes: []const u8,
+};
+
 /// What stays comes from `arena`; all that is taken from `brief` is given back.
 pub fn describe(transport: ?*anyopaque, arena: A, brief: A, name: []const u8) !C.Source {
     return describeMany(transport, arena, brief, &.{name});
+}
+
+/// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
+pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8) !C.Source {
+    const found = for (entries) |f| {
+        if (std.mem.eql(u8, f.name, name)) break f;
+    } else return error.FileNotFound;
+    const paths = try arena.alloc([]const u8, 1);
+    paths[0] = try arena.dupe(u8, found.name);
+    // Caller-owned memory stays fixed for the query, so retries may replay it pinned.
+    const versions = try arena.alloc([]const u8, 1);
+    versions[0] = "memory";
+    const files = try arena.alloc(Snapshot.File, 1);
+    const metas = try arena.alloc(schema.FileMetaData, 1);
+    const columns = try arena.alloc(Columns, 1);
+    files[0] = .{ .len = found.bytes.len, .whole = found.bytes };
+    const footers = !isCsv(name, .auto);
+    if (!footers) {
+        columns[0] = try describeCsvBytes(arena, found.bytes, .{}, &files[0]);
+    } else {
+        const bytes = try metadata.footerOf(found.bytes);
+        metas[0] = try footer.schemaOf(arena, bytes, null);
+        files[0].meta = &metas[0];
+        files[0].footer_len = bytes.len;
+    }
+    var file_arena: std.heap.ArenaAllocator = .init(brief);
+    defer file_arena.deinit();
+    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false);
+}
+
+fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File) !Columns {
+    const described = try csvFields(arena, bytes, csv_opts);
+    kept.csv = described.cfg;
+    const types = try arena.alloc(?[]const u8, described.fields.len);
+    @memset(types, null);
+    const mismatch = try arena.alloc(bool, described.fields.len);
+    @memset(mismatch, false);
+    return .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
 }
 
 /// The files of several names, in the order of the names, as one source.
@@ -89,13 +132,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
         kept.* = .{ .len = file.bytes.len };
         if (isCsv(path, input_format)) {
             footers = false;
-            const described = try csvFields(arena, file.bytes, csv_opts);
-            kept.csv = described.cfg;
-            const types = try arena.alloc(?[]const u8, described.fields.len);
-            @memset(types, null);
-            const mismatch = try arena.alloc(bool, described.fields.len);
-            @memset(mismatch, false);
-            own.* = .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
+            own.* = try describeCsvBytes(arena, file.bytes, csv_opts, kept);
         } else {
             const bytes = try metadata.footerOf(file.bytes);
             meta.* = try footer.schemaOf(arena, bytes, like);
@@ -104,19 +141,35 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
         }
         file.intact(path) catch return error.SourceChanged;
     }
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null);
+}
+
+fn finishDescribe(
+    transport: ?*anyopaque,
+    arena: A,
+    file_arena: *std.heap.ArenaAllocator,
+    public_name: []const u8,
+    paths: []const []const u8,
+    versions: []const []const u8,
+    files: []Snapshot.File,
+    metas: []schema.FileMetaData,
+    columns: []Columns,
+    footers: bool,
+    remote: bool,
+) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
     snapshot.* = .{ .files = files };
     var source: C.Source = .{
-        .name = try arena.dupe(u8, store.publicName(name)),
+        .name = public_name,
         .schema = &.{},
         .paths = paths,
         .versions = versions,
         .opened = snapshot,
         .replayable = true,
-        .remote = cloud != null,
+        .remote = remote,
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    if (footers) try settle(transport, arena, &file_arena, source, metas);
+    if (footers) try settle(transport, arena, file_arena, source, metas);
     for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
         const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
         own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);

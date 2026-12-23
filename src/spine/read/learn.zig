@@ -5,7 +5,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
-const store = @import("object.zig");
+const host = @import("host.zig");
 const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
 const Footer = @import("footer.zig").Footer;
@@ -26,7 +26,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             continue;
         };
         f.footer = try footerOf(ctx, a, brief, source, i, described, ids);
-        if (source.remote) try (try store.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
+        if (source.remote) try (try host.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
         const footer = &f.footer.?;
         for (0..footer.kept.groups.len) |n| {
             if (sum == null) break;
@@ -67,6 +67,9 @@ pub fn footerOf(
         defer brief.free(bytes);
         return .read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns);
     }
+    if (snapshot.file(source, i)) |seen| if (seen.whole) |bytes| {
+        return readMapped(a, brief, described, bytes, columns);
+    };
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const path = source.paths[i];
@@ -96,9 +99,9 @@ pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]co
     const seen = snapshot.file(source, i).?;
     const at = seen.len - 8 - seen.footer_len;
     if (seen.whole) |all| return brief.dupe(u8, all[at..][0..seen.footer_len]);
-    const t = try store.Transport.of(ctx);
+    const t = try host.Transport.of(ctx);
     if (try t.keptFooter(brief, addr, version)) |bytes| return bytes;
-    const obj: store.Object = try .reopen(t, addr, version, seen.len, null);
+    const obj: host.Object = try .reopen(t, addr, version, seen.len, null);
     const bytes = try brief.alloc(u8, seen.footer_len);
     errdefer brief.free(bytes);
     var arena: std.heap.ArenaAllocator = .init(brief);

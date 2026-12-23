@@ -1,6 +1,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
-const fs = @import("../../local_fs.zig");
+const host = @import("host.zig");
+const fs = host.Fs;
 const metadata = @import("../../core/parquet/metadata.zig");
 const footers = @import("footer.zig");
 const P = @import("parquet.zig");
@@ -38,9 +39,33 @@ pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
     return m;
 }
 
+const Backing = union(enum) {
+    mapped: fs.Mapped,
+    bytes: []const u8,
+
+    fn slice(b: Backing) []const u8 {
+        return switch (b) {
+            .mapped => |m| m.bytes,
+            .bytes => |s| s,
+        };
+    }
+    fn intact(b: Backing, path: []const u8) !void {
+        switch (b) {
+            .mapped => |m| try m.intact(path),
+            .bytes => {},
+        }
+    }
+    fn unmap(b: Backing) void {
+        switch (b) {
+            .mapped => |m| m.unmap(),
+            .bytes => {},
+        }
+    }
+};
+
 const File = struct {
     path: []const u8,
-    map: fs.Mapped,
+    backing: Backing,
     footer: footers.Footer = undefined,
     batches: ?[]const Batch = null,
 };
@@ -109,7 +134,7 @@ const Local = struct {
             w.segment = .{ .n = p.n, .rows = b.rows };
         } else {
             _ = w.group_arena.reset(.free_all);
-            w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.map.bytes.len, r.plan);
+            w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
             w.segment = w.group.segment;
         }
         w.from = 0;
@@ -130,10 +155,10 @@ const Local = struct {
             w.letGo();
             return null;
         }
-        try file.map.intact(file.path);
+        try file.backing.intact(file.path);
         const step = try r.decode(w);
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
-        if (step.next == .passed) try file.map.intact(file.path);
+        if (step.next == .passed) try file.backing.intact(file.path);
         w.len = step.rows;
         return step.next;
     }
@@ -141,7 +166,7 @@ const Local = struct {
         const left = w.segment.rows - w.from;
         if (w.piece.csv) |b|
             return .{ .next = .{ .offer = try b.offer(w.scratch.allocator(), r.plan, r.cuts) }, .rows = left };
-        const bytes = w.piece.file.map.bytes;
+        const bytes = w.piece.file.backing.slice();
         if (r.plan.mode == .raw) {
             const span = w.group.spans[0];
             const part = bytes[span.start..][0..span.len];
@@ -177,7 +202,7 @@ const Local = struct {
             w.tiles.deinit();
             w.group_arena.deinit();
         }
-        for (r.files) |f| f.map.unmap();
+        for (r.files) |f| f.backing.unmap();
         r.arena.deinit();
         a.destroy(r);
     }
@@ -206,20 +231,24 @@ pub fn open(
     for (files, paths, 0..) |*f, path, i| {
         f.batches = null;
         f.path = path;
-        f.map = try map(path, snapshot.version(source, i));
-        r.files = files[0 .. i + 1];
         const snap = snapshot.file(source, i);
+        if (snap != null and snap.?.whole != null) {
+            f.backing = .{ .bytes = snap.?.whole.? };
+        } else {
+            f.backing = .{ .mapped = try map(path, snapshot.version(source, i)) };
+        }
+        r.files = files[0 .. i + 1];
+        const bytes = f.backing.slice();
         const is_csv = if (snap) |s| s.csv != null else blk: {
-            const fmt = if (ctx) |p| @as(*const @import("object.zig").Transport, @ptrCast(@alignCast(p))).input_format else .auto;
+            const fmt = if (ctx) |p| @as(*const host.Transport, @ptrCast(@alignCast(p))).input_format else .auto;
             break :blk @import("describe.zig").isCsv(path, fmt);
         };
         if (is_csv) {
             const cfg: snapshot.CsvConfig = if (snap) |s| s.csv.? else .{};
-            f.batches = try Batch.splitWith(a, f.map.bytes, source.schema, cfg);
+            f.batches = try Batch.splitWith(a, bytes, source.schema, cfg);
             total += f.batches.?.len;
             continue;
         }
-        const bytes = f.map.bytes;
         f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
         total += f.footer.kept.groups.len;
     }
@@ -243,7 +272,7 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const left = try f.footer.ahead(group_arena.allocator(), at, i, f.map.bytes.len, plan, cuts);
+            const left = try f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts);
             r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;

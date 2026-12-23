@@ -22,6 +22,7 @@ pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
 pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
+pub const MemoryFile = read.MemoryFile;
 pub const jsonl = @import("output/jsonl.zig");
 pub const json = @import("output/json.zig");
 pub const csv = @import("output/csv.zig");
@@ -42,6 +43,7 @@ pub const Query = struct {
     pub const Source = union(enum) {
         sql: []const u8,
         flags: FlagQuery,
+        memory: struct { sql: []const u8, files: []const MemoryFile },
     };
 
     /// What it keeps from first to last counts towards its memory limit like everything else: its meaning, its plans
@@ -69,6 +71,18 @@ pub const Query = struct {
         diag: ?*Diag,
     ) !void {
         return q.initSource(allocator, .{ .sql = sql }, null, settings, transport, diag);
+    }
+
+    /// Bind and plan a SQL query over caller-owned in-memory files (no local filesystem or network I/O).
+    pub fn initMemory(
+        q: *Query,
+        allocator: std.mem.Allocator,
+        sql: []const u8,
+        files: []const MemoryFile,
+        settings: choose.Settings,
+        diag: ?*Diag,
+    ) !void {
+        return q.initSource(allocator, .{ .memory = .{ .sql = sql, .files = files } }, null, settings, null, diag);
     }
 
     pub fn initSource(
@@ -124,6 +138,12 @@ pub const Query = struct {
                 files.inputs = fq.inputs;
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set, settings.copies);
             },
+            .memory => |m| {
+                const root = try admit.parseOne(arena, q.parse, m.sql, settings.admit);
+                if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
+                files.memory = m.files;
+                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
+            },
         }
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
@@ -154,12 +174,15 @@ pub const Query = struct {
         brief: std.mem.Allocator,
         /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
         inputs: ?[]const []const u8 = null,
+        /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
+        memory: ?[]const MemoryFile = null,
 
         fn catalog(files: *Files) bind.Catalog {
             return .{ .ctx = files, .describe = describe, .ordered_columns = isCsv };
         }
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
+            if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name);
             if (files.inputs) |all| return read.describeMany(files.transport, arena, files.brief, all);
             return read.describe(files.transport, arena, files.brief, name);
         }

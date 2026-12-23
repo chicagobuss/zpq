@@ -304,7 +304,7 @@ test "spine read: a CSV file has the same types, rows and first error however it
 
 /// A field like others of its column, but now and then one that isn't.
 fn writeField(out: *std.Io.Writer, random: std.Random, usual: usize) !void {
-    const kind = if (random.uintLessThan(u8, 60) == 0) random.uintLessThan(usize, 9) else usual;
+    const kind = if (random.uintLessThan(u8, 60) == 0) random.uintLessThan(usize, 10) else usual;
     if (random.uintLessThan(u8, 12) == 0) return;
     const quoted = random.uintLessThan(u8, 12) == 0;
     if (quoted) try out.writeByte('"');
@@ -316,7 +316,21 @@ fn writeField(out: *std.Io.Writer, random: std.Random, usual: usize) !void {
         1, 2 => try out.print("{d}", .{x}),
         3 => try out.print("{d}.{d:0>2}", .{ x % 1000, x / 1000 % 100 }),
         4 => try out.print("{d}.{d}", .{ x % 100_000, x % 7919 }),
-        5 => try out.print("20{d:0>2}-0{d}-1{d}", .{ x % 100, 1 + x % 9, x % 10 }),
+        5, 8 => {
+            // Now and then there is no such day or time, or not in nanoseconds.
+            const odd = random.uintLessThan(u8, 200) == 0;
+            const year = if (odd) random.uintLessThan(u32, 10_000) else 1900 + random.uintLessThan(u32, 200);
+            const month = if (odd) random.uintLessThan(u32, 14) else 1 + random.uintLessThan(u32, 12);
+            const days: u32 = if (odd) 32 else if (month < 8 and month % 2 == 1) 31 else 28;
+            try out.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ year, month, 1 + random.uintLessThan(u32, days) });
+            if (kind == 8) {
+                try out.writeByte(if (random.boolean()) ' ' else 'T');
+                try out.print("{d:0>2}:", .{random.uintLessThan(u32, if (odd) 25 else 24)});
+                try out.print("{d:0>2}:{d:0>2}", .{ random.uintLessThan(u32, 60), random.uintLessThan(u32, 60) });
+                if (random.boolean()) try out.print(".{d}", .{if (odd) x else x % 1_000_000});
+                if (random.uintLessThan(u8, 250) == 0) try out.writeAll("+01:30");
+            }
+        },
         6 => for (0..x % 90) |i| {
             const some = [_][]const u8{ "a", "0", "\u{e9}", "\u{4e16}", ".", " " };
             try out.writeAll(some[(x >> @intCast(i % 50)) % some.len]);
@@ -336,7 +350,7 @@ test "spine read: a CSV file's columns have the least types of their values, and
         const a = arena.allocator();
         const columns = random.intRangeAtMost(usize, 1, 7);
         var usual: [7]usize = undefined;
-        for (&usual) |*one| one.* = random.uintLessThan(usize, 8);
+        for (&usual) |*one| one.* = random.uintLessThan(usize, 9);
         const rows = random.uintLessThan(usize, 120);
         const returns = random.boolean();
         var written: std.Io.Writer.Allocating = .init(a);
@@ -399,6 +413,10 @@ test "spine read: a CSV file's columns have the least types of their values, and
                                 try t.expectEqual(types.parseDecimal(value.bytes, its.scale, its.int_digits).?, x);
                             },
                             .date => try t.expectEqual(types.parseDate(value.bytes).?, column.data.int[lane]),
+                            .timestamp => {
+                                const x = types.timestampValue(its, value.bytes).?;
+                                try t.expectEqual(x, column.data.int[lane]);
+                            },
                             .float64 => try t.expectEqual(types.parseFloat(value.bytes).?, column.data.double[lane]),
                             .string, .binary => try t.expectEqualStrings(value.bytes, column.data.bytes[lane]),
                             else => {},
@@ -411,6 +429,43 @@ test "spine read: a CSV file's columns have the least types of their values, and
             try t.expectEqual(records.items.len, row);
         };
     }
+}
+
+test "spine read: a CSV field that is almost a day or a time has the type that it has by itself" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var some: std.ArrayList([]const u8) = .empty;
+    for (0..15) |month| for (0..34) |day| {
+        for ([_][]const u8{ "2023", "2024", "1900" }) |year|
+            try some.append(a, try std.fmt.allocPrint(a, "{s}-{d:0>2}-{d:0>2}", .{ year, month, day }));
+    };
+    for ([_][]const u8{ "1677", "1678", "1699", "1700", "2199", "2200", "2262", "2263", "0000", "9999" }) |year|
+        try some.append(a, try std.fmt.allocPrint(a, "{s}-06-15", .{year}));
+    for (0..100) |n| for ([_][]const u8{ "{}:00:00", "00:{}:00", "00:00:{}" }) |form| {
+        const time = try std.mem.replaceOwned(u8, a, form, "{}", try std.fmt.allocPrint(a, "{d:0>2}", .{n}));
+        try some.append(a, try std.fmt.allocPrint(a, "2024-06-15 {s}", .{time}));
+    };
+    try some.appendSlice(a, &.{
+        "2024-6-15",                  "2024/06/15",                  "2024-06-1x",
+        "2024-06-150",                "-024-06-15",                  "2024-06--5",
+        "2024.06.15",                 "2024-06-15 ",                 "2024-06-15T01:02:03",
+        "2024-06-15t01:02:03",        "2024-06-15-01:02:03",         "2024-06-15 01-02-03",
+        "2024-06-15 01:02",           "2024-06-15 01:02:0",          "2024-06-15 01:02:03.",
+        "2024-06-15 01:02:03.1",      "2024-06-15 01:02:03.123456",  "2024-06-15 01:02:03;5",
+        "2024-06-15 01:02:03 5",      "2024-06-15 01:02:03.1234567", "2024-06-15 01:02:03.123456000",
+        "2024-06-15 01:02:03.12345x", "2024-06-15 01:02:03.1.2",     "2024-06-15 01:02:03Z",
+        "2024-06-15 01:02:03+01:00",  "2024-06-15 01:02:03.5Z",      "1500-06-15 01:02:03",
+        "2024-02-30 01:02:03",
+    });
+    for ([_][]const u8{ "2024-01-01", "2024-01-01 00:00:00" }) |usual| for (some.items) |one| {
+        errdefer std.debug.print("{s} among {s}\n", .{ one, usual });
+        var text: std.ArrayList(u8) = .empty;
+        for (0..9) |i| try text.print(a, "{s}\n", .{if (i == 3) one else usual});
+        const found = try csv.survey(a, t.allocator, text.items, .{ .from = 0, .columns = 1 });
+        const want = types.classify(usual, true).join(types.classify(one, true));
+        try t.expectEqual(if (want.kind == .string) types.Type{ .kind = .string } else want, found.types[0]);
+    };
 }
 
 test "spine read: only the columns asked for have the type of all values in a CSV file" {

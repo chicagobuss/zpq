@@ -88,8 +88,8 @@ pub const Records = struct {
     }
 
     /// Up to `most` records, and how many there were. `to` takes each field of a column that is read, with the number
-    /// of its record among these. `unread` says of each column how many from it on are not read. Of those only the
-    /// quotes are looked at, since a record with quotes that don't pair up is refused whatever a query reads.
+    /// of its record among these. `unread` says of each column how many from it on are not read. Those are gone past:
+    /// that their quotes pair up is known since the survey.
     fn take(r: *Records, a: A, unread: []const u32, to: *const Fill, most: usize) !usize {
         const columns = unread.len;
         var scratch: std.ArrayList(u8) = .empty;
@@ -111,16 +111,14 @@ pub const Records = struct {
             const field = try nextField(&r.s) orelse return error.CsvMalformed;
             if (blank(field, column, columns)) continue;
             if (column == columns) return error.CsvFieldCount;
-            if (field.has_quote) {
+            if (run == 0) if (field.has_quote) {
                 const text = try r.decoded(field, &scratch, a);
-                if (run == 0) {
-                    const own = text.bytes.ptr == scratch.items.ptr;
-                    // A long one isn't held twice: it stays where it is, and the next one gets other memory.
-                    const stays = own and text.bytes.len >= scan.long;
-                    if (stays) scratch = .empty;
-                    try to.take(rows, column, text, own and !stays);
-                }
-            } else if (run == 0) try to.plain(rows, column, field.start, field.end);
+                const own = text.bytes.ptr == scratch.items.ptr;
+                // A long one isn't held twice: it stays where it is, and the next one gets other memory.
+                const stays = own and text.bytes.len >= scan.long;
+                if (stays) scratch = .empty;
+                try to.take(rows, column, text, own and !stays);
+            } else try to.plain(rows, column, field.start, field.end);
             column += 1;
             if (!field.last) continue;
             if (column != columns) return error.CsvFieldCount;
@@ -146,7 +144,10 @@ pub const Records = struct {
             const field = try nextField(&r.s) orelse return error.CsvMalformed;
             if (blank(field, column, columns)) continue;
             if (column == columns) return error.CsvFieldCount;
-            try into.take(column, try r.decoded(field, &scratch, a));
+            if (field.has_quote and into.seen[column].at == .quotes)
+                scan.checkField(r.s.bytes[field.start..field.end], r.quote) catch |err| return named(err)
+            else
+                try into.take(column, try r.decoded(field, &scratch, a));
             column += 1;
             if (!field.last) continue;
             if (column != columns) return error.CsvFieldCount;
@@ -413,6 +414,8 @@ const Types = struct {
                 .part = its.scale,
                 .digits = its.sig,
             },
+            .date => .{ .at = .days },
+            .timestamp => .{ .at = if (its.tz) .all else .times },
             else => .{ .at = .all },
         };
     }

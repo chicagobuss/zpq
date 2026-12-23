@@ -132,8 +132,9 @@ pub const Field = struct {
 
 /// What the fields of a column have been so far, for `Scanner.skim`.
 pub const Seen = struct {
-    /// Which fields to stop at: those with a quote; those that aren't a number as small as the others; or all.
-    at: enum { quotes, numbers, all } = .all,
+    /// Which fields to stop at: those with a quote; those that aren't a number as small as the others; those that take
+    /// a calendar to tell whether they are a day, or a time without an offset; or all.
+    at: enum { quotes, numbers, days, times, all } = .all,
     /// How many digits a number without a point has at most. Of one with a point: before it, behind it and in all.
     plain: u32 = 0,
     whole: u32 = 0,
@@ -141,12 +142,26 @@ pub const Seen = struct {
     digits: u32 = 0,
 
     /// Whether the field from `from` to `end` of a block is one to go past.
-    inline fn passes(seen: *const Seen, marks: *const Marks, quotes: u64, from: u32, end: u32) bool {
+    inline fn passes(
+        seen: *const Seen,
+        block: *const [64]u8,
+        marks: *const Marks,
+        quotes: u64,
+        from: u32,
+        end: u32,
+    ) bool {
         const mask = (@as(u64, 1) << @intCast(end)) - (@as(u64, 1) << @intCast(from));
         if (quotes & mask != 0) return false;
         switch (seen.at) {
             .quotes => return true,
             .all => return mask == 0,
+            .days, .times => {
+                if (mask == 0) return true;
+                const text = block[from..end];
+                const strange = (mask & marks.strange) >> @intCast(from);
+                if (seen.at == .days) return text.len == 10 and isDay(text, strange);
+                return text.len >= 19 and isTime(text, strange);
+            },
             .numbers => {
                 if (mask == 0) return true;
                 const sign: u32 = @intCast(marks.signs >> @intCast(from) & 1);
@@ -165,6 +180,28 @@ pub const Seen = struct {
         }
     }
 };
+
+/// Whether `text` begins with a day that every type of days holds, such as 2024-02-28. `strange` says which bytes are
+/// no digits.
+inline fn isDay(text: []const u8, strange: u64) bool {
+    if (strange & 0x3ff != 0b00_1001_0000 or text[4] != '-' or text[7] != '-') return false;
+    const century = pair(text[0..2]);
+    const month = pair(text[5..7]);
+    const days: u32 = if (month == 2) 28 else 30;
+    return century -% 17 < 5 and month -% 1 < 12 and pair(text[8..10]) -% 1 < days;
+}
+
+/// Whether `text` is such a day with a time, such as 2024-02-28 13:14:15.123456, or with fewer digits behind the point.
+inline fn isTime(text: []const u8, strange: u64) bool {
+    if (!isDay(text, strange) or strange >> 10 & 0x1ff != 0b0_0100_1001) return false;
+    if (text[10] != ' ' and text[10] != 'T' or text[13] != ':' or text[16] != ':') return false;
+    if (pair(text[11..13]) > 23 or pair(text[14..16]) > 59 or pair(text[17..19]) > 59) return false;
+    return text.len == 19 or text.len -% 21 < 6 and strange >> 19 == 1 and text[19] == '.';
+}
+
+inline fn pair(digits: *const [2]u8) u32 {
+    return @as(u32, digits[0] - '0') * 10 + (digits[1] - '0');
+}
 
 /// What says in a block which fields are numbers.
 pub const Marks = struct {
@@ -313,6 +350,7 @@ pub const Scanner = struct {
             }
             if (s.block + 64 > s.bytes.len) return records;
             if (marks.block != s.block) marks.* = .of(s.bytes, s.block);
+            const block = s.bytes[s.block..][0..64];
             var from: u32 = @intCast(s.field_start - s.block);
             var i = column.*;
             const stops = while (s.pending != 0) {
@@ -320,7 +358,7 @@ pub const Scanner = struct {
                 const last = s.newline_bits >> @intCast(bit) & 1 != 0;
                 if (last != (i + 1 == seen.len)) break true;
                 const returned = last and bit > from and marks.returns >> @intCast(bit - 1) & 1 != 0;
-                if (!seen[i].passes(marks, s.quote_bits, from, bit - @intFromBool(returned))) break true;
+                if (!seen[i].passes(block, marks, s.quote_bits, from, bit - @intFromBool(returned))) break true;
                 s.pending &= s.pending - 1;
                 from = bit + 1;
                 i = if (last) 0 else i + 1;
@@ -390,12 +428,7 @@ pub fn decodeField(
     scratch: *std.ArrayList(u8),
     a: std.mem.Allocator,
 ) (Error || std.mem.Allocator.Error)!Text {
-    if (raw.len == 0 or raw[0] != quote) {
-        if (std.mem.indexOfScalar(u8, raw, quote) != null) return error.MalformedCsv;
-        return .{ .bytes = raw, .quoted = false };
-    }
-    if (raw.len < 2 or raw[raw.len - 1] != quote) return error.MalformedCsv;
-    const body = raw[1 .. raw.len - 1];
+    const body = try quotedBody(raw, quote) orelse return .{ .bytes = raw, .quoted = false };
     const first = std.mem.indexOfScalar(u8, body, quote) orelse return .{ .bytes = body, .quoted = true };
     scratch.clearRetainingCapacity();
     if (body.len < long)
@@ -403,16 +436,43 @@ pub fn decodeField(
     else
         try scratch.ensureTotalCapacityPrecise(a, body.len);
     scratch.appendSliceAssumeCapacity(body[0..first]);
-    var i = first;
-    while (i < body.len) : (i += 1) {
-        const c = body[i];
-        if (c == quote) {
-            if (i + 1 >= body.len or body[i + 1] != quote) return error.MalformedCsv;
-            i += 1;
-        }
-        scratch.appendAssumeCapacity(c);
-    }
+    scratch.items.len += try undoubled(body[first..], quote, scratch.unusedCapacitySlice().ptr);
     return .{ .bytes = scratch.items, .quoted = true };
+}
+
+/// Refuse what `decodeField` refuses, and copy nothing.
+pub fn checkField(raw: []const u8, quote: u8) Error!void {
+    if (try quotedBody(raw, quote)) |body| _ = try undoubled(body, quote, null);
+}
+
+/// What is between the quotes around a field; null if there are none.
+fn quotedBody(raw: []const u8, quote: u8) Error!?[]const u8 {
+    if (raw.len == 0 or raw[0] != quote) {
+        if (std.mem.indexOfScalar(u8, raw, quote) != null) return error.MalformedCsv;
+        return null;
+    }
+    if (raw.len < 2 or raw[raw.len - 1] != quote) return error.MalformedCsv;
+    return raw[1 .. raw.len - 1];
+}
+
+/// Copy `body` to `out`, which has room for all of it, with one quote for each doubled one, and return how many bytes
+/// that makes. A quote that isn't doubled is refused. Without `out` that is all it does.
+fn undoubled(body: []const u8, quote: u8, out: ?[*]u8) Error!usize {
+    var from: usize = 0;
+    var to: usize = 0;
+    inline for (.{ 64, 16, 1 }) |width| while (from + width <= body.len) {
+        const some: @Vector(width, u8) = body[from..][0..width].*;
+        // More than what counts: the next ones go over it.
+        if (out) |all| all[to..][0..width].* = some;
+        const quotes: @Int(.unsigned, width) = @bitCast(some == @as(@Vector(width, u8), @splat(quote)));
+        from += @ctz(quotes);
+        to += @ctz(quotes);
+        if (quotes == 0) continue;
+        if (from + 1 >= body.len or body[from + 1] != quote) return error.MalformedCsv;
+        from += 2;
+        to += 1;
+    };
+    return to;
 }
 
 /// Field `f`'s text, `raw` its bytes: `decodeField`, but a field without a quote byte is its own text, so most fields
@@ -694,6 +754,43 @@ test "csv review P2-4: a stray quote is reported as one, at its field, by the sc
         const got = (try parseChunked(a, csv, .{}, cuts)).malformed;
         try testing.expectEqual(want.kind, got.kind);
         try testing.expectEqual(want.offset, got.offset);
+    }
+}
+
+test "csv a quoted field of any length is read and refused as the reference does, wherever its quotes are" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const r = prng.random();
+    for (0..20_000) |_| {
+        defer _ = arena.reset(.retain_capacity);
+        var raw: std.ArrayList(u8) = .empty;
+        try raw.append(a, '"');
+        const most = r.uintAtMost(usize, 200);
+        const often = r.uintLessThan(u8, 40);
+        while (raw.items.len < most) {
+            if (r.uintLessThan(u8, 100) >= often)
+                try raw.append(a, 'a' + r.uintLessThan(u8, 26))
+            else
+                try raw.appendSlice(a, if (r.uintLessThan(u16, 500) == 0) "\"" else "\"\"");
+        }
+        try raw.append(a, '"');
+        errdefer std.debug.print("{s}\n", .{raw.items});
+        var scratch: std.ArrayList(u8) = .empty;
+        const got = decodeField(raw.items, '"', &scratch, a);
+        const checked = checkField(raw.items, '"');
+        switch (try reference.parse(a, raw.items, .{})) {
+            .malformed => {
+                try t.expectError(error.MalformedCsv, got);
+                try t.expectError(error.MalformedCsv, checked);
+            },
+            .records => |records| {
+                try t.expectEqualDeep(records[0][0], try got);
+                try checked;
+            },
+        }
     }
 }
 

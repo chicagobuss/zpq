@@ -96,13 +96,21 @@ pub const JoinIndex = struct {
         @memset(next, NONE);
 
         const ksrc: R.Source = .{ .columns = idx.key_tile.columns };
+        const row_hashes = try alloc.alloc(u64, row_count);
+        defer alloc.free(row_hashes);
+        const row_valid = try alloc.alloc(bool, row_count);
+        defer alloc.free(row_valid);
+        R.hash(ksrc, .{ .range = .{ .start = 0, .len = row_count } }, .distinct, row_hashes, row_valid);
+        const match = R.Source.Matcher.init(ksrc, ksrc, .distinct);
+
         var num_groups: usize = 0;
         const mask = grp_cap - 1;
         for (0..row_count) |r| {
-            const h = R.hash(ksrc, r, .distinct) orelse {
+            if (!row_valid[r]) {
                 idx.has_null_key = true;
                 continue;
-            };
+            }
+            const h = row_hashes[r];
             idx.non_null_key_rows += 1;
             var slot: usize = @intCast(h & mask);
             while (true) {
@@ -118,7 +126,7 @@ pub const JoinIndex = struct {
                     num_groups += 1;
                     break;
                 }
-                if (g.hash == h and R.equal(ksrc, r, ksrc, g.rep, .distinct)) {
+                if (g.hash == h and match.equal(r, g.rep)) {
                     next[g.tail] = @intCast(r);
                     g.tail = @intCast(r);
                     g.count += 1;
@@ -204,17 +212,21 @@ pub const JoinIndex = struct {
     }
 
     /// Lock-free lookup returning matching build row indices in build input order.
-    pub fn findMatches(self: *const JoinIndex, probe_key_cols: []const C.Column, probe_row: usize) []const u32 {
-        if (self.buckets.len == 0) return &.{};
-        const psrc: R.Source = .{ .columns = probe_key_cols };
-        const ksrc: R.Source = .{ .columns = self.key_tile.columns };
-        const h = R.hash(psrc, probe_row, .distinct) orelse return &.{};
+    /// Uses a precomputed probe hash/non-null flag and a `Matcher` resolved once per probe tile.
+    pub fn findMatches(
+        self: *const JoinIndex,
+        match: *const R.Source.Matcher,
+        hash_val: u64,
+        is_non_null: bool,
+        probe_row: usize,
+    ) []const u32 {
+        if (self.buckets.len == 0 or !is_non_null) return &.{};
         const mask = self.buckets.len - 1;
-        var slot: usize = @intCast(h & mask);
+        var slot: usize = @intCast(hash_val & mask);
         while (true) {
             const b = self.buckets[slot];
             if (b.count == 0) return &.{};
-            if (b.hash == h and R.equal(psrc, probe_row, ksrc, self.order[b.first_pos], .distinct)) {
+            if (b.hash == hash_val and match.equal(probe_row, self.order[b.first_pos])) {
                 return self.order[b.first_pos..][0..b.count];
             }
             slot = (slot + 1) & mask;

@@ -31,7 +31,9 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     // Without keys there is one group, even over no rows at all.
     if (plan.keys.len == 0) {
         const nothing: rows.Source = .{ .columns = &.{} };
-        _ = try s.workers[0].own.find(nothing, 0, rows.hash(nothing, 0, .equal).?, .{ .segment = 0, .row = 0 });
+        var h: [1]u64 = undefined;
+        rows.hash(nothing, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
+        _ = try s.workers[0].own.find(nothing, 0, h[0], .{ .segment = 0, .row = 0 });
     }
     return stage.running(Group, s);
 }
@@ -54,6 +56,7 @@ const Group = struct {
         done: Part = .{},
 
         pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+            if (input.len == 0) return .{};
             const s = w.shared;
             _ = w.scratch.reset(.retain_capacity);
             const a = w.scratch.allocator();
@@ -63,13 +66,32 @@ const Group = struct {
 
             const lanes = try a.alloc(u32, input.len);
             const groups = try a.alloc(u32, input.len);
+            const hashes = try a.alloc(u64, input.len);
             var n: usize = 0;
+            if (input.keep.len == 0) {
+                n = input.len;
+                for (lanes, 0..) |*l, row| l.* = @intCast(row);
+            } else {
+                for (0..input.len) |row| if (rows.valid(input.keep, row)) {
+                    lanes[n] = @intCast(row);
+                    n += 1;
+                };
+            }
+            if (n == 0) return .{};
+
             const source: rows.Source = .{ .columns = keys };
-            for (0..input.len) |row| if (rows.valid(input.keep, row)) {
-                lanes[n] = @intCast(row);
-                groups[n] = try w.own.find(source, row, rows.hash(source, row, .equal).?, try input.position(row));
-                n += 1;
-            };
+            const indices: rows.Indices = if (input.keep.len == 0)
+                .{ .range = .{ .start = 0, .len = n } }
+            else
+                .{ .lanes = lanes[0..n] };
+            rows.hash(source, indices, .equal, hashes[0..n], null);
+            const match = rows.Source.Matcher.init(.{ .set = &w.own.keys }, source, .equal);
+
+            // No other row's position is larger, so none of them overflows either.
+            _ = try input.position(lanes[n - 1]);
+            for (lanes[0..n], hashes[0..n], groups[0..n]) |row, hash, *g| {
+                g.* = try w.own.findMatched(&match, row, hash, .{ .segment = input.segment, .row = input.first + row });
+            }
             for (s.plan.calls, w.own.totals) |call, *totals| {
                 const arg: ?c.Column = if (call.arg) |program| try s.evaluator.eval(program, input, lease) else null;
                 try totals.add(s.lease.allocator, groups[0..n], lanes[0..n], arg);

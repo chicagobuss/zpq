@@ -369,11 +369,13 @@ test "shared Accum owns NULL, overflow, exact double, and partial merges" {
     defer part.deinit();
     const key_col = [_]c.Column{.{ .data = .{ .int = &.{42} } }};
     const src: rows.Source = .{ .columns = &key_col };
-    const g = try part.find(src, 0, rows.hash(src, 0, .equal).?, .{ .segment = 2, .row = 0 });
+    var h: [1]u64 = undefined;
+    rows.hash(src, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
+    const g = try part.find(src, 0, h[0], .{ .segment = 2, .row = 0 });
     // Another worker saw the same key earlier in the file, and that is where the group belongs.
     var other = try groups.Part.init(a, step_plan, part_schema);
     defer other.deinit();
-    _ = try other.find(src, 0, rows.hash(src, 0, .equal).?, .{ .segment = 0, .row = 5 });
+    _ = try other.find(src, 0, h[0], .{ .segment = 0, .row = 5 });
     try part.take(&other, 0, 1);
     try t.expectEqual(1, part.hashes.items.len);
     try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.keys.positions.items[g]);

@@ -114,20 +114,26 @@ pub const Part = struct {
     /// The number of the group with the key in `row` of `source`. A key not seen before gets the next number, and
     /// `at` as its first position.
     pub fn find(part: *Part, source: rows.Source, row: usize, hash: u64, at: c.Position) !u32 {
+        const match = rows.Source.Matcher.init(.{ .set = &part.keys }, source, .equal);
+        return part.findMatched(&match, row, hash, at);
+    }
+
+    /// Same as `find`, using a `Matcher` pre-resolved once for the whole tile or part.
+    pub fn findMatched(part: *Part, match: *const rows.Source.Matcher, row: usize, hash: u64, at: c.Position) !u32 {
         if (part.hashes.items.len * 2 >= part.slots.len) try part.grow();
         const mask = part.slots.len - 1;
         var slot: usize = @truncate(hash);
         while (true) : (slot +%= 1) {
             const group = part.slots[slot & mask];
             if (group == 0) break;
-            if (part.hashes.items[group - 1] == hash and part.has(group - 1, source, row)) return group - 1;
+            if (part.hashes.items[group - 1] == hash and match.equal(group - 1, row)) return group - 1;
         }
         const a = part.a.?;
         const group: u32 = @intCast(part.hashes.items.len);
         try part.hashes.ensureUnusedCapacity(a, 1);
         try part.keys.positions.ensureUnusedCapacity(a, 1);
         for (part.totals) |*totals| try totals.addGroup(a);
-        try part.keys.appendFrom(source, row);
+        try part.keys.appendFrom(match.b, row);
         part.keys.positions.appendAssumeCapacity(at);
         // Zeros of both signs are one key, and so are all NaNs. Which one came first is not worth remembering.
         for (part.keys.cols) |*column| if (column.data == .double) {
@@ -141,9 +147,10 @@ pub const Part = struct {
 
     /// Add the groups of `other` whose hash falls to share `n` of `of`.
     pub fn take(part: *Part, other: *const Part, n: usize, of: usize) !void {
+        const match = rows.Source.Matcher.init(.{ .set = &part.keys }, .{ .set = &other.keys }, .equal);
         for (other.hashes.items, other.keys.positions.items, 0..) |hash, at, group| {
             if (@as(u128, hash) * of >> 64 != n) continue;
-            const to = try part.find(.{ .set = &other.keys }, group, hash, at);
+            const to = try part.findMatched(&match, group, hash, at);
             const first = &part.keys.positions.items[to];
             if (at.before(first.*)) first.* = at;
             for (part.totals, other.totals) |*totals, more| try totals.merge(part.a.?, to, more, group);
@@ -163,10 +170,6 @@ pub const Part = struct {
     /// Where the group that is number `n` after sorting began.
     fn start(part: Part, n: usize) c.Position {
         return part.keys.positions.items[part.sorted[n]];
-    }
-
-    fn has(part: *const Part, group: usize, source: rows.Source, row: usize) bool {
-        return rows.equal(.{ .set = &part.keys }, group, source, row, .equal);
     }
 
     fn grow(part: *Part) !void {
@@ -287,14 +290,63 @@ pub const Totals = struct {
             for (groups) |group| t.seen.items[group] += 1;
             return;
         };
-        for (groups, lanes) |group, lane| {
-            const value = rows.value(column, lane) orelse continue;
-            t.seen.items[group] += 1;
-            switch (t.is) {
-                .count => {},
-                .int => t.int.items[group] += value.int,
-                .double => try t.double.items[group].add(a, value.double),
-            }
+        const seen = t.seen.items;
+        switch (t.is) {
+            .count => {
+                if (column.valid.len == 0) {
+                    for (groups) |group| seen[group] += 1;
+                } else {
+                    for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
+                        seen[group] += 1;
+                    };
+                }
+            },
+            .int => {
+                const sums = t.int.items;
+                if (column.data == .int) {
+                    const vals = column.data.int;
+                    if (column.valid.len == 0) {
+                        for (groups, lanes) |group, lane| {
+                            seen[group] += 1;
+                            sums[group] += vals[lane];
+                        }
+                    } else {
+                        for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
+                            seen[group] += 1;
+                            sums[group] += vals[lane];
+                        };
+                    }
+                    return;
+                }
+                for (groups, lanes) |group, lane| {
+                    const value = rows.value(column, lane) orelse continue;
+                    seen[group] += 1;
+                    sums[group] += value.int;
+                }
+            },
+            .double => {
+                const sums = t.double.items;
+                if (column.data == .double) {
+                    const vals = column.data.double;
+                    if (column.valid.len == 0) {
+                        for (groups, lanes) |group, lane| {
+                            seen[group] += 1;
+                            try sums[group].add(a, vals[lane]);
+                        }
+                    } else {
+                        for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
+                            seen[group] += 1;
+                            try sums[group].add(a, vals[lane]);
+                        };
+                    }
+                    return;
+                }
+                for (groups, lanes) |group, lane| {
+                    const value = rows.value(column, lane) orelse continue;
+                    seen[group] += 1;
+                    try sums[group].add(a, value.double);
+                }
+            },
         }
     }
 

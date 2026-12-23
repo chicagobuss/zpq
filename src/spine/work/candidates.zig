@@ -58,11 +58,11 @@ const Candidates = struct {
             // A text with two codes would have its rows split between them. Two texts with one hash look the same
             // here, which costs a proof but never makes one.
             const hashes = try a.alloc(u64, texts[0].data.text.len);
+            rows.hash(.{ .columns = &texts }, .{ .range = .{ .start = 0, .len = hashes.len } }, .equal, hashes, null);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             try seen.ensureTotalCapacity(a, @intCast(hashes.len));
-            for (hashes, 0..) |*hash, code| {
-                hash.* = rows.hash(.{ .columns = &texts }, code, .equal).?;
-                if (seen.getOrPutAssumeCapacity(hash.*).found_existing) return no_proof;
+            for (hashes) |hash| {
+                if (seen.getOrPutAssumeCapacity(hash).found_existing) return no_proof;
             }
 
             const counts = try a.alloc(u64, hashes.len);
@@ -84,7 +84,9 @@ const Candidates = struct {
             if (room < order.len) w.missed += counts[order[room]];
             if (nulls > 0) {
                 const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .text = &.{""} } }};
-                try w.keep(.{ .columns = &absent }, 0, rows.hash(.{ .columns = &absent }, 0, .equal).?, nulls, at);
+                var h: [1]u64 = undefined;
+                rows.hash(.{ .columns = &absent }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
+                try w.keep(.{ .columns = &absent }, 0, h[0], nulls, at);
             }
             return .{};
         }

@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 const rows = @This();
 
 const hash_seed: u64 = 0x9e37_79b9_7f4a_7c15;
+const null_hash: u64 = 0x517c_c1b7_2722_0a95;
+const dict_hash_stack_max: usize = 1024;
 
 pub const Nulls = enum { equal, distinct };
 
@@ -61,16 +63,60 @@ pub const Source = union(enum) {
             .set => |s| s.value(col_idx, row),
         };
     }
+
+    /// Pre-resolved key comparator for a fixed pair of sources and NULL semantics.
+    /// Picks each column's storage/type comparator once per tile instead of per row.
+    /// Safe across `RowSet` growth because it holds the `Source` pointer, not backing slices.
+    pub const Matcher = struct {
+        a: Source,
+        b: Source,
+        nulls: Nulls,
+        n: usize,
+        ok: bool,
+        fns: [4]ColEq = undefined,
+
+        const ColEq = *const fn (Source, Source, usize, usize, usize) bool;
+
+        pub fn init(a: Source, b: Source, nulls: Nulls) Matcher {
+            const n = a.colCount();
+            if (n != b.colCount()) return .{ .a = a, .b = b, .nulls = nulls, .n = n, .ok = false };
+            var m: Matcher = .{ .a = a, .b = b, .nulls = nulls, .n = n, .ok = true };
+            if (n <= m.fns.len) {
+                for (0..n) |ci| {
+                    const ty = a.colType(ci);
+                    if (ty != b.colType(ci)) {
+                        m.ok = false;
+                        return m;
+                    }
+                    m.fns[ci] = resolveColEq(storageOf(a, ci), storageOf(b, ci), ty, nulls);
+                }
+            }
+            return m;
+        }
+
+        pub inline fn equal(m: *const Matcher, a_row: usize, b_row: usize) bool {
+            if (!m.ok) return false;
+            if (m.n <= m.fns.len) {
+                for (0..m.n) |ci| {
+                    if (!m.fns[ci](m.a, m.b, ci, a_row, b_row)) return false;
+                }
+                return true;
+            }
+            return rows.equal(m.a, a_row, m.b, b_row, m.nulls);
+        }
+    };
 };
 
 pub const Indices = union(enum) {
     rows: []const usize,
+    lanes: []const u32,
     opt: []const ?usize,
     range: struct { start: usize, len: usize },
 
     fn count(self: Indices) usize {
         return switch (self) {
             .rows => |r| r.len,
+            .lanes => |r| r.len,
             .opt => |r| r.len,
             .range => |r| r.len,
         };
@@ -79,6 +125,7 @@ pub const Indices = union(enum) {
     fn at(self: Indices, i: usize) ?usize {
         return switch (self) {
             .rows => |r| r[i],
+            .lanes => |r| r[i],
             .opt => |r| r[i],
             .range => |r| r.start + i,
         };
@@ -193,33 +240,310 @@ pub fn order(a: ?Value, b: ?Value, desc: bool, nulls_first: bool) std.math.Order
     return if (desc) raw.invert() else raw;
 }
 
-/// Composite key hash matching `equal`. Returns `null` iff `nulls == .distinct`
-/// and any column in `row` is NULL.
-pub fn hash(src: Source, row: usize, nulls: Nulls) ?u64 {
-    var h = std.hash.Wyhash.init(hash_seed);
-    for (0..src.colCount()) |ci| {
-        const v = src.valAt(ci, row) orelse {
-            if (nulls == .distinct) return null;
-            h.update(&.{0});
-            continue;
-        };
-        const tag: u8 = @as(u8, @backingInt(@as(C.Type, v))) + 1;
-        h.update(&.{tag});
-        switch (v) {
-            .boolean => |b| h.update(&.{@intFromBool(b)}),
-            .int => |x| h.update(std.mem.asBytes(&x)),
-            .double => |x| {
-                const bits = canonDoubleBits(x);
-                h.update(std.mem.asBytes(&bits));
+const ColStorage = enum { set, plain, dict };
+
+fn storageOf(src: Source, ci: usize) ColStorage {
+    return switch (src) {
+        .set => .set,
+        .columns => |cols| if (cols[ci].data == .dictionary) .dict else .plain,
+    };
+}
+
+fn resolveColEq(a_st: ColStorage, b_st: ColStorage, ty: C.Type, nulls: Nulls) Source.Matcher.ColEq {
+    switch (a_st) {
+        inline else => |as| switch (b_st) {
+            inline else => |bs| switch (ty) {
+                inline else => |t| return if (nulls == .equal)
+                    &colEqFn(as, bs, t, .equal)
+                else
+                    &colEqFn(as, bs, t, .distinct),
             },
-            .text => |s| {
-                const len: u64 = s.len;
-                h.update(std.mem.asBytes(&len));
-                h.update(s);
+        },
+    }
+}
+
+inline fn readValid(comptime st: ColStorage, src: Source, ci: usize, row: usize) bool {
+    return switch (st) {
+        .set => src.set.cols[ci].isValidAt(row),
+        .plain, .dict => valid(src.columns[ci].valid, row),
+    };
+}
+
+inline fn readTyped(comptime st: ColStorage, comptime ty: C.Type, src: Source, ci: usize, row: usize) @FieldType(Value, @tagName(ty)) {
+    return switch (st) {
+        .set => switch (ty) {
+            .boolean => src.set.cols[ci].data.boolean.items[row],
+            .int => src.set.cols[ci].data.int.items[row],
+            .double => src.set.cols[ci].data.double.items[row],
+            .text => blk: {
+                const sp = src.set.cols[ci].data.text.items[row];
+                break :blk src.set.text_bytes.items[sp.start .. sp.start + sp.len];
+            },
+        },
+        .plain => @field(src.columns[ci].data, @tagName(ty))[row],
+        .dict => blk: {
+            const d = src.columns[ci].data.dictionary;
+            break :blk @field(d.values, @tagName(ty))[d.codes[row]];
+        },
+    };
+}
+
+inline fn scalarEqual(comptime ty: C.Type, a: @FieldType(Value, @tagName(ty)), b: @FieldType(Value, @tagName(ty))) bool {
+    return switch (ty) {
+        .boolean, .int => a == b,
+        .double => canonDoubleBits(a) == canonDoubleBits(b),
+        .text => bytes.keyEql(a, b),
+    };
+}
+
+fn colEqFn(
+    comptime a_st: ColStorage,
+    comptime b_st: ColStorage,
+    comptime ty: C.Type,
+    comptime nulls: Nulls,
+) fn (Source, Source, usize, usize, usize) bool {
+    return struct {
+        fn cmp(a: Source, b: Source, ci: usize, a_row: usize, b_row: usize) bool {
+            const av = readValid(a_st, a, ci, a_row);
+            const bv = readValid(b_st, b, ci, b_row);
+            if (!av or !bv) {
+                return if (nulls == .distinct) false else (!av and !bv);
+            }
+            return scalarEqual(ty, readTyped(a_st, ty, a, ci, a_row), readTyped(b_st, ty, b, ci, b_row));
+        }
+    }.cmp;
+}
+
+inline fn mix64(x: u64) u64 {
+    var z = x +% 0x9e37_79b9_7f4a_7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+inline fn combineHash(acc: u64, h: u64) u64 {
+    return mix64(acc ^ (h +% 0x9e37_79b9_7f4a_7c15 +% (acc << 6) +% (acc >> 2)));
+}
+
+inline fn writeHash(comptime first: bool, dst: *u64, h: u64) void {
+    dst.* = if (first) h else combineHash(dst.*, h);
+}
+
+inline fn hashScalar(comptime ty: C.Type, val: @FieldType(Value, @tagName(ty))) u64 {
+    return switch (ty) {
+        .boolean => mix64(@as(u64, 1) + @intFromBool(val)),
+        .int => mix64(@bitCast(val)),
+        .double => mix64(canonDoubleBits(val)),
+        .text => std.hash.Wyhash.hash(hash_seed, val),
+    };
+}
+
+inline fn rowOfIndex(indices: Indices, comptime idx_tag: std.meta.Tag(Indices), i: usize) usize {
+    return switch (idx_tag) {
+        .range => indices.range.start + i,
+        .lanes => indices.lanes[i],
+        .rows => indices.rows[i],
+        .opt => indices.opt[i].?,
+    };
+}
+
+fn hashPlainCol(
+    comptime ty: C.Type,
+    comptime first: bool,
+    comptime nulls: Nulls,
+    vals: []const @FieldType(Value, @tagName(ty)),
+    valid_bits: []const u64,
+    indices: Indices,
+    out: []u64,
+    valid_out: ?[]bool,
+) void {
+    const n = indices.count();
+    switch (indices) {
+        inline else => |_, idx_tag| {
+            if (valid_bits.len == 0) {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    writeHash(first, &out[i], hashScalar(ty, vals[r]));
+                }
+            } else {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    if (!valid(valid_bits, r)) {
+                        if (nulls == .distinct) {
+                            if (valid_out) |vo| vo[i] = false;
+                            if (first) out[i] = 0;
+                        } else {
+                            writeHash(first, &out[i], null_hash);
+                        }
+                    } else {
+                        writeHash(first, &out[i], hashScalar(ty, vals[r]));
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn hashDictCol(
+    comptime ty: C.Type,
+    comptime first: bool,
+    comptime nulls: Nulls,
+    dict_vals: []const @FieldType(Value, @tagName(ty)),
+    codes: []const u32,
+    valid_bits: []const u64,
+    indices: Indices,
+    out: []u64,
+    valid_out: ?[]bool,
+) void {
+    const n = indices.count();
+    if (dict_vals.len <= dict_hash_stack_max) {
+        var table: [dict_hash_stack_max]u64 = undefined;
+        for (dict_vals, 0..) |v, c| table[c] = hashScalar(ty, v);
+        switch (indices) {
+            inline else => |_, idx_tag| {
+                if (valid_bits.len == 0) {
+                    for (0..n) |i| {
+                        const r = rowOfIndex(indices, idx_tag, i);
+                        writeHash(first, &out[i], table[codes[r]]);
+                    }
+                } else {
+                    for (0..n) |i| {
+                        const r = rowOfIndex(indices, idx_tag, i);
+                        if (!valid(valid_bits, r)) {
+                            if (nulls == .distinct) {
+                                if (valid_out) |vo| vo[i] = false;
+                                if (first) out[i] = 0;
+                            } else {
+                                writeHash(first, &out[i], null_hash);
+                            }
+                        } else {
+                            writeHash(first, &out[i], table[codes[r]]);
+                        }
+                    }
+                }
             },
         }
+        return;
     }
-    return h.final();
+
+    switch (indices) {
+        inline else => |_, idx_tag| {
+            if (valid_bits.len == 0) {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    writeHash(first, &out[i], hashScalar(ty, dict_vals[codes[r]]));
+                }
+            } else {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    if (!valid(valid_bits, r)) {
+                        if (nulls == .distinct) {
+                            if (valid_out) |vo| vo[i] = false;
+                            if (first) out[i] = 0;
+                        } else {
+                            writeHash(first, &out[i], null_hash);
+                        }
+                    } else {
+                        writeHash(first, &out[i], hashScalar(ty, dict_vals[codes[r]]));
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn hashSetCol(
+    comptime ty: C.Type,
+    comptime first: bool,
+    comptime nulls: Nulls,
+    set: *const RowSet,
+    ci: usize,
+    indices: Indices,
+    out: []u64,
+    valid_out: ?[]bool,
+) void {
+    const n = indices.count();
+    const col = &set.cols[ci];
+    switch (indices) {
+        inline else => |_, idx_tag| {
+            if (!col.has_null) {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    writeHash(first, &out[i], hashScalar(ty, readTyped(.set, ty, .{ .set = set }, ci, r)));
+                }
+            } else {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    if (!col.isValidAt(r)) {
+                        if (nulls == .distinct) {
+                            if (valid_out) |vo| vo[i] = false;
+                            if (first) out[i] = 0;
+                        } else {
+                            writeHash(first, &out[i], null_hash);
+                        }
+                    } else {
+                        writeHash(first, &out[i], hashScalar(ty, readTyped(.set, ty, .{ .set = set }, ci, r)));
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn hashOneColumn(
+    comptime first: bool,
+    comptime nulls: Nulls,
+    src: Source,
+    ci: usize,
+    indices: Indices,
+    out: []u64,
+    valid_out: ?[]bool,
+) void {
+    switch (src) {
+        .columns => |cols| {
+            const col = cols[ci];
+            switch (col.data) {
+                .boolean => |v| hashPlainCol(.boolean, first, nulls, v, col.valid, indices, out, valid_out),
+                .int => |v| hashPlainCol(.int, first, nulls, v, col.valid, indices, out, valid_out),
+                .double => |v| hashPlainCol(.double, first, nulls, v, col.valid, indices, out, valid_out),
+                .text => |v| hashPlainCol(.text, first, nulls, v, col.valid, indices, out, valid_out),
+                .dictionary => |d| switch (d.values) {
+                    .boolean => |v| hashDictCol(.boolean, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                    .int => |v| hashDictCol(.int, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                    .double => |v| hashDictCol(.double, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                    .text => |v| hashDictCol(.text, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                },
+                .omitted => unreachable,
+            }
+        },
+        .set => |set| switch (set.cols[ci].ty) {
+            .boolean => hashSetCol(.boolean, first, nulls, set, ci, indices, out, valid_out),
+            .int => hashSetCol(.int, first, nulls, set, ci, indices, out, valid_out),
+            .double => hashSetCol(.double, first, nulls, set, ci, indices, out, valid_out),
+            .text => hashSetCol(.text, first, nulls, set, ci, indices, out, valid_out),
+        },
+    }
+}
+
+/// Column-at-a-time composite key hashing matching `equal` and `Source.Matcher`.
+/// Fills `out[0..indices.count()]`. When `nulls == .distinct` and `valid_out` is given,
+/// sets `valid_out[i] = false` iff any key column of row `i` is NULL (and `true` otherwise).
+pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: ?[]bool) void {
+    const n = indices.count();
+    if (n == 0) return;
+    if (valid_out) |vo| @memset(vo[0..n], true);
+    const n_cols = src.colCount();
+    if (n_cols == 0) {
+        @memset(out[0..n], hash_seed);
+        return;
+    }
+    if (nulls == .equal) {
+        hashOneColumn(true, .equal, src, 0, indices, out, null);
+        for (1..n_cols) |ci| hashOneColumn(false, .equal, src, ci, indices, out, null);
+    } else {
+        hashOneColumn(true, .distinct, src, 0, indices, out, valid_out);
+        for (1..n_cols) |ci| hashOneColumn(false, .distinct, src, ci, indices, out, valid_out);
+    }
 }
 
 const ColumnBuf = union(C.Type) {
@@ -636,12 +960,19 @@ test "double equality, ordering, and hashing agree across -0.0, NaN, and infinit
     const b_cols = [_]C.Column{.{ .data = .{ .double = &.{ pos_zero, snan, neg_nan } } }};
     const a: Source = .{ .columns = &a_cols };
     const b: Source = .{ .columns = &b_cols };
-    try t.expect(equal(a, 0, b, 0, .distinct));
-    try t.expectEqual(hash(a, 0, .distinct), hash(b, 0, .distinct));
-    try t.expect(equal(a, 1, b, 1, .distinct));
-    try t.expectEqual(hash(a, 1, .distinct), hash(b, 1, .distinct));
-    try t.expect(!equal(a, 2, b, 2, .distinct));
-    try t.expect(hash(a, 2, .equal).? != hash(b, 2, .equal).?);
+    const m = Source.Matcher.init(a, b, .distinct);
+    var ha: [3]u64 = undefined;
+    var hb: [3]u64 = undefined;
+    var va: [3]bool = undefined;
+    var vb: [3]bool = undefined;
+    hash(a, .{ .range = .{ .start = 0, .len = 3 } }, .distinct, &ha, &va);
+    hash(b, .{ .range = .{ .start = 0, .len = 3 } }, .distinct, &hb, &vb);
+    try t.expect(equal(a, 0, b, 0, .distinct) and m.equal(0, 0));
+    try t.expectEqual(ha[0], hb[0]);
+    try t.expect(equal(a, 1, b, 1, .distinct) and m.equal(1, 1));
+    try t.expectEqual(ha[1], hb[1]);
+    try t.expect(!equal(a, 2, b, 2, .distinct) and !m.equal(2, 2));
+    try t.expect(ha[2] != hb[2]);
 }
 
 test "text equality, ordering, framing, and NULL rules across columns and RowSet" {
@@ -687,18 +1018,44 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
     const sp: Source = .{ .columns = &plain_cols };
     const ss: Source = .{ .set = &set };
     try t.expect(equal(sd, 0, ss, 0, .distinct));
-    try t.expectEqual(hash(sd, 0, .distinct), hash(ss, 0, .distinct));
-    try t.expectEqual(hash(sd, 0, .equal), hash(ss, 0, .equal));
-    try t.expectEqual(@as(?u64, null), hash(sd, 1, .distinct));
+    const md_s_dist = Source.Matcher.init(sd, ss, .distinct);
+    const md_d_dist = Source.Matcher.init(sd, sd, .distinct);
+    const md_d_eq = Source.Matcher.init(sd, sd, .equal);
+    try t.expect(md_s_dist.equal(0, 0));
+    try t.expect(!md_d_dist.equal(1, 1));
+    try t.expect(md_d_eq.equal(1, 1));
+
+    var hd_dist: [2]u64 = undefined;
+    var vd_dist: [2]bool = undefined;
+    var hs_dist: [2]u64 = undefined;
+    var vs_dist: [2]bool = undefined;
+    hash(sd, .{ .range = .{ .start = 0, .len = 2 } }, .distinct, &hd_dist, &vd_dist);
+    hash(ss, .{ .range = .{ .start = 0, .len = 2 } }, .distinct, &hs_dist, &vs_dist);
+    try t.expect(vd_dist[0] and !vd_dist[1]);
+    try t.expect(vs_dist[0] and vs_dist[1]);
+    try t.expectEqual(hd_dist[0], hs_dist[0]);
+
+    var hd_eq: [2]u64 = undefined;
+    var hs_eq: [2]u64 = undefined;
+    var hp_eq: [2]u64 = undefined;
+    hash(sd, .{ .range = .{ .start = 0, .len = 2 } }, .equal, &hd_eq, null);
+    hash(ss, .{ .range = .{ .start = 0, .len = 2 } }, .equal, &hs_eq, null);
+    hash(sp, .{ .range = .{ .start = 0, .len = 2 } }, .equal, &hp_eq, null);
+    try t.expectEqual(hd_eq[0], hs_eq[0]);
     try t.expect(!equal(sd, 1, sd, 1, .distinct));
     try t.expect(equal(sd, 1, sd, 1, .equal));
-    try t.expect(hash(sd, 1, .equal).? != hash(sp, 1, .equal).?);
+    try t.expect(hd_eq[1] != hp_eq[1]);
 
     // Composite text framing distinguishes ("ab","c") from ("a","bc").
     const f1 = [_]C.Column{ .{ .data = .{ .text = &.{"ab"} } }, .{ .data = .{ .text = &.{"c"} } } };
     const f2 = [_]C.Column{ .{ .data = .{ .text = &.{"a"} } }, .{ .data = .{ .text = &.{"bc"} } } };
-    try t.expect(hash(.{ .columns = &f1 }, 0, .equal).? != hash(.{ .columns = &f2 }, 0, .equal).?);
+    var hf1: [1]u64 = undefined;
+    var hf2: [1]u64 = undefined;
+    hash(.{ .columns = &f1 }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &hf1, null);
+    hash(.{ .columns = &f2 }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &hf2, null);
+    try t.expect(hf1[0] != hf2[0]);
     try t.expect(!equal(.{ .columns = &f1 }, 0, .{ .columns = &f2 }, 0, .equal));
+    try t.expect(!Source.Matcher.init(.{ .columns = &f1 }, .{ .columns = &f2 }, .equal).equal(0, 0));
 
     // Ordering across ASC/DESC and NULLS FIRST/LAST.
     try t.expectEqual(std.math.Order.lt, order(null, .{ .int = 1 }, false, true));

@@ -71,8 +71,18 @@ pub fn build(b: *std.Build) void {
         "test-filter",
         "Build only the unit tests whose names contain this text",
     ) orelse &.{};
+    const test_parts = b.option(
+        u32,
+        "test-parts",
+        "Share the tests of test-core among so many processes, run side by side (default 1)",
+    ) orelse 1;
+    if (test_parts == 0) {
+        std.log.err("-Dtest-parts=0: want at least 1", .{});
+        std.process.exit(1);
+    }
     const cfg: Config = .{
         .target = target,
+        .test_parts = test_parts,
         .fetch_prebuilt = fetch_prebuilt,
         .cli_boringssl_from_source = b.option(
             bool,
@@ -148,11 +158,15 @@ pub fn build(b: *std.Build) void {
     b.step("fuzz", "Run the core unit tests built for `--fuzz` (with -Dtest-filter=\"fuzz:\")")
         .dependOn(&b.addRunArtifact(a.fuzz_tests).step);
     // The core unit tests alone, one binary: the loop to keep under `--watch -fincremental` while editing.
-    const run_core_tests = b.addRunArtifact(a.core_tests);
-    // The fixture files can change without invalidating the test executable.
-    run_core_tests.has_side_effects = true;
     const test_core_step = b.step("test-core", "Run all core unit tests (-Doptimize selects mode; default Debug)");
-    test_core_step.dependOn(&run_core_tests.step);
+    if (test_parts > 1) {
+        test_core_step.dependOn(runParts(b, a.core_tests, test_parts));
+    } else {
+        const run_core_tests = b.addRunArtifact(a.core_tests);
+        // The fixture files can change without invalidating the test executable.
+        run_core_tests.has_side_effects = true;
+        test_core_step.dependOn(&run_core_tests.step);
+    }
     refuseSteps(b, target, test_core_step);
     const test_step = b.step("test", "Run unit tests");
     for (a.unit_tests) |t| test_step.dependOn(&b.addRunArtifact(t.exe).step);
@@ -228,6 +242,8 @@ fn addCrossMacos(b: *std.Build, cfg: Config) void {
 /// Settings used to assemble an artifact graph at a given optimization mode.
 const Config = struct {
     target: std.Build.ResolvedTarget,
+    /// So many processes share the tests of `test-core`.
+    test_parts: u32,
     fetch_prebuilt: bool,
     cli_boringssl_from_source: bool,
     profile: bool,
@@ -434,7 +450,11 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .filters = &.{"fanout"},
     });
     declareLlvmMemory(fanout_tests, optimize, mem_fanout, false);
-    const core_tests = b.addTest(.{ .root_module = dev_core.zpq, .filters = filters });
+    const core_tests = b.addTest(.{
+        .root_module = dev_core.zpq,
+        .filters = filters,
+        .test_runner = if (cfg.test_parts > 1) .{ .path = b.path("tools/check/test_parts.zig"), .mode = .server } else null,
+    });
     declareLlvmMemory(core_tests, optimize, mem_core_tests, false);
     const check_tests = b.addTest(.{ .root_module = check_module });
     declareLlvmMemory(check_tests, optimize, mem_check_tests, false);
@@ -506,6 +526,26 @@ const mem_units_service = mem_libzpq_shared;
 const mem_units_libzpq = mem_libzpq_shared;
 const mem_check_tests = mem_check;
 const mem_small: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 }, .debug_aarch64 = 1.3 };
+
+/// For one of eight parts of the core tests; the largest was seen to need 927 MB.
+const part_memory = 1200 << 20;
+
+/// Run the tests of `exe` in `n` processes side by side. The step returned fails unless each test ran exactly once.
+fn runParts(b: *std.Build, exe: *std.Build.Step.Compile, n: u32) *std.Build.Step {
+    const all = std.Build.Step.Run.create(b, "check that every test ran once");
+    all.addArtifactArg(exe);
+    all.addArg("--all-ran");
+    for (0..n) |k| {
+        const part = b.addRunArtifact(exe);
+        part.setName(b.fmt("run test part {d} of {d}", .{ k + 1, n }));
+        part.addArg(b.fmt("--part={d}/{d}", .{ k, n }));
+        all.addFileArg(part.addPrefixedOutputFileArg("--ran=", b.fmt("part-{d}.txt", .{k + 1})));
+        part.has_side_effects = true; // as for the one process
+        part.step.max_rss = part_memory;
+    }
+    all.has_side_effects = true;
+    return &all.step;
+}
 
 fn declareLlvmMemory(exe: *std.Build.Step.Compile, optimize: std.lang.Optimize, mem: StepMemory, always_llvm: bool) void {
     if (@import("builtin").os.tag != .linux) return;

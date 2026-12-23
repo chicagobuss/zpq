@@ -312,6 +312,9 @@ Before every hand-back, run the complete ReleaseSafe core suite with the pinned 
 just test-core-full
 ```
 
+`zig build test-core -Dtest-parts=8` runs the same binary as eight processes side by side, each with its share of the
+tests, and fails unless each test ran exactly once. It needs eight cores and about 1 GB a part.
+
 For the CLI on Linux x86_64, `just cli-watch` builds `zig-out/bin/zpq` with Zig's Debug incremental compiler.
 The recipe uses source-built BoringSSL because the incremental linker requires unique archive members.
 

@@ -1581,7 +1581,8 @@ test "plan: SELECT DISTINCT groups by selected expressions with zero calls" {
     try t.expect(std.mem.indexOf(u8, expr_ord, "LIKE 'x%'") != null);
 
     // Unselected ORDER BY column is refused.
-    _ = try refusal("SELECT DISTINCT a FROM t ORDER BY b", error.ColumnNotInGroupBy);
+    _ = try refusal("SELECT DISTINCT a FROM t ORDER BY b", error.ColumnMustBeGrouped);
+    _ = try refusal("SELECT a, count(*) FROM t GROUP BY b", error.ColumnMustBeGrouped);
 }
 
 test "plan: JOIN USING handles inner, left, chained, star visibility, and refusals" {
@@ -2925,5 +2926,148 @@ test "plan: flag quoted and dotted column names match SQL and never misread a tw
         const s_ok = try Helpers.runFlags(a, .{ .inputs = &.{p}, .select = "\"a.b\"" }, null);
         defer a.free(s_ok);
         try t.expectEqualStrings("{\"a.b\":7}\n{\"a.b\":8}\n", s_ok);
+    }
+}
+
+test "plan: WHERE conditions push below joins regardless of order while keeping failing conditions and CTEs intact" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. All 6 permutations of 3 infallible conditions give byte-for-byte identical plans.
+    {
+        const perms = [_][3][]const u8{
+            .{ "d < 3.0", "rate > 1.0", "(b = 'x' OR name = 'y')" },
+            .{ "d < 3.0", "(b = 'x' OR name = 'y')", "rate > 1.0" },
+            .{ "rate > 1.0", "d < 3.0", "(b = 'x' OR name = 'y')" },
+            .{ "rate > 1.0", "(b = 'x' OR name = 'y')", "d < 3.0" },
+            .{ "(b = 'x' OR name = 'y')", "d < 3.0", "rate > 1.0" },
+            .{ "(b = 'x' OR name = 'y')", "rate > 1.0", "d < 3.0" },
+        };
+        var first: ?[]const u8 = null;
+        for (perms) |p| {
+            const sql = try std.fmt.allocPrint(aa, "SELECT a, name FROM far, dim WHERE a = k AND {s} AND {s} AND {s}", .{ p[0], p[1], p[2] });
+            const got = try explained(aa, parse, sql, .{});
+            const phys_idx = std.mem.indexOf(u8, got, "attempt 0:") orelse return error.TestUnexpectedResult;
+            const phys = got[phys_idx..];
+            if (first) |want| {
+                try t.expectEqualStrings(want, phys);
+            } else {
+                first = phys;
+                try t.expect(std.mem.indexOf(u8, got, "from [0] dim (k, name, rate), rate > 1") != null);
+                try t.expect(std.mem.indexOf(u8, got, "from [3] far (a, b, d), d < 3") != null);
+                try t.expect(std.mem.indexOf(u8, got, "-> where b = 'x' OR name = 'y'") != null);
+            }
+        }
+    }
+
+    // 2. All 6 permutations including one condition that can fail:
+    // (a) `d < 3.0`, `rate > 1.0`, `a * 2 > 10` give byte-for-byte identical physical plans;
+    // (b) `d < 3.0`, `(b = 'x' OR name = 'y')`, `a * 2 > 10` push `d < 3` onto `far` in every order
+    // while keeping both above-join conditions merged in one `where` step.
+    {
+        const perms_a = [_][3][]const u8{
+            .{ "d < 3.0", "rate > 1.0", "a * 2 > 10" },
+            .{ "d < 3.0", "a * 2 > 10", "rate > 1.0" },
+            .{ "rate > 1.0", "d < 3.0", "a * 2 > 10" },
+            .{ "rate > 1.0", "a * 2 > 10", "d < 3.0" },
+            .{ "a * 2 > 10", "d < 3.0", "rate > 1.0" },
+            .{ "a * 2 > 10", "rate > 1.0", "d < 3.0" },
+        };
+        var first_a: ?[]const u8 = null;
+        for (perms_a) |p| {
+            const sql = try std.fmt.allocPrint(aa, "SELECT a, name FROM far, dim WHERE a = k AND {s} AND {s} AND {s}", .{ p[0], p[1], p[2] });
+            const got = try explained(aa, parse, sql, .{});
+            const phys_idx = std.mem.indexOf(u8, got, "attempt 0:") orelse return error.TestUnexpectedResult;
+            const phys = got[phys_idx..];
+            if (first_a) |want| {
+                try t.expectEqualStrings(want, phys);
+            } else {
+                first_a = phys;
+                try t.expect(std.mem.indexOf(u8, phys, "dim (k, name, rate), rate > 1") != null);
+                try t.expect(std.mem.indexOf(u8, phys, "far (a, d), d < 3") != null);
+                const join_pos = std.mem.indexOf(u8, got, "-> inner join") orelse return error.TestUnexpectedResult;
+                const fail_pos = std.mem.indexOf(u8, got, "-> where a * 2 > 10") orelse return error.TestUnexpectedResult;
+                try t.expect(join_pos < fail_pos);
+            }
+        }
+
+        const perms_b = [_][3][]const u8{
+            .{ "d < 3.0", "(b = 'x' OR name = 'y')", "a * 2 > 10" },
+            .{ "d < 3.0", "a * 2 > 10", "(b = 'x' OR name = 'y')" },
+            .{ "(b = 'x' OR name = 'y')", "d < 3.0", "a * 2 > 10" },
+            .{ "(b = 'x' OR name = 'y')", "a * 2 > 10", "d < 3.0" },
+            .{ "a * 2 > 10", "d < 3.0", "(b = 'x' OR name = 'y')" },
+            .{ "a * 2 > 10", "(b = 'x' OR name = 'y')", "d < 3.0" },
+        };
+        for (perms_b) |p| {
+            const sql = try std.fmt.allocPrint(aa, "SELECT a, name FROM far, dim WHERE a = k AND {s} AND {s} AND {s}", .{ p[0], p[1], p[2] });
+            const got = try explained(aa, parse, sql, .{});
+            const phys_idx = std.mem.indexOf(u8, got, "attempt 0:") orelse return error.TestUnexpectedResult;
+            const phys = got[phys_idx..];
+            try t.expect(std.mem.indexOf(u8, phys, "far (a, b, d), d < 3") != null);
+            const join_pos = std.mem.indexOf(u8, got, "-> inner join") orelse return error.TestUnexpectedResult;
+            const after_join = got[join_pos..phys_idx];
+            const where_idx = std.mem.indexOf(u8, after_join, "-> where ") orelse return error.TestUnexpectedResult;
+            const rest = after_join[where_idx..];
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            const where_line = rest[0..nl];
+            try t.expect(std.mem.indexOf(u8, where_line, "b = 'x' OR name = 'y'") != null);
+            try t.expect(std.mem.indexOf(u8, where_line, "a * 2 > 10") != null);
+            try t.expect(std.mem.indexOf(u8, rest[nl..], "-> where ") == null);
+        }
+    }
+
+    // 3. LEFT JOIN: right-side WHERE stays above the join regardless of order; left-side pushes down.
+    {
+        const p1 = try explained(aa, parse, "SELECT a, name FROM far LEFT JOIN dim ON far.a = dim.k WHERE rate > 1.0 AND b = 'x'", .{});
+        const p2 = try explained(aa, parse, "SELECT a, name FROM far LEFT JOIN dim ON far.a = dim.k WHERE b = 'x' AND rate > 1.0", .{});
+        try t.expectEqualStrings(p1, p2);
+        try t.expect(std.mem.indexOf(u8, p1, "-> where b = 'x'") != null);
+        const join_pos = std.mem.indexOf(u8, p1, "-> left join") orelse return error.TestUnexpectedResult;
+        const rate_pos = std.mem.indexOf(u8, p1, "-> where rate > 1.0") orelse return error.TestUnexpectedResult;
+        try t.expect(join_pos < rate_pos);
+    }
+
+    // 4. Shared CTE: outer WHERE stops above the shared CTE relation instead of pushing into it.
+    {
+        const sql =
+            \\WITH s AS (SELECT a, b FROM t)
+            \\SELECT x.a, y.a AS y FROM s x JOIN s y ON x.a = y.a
+            \\WHERE (x.b = 'p' OR y.b = 'q') AND x.a > 5
+        ;
+        const got = try explained(aa, parse, sql, .{});
+        const cte_pos = std.mem.indexOf(u8, got, "1: 0 -> select a, b") orelse return error.TestUnexpectedResult;
+        const push_pos = std.mem.indexOf(u8, got, "2: 1 -> where a > 5") orelse return error.TestUnexpectedResult;
+        try t.expect(cte_pos < push_pos);
+        try t.expect(std.mem.indexOf(u8, got, "-> inner join on a = a") != null);
+        try t.expect(std.mem.indexOf(u8, got, "2, 1 -> inner join") != null);
+    }
+
+    // 5. TPC-H Q7 6-table join shape: date filter written after cross-table OR still pushes directly onto `orders`.
+    {
+        const sql =
+            \\SELECT n1.n_name AS n1_name, n2.n_name AS n2_name
+            \\FROM supplier, lineitem, orders, customer, nation n1, nation n2
+            \\WHERE s_suppkey = l_suppkey
+            \\  AND o_orderkey = l_orderkey
+            \\  AND c_custkey = o_custkey
+            \\  AND s_nationkey = n1.n_nationkey
+            \\  AND c_nationkey = n2.n_nationkey
+            \\  AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
+            \\       OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE'))
+            \\  AND o_orderdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31'
+        ;
+        const got = try explained(aa, parse, sql, .{});
+        const phys_idx = std.mem.indexOf(u8, got, "attempt 0:") orelse return error.TestUnexpectedResult;
+        const phys = got[phys_idx..];
+        const orders_line = std.mem.indexOf(u8, phys, "orders (") orelse return error.TestUnexpectedResult;
+        const rest = phys[orders_line..];
+        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse return error.TestUnexpectedResult;
+        const cut_line = rest[0..nl];
+        try t.expect(std.mem.indexOf(u8, cut_line, "o_orderdate >=") != null);
+        try t.expect(std.mem.indexOf(u8, cut_line, "o_orderdate <=") != null);
     }
 }

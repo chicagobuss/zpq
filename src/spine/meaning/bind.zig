@@ -36,7 +36,6 @@ pub const Error = error{
     AmbiguousColumn,
     AmbiguousOutputColumn,
     ColumnMustBeGrouped,
-    ColumnNotInGroupBy,
     CteDuplicate,
     DuplicateOutputColumn,
     DuplicateTable,
@@ -334,6 +333,8 @@ const Binder = struct {
     relations: std.ArrayList(c.Bound.Relation) = .empty,
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
+    /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
+    shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     with: ?*const With = null,
     /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
     root_columns: ?[]const []const u8 = null,
@@ -459,6 +460,7 @@ const Binder = struct {
             }
             const named = try b.arena.create(With);
             named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
+            try b.shared.put(b.arena, named.table.relation, {});
             b.with = named;
         };
 
@@ -986,27 +988,17 @@ const Binder = struct {
 
     fn whereList(b: *Binder, table: Table, all: []const *Node) !c.RelationId {
         var now = table;
-        var pending: ?*Node = null;
         for (all) |one| {
             const negated = one.kind == lp.LP_EXPR_UNARY_OP and one.u.unary.op == lp.LP_UOP_NOT;
             const inner: *Node = if (negated) one.u.unary.operand else one;
             const is_subquery = inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
             if (is_subquery) {
-                if (pending) |batch| {
-                    now.relation = try b.filter(now.relation, batch);
-                    pending = null;
-                }
                 now.relation = try b.whereOne(now, one);
             } else {
                 try b.resolve(one, now.columns, &.{});
-                if (b.relations.items[now.relation.index()].does == .join) {
-                    now.relation = try b.filter(now.relation, one);
-                } else {
-                    pending = try tree.both(b.programs.parse, pending, one);
-                }
+                now.relation = try b.filter(now.relation, one);
             }
         }
-        if (pending) |batch| now.relation = try b.filter(now.relation, batch);
         return now.relation;
     }
 
@@ -1054,29 +1046,56 @@ const Binder = struct {
         return b.filter(table.relation, node);
     }
 
-    /// `relation` where `node` holds. It is tested as early as its columns are there: below a join when they all come
-    /// from one side, unless that side is the one a LEFT JOIN fills with NULLs.
+    /// `relation` where `node` holds. Infallible conditions push below joins as far down as their columns allow
+    /// (past joins and intermediate filters, stopping at LEFT JOIN null-padded sides and shared CTEs). Conditions
+    /// that can fail never cross a join, and conditions that land on the same relation merge in written order.
     fn filter(b: *Binder, relation: c.RelationId, node: *Node) !c.RelationId {
-        const r = b.relations.items[relation.index()];
-        if (r.does == .join) {
-            const width = b.schemaOf(r.inputs[0]).len;
-            const inputs = try b.arena.dupe(c.RelationId, r.inputs);
-            const side = try b.sideOf(node, width);
-            if (side == .left) {
-                inputs[0] = try b.filter(inputs[0], node);
-                return b.add(inputs, r.schema, r.does);
-            }
-            if (side == .right and r.does.join.kind == .inner) {
-                inputs[1] = try b.filter(inputs[1], try b.shifted(node, width));
-                return b.add(inputs, r.schema, r.does);
-            }
+        const cond = try b.condition(relation, node);
+        if (!b.programs.canFail(cond)) {
+            if (try b.pushBelow(relation, node)) |pushed| return pushed;
         }
-        const earlier = b.filters.get(relation);
+        return b.attachFilter(relation, node, cond);
+    }
+
+    fn attachFilter(b: *Binder, relation: c.RelationId, node: *Node, cond_opt: ?c.ProgramId) !c.RelationId {
+        const r = b.relations.items[relation.index()];
+        const earlier = if (!b.shared.contains(relation)) b.filters.get(relation) else null;
         const input = if (earlier == null) relation else r.inputs[0];
         const all = try tree.both(b.programs.parse, earlier, node);
-        const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = try b.condition(input, all) } });
+        const cond = if (earlier == null) (cond_opt orelse try b.condition(input, all)) else try b.condition(input, all);
+        const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
         try b.filters.put(b.arena, made, all);
         return made;
+    }
+
+    fn pushBelow(b: *Binder, relation: c.RelationId, node: *Node) anyerror!?c.RelationId {
+        if (b.shared.contains(relation)) return null;
+        const r = b.relations.items[relation.index()];
+        switch (r.does) {
+            .join => |j| {
+                const width = b.schemaOf(r.inputs[0]).len;
+                const inputs = try b.arena.dupe(c.RelationId, r.inputs);
+                const side = try b.sideOf(node, width);
+                if (side == .left) {
+                    inputs[0] = try b.pushBelow(inputs[0], node) orelse try b.attachFilter(inputs[0], node, null);
+                    return try b.add(inputs, r.schema, r.does);
+                }
+                if (side == .right and j.kind == .inner) {
+                    const shifted_node = try b.shifted(node, width);
+                    inputs[1] = try b.pushBelow(inputs[1], shifted_node) orelse try b.attachFilter(inputs[1], shifted_node, null);
+                    return try b.add(inputs, r.schema, r.does);
+                }
+                return null;
+            },
+            .rows => |rp| {
+                if (rp.project != null or rp.filter == null) return null;
+                const below = try b.pushBelow(r.inputs[0], node) orelse return null;
+                const made = try b.add(&.{below}, r.schema, r.does);
+                if (b.filters.get(relation)) |earlier| try b.filters.put(b.arena, made, earlier);
+                return made;
+            },
+            else => return null,
+        }
     }
 
     // ---- groups and windows ----
@@ -1111,7 +1130,7 @@ const Binder = struct {
                 const text = try r.b.textOf(node);
                 for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                 const call = try r.b.aggregate(node) orelse
-                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnNotInGroupBy else .children;
+                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnMustBeGrouped else .children;
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
                 if (call.arg) |expr| {
@@ -1235,7 +1254,7 @@ const Binder = struct {
                         if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                     }
                 }
-                if (node.kind == lp.LP_EXPR_COLUMN_REF) return error.ColumnNotInGroupBy;
+                if (node.kind == lp.LP_EXPR_COLUMN_REF) return error.ColumnMustBeGrouped;
                 return .children;
             }
         };

@@ -309,3 +309,54 @@ test "join: a condition in every branch of an OR is the key, and gives the same 
         "{\"v\":5}\n{\"v\":6}\n",
     );
 }
+
+test "join: all orders of three WHERE conditions give the same answer, including one that can fail" {
+    const most = std.math.maxInt(i64);
+    const a_safe: Table = .{ .name = "a", .k = &.{ 1, 2, 3 }, .v = &.{ 5, 6, most } };
+    const b_safe: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };
+    const perms = [_][3][]const u8{
+        .{ "a.v = 5", "(a.k = 1 OR b.v = 2)", "a.v * 2 > 9" },
+        .{ "a.v = 5", "a.v * 2 > 9", "(a.k = 1 OR b.v = 2)" },
+        .{ "(a.k = 1 OR b.v = 2)", "a.v = 5", "a.v * 2 > 9" },
+        .{ "(a.k = 1 OR b.v = 2)", "a.v * 2 > 9", "a.v = 5" },
+        .{ "a.v * 2 > 9", "a.v = 5", "(a.k = 1 OR b.v = 2)" },
+        .{ "a.v * 2 > 9", "(a.k = 1 OR b.v = 2)", "a.v = 5" },
+    };
+    for (perms) |p| {
+        const sql = try std.fmt.allocPrint(
+            t.allocator,
+            "SELECT a.k, b.v FROM $a, $b WHERE a.k = b.k AND {s} AND {s} AND {s}",
+            .{ p[0], p[1], p[2] },
+        );
+        defer t.allocator.free(sql);
+        // Unmatched row `k=3, v=maxInt` never hits `a.v * 2 > 9` in any order.
+        try expect(&.{ a_safe, b_safe }, sql, "{\"k\":1,\"v\":1}\n");
+        // Matched row `k=3, v=maxInt` fails on `a.v = 5` first; replace `a.v = 5` with `a.v > 0` so it reaches `a.v * 2 > 9`.
+        const sql_fail = try std.fmt.allocPrint(
+            t.allocator,
+            "SELECT a.k, b.v FROM $a, $b WHERE a.k = b.k AND {s} AND {s} AND {s}",
+            .{
+                if (std.mem.eql(u8, p[0], "a.v = 5")) "a.v > 0" else p[0],
+                if (std.mem.eql(u8, p[1], "a.v = 5")) "a.v > 0" else p[1],
+                if (std.mem.eql(u8, p[2], "a.v = 5")) "a.v > 0" else p[2],
+            },
+        );
+        defer t.allocator.free(sql_fail);
+        const b_hit: Table = .{ .name = "b", .k = &.{3}, .v = &.{2} };
+        try expectFailure(&.{ a_safe, b_hit }, sql_fail, error.IntegerOverflowMul);
+    }
+
+    // Two failing conditions preserve their written order on a matched row where both fail.
+    const a_one: Table = .{ .name = "a", .k = &.{3}, .v = &.{most} };
+    const b_one: Table = .{ .name = "b", .k = &.{3}, .v = &.{2} };
+    try expectFailure(
+        &.{ a_one, b_one },
+        "SELECT a.k FROM $a, $b WHERE a.k = b.k AND 10 // (a.v - a.v) > 0 AND a.v * 2 > 0",
+        error.DivisionByZero,
+    );
+    try expectFailure(
+        &.{ a_one, b_one },
+        "SELECT a.k FROM $a, $b WHERE a.k = b.k AND a.v * 2 > 0 AND 10 // (a.v - a.v) > 0",
+        error.IntegerOverflowMul,
+    );
+}

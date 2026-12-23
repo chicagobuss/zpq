@@ -19,7 +19,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
         .plan = step.op.group,
         .evaluator = evaluator,
         .lease = lease,
-        .layout = try .init(a, step.schema[0..1], step.op.group.totals, false),
+        .layout = try .init(a, step.schema[0..1], step.op.group.totals, step.op.group.answers, false),
         .workers = &.{},
         .kept = .{ .schema = step.schema },
     };

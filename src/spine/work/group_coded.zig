@@ -40,7 +40,7 @@ pub const Codes = struct {
         errdefer a.free(codes.numbers);
         for (codes.numbers, 0..) |*number, i| {
             errdefer for (codes.numbers[0..i]) |other| other.layout.deinit(a);
-            number.* = .{ .layout = try .init(a, keys[i..][0..1], &.{}, false), .values = undefined };
+            number.* = .{ .layout = try .init(a, keys[i..][0..1], &.{}, &.{}, false), .values = undefined };
             number.values = .init(a, &number.layout);
         }
         return codes;

@@ -804,6 +804,7 @@ const Binder = struct {
                         .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning),
                         .nullable = true,
                     },
+                    else => return error.UnsupportedQuery,
                 });
                 try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg });
                 try r.call_texts.append(r.b.arena, text);

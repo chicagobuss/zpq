@@ -289,8 +289,10 @@ pub const WindowPlan = struct {
 };
 pub const WindowCall = union(enum) { rank, partition_sum: ProgramId };
 pub const Call = struct {
-    kind: enum { count, sum },
+    kind: enum { count, sum, min, max, avg },
     arg: ?ProgramId = null, // absent only for count(*)
+    filter: ?ProgramId = null,
+    distinct: bool = false,
 };
 /// Output columns are keys then calls, each in declaration order.
 pub const Grouping = struct {
@@ -300,9 +302,41 @@ pub const Grouping = struct {
 /// What a group keeps for one call, and the values that go into it.
 pub const Total = struct {
     /// Integers are added up in 128 bits, so no number of rows is too many. Decimals can fill 128 bits themselves and
-    /// are added up in 192.
-    keep: enum { count, int, wide, double },
+    /// are added up in 192. Extremes keep one value per lane (`min_*`, `max_*`).
+    keep: enum {
+        count,
+        int,
+        wide,
+        double,
+        min_bool,
+        max_bool,
+        min_int,
+        max_int,
+        min_wide,
+        max_wide,
+        min_double,
+        max_double,
+        min_bytes,
+        max_bytes,
+    },
     arg: ?ProgramId = null, // absent only for count(*)
+    filter: ?ProgramId = null,
+    /// Non-null for DISTINCT aggregates: deduplicate non-NULL argument values per group in this lane.
+    distinct: ?Lane = null,
+};
+/// How one output column of a grouping is read from its kept totals.
+pub const Answer = struct {
+    /// Index into `GroupPlan.totals`.
+    of: u32,
+    /// Optional index of the non-null `count` total when `as` needs a divisor alongside `of`.
+    count: ?u32 = null,
+    as: union(enum) {
+        itself,
+        /// Floating-point mean (`sum / count`) for integers (i64/u64) and floats/doubles.
+        mean,
+        /// Exact rounded decimal mean (`shift` extra fractional digits, `narrow` if result precision <= 18).
+        dec_mean: struct { shift: u8, narrow: bool },
+    } = .itself,
 };
 pub const GroupPlan = struct {
     pub const Loop = union(enum) {
@@ -315,8 +349,10 @@ pub const GroupPlan = struct {
         candidates: usize,
     };
     keys: []const ProgramId,
-    /// By call. The answer is in the call's own type.
+    /// What each group keeps (deduplicated across calls that share a total, e.g. SUM and AVG).
     totals: []const Total,
+    /// One per output aggregate column. Empty defaults to 1-to-1 `.itself` on `totals`.
+    answers: []const Answer = &.{},
     loop: Loop = .general,
 };
 /// Key programs see their own input. The residual sees left then right

@@ -138,17 +138,25 @@ pub const JoinIndex = struct {
         const a = self.arena.allocator();
         const p = std.math.ceilPowerOfTwo(usize, self.workers) catch return error.OutOfMemory;
         self.parts = try a.alloc(HashPart, p);
-        const per = @max(8, (self.row_count * 2 + p - 1) / p);
-        const bcap = std.math.ceilPowerOfTwo(usize, per) catch return error.OutOfMemory;
-        for (self.parts) |*part| {
-            part.buckets = try a.alloc(Bucket, bcap);
-            @memset(part.buckets, .{});
-        }
+        const rows = try a.alloc(usize, p);
+        @memset(rows, 0);
         const ksrc: R.Source = .{ .columns = self.key_tile.columns };
         var hashes: R.Hashes = .{ .source = ksrc, .len = self.row_count };
         for (0..self.row_count) |r| {
-            if (hashes.at(r) == null) self.has_null_key = true else self.non_null_key_rows += 1;
+            if (hashes.at(r)) |h| rows[self.partOf(h)] += 1 else self.has_null_key = true;
         }
+        // Each part by its own rows, never by an even share: a search ends at a free bucket, so every part needs one.
+        for (self.parts, rows) |*part, n| {
+            self.non_null_key_rows += n;
+            const buckets = std.math.ceilPowerOfTwo(usize, @max(8, 2 * n)) catch return error.OutOfMemory;
+            part.buckets = try a.alloc(Bucket, buckets);
+            @memset(part.buckets, .{});
+        }
+    }
+
+    /// Not from the bits that choose the bucket: a part's keys would all want the same few of its buckets.
+    inline fn partOf(self: *const JoinIndex, h: u64) usize {
+        return @intCast((h >> 32) & (self.parts.len - 1));
     }
 
     /// Fill this worker's share. Dense slices are 64-key aligned; hash workers own `part % workers`.
@@ -199,10 +207,9 @@ pub const JoinIndex = struct {
         const match = R.Source.Matcher.init(ksrc, ksrc, .distinct);
         var hashes: R.Hashes = .{ .source = ksrc, .len = self.row_count };
         const n = if (workers == 0) 1 else workers;
-        const p = self.parts.len;
         for (0..self.row_count) |r| {
             const h = hashes.at(r) orelse continue;
-            const pi: usize = @intCast(h & (p - 1));
+            const pi = self.partOf(h);
             if (pi % n != worker) continue;
             const part = &self.parts[pi];
             const mask = part.buckets.len - 1;
@@ -385,9 +392,7 @@ pub const JoinIndex = struct {
             return self.findDenseKey(pv.int);
         }
         if (self.parts.len == 0) return &.{};
-        const pi: usize = @intCast(h & (self.parts.len - 1));
-        const buckets = self.parts[pi].buckets;
-        if (buckets.len == 0) return &.{};
+        const buckets = self.parts[self.partOf(h)].buckets;
         const mask = buckets.len - 1;
         var slot: usize = @intCast(h & mask);
         while (true) {
@@ -450,6 +455,33 @@ fn keyBounds(col: C.Column, n: usize) ?Bounds {
     const span_i = @as(i128, hi) - @as(i128, lo) + 1;
     if (span_i <= 0 or span_i > std.math.maxInt(u64)) return null;
     return .{ .lo = lo, .span = @intCast(span_i), .non_null = non_null, .has_null = has_null };
+}
+
+test "join index: few keys and many workers leave every search an end" {
+    const t = std.testing;
+    // Some of 32 parts get far more than an even share of 100 keys. If one is full, a search in it never ends.
+    const n = 100;
+    var names: [2 * n][8]u8 = undefined;
+    var texts: [2 * n]C.Text = undefined;
+    const schema: C.Schema = &.{.{ .name = "k", .meaning = .text }};
+    for (0..40) |set| {
+        for (&names, &texts, 0..) |*name, *text, i| {
+            std.mem.writeInt(u64, name, set * names.len + i, .little);
+            text.* = name;
+        }
+        const tile: C.Tile = .{ .columns = &.{.{ .data = .{ .bytes = texts[0..n] } }}, .len = n };
+        const index = try JoinIndex.create(t.allocator, schema, 1, tile, tile, 32);
+        defer index.deinit();
+        for (0..32) |w| index.fill(w, 32);
+        try index.finish();
+        const keys: R.Source = .{ .columns = &.{.{ .data = .{ .bytes = &texts } }} };
+        const match = R.Source.Matcher.init(keys, .{ .columns = tile.columns }, .distinct);
+        var hashes: R.Hashes = .{ .source = keys, .len = texts.len };
+        for (0..texts.len) |row| {
+            const found = index.findMatches(&match, hashes.at(row), row);
+            try t.expectEqualSlices(u32, if (row < n) &.{@intCast(row)} else &.{}, found);
+        }
+    }
 }
 
 test "join index: a key's rows come in order, also when it has very many" {

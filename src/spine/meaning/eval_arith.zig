@@ -756,6 +756,7 @@ fn evalIntBinOp(
     const v2 = if (rv == .column) rv.column.valid else &.{};
     const active = try buildActiveMask(a, len, keep, v1, v2);
     const out_valid = try intersectOutValid(a, len, v1, v2);
+    if (active != null) @memset(out, 0);
 
     if (lv == .column and rv == .int_const) {
         try dispatchIntBin(op, kind, SliceSrc(i64){ .vals = lv.column.data.int }, ConstSrc(i64){ .val = rv.int_const }, active, out);
@@ -825,7 +826,7 @@ fn evalIntDictConst(
             }
         }
     }
-    return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .int = dict_out }, .codes = d.codes } } };
+    return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .int = dict_out }, .codes = d.codes[0..len] } } };
 }
 
 fn runIntGathered(op: ast.Op, kind: NarrowKind, lc: c.Column, rc: c.Column, active: ?[]const u64, out: []i64) anyerror!void {
@@ -895,18 +896,18 @@ fn dispatchDoubleBin(op: ast.Op, lhs: anytype, rhs: anytype, active: ?[]const u6
 }
 
 fn evalDoubleNeg(a: std.mem.Allocator, col: c.Column, len: usize, keep: []const u64) anyerror!c.Column {
+    const active = try buildActiveMask(a, len, keep, col.valid, &.{});
     if (col.data == .dictionary) {
         const d = col.data.dictionary;
-        const active = try buildActiveMask(a, len, keep, col.valid, &.{});
         const dlen = dictLenPlain(d.values);
         if (dlen > 0 and dlen <= countActive(active, len)) {
             const d_in = try plainToDouble(a, d.values);
             const d_out = try a.alloc(f64, dlen);
             runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = d_in }, d_out);
-            return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes } } };
+            return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes[0..len] } } };
         }
     }
-    const vals = try colToDouble(a, col, len, keep);
+    const vals = try colToDouble(a, col, len, active orelse &.{});
     const out = try a.alloc(f64, len);
     runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = vals }, out);
     return .{ .valid = col.valid, .data = .{ .double = out } };
@@ -934,7 +935,7 @@ fn evalDoubleBinOp(a: std.mem.Allocator, op: ast.Op, lv: Val, rv: Val, len: usiz
             } else {
                 try dispatchDoubleBin(op, ConstSrc(f64){ .val = l_const.? }, SliceSrc(f64){ .vals = d_in }, null, d_out);
             }
-            return .{ .column = .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes } } } };
+            return .{ .column = .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes[0..len] } } } };
         }
     }
 
@@ -943,6 +944,7 @@ fn evalDoubleBinOp(a: std.mem.Allocator, op: ast.Op, lv: Val, rv: Val, len: usiz
     const active = try buildActiveMask(a, len, keep, v1, v2);
     const out_valid = try intersectOutValid(a, len, v1, v2);
     const out = try a.alloc(f64, len);
+    if (active != null and !infallible) @memset(out, 0);
 
     if (r_const) |rc| {
         const xs = try colToDouble(a, lv.column, len, active orelse &.{});
@@ -992,22 +994,22 @@ fn plainToDouble(a: std.mem.Allocator, p: c.Plain) ![]const f64 {
 
 fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const u64) ![]const f64 {
     switch (col.data) {
-        .double => |vs| return vs,
+        .double => |vs| return vs[0..len],
         .int => |vs| {
             const out = try a.alloc(f64, len);
             if (active.len == 0) {
-                for (vs, out) |v, *o| o.* = @floatFromInt(v);
+                for (vs[0..len], out) |v, *o| o.* = @floatFromInt(v);
             } else {
-                for (vs, out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
+                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
             }
             return out;
         },
         .wide => |vs| {
             const out = try a.alloc(f64, len);
             if (active.len == 0) {
-                for (vs, out) |v, *o| o.* = @floatFromInt(v);
+                for (vs[0..len], out) |v, *o| o.* = @floatFromInt(v);
             } else {
-                for (vs, out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
+                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
             }
             return out;
         },
@@ -1015,9 +1017,9 @@ fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const 
             const out = try a.alloc(f64, len);
             const dvals = try plainToDouble(a, d.values);
             if (active.len == 0) {
-                for (d.codes, out) |cd, *o| o.* = dvals[cd];
+                for (d.codes[0..len], out) |cd, *o| o.* = dvals[cd];
             } else {
-                for (d.codes, out, 0..) |cd, *o, i| o.* = if (c.isSet(active, i)) dvals[cd] else 0;
+                for (d.codes[0..len], out, 0..) |cd, *o, i| o.* = if (c.isSet(active, i)) dvals[cd] else 0;
             }
             return out;
         },
@@ -1064,6 +1066,7 @@ fn evalWideBinOp(a: std.mem.Allocator, op: ast.Op, lv: Val, rv: Val, len: usize,
     const active = try buildActiveMask(a, len, keep, v1, v2);
     const out_valid = try intersectOutValid(a, len, v1, v2);
     const out = try a.alloc(i128, len);
+    if (active != null) @memset(out, 0);
     const k = struct {
         fn f(wop: ast.Op, x: i128, y: i128) anyerror!i128 {
             return applyWideScalar(wop, x, y);

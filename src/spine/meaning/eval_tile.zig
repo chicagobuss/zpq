@@ -669,10 +669,13 @@ fn evalAndChildren(
             {
                 var end = i + 2;
                 while (end < children.len and singleValueCol(children[end]) == local) end += 1;
-                const sub: filter_ast.Filter = .{ .and_filter = .{ .children = children[i..end] } };
-                try evalNode(a, sub, reads, read_meanings, tile, mask);
-                i = end;
-                continue;
+                if (!(i == 0 and end == children.len)) {
+                    const sub: filter_ast.Filter = .{ .and_filter = .{ .children = children[i..end] } };
+                    if (try tryEvalDictSubtree(a, sub, local, tile.columns[reads[local]], read_meanings[local], mask, tile.len)) {
+                        i = end;
+                        continue;
+                    }
+                }
             }
         }
         try evalNode(a, children[i], reads, read_meanings, tile, mask);

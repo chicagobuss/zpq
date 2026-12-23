@@ -227,6 +227,8 @@ pub const Kept = struct {
     groups: []const Group,
     /// The columns whose entries are kept, ascending.
     columns: []const u32,
+    /// What the chunks of each of them take without compression, all together. Null if an entry doesn't say.
+    unpacked: []const ?u64,
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
 
@@ -240,7 +242,14 @@ pub const Kept = struct {
         defer group_arena.deinit();
 
         var meta = empty;
-        var pass: Pass = .{ .a = a, .arena = &group_arena, .len = len, .columns = columns };
+        var pass: Pass = .{
+            .a = a,
+            .arena = &group_arena,
+            .len = len,
+            .columns = columns,
+            .unpacked = try a.alloc(?u64, columns.len),
+        };
+        @memset(pass.unpacked, 0);
         var reader: thrift.Reader = .init(bytes);
         reader.readStructBegin();
         // Lists that come before the schema, which writers don't do, have to wait for it.
@@ -263,6 +272,7 @@ pub const Kept = struct {
         return .{
             .groups = pass.groups.items,
             .columns = try a.dupe(u32, columns),
+            .unpacked = pass.unpacked,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
@@ -309,6 +319,7 @@ const Pass = struct {
     arena: *std.heap.ArenaAllocator,
     len: usize,
     columns: []const u32,
+    unpacked: []?u64,
     leaves: ?metadata.LeafPaths = null,
     groups: std.ArrayList(Group) = .empty,
     rows: i64 = 0,
@@ -336,15 +347,18 @@ const Pass = struct {
         const ends = try p.a.alloc(u32, p.columns.len);
         var end: usize = 0;
         var sound = true;
-        for (parts, ends, p.columns) |*to, *at, id| {
+        for (parts, ends, p.columns, p.unpacked) |*to, *at, id, *unpacked| {
             if (id >= entries.items.len) return error.BadColumn;
             to.* = entries.items[id];
             end += to.len;
             at.* = std.math.cast(u32, end) orelse return error.BadMetadata;
             const cm = if (rg.columns.items[id].meta_data) |*cm| cm else {
                 sound = false;
+                unpacked.* = null;
                 continue;
             };
+            const more = std.math.cast(u64, cm.total_uncompressed_size);
+            unpacked.* = if (unpacked.* != null and more != null) unpacked.*.? +| more.? else null;
             if (chunkRange(cm, p.len) == null) sound = false;
         }
         return .{

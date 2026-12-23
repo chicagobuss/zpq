@@ -6,6 +6,7 @@ const thrift = @import("../../core/thrift.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const snapshot = @import("snapshot.zig");
+const counts = @import("counts.zig");
 const t = std.testing;
 const A = std.mem.Allocator;
 
@@ -155,8 +156,44 @@ test "spine read: files that spell their schema alike have it once" {
     const known = try read.learn(null, a, t.allocator, src, &.{.of(1)});
     try t.expectEqual(80, known.facts.?.rows.?);
     try t.expectEqual(8, known.facts.?.segments.?);
-    try t.expectEqual(null, known.facts.?.columns[0].bytes);
-    try t.expectEqual(800, known.facts.?.columns[1].bytes.?);
+    try t.expectEqualSlices(?u64, &.{ null, 800 }, known.facts.?.unpacked);
+}
+
+test "spine read: what a column's values are like is worked out for whoever asks, and once" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct { Kind, []const Most, C.ColumnFacts };
+    for ([_]Case{
+        .{ .signed, &.{ 5, 7 }, .{ .distinct_upper = 8, .bounds = .{ .lo = 0, .hi = 7 } } },
+        // Too large for the bounds that go out, but how many values fit in between is known.
+        .{ .unsigned, &.{ 7, 5 }, .{ .distinct_upper = 8 } },
+        .{ .unsigned, &.{ 7, top + 1 }, .{ .distinct_upper = 20 } },
+        .{ .signed, &.{ 5, null }, .{ .distinct_upper = 20 } },
+        .{ .signed, &.{}, .{ .distinct_upper = 0 } },
+    }) |case| {
+        const kind, const groups, const want = case;
+        try write(a, tmp.dir, "x.parquet", kind, groups);
+        const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "x.parquet" }));
+        var brief: t.FailingAllocator = .init(t.allocator, .{});
+        const facts = (try read.learn(null, a, brief.allocator(), src, &.{.of(0)})).facts.?;
+        _ = counts.take(.columns_asked_about);
+        // A lack of memory isn't an answer, and the next one who asks may have more.
+        brief.fail_index = brief.alloc_index;
+        if (groups.len > 0) try t.expectError(error.OutOfMemory, facts.column(.of(0)));
+        brief.fail_index = std.math.maxInt(usize);
+        _ = counts.take(.columns_asked_about);
+        const same = facts;
+        for ([_]C.Facts{ facts, same, facts }) |one| try t.expectEqualDeep(want, try one.column(.of(0)));
+        try t.expectEqual(1, counts.take(.columns_asked_about));
+        // Nobody reads `y`, so its entries weren't kept.
+        try t.expectEqualDeep(C.ColumnFacts{}, try facts.column(.of(1)));
+        try t.expectEqual(0, counts.take(.columns_asked_about));
+        try t.expectEqual(brief.allocated_bytes, brief.freed_bytes);
+    }
 }
 
 test "spine read: learning from a local file takes far less memory than its footer has" {

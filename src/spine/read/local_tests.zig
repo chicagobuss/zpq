@@ -208,12 +208,8 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     const facts = (try tools.learned(null, a, try read.describe(null, a, t.allocator, file))).facts.?;
     try t.expectEqual(6, facts.rows.?);
     try t.expect(facts.segments.? > 0);
-    try t.expectEqual(facts.bytes.?, facts.columns[0].bytes.? + facts.columns[1].bytes.?);
-    const ints = facts.columns[1];
-    try t.expectEqual(1, ints.bounds.?.int.lower.?);
-    try t.expectEqual(0, ints.null_count.?);
-    try t.expectEqual(false, ints.has_nan.?);
-    try t.expectEqual(103, ints.bounds.?.int.upper.?);
+    const ints = try facts.column(.of(1));
+    try t.expectEqual(C.KeysPlan.Span{ .lo = 1, .hi = 103 }, ints.bounds.?);
     try t.expectEqual(6, ints.distinct_upper.?); // the rows, fewer than the bounds have room for
 
     const Stats = schema.Statistics;
@@ -235,67 +231,14 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     const nulls: Stats = .{ .null_count = 10 };
     const doubles: C.Schema = &.{.{ .name = "c", .meaning = .{ .float = .f64 }, .nullable = true }};
     const from = struct {
-        fn from(m: std.mem.Allocator, metas: []const schema.FileMetaData, fields: C.Schema) !C.Facts {
-            var sum: @import("facts.zig").Sum = try .init(m, fields, &.{0});
-            for (metas) |*meta| for (meta.row_groups.items) |*rg| try sum.add(meta, rg);
-            return sum.finish(&.{});
+        fn from(metas: []const schema.FileMetaData, rows: u64) !C.ColumnFacts {
+            var sum: @import("facts.zig").Sum = .{};
+            for (metas) |*meta| for (meta.row_groups.items) |*rg| try sum.add(meta, rg, 0, doubles[0]);
+            return sum.finish(.double, rows);
         }
     }.from;
-
-    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles);
-    try t.expectEqual(30, all.rows.?);
-    try t.expectEqual(3, all.segments.?);
-    const c = all.columns[0];
-    try t.expectEqual(3 * 100, c.unpacked.?);
-    try t.expectEqual(14, c.null_count.?);
-    try t.expectEqual(16, c.distinct_upper.?);
-    try t.expectEqual(1, c.bounds.?.double.lower.?);
-    try t.expectEqual(3, c.bounds.?.double.upper.?);
-    try t.expectEqual(true, c.has_nan.?);
-
-    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles)).columns[0];
-    try t.expectEqual(null, open.null_count);
-    try t.expectEqual(null, open.bounds);
-    try t.expectEqual(null, open.has_nan);
-    try t.expectEqual(20, open.distinct_upper.?);
-    try t.expectEqual(200, open.bytes.?);
-}
-
-test "spine read: facts need nothing of a row group once it is added, and no column but those asked for" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const facts = @import("facts.zig");
-    const name = "ci/fixtures/parquet/nested_key_shape.parquet";
-    const src = try tools.learned(null, a, try read.describe(null, a, t.allocator, name));
-    const meta = try tools.whole(a, name);
-    const whole = src.facts.?;
-
-    // 4 is text, 5 is a double.
-    var sum: facts.Sum = try .init(a, src.schema, &.{ 4, 5 });
-    for (meta.row_groups.items) |*rg| {
-        var brief = std.heap.ArenaAllocator.init(t.allocator);
-        defer brief.deinit();
-        const columns = try brief.allocator().dupe(schema.ColumnChunk, rg.columns.items);
-        for (columns, 0..) |*c, id| if (id != 4 and id != 5) {
-            c.meta_data = null;
-        };
-        const st = &columns[4].meta_data.?.statistics.?;
-        inline for (.{ "min", "max", "min_value", "max_value" }) |bound| {
-            if (@field(st, bound)) |v| @field(st, bound) = try brief.allocator().dupe(u8, v);
-        }
-        var one = rg.*;
-        one.columns = .fromOwnedSlice(columns);
-        try sum.add(meta, &one);
-    }
-    const some = try sum.finish(&.{});
-    try t.expectEqual(whole.rows, some.rows);
-    try t.expectEqual(whole.segments, some.segments);
-    try t.expectEqual(null, some.bytes);
-    try t.expectEqual(src.schema.len, some.columns.len);
-    try t.expect(whole.columns[4].bounds != null);
-    for (some.columns, whole.columns, 0..) |got, all, id|
-        try t.expectEqualDeep(if (id == 4 or id == 5) all else C.ColumnFacts{}, got);
+    try t.expectEqual(16, (try from(&.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, 30)).distinct_upper.?);
+    try t.expectEqual(20, (try from(&.{try footer(a, &.{ low, .{} })}, 20)).distinct_upper.?);
 }
 
 /// One DOUBLE column, ten rows and a hundred bytes in each row group.

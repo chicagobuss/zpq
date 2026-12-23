@@ -1,0 +1,60 @@
+//! What the planner asks the footers about a query's columns, and what it does with the answers.
+const std = @import("std");
+const query = @import("query.zig");
+const counts = @import("read/counts.zig");
+const write = @import("read/learn_tests.zig").write;
+const t = std.testing;
+
+fn plan(q: *query.Query, sql: []const u8, memory: ?usize) !void {
+    try q.init(t.allocator, sql, .{ .workers = 4, .memory = memory }, null, null);
+}
+
+test "facts: the footers are asked only about columns that a decision depends on, and once" {
+    const f = "'ci/fixtures/parquet/nested_key_shape.parquet'";
+    const g = "'ci/fixtures/parquet/dictionary_fallback.parquet'";
+    for ([_]struct { []const u8, usize }{
+        .{ "SELECT * FROM " ++ g, 0 },
+        .{ "SELECT count(*) FROM " ++ f, 0 },
+        .{ "SELECT id, k, count(*) FROM " ++ g ++ " GROUP BY id, k", 0 },
+        // Are there many more groups than are wanted?
+        .{ "SELECT id, k, count(*) FROM " ++ g ++ " GROUP BY id, k ORDER BY k LIMIT 3", 1 },
+        // Between which numbers are the keys of the other side?
+        .{ "SELECT * FROM " ++ g ++ " WHERE k IN (SELECT id FROM " ++ g ++ " WHERE id < 9)", 1 },
+        // Which of the two is joined to the other, by how many rows each key has at both ends?
+        .{ "SELECT x.id, y.k FROM " ++ g ++ " x JOIN " ++ g ++ " y ON x.id = y.k", 2 },
+    }) |case| for ([_]?usize{ null, 64 << 20 }) |memory| {
+        const sql, const want = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        _ = counts.take(.columns_asked_about);
+        var q: query.Query = undefined;
+        try plan(&q, sql, memory);
+        defer q.deinit();
+        try t.expectEqual(want, counts.take(.columns_asked_about));
+    };
+}
+
+test "facts: how many values fit between the bounds of a key decides the order, also if it is unsigned" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    // `x` is unsigned in all of them. In `many` it has 4 values in 40 rows, and `y` has 5 in the 20 rows of `few`.
+    try write(a, tmp.dir, "all.parquet", .unsigned, &.{ 90, 90, 90, 90, 90, 90 });
+    try write(a, tmp.dir, "many.parquet", .unsigned, &.{ 3, 3, 3, 3 });
+    try write(a, tmp.dir, "few.parquet", .unsigned, &.{ 4, 4 });
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}/all.parquet' f " ++
+        "JOIN '{s}/many.parquet' m ON f.x = m.x JOIN '{s}/few.parquet' s ON f.y = s.y", .{ folder, folder, folder });
+    var q: query.Query = undefined;
+    try plan(&q, sql, null);
+    defer q.deinit();
+    // Each row of `f` finds four rows in `few` and ten in `many`.
+    const first = for (q.bound.relations) |relation| {
+        if (relation.does == .join) break relation.inputs[1];
+    } else return error.NoJoin;
+    var id = first;
+    while (q.bound.relations[id.index()].does != .source) id = q.bound.relations[id.index()].inputs[0];
+    const name = q.bound.sources[q.bound.relations[id.index()].does.source.id.index()].name;
+    try t.expect(std.mem.endsWith(u8, name, "few.parquet"));
+}

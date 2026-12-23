@@ -264,7 +264,7 @@ const Orderer = struct {
                 if (@popCount(from) != 1 or (outer[@ctz(from)] and o.programs.canFail(key))) return false;
                 const other = @ctz(from);
                 try links.append(o.arena, .{ .left_member = other, .right_member = i, .is_left = is_outer.* });
-                const values = .{ o.different(members[other], members[other].at, key), o.different(member, 0, right) };
+                const values = .{ try o.different(members[other], members[other].at, key), try o.different(member, 0, right) };
                 try ends.append(o.arena, .{ .members = .{ other, i }, .different = values });
             }
         }
@@ -333,7 +333,7 @@ const Orderer = struct {
     }
 
     /// The most values a key can have, by the footers. It is made of one member's columns, the first of which is `at`.
-    fn different(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) u64 {
+    fn different(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) !u64 {
         const unknown = std.math.maxInt(u64);
         var slot = switch (o.programs.of(key).does) {
             .column => |slot| slot - at,
@@ -345,9 +345,7 @@ const Orderer = struct {
             switch (relation.does) {
                 .source => |source| {
                     const facts = o.bound.sources[source.id.index()].facts orelse return unknown;
-                    const column = source.columns[slot].column.index();
-                    if (column >= facts.columns.len) return unknown;
-                    return facts.columns[column].distinct_upper orelse unknown;
+                    return (try facts.column(source.columns[slot].column)).distinct_upper orelse unknown;
                 },
                 .rows => |rows| if (rows.project) |project| switch (o.programs.of(project[slot]).does) {
                     .column => |from| slot = from,

@@ -102,21 +102,33 @@ pub const Source = struct {
 };
 
 /// Only report facts established across the whole ordered path list.
-/// Missing means unknown. Column entries follow the full source schema.
+/// Missing means unknown.
 pub const Facts = struct {
     rows: ?u64 = null,
     /// Row groups. A read has no more segments than that.
     segments: ?u64 = null,
-    bytes: ?u64 = null,
-    columns: []const ColumnFacts = &.{},
+    /// What each column of the source's schema takes without compression.
+    unpacked: []const ?u64 = &.{},
+    /// Null if nothing is known of the values of any column.
+    about: ?About = null,
+
+    /// Works out what the footers say about a column's values when somebody asks for the first time, and remembers it.
+    /// For planning alone: one caller at a time, and none once the query runs. A column whose statistics are of no use
+    /// is unknown, and so is one that the query doesn't read.
+    pub const About = struct {
+        ctx: *anyopaque,
+        column: *const fn (*anyopaque, ColumnId) error{OutOfMemory}!ColumnFacts,
+    };
+
+    pub fn column(f: Facts, id: ColumnId) error{OutOfMemory}!ColumnFacts {
+        const about = f.about orelse return .{};
+        return about.column(about.ctx, id);
+    }
 };
 pub const ColumnFacts = struct {
-    bytes: ?u64 = null, // stored bytes
-    unpacked: ?u64 = null, // the same without compression
-    null_count: ?u64 = null,
     distinct_upper: ?u64 = null, // non-NULL values
-    bounds: ?Range = null, // enclosing bounds, possibly wider than the extrema
-    has_nan: ?bool = null,
+    /// Of a column of whole numbers. The values may lie closer together.
+    bounds: ?KeysPlan.Span = null,
 };
 
 /// Programs are immutable. A shared relation may feed several consumers, including both sides of a join.
@@ -1160,16 +1172,10 @@ test "source facts follow the full schema and may be unknown" {
     comptime {
         const source: Source = .{ .name = "a", .schema = &.{.{ .name = "x", .meaning = Meaning.float64 }}, .facts = .{
             .rows = 8,
-            .bytes = 512,
-            .columns = &.{.{
-                .bytes = 80,
-                .null_count = 1,
-                .distinct_upper = 3,
-                .bounds = .{ .double = .{ .lower = 1, .upper = 4 } },
-            }},
+            .unpacked = &.{80},
         } };
-        const column = source.facts.?.columns[0];
-        std.debug.assert(column.bounds.?.double.lower == 1 and column.has_nan == null);
+        const column = try source.facts.?.column(.of(0));
+        std.debug.assert(column.bounds == null and column.distinct_upper == null);
         std.debug.assert((Source{ .name = "csv", .schema = source.schema }).facts == null);
     }
 }

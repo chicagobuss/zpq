@@ -2,124 +2,97 @@
 //! a fact here may choose a plan, so none is an estimate. Which statistics count is `statistics.zig`'s decision.
 const std = @import("std");
 const C = @import("../contract.zig");
+const counts = @import("counts.zig");
+const snapshot = @import("snapshot.zig");
 const schema = @import("../../core/schema.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const stats = @import("../../core/parquet/statistics.zig");
-const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
-/// Adds up the facts a row group at a time. None has to stay for the next one: what outlives it is copied into `a`.
-pub const Sum = struct {
+/// Asked by the planner: see `C.Facts.About`.
+pub const About = struct {
     a: A,
-    fields: C.Schema,
-    /// The columns to know about, ascending. Row groups need no entries for the others.
-    ids: []const u32,
-    columns: []Column,
-    rows: u64 = 0,
-    segments: u64 = 0,
+    brief: A,
+    source: C.Source,
+    files: []const snapshot.File,
+    rows: u64,
+    /// By column, once somebody has asked. A column that nothing is known of is in here too.
+    known: []?C.ColumnFacts,
 
-    pub fn init(a: A, fields: C.Schema, ids: []const u32) !Sum {
-        const columns = try a.alloc(Column, ids.len);
-        @memset(columns, .{});
-        return .{ .a = a, .fields = fields, .ids = ids, .columns = columns };
-    }
-
-    pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup) !void {
-        if (rg.columns.items.len != s.fields.len) return error.BadMetadata;
-        s.rows = try std.math.add(u64, s.rows, std.math.cast(u64, rg.num_rows) orelse return error.BadMetadata);
-        s.segments += 1;
-        for (s.columns, s.ids) |*c, id| try c.add(s.a, m, rg, id, s.fields[id]);
-    }
-
-    /// One entry for each column of the schema; those that weren't asked for are unknown. Of a column in `unsupported`
-    /// only the size is known: its statistics are in an order that we don't know either.
-    pub fn finish(s: *const Sum, unsupported: []const C.Source.Unsupported) !C.Facts {
-        const out = try s.a.alloc(C.ColumnFacts, s.fields.len);
-        @memset(out, .{});
-        var bytes: u64 = 0;
-        for (s.columns, s.ids) |*c, id| {
-            const strange = for (unsupported) |one| {
-                if (one.column.index() == id) break true;
-            } else false;
-            out[id] = if (strange)
-                .{ .bytes = c.bytes, .unpacked = c.unpacked }
-            else
-                c.finish(s.fields[id].lane(), s.rows);
-            bytes = try std.math.add(u64, bytes, c.bytes);
-        }
-        return .{
-            .rows = s.rows,
-            .segments = s.segments,
-            .bytes = if (s.ids.len == s.fields.len) bytes else null,
-            .columns = out,
+    /// The answers come from `a`. All that is taken from `brief` is given back before each of them.
+    pub fn of(a: A, brief: A, source: C.Source, files: []const snapshot.File, rows: u64) !C.Facts.About {
+        const s = try a.create(About);
+        s.* = .{
+            .a = a,
+            .brief = brief,
+            .source = source,
+            .files = files,
+            .rows = rows,
+            .known = try a.alloc(?C.ColumnFacts, source.schema.len),
         };
+        @memset(s.known, null);
+        return .{ .ctx = s, .column = column };
+    }
+
+    fn column(ctx: *anyopaque, id: C.ColumnId) error{OutOfMemory}!C.ColumnFacts {
+        const s: *About = @ptrCast(@alignCast(ctx));
+        if (id.index() >= s.known.len) return .{};
+        const known = &s.known[id.index()];
+        if (known.* == null) known.* = s.workOut(@intCast(id.index())) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Statistics can be too damaged for this while the rows can still be read.
+            else => .{},
+        };
+        return known.*.?;
+    }
+
+    fn workOut(s: *const About, id: u32) !C.ColumnFacts {
+        // Its statistics are in an order that we don't know either.
+        for (s.source.unsupported) |one| if (one.column.index() == id) return .{};
+        for (s.files) |f| if (!f.footer.?.has(&.{id})) return .{};
+        counts.add(.columns_asked_about);
+        var arena: std.heap.ArenaAllocator = .init(s.brief);
+        defer arena.deinit();
+        var sum: Sum = .{};
+        for (s.files) |f| for (0..f.footer.?.kept.groups.len) |n| {
+            // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
+            _ = arena.reset(.free_all);
+            const rg = try f.footer.?.kept.group(arena.allocator(), f.footer.?.meta, n, &.{id});
+            try sum.add(f.footer.?.meta, &rg, id, s.source.schema[id]);
+        };
+        return sum.finish(s.source.schema[id].lane(), s.rows);
     }
 };
 
-const Column = struct {
-    bytes: u64 = 0,
-    unpacked: ?u64 = 0,
+/// What all row groups together say about one column. None of them has to stay for the next one.
+pub const Sum = struct {
     nulls: ?u64 = 0,
     bounds: Bounds = .none,
-    nan: enum { no, unknown, yes } = .no,
-    /// The text bounds, which `bounds` points into. Their room is used again when a wider one comes.
-    lower: std.ArrayList(u8) = .empty,
-    upper: std.ArrayList(u8) = .empty,
 
-    fn add(
-        c: *Column,
-        a: A,
-        m: *const schema.FileMetaData,
-        rg: *const schema.RowGroup,
-        id: usize,
-        field: C.Field,
-    ) !void {
-        const cm = rg.columns.items[id].meta_data orelse return error.BadMetadata;
-        const size = (chunkRange(&cm, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets).len;
-        c.bytes = try std.math.add(u64, c.bytes, size);
-        const plain = std.math.cast(u64, cm.total_uncompressed_size);
-        c.unpacked = if (c.unpacked != null and plain != null) c.unpacked.? +| plain.? else null;
+    pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) !void {
+        const one = chunk(m, rg, id, field) orelse return error.BadMetadata;
         if (rg.num_rows == 0) return;
-        const one = chunk(m, rg, id, field).?;
         const missing = one.nulls;
-        c.nulls = if (c.nulls != null and missing != null) c.nulls.? + missing.? else null;
-        // A chunk of nothing but NULLs has no bounds and no NaN, and takes nothing away from the others'.
+        s.nulls = if (s.nulls != null and missing != null) try std.math.add(u64, s.nulls.?, missing.?) else null;
+        // A chunk of nothing but NULLs has no bounds, and takes nothing away from the others'.
         if (missing == @as(u64, @intCast(rg.num_rows))) return;
-        c.bounds.widen(one.bounds);
-        if (c.bounds == .is and c.bounds.is == .bytes) {
-            const text = &c.bounds.is.bytes;
-            text.lower = try keep(a, &c.lower, text.lower.?);
-            text.upper = try keep(a, &c.upper, text.upper.?);
-        }
-        if (field.lane() == .double and c.nan != .yes) {
-            if (one.nans) |count| {
-                if (count > 0) c.nan = .yes;
-            } else c.nan = .unknown;
-        }
+        s.bounds.widen(if (one.bounds) |bounds| switch (bounds) {
+            .int => |b| .{ b.lower.?, b.upper.? },
+            .wide => |b| .{ b.lower.?, b.upper.? },
+            .double, .bytes => null,
+        } else null);
     }
 
-    fn finish(c: *const Column, lane: C.Lane, rows: u64) C.ColumnFacts {
-        const bounds: ?C.Range = if (c.bounds == .is) c.bounds.is else null;
+    pub fn finish(s: *const Sum, lane: C.Lane, rows: u64) C.ColumnFacts {
+        const bounds: ?[2]i128 = if (s.bounds == .is) s.bounds.is else null;
         return .{
-            .bytes = c.bytes,
-            .unpacked = c.unpacked,
-            .null_count = c.nulls,
-            .distinct_upper = distinct(lane, bounds, rows - (c.nulls orelse 0)),
-            .bounds = bounds,
-            .has_nan = switch (c.nan) {
-                .no => false,
-                .unknown => null,
-                .yes => true,
+            .distinct_upper = distinct(lane, bounds, rows -| (s.nulls orelse 0)),
+            .bounds = if (lane != .int or bounds == null) null else .{
+                .lo = @intCast(bounds.?[0]),
+                .hi = @intCast(bounds.?[1]),
             },
         };
-    }
-
-    fn keep(a: A, to: *std.ArrayList(u8), text: []const u8) ![]const u8 {
-        if (text.ptr == to.items.ptr and text.len == to.items.len) return text;
-        to.clearRetainingCapacity();
-        try to.appendSlice(a, text);
-        return to.items;
     }
 };
 
@@ -143,9 +116,9 @@ pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usiz
 const Bounds = union(enum) {
     none,
     unknown,
-    is: C.Range,
+    is: [2]i128,
 
-    fn widen(b: *Bounds, more: ?C.Range) void {
+    fn widen(b: *Bounds, more: ?[2]i128) void {
         const r = more orelse {
             b.* = .unknown;
             return;
@@ -153,17 +126,8 @@ const Bounds = union(enum) {
         switch (b.*) {
             .unknown => {},
             .none => b.* = .{ .is = r },
-            .is => |*have| switch (have.*) {
-                inline else => |*x, tag| {
-                    const y = @field(r, @tagName(tag));
-                    if (less(y.lower.?, x.lower.?)) x.lower = y.lower;
-                    if (less(x.upper.?, y.upper.?)) x.upper = y.upper;
-                },
-            },
+            .is => |have| b.* = .{ .is = .{ @min(have[0], r[0]), @max(have[1], r[1]) } },
         }
-    }
-    fn less(x: anytype, y: @TypeOf(x)) bool {
-        return if (@TypeOf(x) == C.Text) std.mem.lessThan(u8, x, y) else x < y;
     }
 };
 
@@ -287,16 +251,9 @@ fn number(ty: schema.Type, is_f16: bool, v: []const u8) ?f64 {
 }
 
 /// No more distinct values than rows that have one, nor than the bounds have room for.
-fn distinct(lane: C.Lane, bounds: ?C.Range, present: u64) u64 {
-    const room: u64 = switch (lane) {
-        .boolean => 2,
-        .int => if (bounds) |b| (@as(u64, @bitCast(b.int.upper.? -% b.int.lower.?)) +| 1) else return present,
-        .wide => if (bounds) |b| blk: {
-            const span: u128 = @bitCast(b.wide.upper.? -% b.wide.lower.?);
-            if (span >= std.math.maxInt(u64)) return present;
-            break :blk @as(u64, @intCast(span)) +| 1;
-        } else return present,
-        .double, .bytes => return present,
-    };
-    return @min(room, present);
+fn distinct(lane: C.Lane, bounds: ?[2]i128, present: u64) u64 {
+    if (lane == .boolean) return @min(2, present);
+    const b = bounds orelse return present;
+    const span: u128 = @bitCast(b[1] -% b[0]);
+    return @min(std.math.lossyCast(u64, span) +| 1, present);
 }

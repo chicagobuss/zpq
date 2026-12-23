@@ -1,6 +1,6 @@
 //! The second look at a source's footers, after binding and before planning: now it is known which columns are read.
-//! It keeps their entries for the reader, and adds up the facts for the planner. A footer that can't be trusted is
-//! refused here, whichever columns are read and also if none is.
+//! It keeps their entries for the reader, adds up sizes for the planner, and lets that ask for more. A footer that can't
+//! be trusted is refused here, whichever columns are read and also if none is.
 const std = @import("std");
 const C = @import("../contract.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
@@ -12,41 +12,39 @@ const Footer = @import("footer.zig").Footer;
 const A = std.mem.Allocator;
 
 /// `source` with its facts and with what `open` needs. `columns` are all that any use of the source reads or tests, in
-/// any order. What stays comes from `a`; all that is taken from `brief` is given back.
+/// any order. What stays comes from `a`; all that is taken from `brief` is given back. The facts take from both
+/// when somebody asks.
 pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []const C.ColumnId) !C.Source {
     const seen = snapshot.all(source) orelse return source;
     const ids = try idsOf(a, columns, source.schema.len);
     const files = try a.dupe(snapshot.File, seen.files);
-    var group_arena: std.heap.ArenaAllocator = .init(brief);
-    defer group_arena.deinit();
-    var sum: ?facts.Sum = try .init(a, source.schema, ids);
+    const unpacked = try a.alloc(?u64, source.schema.len);
+    @memset(unpacked, null);
+    for (ids) |id| unpacked[id] = 0;
+    var rows: ?u64 = 0;
+    var segments: u64 = 0;
     for (files, 0..) |*f, i| {
         const described = f.meta orelse {
-            sum = null; // a CSV file says nothing about itself
+            rows = null; // a CSV file says nothing about itself
             continue;
         };
         f.footer = try footerOf(ctx, a, brief, source, i, described, ids);
         if (source.remote) try (try host.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
-        const footer = &f.footer.?;
-        for (0..footer.kept.groups.len) |n| {
-            if (sum == null) break;
-            // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
-            _ = group_arena.reset(.free_all);
-            const rg = try footer.kept.group(group_arena.allocator(), footer.meta, n, footer.kept.columns);
-            sum.?.add(footer.meta, &rg) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                // A footer can be too damaged for facts and still good for the columns a query reads.
-                else => sum = null,
-            };
-        }
+        const kept = f.footer.?.kept;
+        for (ids, kept.unpacked) |id, more|
+            unpacked[id] = if (unpacked[id] != null and more != null) unpacked[id].? +| more.? else null;
+        for (kept.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
+        segments += kept.groups.len;
     }
     const own = try a.create(snapshot.Snapshot);
     own.* = .{ .files = files };
     var out = source;
     out.opened = own;
-    out.facts = if (sum) |*s| s.finish(source.unsupported) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => null,
+    out.facts = if (rows) |all| .{
+        .rows = all,
+        .segments = segments,
+        .unpacked = unpacked,
+        .about = try facts.About.of(a, brief, source, files, all),
     } else null;
     return out;
 }

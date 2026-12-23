@@ -28,18 +28,16 @@ const tables = [_]c.Source{
     .{ .name = "dim", .schema = dim, .versions = &.{"1"}, .replayable = true },
     .{ .name = "far", .schema = columns, .versions = &.{"1"}, .replayable = true, .remote = true },
     .{ .name = "unpinned", .schema = columns, .replayable = true },
-    .{ .name = "few", .schema = columns, .versions = &.{"1"}, .replayable = true, .facts = .{ .columns = &.{
-        .{},
-        .{ .distinct_upper = 40 },
-        .{},
-        .{},
-    } } },
+    .{ .name = "few", .schema = columns, .versions = &.{"1"}, .replayable = true, .facts = .{
+        .segments = 100,
+        .about = known(&.{ .{}, .{ .distinct_upper = 40 }, .{}, .{} }),
+    } },
     .{ .name = "small", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1000, 4, 9000) },
     .{ .name = "large", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 40, 9 << 20) },
     .{ .name = "one", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 1, 9 << 20) },
     .{ .name = "three", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = .{ .segments = 3 } },
     .{ .name = "sizes", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = .{
-        .columns = sized(1, 1, 9 << 20).columns,
+        .unpacked = sized(1, 1, 9 << 20).unpacked,
     } },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } },
@@ -90,9 +88,9 @@ fn keyed(
 ) c.Source {
     comptime var schema: [list.len]c.Field = undefined;
     comptime var facts: [list.len]c.ColumnFacts = undefined;
-    inline for (list, &schema, &facts) |one, *field, *known| {
+    inline for (list, &schema, &facts) |one, *field, *fact| {
         field.* = .{ .name = one[0], .meaning = one[1] };
-        known.* = .{ .unpacked = rows * 8, .distinct_upper = one[2] };
+        fact.* = .{ .distinct_upper = one[2] };
     }
     const fields = schema;
     const columns_ = facts;
@@ -101,14 +99,30 @@ fn keyed(
         .schema = &fields,
         .versions = &.{"1"},
         .replayable = true,
-        .facts = .{ .rows = rows, .segments = rows / 122_880 + 1, .columns = &columns_ },
+        .facts = .{
+            .rows = rows,
+            .segments = rows / 122_880 + 1,
+            .unpacked = &@as([list.len]?u64, @splat(rows * 8)),
+            .about = known(&columns_),
+        },
     };
+}
+
+/// Footers that say this of the values of each column.
+fn known(columns_: []const c.ColumnFacts) c.Facts.About {
+    const Of = struct {
+        fn column(ctx: *anyopaque, id: c.ColumnId) error{OutOfMemory}!c.ColumnFacts {
+            const all: [*]const c.ColumnFacts = @ptrCast(@alignCast(ctx));
+            return all[id.index()];
+        }
+    };
+    return .{ .ctx = @constCast(columns_.ptr), .column = Of.column };
 }
 
 /// Footers of files with three columns that take `unpacked` bytes each.
 fn sized(comptime rows: u64, comptime segments: u64, comptime unpacked: u64) c.Facts {
-    const each: [3]c.ColumnFacts = @splat(.{ .unpacked = unpacked });
-    return .{ .rows = rows, .segments = segments, .columns = &each };
+    const each: [3]?u64 = @splat(unpacked);
+    return .{ .rows = rows, .segments = segments, .unpacked = &each };
 }
 
 fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
@@ -369,8 +383,8 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\6: 5 -> select n, k
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] large (k)
-        \\    =>    [1] group by k: count(*), general loop
+        \\    from [0] large (k) as codes
+        \\    =>    [1] group by k: count(*), coded loop
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select k, count(*)
@@ -399,8 +413,8 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\    from [0] small (k)
         \\    =>    [1] table of k
         \\  phase 1
-        \\    from [2] large (k)
-        \\    =>    [3] group by k: count(*), general loop
+        \\    from [2] large (k) as codes
+        \\    =>    [3] group by k: count(*), coded loop
         \\  phase 2
         \\    from [3] what it holds
         \\    [4] select k, count(*)
@@ -562,11 +576,11 @@ test "plan: a join holds the other side's rows only if it reads them or has to c
 }
 
 test "plan: keys get their bits while they are read only if the footers say they lie close together" {
-    const Case = struct { rows: u64, bounds: ?c.Range, meaning: c.Meaning = .int64, key: []const u8 = "k", scan_all: bool = false, want: ?c.KeysPlan.Span = null };
+    const Case = struct { rows: u64, bounds: ?c.KeysPlan.Span, meaning: c.Meaning = .int64, key: []const u8 = "k", scan_all: bool = false, want: ?c.KeysPlan.Span = null };
     const least = std.math.minInt(i64);
     const span = struct {
-        fn of(lo: i64, hi: i64) c.Range {
-            return .{ .int = .{ .lower = lo, .upper = hi } };
+        fn of(lo: i64, hi: i64) c.KeysPlan.Span {
+            return .{ .lo = lo, .hi = hi };
         }
     }.of;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -581,8 +595,7 @@ test "plan: keys get their bits while they are read only if the footers say they
         .{ .rows = 4 << 20, .bounds = span(0, (32 << 20) + 8) },
         .{ .rows = 10, .bounds = span(least, std.math.maxInt(i64)) },
         .{ .rows = 10, .bounds = null },
-        .{ .rows = 10, .bounds = .{ .int = .{ .lower = 1, .upper = null } } },
-        .{ .rows = 10, .bounds = .{ .double = .{ .lower = 1, .upper = 2 } }, .meaning = .float64 },
+        .{ .rows = 10, .bounds = null, .meaning = .float64 },
         // What is worked out can lie anywhere, and with --scan-all no footer is believed.
         .{ .rows = 10, .bounds = span(1, 2), .key = "k + 1" },
         .{ .rows = 10, .bounds = span(1, 2), .scan_all = true },
@@ -592,7 +605,7 @@ test "plan: keys get their bits while they are read only if the footers say they
         const field: c.Schema = &.{.{ .name = "k", .meaning = case.meaning }};
         const sources: []const c.Source = &.{
             .{ .name = "big", .schema = field },
-            .{ .name = "list", .schema = field, .facts = .{ .rows = case.rows, .columns = &facts } },
+            .{ .name = "list", .schema = field, .facts = .{ .rows = case.rows, .about = known(&facts) } },
         };
         const column = struct {
             fn of(id: usize) c.Bound.Relation {

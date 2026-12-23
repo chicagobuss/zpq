@@ -358,8 +358,8 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
     const a = arena.allocator();
     // 24 row groups of 1,500 rows and three columns, all in dictionaries. In each `k` goes from 0 to about 1.1e12.
     const Spared = struct { where: []const u8, spared: usize, entries: usize };
-    // The plan takes all entries once, for what it can expect. Opening takes that of `k` for each row group if there is
-    // a cut, and a worker all three of each row group it reads.
+    // The plan takes none. Opening takes that of `k` for each row group if there is a cut, and a worker all three of
+    // each row group it reads.
     for ([_]Spared{
         .{ .where = "k = 553607021793", .spared = 23, .entries = 24 + 3 * 24 },
         .{ .where = "k BETWEEN 10 AND 100", .spared = 24, .entries = 24 + 3 * 24 },
@@ -375,7 +375,7 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
         for (std.enums.values(counts.What)) |what| _ = counts.take(what);
         try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = workers, .all_workers = true }));
         const got = [_]usize{ counts.take(.ruled_out_by_dictionary), counts.take(.footer_entries) };
-        try t.expectEqual([_]usize{ case.spared, 3 * 24 + case.entries }, got);
+        try t.expectEqual([_]usize{ case.spared, case.entries }, got);
     };
 }
 

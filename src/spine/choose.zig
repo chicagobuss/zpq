@@ -57,7 +57,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     // If the quick way looks for the first keys, too little memory leads from it to the same with fixed sizes and no
     // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
     // way has another answer. How much memory there is must not decide between the two.
-    const both = [_]?Top{ if (p.scan_all) null else p.topCounts() orelse p.firstKeys(), null };
+    const both = [_]?Top{ if (p.scan_all) null else try p.topCounts() orelse try p.firstKeys(), null };
     const ways = if (both[0] == null) both[1..] else both[0..];
     var attempts: std.ArrayList(c.Attempt) = .empty;
     for ([_]bool{ false, true }) |fixed| {
@@ -249,7 +249,7 @@ const Planner = struct {
     fn otherSide(p: *Planner, join: c.Join, id: c.RelationId) !c.ProbePlan.Does {
         const from = try p.arms(id);
         if (join.asksOnlyForKeys()) {
-            const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = p.spanOf(id, join.right_keys) };
+            const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = try p.spanOf(id, join.right_keys) };
             const keys: c.Sealed(c.Keys) = .{ .step = try p.phase(from, id, &.{}, .{ .keys = plan }) };
             return .{ .keep = .{ .table = keys, .when = whenOf(join.kind) } };
         }
@@ -274,18 +274,16 @@ const Planner = struct {
     /// Between which values the only key of `id` lies, if it is a source's whole number and a bit for each value in
     /// between takes little next to reading that source: no more than a byte for each of its rows, or 1 MiB. How many
     /// rows a condition leaves isn't known by now, so the keys themselves may well take less.
-    fn spanOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) ?c.KeysPlan.Span {
+    fn spanOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) !?c.KeysPlan.Span {
         if (p.scan_all or keys.len != 1) return null;
         const key = p.programs.of(keys[0]);
-        if (key.does != .column) return null;
+        if (key.does != .column or key.field.lane() != .int) return null;
         const place = p.origin(id, key.does.column) orelse return null;
-        const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
-        const bounds = factsOf(source, place.column).bounds orelse return null;
-        if (bounds != .int) return null;
-        const span: c.KeysPlan.Span = .{ .lo = bounds.int.lower orelse return null, .hi = bounds.int.upper orelse return null };
+        const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
+        const span = (try facts.column(place.column)).bounds orelse return null;
         if (span.lo > span.hi) return null;
         const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
-        return if (bytes <= @max(1 << 20, source.facts.?.rows orelse 0)) span else null;
+        return if (bytes <= @max(1 << 20, facts.rows orelse 0)) span else null;
     }
 
     fn arm(p: *Planner, from: c.StepId) ![]Draft {
@@ -333,17 +331,14 @@ const Planner = struct {
             };
             const source = p.sourceAt(plan.source);
             const facts: c.Facts = source.facts orelse .{};
-            var bytes: ?u64 = 0;
-            for (plan.columns) |slot| {
+            var known: u64 = 0;
+            const bytes: ?u64 = for (plan.columns) |slot| {
                 if (slot.wants == .group) continue; // read along with a column below it
-                const id = slot.column;
-                const unpacked = factsOf(source, id).unpacked orelse {
-                    bytes = null;
-                    break;
-                };
-                const lane: c.Lane = if (slot.wants == .value) source.schema[id.index()].lane() else .boolean;
-                bytes.? +|= @max(unpacked, (facts.rows orelse 0) *| lane.width());
-            }
+                const id = slot.column.index();
+                const unpacked = if (id < facts.unpacked.len) facts.unpacked[id] else null;
+                const lane: c.Lane = if (slot.wants == .value) source.schema[id].lane() else .boolean;
+                known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
+            } else known;
             most = @max(most, c.workersFor(facts.segments, bytes));
         }
         return most;
@@ -669,8 +664,7 @@ const Planner = struct {
         return @intCast(list.items.len - 1);
     }
 
-    /// One or two direct column keys from `.read` arms whose source footer facts report `distinct_upper`
-    /// (ruling out CSV and unfacted sources).
+    /// One or two direct column keys from `.read` arms whose sources have footers, unlike CSV.
     fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, grouping: c.Grouping) bool {
         if (grouping.keys.len == 0 or grouping.keys.len > 2 or from.len == 0) return false;
         const relation = p.relationAt(id);
@@ -679,7 +673,7 @@ const Planner = struct {
             if (key.does != .column) return false;
             const place = p.origin(relation.inputs[0], key.does.column) orelse return false;
             const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
-            if (factsOf(source, place.column).distinct_upper == null) return false;
+            if ((source.facts orelse return false).segments == null) return false;
         }
         for (from) |one| {
             if (p.stepAt(one.read).op != .read) return false;
@@ -693,7 +687,7 @@ const Planner = struct {
     }
 
     /// `SELECT key, count(*) ... GROUP BY key ORDER BY count(*) DESC LIMIT n` over one text column of a source.
-    fn topCounts(p: *const Planner) ?Top {
+    fn topCounts(p: *const Planner) !?Top {
         for (p.bound.relations) |relation| {
             if (relation.does != .sort) continue;
             const sort = relation.does.sort;
@@ -713,7 +707,7 @@ const Planner = struct {
             if (!source.canReplayPinned()) continue;
             const wanted = sort.limit.? +| sort.offset;
             // With so few keys, counting all of them once is less work than reading twice.
-            if (factsOf(source, place.column).distinct_upper) |most| if (most <= wanted *| 4) continue;
+            if (try few(source, place.column, wanted)) continue;
             return .{ .group = id, .loop = .{ .candidates = wanted } };
         }
         return null;
@@ -721,7 +715,7 @@ const Planner = struct {
 
     /// `GROUP BY ... ORDER BY key, ... LIMIT n` over one source, where the key is a column of it. The first n groups have
     /// no more than n different keys, and those are the first n that there are.
-    fn firstKeys(p: *const Planner) ?Top {
+    fn firstKeys(p: *const Planner) !?Top {
         for (p.bound.relations) |relation| {
             if (relation.does != .sort) continue;
             const sort = relation.does.sort;
@@ -736,9 +730,9 @@ const Planner = struct {
             const place = p.origin(p.relationAt(found.id).inputs[0], key.does.column) orelse continue;
             const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
             if (!source.canReplayPinned() or !p.comesFrom(p.relationAt(found.id).inputs[0], place.relation)) continue;
-            if (factsOf(source, place.column).distinct_upper) |most| if (most <= wanted *| 4) continue;
             // The groups that nobody wants aren't made, so nothing may depend on whether one of them would fail.
             if (p.groupCanFail(group)) continue;
+            if (try few(source, place.column, wanted)) continue;
             const by = sort.keys[0];
             return .{
                 .group = found.id,
@@ -832,9 +826,11 @@ const Planner = struct {
         return check.fails;
     }
 
-    fn factsOf(source: c.Source, column: c.ColumnId) c.ColumnFacts {
-        const facts = source.facts orelse return .{};
-        return if (column.index() < facts.columns.len) facts.columns[column.index()] else .{};
+    /// Whether a column is known to have hardly more values than are `wanted` of it.
+    fn few(source: c.Source, column: c.ColumnId, wanted: u64) !bool {
+        const facts = source.facts orelse return false;
+        const most = (try facts.column(column)).distinct_upper orelse return false;
+        return most <= wanted *| 4;
     }
 
     /// Look at the key alone, in a read of its own before `from`, to find which groups can be among those that are

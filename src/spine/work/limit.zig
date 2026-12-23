@@ -3,17 +3,61 @@
 //!
 //! Workers read segments ahead of each other, so rows wait here until every segment before theirs has ended. One worker
 //! at a time hands out. Once the last row is out, `Reply.enough` says how many segments were needed.
+//!
+//! A tile of the first open segment goes straight out as it came, unless others are waiting or going out. If OFFSET or
+//! LIMIT cuts it, it keeps fewer rows. The rows of any other tile are copied, outside the lock, and wait for their turn.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
-pub const tile_rows: usize = 256;
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 comptime {
     _ = @as(C.Start, start);
+}
+
+const OwnedTile = struct {
+    arena: std.heap.ArenaAllocator,
+    tile: C.Tile,
+    kept: usize,
+
+    fn deinit(self: *OwnedTile) void {
+        self.arena.deinit();
+    }
+
+    /// The rows that `input` keeps, in memory of their own.
+    fn clone(a: Allocator, input: C.Tile, kept: usize) !OwnedTile {
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const which: rows.Indices = if (kept == input.len) .{ .range = .{ .start = 0, .len = kept } } else lanes: {
+            const lanes = try aa.alloc(u32, kept);
+            var n: usize = 0;
+            for (0..input.len) |lane| if (C.isSet(input.keep, lane)) {
+                lanes[n] = @intCast(lane);
+                n += 1;
+            };
+            break :lanes .{ .lanes = lanes };
+        };
+        const own = try rows.gather(aa, .{ .columns = input.columns }, which, .{
+            .segment = input.segment,
+            .first = input.first,
+        });
+        return .{ .arena = arena, .tile = own, .kept = kept };
+    }
+};
+
+fn countKept(keep: []const u64, len: usize) usize {
+    if (len == 0) return 0;
+    if (keep.len == 0) return len;
+    const full = len / 64;
+    var n: usize = 0;
+    for (keep[0..full]) |word| n += @popCount(word);
+    const rem = len % 64;
+    if (rem > 0) n += @popCount(keep[full] & ((@as(u64, 1) << @intCast(rem)) - 1));
+    return n;
 }
 
 pub const LimitStore = struct {
@@ -30,33 +74,79 @@ pub const LimitStore = struct {
     emitting: bool = false,
 
     const Segment = struct {
-        rows: ?rows.RowSet = null,
-        sent: usize = 0,
+        queue: std.ArrayList(OwnedTile) = .empty,
+        front: usize = 0,
         ended: bool = false,
 
-        fn deinit(self: *Segment) void {
-            if (self.rows) |*rt| rt.deinit();
-            self.rows = null;
+        fn hasQueued(self: *const Segment) bool {
+            return self.front < self.queue.items.len;
+        }
+
+        fn deinit(self: *Segment, a: Allocator) void {
+            for (self.queue.items[self.front..]) |*t| t.deinit();
+            self.queue.deinit(a);
+            self.queue = .empty;
+            self.front = 0;
         }
     };
 
     pub const Worker = struct {
         parent: *LimitStore,
         emit_arena: std.heap.ArenaAllocator,
+        held: ?OwnedTile = null,
         emitting: bool = false,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
             const s = w.parent;
             // Plan represents LIMIT 0 as a 0-arm phase so streaming limit never sees input with limit == 0.
             std.debug.assert(s.plan.limit != 0);
+
+            const kept = countKept(input.keep, input.len);
+            if (kept == 0) {
+                s.lock.lockUncancelable(futex_io);
+                defer s.lock.unlock(futex_io);
+                return s.handOut(w);
+            }
+
+            {
+                s.lock.lockUncancelable(futex_io);
+                errdefer s.lock.unlock(futex_io);
+                if (s.left == 0) {
+                    const rep: C.Reply = if (!s.emitting) .{ .enough = s.head } else .{};
+                    s.lock.unlock(futex_io);
+                    return rep;
+                }
+                // Zero-copy fast path: this segment is at the head, nothing is waiting ahead of it,
+                // and no other worker is emitting. Hand out `input` (or a keep-masked slice) directly.
+                if (!s.emitting and input.segment == s.head and s.headQueueEmpty()) {
+                    const out_opt = try applyOffsetLimit(w, input, kept, &s.skip, &s.left);
+                    if (out_opt) |out_tile| {
+                        w.emitting = true;
+                        s.emitting = true;
+                        s.lock.unlock(futex_io);
+                        return .{ .output = .{ .tile = out_tile }, .flow = .more };
+                    }
+                    s.lock.unlock(futex_io);
+                    return .{};
+                }
+                s.lock.unlock(futex_io);
+            }
+
+            // Copy column-by-column outside the lock so other workers are not blocked.
+            var owned = try OwnedTile.clone(s.allocator, input, kept);
+            var owned_moved = false;
+            errdefer if (!owned_moved) owned.deinit();
+
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
-
-            if (s.left > 0 and input.len > 0) {
-                const seg = try s.segmentAt(input.segment);
-                if (seg.rows == null) seg.rows = try rows.RowSet.initSchema(s.allocator, s.schema);
-                _ = try seg.rows.?.append(input);
+            if (s.left == 0) {
+                owned.deinit();
+                owned_moved = true;
+                return if (!s.emitting) .{ .enough = s.head } else .{};
             }
+            const seg = try s.segmentAt(input.segment);
+            try seg.queue.append(s.allocator, owned);
+            owned_moved = true;
             return s.handOut(w);
         }
 
@@ -67,12 +157,22 @@ pub const LimitStore = struct {
             defer s.lock.unlock(futex_io);
 
             if (s.left > 0) {
-                (try s.segmentAt(segment)).ended = true;
+                if (segment == s.head and !s.emitting and s.headQueueEmpty()) {
+                    if (s.head < s.segments.items.len) s.segments.items[s.head].deinit(s.allocator);
+                    s.head += 1;
+                } else {
+                    (try s.segmentAt(segment)).ended = true;
+                }
             }
             return s.handOut(w);
         }
 
         pub fn more(w: *Worker) !C.Reply {
+            // Free the just-emitted buffered tile outside the lock; only this worker owns it.
+            if (w.held) |*h| {
+                h.deinit();
+                w.held = null;
+            }
             const s = w.parent;
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
@@ -80,12 +180,96 @@ pub const LimitStore = struct {
         }
     };
 
+    fn headQueueEmpty(s: *const LimitStore) bool {
+        return s.head >= s.segments.items.len or !s.segments.items[s.head].hasQueued();
+    }
+
     fn segmentAt(s: *LimitStore, seg_id: u64) !*Segment {
         const idx = std.math.cast(usize, seg_id) orelse return error.Overflow;
         while (s.segments.items.len <= idx) {
             try s.segments.append(s.allocator, .{});
         }
         return &s.segments.items[idx];
+    }
+
+    fn applyOffsetLimit(w: *Worker, input: C.Tile, kept: usize, skip: *usize, left: *usize) !?C.Tile {
+        if (kept == 0 or left.* == 0) return null;
+        if (skip.* >= kept) {
+            skip.* -= kept;
+            return null;
+        }
+        if (skip.* == 0 and kept <= left.*) {
+            left.* -= kept;
+            return input;
+        }
+
+        const drop = skip.*;
+        const take = @min(kept - drop, left.*);
+        _ = w.emit_arena.reset(.retain_capacity);
+        const aa = w.emit_arena.allocator();
+
+        if (input.keep.len == 0) {
+            const end_lane = drop + take;
+            const out_words = (end_lane + 63) / 64;
+            const mask = try aa.alloc(u64, out_words);
+            @memset(mask, 0);
+            var pos = drop;
+            while (pos < end_lane) {
+                const wi = pos / 64;
+                const bit: u6 = @intCast(pos % 64);
+                const avail_in_word = 64 - @as(usize, bit);
+                const run = @min(end_lane - pos, avail_in_word);
+                const bits: u64 = if (run == 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(run)) - 1) << bit;
+                mask[wi] |= bits;
+                pos += run;
+            }
+            skip.* = 0;
+            left.* -= take;
+            var out = input;
+            out.len = end_lane;
+            out.keep = mask;
+            return out;
+        }
+
+        const in_words = (input.len + 63) / 64;
+        const mask = try aa.alloc(u64, in_words);
+        @memset(mask, 0);
+        var rem_skip = drop;
+        var rem_take = take;
+        var last_lane: usize = 0;
+        for (0..in_words) |wi| {
+            var word = input.keep[wi];
+            const base = wi * 64;
+            if (base + 64 > input.len) word &= (@as(u64, 1) << @intCast(input.len - base)) - 1;
+            if (word == 0) continue;
+            const pop = @popCount(word);
+            if (rem_skip >= pop) {
+                rem_skip -= pop;
+                continue;
+            }
+            while (word != 0 and rem_take > 0) : (word &= word - 1) {
+                if (rem_skip > 0) {
+                    rem_skip -= 1;
+                    continue;
+                }
+                const bit: u6 = @intCast(@ctz(word));
+                mask[wi] |= @as(u64, 1) << bit;
+                last_lane = base + bit;
+                rem_take -= 1;
+            }
+            if (rem_take == 0) break;
+        }
+        skip.* = 0;
+        left.* -= take;
+        var out = input;
+        out.len = last_lane + 1;
+        out.keep = mask[0 .. (out.len + 63) / 64];
+        return out;
+    }
+
+    fn releaseRemaining(s: *LimitStore) void {
+        // Where nothing had to wait, the list is shorter than the segments that are through.
+        for (s.segments.items[@min(s.head, s.segments.items.len)..]) |*seg| seg.deinit(s.allocator);
     }
 
     /// One worker at a time hands out ready tiles in exact segment order, applying `offset`
@@ -100,34 +284,38 @@ pub const LimitStore = struct {
 
         while (s.left > 0 and s.head < s.segments.items.len) {
             const seg = &s.segments.items[s.head];
-            const n_rows = if (seg.rows) |*rt| rt.len else 0;
-            if (seg.sent < n_rows) {
-                if (s.skip > 0) {
-                    const drop = @min(s.skip, n_rows - seg.sent);
-                    seg.sent += drop;
-                    s.skip -= drop;
+            if (seg.hasQueued()) {
+                const item = &seg.queue.items[seg.front];
+                if (s.skip >= item.kept) {
+                    s.skip -= item.kept;
+                    item.deinit();
+                    seg.front += 1;
+                    if (seg.front == seg.queue.items.len) {
+                        seg.front = 0;
+                        seg.queue.clearRetainingCapacity();
+                    }
                     continue;
                 }
-                const avail = n_rows - seg.sent;
-                const take = @min(@min(avail, s.left), tile_rows);
-                _ = w.emit_arena.reset(.retain_capacity);
-                const out_tile = try rows.gather(
-                    w.emit_arena.allocator(),
-                    .{ .set = &seg.rows.? },
-                    .{ .range = .{ .start = seg.sent, .len = take } },
-                    .{ .segment = s.head, .first = seg.sent, .copy_text = true },
-                );
-                seg.sent += take;
-                s.left -= take;
+                const out_tile = (try applyOffsetLimit(w, item.tile, item.kept, &s.skip, &s.left)).?;
+                w.held = item.*;
+                seg.front += 1;
+                if (seg.front == seg.queue.items.len) {
+                    seg.front = 0;
+                    seg.queue.clearRetainingCapacity();
+                }
                 w.emitting = true;
                 s.emitting = true;
                 return .{ .output = .{ .tile = out_tile }, .flow = .more };
             }
             if (!seg.ended) break;
-            seg.deinit();
+            seg.deinit(s.allocator);
             s.head += 1;
         }
-        return .{ .enough = if (s.left == 0) s.head else null };
+        if (s.left == 0) {
+            s.releaseRemaining();
+            return .{ .enough = s.head };
+        }
+        return .{};
     }
 
     pub fn seal(_: *LimitStore) !C.Outcome {
@@ -136,9 +324,12 @@ pub const LimitStore = struct {
 
     pub fn deinit(self: *LimitStore) void {
         const a = self.allocator;
-        for (self.workers) |*w| w.emit_arena.deinit();
+        for (self.workers) |*w| {
+            if (w.held) |*h| h.deinit();
+            w.emit_arena.deinit();
+        }
         a.free(self.workers);
-        for (self.segments.items) |*seg| seg.deinit();
+        for (self.segments.items) |*seg| seg.deinit(a);
         self.segments.deinit(a);
         a.destroy(self);
     }
@@ -181,8 +372,9 @@ pub fn start(
 }
 
 // ---------------------------------------------------------------------------
-// Tests: out-of-order segments, offset/limit, Reply.enough after last row,
-// unbounded passthrough, zero-arm LIMIT 0, empty input, and OOM.
+// Tests: zero-copy fast path, out-of-order segments with dictionary/text/keep
+// compaction, offset/limit, Reply.enough after last row, unbounded passthrough,
+// zero-arm LIMIT 0, empty input, and OOM at every allocation.
 // ---------------------------------------------------------------------------
 
 const DummyEval = struct {
@@ -195,7 +387,12 @@ const dummy_eval: C.Evaluator = .{ .ctx = &dummy_eval, .evaluate = DummyEval.eva
 fn drainReplies(alloc: Allocator, w: C.StepWorker, first: C.Reply, out_ids: *std.ArrayList(i64), out_enough: *?u64) !void {
     var rep = first;
     while (true) {
-        if (rep.output) |off| try out_ids.appendSlice(alloc, off.tile.columns[0].data.int);
+        if (rep.output) |off| {
+            const ids = off.tile.columns[0].data.int;
+            for (0..off.tile.len) |r| {
+                if (C.isSet(off.tile.keep, r)) try out_ids.append(alloc, ids[r]);
+            }
+        }
         if (rep.enough) |e| {
             try std.testing.expect(rep.flow == .next);
             try std.testing.expect(rep.output == null);
@@ -229,7 +426,11 @@ fn runStreamingLimitScenario(a: Allocator) !void {
 
     const s2_id = [_]i64{ 50, 60, 70 };
     const s2_tag = [_]C.Text{ "e", "f", "g" };
-    try drainReplies(a, w2, try w2.tile(w2.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .bytes = &s2_tag } } }, .len = 3, .segment = 2 }), &got_ids, &enough);
+    try drainReplies(a, w2, try w2.tile(w2.ctx, .{
+        .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .bytes = &s2_tag } } },
+        .len = 3,
+        .segment = 2,
+    }), &got_ids, &enough);
     try drainReplies(a, w2, try w2.endSegment(w2.ctx, 2, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
@@ -237,14 +438,22 @@ fn runStreamingLimitScenario(a: Allocator) !void {
     const s1_id = [_]i64{ 30, 40 };
     const s1_tag = [_]C.Text{ "c", "" };
     const s1_v = [_]u64{0b01};
-    try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .bytes = &s1_tag } } }, .len = 2, .segment = 1 }), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.tile(w1.ctx, .{
+        .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .bytes = &s1_tag } } },
+        .len = 2,
+        .segment = 1,
+    }), &got_ids, &enough);
     try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
     const s0_id = [_]i64{ 10, 20 };
     const s0_tag = [_]C.Text{ "a", "b" };
-    try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .bytes = &s0_tag } } }, .len = 2, .segment = 0 }), &got_ids, &enough);
+    try drainReplies(a, w0, try w0.tile(w0.ctx, .{
+        .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .bytes = &s0_tag } } },
+        .len = 2,
+        .segment = 0,
+    }), &got_ids, &enough);
     try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0, null), &got_ids, &enough);
 
     try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40 }, got_ids.items);
@@ -254,6 +463,97 @@ fn runStreamingLimitScenario(a: Allocator) !void {
 
 test "limit: out-of-order segments, offset, Reply.enough after last row, and OOM" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runStreamingLimitScenario, .{});
+}
+
+test "limit: zero-copy head fast path hands out the input tile without copying" {
+    const a = std.testing.allocator;
+    const schema = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "tag", .meaning = .text },
+    };
+    const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{} } };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
+    defer st.deinit(st.ctx);
+
+    const w0 = st.worker(st.ctx, 0);
+    const ids = [_]i64{ 7, 8, 9 };
+    const tags = [_]C.Text{ "x", "y", "z" };
+    const rep = try w0.tile(w0.ctx, .{
+        .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &tags } } },
+        .len = 3,
+        .segment = 0,
+    });
+    try std.testing.expect(rep.flow == .more);
+    // Exact same slice pointers: zero copy!
+    try std.testing.expectEqual(&ids[0], &rep.output.?.tile.columns[0].data.int[0]);
+    try std.testing.expectEqual(&tags[0], &rep.output.?.tile.columns[1].data.bytes[0]);
+    const done = try w0.more(w0.ctx);
+    try std.testing.expect(done.flow == .next);
+    try std.testing.expect(done.output == null);
+    try std.testing.expect(done.enough == null);
+}
+
+test "limit: of a tile that waits, the kept rows go out with their texts and NULLs" {
+    const a = std.testing.allocator;
+    const schema = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "d", .meaning = .text, .nullable = true },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .limit = .{ .limit = 4, .offset = 1 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, dummy_eval);
+    defer st.deinit(st.ctx);
+    const w0 = st.worker(st.ctx, 0);
+    const w1 = st.worker(st.ctx, 1);
+
+    // Segment 1 arrives first with 2/10 rows kept -> only those are copied.
+    const dict_vals = [_]C.Text{ "alpha", "beta", "gamma", "delta" };
+    const s1_ids = [_]i64{ 100, 101, 102, 103, 104, 105, 106, 107, 108, 109 };
+    const s1_codes = [_]u32{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1 };
+    const s1_valid = [_]u64{0b1111101111}; // lane 4 is NULL
+    const s1_keep = [_]u64{0b0010010000}; // lanes 4 (NULL, id 104) and 7 ("delta", id 107) kept!
+    var got_ids: std.ArrayList(i64) = .empty;
+    defer got_ids.deinit(a);
+    var enough: ?u64 = null;
+
+    try drainReplies(a, w1, try w1.tile(w1.ctx, .{
+        .columns = &.{
+            .{ .data = .{ .int = &s1_ids } },
+            .{ .valid = &s1_valid, .data = .{ .dictionary = .{ .values = .{ .bytes = &dict_vals }, .codes = &s1_codes } } },
+        },
+        .len = 10,
+        .keep = &s1_keep,
+        .segment = 1,
+    }), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got_ids, &enough);
+    try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
+
+    // Segment 0 arrives with 3/5 rows kept (lanes 0, 2, 4 -> ids 10, 12, 14).
+    const s0_ids = [_]i64{ 10, 11, 12, 13, 14 };
+    const s0_codes = [_]u32{ 0, 1, 2, 3, 1 };
+    const s0_keep = [_]u64{0b10101};
+    try drainReplies(a, w0, try w0.tile(w0.ctx, .{
+        .columns = &.{
+            .{ .data = .{ .int = &s0_ids } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict_vals }, .codes = &s0_codes } } },
+        },
+        .len = 5,
+        .keep = &s0_keep,
+        .segment = 0,
+    }), &got_ids, &enough);
+    const waited = try w0.endSegment(w0.ctx, 0, null);
+    const tags = waited.output.?.tile.columns[1];
+    try std.testing.expect(!C.isSet(tags.valid, 0));
+    try std.testing.expectEqualStrings("delta", tags.data.bytes[1]);
+    try drainReplies(a, w0, waited, &got_ids, &enough);
+
+    // OFFSET 1, LIMIT 4 over [10, 12, 14 | 104, 107] -> [12, 14, 104, 107], enough = 1.
+    try std.testing.expectEqualSlices(i64, &.{ 12, 14, 104, 107 }, got_ids.items);
+    try std.testing.expectEqual(@as(?u64, 1), enough);
 }
 
 test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
@@ -273,9 +573,17 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
         const w1 = st.worker(st.ctx, 1);
         const s1 = [_]i64{ 3, 4 };
         const s0 = [_]i64{ 1, 2 };
-        try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 }), &got, &enough);
+        try drainReplies(a, w1, try w1.tile(w1.ctx, .{
+            .columns = &.{.{ .data = .{ .int = &s1 } }},
+            .len = 2,
+            .segment = 1,
+        }), &got, &enough);
         try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got, &enough);
-        try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 }), &got, &enough);
+        try drainReplies(a, w0, try w0.tile(w0.ctx, .{
+            .columns = &.{.{ .data = .{ .int = &s0 } }},
+            .len = 2,
+            .segment = 0,
+        }), &got, &enough);
         try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0, null), &got, &enough);
         try std.testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, got.items);
         try std.testing.expectEqual(@as(?u64, null), enough);
@@ -288,5 +596,147 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
         const st = try start(s0, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
         defer st.deinit(st.ctx);
         try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));
+    }
+}
+
+test "limit: the last row can be in a later segment although no row ever had to wait" {
+    const a = std.testing.allocator;
+    const schema = [_]C.Field{.{ .name = "id", .meaning = .{ .int = .{} } }};
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .limit = .{ .limit = 5, .offset = 1 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 1, dummy_eval);
+    defer st.deinit(st.ctx);
+    const w = st.worker(st.ctx, 0);
+    var got: std.ArrayList(i64) = .empty;
+    defer got.deinit(a);
+    var enough: ?u64 = null;
+    for ([_][2]i64{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } }, 0..) |ids, segment| {
+        const columns = [_]C.Column{.{ .data = .{ .int = &ids } }};
+        try drainReplies(a, w, try w.tile(w.ctx, .{
+            .columns = &columns,
+            .len = 2,
+            .segment = segment,
+        }), &got, &enough);
+        if (segment < 2) try drainReplies(a, w, try w.endSegment(w.ctx, segment, null), &got, &enough);
+    }
+    try std.testing.expectEqualSlices(i64, &.{ 2, 3, 4, 5, 6 }, got.items);
+    try std.testing.expectEqual(@as(?u64, 2), enough);
+}
+
+test "limit: one worker retains nothing over a long segment under a tight budget" {
+    const BudgetAlloc = struct {
+        backing: Allocator,
+        used: usize = 0,
+        peak: usize = 0,
+        limit: usize,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.used + len > self.limit) return null;
+            const p = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.used += len;
+            self.peak = @max(self.peak, self.used);
+            return p;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.used + (new_len - memory.len) > self.limit) return false;
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.used = self.used - memory.len + new_len;
+            self.peak = @max(self.peak, self.used);
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.used + (new_len - memory.len) > self.limit) return null;
+            const p = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.used = self.used - memory.len + new_len;
+            self.peak = @max(self.peak, self.used);
+            return p;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+            self.used -= memory.len;
+        }
+    };
+
+    const schema = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "s", .meaning = .text },
+    };
+    // 20 tiles of 512 rows each (~8 KiB per tile in ids + text = ~160 KiB total segment);
+    // budget is 20 KiB (enough for ~2 tiles, far below the whole segment).
+    const tile_len: usize = 512;
+    const num_tiles: usize = 20;
+    var ids: [tile_len]i64 = undefined;
+    var tags: [tile_len]C.Text = undefined;
+    for (&tags) |*t| t.* = "payload_";
+
+    // Both unbounded streaming and OFFSET+LIMIT must stream all 20 tiles without growing memory.
+    for ([_]C.LimitPlan{ .{}, .{ .offset = 700, .limit = 8000 } }) |plan| {
+        var bud: BudgetAlloc = .{ .backing = std.testing.allocator, .limit = 20 * 1024 };
+        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .limit = plan } };
+        const st = try start(step, &.{}, .{ .allocator = bud.allocator(), .bytes = bud.limit }, 1, dummy_eval);
+        defer {
+            st.deinit(st.ctx);
+            std.testing.expectEqual(@as(usize, 0), bud.used) catch unreachable;
+        }
+        const w0 = st.worker(st.ctx, 0);
+        const baseline = bud.used;
+
+        var emitted: usize = 0;
+        var expected_next: i64 = @intCast(plan.offset);
+        var enough: ?u64 = null;
+        for (0..num_tiles) |ti| {
+            for (&ids, 0..) |*v, r| v.* = @intCast(ti * tile_len + r);
+            var rep = try w0.tile(w0.ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &tags } } },
+                .len = tile_len,
+                .segment = 0,
+                .first = ti * tile_len,
+            });
+            while (true) {
+                if (rep.output) |off| {
+                    const out_ids = off.tile.columns[0].data.int;
+                    for (0..off.tile.len) |r| {
+                        if (!C.isSet(off.tile.keep, r)) continue;
+                        try std.testing.expectEqual(expected_next, out_ids[r]);
+                        expected_next += 1;
+                        emitted += 1;
+                    }
+                }
+                if (rep.enough) |e| enough = e;
+                if (rep.flow != .more) break;
+                rep = try w0.more(w0.ctx);
+            }
+            if (enough != null) break;
+        }
+        if (enough == null) {
+            const end_rep = try w0.endSegment(w0.ctx, 0, null);
+            try std.testing.expect(end_rep.flow == .next and end_rep.output == null);
+        }
+        if (plan.limit) |lim| {
+            try std.testing.expectEqual(lim, emitted);
+            try std.testing.expectEqual(@as(?u64, 0), enough);
+        } else {
+            try std.testing.expectEqual(num_tiles * tile_len, emitted);
+            try std.testing.expectEqual(@as(?u64, null), enough);
+            // Zero bytes allocated during unbounded streaming!
+            try std.testing.expectEqual(baseline, bud.peak);
+        }
+        try std.testing.expect(bud.peak <= bud.limit);
     }
 }

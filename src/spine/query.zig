@@ -11,6 +11,7 @@ const drive = @import("drive.zig");
 const read = @import("read.zig");
 const work = @import("work.zig");
 
+pub const Admit = @import("meaning/admit.zig").Admit;
 pub const Explain = @import("explain.zig").Explain;
 pub const Transport = read.Transport;
 pub const jsonl = @import("output/jsonl.zig");
@@ -48,7 +49,7 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
-        q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql);
+        q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql, settings.admit);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
     }
 

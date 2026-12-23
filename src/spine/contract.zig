@@ -254,11 +254,11 @@ pub const Step = struct {
     };
 };
 /// Filter first, then evaluate projections against the surviving input lanes.
-/// Empty project preserves the input. HAVING is a filter on completed groups
+/// Null project preserves the input; an empty slice projects zero columns. HAVING is a filter on completed groups
 /// before sorting. A final projection drops hidden sort columns after LIMIT.
 pub const RowsPlan = struct {
     filter: ?ProgramId = null,
-    project: []const ProgramId = &.{},
+    project: ?[]const ProgramId = null,
 };
 pub const SortKey = struct {
     expr: ProgramId,
@@ -768,7 +768,7 @@ test "a step can evaluate a bound projection without knowing its representation"
         .{ .data = .{ .int = &.{19} } },
     } };
     const scratch: Lease = .{ .allocator = std.testing.failing_allocator, .bytes = 0 };
-    const column = try evaluator.eval(rows.project[0], tile, scratch);
+    const column = try evaluator.eval(rows.project.?[0], tile, scratch);
     try std.testing.expectEqual(19, column.data.int[0]);
     try std.testing.expectError(error.UnknownExpression, evaluator.eval(.of(0), tile, scratch));
 }

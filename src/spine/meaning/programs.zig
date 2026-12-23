@@ -18,6 +18,28 @@ const schema = @import("../../core/schema.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
 
+fn sameMap(a: []const ?usize, b: []const ?usize) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+comptime {
+    // Adding a field to any plan/call struct must update the shared program visitor below.
+    std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 7);
+    std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 1);
+    std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
+}
+
 pub const Program = struct {
     does: union(enum) {
         /// The input column itself, passed on as it is: a dictionary stays a dictionary.
@@ -37,6 +59,31 @@ pub const Program = struct {
 };
 
 pub const Programs = struct {
+    pub const Admit = @import("admit.zig").Admit;
+
+    pub const ProgramInput = enum { first, second, both };
+    pub const ProgramUse = struct {
+        input: ProgramInput,
+        project_slot: ?usize = null,
+    };
+
+    pub const RemapCache = struct {
+        entries: std.ArrayList(Entry) = .empty,
+
+        const Entry = struct {
+            old: c.ProgramId,
+            map: []const ?usize,
+            new: c.ProgramId,
+        };
+
+        fn lookup(cache: *const RemapCache, old: c.ProgramId, map: []const ?usize) ?c.ProgramId {
+            for (cache.entries.items) |e| {
+                if (e.old == old and sameMap(e.map, map)) return e.new;
+            }
+            return null;
+        }
+    };
+
     arena: std.mem.Allocator,
     parse: *lp.arena_t,
     diag: ?*Diag = null,
@@ -48,6 +95,216 @@ pub const Programs = struct {
 
     pub fn of(p: *const Programs, id: c.ProgramId) Program {
         return p.list.items[id.index()];
+    }
+
+    pub const VisitMode = enum { visit, map };
+
+    /// One exhaustive list of every `ProgramId` held by a bound relation operation (no `else`).
+    pub fn forEachRelationProgram(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        does: @FieldType(c.Bound.Relation, "does"),
+        cb: anytype,
+    ) anyerror!(if (mode == .map) @FieldType(c.Bound.Relation, "does") else void) {
+        switch (does) {
+            .source, .union_all => return if (mode == .map) does else {},
+            .rows => |rows| {
+                const out = try forEachRows(mode, arena, rows, cb);
+                return if (mode == .map) .{ .rows = out } else {};
+            },
+            .group => |g| {
+                const keys = try forEachIds(mode, arena, g.keys, .first, cb);
+                const calls = try forEachCalls(mode, arena, g.calls, cb);
+                return if (mode == .map) .{ .group = .{ .keys = keys, .calls = calls } } else {};
+            },
+            .join => |j| {
+                const left_keys = try forEachIds(mode, arena, j.left_keys, .first, cb);
+                const right_keys = try forEachIds(mode, arena, j.right_keys, .second, cb);
+                const residual = try forEachOptId(mode, j.residual, .both, cb);
+                return if (mode == .map) .{ .join = .{
+                    .kind = j.kind,
+                    .left_keys = left_keys,
+                    .right_keys = right_keys,
+                    .residual = residual,
+                } } else {};
+            },
+            .window => |w| {
+                const partition = try forEachIds(mode, arena, w.partition, .first, cb);
+                const order = try forEachSortKeys(mode, arena, w.order, cb);
+                const calls = try forEachWindowCalls(mode, arena, w.calls, cb);
+                return if (mode == .map) .{ .window = .{
+                    .partition = partition,
+                    .order = order,
+                    .calls = calls,
+                } } else {};
+            },
+            .sort => |s| {
+                const keys = try forEachSortKeys(mode, arena, s.keys, cb);
+                return if (mode == .map) .{ .sort = .{
+                    .keys = keys,
+                    .limit = s.limit,
+                    .offset = s.offset,
+                } } else {};
+            },
+        }
+    }
+
+    /// One exhaustive list of every `ProgramId` held by a physical step operation (no `else`).
+    pub fn forEachStepProgram(op: c.Step.Op, cb: anytype) anyerror!void {
+        switch (op) {
+            .read => |r| if (r.filter) |rf| try cb.call(rf.program, .{ .input = .first }),
+            .rows => |rows| _ = try forEachRows(.visit, {}, rows, cb),
+            .group => |g| {
+                _ = try forEachIds(.visit, {}, g.keys, .first, cb);
+                _ = try forEachCalls(.visit, {}, g.calls, cb);
+            },
+            .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
+            .probe => |pr| {
+                _ = try forEachIds(.visit, {}, pr.keys, .first, cb);
+                _ = try forEachOptId(.visit, pr.residual, .both, cb);
+            },
+            .sort => |s| _ = try forEachSortKeys(.visit, {}, s.keys, cb),
+            .window => |w| {
+                _ = try forEachIds(.visit, {}, w.partition, .first, cb);
+                _ = try forEachSortKeys(.visit, {}, w.order, cb);
+                _ = try forEachWindowCalls(.visit, {}, w.calls, cb);
+            },
+            .limit, .copy => {},
+        }
+    }
+
+    fn forEachOptId(comptime mode: VisitMode, opt: ?c.ProgramId, input: ProgramInput, cb: anytype) anyerror!(if (mode == .map) ?c.ProgramId else void) {
+        if (opt) |id| {
+            const res = try cb.call(id, .{ .input = input });
+            return if (mode == .map) res else {};
+        }
+        return if (mode == .map) null else {};
+    }
+
+    fn forEachIds(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        ids: []const c.ProgramId,
+        input: ProgramInput,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) []const c.ProgramId else void) {
+        if (mode == .visit) {
+            for (ids) |id| try cb.call(id, .{ .input = input });
+            return;
+        }
+        const out = try arena.alloc(c.ProgramId, ids.len);
+        for (ids, out) |id, *dst| dst.* = try cb.call(id, .{ .input = input });
+        return out;
+    }
+
+    fn forEachRows(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        rows: c.RowsPlan,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) c.RowsPlan else void) {
+        const filter = try forEachOptId(mode, rows.filter, .first, cb);
+        const proj = rows.project orelse return if (mode == .map) .{ .filter = filter, .project = null } else {};
+        if (mode == .visit) {
+            for (proj, 0..) |id, slot| try cb.call(id, .{ .input = .first, .project_slot = slot });
+            return;
+        }
+        const out = try arena.alloc(c.ProgramId, proj.len);
+        for (proj, out, 0..) |id, *dst, slot| dst.* = try cb.call(id, .{ .input = .first, .project_slot = slot });
+        return .{ .filter = filter, .project = out };
+    }
+
+    fn forEachCalls(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        calls: []const c.Call,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) []const c.Call else void) {
+        if (mode == .visit) {
+            for (calls) |call| _ = try forEachOptId(.visit, call.arg, .first, cb);
+            return;
+        }
+        const out = try arena.alloc(c.Call, calls.len);
+        for (calls, out) |call, *dst| dst.* = .{
+            .kind = call.kind,
+            .arg = try forEachOptId(.map, call.arg, .first, cb),
+        };
+        return out;
+    }
+
+    fn forEachSortKeys(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        keys: []const c.SortKey,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) []const c.SortKey else void) {
+        if (mode == .visit) {
+            for (keys) |key| try cb.call(key.expr, .{ .input = .first });
+            return;
+        }
+        const out = try arena.alloc(c.SortKey, keys.len);
+        for (keys, out) |key, *dst| dst.* = .{
+            .expr = try cb.call(key.expr, .{ .input = .first }),
+            .direction = key.direction,
+            .nulls = key.nulls,
+        };
+        return out;
+    }
+
+    fn forEachWindowCalls(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        calls: []const c.WindowCall,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) []const c.WindowCall else void) {
+        if (mode == .visit) {
+            for (calls) |call| switch (call) {
+                .rank => {},
+                .partition_sum => |arg| try cb.call(arg, .{ .input = .first }),
+            };
+            return;
+        }
+        const out = try arena.alloc(c.WindowCall, calls.len);
+        for (calls, out) |call, *dst| dst.* = switch (call) {
+            .rank => .rank,
+            .partition_sum => |arg| .{ .partition_sum = try cb.call(arg, .{ .input = .first }) },
+        };
+        return out;
+    }
+
+    /// Return a `ProgramId` reading the remapped slot indices in `map`. Leaves the original `Program` untouched and
+    /// reuses cached IDs when two operations share a program under an identical map.
+    pub fn remap(p: *Programs, cache: *RemapCache, id: c.ProgramId, map: []const ?usize) !c.ProgramId {
+        const prog = p.of(id);
+        const identity = for (prog.reads) |slot| {
+            if (map[slot].? != slot) break false;
+        } else true;
+        if (identity) return id;
+        if (cache.lookup(id, map)) |cached| return cached;
+
+        const reads = try p.arena.alloc(usize, prog.reads.len);
+        for (prog.reads, reads) |slot, *dst| dst.* = map[slot].?;
+        const new_id = try p.add(.{
+            .does = switch (prog.does) {
+                .column => |slot| .{ .column = map[slot].? },
+                .coerce => |co| .{ .coerce = .{
+                    .input = try p.remap(cache, co.input, map),
+                    .from = co.from,
+                    .to = co.to,
+                } },
+                .value => |expr| .{ .value = try remapExpr(p.arena, expr, map) },
+                .condition => |filter| .{ .condition = try remapFilter(p.arena, filter, map) },
+            },
+            .field = prog.field,
+            .reads = reads,
+            .read_meanings = prog.read_meanings,
+        });
+        try cache.entries.append(p.arena, .{
+            .old = id,
+            .map = try p.arena.dupe(?usize, map),
+            .new = new_id,
+        });
+        return new_id;
     }
 
     pub fn column(p: *Programs, fields: c.Schema, slot: usize) !c.ProgramId {
@@ -806,6 +1063,96 @@ fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, valid: []co
         else => 0,
     };
     return rows;
+}
+
+fn remapExprPtr(a: std.mem.Allocator, expr: *const ast.Expr, map: []const ?usize) anyerror!*ast.Expr {
+    const out = try a.create(ast.Expr);
+    out.* = try remapExpr(a, expr.*, map);
+    return out;
+}
+
+fn remapExpr(a: std.mem.Allocator, expr: ast.Expr, map: []const ?usize) anyerror!ast.Expr {
+    return switch (expr) {
+        .literal => expr,
+        .col_ref => |cr| blk: {
+            std.debug.assert(cr.fetch == null);
+            var out = cr;
+            out.col_idx = map[cr.col_idx].?;
+            break :blk .{ .col_ref = out };
+        },
+        .binop => |b| blk: {
+            var out = b;
+            out.left = try remapExprPtr(a, b.left, map);
+            out.right = try remapExprPtr(a, b.right, map);
+            out.ref = null;
+            break :blk .{ .binop = out };
+        },
+        .call => |call| blk: {
+            const args = try a.alloc(*ast.Expr, call.args.len);
+            for (call.args, args) |arg, *dst| dst.* = try remapExprPtr(a, arg, map);
+            var out = call;
+            out.args = args;
+            out.ref = null;
+            break :blk .{ .call = out };
+        },
+        .case_ => |cs| blk: {
+            const whens = try a.alloc(ast.Case.When, cs.whens.len);
+            for (cs.whens, whens) |w, *dst| dst.* = .{
+                .cond = try remapFilter(a, w.cond, map),
+                .then = if (w.then) |t| try remapExprPtr(a, t, map) else null,
+            };
+            var out = cs;
+            out.whens = whens;
+            out.else_ = if (cs.else_) |e| try remapExprPtr(a, e, map) else null;
+            out.ref = null;
+            break :blk .{ .case_ = out };
+        },
+    };
+}
+
+fn remapFilter(a: std.mem.Allocator, filter: filter_ast.Filter, map: []const ?usize) anyerror!filter_ast.Filter {
+    return switch (filter) {
+        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => |leaf, tag| blk: {
+            var out = leaf;
+            out.col_idx = map[leaf.col_idx].?;
+            break :blk @unionInit(filter_ast.Filter, @tagName(tag), out);
+        },
+        inline .and_filter, .or_filter => |comp, tag| blk: {
+            const children = try a.alloc(filter_ast.Filter, comp.children.len);
+            for (comp.children, children) |child, *dst| dst.* = try remapFilter(a, child, map);
+            var out = comp;
+            out.children = children;
+            if (comp.in_set) |set| {
+                const copy = try a.create(@TypeOf(set.*));
+                copy.* = set.*;
+                copy.col_idx = map[set.col_idx].?;
+                out.in_set = copy;
+            }
+            break :blk @unionInit(filter_ast.Filter, @tagName(tag), out);
+        },
+        .expr => |e| .{ .expr = .{
+            .op = e.op,
+            .left = try remapExprPtr(a, e.left, map),
+            .right = try remapExprPtr(a, e.right, map),
+        } },
+        .expr_like => |m| blk: {
+            var out = m;
+            out.expr = try remapExprPtr(a, m.expr, map);
+            break :blk .{ .expr_like = out };
+        },
+        .expr_in => |ei| blk: {
+            const copy = try a.create(@TypeOf(ei.*));
+            copy.* = ei.*;
+            copy.expr = try remapExprPtr(a, ei.expr, map);
+            break :blk .{ .expr_in = copy };
+        },
+        .expr_null_check => |m| blk: {
+            var out = m;
+            out.expr = try remapExprPtr(a, m.expr, map);
+            break :blk .{ .expr_null_check = out };
+        },
+        .lookup => unreachable,
+    };
 }
 
 fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, meaning: c.Meaning, n: usize) !c.Column {

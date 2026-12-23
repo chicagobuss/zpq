@@ -47,9 +47,9 @@ const Select = struct {
                 if (!any) return .{};
                 out.keep = keep;
             };
-            if (s.plan.project.len > 0) {
-                const columns = try lease.allocator.alloc(c.Column, s.plan.project.len);
-                for (columns, s.plan.project) |*column, program| column.* = try s.evaluator.eval(program, out, lease);
+            if (s.plan.project) |proj| {
+                const columns = try lease.allocator.alloc(c.Column, proj.len);
+                for (columns, proj) |*column, program| column.* = try s.evaluator.eval(program, out, lease);
                 out.columns = columns;
             }
             return .{ .output = .{ .tile = out } };

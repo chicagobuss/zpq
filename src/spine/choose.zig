@@ -18,6 +18,8 @@ pub const Settings = struct {
     copies: bool = false,
     /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
     scan_all: bool = false,
+    /// Parse admission policy; defaults to DuckDB's expression depth limit.
+    admit: ?Programs.Admit = .{},
 };
 
 /// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
@@ -185,7 +187,22 @@ const Planner = struct {
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{table}, .{ .probe = join.probe(table) }));
                 return from;
             },
-            .union_all => return std.mem.concat(p.arena, Draft, &.{ try p.arms(relation.inputs[0]), try p.arms(relation.inputs[1]) }),
+            .union_all => {
+                var stack: std.ArrayList(c.RelationId) = .empty;
+                var collected: std.ArrayList(Draft) = .empty;
+                try stack.append(p.arena, relation.inputs[1]);
+                try stack.append(p.arena, relation.inputs[0]);
+                while (stack.pop()) |sub| {
+                    const sub_rel = p.relationAt(sub);
+                    if (sub_rel.does == .union_all and p.readers[sub.index()] < 2) {
+                        try stack.append(p.arena, sub_rel.inputs[1]);
+                        try stack.append(p.arena, sub_rel.inputs[0]);
+                    } else {
+                        try collected.appendSlice(p.arena, try p.arms(sub));
+                    }
+                }
+                return collected.items;
+            },
             else => unreachable,
         }
     }
@@ -250,8 +267,8 @@ const Planner = struct {
         switch (relation.does) {
             .source => |source| return .{ .relation = id, .column = source.columns[slot] },
             .rows => |rows| {
-                if (rows.project.len == 0) return p.origin(relation.inputs[0], slot);
-                const program = p.programs.of(rows.project[slot]);
+                const proj = rows.project orelse return p.origin(relation.inputs[0], slot);
+                const program = p.programs.of(proj[slot]);
                 return if (program.does == .column) p.origin(relation.inputs[0], program.does.column) else null;
             },
             .join => {
@@ -292,9 +309,9 @@ const Planner = struct {
         const columns = relation.does.source.columns;
         var only: std.ArrayList(c.ColumnId) = .empty;
         for (p.programs.of(rows.filter.?).reads) |slot| {
-            const wanted = rows.project.len == 0 or for (rows.project) |program| {
+            const wanted = if (rows.project) |proj| for (proj) |program| {
                 if (std.mem.indexOfScalar(usize, p.programs.of(program).reads, slot) != null) break true;
-            } else false;
+            } else false else true;
             if (!wanted) try only.append(p.arena, columns[slot]);
         }
         for (from) |one| p.stepAt(one.read).op.read.filter = .{ .program = rows.filter.?, .only = only.items };
@@ -349,9 +366,11 @@ const Planner = struct {
             while (p.readers[id.index()] == 1 and p.relationAt(id).does == .rows) : (id = p.relationAt(id).inputs[0]) {
                 const rows = p.relationAt(id).does.rows;
                 if (rows.filter != null) break;
-                const program = p.programs.of(rows.project[slot]);
-                if (program.does != .column) break;
-                slot = program.does.column;
+                if (rows.project) |proj| {
+                    const program = p.programs.of(proj[slot]);
+                    if (program.does != .column) break;
+                    slot = program.does.column;
+                }
             }
             if (p.relationAt(id).does != .group or p.readers[id.index()] != 1) continue;
             const group = p.relationAt(id).does.group;
@@ -394,15 +413,19 @@ const Planner = struct {
     }
 
     fn canFail(p: *const Planner, op: c.Step.Op) bool {
-        const programs: []const c.ProgramId, const filter: ?c.ProgramId = switch (op) {
-            .rows => |rows| .{ rows.project, rows.filter },
-            .probe => |probe| .{ probe.keys, probe.residual },
-            else => return true,
+        const Check = struct {
+            programs: *const Programs,
+            fails: bool = false,
+            pub fn call(ctx: *@This(), id: c.ProgramId, _: Programs.ProgramUse) !void {
+                if (ctx.programs.canFail(id)) ctx.fails = true;
+            }
         };
-        if (filter) |one| if (p.programs.canFail(one)) return true;
-        return for (programs) |one| {
-            if (p.programs.canFail(one)) break true;
-        } else false;
+        var check: Check = .{ .programs = p.programs };
+        switch (op) {
+            .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
+            .read, .group, .build, .sort, .limit, .window, .copy => return true,
+        }
+        return check.fails;
     }
 
     fn factsOf(source: c.Source, column: c.ColumnId) c.ColumnFacts {

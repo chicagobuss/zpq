@@ -878,7 +878,7 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
     }
 
     const refused: ?[]const u8 =
-        if (options.limit != null) "--limit" else if (options.max_expression_depth != zpq.core.limits.default.max_expression_depth) "--max-expression-depth" else if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
+        if (options.limit != null) "--limit" else if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
     if (refused) |flag| {
         diagnosticPrint("zpq query --spine: {s} is not supported yet\n", .{flag});
         return error.UnsupportedQuery;
@@ -908,6 +908,8 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .csv = csv_opts,
     };
     defer transport.deinit();
+    var admit = admission(options, env);
+    admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
     try @import("spine.zig").run(gpa, init.io, .{
         .sql = sql,
         .output = options.output,
@@ -922,6 +924,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .scan_all = options.scan_all,
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
         .memory = options.max_memory,
+        .admit = admit,
         .explain = options.explain,
         .summary = options.summary,
     }, &transport, diag);
@@ -2247,6 +2250,7 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
         o.fsync = false;
         o.parallelism = 4;
         o.max_memory = 1024 * 1024;
+        o.max_expression_depth = 500;
         o.explain = true;
         o.summary = true;
         o.scan_all = true;
@@ -2311,11 +2315,6 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     {
         var o = base;
         o.limit = 10;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.max_expression_depth = 500;
         try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
     }
     {

@@ -142,10 +142,11 @@ pub const Explain = struct {
 
     fn rows(e: Explain, p: c.RowsPlan) !void {
         if (p.filter) |filter| try e.out.print("where {s}", .{e.text(filter)});
-        if (p.project.len == 0) return;
+        const proj = p.project orelse return;
         if (p.filter != null) try e.out.writeAll(" ");
+        if (proj.len == 0) return e.out.writeAll("select ()");
         try e.out.writeAll("select ");
-        try e.list(p.project);
+        try e.list(proj);
     }
 
     /// `calls`: what a query asks for, or the totals that a plan keeps to answer it.

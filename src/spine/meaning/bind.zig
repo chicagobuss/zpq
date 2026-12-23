@@ -10,8 +10,11 @@ const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
 const Programs = @import("programs.zig").Programs;
+const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+
+pub const Admit = admit.Admit;
 
 const Node = tree.Node;
 const Nodes = tree.Nodes;
@@ -41,21 +44,21 @@ pub const Error = error{
 
 /// Everything in the result lives in `arena`, and the expressions in `programs`.
 ///
-/// The query is bound twice, each time from a fresh parse. The first time every table has all its columns, and the
-/// names the query looks up show which of them it reads. The second time a table has only those, so no step ever
-/// carries a column for nothing. Both times meet the tables in the same order, which is how `source` knows them again.
-pub fn bind(arena: std.mem.Allocator, programs: *Programs, catalog: Catalog, sql: []const u8) !c.Bound {
-    var first: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog };
-    _ = try first.query(try parse(arena, programs.parse, sql));
-    programs.list.clearRetainingCapacity();
-
-    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .known = first.sources.items };
-    const table = try b.query(try parse(arena, programs.parse, sql));
-    const sources = try arena.alloc(c.Source, b.sources.items.len);
-    for (sources, b.sources.items) |*source, read| source.* = read.source;
+/// The query is parsed and bound once against full source schemas so `*` (and future column-selection clauses) expand
+/// against every name before `prune` drops unused columns and compacts slot indices.
+pub fn bind(
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    catalog: Catalog,
+    sql: []const u8,
+    admit_opts: ?Admit,
+) !c.Bound {
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog };
+    const table = try b.query(try admit.parseOne(arena, programs.parse, sql, admit_opts));
     const relations = try needed(arena, b.relations.items, table.relation);
+    try prune(arena, relations, programs);
     return .{
-        .sources = sources,
+        .sources = b.sources.items,
         .relations = relations,
         .evaluator = programs.evaluator(),
         .root = .of(relations.len - 1),
@@ -63,7 +66,7 @@ pub fn bind(arena: std.mem.Allocator, programs: *Programs, catalog: Catalog, sql
 }
 
 /// What `root` is made of, inputs first and `root` last. A filter that moved below a join left the old join behind.
-fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId) ![]const c.Bound.Relation {
+fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId) ![]c.Bound.Relation {
     const wanted = try arena.alloc(bool, root.index() + 1);
     @memset(wanted, false);
     wanted[root.index()] = true;
@@ -85,15 +88,191 @@ fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId)
     return kept.items;
 }
 
-fn parse(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8) !*Node {
-    var message: [*c]const u8 = null;
-    const statements = lp.lp_parse_all(try arena.dupeSentinel(u8, sql, 0), memory, &message);
-    if (statements == null or statements.*.count != 1) return error.SqlParseError;
-    return statements.*.items[0].?;
+fn markBit(bits: []bool, slot: usize, changed: *bool) void {
+    if (!bits[slot]) {
+        bits[slot] = true;
+        changed.* = true;
+    }
 }
 
-/// A source, and which of its columns the query has named so far.
-const Read = struct { source: c.Source, named: []bool };
+fn markReads(bits: []bool, programs: *const Programs, id: c.ProgramId, changed: *bool) void {
+    for (programs.of(id).reads) |slot| markBit(bits, slot, changed);
+}
+
+fn syncBits(a: []bool, b: []bool, changed: *bool) void {
+    std.debug.assert(a.len == b.len);
+    for (a, b) |*x, *y| {
+        if (x.* != y.*) {
+            x.* = true;
+            y.* = true;
+            changed.* = true;
+        }
+    }
+}
+
+/// Drop unused columns from every bound relation and compact slot indices in place, allocating fresh schema slices so
+/// relations that originally shared a backing slice (`result` project/sort/final-project) never alias.
+fn prune(arena: std.mem.Allocator, relations: []c.Bound.Relation, programs: *Programs) !void {
+    const live = try arena.alloc([]bool, relations.len);
+    for (relations, live) |rel, *bits| {
+        bits.* = try arena.alloc(bool, rel.schema.len);
+        @memset(bits.*, false);
+    }
+    @memset(live[relations.len - 1], true);
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        const Mark = struct {
+            programs: *const Programs,
+            relations: []const c.Bound.Relation,
+            live: []const []bool,
+            rel: *const c.Bound.Relation,
+            out_bits: []bool,
+            changed: *bool,
+
+            pub fn call(ctx: *@This(), id: c.ProgramId, use: Programs.ProgramUse) !void {
+                const in0 = ctx.live[ctx.rel.inputs[0].index()];
+                if (use.project_slot) |slot| {
+                    if (ctx.programs.canFail(id)) markBit(ctx.out_bits, slot, ctx.changed);
+                    if (ctx.out_bits[slot]) markReads(in0, ctx.programs, id, ctx.changed);
+                    return;
+                }
+                switch (use.input) {
+                    .first => markReads(in0, ctx.programs, id, ctx.changed),
+                    .second => markReads(ctx.live[ctx.rel.inputs[1].index()], ctx.programs, id, ctx.changed),
+                    .both => {
+                        const left_w = ctx.relations[ctx.rel.inputs[0].index()].schema.len;
+                        const in1 = ctx.live[ctx.rel.inputs[1].index()];
+                        for (ctx.programs.of(id).reads) |slot| {
+                            if (slot < left_w) markBit(in0, slot, ctx.changed) else markBit(in1, slot - left_w, ctx.changed);
+                        }
+                    },
+                }
+            }
+        };
+        for (relations, live) |*rel, bits| {
+            var mark: Mark = .{
+                .programs = programs,
+                .relations = relations,
+                .live = live,
+                .rel = rel,
+                .out_bits = bits,
+                .changed = &changed,
+            };
+            Programs.forEachRelationProgram(.visit, {}, rel.does, &mark) catch unreachable;
+            switch (rel.does) {
+                .source => {},
+                .rows => |rp| if (rp.project == null) syncBits(bits, live[rel.inputs[0].index()], &changed),
+                .group => for (0..bits.len) |i| markBit(bits, i, &changed),
+                .join => |j| {
+                    const in0 = live[rel.inputs[0].index()];
+                    syncBits(bits[0..in0.len], in0, &changed);
+                    if (j.kind == .inner or j.kind == .left) {
+                        const in1 = live[rel.inputs[1].index()];
+                        syncBits(bits[in0.len .. in0.len + in1.len], in1, &changed);
+                    }
+                },
+                .window => {
+                    const in0 = live[rel.inputs[0].index()];
+                    syncBits(bits[0..in0.len], in0, &changed);
+                    for (in0.len..bits.len) |i| markBit(bits, i, &changed);
+                },
+                .sort => syncBits(bits, live[rel.inputs[0].index()], &changed),
+                .union_all => {
+                    const in0 = live[rel.inputs[0].index()];
+                    const in1 = live[rel.inputs[1].index()];
+                    for (0..bits.len) |i| {
+                        if (bits[i] or in0[i] or in1[i]) {
+                            markBit(bits, i, &changed);
+                            markBit(in0, i, &changed);
+                            markBit(in1, i, &changed);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    const maps = try arena.alloc([]?usize, relations.len);
+    var cache: Programs.RemapCache = .{};
+    for (relations, live, maps) |*rel, bits, *map| {
+        map.* = try arena.alloc(?usize, rel.schema.len);
+        var kept: usize = 0;
+        for (bits, map.*) |is_live, *dst| {
+            if (is_live) {
+                dst.* = kept;
+                kept += 1;
+            } else {
+                dst.* = null;
+            }
+        }
+        const new_schema = try arena.alloc(c.Field, kept);
+        var out_i: usize = 0;
+        for (rel.schema, bits) |field, is_live| if (is_live) {
+            new_schema[out_i] = field;
+            out_i += 1;
+        };
+        switch (rel.does) {
+            .source => |*src| {
+                const new_cols = try arena.alloc(c.ColumnId, kept);
+                var ci: usize = 0;
+                for (src.columns, bits) |col, is_live| if (is_live) {
+                    new_cols[ci] = col;
+                    ci += 1;
+                };
+                src.columns = new_cols;
+            },
+            .rows => |*rp| if (rp.project) |proj| {
+                const new_proj = try arena.alloc(c.ProgramId, kept);
+                var pi: usize = 0;
+                for (proj, bits) |pid, is_live| if (is_live) {
+                    new_proj[pi] = pid;
+                    pi += 1;
+                };
+                rp.project = new_proj;
+            },
+            .group, .join, .window, .sort, .union_all => {},
+        }
+        var join_map: []const ?usize = &.{};
+        if (rel.does == .join and rel.does.join.residual != null) {
+            const left_map = maps[rel.inputs[0].index()];
+            const right_map = maps[rel.inputs[1].index()];
+            const left_new_w = relations[rel.inputs[0].index()].schema.len;
+            const buf = try arena.alloc(?usize, left_map.len + right_map.len);
+            @memcpy(buf[0..left_map.len], left_map);
+            for (right_map, buf[left_map.len..]) |m, *dst| {
+                dst.* = if (m) |v| v + left_new_w else null;
+            }
+            join_map = buf;
+        }
+        const Remap = struct {
+            programs: *Programs,
+            cache: *Programs.RemapCache,
+            in0_map: []const ?usize,
+            in1_map: []const ?usize,
+            join_map: []const ?usize,
+
+            pub fn call(ctx: *@This(), id: c.ProgramId, use: Programs.ProgramUse) !c.ProgramId {
+                const chosen = switch (use.input) {
+                    .first => ctx.in0_map,
+                    .second => ctx.in1_map,
+                    .both => ctx.join_map,
+                };
+                return ctx.programs.remap(ctx.cache, id, chosen);
+            }
+        };
+        var remapper: Remap = .{
+            .programs = programs,
+            .cache = &cache,
+            .in0_map = if (rel.inputs.len > 0) maps[rel.inputs[0].index()] else &.{},
+            .in1_map = if (rel.inputs.len > 1) maps[rel.inputs[1].index()] else &.{},
+            .join_map = join_map,
+        };
+        rel.does = try Programs.forEachRelationProgram(.map, arena, rel.does, &remapper);
+        rel.schema = new_schema;
+    }
+}
 
 /// A relation, and the names its columns can be called by.
 const Table = struct {
@@ -103,8 +282,6 @@ const Table = struct {
     const Name = struct {
         table: []const u8 = "",
         column: []const u8,
-        /// Where to note that a source's column was looked up.
-        named: ?*bool = null,
         /// The type of a column that no query can use yet, as its file calls it.
         unsupported: ?[]const u8 = null,
     };
@@ -118,9 +295,7 @@ const Binder = struct {
     arena: std.mem.Allocator,
     programs: *Programs,
     catalog: Catalog,
-    /// The sources as the first time round left them, in the same order.
-    known: ?[]const Read = null,
-    sources: std.ArrayList(Read) = .empty,
+    sources: std.ArrayList(c.Source) = .empty,
     relations: std.ArrayList(c.Bound.Relation) = .empty,
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
@@ -176,18 +351,31 @@ const Binder = struct {
         return all;
     }
 
-    fn arm(b: *Binder, node: *Node) !Table {
-        if (node.kind == lp.LP_COMPOUND_SELECT) return b.unionAll(node);
-        if (node.kind == lp.LP_STMT_SELECT and (node.u.select.order_by.count != 0 or node.u.select.limit != null))
-            return b.unsupported("ORDER BY or LIMIT before UNION ALL");
-        return b.query(node);
+    fn unionAll(b: *Binder, node: *Node) !Table {
+        var stack: Nodes = .empty;
+        var leaves: Nodes = .empty;
+        try stack.append(b.arena, node);
+        while (stack.pop()) |cur| {
+            if (cur.kind == lp.LP_COMPOUND_SELECT) {
+                const both = cur.u.compound;
+                if (both.op != lp.LP_COMPOUND_UNION_ALL) return b.unsupported("A set operation other than UNION ALL");
+                try stack.append(b.arena, both.right);
+                try stack.append(b.arena, both.left);
+            } else {
+                if (cur.kind == lp.LP_STMT_SELECT and (cur.u.select.order_by.count != 0 or cur.u.select.limit != null))
+                    return b.unsupported("ORDER BY or LIMIT before UNION ALL");
+                try leaves.append(b.arena, cur);
+            }
+        }
+        var acc = try b.query(leaves.items[0]);
+        for (leaves.items[1..]) |leaf| {
+            const right = try b.query(leaf);
+            acc = try b.combineUnionAll(acc, right);
+        }
+        return acc;
     }
 
-    fn unionAll(b: *Binder, node: *Node) !Table {
-        const both = node.u.compound;
-        if (both.op != lp.LP_COMPOUND_UNION_ALL) return b.unsupported("A set operation other than UNION ALL");
-        const left = try b.arm(both.left);
-        const right = try b.arm(both.right);
+    fn combineUnionAll(b: *Binder, left: Table, right: Table) !Table {
         const l = b.schemaOf(left.relation);
         const r = b.schemaOf(right.relation);
         if (l.len != r.len) return b.unsupported("UNION ALL of different numbers of columns");
@@ -355,30 +543,23 @@ const Binder = struct {
         }
     }
 
-    /// A table read from outside: the first time with all its columns, the second time with those that were named.
+    /// A table read from outside, bound once with all its columns; `prune` drops unused ones afterward.
     fn source(b: *Binder, name: []const u8, called: []const u8) !Table {
         const id = b.sources.items.len;
-        const read: Read = if (b.known) |known| known[id] else all: {
-            const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
-            const named = try b.arena.alloc(bool, described.schema.len);
-            @memset(named, false);
-            break :all .{ .source = described, .named = named };
-        };
-        try b.sources.append(b.arena, read);
+        const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
+        try b.sources.append(b.arena, described);
 
-        var columns: std.ArrayList(c.ColumnId) = .empty;
-        var fields: std.ArrayList(c.Field) = .empty;
-        var names: std.ArrayList(Table.Name) = .empty;
-        for (read.source.schema, read.named, 0..) |field, *named, i| if (b.known == null or named.*) {
-            try columns.append(b.arena, .of(i));
-            try fields.append(b.arena, field);
-            const refused = for (read.source.unsupported) |one| {
+        const columns = try b.arena.alloc(c.ColumnId, described.schema.len);
+        const names = try b.arena.alloc(Table.Name, described.schema.len);
+        for (described.schema, columns, names, 0..) |field, *col, *nm, i| {
+            col.* = .of(i);
+            const refused = for (described.unsupported) |one| {
                 if (one.column.index() == i) break one.type;
             } else null;
-            try names.append(b.arena, .{ .table = called, .column = field.name, .named = named, .unsupported = refused });
-        };
-        const does: Does = .{ .source = .{ .id = .of(id), .columns = columns.items } };
-        return .{ .relation = try b.add(&.{}, fields.items, does), .columns = names.items };
+            nm.* = .{ .table = called, .column = field.name, .unsupported = refused };
+        }
+        const does: Does = .{ .source = .{ .id = .of(id), .columns = columns } };
+        return .{ .relation = try b.add(&.{}, described.schema, does), .columns = names };
     }
 
     fn rename(b: *Binder, table: Table, called: []const u8) !Table {
@@ -459,7 +640,27 @@ const Binder = struct {
         var all: Nodes = .empty;
         try b.conjuncts(node, &all);
         var now = table;
-        for (all.items) |one| now.relation = try b.whereOne(now, one);
+        var pending: ?*Node = null;
+        for (all.items) |one| {
+            const negated = one.kind == lp.LP_EXPR_UNARY_OP and one.u.unary.op == lp.LP_UOP_NOT;
+            const inner: *Node = if (negated) one.u.unary.operand else one;
+            const is_subquery = inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
+            if (is_subquery) {
+                if (pending) |batch| {
+                    now.relation = try b.filter(now.relation, batch);
+                    pending = null;
+                }
+                now.relation = try b.whereOne(now, one);
+            } else {
+                try b.resolve(one, now.columns, &.{});
+                if (b.relations.items[now.relation.index()].does == .join) {
+                    now.relation = try b.filter(now.relation, one);
+                } else {
+                    pending = try tree.both(b.programs.parse, pending, one);
+                }
+            }
+        }
+        if (pending) |batch| now.relation = try b.filter(now.relation, batch);
         return now.relation;
     }
 
@@ -792,7 +993,13 @@ const Binder = struct {
             const slot = if (try find(l.names[l.inner..], ref)) |inner|
                 l.inner + inner
             else
-                try find(l.names[0..l.inner], ref) orelse {
+                try find(l.names[0..l.inner], ref) orelse dotted: {
+                    if (ref.table) |table| {
+                        const tbl = unquoted(table);
+                        const col = unquoted(ref.column);
+                        if (try findDottedUnsupported(l.names[l.inner..], tbl, col)) |inner| break :dotted l.inner + inner;
+                        if (try findDottedUnsupported(l.names[0..l.inner], tbl, col)) |outer| break :dotted outer;
+                    }
                     if (try l.b.pickName(node, l.items)) return .skip;
                     return error.UnknownColumn;
                 };
@@ -811,6 +1018,20 @@ const Binder = struct {
             }
             return found;
         }
+
+        fn findDottedUnsupported(names: []const Table.Name, table: []const u8, column: []const u8) !?usize {
+            var found: ?usize = null;
+            for (names, 0..) |name, slot| {
+                if (name.unsupported == null) continue;
+                if (name.column.len != table.len + 1 + column.len) continue;
+                if (name.column[table.len] != '.') continue;
+                if (!std.ascii.eqlIgnoreCase(name.column[0..table.len], table)) continue;
+                if (!std.ascii.eqlIgnoreCase(name.column[table.len + 1 ..], column)) continue;
+                if (found != null) return error.AmbiguousColumn;
+                found = slot;
+            }
+            return found;
+        }
     };
 
     /// The query uses this column.
@@ -819,7 +1040,6 @@ const Binder = struct {
             Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
             return error.UnsupportedColumn;
         }
-        if (name.named) |named| named.* = true;
     }
 
     /// `ORDER BY 2`, `GROUP BY 1`: the item itself.
@@ -961,11 +1181,16 @@ const Binder = struct {
     }
 
     fn conjuncts(b: *Binder, node: *Node, out: *Nodes) !void {
-        if (node.kind == lp.LP_EXPR_BINARY_OP and node.u.binary.op == lp.LP_OP_AND) {
-            try b.conjuncts(node.u.binary.left, out);
-            return b.conjuncts(node.u.binary.right, out);
+        var stack: Nodes = .empty;
+        try stack.append(b.arena, node);
+        while (stack.pop()) |cur| {
+            if (cur.kind == lp.LP_EXPR_BINARY_OP and cur.u.binary.op == lp.LP_OP_AND) {
+                try stack.append(b.arena, cur.u.binary.right);
+                try stack.append(b.arena, cur.u.binary.left);
+            } else {
+                try out.append(b.arena, cur);
+            }
         }
-        try out.append(b.arena, node);
     }
 };
 

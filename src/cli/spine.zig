@@ -16,6 +16,7 @@ pub const Options = struct {
     scan_all: bool = false,
     workers: usize,
     memory: ?usize,
+    admit: ?spine.Admit = .{},
     /// Print what the query means and how it would run, and stop there.
     explain: bool,
     /// `--summary=json`: say on standard error which attempt of the plan gave the answer.
@@ -41,6 +42,7 @@ pub fn run(
         .memory = options.memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
+        .admit = options.admit,
     }, transport, diag);
     defer q.deinit();
 
@@ -398,4 +400,44 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
     const out_bytes = try tmp.dir.readFileAlloc(io, "out.csv", a, .limited(1 << 20));
     defer a.free(out_bytes);
     try std.testing.expectEqualStrings("column0,column1\n1,\n2,NA\n,ok\n", out_bytes);
+}
+
+test "spine cli: zero-column projection under count(*) reads only filter column and counts accurately" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const csv_path = try std.fs.path.join(a, &.{ dir_path, "pad.csv" });
+    defer a.free(csv_path);
+    const out_path = try std.fs.path.join(a, &.{ dir_path, "out.jsonl" });
+    defer a.free(out_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pad.csv", .data = "k,pad\n1,aaa\n2,bbb\n1,ccc\n" });
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM (SELECT pad FROM '{s}' WHERE k = 1) AS s", .{csv_path});
+    defer a.free(sql);
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+    var q: spine.Query = undefined;
+    try q.init(a, sql, .{ .workers = 1 }, &transport, &diag);
+    defer q.deinit();
+    try std.testing.expectEqual(@as(usize, 1), q.bound.relations[0].schema.len);
+    try std.testing.expectEqualStrings("k", q.bound.relations[0].schema[0].name);
+
+    try run(a, io, .{
+        .sql = sql,
+        .output = out_path,
+        .format = .jsonl,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag);
+    const out_bytes = try tmp.dir.readFileAlloc(io, "out.jsonl", a, .limited(1 << 20));
+    defer a.free(out_bytes);
+    try std.testing.expectEqualStrings("{\"n\":2}\n", out_bytes);
 }

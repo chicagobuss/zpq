@@ -37,9 +37,11 @@ const tables = [_]c.Source{
         .{ .name = "price", .meaning = .text },
         .{ .name = "tags.list.element", .meaning = .text, .nullable = true },
         .{ .name = "after", .meaning = .text },
+        .{ .name = "st.a", .meaning = .text, .nullable = true },
     }, .unsupported = &.{
         .{ .column = .of(1), .type = "DECIMAL(9, 2)" },
         .{ .column = .of(2), .type = "LIST" },
+        .{ .column = .of(4), .type = "STRUCT" },
     } },
 };
 
@@ -50,7 +52,7 @@ fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
 
 fn explained(arena: std.mem.Allocator, parse: *lp.arena_t, sql: []const u8, settings: choose.Settings) ![]const u8 {
     var programs: Programs = .{ .arena = arena, .parse = parse };
-    const bound = try bind.bind(arena, &programs, .{ .describe = describe }, sql);
+    const bound = try bind.bind(arena, &programs, .{ .describe = describe }, sql, .{});
     var out: std.Io.Writer.Allocating = .init(arena);
     const explain: Explain = .{ .out = &out.writer, .programs = &programs };
     try explain.meaning(bound);
@@ -74,7 +76,7 @@ fn refusal(sql: []const u8, want: anyerror) !Diag {
     defer lp.arena_destroy(parse);
     var diag: Diag = .{};
     var programs: Programs = .{ .arena = arena.allocator(), .parse = parse, .diag = &diag };
-    try t.expectError(want, bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql));
+    try t.expectError(want, bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{}));
     return diag;
 }
 
@@ -527,6 +529,7 @@ test "plan: a column of a type that can't be read yet refuses only a query that 
         .{ "SELECT count(PRICE) AS n FROM odd", "price", "DECIMAL(9, 2)" },
         .{ "SELECT t.a FROM t JOIN odd AS o ON t.b = o.price", "price", "DECIMAL(9, 2)" },
         .{ "SELECT \"tags.list.element\" FROM odd", "tags.list.element", "LIST" },
+        .{ "SELECT st.a FROM odd", "st.a", "STRUCT" },
     }) |case| {
         const diag = try refusal(case[0], error.UnsupportedColumn);
         try t.expectEqualStrings(case[1], diag.column.get());
@@ -684,7 +687,7 @@ test "plan: only the same reads can go on after rows that are out" {
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0]);
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = 1 << 20 });
         try t.expectEqual(case[1].len + 1, plan.attempts.len);
         for (plan.attempts[0..case[1].len], case[1]) |attempt, want| {
@@ -710,7 +713,7 @@ test "plan: beside a star, a column whose name is taken gets one of its own" {
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0]);
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
         var names: std.ArrayList([]const u8) = .empty;
         for (bound.relations[bound.root.index()].schema) |field| try names.append(arena.allocator(), field.name);
         try t.expectEqualStrings(case[1], try std.mem.join(arena.allocator(), " ", names.items));
@@ -750,4 +753,206 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         \\WITH x AS (SELECT a FROM t) SELECT a FROM (WITH x AS (SELECT a, b FROM t) SELECT a FROM x) AS y
         \\WHERE EXISTS (SELECT s.a, y.a FROM t AS s WHERE s.a = y.a)
     , .{});
+}
+
+test "plan: admission enforces depth, memory budget, and single statement" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // Build a nested expression deeper than 8 levels (`abs(abs(...))` adds one AST node per level).
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(a, "SELECT ");
+    for (0..12) |_| try deep.appendSlice(a, "abs(");
+    try deep.appendSlice(a, "a");
+    for (0..12) |_| try deep.appendSlice(a, ")");
+    try deep.appendSlice(a, " AS x FROM t");
+
+    var p1: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.QueryTooDeep, bind.bind(a, &p1, .{ .describe = describe }, deep.items, .{ .limits = .{ .max_expression_depth = 8 } }));
+    var p2: Programs = .{ .arena = a, .parse = parse };
+    _ = try bind.bind(a, &p2, .{ .describe = describe }, deep.items, .{ .limits = .{ .max_expression_depth = 32 } });
+
+    // Default Settings enforces DuckDB's 1000-level expression depth limit.
+    const default_settings: choose.Settings = .{};
+    try t.expect(default_settings.admit != null);
+    try t.expectEqual(@as(u32, 1000), default_settings.admit.?.limits.max_expression_depth);
+
+    // Parse memory budget refuses before building the tree.
+    var p3: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.ExceededMemoryBudget, bind.bind(a, &p3, .{ .describe = describe }, "SELECT a FROM t", .{ .max_memory = 16 }));
+
+    // Multi-statement SQL is refused.
+    var p4: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.SqlParseError, bind.bind(a, &p4, .{ .describe = describe }, "SELECT a FROM t; SELECT a FROM t", .{}));
+}
+
+test "plan: bind describes each table reference once and prunes unused columns after full expansion" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn desc(ctx: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return describe(null, undefined, name);
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // Single describe per table reference.
+    var counter: Counter = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const bound = try bind.bind(a, &programs, .{ .ctx = &counter, .describe = Counter.desc }, "SELECT a FROM (SELECT a, b FROM t) AS s", .{});
+    try t.expectEqual(@as(usize, 1), counter.calls);
+    try t.expectEqual(@as(usize, 1), bound.relations[0].schema.len);
+    try t.expectEqualStrings("a", bound.relations[0].schema[0].name);
+
+    // Zero-column projection over filtered input: drops unused `b`, reads only `a`, emits `select ()`.
+    const zero = try explained(a, parse, "SELECT count(*) AS n FROM (SELECT b FROM t WHERE a = 1) AS s", .{});
+    try t.expect(std.mem.indexOf(u8, zero, "0: t (a)\n") != null);
+    try t.expect(std.mem.indexOf(u8, zero, "-> select ()\n") != null);
+    try t.expect(std.mem.indexOf(u8, zero, "(a, b)") == null);
+
+    // Shared CTE read twice with different columns: drops `d`, keeps `a` and `b`.
+    const cte_clean = try bind.bind(a, &programs, .{ .describe = describe }, "WITH x AS (SELECT a, b, d FROM t) SELECT x.a, y.b FROM x JOIN x AS y ON x.a = y.a", .{});
+    try t.expectEqual(@as(usize, 2), cte_clean.relations[0].schema.len);
+    try t.expectEqualStrings("a", cte_clean.relations[0].schema[0].name);
+    try t.expectEqualStrings("b", cte_clean.relations[0].schema[1].name);
+
+    // Shared CTE read twice with an unread failing expression: keeps `7 / a` so errors are never suppressed.
+    const cte_fault = try explained(a, parse, "WITH x AS (SELECT a, b, 7 / a AS bad FROM t) SELECT x.a, y.b FROM x JOIN x AS y ON x.a = y.a", .{});
+    try t.expect(std.mem.indexOf(u8, cte_fault, "select a, b, 7 / a\n") != null);
+    try t.expect(std.mem.indexOf(u8, cte_fault, "-> select a, b\n") != null);
+
+    // Hidden sort key with originally shared schema backing: `a` dropped, `d` kept for sort only, `b` output.
+    const hidden = try bind.bind(a, &programs, .{ .describe = describe }, "WITH x AS (SELECT a, b FROM t ORDER BY d LIMIT 2) SELECT b FROM x", .{});
+    try t.expectEqual(@as(usize, 2), hidden.relations[0].schema.len);
+    try t.expectEqualStrings("b", hidden.relations[0].schema[0].name);
+    try t.expectEqualStrings("d", hidden.relations[0].schema[1].name);
+    const out_schema = hidden.relations[hidden.root.index()].schema;
+    try t.expectEqual(@as(usize, 1), out_schema.len);
+    try t.expectEqualStrings("b", out_schema[0].name);
+    // Compact schemas must not share backing slices across project / sort / final-project.
+    for (hidden.relations, 0..) |r1, i| {
+        if (r1.schema.len == 0) continue;
+        for (hidden.relations[i + 1 ..]) |r2| {
+            if (r2.schema.len == 0) continue;
+            try t.expect(r1.schema.ptr != r2.schema.ptr);
+        }
+    }
+
+    // UNION ALL pruning keeps only `a` on both arms.
+    const ubound = try bind.bind(a, &programs, .{ .describe = describe }, "SELECT a FROM (SELECT a, b FROM t UNION ALL SELECT a, b FROM t) AS u", .{});
+    var source_count: usize = 0;
+    for (ubound.relations) |rel| if (rel.does == .source) {
+        source_count += 1;
+        try t.expectEqual(@as(usize, 1), rel.schema.len);
+        try t.expectEqualStrings("a", rel.schema[0].name);
+    };
+    try t.expectEqual(@as(usize, 2), source_count);
+
+    // Unused unsupported column named in a subquery must still be refused.
+    _ = try refusal("SELECT id FROM (SELECT id, price FROM odd) AS s", error.UnsupportedColumn);
+}
+
+test "plan: long flat AND and UNION ALL chains stay iterative through bind and choose" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    var and_sql: std.ArrayList(u8) = .empty;
+    try and_sql.appendSlice(a, "SELECT a FROM t WHERE a = 1");
+    for (0..2500) |_| try and_sql.appendSlice(a, " AND a = 1");
+    var p1: Programs = .{ .arena = a, .parse = parse };
+    const b1 = try bind.bind(a, &p1, .{ .describe = describe }, and_sql.items, .{});
+    _ = try choose.choose(a, &b1, &p1, .{});
+
+    var union_sql: std.ArrayList(u8) = .empty;
+    try union_sql.appendSlice(a, "SELECT a FROM t");
+    for (0..2500) |_| try union_sql.appendSlice(a, " UNION ALL SELECT a FROM t");
+    var p2: Programs = .{ .arena = a, .parse = parse };
+    const b2 = try bind.bind(a, &p2, .{ .describe = describe }, union_sql.items, .{});
+    _ = try choose.choose(a, &b2, &p2, .{});
+}
+
+test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coerce, join residual, and memoizes" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const b = try bind.bind(a, &programs, .{ .describe = describe },
+        \\SELECT
+        \\  a + 10 AS plus10,
+        \\  CASE WHEN b = 'x' AND a IN (1, 2) THEN d ELSE 0.0 END AS picked
+        \\FROM t
+        \\WHERE a IN (1, 2, 3) AND b LIKE 'x%'
+    , .{});
+    // Relation 0: t (a=0, b=1, d=2); Relation 1: WHERE filter; Relation 2: SELECT project.
+    const cond_id = b.relations[1].does.rows.filter.?;
+    const proj = b.relations[2].does.rows.project.?;
+    try t.expectEqual(@as(usize, 2), proj.len);
+    const coerce_id = try programs.coerce(proj[0], c.Meaning.float64);
+
+    // Also bind `NOT IN (1, NULL)` to verify `Composite.null_member` survives remapping.
+    const b_null = try bind.bind(a, &programs, .{ .describe = describe }, "SELECT a FROM t WHERE a NOT IN (1, NULL)", .{});
+    const not_in_null_id = b_null.relations[1].does.rows.filter.?;
+
+    var cache: Programs.RemapCache = .{};
+    const map1 = [_]?usize{ 2, 0, 1 };
+    const map2 = [_]?usize{ 2, 0, 1 };
+    const r0 = try programs.remap(&cache, proj[0], &map1);
+    const r0_again = try programs.remap(&cache, proj[0], &map2);
+    try t.expectEqual(r0, r0_again);
+    const r_coerce = try programs.remap(&cache, coerce_id, &map1);
+    const r_case = try programs.remap(&cache, proj[1], &map1);
+    const r_cond = try programs.remap(&cache, cond_id, &map1);
+    const r_not_in_null = try programs.remap(&cache, not_in_null_id, &[_]?usize{2});
+
+    // Permuted tile matching map1: slot 0 = b, slot 1 = d, slot 2 = a.
+    const tile: c.Tile = .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .bytes = &.{ "x", "x", "y" } } },
+            .{ .data = .{ .double = &.{ 9.5, 4.0, 2.0 } } },
+            .{ .data = .{ .int = &.{ 1, 5, 2 } } },
+        },
+    };
+    const scratch: c.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+    const eval = programs.evaluator();
+    try t.expectEqualSlices(i64, &.{ 11, 15, 12 }, (try eval.eval(r0, tile, scratch)).data.int);
+    try t.expectEqualSlices(f64, &.{ 11.0, 15.0, 12.0 }, (try eval.eval(r_coerce, tile, scratch)).data.double);
+    try t.expectEqualSlices(f64, &.{ 9.5, 0.0, 0.0 }, (try eval.eval(r_case, tile, scratch)).data.double);
+    // Row 0: a=1 in (1,2,3) & b='x' LIKE 'x%' -> true; Row 1: a=5 -> false; Row 2: b='y' -> false.
+    try t.expectEqualSlices(bool, &.{ true, false, false }, (try eval.eval(r_cond, tile, scratch)).data.boolean);
+    // Without `null_member`, a=5 would pass `NOT IN (1)`. With it, all rows evaluate false.
+    try t.expectEqualSlices(bool, &.{ false, false, false }, (try eval.eval(r_not_in_null, tile, scratch)).data.boolean);
+
+    // Join residual after pruning `t.b`, `t.f`, `dim.name`: `t.d` shifts 2->1, `dim.rate` shifts 2->1 (pair slot 2).
+    var pj: Programs = .{ .arena = a, .parse = parse };
+    const bj = try bind.bind(a, &pj, .{ .describe = describe }, "SELECT t.a FROM t JOIN dim ON t.a = dim.k AND t.d > dim.rate", .{});
+    const join_rel = for (bj.relations) |rel| {
+        if (rel.does == .join) break rel;
+    } else return error.TestUnexpectedResult;
+    const res_id = join_rel.does.join.residual.?;
+    const join_tile: c.Tile = .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2 } } },
+            .{ .data = .{ .double = &.{ 5.0, 1.0 } } },
+            .{ .data = .{ .int = &.{ 1, 2 } } },
+            .{ .data = .{ .double = &.{ 3.0, 4.0 } } },
+        },
+    };
+    const res_col = try pj.evaluator().eval(res_id, join_tile, scratch);
+    try t.expectEqualSlices(bool, &.{ true, false }, res_col.data.boolean);
 }

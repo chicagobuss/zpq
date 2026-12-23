@@ -2,12 +2,15 @@
 //!
 //! Each comparison operator is defined once over `anytype` (`cmpOp`) with lane rules in one place per lane
 //! (boolean ordering via `@intFromBool`, float total order with `NaN > +inf` via `floatOp`, and byte slices).
-//! A `comptime` loop over `Lane × Operator` generates every rule's:
-//!   - dictionary evaluation (once per entry when `dict.len <= kept_rows`, with 64-wide SIMD code comparison when
-//!     1 or `n - 1` entries match and safe table lookup otherwise),
-//!   - plain-column evaluation (explicit `@Vector(64, T)` bulk on vectorizable lanes + scalar tail, or explicitly
-//!     marked `.scalar_only` with a reason for `.wide` and `.bytes`),
-//!   - a single-row scalar oracle used to test every generated loop against its scalar definition.
+//! A `comptime` loop over `Lane × Operator` generates every rule's plain-column loop (explicit `@Vector(64, T)`
+//! bulk + scalar tail on vectorizable lanes, or explicitly `.scalar_only` with a reason for `.wide` and `.bytes`),
+//! sparse dictionary loop, and scalar oracle.
+//!
+//! Unified single-column dictionary rule: any infallible, null-rejecting filter subtree that reads only one
+//! dictionary column (`=`, `!=`, `<`, `BETWEEN`, `IN`, `LIKE`, `AND`, `OR`, ...) with `dict.len <= kept_rows`
+//! evaluates recursively over `dict.values` as a plain tile (getting 64-wide SIMD over the dictionary for free)
+//! into a bitmask, summarizes it via `@popCount`/`@ctz`, and maps `codes` once (64-wide SIMD `v == @splat(code)`
+//! when 1 or `n - 1` entries match, or branchless table lookup otherwise).
 //!
 //! Safety invariant: lanes excluded by `tile.keep` or `col.valid` may hold arbitrary bytes or out-of-range dictionary
 //! codes, so no generated loop ever dereferences a text slice or indexes a dictionary from an inactive or NULL lane.
@@ -17,8 +20,12 @@ const filter_ast = @import("../../core/filter/ast.zig");
 const in_set = @import("../../core/filter/in_set.zig");
 
 const stack_dict_max = 4096;
+const stack_dict_words = stack_dict_max / 64;
 
 pub const Error = error{ OutOfMemory, ColumnNotRead, UnsupportedType };
+
+/// One row-exact deterministic evaluation failure: `row` is a zero-based physical lane of the tile (even under `keep`).
+pub const Failure = struct { row: usize, err: anyerror };
 
 pub const Scalar = union(c.Lane) {
     boolean: bool,
@@ -103,7 +110,17 @@ fn scalarValue(comptime lane: c.Lane, s: Scalar) laneType(lane) {
     return @field(s, @tagName(lane));
 }
 
-/// Summary of a dictionary match table, enabling zero-load and SIMD code-compare fast paths.
+fn plainToColumnData(p: c.Plain) @FieldType(c.Column, "data") {
+    return switch (p) {
+        .boolean => |v| .{ .boolean = v },
+        .int => |v| .{ .int = v },
+        .wide => |v| .{ .wide = v },
+        .double => |v| .{ .double = v },
+        .bytes => |v| .{ .bytes = v },
+    };
+}
+
+/// Summary of a dictionary match bitmask, enabling zero-load and SIMD code-compare fast paths.
 const DictSummary = union(enum) {
     none,
     all,
@@ -111,7 +128,20 @@ const DictSummary = union(enum) {
     all_except: u32,
     table,
 
-    fn fromCounts(n_dict: usize, hits: usize, last_hit: u32, last_miss: u32) DictSummary {
+    fn fromBitMask(bits: []const u64, n_dict: usize) DictSummary {
+        var hits: usize = 0;
+        var last_hit: u32 = 0;
+        var last_miss: u32 = 0;
+        for (bits, 0..) |word, w| {
+            const base = w * 64;
+            const rem = @min(64, n_dict - base);
+            const valid_word = word & fullMask(rem);
+            const c_hit = @popCount(valid_word);
+            hits += c_hit;
+            if (c_hit != 0) last_hit = @intCast(base + @ctz(valid_word));
+            const inv = (~valid_word) & fullMask(rem);
+            if (inv != 0) last_miss = @intCast(base + @ctz(inv));
+        }
         if (hits == 0) return .none;
         if (hits == n_dict) return .all;
         if (hits == 1) return .{ .only = last_hit };
@@ -125,8 +155,6 @@ pub const CmpRule = struct {
     op: filter_ast.Operator,
     lane: c.Lane,
     mode: ExecMode,
-    /// Evaluate `cmpOp(entry, rhs)` once per dictionary entry.
-    eval_dict: *const fn (values: c.Plain, rhs: Scalar, match: []u8) DictSummary,
     /// Evaluate `cmpOp(dict[codes[r]], rhs)` directly on active bits of `mask` (used when `dict.len > kept_rows`).
     eval_dict_sparse: *const fn (values: c.Plain, codes: []const u32, rhs: Scalar, mask: []u64, len: usize) void,
     /// Evaluate `cmpOp(values[r], rhs)` on a plain column, clearing non-matching bits in `mask`.
@@ -140,25 +168,6 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
     const mode = comptime cmpMode(lane);
 
     const Gen = struct {
-        fn evalDict(values: c.Plain, rhs_s: Scalar, match: []u8) DictSummary {
-            const vals = plainSlice(lane, values);
-            const rhs = scalarValue(lane, rhs_s);
-            var hits: usize = 0;
-            var last_hit: u32 = 0;
-            var last_miss: u32 = 0;
-            for (vals, match, 0..) |v, *m, i| {
-                const hit: u8 = @intFromBool(cmpOp(op, T, v, rhs));
-                m.* = hit;
-                if (hit != 0) {
-                    hits += 1;
-                    last_hit = @intCast(i);
-                } else {
-                    last_miss = @intCast(i);
-                }
-            }
-            return DictSummary.fromCounts(vals.len, hits, last_hit, last_miss);
-        }
-
         fn evalDictSparse(values: c.Plain, codes: []const u32, rhs_s: Scalar, mask: []u64, len: usize) void {
             const vals = plainSlice(lane, values);
             const rhs = scalarValue(lane, rhs_s);
@@ -249,7 +258,6 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
         .op = op,
         .lane = lane,
         .mode = mode,
-        .eval_dict = Gen.evalDict,
         .eval_dict_sparse = Gen.evalDictSparse,
         .eval_plain = Gen.evalPlain,
         .eval_scalar = Gen.evalScalar,
@@ -293,6 +301,34 @@ pub fn canEvaluateFilter(filter: filter_ast.Filter) bool {
     };
 }
 
+/// If `filter` is an infallible, strictly null-rejecting subtree (no `.null_check`) reading only one local column,
+/// return that local column index; else null. Such subtrees evaluate once over a dictionary's plain `values`.
+fn singleValueCol(filter: filter_ast.Filter) ?usize {
+    return switch (filter) {
+        .int32 => |l| l.col_idx,
+        .int64 => |l| l.col_idx,
+        .uint64 => |l| l.col_idx,
+        .float => |l| l.col_idx,
+        .double => |l| l.col_idx,
+        .decimal => |l| l.col_idx,
+        .string => |l| l.col_idx,
+        .boolean => |l| l.col_idx,
+        .like => |l| l.col_idx,
+        .and_filter, .or_filter => |comp| blk: {
+            if (comp.neverTrue(filter == .and_filter)) break :blk null;
+            if (comp.in_set) |set| break :blk set.col_idx;
+            if (comp.children.len == 0) break :blk null;
+            const first = singleValueCol(comp.children[0]) orelse break :blk null;
+            for (comp.children[1..]) |child| {
+                if (singleValueCol(child) != first) break :blk null;
+            }
+            break :blk first;
+        },
+        // `null_check` can keep NULL rows (e.g. `x IS NULL OR x = 2`), and `.expr` may fault on unused dict entries.
+        .null_check, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => null,
+    };
+}
+
 /// Evaluate `filter` directly over `tile` into a `c.Column` of `.boolean` (valid on every row; false on unkept rows).
 /// Returns null if `filter` contains nodes not yet handled on the tile-native path.
 pub fn evaluateFilter(
@@ -311,16 +347,16 @@ pub fn evaluateFilter(
     return try maskToBoolColumn(a, mask, tile.len);
 }
 
-/// Result of running the tile-native conjuncts of a mixed `AND` before handing the remaining children to the legacy
-/// expression evaluator.
+/// Result of running the leading tile-native conjuncts of a mixed `AND` before handing remaining children to legacy eval.
 pub const MixedAndResult = union(enum) {
     none,
     all_false,
     narrowed: struct { mask: []u64, remaining: []const filter_ast.Filter },
 };
 
-/// For a top-level `AND` mixing tile-native leaves and expression leaves (e.g. `WHERE y = 2 AND x + 1 > 10`), run all
-/// non-failing tile-native children first to narrow the active set without spreading dictionaries.
+/// For a top-level `AND` whose leading conjuncts are tile-native (e.g. `WHERE y = 2 AND x + 1 > 10`), run only that
+/// leading native prefix first to narrow the active set without spreading dictionaries. Never reorders a later native
+/// leaf ahead of an earlier computed (potentially faulting) child, preserving left-to-right fault semantics.
 pub fn narrowMixedAnd(
     a: std.mem.Allocator,
     filter: filter_ast.Filter,
@@ -331,37 +367,26 @@ pub fn narrowMixedAnd(
     if (filter != .and_filter) return .none;
     const comp = filter.and_filter;
     if (comp.in_set != null or comp.null_member) return .none;
-    var native_count: usize = 0;
-    for (comp.children) |child| if (canEvaluateFilter(child)) {
-        native_count += 1;
-    };
-    if (native_count == 0 or native_count == comp.children.len) return .none;
+    var prefix: usize = 0;
+    while (prefix < comp.children.len and canEvaluateFilter(comp.children[prefix])) : (prefix += 1) {}
+    if (prefix == 0 or prefix == comp.children.len) return .none;
 
-    const remaining = try a.alloc(filter_ast.Filter, comp.children.len - native_count);
     const mask = try a.alloc(u64, wordCount(tile.len));
     initMask(mask, tile.keep, tile.len);
-    var ri: usize = 0;
-    for (comp.children) |child| {
-        if (canEvaluateFilter(child)) {
-            if (anySet(mask)) try evalNode(a, child, reads, read_meanings, tile, mask);
-        } else {
-            remaining[ri] = child;
-            ri += 1;
-        }
-    }
+    try evalAndChildren(a, comp.children[0..prefix], reads, read_meanings, tile, mask);
     if (!anySet(mask)) return .all_false;
-    return .{ .narrowed = .{ .mask = mask, .remaining = remaining } };
+    return .{ .narrowed = .{ .mask = mask, .remaining = comp.children[prefix..] } };
 }
 
-fn wordCount(n: usize) usize {
+pub fn wordCount(n: usize) usize {
     return (n + 63) / 64;
 }
 
-inline fn fullMask(rem: usize) u64 {
+pub inline fn fullMask(rem: usize) u64 {
     return if (rem >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(rem)) - 1;
 }
 
-fn initMask(mask: []u64, keep: []const u64, len: usize) void {
+pub fn initMask(mask: []u64, keep: []const u64, len: usize) void {
     if (keep.len > 0) {
         @memcpy(mask, keep[0..mask.len]);
     } else {
@@ -408,15 +433,43 @@ fn colLane(col: c.Column) c.Lane {
     };
 }
 
-/// Apply a dictionary summary onto `mask`: zero-load for `.none`/`.all`, 64-wide SIMD code comparison for
-/// `.only`/`.all_except` (e.g. `y = 2` or `y != 2`), and safe table lookup for `.table`.
-fn applyDictSummary(codes: []const u32, match: []const u8, summary: DictSummary, mask: []u64, len: usize) void {
-    switch (summary) {
+/// Apply a dictionary match bitmask onto `mask`: zero-load for `.none`/`.all`, 64-wide SIMD code comparison for
+/// `.only`/`.all_except`, and SIMD-unpacked byte-table lookup for `.table`.
+fn applyDictBitMask(
+    a: std.mem.Allocator,
+    codes: []const u32,
+    dict_bits: []const u64,
+    n_dict: usize,
+    mask: []u64,
+    len: usize,
+) !void {
+    switch (DictSummary.fromBitMask(dict_bits, n_dict)) {
         .none => @memset(mask, 0),
         .all => {},
         .only => |code| applySingleCode(true, codes, code, mask, len),
         .all_except => |code| applySingleCode(false, codes, code, mask, len),
-        .table => applyDictMatch(codes, match, mask, len),
+        .table => {
+            var stack_match: [stack_dict_max]u8 = undefined;
+            const match: []u8 = if (n_dict <= stack_dict_max) stack_match[0..n_dict] else try a.alloc(u8, n_dict);
+            unpackMaskToBytes(dict_bits, match, n_dict);
+            applyDictMatch(codes, match, mask, len);
+        },
+    }
+}
+
+/// Unpack a `[]u64` bitmask into `[]u8` (`0`/`1`), 64 entries per SIMD store.
+fn unpackMaskToBytes(bits: []const u64, out: []u8, len: usize) void {
+    const full_words = len / 64;
+    for (0..full_words) |w| {
+        const vec: @Vector(64, bool) = @bitCast(bits[w]);
+        const bytes: @Vector(64, u8) = @intFromBool(vec);
+        out[w * 64 ..][0..64].* = bytes;
+    }
+    const tail = len & 63;
+    if (tail != 0) {
+        const vec: @Vector(64, bool) = @bitCast(bits[full_words]);
+        const bytes: [64]u8 = @as(@Vector(64, u8), @intFromBool(vec));
+        @memcpy(out[full_words * 64 ..], bytes[0..tail]);
     }
 }
 
@@ -518,7 +571,6 @@ fn planCompareLeaf(filter: filter_ast.Filter, lane: c.Lane, meaning: c.Meaning) 
             if (std.math.cast(i64, leaf.value)) |v| {
                 break :blk .{ .compare = .{ .rule = lookupCmp(.int, leaf.op), .rhs = .{ .int = v } } };
             }
-            // Every value in `.int` is <= maxInt(i64) < leaf.value.
             break :blk switch (leaf.op) {
                 .Eq, .Gt, .GtEq => .always_false,
                 .NotEq, .Lt, .LtEq => .always_true,
@@ -545,19 +597,84 @@ fn planCompareLeaf(filter: filter_ast.Filter, lane: c.Lane, meaning: c.Meaning) 
     };
 }
 
-fn leafLocalCol(filter: filter_ast.Filter) ?usize {
-    return switch (filter) {
-        .int32 => |l| l.col_idx,
-        .int64 => |l| l.col_idx,
-        .uint64 => |l| l.col_idx,
-        .float => |l| l.col_idx,
-        .double => |l| l.col_idx,
-        .decimal => |l| l.col_idx,
-        .string => |l| l.col_idx,
-        .boolean => |l| l.col_idx,
-        .like => |l| l.col_idx,
-        else => null,
-    };
+/// Evaluate a single-column infallible, null-rejecting subtree over a dictionary's plain `values` as a 1-column tile,
+/// returning true if handled (when `n_dict <= kept_rows`), or false to fall through to sparse per-row evaluation.
+fn tryEvalDictSubtree(
+    a: std.mem.Allocator,
+    filter: filter_ast.Filter,
+    local: usize,
+    col: c.Column,
+    meaning: c.Meaning,
+    mask: []u64,
+    len: usize,
+) Error!bool {
+    if (col.data != .dictionary) return false;
+    if (meaning == .null_only) {
+        @memset(mask, 0);
+        return true;
+    }
+    const d = col.data.dictionary;
+    const n_dict = dictLen(d.values);
+    if (n_dict == 0) {
+        @memset(mask, 0);
+        return true;
+    }
+    intersectValid(mask, col.valid);
+    const kept = countSet(mask);
+    if (kept == 0) return true;
+    if (n_dict > kept) return false;
+
+    const dict_words = wordCount(n_dict);
+    var stack_bits: [stack_dict_words]u64 = undefined;
+    const dict_mask: []u64 = if (dict_words <= stack_dict_words)
+        stack_bits[0..dict_words]
+    else
+        try a.alloc(u64, dict_words);
+    initMask(dict_mask, &.{}, n_dict);
+
+    // Map `local` -> slot 0 of the 1-column plain dictionary tile without allocating for typical local indices.
+    var stack_reads: [64]usize = undefined;
+    var stack_means: [64]c.Meaning = undefined;
+    const d_reads: []usize = if (local < stack_reads.len) stack_reads[0 .. local + 1] else try a.alloc(usize, local + 1);
+    const d_means: []c.Meaning = if (local < stack_means.len) stack_means[0 .. local + 1] else try a.alloc(c.Meaning, local + 1);
+    d_reads[local] = 0;
+    d_means[local] = meaning;
+
+    const dict_col = [_]c.Column{.{ .data = plainToColumnData(d.values) }};
+    const dict_tile: c.Tile = .{ .len = n_dict, .columns = &dict_col };
+    try evalNode(a, filter, d_reads, d_means, dict_tile, dict_mask);
+    try applyDictBitMask(a, d.codes, dict_mask, n_dict, mask, len);
+    return true;
+}
+
+/// Evaluate a slice of infallible `AND` children, grouping consecutive children on the same dictionary column so they
+/// run together once over `dict.values` via `tryEvalDictSubtree`.
+fn evalAndChildren(
+    a: std.mem.Allocator,
+    children: []const filter_ast.Filter,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) Error!void {
+    var i: usize = 0;
+    while (i < children.len) {
+        if (!anySet(mask)) return;
+        if (singleValueCol(children[i])) |local| {
+            if (tile.columns[reads[local]].data == .dictionary and
+                i + 1 < children.len and singleValueCol(children[i + 1]) == local)
+            {
+                var end = i + 2;
+                while (end < children.len and singleValueCol(children[end]) == local) end += 1;
+                const sub: filter_ast.Filter = .{ .and_filter = .{ .children = children[i..end] } };
+                try evalNode(a, sub, reads, read_meanings, tile, mask);
+                i = end;
+                continue;
+            }
+        }
+        try evalNode(a, children[i], reads, read_meanings, tile, mask);
+        i += 1;
+    }
 }
 
 fn evalNode(
@@ -568,6 +685,15 @@ fn evalNode(
     tile: c.Tile,
     mask: []u64,
 ) Error!void {
+    // Unified single-column dictionary rule: any infallible, null-rejecting subtree over one dictionary column
+    // evaluates once on `dict.values` as a plain tile when `dict.len <= kept_rows`.
+    if (singleValueCol(filter)) |local| {
+        const col = tile.columns[reads[local]];
+        if (col.data == .dictionary) {
+            if (try tryEvalDictSubtree(a, filter, local, col, read_meanings[local], mask, tile.len)) return;
+        }
+    }
+
     switch (filter) {
         .null_check => |nc| {
             const col = tile.columns[reads[nc.col_idx]];
@@ -587,11 +713,11 @@ fn evalNode(
             }
         },
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean => {
-            const local = leafLocalCol(filter).?;
+            const local = singleValueCol(filter).?;
             const col = tile.columns[reads[local]];
             if (col.data == .omitted) return error.ColumnNotRead;
             const plan = planCompareLeaf(filter, colLane(col), read_meanings[local]).?;
-            try evalCompareLeaf(a, col, plan, mask, tile.len);
+            evalCompareLeaf(col, plan, mask, tile.len);
         },
         .like => |m| {
             const col = tile.columns[reads[m.col_idx]];
@@ -600,7 +726,7 @@ fn evalNode(
                 @memset(mask, 0);
                 return;
             }
-            try evalLikeLeaf(a, col, m, mask, tile.len);
+            evalLikeLeaf(col, m, mask, tile.len);
         },
         .and_filter => |comp| {
             if (comp.neverTrue(true)) {
@@ -608,13 +734,10 @@ fn evalNode(
                 return;
             }
             if (comp.in_set) |set| {
-                try evalInSet(a, set, reads, read_meanings, tile, mask);
+                try evalInSet(set, reads, read_meanings, tile, mask);
                 return;
             }
-            for (comp.children) |child| {
-                if (!anySet(mask)) return;
-                try evalNode(a, child, reads, read_meanings, tile, mask);
-            }
+            try evalAndChildren(a, comp.children, reads, read_meanings, tile, mask);
         },
         .or_filter => |comp| {
             if (comp.neverTrue(false)) {
@@ -622,7 +745,7 @@ fn evalNode(
                 return;
             }
             if (comp.in_set) |set| {
-                try evalInSet(a, set, reads, read_meanings, tile, mask);
+                try evalInSet(set, reads, read_meanings, tile, mask);
                 return;
             }
             const acc = try a.alloc(u64, mask.len);
@@ -645,106 +768,39 @@ fn evalNode(
     }
 }
 
-fn evalCompareLeaf(
-    a: std.mem.Allocator,
-    col: c.Column,
-    plan: LeafPlan,
-    mask: []u64,
-    len: usize,
-) !void {
+fn evalCompareLeaf(col: c.Column, plan: LeafPlan, mask: []u64, len: usize) void {
     switch (plan) {
-        .always_false => {
-            @memset(mask, 0);
-            return;
-        },
-        .always_true => {
-            intersectValid(mask, col.valid);
-            return;
-        },
+        .always_false => @memset(mask, 0),
+        .always_true => intersectValid(mask, col.valid),
         .compare => |cmp| {
-            if (col.data != .dictionary) {
-                cmp.rule.eval_plain(col, cmp.rhs, mask, len);
-                return;
-            }
-            const d = col.data.dictionary;
-            const n_dict = dictLen(d.values);
-            if (n_dict == 0) {
-                @memset(mask, 0);
-                return;
-            }
-            intersectValid(mask, col.valid);
-            const kept = countSet(mask);
-            if (kept == 0) return;
-            if (n_dict > kept) {
+            if (col.data == .dictionary) {
+                // Reached only when `dict.len > kept_rows` (`tryEvalDictSubtree` already intersected `col.valid`).
+                const d = col.data.dictionary;
                 cmp.rule.eval_dict_sparse(d.values, d.codes, cmp.rhs, mask, len);
                 return;
             }
-            var stack_buf: [stack_dict_max]u8 = undefined;
-            const match: []u8 = if (n_dict <= stack_dict_max) stack_buf[0..n_dict] else try a.alloc(u8, n_dict);
-            const summary = cmp.rule.eval_dict(d.values, cmp.rhs, match);
-            applyDictSummary(d.codes, match, summary, mask, len);
+            cmp.rule.eval_plain(col, cmp.rhs, mask, len);
         },
     }
 }
 
-fn evalLikeDict(entries: []const c.Text, m: filter_ast.LikeMatch, match: []u8) DictSummary {
-    var hits: usize = 0;
-    var last_hit: u32 = 0;
-    var last_miss: u32 = 0;
-    for (entries, match, 0..) |entry, *bit, i| {
-        const hit: u8 = @intFromBool(filter_ast.leafMatches(m, entry) != m.negate);
-        bit.* = hit;
-        if (hit != 0) {
-            hits += 1;
-            last_hit = @intCast(i);
-        } else {
-            last_miss = @intCast(i);
-        }
-    }
-    return DictSummary.fromCounts(entries.len, hits, last_hit, last_miss);
-}
-
-fn evalLikeDictSparse(entries: []const c.Text, codes: []const u32, m: filter_ast.LikeMatch, mask: []u64, len: usize) void {
-    const words = wordCount(len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        if (bits == 0) continue;
-        const base = w * 64;
-        var out: u64 = 0;
-        while (bits != 0) : (bits &= bits - 1) {
-            const i: u6 = @intCast(@ctz(bits));
-            const hit: u64 = @intFromBool(filter_ast.leafMatches(m, entries[codes[base + i]]) != m.negate);
-            out |= hit << i;
-        }
-        mask[w] = out;
-    }
-}
-
-fn evalLikeLeaf(
-    a: std.mem.Allocator,
-    col: c.Column,
-    m: filter_ast.LikeMatch,
-    mask: []u64,
-    len: usize,
-) !void {
+fn evalLikeLeaf(col: c.Column, m: filter_ast.LikeMatch, mask: []u64, len: usize) void {
     if (col.data == .dictionary) {
         const d = col.data.dictionary;
         const entries = d.values.bytes;
-        if (entries.len == 0) {
-            @memset(mask, 0);
-            return;
+        const words = wordCount(len);
+        for (0..words) |w| {
+            var bits = mask[w];
+            if (bits == 0) continue;
+            const base = w * 64;
+            var out: u64 = 0;
+            while (bits != 0) : (bits &= bits - 1) {
+                const i: u6 = @intCast(@ctz(bits));
+                const hit: u64 = @intFromBool(filter_ast.leafMatches(m, entries[d.codes[base + i]]) != m.negate);
+                out |= hit << i;
+            }
+            mask[w] = out;
         }
-        intersectValid(mask, col.valid);
-        const kept = countSet(mask);
-        if (kept == 0) return;
-        if (entries.len > kept) {
-            evalLikeDictSparse(entries, d.codes, m, mask, len);
-            return;
-        }
-        var stack_buf: [stack_dict_max]u8 = undefined;
-        const match: []u8 = if (entries.len <= stack_dict_max) stack_buf[0..entries.len] else try a.alloc(u8, entries.len);
-        const summary = evalLikeDict(entries, m, match);
-        applyDictSummary(d.codes, match, summary, mask, len);
         return;
     }
     const vals = col.data.bytes;
@@ -777,13 +833,12 @@ fn evalLikeLeaf(
 }
 
 fn evalInSet(
-    a: std.mem.Allocator,
     set: *const in_set.InSet,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
-) !void {
+) Error!void {
     const col = tile.columns[reads[set.col_idx]];
     if (col.data == .omitted) return error.ColumnNotRead;
     if (read_meanings[set.col_idx] == .null_only) {
@@ -792,77 +847,21 @@ fn evalInSet(
     }
     if (col.data == .dictionary) {
         const d = col.data.dictionary;
-        const n_dict = dictLen(d.values);
-        if (n_dict == 0) {
-            @memset(mask, 0);
-            return;
+        const words = wordCount(tile.len);
+        for (0..words) |w| {
+            var bits = mask[w];
+            if (bits == 0) continue;
+            const base = w * 64;
+            var out: u64 = 0;
+            while (bits != 0) : (bits &= bits - 1) {
+                const i: u6 = @intCast(@ctz(bits));
+                const hit: u64 = @intFromBool(probeHit(set, d.values, d.codes[base + i]));
+                out |= hit << i;
+            }
+            mask[w] = out;
         }
-        intersectValid(mask, col.valid);
-        const kept = countSet(mask);
-        if (kept == 0) return;
-        if (n_dict > kept) {
-            evalInSetDictSparse(set, d.values, d.codes, mask, tile.len);
-            return;
-        }
-        var stack_buf: [stack_dict_max]u8 = undefined;
-        const match: []u8 = if (n_dict <= stack_dict_max) stack_buf[0..n_dict] else try a.alloc(u8, n_dict);
-        const summary = evalInSetDict(set, d.values, match);
-        applyDictSummary(d.codes, match, summary, mask, tile.len);
         return;
     }
-    evalInSetPlain(set, col, mask, tile.len);
-}
-
-inline fn probeHit(set: *const in_set.InSet, values: c.Plain, idx: usize) bool {
-    const hit = switch (set.probe) {
-        .i32 => |*p| if (std.math.cast(i32, values.int[idx])) |v| p.contains(v) else false,
-        .i64 => |*p| p.contains(values.int[idx]),
-        .u64 => |*p| switch (values) {
-            .int => |vs| if (std.math.cast(u64, vs[idx])) |v| p.contains(v) else false,
-            .wide => |vs| if (std.math.cast(u64, vs[idx])) |v| p.contains(v) else false,
-            else => false,
-        },
-        .f32 => |*p| p.contains(@floatCast(values.double[idx])),
-        .f64 => |*p| p.contains(values.double[idx]),
-        .string => |*p| p.contains(values.bytes[idx]),
-    };
-    return hit != set.negated;
-}
-
-fn evalInSetDict(set: *const in_set.InSet, values: c.Plain, match: []u8) DictSummary {
-    var hits: usize = 0;
-    var last_hit: u32 = 0;
-    var last_miss: u32 = 0;
-    for (match, 0..) |*m, i| {
-        const hit: u8 = @intFromBool(probeHit(set, values, i));
-        m.* = hit;
-        if (hit != 0) {
-            hits += 1;
-            last_hit = @intCast(i);
-        } else {
-            last_miss = @intCast(i);
-        }
-    }
-    return DictSummary.fromCounts(match.len, hits, last_hit, last_miss);
-}
-
-fn evalInSetDictSparse(set: *const in_set.InSet, values: c.Plain, codes: []const u32, mask: []u64, len: usize) void {
-    const words = wordCount(len);
-    for (0..words) |w| {
-        var bits = mask[w];
-        if (bits == 0) continue;
-        const base = w * 64;
-        var out: u64 = 0;
-        while (bits != 0) : (bits &= bits - 1) {
-            const i: u6 = @intCast(@ctz(bits));
-            const hit: u64 = @intFromBool(probeHit(set, values, codes[base + i]));
-            out |= hit << i;
-        }
-        mask[w] = out;
-    }
-}
-
-fn evalInSetPlain(set: *const in_set.InSet, col: c.Column, mask: []u64, len: usize) void {
     const plain: c.Plain = switch (col.data) {
         .boolean => |v| .{ .boolean = v },
         .int => |v| .{ .int = v },
@@ -871,7 +870,7 @@ fn evalInSetPlain(set: *const in_set.InSet, col: c.Column, mask: []u64, len: usi
         .bytes => |v| .{ .bytes = v },
         .dictionary, .omitted => unreachable,
     };
-    const words = wordCount(len);
+    const words = wordCount(tile.len);
     for (0..words) |w| {
         var word = mask[w];
         if (col.valid.len > 0) word &= col.valid[w];
@@ -880,7 +879,7 @@ fn evalInSetPlain(set: *const in_set.InSet, col: c.Column, mask: []u64, len: usi
             continue;
         }
         const base = w * 64;
-        const rem = @min(64, len - base);
+        const rem = @min(64, tile.len - base);
         if (word == fullMask(rem)) {
             var out: u64 = 0;
             for (0..rem) |i| {
@@ -897,6 +896,22 @@ fn evalInSetPlain(set: *const in_set.InSet, col: c.Column, mask: []u64, len: usi
             mask[w] = out;
         }
     }
+}
+
+inline fn probeHit(set: *const in_set.InSet, values: c.Plain, idx: usize) bool {
+    const hit = switch (set.probe) {
+        .i32 => |*p| if (std.math.cast(i32, values.int[idx])) |v| p.contains(v) else false,
+        .i64 => |*p| p.contains(values.int[idx]),
+        .u64 => |*p| switch (values) {
+            .int => |vs| if (std.math.cast(u64, vs[idx])) |v| p.contains(v) else false,
+            .wide => |vs| if (std.math.cast(u64, vs[idx])) |v| p.contains(v) else false,
+            else => false,
+        },
+        .f32 => |*p| p.contains(@floatCast(values.double[idx])),
+        .f64 => |*p| p.contains(values.double[idx]),
+        .string => |*p| p.contains(values.bytes[idx]),
+    };
+    return hit != set.negated;
 }
 
 // ============================================================
@@ -991,18 +1006,32 @@ test "eval_tile: every comparison rule matches its scalar oracle across plain, d
                 },
             };
             const dict_col: c.Column = .{ .valid = valid, .data = .{ .dictionary = .{ .values = plain_vals, .codes = codes } } };
+            const filter_node: filter_ast.Filter = switch (rule.lane) {
+                .boolean => .{ .boolean = .{ .col_idx = 0, .op = rule.op, .value = rhs.boolean } },
+                .int => .{ .int64 = .{ .col_idx = 0, .op = rule.op, .value = rhs.int } },
+                .wide => .{ .decimal = .{ .col_idx = 0, .op = rule.op, .value = rhs.wide } },
+                .double => .{ .double = .{ .col_idx = 0, .op = rule.op, .value = rhs.double } },
+                .bytes => .{ .string = .{ .col_idx = 0, .op = rule.op, .value = rhs.bytes } },
+            };
+            const meaning: c.Meaning = switch (rule.lane) {
+                .boolean => .boolean,
+                .int => c.Meaning.int64,
+                .wide => c.Meaning.int128,
+                .double => c.Meaning.float64,
+                .bytes => .text,
+            };
 
             const mask_plain = try a.alloc(u64, words);
             initMask(mask_plain, keep, n);
-            try evalCompareLeaf(a, plain_col, .{ .compare = .{ .rule = &rule, .rhs = rhs } }, mask_plain, n);
+            try evalNode(a, filter_node, &.{0}, &.{meaning}, .{ .len = n, .columns = &.{plain_col} }, mask_plain);
 
             const mask_dict = try a.alloc(u64, words);
             initMask(mask_dict, keep, n);
-            try evalCompareLeaf(a, dict_col, .{ .compare = .{ .rule = &rule, .rhs = rhs } }, mask_dict, n);
+            try evalNode(a, filter_node, &.{0}, &.{meaning}, .{ .len = n, .columns = &.{dict_col} }, mask_dict);
 
             const mask_sparse = try a.alloc(u64, words);
             initMask(mask_sparse, sparse_keep, n);
-            try evalCompareLeaf(a, dict_col, .{ .compare = .{ .rule = &rule, .rhs = rhs } }, mask_sparse, n);
+            try evalNode(a, filter_node, &.{0}, &.{meaning}, .{ .len = n, .columns = &.{dict_col} }, mask_sparse);
 
             for (0..n) |i| {
                 const expected = if (!c.isSet(keep, i) or !c.isSet(valid, i)) false else blk: {
@@ -1023,7 +1052,7 @@ test "eval_tile: every comparison rule matches its scalar oracle across plain, d
     }
 }
 
-test "eval_tile: dictionary single-code SIMD, BETWEEN, IN, LIKE, ILIKE, IS NULL, and mask<->bool roundtrip" {
+test "eval_tile: unified single-column dictionary subtree (BETWEEN, OR, IS NULL OR, IN, LIKE, ILIKE)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1062,7 +1091,31 @@ test "eval_tile: dictionary single-code SIMD, BETWEEN, IN, LIKE, ILIKE, IS NULL,
         try testing.expectEqual(i != 3 and dict_y[i % dict_y.len] != 2, out_ne2.data.boolean[i]);
     }
 
-    // BETWEEN + LIKE on dictionary columns.
+    // Compound single-column subtree `(y >= 10 AND y <= 15) OR y = 99`: evaluated once over `dict_y`.
+    const nested_y = filter_ast.Filter{ .or_filter = .{ .children = &.{
+        .{ .and_filter = .{ .children = &.{
+            .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 10 } },
+            .{ .int32 = .{ .col_idx = 0, .op = .LtEq, .value = 15 } },
+        } } },
+        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 99 } },
+    } } };
+    const out_nested = (try evaluateFilter(a, nested_y, &reads, &meanings, tile)).?;
+    for (0..n) |i| {
+        const y = dict_y[i % dict_y.len];
+        try testing.expectEqual(i != 3 and ((y >= 10 and y <= 15) or y == 99), out_nested.data.boolean[i]);
+    }
+
+    // `y IS NULL OR y = 2` MUST keep NULL row 3 (not null-rejecting, so singleValueCol returns null).
+    const null_or_eq = filter_ast.Filter{ .or_filter = .{ .children = &.{
+        .{ .null_check = .{ .col_idx = 0, .is_not = false } },
+        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } },
+    } } };
+    const out_null_or = (try evaluateFilter(a, null_or_eq, &reads, &meanings, tile)).?;
+    for (0..n) |i| {
+        try testing.expectEqual(i == 3 or dict_y[i % dict_y.len] == 2, out_null_or.data.boolean[i]);
+    }
+
+    // Multi-column BETWEEN + LIKE (`y >= 10 AND y <= 20 AND s LIKE 'alpha%'`).
     const between_and = filter_ast.Filter{ .and_filter = .{ .children = &.{
         .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 10 } },
         .{ .int32 = .{ .col_idx = 0, .op = .LtEq, .value = 20 } },
@@ -1082,11 +1135,6 @@ test "eval_tile: dictionary single-code SIMD, BETWEEN, IN, LIKE, ILIKE, IS NULL,
         try testing.expectEqual(std.ascii.startsWithIgnoreCase(dict_s[i % dict_s.len], "alpha"), out_ilike.data.boolean[i]);
     }
 
-    // IS NULL on row 3 only.
-    const is_null = filter_ast.Filter{ .null_check = .{ .col_idx = 0, .is_not = false } };
-    const out_null = (try evaluateFilter(a, is_null, &reads, &meanings, tile)).?;
-    for (0..n) |i| try testing.expectEqual(i == 3, out_null.data.boolean[i]);
-
     // IN set on dictionary column.
     const set = try a.create(in_set.InSet);
     set.* = .{ .col_idx = 0, .negated = false, .probe = .{ .i32 = try in_set.NumSet(i32).init(a, &.{ 2, 20 }) } };
@@ -1096,4 +1144,93 @@ test "eval_tile: dictionary single-code SIMD, BETWEEN, IN, LIKE, ILIKE, IS NULL,
         const expected = i != 3 and (dict_y[i % dict_y.len] == 2 or dict_y[i % dict_y.len] == 20);
         try testing.expectEqual(expected, out_in.data.boolean[i]);
     }
+}
+
+test "eval_tile: independent SQL boundary truth tables (NaN, +-0, signed limits, unsigned wide, dirty validity tail)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 66 rows (>1 word, partial tail of 2 bits) with dirty bits 2..63 set in word 1 of valid and keep.
+    const n: usize = 66;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    var dvals: [n]f64 = @splat(0.0);
+    dvals[0] = -inf;
+    dvals[1] = -0.0;
+    dvals[2] = 0.0;
+    dvals[3] = inf;
+    dvals[4] = nan;
+    dvals[63] = nan;
+    dvals[64] = -0.0;
+    dvals[65] = inf;
+
+    var dirty_valid = [_]u64{ ~@as(u64, 0), ~@as(u64, 0) }; // bits 2..63 of word 1 are dirty beyond n=66
+    var dirty_keep = [_]u64{ ~@as(u64, 0), ~@as(u64, 0) };
+    const reads = [_]usize{0};
+
+    // Total order on DOUBLE: NaN == NaN, NaN > +inf, -0.0 == +0.0, !(-0.0 < +0.0).
+    const dtile: c.Tile = .{
+        .len = n,
+        .keep = &dirty_keep,
+        .columns = &.{.{ .valid = &dirty_valid, .data = .{ .double = &dvals } }},
+    };
+    const dmean = [_]c.Meaning{c.Meaning.float64};
+    {
+        const eq_nan = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = nan } }, &reads, &dmean, dtile)).?;
+        try testing.expect(!eq_nan.data.boolean[0]);
+        try testing.expect(!eq_nan.data.boolean[3]);
+        try testing.expect(eq_nan.data.boolean[4]);
+        try testing.expect(eq_nan.data.boolean[63]);
+        try testing.expect(!eq_nan.data.boolean[65]);
+
+        const gt_inf = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Gt, .value = inf } }, &reads, &dmean, dtile)).?;
+        try testing.expect(!gt_inf.data.boolean[3]); // +inf > +inf is false
+        try testing.expect(gt_inf.data.boolean[4]); // NaN > +inf is true
+        try testing.expect(gt_inf.data.boolean[63]);
+        try testing.expect(!gt_inf.data.boolean[65]);
+
+        const eq_zero = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = 0.0 } }, &reads, &dmean, dtile)).?;
+        try testing.expect(eq_zero.data.boolean[1]); // -0.0 == 0.0
+        try testing.expect(eq_zero.data.boolean[2]); // +0.0 == 0.0
+        try testing.expect(eq_zero.data.boolean[64]); // -0.0 == 0.0 in tail word
+
+        const lt_zero = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Lt, .value = 0.0 } }, &reads, &dmean, dtile)).?;
+        try testing.expect(lt_zero.data.boolean[0]); // -inf < 0.0
+        try testing.expect(!lt_zero.data.boolean[1]); // -0.0 < 0.0 is false
+        try testing.expect(!lt_zero.data.boolean[4]); // NaN < 0.0 is false
+    }
+
+    // Signed i64 limits + UINT64 boundary past maxInt(i64).
+    var ivals: [n]i64 = @splat(0);
+    ivals[0] = std.math.minInt(i64);
+    ivals[1] = -1;
+    ivals[2] = std.math.maxInt(i64);
+    ivals[65] = std.math.minInt(i64);
+    const itile: c.Tile = .{ .len = n, .keep = &dirty_keep, .columns = &.{.{ .valid = &dirty_valid, .data = .{ .int = &ivals } }} };
+    const imean = [_]c.Meaning{c.Meaning.int64};
+    {
+        const eq_min = (try evaluateFilter(a, .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = std.math.minInt(i64) } }, &reads, &imean, itile)).?;
+        try testing.expect(eq_min.data.boolean[0]);
+        try testing.expect(!eq_min.data.boolean[1]);
+        try testing.expect(!eq_min.data.boolean[2]);
+        try testing.expect(eq_min.data.boolean[65]);
+
+        const lt_umax = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Lt, .value = std.math.maxInt(u64) } }, &reads, &imean, itile)).?;
+        try testing.expect(lt_umax.data.boolean[0]);
+        try testing.expect(lt_umax.data.boolean[2]);
+        try testing.expect(lt_umax.data.boolean[65]);
+        const gt_umax = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .GtEq, .value = std.math.maxInt(u64) } }, &reads, &imean, itile)).?;
+        try testing.expect(!gt_umax.data.boolean[0]);
+        try testing.expect(!gt_umax.data.boolean[2]);
+    }
+
+    // UINT64 on .wide lane (0, maxInt(i64)+1, maxInt(u64)).
+    var wvals = [_]i128{ 0, @as(i128, std.math.maxInt(i64)) + 1, std.math.maxInt(u64) };
+    const wtile: c.Tile = .{ .len = 3, .columns = &.{.{ .data = .{ .wide = &wvals } }} };
+    const wmean = [_]c.Meaning{c.Meaning.uint64};
+    const gt_i64max = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Gt, .value = @as(u64, std.math.maxInt(i64)) } }, &reads, &wmean, wtile)).?;
+    try testing.expect(!gt_i64max.data.boolean[0]);
+    try testing.expect(gt_i64max.data.boolean[1]);
+    try testing.expect(gt_i64max.data.boolean[2]);
 }

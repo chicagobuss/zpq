@@ -7,6 +7,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const json_string = @import("../../engine/json_string.zig");
+const cells = @import("cells.zig");
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -58,7 +59,7 @@ pub const Sink = struct {
                 if (!C.isSet(col.valid, r)) {
                     try w.writeAll("null");
                 } else {
-                    writeCell(w, col, r) catch |err| {
+                    cells.write(cells.Json, w, field.meaning, col, r) catch |err| {
                         if (err == error.InvalidUtf8) Diag.setColumn(self.diag, field.name);
                         return err;
                     };
@@ -92,37 +93,12 @@ pub const Stdout = struct {
     }
 };
 
-fn writeCell(w: *std.Io.Writer, col: C.Column, row: usize) !void {
-    switch (col.data) {
-        .boolean => |s| try w.writeAll(if (s[row]) "true" else "false"),
-        .int => |s| try w.print("{d}", .{s[row]}),
-        .double => |s| try json_string.writeJsonFloat(w, s[row]),
-        .text => |s| try writeJsonTextQuoted(w, s[row]),
-        .dictionary => |d| {
-            const code = d.codes[row];
-            switch (d.values) {
-                .boolean => |v| try w.writeAll(if (v[code]) "true" else "false"),
-                .int => |v| try w.print("{d}", .{v[code]}),
-                .double => |v| try json_string.writeJsonFloat(w, v[code]),
-                .text => |v| try writeJsonTextQuoted(w, v[code]),
-            }
-        },
-        .omitted => return error.ColumnNotRead,
-    }
-}
-
-fn writeJsonTextQuoted(w: *std.Io.Writer, s: C.Text) !void {
-    try w.writeByte('"');
-    try json_string.writeJsonText(w, s);
-    try w.writeByte('"');
-}
-
 fn runJsonScenario(a: std.mem.Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "ok", .ty = .boolean, .nullable = true },
-        .{ .name = "n", .ty = .int, .nullable = true },
-        .{ .name = "x", .ty = .double, .nullable = true },
-        .{ .name = "a\"b", .ty = .text, .nullable = true },
+        .{ .name = "ok", .meaning = .boolean, .nullable = true },
+        .{ .name = "n", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "x", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "a\"b", .meaning = .text, .nullable = true },
     };
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
@@ -141,7 +117,7 @@ fn runJsonScenario(a: std.mem.Allocator) !void {
         .{ .valid = &ok_v, .data = .{ .boolean = &ok } },
         .{ .valid = &ns_v, .data = .{ .int = &ns } },
         .{ .data = .{ .double = &xs } },
-        .{ .data = .{ .dictionary = .{ .values = .{ .text = &dict }, .codes = &codes } } },
+        .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict }, .codes = &codes } } },
     };
 
     s.write(s.ctx, .{ .tile = .{ .columns = &cols, .len = 4, .keep = &keep } }) catch |err|
@@ -161,14 +137,14 @@ test "json: all types, dictionaries, NULLs, keep mask, escaping, NaN/Inf, and OO
 }
 
 test "json: empty writes []\\n, invalid UTF-8 sets diag, frames and schema mismatches refused" {
-    const schema = [_]C.Field{.{ .name = "s", .ty = .text }};
+    const schema = [_]C.Field{.{ .name = "s", .meaning = .text }};
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     var diag: Diag = .{};
     var out = Sink.init(&schema, &aw.writer, &diag);
     const s = out.sink();
 
-    try s.write(s.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .text = &.{} } }}, .len = 0 } });
+    try s.write(s.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .bytes = &.{} } }}, .len = 0 } });
     try s.commit(s.ctx);
     try std.testing.expectEqualStrings("[]\n", aw.written());
 
@@ -182,7 +158,7 @@ test "json: empty writes []\\n, invalid UTF-8 sets diag, frames and schema misma
 
     const bad = [_]C.Text{"\xff"};
     try std.testing.expectError(error.InvalidUtf8, s.write(s.ctx, .{ .tile = .{
-        .columns = &.{.{ .data = .{ .text = &bad } }},
+        .columns = &.{.{ .data = .{ .bytes = &bad } }},
         .len = 1,
     } }));
     try std.testing.expectEqualStrings("s", diag.column.get());

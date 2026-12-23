@@ -4,20 +4,35 @@ const C = @import("../contract.zig");
 const scan = @import("../../core/csv/scan.zig");
 const types = @import("../../core/csv/types.zig");
 const lanesKept = @import("cuts.zig").lanesKept;
+const CsvConfig = @import("snapshot.zig").CsvConfig;
 const A = std.mem.Allocator;
+
+fn isNullValue(quoted: bool, bytes: []const u8, nulls: []const []const u8) bool {
+    if (quoted) return false;
+    if (bytes.len == 0) return true;
+    for (nulls) |tok| if (std.mem.eql(u8, bytes, tok)) return true;
+    return false;
+}
 
 pub const Batch = struct {
     bytes: []const u8,
     rows: usize,
     schema: C.Schema,
+    dialect: scan.Dialect = .{},
+    nulls: []const []const u8 = &.{},
 
     pub fn split(a: A, bytes: []const u8, schema: C.Schema) ![]const Batch {
-        var s = scan.Scanner.init(bytes, try scan.bomLen(bytes), true, .{});
+        return splitWith(a, bytes, schema, .{});
+    }
+
+    pub fn splitWith(a: A, bytes: []const u8, schema: C.Schema, cfg: CsvConfig) ![]const Batch {
+        const bom = try scan.bomLen(bytes);
+        var s = scan.Scanner.init(bytes, bom, true, cfg.dialect);
         var list: std.ArrayList(Batch) = .empty;
-        var start: usize = 0;
+        var start: usize = bom;
         var rows: usize = 0;
         var col: usize = 0;
-        var header = true;
+        var header = cfg.header;
         while (try s.next()) |f| {
             col += 1;
             if (!f.last) continue;
@@ -30,13 +45,13 @@ pub const Batch = struct {
             }
             rows += 1;
             if (rows == 256) {
-                try list.append(a, .{ .bytes = bytes[start..s.position()], .rows = rows, .schema = schema });
+                try list.append(a, .{ .bytes = bytes[start..s.position()], .rows = rows, .schema = schema, .dialect = cfg.dialect, .nulls = cfg.nulls });
                 rows = 0;
                 start = s.position();
             }
         }
         if (header) return error.MissingHeader;
-        if (rows > 0) try list.append(a, .{ .bytes = bytes[start..], .rows = rows, .schema = schema });
+        if (rows > 0) try list.append(a, .{ .bytes = bytes[start..], .rows = rows, .schema = schema, .dialect = cfg.dialect, .nulls = cfg.nulls });
         return list.items;
     }
     pub fn offer(b: Batch, a: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
@@ -59,14 +74,14 @@ pub const Batch = struct {
                 .wide => return error.UnsupportedColumn,
             } };
         }
-        var s = scan.Scanner.init(b.bytes, 0, true, .{});
+        var s = scan.Scanner.init(b.bytes, 0, true, b.dialect);
         var scratch: std.ArrayList(u8) = .empty;
         var row: usize = 0;
         var ci: usize = 0;
         while (try s.next()) |f| {
             if (row >= b.rows or ci >= b.schema.len) return error.CsvWidth;
-            const v = try scan.decodeField(b.bytes[f.start..f.end], '"', &scratch, a);
-            if (row >= from and (v.quoted or v.bytes.len != 0)) {
+            const v = try scan.decodeField(b.bytes[f.start..f.end], b.dialect.quote, &scratch, a);
+            if (row >= from and !isNullValue(v.quoted, v.bytes, b.nulls)) {
                 const i = row - from;
                 // These slices belong to this tile and are immutable once offered.
                 for (plan.columns, cols) |id, *col| if (id.index() == ci) {

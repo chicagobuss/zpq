@@ -6,6 +6,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const json_string = @import("../../engine/json_string.zig");
+const cells = @import("cells.zig");
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -49,7 +50,7 @@ pub const Sink = struct {
                 if (!C.isSet(col.valid, r)) {
                     try w.writeAll("null");
                 } else {
-                    try writeCell(w, field.meaning, col, r);
+                    try cells.write(cells.Json, w, field.meaning, col, r);
                 }
             }
             try w.writeAll("}\n");
@@ -77,60 +78,6 @@ pub const Stdout = struct {
         return self.inner.sink();
     }
 };
-
-fn writeCell(w: *std.Io.Writer, meaning: C.Meaning, col: C.Column, row: usize) !void {
-    switch (col.data) {
-        .dictionary => |d| try writePlainCell(w, meaning, d.values, d.codes[row]),
-        .omitted => return error.ColumnNotRead,
-        inline else => |s, tag| try writePlainCell(w, meaning, @unionInit(C.Plain, @tagName(tag), s), row),
-    }
-}
-
-fn writePlainCell(w: *std.Io.Writer, meaning: C.Meaning, values: C.Plain, idx: usize) !void {
-    switch (meaning) {
-        .decimal => |d| {
-            const unscaled: i128 = switch (values) {
-                .int => |s| s[idx],
-                .wide => |s| s[idx],
-                else => return error.SchemaMismatch,
-            };
-            try json_string.writeDecimal(w, unscaled, d.scale);
-        },
-        .boolean, .null_only => switch (values) {
-            .boolean => |s| try w.writeAll(if (s[idx]) "true" else "false"),
-            else => return error.SchemaMismatch,
-        },
-        .int => switch (values) {
-            .int => |s| try w.print("{d}", .{s[idx]}),
-            .wide => |s| try w.print("{d}", .{s[idx]}),
-            else => return error.SchemaMismatch,
-        },
-        .float => |fl| switch (values) {
-            .double => |s| if (fl == .f32)
-                try json_string.writeJsonFloat(w, @as(f32, @floatCast(s[idx])))
-            else
-                try json_string.writeJsonFloat(w, s[idx]),
-            else => return error.SchemaMismatch,
-        },
-        .text => switch (values) {
-            .bytes => |s| try writeJsonTextQuoted(w, s[idx]),
-            else => return error.SchemaMismatch,
-        },
-        else => switch (values) {
-            .boolean => |s| try w.writeAll(if (s[idx]) "true" else "false"),
-            .int => |s| try w.print("{d}", .{s[idx]}),
-            .wide => |s| try w.print("{d}", .{s[idx]}),
-            .double => |s| try json_string.writeJsonFloat(w, s[idx]),
-            .bytes => |s| try writeJsonTextQuoted(w, s[idx]),
-        },
-    }
-}
-
-fn writeJsonTextQuoted(w: *std.Io.Writer, s: C.Text) !void {
-    try w.writeByte('"');
-    try json_string.writeJsonText(w, s);
-    try w.writeByte('"');
-}
 
 // ---------------------------------------------------------------------------
 // Tests: all 4 types, dicts, NULLs, keep mask, escaping, NaN/Inf, invalid UTF-8,

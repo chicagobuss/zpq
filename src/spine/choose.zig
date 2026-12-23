@@ -16,6 +16,8 @@ pub const Settings = struct {
     memory: ?usize = null,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
+    /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
+    scan_all: bool = false,
 };
 
 /// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
@@ -30,6 +32,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         .bound = bound,
         .programs = programs,
         .copies = settings.copies,
+        .scan_all = settings.scan_all,
         .workers = @max(1, settings.workers),
         .peak = settings.memory orelse std.math.maxInt(usize),
         .readers = try arena.alloc(usize, bound.relations.len),
@@ -40,11 +43,11 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     };
     // From the quickest to the one that needs the least. Each names the later one that takes over if it fails.
     var attempts: std.ArrayList(c.Attempt) = .empty;
-    if (p.topCounts()) |top| {
+    if (!p.scan_all) if (p.topCounts()) |top| {
         p.top = top;
         try attempts.append(arena, try p.attempt());
         p.top = null;
-    }
+    };
     const usual = attempts.items.len;
     try attempts.append(arena, try p.attempt());
     // One worker holds one worker's share of everything, so it can still succeed where many ran out of memory.
@@ -83,6 +86,7 @@ const Planner = struct {
     bound: *const c.Bound,
     programs: *const Programs,
     copies: bool,
+    scan_all: bool,
     workers: usize,
     peak: usize,
     top: ?Top = null,
@@ -149,7 +153,7 @@ const Planner = struct {
             .sort => |sort| {
                 if (sort.limit == 0) return &.{};
                 const from = try p.arms(relation.inputs[0]);
-                p.bestFirst(from, relation.inputs[0], sort);
+                if (!p.scan_all) p.bestFirst(from, relation.inputs[0], sort);
                 sealed.* = try p.phase(from, id, &.{}, .{ .sort = sort });
             },
         };
@@ -162,11 +166,11 @@ const Planner = struct {
         switch (relation.does) {
             .rows => |rows| {
                 const from = try p.arms(relation.inputs[0]);
-                if (rows.filter) |filter| {
+                if (!p.scan_all) if (rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
                     for (demands.list.items) |one| try p.narrow(from, relation.inputs[0], one.slot, .{ .demand = one });
                     if (demands.exact) try p.settle(from, relation.inputs[0], rows);
-                }
+                };
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
                 return from;
             },
@@ -174,7 +178,7 @@ const Planner = struct {
                 const right = relation.inputs[1];
                 const table = try p.phase(try p.arms(right), right, &.{}, .{ .build = join.build() });
                 const from = try p.arms(relation.inputs[0]);
-                if ((join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
+                if (!p.scan_all and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                     const key = p.programs.of(join.left_keys[0]);
                     if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .keys_of = table });
                 }

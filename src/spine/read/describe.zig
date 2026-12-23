@@ -13,8 +13,19 @@ const facts = @import("facts.zig");
 const parse = @import("../../core/scan/footers.zig").parseFooter;
 const A = std.mem.Allocator;
 
+pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
+    return switch (input_format) {
+        .csv => true,
+        .parquet => false,
+        .auto => std.ascii.endsWithIgnoreCase(path, ".csv"),
+    };
+}
+
 pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const io = std.Io.Threaded.global_single_threaded.io();
+    const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
+    const input_format: Snapshot.InputFormat = if (tr) |t| t.input_format else .auto;
+    const csv_opts: csv.Options = if (tr) |t| t.csv else .{};
     const cloud = if (store.isRemote(name)) try store.Transport.of(transport) else null;
     const paths = if (cloud) |t| try store.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
     if (paths.len == 0) return error.NoFiles;
@@ -34,12 +45,13 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
         kept.* = .{ .len = file.bytes.len };
-        if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
+        if (isCsv(path, input_format)) {
             footers = false;
-            const fields = try csvFields(arena, file.bytes);
-            const types = try arena.alloc(?[]const u8, fields.len);
+            const described = try csvFields(arena, file.bytes, csv_opts);
+            kept.csv = described.cfg;
+            const types = try arena.alloc(?[]const u8, described.fields.len);
             @memset(types, null);
-            own.* = .{ .fields = fields, .unsupported = types };
+            own.* = .{ .fields = described.fields, .unsupported = types };
         } else {
             meta.* = try parse(arena, try footerOf(arena, file.bytes));
             kept.meta = meta;
@@ -171,9 +183,13 @@ fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
     return if (e.type) |ty| @tagName(ty) else "a group of fields";
 }
 
-fn csvFields(a: A, bytes: []const u8) ![]C.Field {
+const CsvDescribed = struct { fields: []C.Field, cfg: Snapshot.CsvConfig };
+
+fn csvFields(a: A, bytes: []const u8, csv_opts: csv.Options) !CsvDescribed {
     var failure: csv.Failure = undefined;
-    const p = try csv.plan(a, bytes, .{ .header = true, .delimiter = ',', .sample_bytes = bytes.len }, &failure);
+    var opts = csv_opts;
+    if (!opts.strict) opts.sample_bytes = bytes.len;
+    const p = try csv.plan(a, bytes, opts, &failure);
     const fields = try a.alloc(C.Field, p.names.len);
     for (fields, p.names, p.types) |*f, name, t| {
         f.* = .{ .name = name, .nullable = true, .meaning = switch (t.kind) {
@@ -184,13 +200,18 @@ fn csvFields(a: A, bytes: []const u8) ![]C.Field {
             else => return error.UnsupportedColumn,
         } };
     }
-    return fields;
+    const nulls = try a.alloc([]const u8, p.nulls.len);
+    for (nulls, p.nulls) |*dst, tok| dst.* = try a.dupe(u8, tok);
+    return .{
+        .fields = fields,
+        .cfg = .{ .dialect = p.dialect, .header = p.header, .nulls = nulls },
+    };
 }
 
 test "spine read: CSV inference uses all nonempty values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const f = try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n");
+    const f = (try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n", .{})).fields;
     try std.testing.expectEqualStrings("k2", f[1].name);
     try std.testing.expect(f[0].lane() == .int and f[1].lane() == .bytes and f[2].lane() == .int and f[2].nullable);
 }

@@ -878,7 +878,7 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
     }
 
     const refused: ?[]const u8 =
-        if (options.limit != null) "--limit" else if (options.max_expression_depth != zpq.core.limits.default.max_expression_depth) "--max-expression-depth" else if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.scan_all) "--scan-all" else if (options.trust_stats) "--trust-stats" else if (options.input_format != .auto) "--input-format" else if (options.csv.delimiter != null) "--csv-delimiter" else if (options.csv.header != null) "--csv-header/--csv-no-header" else if (options.csv.strict) "--csv-strict" else if (options.csv_nulls.items.len > 0) "--csv-null" else if (options.csv_types.items.len > 0) "--csv-types" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
+        if (options.limit != null) "--limit" else if (options.max_expression_depth != zpq.core.limits.default.max_expression_depth) "--max-expression-depth" else if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
     if (refused) |flag| {
         diagnosticPrint("zpq query --spine: {s} is not supported yet\n", .{flag});
         return error.UnsupportedQuery;
@@ -893,7 +893,20 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         CliFormat.parquet
     else
         CliFormat.jsonl;
-    var transport: zpq.spine.Transport = .{ .gpa = gpa, .io = init.io, .env = env };
+    var csv_opts = options.csv;
+    csv_opts.nulls = options.csv_nulls.items;
+    csv_opts.types = options.csv_types.items;
+    var transport: zpq.spine.Transport = .{
+        .gpa = gpa,
+        .io = init.io,
+        .env = env,
+        .input_format = switch (options.input_format) {
+            .auto => .auto,
+            .parquet => .parquet,
+            .csv => .csv,
+        },
+        .csv = csv_opts,
+    };
     defer transport.deinit();
     try @import("spine.zig").run(gpa, init.io, .{
         .sql = sql,
@@ -906,6 +919,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
             .arrow => unreachable,
         },
         .fsync = options.fsync,
+        .scan_all = options.scan_all,
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
         .memory = options.max_memory,
         .explain = options.explain,
@@ -2228,15 +2242,23 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     }
     {
         var o = base;
+        defer o.deinit(std.testing.allocator);
         o.output = "out.parquet";
         o.fsync = false;
         o.parallelism = 4;
         o.max_memory = 1024 * 1024;
         o.explain = true;
         o.summary = true;
+        o.scan_all = true;
         o.unordered = true;
         o.cache = true;
         o.fast_levels = true;
+        o.input_format = .csv;
+        o.csv.delimiter = '|';
+        o.csv.header = false;
+        o.csv.strict = true;
+        try o.csv_nulls.append(std.testing.allocator, "NA");
+        try o.csv_types.append(std.testing.allocator, .{ .column = "x", .type = .{} });
         try rejectUnsupportedSpineOptions(&o);
     }
 
@@ -2336,44 +2358,7 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     }
     {
         var o = base;
-        o.scan_all = true;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
         o.trust_stats = true;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.input_format = .csv;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.csv.delimiter = '|';
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.csv.header = false;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.csv.strict = true;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        defer o.deinit(std.testing.allocator);
-        try o.csv_nulls.append(std.testing.allocator, "NA");
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        defer o.deinit(std.testing.allocator);
-        try o.csv_types.append(std.testing.allocator, .{ .column = "x", .type = .{} });
         try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
     }
     {

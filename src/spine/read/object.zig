@@ -20,6 +20,10 @@ pub const Transport = struct {
     io: std.Io,
     /// Each store reads its own keys and endpoints from here, for the names it owns.
     env: std.process.Environ,
+    /// Local input format hint (`--input-format`).
+    input_format: @import("snapshot.zig").InputFormat = .auto,
+    /// Local CSV reader options (`--csv-*`).
+    csv: @import("../../engine/csv_write.zig").Options = .{},
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
 

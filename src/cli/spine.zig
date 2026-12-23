@@ -13,6 +13,7 @@ pub const Options = struct {
     output: ?[]const u8,
     format: Format = .jsonl,
     fsync: bool = zpq.output_publication.default_fsync,
+    scan_all: bool = false,
     workers: usize,
     memory: ?usize,
     /// Print what the query means and how it would run, and stop there.
@@ -39,6 +40,7 @@ pub fn run(
         .workers = options.workers,
         .memory = options.memory,
         .copies = options.format == .parquet,
+        .scan_all = options.scan_all,
     }, transport, diag);
     defer q.deinit();
 
@@ -325,4 +327,75 @@ test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
     const pq_bytes = try tmp.dir.readFileAlloc(io, "out.pq", a, .limited(1 << 20));
     defer a.free(pq_bytes);
     try std.testing.expect(pq_bytes.len >= 8 and std.mem.eql(u8, pq_bytes[0..4], "PAR1") and std.mem.eql(u8, pq_bytes[pq_bytes.len - 4 ..], "PAR1"));
+}
+
+test "spine cli: scan_all disables read cuts and best_first, and --input-format csv reads non-.csv files with custom options" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // 1. scan_all omits read cuts and best_first ordering.
+    const pq_path = try std.fs.path.join(a, &.{ dir_path, "in.parquet" });
+    defer a.free(pq_path);
+    const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "packaging/fixtures/tiny.parquet", a, .limited(16 << 20));
+    defer a.free(src_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
+    const pq_sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id < 5 ORDER BY id LIMIT 1", .{pq_path});
+    defer a.free(pq_sql);
+    var pq_transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer pq_transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    var q_default: spine.Query = undefined;
+    try q_default.init(a, pq_sql, .{ .workers = 1 }, &pq_transport, &diag);
+    defer q_default.deinit();
+    var q_scan_all: spine.Query = undefined;
+    try q_scan_all.init(a, pq_sql, .{ .workers = 1, .scan_all = true }, &pq_transport, &diag);
+    defer q_scan_all.deinit();
+    var saw_cut_or_best = false;
+    for (q_default.plan.attempts[0].steps) |st| {
+        if (st.op == .read and (st.op.read.cuts.len > 0 or st.op.read.best_first != null)) saw_cut_or_best = true;
+    }
+    try std.testing.expect(saw_cut_or_best);
+    for (q_scan_all.plan.attempts[0].steps) |st| {
+        if (st.op == .read) {
+            try std.testing.expectEqual(@as(usize, 0), st.op.read.cuts.len);
+            try std.testing.expect(st.op.read.best_first == null);
+            try std.testing.expect(st.op.read.filter == null);
+        }
+    }
+
+    // 2. --input-format csv with delimiter, --csv-no-header, and --csv-null on a .txt file.
+    const txt_path = try std.fs.path.join(a, &.{ dir_path, "rows.txt" });
+    defer a.free(txt_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows.txt", .data = "1|NA\n2|\"NA\"\nNA|ok\n" });
+    const csv_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{txt_path});
+    defer a.free(csv_sql);
+    const out_path = try std.fs.path.join(a, &.{ dir_path, "out.csv" });
+    defer a.free(out_path);
+    var csv_transport: spine.Transport = .{
+        .gpa = a,
+        .io = io,
+        .env = .empty,
+        .input_format = .csv,
+        .csv = .{ .delimiter = '|', .header = false, .nulls = &.{"NA"} },
+    };
+    defer csv_transport.deinit();
+    try run(a, io, .{
+        .sql = csv_sql,
+        .output = out_path,
+        .format = .csv,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &csv_transport, &diag);
+    const out_bytes = try tmp.dir.readFileAlloc(io, "out.csv", a, .limited(1 << 20));
+    defer a.free(out_bytes);
+    try std.testing.expectEqualStrings("column0,column1\n1,\n2,NA\n,ok\n", out_bytes);
 }

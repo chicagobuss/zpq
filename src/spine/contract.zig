@@ -377,7 +377,7 @@ pub const Text = []const u8;
 pub fn textBefore(_: void, a: Text, b: Text) bool {
     return std.mem.lessThan(u8, a, b);
 }
-pub const Plain = union(enum) {
+pub const Plain = union(Lane) {
     boolean: []const bool,
     int: []const i64,
     wide: []const i128,

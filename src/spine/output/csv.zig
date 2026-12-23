@@ -3,10 +3,11 @@
 //! Writes a header row followed by one CSV record per kept row directly to an `std.Io.Writer`
 //! (or stdout via `Stdout`). NULL is an empty field, an empty string is `""`, non-finite doubles
 //! print unquoted (`NaN`, `Infinity`, `-Infinity`), and invalid UTF-8 fails with `InvalidUtf8`
-//! naming the column on `diag`. Zero imports from `src/engine/`.
+//! naming the column on `diag`.
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const cells = @import("cells.zig");
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -58,7 +59,7 @@ pub const Sink = struct {
             for (self.schema, tile.columns, 0..) |field, col, ci| {
                 if (ci > 0) try w.writeByte(',');
                 if (!C.isSet(col.valid, r)) continue; // NULL is an empty field
-                writeCell(w, col, r) catch |err| {
+                cells.write(Style, w, field.meaning, col, r) catch |err| {
                     if (err == error.InvalidUtf8) Diag.setColumn(self.diag, field.name);
                     return err;
                 };
@@ -90,26 +91,12 @@ pub const Stdout = struct {
     }
 };
 
-fn writeCell(w: *std.Io.Writer, col: C.Column, row: usize) !void {
-    switch (col.data) {
-        .boolean => |s| try w.writeAll(if (s[row]) "true" else "false"),
-        .int => |s| try w.print("{d}", .{s[row]}),
-        .double => |s| try writeCsvFloat(w, s[row]),
-        .text => |s| try writeCsvText(w, s[row]),
-        .dictionary => |d| {
-            const code = d.codes[row];
-            switch (d.values) {
-                .boolean => |v| try w.writeAll(if (v[code]) "true" else "false"),
-                .int => |v| try w.print("{d}", .{v[code]}),
-                .double => |v| try writeCsvFloat(w, v[code]),
-                .text => |v| try writeCsvText(w, v[code]),
-            }
-        },
-        .omitted => return error.ColumnNotRead,
-    }
-}
+const Style = struct {
+    pub const float = writeCsvFloat;
+    pub const text = writeCsvText;
+};
 
-fn writeCsvFloat(w: *std.Io.Writer, f: f64) !void {
+fn writeCsvFloat(w: *std.Io.Writer, f: anytype) !void {
     if (std.math.isFinite(f)) {
         try w.print("{d}", .{f});
     } else if (std.math.isNan(f)) {
@@ -159,10 +146,10 @@ fn isUtf8(s: []const u8) bool {
 
 fn runCsvScenario(a: std.mem.Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "ok", .ty = .boolean, .nullable = true },
-        .{ .name = "n", .ty = .int, .nullable = true },
-        .{ .name = "x", .ty = .double, .nullable = true },
-        .{ .name = "a\"b", .ty = .text, .nullable = true },
+        .{ .name = "ok", .meaning = .boolean, .nullable = true },
+        .{ .name = "n", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "x", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "a\"b", .meaning = .text, .nullable = true },
     };
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
@@ -182,7 +169,7 @@ fn runCsvScenario(a: std.mem.Allocator) !void {
         .{ .valid = &ok_v, .data = .{ .boolean = &ok } },
         .{ .valid = &ns_v, .data = .{ .int = &ns } },
         .{ .data = .{ .double = &xs } },
-        .{ .valid = &text_v, .data = .{ .dictionary = .{ .values = .{ .text = &dict }, .codes = &codes } } },
+        .{ .valid = &text_v, .data = .{ .dictionary = .{ .values = .{ .bytes = &dict }, .codes = &codes } } },
     };
 
     s.write(s.ctx, .{ .tile = .{ .columns = &cols, .len = 4, .keep = &keep } }) catch |err|
@@ -203,14 +190,14 @@ test "csv: all types, dictionaries, NULL vs empty string, keep mask, quoting, Na
 }
 
 test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, frames and schema mismatches refused" {
-    const schema = [_]C.Field{ .{ .name = "k", .ty = .int }, .{ .name = "s", .ty = .text, .nullable = true } };
+    const schema = [_]C.Field{ .{ .name = "k", .meaning = C.Meaning.int64 }, .{ .name = "s", .meaning = .text, .nullable = true } };
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     var diag: Diag = .{};
     var out = Sink.init(&schema, &aw.writer, &diag);
     const s = out.sink();
 
-    try s.write(s.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &.{} } }, .{ .data = .{ .text = &.{} } } }, .len = 0 } });
+    try s.write(s.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &.{} } }, .{ .data = .{ .bytes = &.{} } } }, .len = 0 } });
     try s.commit(s.ctx);
     try std.testing.expectEqualStrings("k,s\n", aw.written());
 
@@ -221,7 +208,7 @@ test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, fr
     const ss = [_]C.Text{ "", "ignored" };
     const sv = [_]u64{0b01};
     try s2.write(s2.ctx, .{ .tile = .{
-        .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .valid = &sv, .data = .{ .text = &ss } } },
+        .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .valid = &sv, .data = .{ .bytes = &ss } } },
         .len = 2,
     } });
     try s2.commit(s2.ctx);
@@ -237,7 +224,7 @@ test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, fr
 
     const bad = [_]C.Text{"\xff"};
     try std.testing.expectError(error.InvalidUtf8, s2.write(s2.ctx, .{ .tile = .{
-        .columns = &.{ .{ .data = .{ .int = ks[0..1] } }, .{ .data = .{ .text = &bad } } },
+        .columns = &.{ .{ .data = .{ .int = ks[0..1] } }, .{ .data = .{ .bytes = &bad } } },
         .len = 1,
     } }));
     try std.testing.expectEqualStrings("s", diag.column.get());

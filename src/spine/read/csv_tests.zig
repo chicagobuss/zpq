@@ -33,3 +33,24 @@ test "spine read: CSV projection through the driver contract" {
     try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.bytes[0]);
     try t.expect(try r.nextTile(0, .{}) == null);
 }
+
+test "spine read: CSV custom delimiter, no header, and null tokens" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields: C.Schema = &.{ .{ .name = "col0", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "col1", .meaning = .text, .nullable = true } };
+    const batches = try csv.Batch.splitWith(a, "1|NA\n2|\"NA\"\nNA|ok\n", fields, .{
+        .dialect = .{ .delimiter = '|' },
+        .header = false,
+        .nulls = &.{"NA"},
+    });
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(0), .of(1) } };
+    const tile = (try batches[0].offer(a, plan, 0, &.{})).tile;
+    try t.expectEqual(3, tile.len);
+    try t.expectEqual(@as(u64, 0b011), tile.columns[0].valid[0]);
+    try t.expectEqual(@as(u64, 0b110), tile.columns[1].valid[0]);
+    try t.expectEqual(@as(i64, 1), tile.columns[0].data.int[0]);
+    try t.expectEqual(@as(i64, 2), tile.columns[0].data.int[1]);
+    try t.expectEqualStrings("NA", tile.columns[1].data.bytes[1]);
+    try t.expectEqualStrings("ok", tile.columns[1].data.bytes[2]);
+}

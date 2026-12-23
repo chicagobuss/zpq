@@ -1,0 +1,49 @@
+//! What a value looks like as text, by what it means. JSON and CSV differ only in how they write floats and texts:
+//! a `Style` has `float(w, value)`, for f32 and f64, and `text(w, bytes)`.
+const std = @import("std");
+const c = @import("../contract.zig");
+const json_string = @import("../../engine/json_string.zig");
+
+/// The value in `row`, which must not be NULL.
+pub fn write(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, column: c.Column, row: usize) !void {
+    switch (column.data) {
+        .dictionary => |d| try one(Style, w, meaning, d.values, d.codes[row]),
+        .omitted => return error.ColumnNotRead,
+        inline else => |values, lane| try one(Style, w, meaning, @unionInit(c.Plain, @tagName(lane), values), row),
+    }
+}
+
+fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Plain, i: usize) !void {
+    if (values != meaning.lane()) return error.SchemaMismatch;
+    switch (meaning) {
+        .boolean, .null_only => try w.writeAll(if (values.boolean[i]) "true" else "false"),
+        .int => switch (values) {
+            inline .int, .wide => |list| try w.print("{d}", .{list[i]}),
+            else => unreachable,
+        },
+        .decimal => |d| switch (values) {
+            inline .int, .wide => |list| try json_string.writeDecimal(w, list[i], d.scale),
+            else => unreachable,
+        },
+        // 0.1 as a FLOAT is "0.1", though the DOUBLE it is kept as has more digits.
+        .float => |width| if (width == .f64)
+            try Style.float(w, values.double[i])
+        else
+            try Style.float(w, @as(f32, @floatCast(values.double[i]))),
+        .text => try Style.text(w, values.bytes[i]),
+        // The reader offers no column of these yet.
+        .date, .time, .timestamp, .int96, .binary, .uuid, .interval => return error.UnsupportedColumn,
+    }
+}
+
+pub const Json = struct {
+    pub fn float(w: *std.Io.Writer, value: anytype) !void {
+        try json_string.writeJsonFloat(w, value);
+    }
+
+    pub fn text(w: *std.Io.Writer, value: c.Text) !void {
+        try w.writeByte('"');
+        try json_string.writeJsonText(w, value);
+        try w.writeByte('"');
+    }
+};

@@ -3,11 +3,21 @@
 //! read later must come from the same versions.
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
+const csv_scan = @import("../../core/csv/scan.zig");
+
+pub const InputFormat = enum { auto, parquet, csv };
+
+/// Resolved CSV dialect and header settings carried from `describe` to `local.open`.
+pub const CsvConfig = struct {
+    dialect: csv_scan.Dialect = .{},
+    header: bool = true,
+    nulls: []const []const u8 = &.{},
+};
 
 /// One per path, in order.
 pub const Snapshot = struct { files: []const File };
-/// `meta` is null for CSV, which has no footer.
-pub const File = struct { meta: ?*const schema.FileMetaData = null, len: usize };
+/// `meta` is null for CSV, which has no footer. `csv` is non-null for CSV files.
+pub const File = struct { meta: ?*const schema.FileMetaData = null, csv: ?CsvConfig = null, len: usize };
 
 /// What describe kept of path `i`; null for a source made in another way.
 pub fn file(src: C.Source, i: usize) ?File {

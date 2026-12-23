@@ -148,7 +148,7 @@ const Local = struct {
     }
 };
 
-pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
+pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
     const r = try lease.allocator.create(Local);
     r.* = .{
         .plan = plan,
@@ -180,12 +180,18 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
         };
         r.files = files[0 .. i + 1];
         if (expected) |v| if (!std.mem.eql(u8, v, &version(f.map.stamp))) return error.SourceChanged;
-        if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
-            f.batches = try Batch.split(a, f.map.bytes, source.schema);
+        const snap = snapshot.file(source, i);
+        const is_csv = if (snap) |s| s.csv != null else blk: {
+            const fmt = if (ctx) |p| @as(*const @import("object.zig").Transport, @ptrCast(@alignCast(p))).input_format else .auto;
+            break :blk @import("describe.zig").isCsv(path, fmt);
+        };
+        if (is_csv) {
+            const cfg: snapshot.CsvConfig = if (snap) |s| s.csv.? else .{};
+            f.batches = try Batch.splitWith(a, f.map.bytes, source.schema, cfg);
             total += f.batches.?.len;
             continue;
         }
-        f.meta = if (snapshot.file(source, i)) |kept| kept.meta.? else blk: {
+        f.meta = if (snap) |kept| kept.meta.? else blk: {
             const meta = try a.create(schema.FileMetaData);
             meta.* = try parse(a, f.map.bytes);
             break :blk meta;

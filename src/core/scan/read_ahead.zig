@@ -377,7 +377,7 @@ pub const ReadAhead = struct {
 
 /// Whether every page of the `len` bytes at file offset `off` (mapped at page-aligned `addr`) is in the page cache:
 /// `cachestat` through `fd`, else `mincore` on the mapping (no descriptor, or a kernel before 6.5).
-fn cached(fd: i32, off: usize, addr: usize, len: usize, page: usize) bool {
+pub fn cached(fd: i32, off: usize, addr: usize, len: usize, page: usize) bool {
     if (fd >= 0) {
         const linux = std.os.linux;
         const range: linux.cache_stat_range = .{ .off = off, .len = len };
@@ -389,7 +389,7 @@ fn cached(fd: i32, off: usize, addr: usize, len: usize, page: usize) bool {
 
 /// Advise the `len` bytes at file offset `off` (mapped at `addr`): `fadvise` through `fd`, else `madvise`. Advisory
 /// only: a refusal keeps the ordinary fault path.
-fn willNeed(fd: i32, off: usize, addr: usize, len: usize) void {
+pub fn willNeed(fd: i32, off: usize, addr: usize, len: usize) void {
     const linux = std.os.linux;
     if (fd >= 0 and linux.errno(linux.fadvise(fd, @intCast(off), @intCast(len), linux.POSIX_FADV.WILLNEED)) == .SUCCESS)
         return;

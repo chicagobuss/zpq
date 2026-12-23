@@ -1431,13 +1431,13 @@ fn mappedReadAhead(arena: std.mem.Allocator, args: QueryArgs, opened: OpenedInpu
     var seen: ?[2]u32 = null;
     for (opened.inputs) |in| {
         const dev = deviceOf(arena, in.name) orelse {
-            block = @min(block, default_read_ahead);
+            block = @min(block, local_fs.default_read_ahead);
             continue;
         };
         if (seen) |d| if (d[0] == dev[0] and d[1] == dev[1]) continue;
         seen = dev;
-        block = @min(block, deviceReadAhead(dev));
-        window = deviceWindow(window, deviceQueueBytes(dev), deviceReadAhead(dev));
+        block = @min(block, local_fs.deviceReadAhead(dev));
+        window = deviceWindow(window, local_fs.deviceQueueBytes(dev), local_fs.deviceReadAhead(dev));
     }
     if (window == 0) return null;
     // Residency and advice through each file's descriptor, where the mapping kept one (`scan_read_ahead.Config.fds`).
@@ -1445,10 +1445,6 @@ fn mappedReadAhead(arena: std.mem.Allocator, args: QueryArgs, opened: OpenedInpu
     for (opened.mmaps, fds) |m, *fd| fd.* = if (m) |mapped| mapped.fd orelse -1 else -1;
     return .{ .window = window, .block = block, .fds = fds };
 }
-
-/// The kernel's own read-ahead default (`VM_READAHEAD_PAGES`), for a file whose device sysfs does not describe (tmpfs,
-/// an overlay, no sysfs).
-const default_read_ahead: usize = 128 << 10;
 
 /// The block device (major, minor) holding `path`.
 fn deviceOf(arena: std.mem.Allocator, path: []const u8) ?[2]u32 {
@@ -1459,29 +1455,13 @@ fn deviceOf(arena: std.mem.Allocator, path: []const u8) ?[2]u32 {
     return .{ st.dev_major, st.dev_minor };
 }
 
-/// The read-ahead of block device `dev`, in bytes: the most one `WILLNEED` call reads.
-fn deviceReadAhead(dev: [2]u32) usize {
-    const kb = local_fs.deviceQueue(dev, "read_ahead_kb") orelse return default_read_ahead;
-    if (kb == 0) return default_read_ahead;
-    return kb << 10;
-}
-
-/// `window` within what one of a device's hardware queues holds in flight (`queue`, from `deviceQueueBytes`; null
-/// where sysfs does not say), but never below the device's own read-ahead (`read_ahead`): one fault puts that much in
-/// flight by itself, so a device whose queue holds less (a USB bridge's two requests of 1 MiB beside a 2 MiB
+/// `window` within what one of a device's hardware queues holds in flight (`queue`, from `local_fs.deviceQueueBytes`;
+/// null where sysfs does not say), but never below the device's own read-ahead (`read_ahead`): one fault puts that much
+/// in flight by itself, so a device whose queue holds less (a USB bridge's two requests of 1 MiB beside a 2 MiB
 /// read-ahead) still advises one read-ahead's worth instead of nothing.
 pub fn deviceWindow(window: u64, queue: ?u64, read_ahead: u64) u64 {
     const q = queue orelse return window;
     return @min(window, @max(q, read_ahead));
-}
-
-/// What one hardware queue of block device `dev` holds in flight, in bytes: its requests (`nr_requests`) at their
-/// largest (`max_sectors_kb`). Null where sysfs does not say.
-fn deviceQueueBytes(dev: [2]u32) ?u64 {
-    const requests = local_fs.deviceQueue(dev, "nr_requests") orelse return null;
-    const kb = local_fs.deviceQueue(dev, "max_sectors_kb") orelse return null;
-    if (requests == 0 or kb == 0) return null;
-    return std.math.mul(u64, requests, kb << 10) catch null;
 }
 
 /// The one choice every local read makes, scan or write: plan the reads (`metas` must be given when

@@ -352,6 +352,26 @@ pub fn deviceQueue(dev: [2]u32, name: []const u8) ?usize {
     return null;
 }
 
+/// The kernel's own read-ahead default (`VM_READAHEAD_PAGES`), for a file whose device sysfs does not describe (tmpfs,
+/// an overlay, no sysfs).
+pub const default_read_ahead: usize = 128 << 10;
+
+/// The read-ahead of block device `dev`, in bytes: the most one `WILLNEED` call reads.
+pub fn deviceReadAhead(dev: [2]u32) usize {
+    const kb = deviceQueue(dev, "read_ahead_kb") orelse return default_read_ahead;
+    if (kb == 0) return default_read_ahead;
+    return kb << 10;
+}
+
+/// What one hardware queue of block device `dev` holds in flight, in bytes: its requests (`nr_requests`) at their
+/// largest (`max_sectors_kb`). Null where sysfs does not say.
+pub fn deviceQueueBytes(dev: [2]u32) ?u64 {
+    const requests = deviceQueue(dev, "nr_requests") orelse return null;
+    const kb = deviceQueue(dev, "max_sectors_kb") orelse return null;
+    if (requests == 0 or kb == 0) return null;
+    return std.math.mul(u64, requests, kb << 10) catch null;
+}
+
 test "device sync falls back when Darwin full sync is unsupported for data or directories" {
     const Fake = struct {
         var failure: posix.E = .INVAL;

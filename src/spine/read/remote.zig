@@ -9,7 +9,7 @@
 //!
 //!     waiting ──admit──> coming ──arrive──> here ──lend──> lent
 //!        ^                  │                │ ^             │
-//!        │                  │                │ └──takeBack───┘   a strip with rows left
+//!        │                  │                │ └──takeBack───┘   rows are left
 //!        └──────────────── drop ─────────────┴───────────────┴─> gone
 //!
 //! `admit` pays for its bytes out of the window and `drop` returns them. A dropped piece is `gone`, or `waiting` if it
@@ -26,6 +26,7 @@ const best = @import("best.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
 const Strip = @import("strip.zig").Strip;
+const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
 const schema = @import("../../core/schema.zig");
 const Arena = std.heap.ArenaAllocator;
@@ -54,6 +55,7 @@ const Piece = struct {
 const Request = struct { piece: *Piece, from: usize, len: usize };
 const Worker = struct {
     scratch: Scratch,
+    tiles: tiles.Tiles,
     /// The piece it is in, the row its next tile begins with, and the rows in the tile it has.
     n: ?usize = null,
     from: usize = 0,
@@ -61,6 +63,11 @@ const Worker = struct {
     lent: bool = false,
     /// See `C.Reader.need`.
     need: usize = 0,
+
+    fn release(w: *Worker) void {
+        w.scratch.release();
+        w.tiles.release();
+    }
 };
 const Remote = struct {
     arena: Arena,
@@ -101,7 +108,10 @@ const Remote = struct {
             a.free(p.bytes);
             if (p.strip) |s| s.deinit();
         }
-        for (r.workers) |*w| w.scratch.deinit();
+        for (r.workers) |*w| {
+            w.scratch.deinit();
+            w.tiles.deinit();
+        }
         r.arena.deinit();
         a.destroy(r);
     }
@@ -126,7 +136,10 @@ const Remote = struct {
     fn goOnAlone(r: *Remote) void {
         r.mode = .alone;
         // From here on nothing is kept that isn't in use.
-        for (r.workers) |*w| w.scratch.most = 0;
+        for (r.workers) |*w| {
+            w.scratch.most = 0;
+            w.tiles.group.most = 0;
+        }
         for (r.pieces) |*p| if (p.state == .failed and p.err.? == error.OutOfMemory) r.drop(p, .waiting);
     }
     fn running(r: *const Remote) bool {
@@ -176,7 +189,7 @@ const Remote = struct {
     }
     /// Copying a row group whole decodes nothing.
     fn decoded(r: *const Remote, g: RowGroup) usize {
-        return if (r.plan.mode == .raw) 0 else g.decoded(r.plan);
+        return if (r.plan.mode == .raw) 0 else g.held(r.plan, tiles.grid);
     }
     /// For a strip and its decoded values.
     fn room(r: *const Remote) usize {
@@ -226,16 +239,21 @@ const Remote = struct {
         if (then == .gone) p.state = .gone;
         if (then == .waiting) r.front = @min(r.front, p - r.pieces.ptr);
     }
-    /// The worker is through with its tile. A strip that has rows left stays.
+    /// The worker is through with its tile. A piece that has rows left stays.
     fn takeBack(r: *Remote, w: *Worker) void {
         if (!w.lent) return;
         w.lent = false;
         w.from += w.len;
         const p = &r.pieces[w.n.?];
         r.giveBack(p);
-        if (p.strip != null and w.from < p.group.segment.rows) p.state = .here else r.drop(p, .gone);
+        if (w.from < p.group.segment.rows) p.state = .here else r.leave(w, p);
     }
 
+    /// The worker wants no more of a piece.
+    fn leave(r: *Remote, w: *Worker, p: *Piece) void {
+        w.tiles.close();
+        r.drop(p, .gone);
+    }
     fn giveBack(r: *Remote, p: *Piece) void {
         r.tiles -= p.tile;
         p.tile = 0;
@@ -306,7 +324,7 @@ const Remote = struct {
         r.tiles += tile;
         p.state = .lent;
         r.lock.unlock(io);
-        const offer = decode(p, w.scratch.allocator(), r.plan, w.from, r.cuts);
+        const offer = decode(p, w, r.plan, r.cuts);
         r.lock.lockUncancelable(io);
         if (offer) |o| {
             w.lent = true;
@@ -316,7 +334,7 @@ const Remote = struct {
             r.giveBack(p);
             p.state = .here; // nothing was handed out, so it can be decoded again
             if (err != error.OutOfMemory or r.mode != .alone) return err;
-            w.scratch.release();
+            w.release();
             if (r.dropOthers(p)) return null;
             if (p.strip) |s| {
                 if (s.shrink(w.from)) return null;
@@ -347,15 +365,16 @@ const Remote = struct {
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
         if (r.mode == .paused) {
-            w.scratch.release();
+            w.release();
             r.takeBack(w);
             w.n = null;
             return true;
         }
         if (w.lent) return error.UnreleasedTile;
         w.n = null;
+        w.tiles.close();
         if (n >= r.pieces.len or r.mode == .closed) {
-            w.scratch.release();
+            w.release();
             return false;
         }
         if (row > r.pieces[n].group.segment.rows) return error.BadCursor;
@@ -378,9 +397,7 @@ const Remote = struct {
         const p = &r.pieces[n];
         r.takeBack(w);
         if (!fb.stop) w.need = 0;
-        if (fb.stop or w.from == p.group.segment.rows) {
-            r.drop(p, .gone);
-        }
+        if (fb.stop or w.from == p.group.segment.rows) r.leave(w, p);
         while (r.running()) switch (p.state) {
             .gone, .leaving => break,
             .here => if (try r.lend(w, p)) |offer| return offer,
@@ -440,15 +457,10 @@ const Remote = struct {
     };
 };
 
-fn decode(p: *Piece, a: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
-    if (p.strip) |s| return s.offer(a, plan, from, cuts);
-    const parts = try a.alloc([]const u8, p.group.spans.len);
-    var at: usize = 0;
-    for (parts, p.group.spans) |*part, span| {
-        part.* = p.bytes[at..][0..span.len];
-        at += span.len;
-    }
-    return p.group.offer(a, plan, parts, from, cuts);
+fn decode(p: *Piece, w: *Worker, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
+    if (p.strip) |s| return s.offer(w.scratch.allocator(), plan, w.from, cuts);
+    if (plan.mode == .raw) if (try p.group.whole(w.scratch.allocator(), p.bytes, w.from, cuts)) |frame| return frame;
+    return w.tiles.offer(&w.scratch, p.group, .{ .spans = p.group.spans, .bytes = p.bytes }, plan, w.from, cuts);
 }
 
 /// Where in the file byte `at` of a piece comes from, and how much follows it there.
@@ -550,7 +562,10 @@ pub fn open(
     }
     try join(r);
     r.workers = try a.alloc(Worker, workers);
-    for (r.workers) |*w| w.* = .{ .scratch = .of(lease.allocator, lease.bytes, workers) };
+    for (r.workers) |*w| w.* = .{
+        .scratch = .of(lease.allocator, lease.bytes, workers),
+        .tiles = .init(lease, tiles.grid, workers),
+    };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;
     return .{ .ctx = r, .vtable = &Remote.best_first, .promising = visits.promising };

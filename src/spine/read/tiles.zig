@@ -10,6 +10,7 @@ const parquet = @import("parquet.zig");
 const lanesKept = @import("cuts.zig").lanesKept;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
+const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const SliceScratch = @import("../../core/parquet/page.zig").SliceScratch;
 const A = std.mem.Allocator;
 
@@ -18,6 +19,23 @@ pub const grid = 16 << 10;
 /// A page of plain texts ends one too, if that has at least so many rows. The texts are then lent from the page, where
 /// a tile that goes on into the next page has to copy them.
 const least = 4 << 10;
+
+/// The parts of a file that have the wanted columns, one after another in `bytes`. A mapped file is one part.
+pub const Parts = struct {
+    spans: []const parquet.Span,
+    bytes: []const u8,
+
+    /// The bytes of the part that has `want`, and where in the file they begin.
+    fn with(p: Parts, want: parquet.Span) !RGSrc {
+        var at: usize = 0;
+        for (p.spans) |span| {
+            if (span.start <= want.start and want.start - span.start + want.len <= span.len)
+                return .{ .bytes = p.bytes[at..][0..span.len], .byte_origin = span.start };
+            at += span.len;
+        }
+        return error.BadRange;
+    }
+};
 
 pub const Tiles = struct {
     a: A,
@@ -78,14 +96,14 @@ pub const Tiles = struct {
         t: *Tiles,
         scratch: *Scratch,
         g: parquet.RowGroup,
-        file: []const u8,
+        parts: Parts,
         plan: C.ReadPlan,
         from: usize,
         cuts: []const C.Cut,
     ) !C.Offer {
         if (from >= g.segment.rows) return error.BadCursor;
         while (true) {
-            if (t.at != from) t.open(g, file, plan, from) catch |err| {
+            if (t.at != from) t.open(g, parts, plan, from) catch |err| {
                 t.drop();
                 return err;
             };
@@ -138,7 +156,7 @@ pub const Tiles = struct {
         } };
     }
 
-    fn open(t: *Tiles, g: parquet.RowGroup, file: []const u8, plan: C.ReadPlan, from: usize) !void {
+    fn open(t: *Tiles, g: parquet.RowGroup, parts: Parts, plan: C.ReadPlan, from: usize) !void {
         t.drop();
         const a = t.group.allocator();
         t.pages.rewind();
@@ -148,14 +166,17 @@ pub const Tiles = struct {
         t.columns = columns;
         const codes = plan.mode == .codes;
         for (columns, plan.columns) |*col, id| {
-            const span = try g.chunk(plan, id, file.len) orelse continue; // nobody will look at it
+            const span = try g.chunk(plan, id, std.math.maxInt(usize)) orelse continue; // nobody will look at it
+            const src = try parts.with(span);
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
             const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
             const own = g.meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
             col.cast = try .init(&own.element, &settled);
-            if (col.cast.lane == .bytes and !col.cast.null_type) col.text = .{ .rest = file[span.start..][0..span.len] };
-            col.reader = try SliceReader.initPooled(a, t.a, g.rg, g.meta, .{ .bytes = file, .byte_origin = 0 }, id.index(), .{
+            if (col.cast.lane == .bytes and !col.cast.null_type) {
+                col.text = .{ .rest = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len] };
+            }
+            col.reader = try SliceReader.initPooled(a, t.a, g.rg, g.meta, src, id.index(), .{
                 .encoded = codes,
                 .any_dictionary = codes,
                 .fast_levels = true,

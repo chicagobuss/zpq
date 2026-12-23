@@ -17,6 +17,7 @@ const File = struct {
     bytes: []u8,
     meta: *const schema.FileMetaData,
     columns: []const C.ColumnId,
+    all: [1]parquet.Span,
 
     fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
@@ -27,12 +28,17 @@ const File = struct {
                 if (u.column.index() == id) break;
             } else try columns.append(a, .of(id));
         }
+        const bytes = try @import("../../local_fs.zig").readFile(a, path);
         return .{
             .name = name,
-            .bytes = try @import("../../local_fs.zig").readFile(a, path),
+            .bytes = bytes,
+            .all = .{.{ .start = 0, .len = bytes.len }},
             .meta = snapshot.file(src, 0).?.meta.?,
             .columns = columns.items,
         };
+    }
+    fn parts(f: *const File) @import("tiles.zig").Parts {
+        return .{ .spans = f.all[0..1], .bytes = f.bytes };
     }
     fn group(f: File, a: A, plan: C.ReadPlan, n: usize) !parquet.RowGroup {
         return .init(a, f.meta, n, &f.meta.row_groups.items[n], f.bytes.len, plan);
@@ -87,7 +93,7 @@ const Text = struct {
         defer scratch.deinit();
         while (d.starts.items.len < g.segment.rows) {
             scratch.clear();
-            const offer = x.offer(&scratch, g, f.bytes, plan, d.starts.items.len, &.{}) catch |err| {
+            const offer = x.offer(&scratch, g, f.parts(), plan, d.starts.items.len, &.{}) catch |err| {
                 d.failed = err;
                 break;
             };
@@ -240,8 +246,7 @@ test "spine read: tiles hold a column's values in the type that all files agree 
         seen.lax = other == .from_null_type;
         try seen.all(a, f);
     };
-    // The type without values gives way to any other, so a file's own is never changed to it.
-    for (converted, 0..) |n, other| try t.expect((n > 0) == (other != @backingInt(Other.null_type)));
+    for (converted) |n| try t.expect(n > 0);
     try t.expect(seen.failed > 0 and seen.failed < seen.same / 2);
 }
 
@@ -337,7 +342,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     // The first page is followed by a multiple of 16K, the second and third come too soon or not at all.
     for ([_]usize{ 8193, 16384, 20000 }) |end| {
         scratch.clear();
-        const tile = (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile;
+        const tile = (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile;
         try t.expectEqual(row, tile.first);
         row += tile.len;
         try t.expectEqual(end, row);
@@ -353,7 +358,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     budget.limit = opened + (128 << 10);
     while (row < g.segment.rows) {
         scratch.clear();
-        row += (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile.len;
+        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
         try t.expect(row % 1024 == 0 or row == 8193 or row == 20000);
         ends += @intFromBool(row == 8193);
     }
@@ -443,7 +448,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             var got: Text = .{};
             while (got.starts.items.len < g.segment.rows) {
                 scratch.clear();
-                const offer = x.offer(&scratch, g, f.bytes, plan, got.starts.items.len, &.{}) catch |err| {
+                const offer = x.offer(&scratch, g, f.parts(), plan, got.starts.items.len, &.{}) catch |err| {
                     try t.expectEqual(error.OutOfMemory, err);
                     short.left = std.math.maxInt(usize);
                     continue;
@@ -475,7 +480,7 @@ test "spine read: a worker holds a page and a tile, not the row group" {
     var most: usize = 0;
     while (row < g.segment.rows) {
         scratch.clear();
-        row += (try x.offer(&scratch, g, f.bytes, plan, row, &.{})).tile.len;
+        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
         most = @max(most, budget.used.load(.monotonic));
     }
     try t.expect(most < g.decoded(plan) / 3);

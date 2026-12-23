@@ -888,12 +888,14 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
             r.pause(true);
             r.pause(false);
             var got: Dump = .{};
+            var planned = true; // a strip has other tiles
             var row: usize = 0;
             try t.expect(try r.segment(0, 0, 0));
             const full = while (r.nextTile(0, .{})) |offer| {
                 const x = (offer orelse break true).tile;
                 try got.add(a, x, row);
                 row += x.len;
+                planned = planned and (row % (16 << 10) == 0 or row == 100_000);
                 if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
             } else |err| blk: {
                 try t.expectEqual(error.OutOfMemory, err);
@@ -904,7 +906,7 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
             };
             try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
             try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-            if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
+            if (!full) refused += 1 else if (planned) whole += 1 else strips += 1;
             if (full) try t.expectEqual(@as(usize, 100_000), row);
             if (full) enough = limit;
         }

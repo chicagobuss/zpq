@@ -105,7 +105,8 @@ const Local = struct {
             const part = bytes[span.start..][0..span.len];
             if (try p.group.whole(w.scratch.allocator(), part, w.from, r.cuts)) |frame| return frame;
         }
-        return w.tiles.offer(&w.scratch, p.group, bytes, r.plan, w.from, r.cuts);
+        const all: P.Span = .{ .start = 0, .len = bytes.len };
+        return w.tiles.offer(&w.scratch, p.group, .{ .spans = &.{all}, .bytes = bytes }, r.plan, w.from, r.cuts);
     }
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);

@@ -114,6 +114,19 @@ pub const RowGroup = struct {
         return n;
     }
 
+    /// About how much a worker holds of it at a time: a tile of at most `rows` rows, and a page of each column.
+    pub fn held(g: RowGroup, plan: C.ReadPlan, rows: usize) usize {
+        const all = g.decoded(plan);
+        if (g.segment.rows <= rows) return all;
+        var pages: usize = 0;
+        for (plan.columns) |id| {
+            if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
+            const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
+            pages +|= @min(1 << 20, std.math.lossyCast(usize, cm.total_uncompressed_size));
+        }
+        return @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
+    }
+
     /// For a raw copy: the row group as it is in the file, if every row of it is wanted. `bytes` are those of its span.
     pub fn whole(g: RowGroup, a: A, bytes: []const u8, from: usize, cuts: []const C.Cut) !?C.Offer {
         if (from != 0 or g.segment.judge(cuts) != .every or column_types.converted(g.meta, null)) return null;

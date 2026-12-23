@@ -11,6 +11,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const R = @import("rows.zig");
+const HeldRows = @import("join_rows.zig").Rows;
 const JoinIndex = @import("join_table.zig").JoinIndex;
 const KeyIndex = @import("key_index.zig").KeyIndex;
 const Finder = @import("join_find.zig").Finder;
@@ -178,207 +179,6 @@ fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
 // Build step
 // ---------------------------------------------------------------------------
 
-const Run = struct {
-    worker: usize,
-    start: usize,
-    len: usize,
-    first: C.Position,
-};
-
-const ConcatFrom = enum { payload, keys };
-
-/// Output buffers for one concatenated tile. Filled on worker 0, then copied
-/// by every drain worker over disjoint 64-row ranges.
-const ConcatHold = struct {
-    bools: [][]bool = &.{},
-    ints: [][]i64 = &.{},
-    wides: [][]i128 = &.{},
-    doubles: [][]f64 = &.{},
-    texts: [][]C.Text = &.{},
-    valid_mut: [][]u64 = &.{},
-    text_blobs: [][]u8 = &.{},
-    any_null: []bool = &.{},
-    run_out: []usize = &.{},
-    run_text: []usize = &.{},
-    ncols: usize = 0,
-};
-
-/// Column store for collected join rows. Plain tiles are copied a column at a
-/// time; kept, dictionary, and text tiles still decode row by row.
-const HeldCols = struct {
-    allocator: Allocator,
-    cols: []HeldCol,
-    text_bytes: std.ArrayList(u8) = .empty,
-    len: usize = 0,
-
-    const HeldCol = struct {
-        ty: C.Lane,
-        nulls: R.NullBits = .{},
-        boolean: std.ArrayList(bool) = .empty,
-        int: std.ArrayList(i64) = .empty,
-        wide: std.ArrayList(i128) = .empty,
-        double: std.ArrayList(f64) = .empty,
-        bytes: std.ArrayList(Span) = .empty,
-
-        const Span = struct { start: usize, len: usize };
-    };
-
-    fn initSlots(alloc: Allocator, schema: C.Schema, slots: []const usize) !HeldCols {
-        const cols = try alloc.alloc(HeldCol, slots.len);
-        for (slots, cols) |slot, *c| c.* = .{ .ty = schema[slot].lane() };
-        return .{ .allocator = alloc, .cols = cols };
-    }
-
-    fn initColumns(alloc: Allocator, columns: []const C.Column) !HeldCols {
-        const cols = try alloc.alloc(HeldCol, columns.len);
-        for (columns, cols) |src, *c| c.* = .{ .ty = R.columnType(src) };
-        return .{ .allocator = alloc, .cols = cols };
-    }
-
-    fn deinit(self: *HeldCols) void {
-        self.release();
-        if (self.cols.len > 0) self.allocator.free(self.cols);
-        self.* = undefined;
-    }
-
-    /// Give back all rows.
-    fn release(self: *HeldCols) void {
-        for (self.cols) |*c| {
-            c.nulls.deinit(self.allocator);
-            c.boolean.clearAndFree(self.allocator);
-            c.int.clearAndFree(self.allocator);
-            c.wide.clearAndFree(self.allocator);
-            c.double.clearAndFree(self.allocator);
-            c.bytes.clearAndFree(self.allocator);
-        }
-        self.text_bytes.clearAndFree(self.allocator);
-        self.len = 0;
-    }
-
-    fn value(self: *const HeldCols, col_idx: usize, row: usize) ?R.Value {
-        const col = &self.cols[col_idx];
-        if (!col.nulls.isValidAt(row)) return null;
-        return switch (col.ty) {
-            .boolean => .{ .boolean = col.boolean.items[row] },
-            .int => .{ .int = col.int.items[row] },
-            .wide => .{ .wide = col.wide.items[row] },
-            .double => .{ .double = col.double.items[row] },
-            .bytes => blk: {
-                const sp = col.bytes.items[row];
-                break :blk .{ .bytes = self.text_bytes.items[sp.start .. sp.start + sp.len] };
-            },
-        };
-    }
-
-    fn appendTile(self: *HeldCols, columns: []const C.Column, tile: C.Tile) !usize {
-        if (columns.len != self.cols.len) return error.SchemaMismatch;
-        for (self.cols, columns) |dst, src| {
-            if (dst.ty != R.columnType(src)) return error.SchemaMismatch;
-        }
-        var kept: usize = 0;
-        if (tile.keep.len == 0) {
-            kept = tile.len;
-        } else {
-            for (0..tile.len) |r| if (R.valid(tile.keep, r)) {
-                kept += 1;
-            };
-        }
-        if (kept == 0) return 0;
-
-        const start = self.len;
-        errdefer self.shrink(start);
-
-        const plain = tile.keep.len == 0 and allPlain(columns);
-        if (plain) {
-            try self.appendPlain(columns, kept);
-        } else {
-            try self.appendDecoded(columns, tile);
-        }
-        self.len += kept;
-        return kept;
-    }
-
-    fn allPlain(columns: []const C.Column) bool {
-        for (columns) |col| switch (col.data) {
-            .boolean, .int, .wide, .double => {},
-            else => return false,
-        };
-        return true;
-    }
-
-    fn appendPlain(self: *HeldCols, columns: []const C.Column, kept: usize) !void {
-        const alloc = self.allocator;
-        for (self.cols, columns) |*dst, src| {
-            switch (dst.ty) {
-                .bytes => unreachable,
-                inline else => |lane| {
-                    const list = &@field(dst, @tagName(lane));
-                    try R.reserve(list, alloc, kept);
-                    list.appendSliceAssumeCapacity(@field(src.data, @tagName(lane))[0..kept]);
-                },
-            }
-            try dst.nulls.appendValid(alloc, self.len, src.valid, kept);
-        }
-    }
-
-    fn appendDecoded(self: *HeldCols, columns: []const C.Column, tile: C.Tile) !void {
-        const alloc = self.allocator;
-        for (0..tile.len) |r| {
-            if (!R.valid(tile.keep, r)) continue;
-            const dst_row = self.len;
-            for (self.cols, columns) |*dst, src| {
-                if (R.value(src, r)) |v| {
-                    try dst.nulls.markPresent(alloc, dst_row);
-                    switch (v) {
-                        .boolean => |b| try dst.boolean.append(alloc, b),
-                        .int => |x| try dst.int.append(alloc, x),
-                        .wide => |x| try dst.wide.append(alloc, x),
-                        .double => |x| try dst.double.append(alloc, x),
-                        .bytes => |s| {
-                            const off = self.text_bytes.items.len;
-                            try self.text_bytes.appendSlice(alloc, s);
-                            try dst.bytes.append(alloc, .{ .start = off, .len = s.len });
-                        },
-                    }
-                } else {
-                    try dst.nulls.markNull(alloc, dst_row);
-                    switch (dst.ty) {
-                        .boolean => try dst.boolean.append(alloc, false),
-                        .int => try dst.int.append(alloc, 0),
-                        .wide => try dst.wide.append(alloc, 0),
-                        .double => try dst.double.append(alloc, 0),
-                        .bytes => try dst.bytes.append(alloc, .{ .start = 0, .len = 0 }),
-                    }
-                }
-            }
-            self.len += 1;
-        }
-        // appendDecoded updates len per row; caller also adds kept. Undo that.
-        self.len -= keptCount(tile);
-    }
-
-    fn keptCount(tile: C.Tile) usize {
-        if (tile.keep.len == 0) return tile.len;
-        var n: usize = 0;
-        for (0..tile.len) |r| if (R.valid(tile.keep, r)) {
-            n += 1;
-        };
-        return n;
-    }
-
-    fn shrink(self: *HeldCols, n: usize) void {
-        self.len = n;
-        for (self.cols) |*c| {
-            c.boolean.items.len = @min(c.boolean.items.len, n);
-            c.int.items.len = @min(c.int.items.len, n);
-            c.wide.items.len = @min(c.wide.items.len, n);
-            c.double.items.len = @min(c.double.items.len, n);
-            c.bytes.items.len = @min(c.bytes.items.len, n);
-            c.nulls.shrink(n);
-        }
-    }
-};
-
 const BuildStore = struct {
     const Reply = stage.Reply(@This());
     alloc: Allocator,
@@ -399,40 +199,18 @@ const BuildStore = struct {
     filled: bool = false,
     finished: bool = false,
     tile_arena: std.heap.ArenaAllocator,
+    /// The columns of `holds`, and after them the keys of `computed`.
+    held: HeldRows,
     payload_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
-    key_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
-    runs: []Run = &.{},
-    nrows: usize = 0,
-    payload_hold: ConcatHold = .{},
-    keys_hold: ConcatHold = .{},
+    key_columns: []const C.Column = &.{},
 
     pub const Worker = struct {
         store: *BuildStore,
         n: usize,
-        payload: HeldCols,
-        /// By `computed`.
-        keys: ?HeldCols = null,
-        runs: std.ArrayList(Run) = .empty,
         drains: usize = 0,
         /// Of the rows it brought into one tile, if their only key is a whole number.
         bounds: K.Bounds = .{},
         eval_memory: Scratch,
-
-        fn init(store: *BuildStore, n: usize, workers: usize) !Worker {
-            return .{
-                .store = store,
-                .n = n,
-                .payload = try HeldCols.initSlots(store.alloc, store.schema, store.holds),
-                .eval_memory = .of(store.alloc, store.lease_bytes, workers),
-            };
-        }
-
-        fn deinit(w: *Worker) void {
-            w.payload.deinit();
-            if (w.keys) |*k| k.deinit();
-            w.runs.deinit(w.store.alloc);
-            w.eval_memory.deinit();
-        }
 
         pub fn tile(w: *Worker, t: C.Tile) !Reply {
             const store = w.store;
@@ -447,46 +225,11 @@ const BuildStore = struct {
                 .allocator = w.eval_memory.allocator(),
                 .bytes = store.lease_bytes,
             };
-            const key_cols = try scratch.allocator.alloc(C.Column, store.computed.len);
-            for (store.computed, key_cols) |kid, *dst| {
-                dst.* = try store.evaluator.eval(kid, t, scratch);
-            }
-            if (w.keys == null and key_cols.len > 0) w.keys = try HeldCols.initColumns(store.alloc, key_cols);
-
-            const prev_len = w.payload.len;
-            const held = try scratch.allocator.alloc(C.Column, store.holds.len);
-            for (store.holds, held) |slot, *column| column.* = t.columns[slot];
-            const added = try w.payload.appendTile(held, t);
-            if (w.keys) |*ks| {
-                _ = ks.appendTile(key_cols, t) catch |err| {
-                    return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
-                };
-            }
-            if (added == 0) return .{};
-            // A worker reads a segment alone, so what it keeps of one is a single run, however long the tiles are.
-            const runs = w.runs.items;
-            if (runs.len > 0 and runs[runs.len - 1].first.segment == t.segment) {
-                runs[runs.len - 1].len += added;
-                return .{};
-            }
-            var first_lane: usize = 0;
-            if (t.keep.len > 0) {
-                while (first_lane < t.len and !R.valid(t.keep, first_lane)) first_lane += 1;
-            }
-            try w.runs.append(store.alloc, .{
-                .worker = w.n,
-                .start = prev_len,
-                .len = added,
-                .first = try t.position(first_lane),
-            });
+            const columns = try scratch.allocator.alloc(C.Column, store.holds.len + store.computed.len);
+            for (store.holds, columns[0..store.holds.len]) |slot, *column| column.* = t.columns[slot];
+            for (store.computed, columns[store.holds.len..]) |key, *column| column.* = try store.evaluator.eval(key, t, scratch);
+            try store.held.parts[w.n].append(t, columns);
             return .{};
-        }
-
-        /// All workers' rows are in one tile by now. Keeping them here too would take the same memory again for as long
-        /// as the other side is read.
-        fn release(w: *Worker) void {
-            w.payload.release();
-            if (w.keys) |*keys| keys.release();
         }
 
         /// Each worker counts its own rounds. A shared count could move on while others are still in the round before.
@@ -497,7 +240,7 @@ const BuildStore = struct {
             if (round > 0 and s.filled) return .done;
             const again = try s.oneRound(round, .{ .n = w.n, .of = s.workers.len });
             // How many rows there are only the first worker knows yet.
-            if (round == 0 and w.n == 0 and s.workers.len > 1 and (!K.whole_words or s.nrows <= few_rows)) try s.fillAlone(1);
+            if (round == 0 and w.n == 0 and s.workers.len > 1 and (!K.whole_words or s.held.len <= few_rows)) try s.fillAlone(1);
             return if (again) .again else .done;
         }
     };
@@ -508,11 +251,11 @@ const BuildStore = struct {
     /// All rows go into one tile, in the order of the input, and then into the index. True if there is another round.
     fn oneRound(s: *BuildStore, round: usize, share: K.Share) !bool {
         switch (round) {
-            0 => if (share.n == 0) try s.allocBuild(),
-            1 => s.copyBuild(share),
+            0 => if (share.n == 0) try s.unite(),
+            1 => s.copy(share),
             2 => {
                 var n = share.n;
-                while (n < s.workers.len) : (n += share.of) s.workers[n].release();
+                while (n < s.workers.len) : (n += share.of) s.held.release(n);
                 if (share.n == 0) try s.makeIndex();
             },
             else => return switch (s.index) {
@@ -531,67 +274,38 @@ const BuildStore = struct {
         s.filled = true;
     }
 
-    fn allocBuild(s: *BuildStore) !void {
-        const alloc = s.alloc;
-        const tiles = s.tile_arena.allocator();
-
-        var nruns: usize = 0;
-        var nrows: usize = 0;
-        for (s.workers) |*w| {
-            nruns += w.runs.items.len;
-            nrows += w.payload.len;
-        }
-        const runs = try alloc.alloc(Run, nruns);
-        var ri: usize = 0;
-        for (s.workers) |*w| {
-            for (w.runs.items) |run| {
-                runs[ri] = run;
-                ri += 1;
-            }
-        }
-        std.mem.sort(Run, runs, {}, struct {
-            fn lessThan(_: void, a: Run, b: Run) bool {
-                return a.first.before(b.first);
-            }
-        }.lessThan);
-
-        s.runs = runs;
-        s.nrows = nrows;
-        if (nrows == 0) {
-            s.payload_tile = try emptyTile(tiles, s.schema);
-            s.key_tile = .{ .columns = &.{}, .len = 0 };
-        } else {
-            const held = try allocConcat(tiles, s.workers, runs, nrows, .payload, &s.payload_hold);
-            const columns = try tiles.alloc(C.Column, s.schema.len);
-            @memset(columns, .{ .data = .omitted });
-            for (s.holds, held.columns) |slot, column| columns[slot] = column;
-            s.payload_tile = .{ .columns = columns, .len = nrows };
-            const computed: []const C.Column = if (s.computed.len == 0) &.{} else //
-                (try allocConcat(tiles, s.workers, runs, nrows, .keys, &s.keys_hold)).columns;
-            const keys = try tiles.alloc(C.Column, s.keys.len);
-            var next: usize = 0;
-            for (s.key_slots, keys) |slot, *key| if (slot) |column| {
-                key.* = s.payload_tile.columns[column];
-            } else {
-                key.* = computed[next];
-                next += 1;
-            };
-            s.key_tile = .{ .columns = keys, .len = nrows };
-        }
+    fn unite(s: *BuildStore) !void {
         for (s.workers) |*w| w.eval_memory.release();
+        try s.held.unite();
+        const a = s.tile_arena.allocator();
+        if (s.held.len == 0) {
+            s.payload_tile = try emptyTile(a, s.schema);
+            return;
+        }
+        const columns = try a.alloc(C.Column, s.schema.len);
+        @memset(columns, .{ .data = .omitted });
+        for (s.holds, s.held.columns[0..s.holds.len]) |slot, column| columns[slot] = column;
+        s.payload_tile = .{ .columns = columns, .len = s.held.len };
+        const keys = try a.alloc(C.Column, s.keys.len);
+        var computed = s.held.columns[s.holds.len..];
+        for (s.key_slots, keys) |slot, *key| if (slot) |column| {
+            key.* = columns[column];
+        } else {
+            key.* = computed[0];
+            computed = computed[1..];
+        };
+        s.key_columns = keys;
     }
 
-    fn copyBuild(s: *BuildStore, share: K.Share) void {
-        const begin, const end = share.part(s.nrows);
-        if (begin == end) return;
-        copyConcatRange(s.workers, s.runs, &s.payload_hold, begin, end, .payload);
-        if (s.computed.len > 0) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
+    fn copy(s: *BuildStore, share: K.Share) void {
+        s.held.copy(share);
+        const begin, const end = share.part(s.held.len);
         if (s.wholeKeys()) |key| s.workers[share.n].bounds = .of(key.data.int, key.valid, begin, end);
     }
 
     /// The key's column, if there is only one and it is a whole number.
     fn wholeKeys(s: *const BuildStore) ?C.Column {
-        const keys = s.key_tile.columns;
+        const keys = s.key_columns;
         return if (keys.len == 1 and keys[0].data == .int) keys[0] else null;
     }
 
@@ -599,12 +313,12 @@ const BuildStore = struct {
         var all: K.Bounds = .{};
         for (s.workers) |*w| all = all.with(w.bounds);
         const bounds = if (s.wholeKeys() != null) all else null;
-        const keys = s.key_tile.columns;
+        const keys = s.key_columns;
         // Each is made before `index` says that it is there. With `try` inside of the union it would say so first, and
         // `deinit` would release what memory had run out for.
         switch (s.wants) {
             .keys => {
-                const index: KeyIndex = try .init(s.alloc, keys, s.nrows, bounds, .keys, s.workers.len);
+                const index: KeyIndex = try .init(s.alloc, keys, s.held.len, bounds, .keys, s.workers.len);
                 s.index = .{ .keys = index };
             },
             .numbers => {
@@ -636,143 +350,13 @@ const BuildStore = struct {
             .not_yet => {},
             inline .keys, .matches => |*index| index.*.deinit(),
         }
-        if (s.runs.len > 0) s.alloc.free(s.runs);
+        s.held.deinit();
         s.tile_arena.deinit();
-        for (s.workers) |*w| w.deinit();
+        for (s.workers) |*w| w.eval_memory.deinit();
         if (s.workers.len > 0) s.alloc.free(s.workers);
         s.alloc.destroy(s);
     }
 };
-
-fn heldOf(workers: []BuildStore.Worker, run: Run, from: ConcatFrom) !*const HeldCols {
-    return switch (from) {
-        .payload => &workers[run.worker].payload,
-        .keys => &workers[run.worker].keys.?,
-    };
-}
-
-fn allocConcat(alloc: Allocator, workers: []BuildStore.Worker, runs: []const Run, nrows: usize, from: ConcatFrom, hold: *ConcatHold) !C.Tile {
-    const sample = try heldOf(workers, runs[0], from);
-    const ncols = sample.cols.len;
-    const cols = try alloc.alloc(C.Column, ncols);
-    hold.ncols = ncols;
-    hold.valid_mut = try alloc.alloc([]u64, ncols);
-    hold.any_null = try alloc.alloc(bool, ncols);
-    @memset(hold.any_null, false);
-    var text_lens = try alloc.alloc(usize, ncols);
-    @memset(text_lens, 0);
-
-    hold.run_out = try alloc.alloc(usize, runs.len + 1);
-    hold.run_text = try alloc.alloc(usize, runs.len * ncols);
-    var out_row: usize = 0;
-    var text_used = try alloc.alloc(usize, ncols);
-    @memset(text_used, 0);
-    for (runs, 0..) |run, ri| {
-        hold.run_out[ri] = out_row;
-        const set = try heldOf(workers, run, from);
-        for (set.cols, 0..) |*col, ci| {
-            hold.run_text[ri * ncols + ci] = text_used[ci];
-            if (col.nulls.has_null) hold.any_null[ci] = true;
-            if (col.ty == .bytes) {
-                for (col.bytes.items[run.start..][0..run.len]) |sp| {
-                    text_lens[ci] += sp.len;
-                    text_used[ci] += sp.len;
-                }
-            }
-        }
-        out_row += run.len;
-    }
-    hold.run_out[runs.len] = out_row;
-
-    hold.bools = try alloc.alloc([]bool, ncols);
-    hold.ints = try alloc.alloc([]i64, ncols);
-    hold.wides = try alloc.alloc([]i128, ncols);
-    hold.doubles = try alloc.alloc([]f64, ncols);
-    hold.texts = try alloc.alloc([]C.Text, ncols);
-    hold.text_blobs = try alloc.alloc([]u8, ncols);
-
-    for (sample.cols, cols, 0..) |*src, *dst, ci| {
-        hold.valid_mut[ci] = if (hold.any_null[ci]) try alloc.alloc(u64, (nrows + 63) / 64) else &.{};
-        if (hold.any_null[ci]) @memset(hold.valid_mut[ci], 0);
-        hold.bools[ci] = &.{};
-        hold.ints[ci] = &.{};
-        hold.wides[ci] = &.{};
-        hold.doubles[ci] = &.{};
-        hold.texts[ci] = &.{};
-        dst.valid = hold.valid_mut[ci];
-        dst.data = switch (src.ty) {
-            .boolean => blk: {
-                hold.bools[ci] = try alloc.alloc(bool, nrows);
-                break :blk .{ .boolean = hold.bools[ci] };
-            },
-            .int => blk: {
-                hold.ints[ci] = try alloc.alloc(i64, nrows);
-                break :blk .{ .int = hold.ints[ci] };
-            },
-            .wide => blk: {
-                hold.wides[ci] = try alloc.alloc(i128, nrows);
-                break :blk .{ .wide = hold.wides[ci] };
-            },
-            .double => blk: {
-                hold.doubles[ci] = try alloc.alloc(f64, nrows);
-                break :blk .{ .double = hold.doubles[ci] };
-            },
-            .bytes => blk: {
-                hold.texts[ci] = try alloc.alloc(C.Text, nrows);
-                break :blk .{ .bytes = hold.texts[ci] };
-            },
-        };
-        hold.text_blobs[ci] = if (src.ty == .bytes and text_lens[ci] > 0) try alloc.alloc(u8, text_lens[ci]) else &.{};
-    }
-    return .{ .columns = cols, .len = nrows };
-}
-
-fn copyConcatRange(workers: []BuildStore.Worker, runs: []const Run, hold: *const ConcatHold, begin: usize, end: usize, from: ConcatFrom) void {
-    const ncols = hold.ncols;
-    for (runs, 0..) |run, ri| {
-        const run_begin = hold.run_out[ri];
-        const run_end = hold.run_out[ri + 1];
-        if (run_end <= begin) continue;
-        if (run_begin >= end) break;
-        const set = heldOf(workers, run, from) catch return;
-        const skip = if (begin > run_begin) begin - run_begin else 0;
-        const stop = if (end < run_end) end - run_begin else run.len;
-        const n = stop - skip;
-        const out_row = run_begin + skip;
-        const s0 = run.start + skip;
-        for (set.cols, 0..) |*src, ci| {
-            switch (src.ty) {
-                .boolean => @memcpy(hold.bools[ci][out_row..][0..n], src.boolean.items[s0..][0..n]),
-                .int => @memcpy(hold.ints[ci][out_row..][0..n], src.int.items[s0..][0..n]),
-                .wide => @memcpy(hold.wides[ci][out_row..][0..n], src.wide.items[s0..][0..n]),
-                .double => @memcpy(hold.doubles[ci][out_row..][0..n], src.double.items[s0..][0..n]),
-                .bytes => {
-                    var text_at = hold.run_text[ri * ncols + ci];
-                    for (src.bytes.items[run.start..][0..skip]) |sp| text_at += sp.len;
-                    for (src.bytes.items[s0..][0..n], 0..) |sp, i| {
-                        if (sp.len == 0) {
-                            hold.texts[ci][out_row + i] = "";
-                        } else {
-                            const slice = set.text_bytes.items[sp.start .. sp.start + sp.len];
-                            const dst_bytes = hold.text_blobs[ci][text_at..][0..sp.len];
-                            @memcpy(dst_bytes, slice);
-                            hold.texts[ci][out_row + i] = dst_bytes;
-                            text_at += sp.len;
-                        }
-                    }
-                },
-            }
-            if (hold.any_null[ci]) {
-                for (0..n) |i| {
-                    if (set.value(ci, s0 + i) != null) {
-                        const bit = out_row + i;
-                        hold.valid_mut[ci][bit >> 6] |= @as(u64, 1) << @truncate(bit);
-                    }
-                }
-            }
-        }
-    }
-}
 
 fn emptyTile(alloc: Allocator, schema: C.Schema) !C.Tile {
     const cols = try alloc.alloc(C.Column, schema.len);
@@ -820,7 +404,9 @@ pub fn startBuild(
         .wants = wants,
         .workers = &.{},
         .tile_arena = .init(alloc),
+        .held = try .init(alloc, workers),
     };
+    errdefer store.held.deinit();
     errdefer store.tile_arena.deinit();
     const arena = store.tile_arena.allocator();
     store.key_slots = if (wants == .numbers) step.op.build.key_slots else none: {
@@ -834,15 +420,7 @@ pub fn startBuild(
     for (keys, store.key_slots) |key, slot| if (slot == null) try computed.append(arena, key);
     store.computed = computed.items;
     store.workers = try alloc.alloc(BuildStore.Worker, workers);
-    var built: usize = 0;
-    errdefer {
-        for (store.workers[0..built]) |*w| w.deinit();
-        alloc.free(store.workers);
-    }
-    for (store.workers, 0..) |*w, n| {
-        w.* = try BuildStore.Worker.init(store, n, workers);
-        built += 1;
-    }
+    for (store.workers, 0..) |*w, n| w.* = .{ .store = store, .n = n, .eval_memory = .of(alloc, lease.bytes, workers) };
     return stage.running(BuildStore, store);
 }
 

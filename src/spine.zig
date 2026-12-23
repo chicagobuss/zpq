@@ -19,6 +19,7 @@ pub const work = struct {
     pub const key_table = @import("spine/work/key_table.zig");
     pub const key_outline = @import("spine/work/key_outline.zig");
     pub const key_index = @import("spine/work/key_index.zig");
+    pub const join_rows = @import("spine/work/join_rows.zig");
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join_find = @import("spine/work/join_find.zig");
     pub const join_keep = @import("spine/work/join_keep.zig");

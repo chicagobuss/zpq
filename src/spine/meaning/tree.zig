@@ -200,12 +200,10 @@ pub fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const [
     }
 }
 
-pub fn unquoteColumnName(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (isQuotedPath(trimmed)) {
-        return std.mem.join(arena, ".", try quotedPathSegments(arena, trimmed));
-    }
-    return unquoteIdent(trimmed);
+/// True when `name` is a quoted path with two or more segments (`"a"."b"`), not a single quoted identifier.
+pub fn isMultiSegmentQuotedPath(name: []const u8) bool {
+    const first = quotedSegmentLen(name) orelse return false;
+    return first < name.len and isQuotedPath(name);
 }
 
 pub const Walk = enum { children, skip, stop };

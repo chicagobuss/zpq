@@ -132,7 +132,7 @@ fn buildAggregate(
     const group_nodes = try arena.alloc(*Node, key_items.len);
     for (key_items, key_labels, key_sources, group_nodes) |item, *lbl, *src, *gn| {
         if (item.expr != .column and item.alias == null) return error.GroupKeyAliasRequired;
-        const source_name = if (item.expr == .column) try tree.unquoteColumnName(arena, item.expr.column) else "";
+        const source_name = if (item.expr == .column) tree.unquoteIdent(item.expr.column) else "";
         src.* = if (item.expr == .column) source_name else item.alias.?;
         lbl.* = item.alias orelse source_name;
         gn.* = try fromExpr(arena, mem, item.expr);
@@ -540,7 +540,7 @@ fn flagToken(arena: std.mem.Allocator, mem: Memory, lit: syntax.Literal) !*Node 
 }
 
 fn makeColumnRef(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {
-    const name = try tree.unquoteColumnName(arena, raw);
+    const name = tree.unquoteIdent(std.mem.trim(u8, raw, " \t\r\n"));
     const node = try allocNode(mem, lp.LP_EXPR_COLUMN_REF);
     node.u = .{ .column_ref = .{
         .schema = null,

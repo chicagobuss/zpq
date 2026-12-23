@@ -2794,3 +2794,121 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         "inner join on a = k and " ++ either ++ "\n",
     );
 }
+
+test "plan: flag quoted and dotted column names match SQL and never misread a twin column" {
+    const Query = @import("query.zig").Query;
+    const jsonl = @import("output/jsonl.zig");
+    const parquet_out = @import("output/parquet.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = t.allocator;
+
+    const Helpers = struct {
+        fn runFlags(alloc: std.mem.Allocator, fq: @import("meaning/flags.zig").FlagQuery, diag: ?*Diag) ![]u8 {
+            var q: Query = undefined;
+            try q.initSource(alloc, .{ .flags = fq }, null, .{ .workers = 1 }, null, diag);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+        fn writeFile(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, fields: c.Schema, tile: c.Tile) ![:0]u8 {
+            const ps = try parquet_out.ParquetSink.init(alloc, fields, null);
+            defer ps.deinit();
+            const s = ps.sink();
+            try s.write(s.ctx, .{ .tile = tile });
+            try s.commit(s.ctx);
+            try dir.writeFile(io_, .{ .sub_path = name, .data = ps.committed });
+            return dir.realPathFileAlloc(io_, name, alloc);
+        }
+    };
+
+    // 1. Real fixture `ci/fixtures/parquet/dotted_twin.parquet`: top-level `a.b` vs unsupported struct field `"a"."b"`.
+    {
+        const twin = "ci/fixtures/parquet/dotted_twin.parquet";
+        const ok = try Helpers.runFlags(a, .{ .inputs = &.{twin}, .columns = "a.b" }, null);
+        defer a.free(ok);
+        try t.expectEqualStrings("{\"a.b\":1}\n{\"a.b\":null}\n{\"a.b\":3}\n", ok);
+
+        const ok_sel = try Helpers.runFlags(a, .{ .inputs = &.{twin}, .select = "\"a.b\"" }, null);
+        defer a.free(ok_sel);
+        try t.expectEqualStrings("{\"a.b\":1}\n{\"a.b\":null}\n{\"a.b\":3}\n", ok_sel);
+
+        for ([_]@import("meaning/flags.zig").FlagQuery{
+            .{ .inputs = &.{twin}, .columns = "\"a\".\"b\"" },
+            .{ .inputs = &.{twin}, .select = "\"a\".\"b\"" },
+            .{ .inputs = &.{twin}, .filter = "\"a\".\"b\" > 10" },
+            .{ .inputs = &.{twin}, .group_by = "\"a\".\"b\"" },
+            .{ .inputs = &.{twin}, .aggregate = "max(\"a\".\"b\") AS m" },
+            .{ .inputs = &.{twin}, .columns = "a.b,a" },
+        }) |fq| {
+            var diag: Diag = .{};
+            try t.expectError(error.UnsupportedColumn, Helpers.runFlags(a, fq, &diag));
+        }
+
+        var diag: Diag = .{};
+        try t.expectError(error.UnknownColumn, Helpers.runFlags(a, .{ .inputs = &.{twin}, .columns = "\"a\".\"c\"" }, &diag));
+        try t.expectEqualStrings("\"a\".\"c\"", diag.column.get());
+
+        // SQL agrees on `"a"."b"` refusing as UnsupportedColumn instead of reading top-level `a.b`.
+        var q: Query = undefined;
+        try t.expectError(error.UnsupportedColumn, q.init(a, "SELECT \"a\".\"b\" FROM '" ++ twin ++ "'", .{ .workers = 1 }, null, null));
+    }
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 2. Literal-quoted top-level names beside plain and dotted names (`odd_names` shape).
+    {
+        const fields: c.Schema = &.{
+            .{ .name = "\"x\"", .meaning = c.Meaning.int64 },
+            .{ .name = "\"a\".\"b\"", .meaning = c.Meaning.int64 },
+            .{ .name = "x", .meaning = c.Meaning.int64 },
+            .{ .name = "a.b", .meaning = c.Meaning.int64 },
+        };
+        const p = try Helpers.writeFile(a, io, tmp.dir, "odd_names.parquet", fields, .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = &.{ 1, 2 } } },
+                .{ .data = .{ .int = &.{ 3, 4 } } },
+                .{ .data = .{ .int = &.{ 5, 6 } } },
+                .{ .data = .{ .int = &.{ 99, 100 } } },
+            },
+        });
+        defer a.free(p);
+
+        const qx = try Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "\"x\"" }, null);
+        defer a.free(qx);
+        try t.expectEqualStrings("{\"\\\"x\\\"\":1}\n{\"\\\"x\\\"\":2}\n", qx);
+
+        const qab = try Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "\"a\".\"b\"" }, null);
+        defer a.free(qab);
+        try t.expectEqualStrings("{\"\\\"a\\\".\\\"b\\\"\":3}\n{\"\\\"a\\\".\\\"b\\\"\":4}\n", qab);
+
+        const px = try Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "x" }, null);
+        defer a.free(px);
+        try t.expectEqualStrings("{\"x\":5}\n{\"x\":6}\n", px);
+    }
+
+    // 3. Flat file with only `a.b`: `"a"."b"` refuses as UnknownColumn, while `"a.b"` reads `a.b`.
+    {
+        const fields: c.Schema = &.{.{ .name = "a.b", .meaning = c.Meaning.int64 }};
+        const p = try Helpers.writeFile(a, io, tmp.dir, "flat_dot.parquet", fields, .{
+            .len = 2,
+            .columns = &.{.{ .data = .{ .int = &.{ 7, 8 } } }},
+        });
+        defer a.free(p);
+
+        try t.expectError(error.UnknownColumn, Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "\"a\".\"b\"" }, null));
+        try t.expectError(error.UnknownColumn, Helpers.runFlags(a, .{ .inputs = &.{p}, .select = "\"a\".\"b\"" }, null));
+
+        const c_ok = try Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "\"a.b\"" }, null);
+        defer a.free(c_ok);
+        try t.expectEqualStrings("{\"a.b\":7}\n{\"a.b\":8}\n", c_ok);
+
+        const s_ok = try Helpers.runFlags(a, .{ .inputs = &.{p}, .select = "\"a.b\"" }, null);
+        defer a.free(s_ok);
+        try t.expectEqualStrings("{\"a.b\":7}\n{\"a.b\":8}\n", s_ok);
+    }
+}

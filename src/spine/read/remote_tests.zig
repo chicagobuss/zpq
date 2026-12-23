@@ -1123,6 +1123,53 @@ test "spine read: a list leaves S3 only in its whole row group, also one larger 
     try t.expect((try r.nextTile(0, .{})).?.offer == .tile);
 }
 
+test "spine read: a raw copy from S3 has the same chunks, indexes and filters as one from a local file" {
+    const frames = @import("../../core/parquet/frame.zig");
+    const files = "ci/fixtures/parquet/";
+    for ([_][]const u8{ files ++ "bloom_keys.parquet", files ++ "filtered_records_indexed.parquet" }) |path| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f: Fixture = undefined;
+        try f.serve(path);
+        defer f.deinit();
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+        const there = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+        const all = try a.alloc(C.ReadSlot, there.schema.len);
+        for (all, 0..) |*slot, i| slot.* = .of(i);
+        for ([_][]const C.ReadSlot{ all, &.{ .of(2), .of(0) } }) |columns| {
+            const p: C.ReadPlan = .{
+                .source = .of(0),
+                .columns = columns,
+                .mode = .raw,
+                .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 2 },
+            };
+            const far = try read.open(&f.transport, lease, there, p, 1, &.{}, none, .{});
+            defer far.deinit();
+            defer far.close();
+            const near = try read.open(null, lease, .{ .name = path, .schema = &.{} }, p, 1, &.{}, none, .{});
+            defer near.deinit();
+            defer near.close();
+            var n: usize = 0;
+            while (try near.segment(0, n)) : (n += 1) {
+                try t.expect(try far.segment(0, n));
+                const x = (try far.nextTile(0, .{})).?.offer.frame;
+                const y = (try near.nextTile(0, .{})).?.offer.frame;
+                try t.expectEqualSlices(u8, y.bytes, x.bytes);
+                const got: *const frames.RawRowGroup = @ptrCast(@alignCast(x.metadata.?));
+                const want: *const frames.RawRowGroup = @ptrCast(@alignCast(y.metadata.?));
+                try t.expectEqual(null, got.fd);
+                try t.expectEqual(want.byte_origin, got.byte_origin);
+                try t.expectEqual(columns.len, got.chunks.len);
+                try t.expectEqualDeep(want.chunks, got.chunks);
+                try t.expect(try far.nextTile(0, .{}) == null);
+                try t.expect(try near.nextTile(0, .{}) == null);
+            }
+            try t.expect(n > 0);
+        }
+    }
+}
+
 fn oneFrame(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, p: C.ReadPlan) !void {
     const r = try read.open(ctx, .{ .allocator = a, .bytes = 64 << 20 }, src, p, 1, &.{}, none, .{});
     defer r.deinit();

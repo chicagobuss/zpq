@@ -27,6 +27,23 @@ pub const Origin = struct {
     len: usize,
     fd: ?std.posix.fd_t = null,
     stamp: ?frame.RawRowGroup.Stamp = null,
+    /// Asks a store for bytes that `RowGroup.beside` couldn't name.
+    ask: ?struct {
+        ctx: *const anyopaque,
+        get: *const fn (ctx: *const anyopaque, a: A, start: usize, len: usize) anyerror![]const u8,
+    } = null,
+
+    /// `Parts.filter` for a file that isn't here: its header says how long it is.
+    fn filter(o: Origin, a: A, cm: *const schema.ColumnMetaData) !?[]const u8 {
+        const ask = o.ask orelse return null;
+        if (cm.bloom_filter_length != null) return null;
+        const from = std.math.cast(usize, cm.bloom_filter_offset orelse return null) orelse return null;
+        if (from >= o.len) return null;
+        const most = o.len - from;
+        const header = bloom.parseHeader(try ask.get(ask.ctx, a, from, @min(most, 64))) orelse return null;
+        const len = header.len + @as(usize, header.num_bytes);
+        return if (len > most) null else try ask.get(ask.ctx, a, from, len);
+    }
 };
 
 fn placed(start: ?i64, len: ?i32) ?Span {
@@ -80,7 +97,7 @@ pub const RowGroup = struct {
     /// The filter every row is known to pass. The columns only it needs are then neither fetched nor decoded.
     passed: ?C.ProgramId = null,
     /// The parts of the file that hold what the plan wants, by offset: at first each column's chunk by itself. A reader
-    /// that pays for each request joins some of them (remote.zig). A copy of all columns wants the row group in one piece.
+    /// that pays for each request joins some of them (remote.zig). A copy of all columns wants one piece.
     spans: []const Span,
 
     pub fn init(
@@ -208,11 +225,15 @@ pub const RowGroup = struct {
         return n == g.rg.columns.items.len;
     }
 
+    fn copyable(g: RowGroup, cuts: []const C.Cut) bool {
+        return g.segment.judge(cuts) == .every and canCopyMeta(g.meta);
+    }
+
     /// For a raw copy: the row group's chunks as they are in the file, if every row of it is wanted and its storage can
     /// be copied faithfully alongside encoded rows. `file` has the pages, and also the
     /// indexes and Bloom filters that go with them. A frame with all columns has its pages in one piece too.
     pub fn whole(g: RowGroup, a: A, plan: C.ReadPlan, file: Parts, cuts: []const C.Cut, its: Origin) !?C.Offer {
-        if (g.segment.judge(cuts) != .every or !canCopyMeta(g.meta)) return null;
+        if (!g.copyable(cuts)) return null;
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, plan.columns.len);
         var n: usize = 0;
         for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {
@@ -227,7 +248,7 @@ pub const RowGroup = struct {
                 .bytes = if (at.len == 0) "" else try file.get(.{ .start = at.start, .len = at.len }),
                 .column_index = file.stated(own.column_index_offset, own.column_index_length),
                 .offset_index = file.stated(own.offset_index_offset, own.offset_index_length),
-                .bloom = file.filter(cm),
+                .bloom = file.filter(cm) orelse try its.filter(a, cm),
             };
             n += 1;
         };
@@ -252,6 +273,27 @@ pub const RowGroup = struct {
             .bytes = bytes,
             .retain = retain,
         } };
+    }
+
+    /// The spans, and if `whole` will copy them, the places of the indexes and Bloom filters. The file has `len` bytes.
+    /// Older writers don't say how long a filter is, so it is asked for by itself (`Origin.filter`).
+    pub fn beside(g: RowGroup, a: A, plan: C.ReadPlan, cuts: []const C.Cut, len: usize) ![]const Span {
+        if (plan.mode != .raw or !g.copyable(cuts)) return a.dupe(Span, g.spans);
+        var spans: std.ArrayList(Span) = try .initCapacity(a, g.spans.len + 3 * plan.columns.len);
+        spans.appendSliceAssumeCapacity(g.spans);
+        for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {
+            const own = &g.rg.columns.items[id];
+            const cm = if (own.meta_data) |*cm| cm else continue;
+            for ([_]?Span{
+                placed(own.column_index_offset, own.column_index_length),
+                placed(own.offset_index_offset, own.offset_index_length),
+                placed(cm.bloom_filter_offset, cm.bloom_filter_length),
+            }) |place| {
+                const span = place orelse continue;
+                if (span.start < len and span.len <= len - span.start) spans.appendAssumeCapacity(span);
+            }
+        };
+        return spans.items;
     }
 
     /// The slot that reads the column's chunk for slot `i`, often itself. Null if it takes no reading to answer that

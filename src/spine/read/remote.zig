@@ -338,7 +338,11 @@ const Remote = struct {
         }
         const g = w.group.?;
         if (r.plan.mode == .raw and p.feeds == null)
-            if (try g.whole(w.scratch.allocator(), p.bytes, r.cuts)) |frame|
+            if (try g.whole(w.scratch.allocator(), r.plan, .{ .spans = p.spans, .bytes = p.bytes }, r.cuts, .{
+                .file = p.path,
+                .len = p.file.object.len,
+                .ask = .{ .ctx = &p.file.object, .get = ask },
+            })) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from };
         if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = if (p.feeds) |feeds|
@@ -346,6 +350,10 @@ const Remote = struct {
         else
             .{ .parts = .{ .spans = p.spans, .bytes = p.bytes } };
         return w.tiles.offer(&w.scratch, g, from, r.plan, w.from, r.cuts);
+    }
+    fn ask(ctx: *const anyopaque, a: A, start: usize, len: usize) ![]const u8 {
+        const object: *const store.Object = @ptrCast(@alignCast(ctx));
+        return object.fetch(a, start, try a.alloc(u8, len));
     }
     // What the driver calls.
 
@@ -547,14 +555,15 @@ pub fn open(
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
+            const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
                 .at = at,
                 .n = n,
                 .rows = try f.footer.kept.groups[at].count(),
-                .spans = if (left) |g| try a.dupe(parquet.Span, g.spans) else &.{},
-                .size = if (left) |g| g.size() else 0,
+                .spans = spans,
+                .size = sizeOf(spans),
                 // Copying a row group whole decodes nothing.
                 .decoded = if (left) |g| if (plan.mode == .raw) 0 else g.held(plan, lease.rows) else 0,
                 .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,

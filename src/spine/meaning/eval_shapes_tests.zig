@@ -561,12 +561,21 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\  CASE WHEN b THEN x ELSE -x END AS neg_branch,
         \\  CASE WHEN x > 5 THEN TRUE ELSE b END AS bool_case,
         \\  COALESCE(w, x) AS coal_wide,
-        \\  CASE WHEN x >= 0 THEN abs(x) ELSE 0 END AS legacy_arm
+        \\  CASE WHEN x >= 0 THEN CAST(x AS BIGINT) ELSE 0 END AS legacy_arm,
+        \\  ABS(x - 10) AS abs_x,
+        \\  ROUND(d, 1) AS round_d,
+        \\  SIGN(d) AS sign_d,
+        \\  SQRT(y) AS sqrt_y,
+        \\  ATAN2(x, y) AS atan2_xy
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
-    for (proj[0..8]) |pid| try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
-    try t.expect(!programs.of(proj[8]).does.value.isNative(programs.of(proj[8]).read_meanings));
+    for (proj, 0..) |pid, idx| {
+        if (idx == 8)
+            try t.expect(!programs.of(pid).does.value.isNative(programs.of(pid).read_meanings))
+        else
+            try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
+    }
     const ev = programs.evaluator();
 
     var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -648,6 +657,16 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
                                 .{ .int = if (x.int >= 0) x.int else 0 }
                             else
                                 .{ .int = 0 },
+                            9 => if (xv) |x| .{ .int = @intCast(@abs(x.int - 10)) } else null,
+                            10 => if (dv) |d| .{ .double = ast.roundDouble(d.double, 1) } else null,
+                            11 => if (dv) |d| .{ .int = if (d.double > 0) 1 else if (d.double < 0) -1 else 0 } else null,
+                            12 => if (yv) |y| .{ .double = @sqrt(@as(f64, @floatFromInt(y.int))) } else null,
+                            13 => if (xv != null and yv != null)
+                                .{ .double = (struct {
+                                    extern "c" fn atan2(y: f64, x: f64) f64;
+                                }).atan2(@as(f64, @floatFromInt(xv.?.int)), @as(f64, @floatFromInt(yv.?.int))) }
+                            else
+                                null,
                             else => unreachable,
                         };
                         try t.expect(sameValue(want, rows.value(out_col, lane)));

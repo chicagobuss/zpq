@@ -286,6 +286,33 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             if (std.ascii.eqlIgnoreCase(call.name, "greatest")) {
                 return bindCoalesceOrExtreme(ctx, syn, call.args, .greatest, depth);
             }
+            if (std.ascii.eqlIgnoreCase(call.name, "abs")) {
+                return bindNumericUnary(ctx, syn, .abs, call.args, .{}, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "floor")) {
+                return bindNumericUnary(ctx, syn, .floor, call.args, .{}, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "ceil") or std.ascii.eqlIgnoreCase(call.name, "ceiling")) {
+                return bindNumericUnary(ctx, syn, .ceil, call.args, .{}, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "trunc")) {
+                return bindTrunc(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "round")) {
+                return bindRound(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "sqrt")) {
+                return bindNumericUnary(ctx, syn, .sqrt, call.args, .{}, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "sign")) {
+                return bindNumericUnary(ctx, syn, .sign, call.args, .{}, depth);
+            }
+            if (ast.MathFn.parse(call.name)) |mf| {
+                if (mf.arity() == 1) {
+                    return bindNumericUnary(ctx, syn, .math, call.args, .{ .math_fn = mf }, depth);
+                }
+                return bindAtan2(ctx, syn, call.args, depth);
+            }
             return ctx.legacy(syn);
         },
         .cast_text => return ctx.legacy(syn),
@@ -293,6 +320,108 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
 }
 
 const MultiKind = enum { coalesce, least, greatest };
+
+fn bindNumericUnary(
+    ctx: BindCtx,
+    syn: syntax.Expr,
+    func: ast.Func,
+    raw_args: []const *const syntax.Expr,
+    extra: eval_table.CallExtra,
+    depth: u32,
+) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const cm = child.meaning();
+    if (cm == .null_only) {
+        const null_m: c.Meaning = switch (func) {
+            .sign => c.Meaning.int8,
+            .floor, .ceil, .sqrt, .math => c.Meaning.float64,
+            else => return ctx.legacy(syn),
+        };
+        return .{ .literal = .{ .meaning = null_m, .val = .null_const } };
+    }
+    if (eval_table.bindFuncWith(func, &.{child.operand()}, extra)) |bound| {
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = child;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+        return .{ .call = .{ .bound = bound, .args = args } };
+    }
+    return ctx.legacy(syn);
+}
+
+fn bindTrunc(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (child.meaning() == .null_only) return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const } };
+    if (eval_table.bindFuncWith(.trunc, &.{child.operand()}, .{})) |bound| {
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = child;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+        return .{ .call = .{ .bound = bound, .args = args } };
+    }
+    return ctx.legacy(syn);
+}
+
+fn bindRound(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1 and raw_args.len != 2) return ctx.legacy(syn);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    var digits: i32 = 0;
+    if (raw_args.len == 2) {
+        const d_node = try bindNode(ctx, raw_args[1].*, depth + 1);
+        if (d_node != .literal or d_node.literal.int_lit == null) return ctx.legacy(syn);
+        digits = std.math.cast(i32, d_node.literal.int_lit.?) orelse return ctx.legacy(syn);
+    }
+    if (child.meaning() == .null_only) {
+        if (digits < 0) return ctx.legacy(syn);
+        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const } };
+    }
+    if (eval_table.bindFuncWith(.round, &.{child.operand()}, .{ .round_digits = digits })) |bound| {
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = child;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+        return .{ .call = .{ .bound = bound, .args = args } };
+    }
+    return ctx.legacy(syn);
+}
+
+fn bindAtan2(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2) return ctx.legacy(syn);
+    const lhs = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const rhs = try bindNode(ctx, raw_args[1].*, depth + 1);
+    const lm = lhs.meaning();
+    const rm = rhs.meaning();
+    const extra: eval_table.CallExtra = .{ .math_fn = .atan2 };
+    if (lm == .null_only or rm == .null_only) {
+        const other = if (lm == .null_only) rhs else lhs;
+        const om = other.meaning();
+        if (om != .null_only and (isUnsigned64(om) or (om != .int and om != .float and om != .decimal))) {
+            return ctx.legacy(syn);
+        }
+        if (other == .literal or other == .col) {
+            return .{ .literal = .{ .meaning = c.Meaning.float64, .val = .null_const } };
+        }
+        const l_op: Operand = if (lm == .null_only) .{ .meaning = c.Meaning.float64 } else lhs.operand();
+        const r_op: Operand = if (rm == .null_only) .{ .meaning = c.Meaning.float64 } else rhs.operand();
+        if (eval_table.bindFuncWith(.math, &.{ l_op, r_op }, extra)) |bound| {
+            const lp = try ctx.arena.create(BoundExpr);
+            const rp = try ctx.arena.create(BoundExpr);
+            lp.* = lhs;
+            rp.* = rhs;
+            const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
+            return .{ .call = .{ .bound = bound, .args = args } };
+        }
+        return ctx.legacy(syn);
+    }
+    if (eval_table.bindFuncWith(.math, &.{ lhs.operand(), rhs.operand() }, extra)) |bound| {
+        const lp = try ctx.arena.create(BoundExpr);
+        const rp = try ctx.arena.create(BoundExpr);
+        lp.* = lhs;
+        rp.* = rhs;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
+        return .{ .call = .{ .bound = bound, .args = args } };
+    }
+    return ctx.legacy(syn);
+}
 
 fn bindCoalesceOrExtreme(
     ctx: BindCtx,
@@ -420,6 +549,8 @@ fn bindNullBinOp(op: ast.Op, lhs: BoundExpr, rhs: BoundExpr) ?c.Meaning {
         const out_spec = switch (op) {
             .add, .sub => ast.Dec.addSub(ds, ns),
             .mul => ast.Dec.mul(ds, ns) catch return null,
+            .intdiv => return c.Meaning.float64,
+            .mod => ast.Dec.mod(ds, ns) orelse return c.Meaning.float64,
             else => return null,
         };
         return .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };

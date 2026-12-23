@@ -2198,13 +2198,11 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened1.describe }, "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 / bi AS div_fallback FROM t", .{});
     const proj = b.relations[1].does.rows.project.?;
-    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL / BIGINT stay on fallback.
-    for (0..7) |i| {
+    // All 9 are now tile-native (including DECIMAL + DOUBLE and DECIMAL / BIGINT).
+    for (0..9) |i| {
         const prog = p.of(proj[i]);
         try t.expect(prog.does.value.isNative(prog.read_meanings));
     }
-    try t.expect(!p.of(proj[7]).does.value.isNative(p.of(proj[7]).read_meanings));
-    try t.expect(!p.of(proj[8]).does.value.isNative(p.of(proj[8]).read_meanings));
 
     // Cross-lane check: DECIMAL(18,2) + BIGINT -> DECIMAL(22,2) in `.wide` while both inputs are `.int`.
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, p.of(proj[0]).field.meaning);
@@ -3347,7 +3345,11 @@ test "spine types: integer width edges across all widths, operators, and legacy 
         const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
         var lower: Lower = .{ .arena = aa, .lp_arena = parse };
         const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
-        try t.expectEqual(try leg_ast.meaning(), p.of(pid).field.meaning);
+        // Shipping computes ROUND(FLOAT) in DOUBLE (ast.Expr.meaning() checks float32 != .none, while
+        // shipping Parquet output and parser.zig:1682 only keep FLOAT for float32() == .exact).
+        const leg_m = try leg_ast.meaning();
+        const want_m = if (leg_ast.float32() == .computed) C.Meaning.float64 else leg_m;
+        try t.expectEqual(want_m, p.of(pid).field.meaning);
         const leg_res = expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
 
         if (leg_res) |lcol| {
@@ -3472,8 +3474,9 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
         }
     };
     var p: Programs = .{ .arena = aa, .parse = parse };
-    const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN i >= 0 THEN abs(i) ELSE 0 END AS z FROM t", .{});
+    const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN i >= 0 THEN CAST(i AS BIGINT) ELSE 0 END AS z FROM t", .{});
     const pid = b.relations[1].does.rows.project.?[0];
+    try t.expect(!p.of(pid).does.value.isNative(p.of(pid).read_meanings));
 
     const dict_vals = [_]i64{1};
     var codes: [129]u32 = @splat(0);
@@ -3485,4 +3488,244 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
     };
     const out = try p.evaluator().eval(pid, tile, scratch);
     for (0..65) |row| try t.expectEqual(@as(i64, 1), rows_mod.value(out, row).?.int);
+}
+
+test "spine types: Step B numeric functions and DECIMAL / // % match legacy core/expr" {
+    const t = std.testing;
+    const expr_eval = @import("../core/expr/eval.zig");
+    const expr_parser = @import("../core/expr/parser.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const admit_mod = @import("meaning/admit.zig");
+    const resolver_mod = @import("../core/resolver.zig");
+    const filter_eval = @import("../core/filter/eval.zig");
+    const rows_mod = @import("work/rows.zig");
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const fields: C.Schema = &.{
+        .{ .name = "i8_v", .meaning = C.Meaning.int8, .nullable = true },
+        .{ .name = "i32_v", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i64_v", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "i128_v", .meaning = C.Meaning.int128, .nullable = true },
+        .{ .name = "f4_v", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "f8_v", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 0 } }, .nullable = true },
+        .{ .name = "d20", .meaning = .{ .decimal = .{ .precision = 20, .scale = 3 } }, .nullable = true },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 1 } }, .nullable = true },
+    };
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
+        }
+    };
+
+    const max18: i64 = 999_999_999_999_999_999; // 10^18 - 1 (ROUND(d18, -1) crosses into DECIMAL(19, 0) .wide!)
+    const max38: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000 * 10 - 1;
+    const tile_all = [_]C.Column{
+        .{ .data = .{ .int = &.{ -127, -128, 0, 5 } } }, // i8_v
+        .{ .data = .{ .int = &.{ -7, 13, 0, -2 } } }, // i32_v
+        .{ .data = .{ .int = &.{ -100, 3, 0, 7 } } }, // i64_v
+        .{ .data = .{ .wide = &.{ -50, 9, 0, 4 } } }, // i128_v
+        .{ .data = .{ .double = &.{ -2.5, 3.25, -0.0, 1.5 } } }, // f4_v
+        .{ .data = .{ .double = &.{ -2.5, 0.5, 0.0, std.math.nan(f64) } } }, // f8_v
+        .{ .data = .{ .int = &.{ -1235, 250, 0, 999 } } }, // d9: -12.35, 2.50, 0.00, 9.99
+        .{ .data = .{ .int = &.{ max18, -99, 0, 55 } } }, // d18 (scale 0)
+        .{ .data = .{ .wide = &.{ -12550, 4000, 0, 1500 } } }, // d20: -12.550, 4.000, 0.000, 1.500
+        .{ .data = .{ .wide = &.{ max38, -25, 0, 15 } } }, // d38 (scale 1)
+    };
+    const keep_safe = [_]u64{0b0001}; // row 0 only for non-faulting checks
+    const keep_all = [_]u64{0b1111};
+
+    var legacy_i32_0 = [_]i32{-127};
+    var legacy_i32_1 = [_]i32{-7};
+    var legacy_i64_2 = [_]i64{-100};
+    var legacy_i128_3 = [_]i128{-50};
+    var legacy_f32_4 = [_]f32{-2.5};
+    var legacy_f64_5 = [_]f64{-2.5};
+    var legacy_i128_6 = [_]i128{-1235};
+    var legacy_i128_7 = [_]i128{max18};
+    var legacy_i128_8 = [_]i128{-12550};
+    var legacy_i128_9 = [_]i128{max38};
+    var legacy_cols = [_]filter_eval.Batch.Column{
+        .{ .i32 = .{ .values = &legacy_i32_0 } },
+        .{ .i32 = .{ .values = &legacy_i32_1 } },
+        .{ .i64 = .{ .values = &legacy_i64_2 } },
+        .{ .i128 = .{ .values = &legacy_i128_3 } },
+        .{ .f32 = .{ .values = &legacy_f32_4 } },
+        .{ .f64 = .{ .values = &legacy_f64_5 } },
+        .{ .i128 = .{ .values = &legacy_i128_6 } },
+        .{ .i128 = .{ .values = &legacy_i128_7 } },
+        .{ .i128 = .{ .values = &legacy_i128_8 } },
+        .{ .i128 = .{ .values = &legacy_i128_9 } },
+    };
+    var lookup: [fields.len]?usize = undefined;
+    for (&lookup, 0..) |*slot, idx| slot.* = idx;
+    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
+    const sr = resolver_mod.SchemaResolver.init(fields);
+
+    const cases = [_][]const u8{
+        // DECIMAL /, //, %, DECIMAL op DOUBLE
+        "d9 / 2",
+        "d9 // 2",
+        "d9 % 2.50",
+        "d20 % d9",
+        "d9 + f8_v",
+        "f8_v - d20",
+        "d9 * f8_v",
+        "d9 % f8_v",
+        "d38 % 0.01", // overflows 38 digits -> f64
+        // ABS across all numeric types
+        "ABS(i8_v)",
+        "ABS(i32_v)",
+        "ABS(i64_v)",
+        "ABS(i128_v)",
+        "ABS(f4_v)",
+        "ABS(f8_v)",
+        "ABS(d9)",
+        "ABS(d20)",
+        // FLOOR, CEIL, TRUNC
+        "FLOOR(f4_v)",
+        "CEIL(f4_v)",
+        "FLOOR(i32_v)",
+        "CEIL(i128_v)",
+        "FLOOR(d9)",
+        "CEIL(d9)",
+        "FLOOR(d20)",
+        "CEIL(d20)",
+        "TRUNC(i32_v)",
+        "TRUNC(f8_v)",
+        "TRUNC(d9)",
+        "TRUNC(d20)",
+        // ROUND (default, positive, negative digits, cross-lane DEC(18,0)->DEC(19,0), 38-digit overflow)
+        "ROUND(i32_v)",
+        "ROUND(i32_v, 2)",
+        "ROUND(i8_v) + ROUND(1, 4)",
+        "COALESCE(ROUND(1, 0), d9)",
+        "ROUND(i8_v, 20) * d20",
+        "ROUND(f4_v, 1)",
+        "ROUND(f8_v, 0)",
+        "ROUND(f8_v, -1)",
+        "ROUND(d9)",
+        "ROUND(d9, 1)",
+        "ROUND(d9, -1)",
+        "ROUND(d18, -1)", // 10^18 - 1 -> 10^18 in DECIMAL(19, 0) (.wide!)
+        "ROUND(d20, 1)",
+        "ROUND(d20, -1)",
+        "ROUND(d38, 0)", // 10^38 - 0.1 -> 10^38 -> DecimalOverflow!
+        // SQRT, SIGN, MathFn (unary + atan2)
+        "SQRT(9)",
+        "SQRT(ABS(d9))",
+        "SQRT(ABS(d20))",
+        "SQRT(f8_v)",
+        "SIGN(i8_v)",
+        "SIGN(i128_v)",
+        "SIGN(d9)",
+        "SIGN(d20)",
+        "SIGN(f8_v)",
+        "CBRT(d9)",
+        "ASIN(0.5)",
+        "ACOS(0.5)",
+        "ATAN(d9)",
+        "SINH(0.5)",
+        "COSH(0.5)",
+        "TANH(d9)",
+        "DEGREES(f8_v)",
+        "RADIANS(d9)",
+        "ATAN2(d9, d20)",
+        "ATAN2(i32_v, f8_v)",
+        // NULL literal handling (ABS(NULL) is rejected as TypeMismatch by today's binder; checked below)
+        "FLOOR(NULL)",
+        "ROUND(NULL, 2)",
+        "SQRT(NULL)",
+        "SIGN(NULL)",
+        "ATAN2(NULL, d9)",
+    };
+
+    for (cases) |expr_sql| {
+        errdefer std.debug.print("Step B parity failed for: {s}\n", .{expr_sql});
+        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const tile: C.Tile = .{ .len = 4, .keep = &keep_safe, .columns = tile_cols };
+        const spine_res = p.evaluator().eval(pid, tile, scratch);
+
+        const root = try admit_mod.parseOne(aa, parse, sql, .{});
+        const col_node = root.u.select.result_columns.items[0];
+        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
+        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
+        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
+        // Shipping computes ROUND(FLOAT) in DOUBLE (ast.Expr.meaning() checks float32 != .none, while
+        // shipping Parquet output and parser.zig:1682 only keep FLOAT for float32() == .exact).
+        const leg_m = try leg_ast.meaning();
+        const want_m = if (leg_ast.float32() == .computed) C.Meaning.float64 else leg_m;
+        try t.expectEqual(want_m, p.of(pid).field.meaning);
+        const leg_res = expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
+
+        if (leg_res) |lcol| {
+            const scol = try spine_res;
+            const sv = rows_mod.value(scol, 0);
+            const l_null = switch (lcol) {
+                inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
+            };
+            if (l_null) {
+                try t.expectEqual(@as(?rows_mod.Value, null), sv);
+            } else switch (lcol) {
+                .i64 => |fl| try t.expectEqual(fl.values[0], sv.?.int),
+                .i32 => |fl| try t.expectEqual(@as(i64, fl.values[0]), sv.?.int),
+                .i128 => |fl| if (sv.? == .int)
+                    try t.expectEqual(@as(i128, sv.?.int), fl.values[0])
+                else
+                    try t.expectEqual(fl.values[0], sv.?.wide),
+                .f64 => |fl| {
+                    const lv = fl.values[0];
+                    const got = sv.?.double;
+                    if (std.math.isNan(lv))
+                        try t.expect(std.math.isNan(got))
+                    else
+                        try t.expectEqual(@as(u64, @bitCast(lv)), @as(u64, @bitCast(got)));
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        } else |lerr| {
+            try t.expectError(lerr, spine_res);
+        }
+    }
+
+    // ABS(NULL) stays rejected as TypeMismatch (matching today's binder).
+    var p_abs_null: Programs = .{ .arena = aa, .parse = parse };
+    try t.expectError(error.TypeMismatch, bind.bind(aa, &p_abs_null, .{ .describe = opened.describe }, "SELECT ABS(NULL) FROM t", .{}));
+
+    // Verify row-exact faults on row 1 (ABS(-128) for TINYINT) and row 2 (d9 // 0 and d9 % 0).
+    const fault_cases = [_]struct { sql: []const u8, row: usize, err: anyerror }{
+        .{ .sql = "SELECT ABS(i8_v) AS r FROM t", .row = 1, .err = error.IntegerOverflowAbs },
+        .{ .sql = "SELECT 1.0 // d9 AS r FROM t", .row = 2, .err = error.DivisionByZero },
+        .{ .sql = "SELECT 1.0 % d9 AS r FROM t", .row = 2, .err = error.DivisionByZero },
+        .{ .sql = "SELECT ATAN2(NULL, 1 // i32_v) AS r FROM t", .row = 2, .err = error.DivisionByZero },
+    };
+    for (fault_cases) |fc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, fc.sql, .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const tile: C.Tile = .{ .len = 4, .keep = &keep_all, .columns = tile_cols };
+        try t.expectError(fc.err, p.evaluator().eval(pid, tile, scratch));
+        const fail = (try p.firstFailure(pid, tile, scratch)).?;
+        try t.expectEqual(fc.row, fail.row);
+        try t.expectEqual(fc.err, fail.err);
+    }
 }

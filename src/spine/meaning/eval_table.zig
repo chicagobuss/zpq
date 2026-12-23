@@ -32,6 +32,8 @@ pub const UnaryOp = enum { neg };
 pub const OpId = union(enum) {
     unary: UnaryOp,
     bin: ast.Op,
+    /// Shared DECIMAL-to-DOUBLE binary op family (`DECIMAL op DOUBLE`, `DECIMAL / //`, overflowing `DECIMAL %`).
+    dec_float_bin,
     func: ast.Func,
 
     pub fn eql(a: OpId, b: OpId) bool {
@@ -39,9 +41,17 @@ pub const OpId = union(enum) {
         return switch (a) {
             .unary => |v| v == b.unary,
             .bin => |v| v == b.bin,
+            .dec_float_bin => true,
             .func => |v| v == b.func,
         };
     }
+};
+
+/// Optional bind-time parameters forwarded to function / shared-operator binders (stored in inline `Ctx`).
+pub const CallExtra = struct {
+    bin_op: ast.Op = .add,
+    round_digits: i32 = 0,
+    math_fn: ?ast.MathFn = null,
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -419,12 +429,14 @@ pub fn rule(
         break :blk n >= 3 and k_info.param_types[n - 1].? == std.mem.Allocator;
     };
     const arity_val = comptime k_info.param_types.len - 1 - @intFromBool(needs_scratch_val);
+    const b_info = @typeInfo(@TypeOf(bind_fn)).@"fn";
+    const bind_takes_extra = comptime (b_info.param_types.len == arity_val + 1);
     comptime {
         std.debug.assert(arity_val >= 1 and arity_val <= 3);
         const CtxT = k_info.param_types[0].?;
-        const b_info = @typeInfo(@TypeOf(bind_fn)).@"fn";
-        std.debug.assert(b_info.param_types.len == arity_val);
+        std.debug.assert(b_info.param_types.len == arity_val or bind_takes_extra);
         for (0..arity_val) |i| std.debug.assert(b_info.param_types[i].? == Operand);
+        if (bind_takes_extra) std.debug.assert(b_info.param_types[arity_val].? == CallExtra);
         std.debug.assert(b_info.return_type.? == ?BindResult(CtxT));
         const has_vec = @TypeOf(vec_helper) != @TypeOf(null);
         std.debug.assert((mode_val == .vector) == has_vec);
@@ -478,11 +490,11 @@ pub fn rule(
             };
         }
 
-        pub inline fn bindArgs(args: [3]Operand) ?BindResult(Ctx) {
+        pub inline fn bindArgs(args: [3]Operand, extra: CallExtra) ?BindResult(Ctx) {
             return switch (arity_val) {
-                1 => bind_fn(args[0]),
-                2 => bind_fn(args[0], args[1]),
-                3 => bind_fn(args[0], args[1], args[2]),
+                1 => if (bind_takes_extra) bind_fn(args[0], extra) else bind_fn(args[0]),
+                2 => if (bind_takes_extra) bind_fn(args[0], args[1], extra) else bind_fn(args[0], args[1]),
+                3 => if (bind_takes_extra) bind_fn(args[0], args[1], args[2], extra) else bind_fn(args[0], args[1], args[2]),
                 else => comptime unreachable,
             };
         }
@@ -530,13 +542,14 @@ fn family(
                 const L = sig[0];
                 const R = sig[1];
                 const Out = sig[2];
+                const op_arg = if (op == .bin) op.bin else op;
                 out[k] = rule(
                     Family.tag,
                     op,
-                    Family.bind(op.bin, L, R, Out),
-                    Family.kernel(op.bin, L, R, Out),
+                    Family.bind(op_arg, L, R, Out),
+                    Family.kernel(op_arg, L, R, Out),
                     mode,
-                    if (mode == .vector) Family.vec(op.bin, L, R, Out) else null,
+                    if (mode == .vector) Family.vec(op_arg, L, R, Out) else null,
                 );
             } else {
                 @compileError("unsupported signature tuple: " ++ @typeName(S));
@@ -1021,15 +1034,487 @@ const DecMulFamily = struct {
     }
 };
 
+// ---- DECIMAL % (exact DECIMAL when `Dec.mod` fits 38 digits) ----
+
+fn bindDecMod(comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(DecAddCtx) {
+            if (l.meaning != .decimal and r.meaning != .decimal) return null;
+            const ls = decSpecOf(l) orelse return null;
+            const rs = decSpecOf(r) orelse return null;
+            const res = ast.Dec.mod(ls.spec, rs.spec) orelse return null;
+            const res_m: c.Meaning = .{ .decimal = .{ .precision = res.precision, .scale = @intCast(res.scale) } };
+            if (res_m.lane() != laneOf(Out)) return null;
+            const pow10_38: u128 = @intCast(ast.pow10(ast.Dec.max_precision));
+            return .{
+                .meaning = res_m,
+                .ctx = .{
+                    .l_factor = ast.pow10(res.scale - ls.spec.scale),
+                    .r_factor = ast.pow10(res.scale - rs.spec.scale),
+                    .l_bound = if (ls.check_38) pow10_38 else std.math.maxInt(u128),
+                    .r_bound = if (rs.check_38) pow10_38 else std.math.maxInt(u128),
+                    .bound = @intCast(res.bound()),
+                },
+            };
+        }
+    }.f;
+}
+
+fn decMod(comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+    return struct {
+        fn f(ctx: DecAddCtx, a: L, b: R) anyerror!Out {
+            const la = std.math.mul(i128, @as(i128, a), ctx.l_factor) catch return error.DecimalOverflow;
+            if (@abs(la) >= ctx.l_bound) return error.DecimalOverflow;
+            const rb = std.math.mul(i128, @as(i128, b), ctx.r_factor) catch return error.DecimalOverflow;
+            if (@abs(rb) >= ctx.r_bound) return error.DecimalOverflow;
+            if (rb == 0) return error.DivisionByZero;
+            const rem = @rem(la, rb);
+            return @intCast(rem);
+        }
+    }.f;
+}
+
+const DecModFamily = struct {
+    pub const tag: FamilyTag = .decimal;
+    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
+        return bindDecMod(Out);
+    }
+    pub fn kernel(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+        return decMod(L, R, Out);
+    }
+};
+
+// ---- Shared DECIMAL-to-DOUBLE binary ops (`DECIMAL op DOUBLE`, `DECIMAL / //`, overflowing `DECIMAL %`) ----
+
+const DecFloatCtx = struct {
+    op: ast.Op,
+    l_scale: u8,
+    r_scale: u8,
+    l_dec: bool,
+    r_dec: bool,
+};
+
+fn isPlainNum(m: c.Meaning) bool {
+    if (isUnsigned64(m)) return false;
+    return m == .int or m == .float or m == .decimal;
+}
+
+fn bindDecFloat(l: Operand, r: Operand, extra: CallExtra) ?BindResult(DecFloatCtx) {
+    if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) return null;
+    if (l.meaning != .decimal and r.meaning != .decimal) return null;
+    const op = extra.bin_op;
+    const valid = switch (op) {
+        .div, .intdiv => true,
+        .add, .sub, .mul => l.meaning == .float or r.meaning == .float,
+        .mod => blk: {
+            if (l.meaning == .float or r.meaning == .float) break :blk true;
+            const ls = decSpecOf(l) orelse break :blk false;
+            const rs = decSpecOf(r) orelse break :blk false;
+            break :blk ast.Dec.mod(ls.spec, rs.spec) == null;
+        },
+        .concat, .neg => false,
+    };
+    if (!valid) return null;
+    return .{
+        .meaning = c.Meaning.float64,
+        .ctx = .{
+            .op = op,
+            .l_scale = if (l.meaning == .decimal) @intCast(l.meaning.decimal.scale) else 0,
+            .r_scale = if (r.meaning == .decimal) @intCast(r.meaning.decimal.scale) else 0,
+            .l_dec = l.meaning == .decimal,
+            .r_dec = r.meaning == .decimal,
+        },
+    };
+}
+
+inline fn numToF64(comptime T: type, v: T, is_dec: bool, scale: u8) f64 {
+    if (T == f64) return v;
+    if (is_dec) return ast.decimalToDouble(v, scale);
+    return @floatFromInt(v);
+}
+
+fn decFloatKernel(comptime L: type, comptime R: type) fn (DecFloatCtx, L, R) anyerror!f64 {
+    return struct {
+        fn f(ctx: DecFloatCtx, a_raw: L, b_raw: R) anyerror!f64 {
+            const a = numToF64(L, a_raw, ctx.l_dec, ctx.l_scale);
+            const b = numToF64(R, b_raw, ctx.r_dec, ctx.r_scale);
+            return switch (ctx.op) {
+                .add => a + b,
+                .sub => a - b,
+                .mul => a * b,
+                .div => a / b,
+                .intdiv => if (b == 0) error.DivisionByZero else a / b,
+                .mod => expr_eval.floatRem(f64, a, b),
+                .concat, .neg => unreachable,
+            };
+        }
+    }.f;
+}
+
+const DecFloatFamily = struct {
+    pub const tag: FamilyTag = .decimal;
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand, CallExtra) ?BindResult(DecFloatCtx) {
+        return bindDecFloat;
+    }
+    pub fn kernel(comptime _: OpId, comptime L: type, comptime R: type, comptime _: type) fn (DecFloatCtx, L, R) anyerror!f64 {
+        return decFloatKernel(L, R);
+    }
+};
+
+// ---- Numeric Functions: ABS, FLOOR, CEIL, TRUNC, ROUND, SQRT, SIGN, MathFn ----
+
+fn bindAbsInt(a: Operand) ?BindResult(NarrowKind) {
+    if (a.meaning != .int or a.meaning.lane() != .int) return null;
+    const it = ast.IntType.ofMeaning(a.meaning) orelse return null;
+    if (it == .i128 or it == .u64) return null;
+    return .{ .meaning = meaningOfIntType(it), .ctx = NarrowKind.fromIntType(it) };
+}
+
+fn absIntKernel(kind: NarrowKind, x: i64) anyerror!i64 {
+    if (x >= 0) return x;
+    const m = std.math.negate(x) catch return error.IntegerOverflowAbs;
+    if (m < kind.minVal() or m > kind.maxVal()) return error.IntegerOverflowAbs;
+    return m;
+}
+
+fn bindAbsWide(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != .wide) return null;
+    return .{ .meaning = c.Meaning.int128, .ctx = {} };
+}
+
+fn absWideKernel(_: void, x: i128) anyerror!i128 {
+    if (x >= 0) return x;
+    return std.math.negate(x) catch error.IntegerOverflowAbs;
+}
+
+fn bindAbsFloat(a: Operand) ?BindResult(void) {
+    if (a.meaning != .float) return null;
+    return .{ .meaning = if (a.meaning.float == .f32) c.Meaning.float32 else c.Meaning.float64, .ctx = {} };
+}
+
+fn absFloatKernel(_: void, x: f64) f64 {
+    return @abs(x);
+}
+
+fn bindAbsDec(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if (a.meaning != .decimal or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = a.meaning, .ctx = {} };
+        }
+    }.f;
+}
+
+fn absDecKernel(comptime T: type) fn (void, T) T {
+    return struct {
+        fn f(_: void, x: T) T {
+            return @intCast(@abs(x));
+        }
+    }.f;
+}
+
+const DecRoundCtx = struct {
+    scale: u8,
+    out_precision: u8,
+    digits: i32 = 0,
+};
+
+fn bindFloorCeilFloat(a: Operand) ?BindResult(void) {
+    if (a.meaning != .float) return null;
+    return .{ .meaning = if (a.meaning.float == .f32) c.Meaning.float32 else c.Meaning.float64, .ctx = {} };
+}
+
+fn bindFloorCeilInt(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = c.Meaning.float64, .ctx = {} };
+        }
+    }.f;
+}
+
+fn floorCeilIntKernel(comptime T: type) fn (void, T) f64 {
+    return struct {
+        fn f(_: void, x: T) f64 {
+            return @floatFromInt(x);
+        }
+    }.f;
+}
+
+fn bindFloorCeilTruncDec(comptime T: type) fn (Operand) ?BindResult(DecRoundCtx) {
+    return struct {
+        fn f(a: Operand) ?BindResult(DecRoundCtx) {
+            if (a.meaning != .decimal or a.meaning.lane() != laneOf(T)) return null;
+            const d = a.meaning.decimal;
+            return .{
+                .meaning = .{ .decimal = .{ .precision = d.precision, .scale = 0 } },
+                .ctx = .{ .scale = @intCast(d.scale), .out_precision = d.precision },
+            };
+        }
+    }.f;
+}
+
+fn floorDecKernel(comptime T: type) fn (DecRoundCtx, T) anyerror!T {
+    return struct {
+        fn f(ctx: DecRoundCtx, x: T) anyerror!T {
+            const r = @divFloor(@as(i128, x), ast.pow10(ctx.scale));
+            if (@abs(r) >= @as(u128, @intCast(ast.pow10(ctx.out_precision)))) return error.DecimalOverflow;
+            return @intCast(r);
+        }
+    }.f;
+}
+
+fn ceilDecKernel(comptime T: type) fn (DecRoundCtx, T) anyerror!T {
+    return struct {
+        fn f(ctx: DecRoundCtx, x: T) anyerror!T {
+            const r = -@divFloor(-@as(i128, x), ast.pow10(ctx.scale));
+            if (@abs(r) >= @as(u128, @intCast(ast.pow10(ctx.out_precision)))) return error.DecimalOverflow;
+            return @intCast(r);
+        }
+    }.f;
+}
+
+fn truncDecKernel(comptime T: type) fn (DecRoundCtx, T) anyerror!T {
+    return struct {
+        fn f(ctx: DecRoundCtx, x: T) anyerror!T {
+            const r = @divTrunc(@as(i128, x), ast.pow10(ctx.scale));
+            if (@abs(r) >= @as(u128, @intCast(ast.pow10(ctx.out_precision)))) return error.DecimalOverflow;
+            return @intCast(r);
+        }
+    }.f;
+}
+
+fn floorFloatKernel(_: void, x: f64) f64 {
+    return @floor(x);
+}
+
+fn ceilFloatKernel(_: void, x: f64) f64 {
+    return @ceil(x);
+}
+
+fn bindTruncFloat(a: Operand) ?BindResult(void) {
+    if (a.meaning != .float) return null;
+    return .{ .meaning = c.Meaning.float64, .ctx = {} };
+}
+
+fn truncFloatKernel(_: void, x: f64) f64 {
+    return @trunc(x);
+}
+
+fn bindIntId(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = a.meaning, .ctx = {} };
+        }
+    }.f;
+}
+
+fn intIdKernel(comptime T: type) fn (void, T) T {
+    return struct {
+        fn f(_: void, x: T) T {
+            return x;
+        }
+    }.f;
+}
+
+fn bindRoundInt(comptime T: type) fn (Operand, CallExtra) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(void) {
+            if (extra.round_digits < 0) return null;
+            if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = a.meaning, .ctx = {} };
+        }
+    }.f;
+}
+
+fn bindRoundFloat(a: Operand, extra: CallExtra) ?BindResult(i32) {
+    if (a.meaning != .float) return null;
+    return .{
+        .meaning = c.Meaning.float64,
+        .ctx = extra.round_digits,
+    };
+}
+
+fn roundFloatKernel(digits: i32, x: f64) f64 {
+    return ast.roundDouble(x, digits);
+}
+
+fn bindRoundDec(comptime In: type, comptime Out: type) fn (Operand, CallExtra) ?BindResult(DecRoundCtx) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(DecRoundCtx) {
+            if (a.meaning != .decimal or a.meaning.lane() != laneOf(In)) return null;
+            const d = a.meaning.decimal;
+            const spec: ast.Dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
+            const out_spec = ast.roundedDec(spec, extra.round_digits);
+            const out_m: c.Meaning = .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };
+            if (out_m.lane() != laneOf(Out)) return null;
+            return .{
+                .meaning = out_m,
+                .ctx = .{ .scale = spec.scale, .out_precision = out_spec.precision, .digits = extra.round_digits },
+            };
+        }
+    }.f;
+}
+
+fn roundDecKernel(comptime In: type, comptime Out: type) fn (DecRoundCtx, In) anyerror!Out {
+    return struct {
+        fn f(ctx: DecRoundCtx, x: In) anyerror!Out {
+            const r = try ast.roundDecimal(x, ctx.scale, ctx.digits);
+            if (@abs(r) >= @as(u128, @intCast(ast.pow10(ctx.out_precision)))) return error.DecimalOverflow;
+            return @intCast(r);
+        }
+    }.f;
+}
+
+const NumScaleCtx = struct { scale: u8, is_dec: bool };
+
+fn bindSqrt(comptime T: type) fn (Operand) ?BindResult(NumScaleCtx) {
+    return struct {
+        fn f(a: Operand) ?BindResult(NumScaleCtx) {
+            if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{
+                .meaning = c.Meaning.float64,
+                .ctx = .{
+                    .scale = if (a.meaning == .decimal) @intCast(a.meaning.decimal.scale) else 0,
+                    .is_dec = a.meaning == .decimal,
+                },
+            };
+        }
+    }.f;
+}
+
+fn sqrtKernel(comptime T: type) fn (NumScaleCtx, T) f64 {
+    return struct {
+        fn f(ctx: NumScaleCtx, x: T) f64 {
+            return @sqrt(numToF64(T, x, ctx.is_dec, ctx.scale));
+        }
+    }.f;
+}
+
+fn bindSign(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = c.Meaning.int8, .ctx = {} };
+        }
+    }.f;
+}
+
+fn signKernel(comptime T: type) fn (void, T) i64 {
+    return struct {
+        fn f(_: void, x: T) i64 {
+            return if (x > 0) 1 else if (x < 0) -1 else 0;
+        }
+    }.f;
+}
+
+const libm = struct {
+    extern "c" fn cbrt(x: f64) f64;
+    extern "c" fn asin(x: f64) f64;
+    extern "c" fn acos(x: f64) f64;
+    extern "c" fn atan(x: f64) f64;
+    extern "c" fn sinh(x: f64) f64;
+    extern "c" fn cosh(x: f64) f64;
+    extern "c" fn tanh(x: f64) f64;
+    extern "c" fn atan2(y: f64, x: f64) f64;
+};
+
+const Math1Ctx = struct { fn_id: ast.MathFn, scale: u8, is_dec: bool };
+
+fn bindMath1(comptime T: type) fn (Operand, CallExtra) ?BindResult(Math1Ctx) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(Math1Ctx) {
+            const mf = extra.math_fn orelse return null;
+            if (mf.arity() != 1) return null;
+            if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{
+                .meaning = c.Meaning.float64,
+                .ctx = .{
+                    .fn_id = mf,
+                    .scale = if (a.meaning == .decimal) @intCast(a.meaning.decimal.scale) else 0,
+                    .is_dec = a.meaning == .decimal,
+                },
+            };
+        }
+    }.f;
+}
+
+fn math1Kernel(comptime T: type) fn (Math1Ctx, T) f64 {
+    return struct {
+        fn f(ctx: Math1Ctx, x_raw: T) f64 {
+            const x = numToF64(T, x_raw, ctx.is_dec, ctx.scale);
+            return switch (ctx.fn_id) {
+                .cbrt => libm.cbrt(x),
+                .asin => libm.asin(x),
+                .acos => libm.acos(x),
+                .atan => libm.atan(x),
+                .sinh => libm.sinh(x),
+                .cosh => libm.cosh(x),
+                .tanh => libm.tanh(x),
+                .degrees => x * (180.0 / std.math.pi),
+                .radians => x * (std.math.pi / 180.0),
+                .atan2 => unreachable,
+            };
+        }
+    }.f;
+}
+
+const Math2Ctx = struct { l_scale: u8, r_scale: u8, l_dec: bool, r_dec: bool };
+
+fn bindMath2(l: Operand, r: Operand, extra: CallExtra) ?BindResult(Math2Ctx) {
+    const mf = extra.math_fn orelse return null;
+    if (mf != .atan2) return null;
+    if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) return null;
+    return .{
+        .meaning = c.Meaning.float64,
+        .ctx = .{
+            .l_scale = if (l.meaning == .decimal) @intCast(l.meaning.decimal.scale) else 0,
+            .r_scale = if (r.meaning == .decimal) @intCast(r.meaning.decimal.scale) else 0,
+            .l_dec = l.meaning == .decimal,
+            .r_dec = r.meaning == .decimal,
+        },
+    };
+}
+
+fn math2Kernel(comptime L: type, comptime R: type) fn (Math2Ctx, L, R) f64 {
+    return struct {
+        fn f(ctx: Math2Ctx, a_raw: L, b_raw: R) f64 {
+            const y = numToF64(L, a_raw, ctx.l_dec, ctx.l_scale);
+            const x = numToF64(R, b_raw, ctx.r_dec, ctx.r_scale);
+            return libm.atan2(y, x);
+        }
+    }.f;
+}
+
+const Math2Family = struct {
+    pub const tag: FamilyTag = .double;
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand, CallExtra) ?BindResult(Math2Ctx) {
+        return bindMath2;
+    }
+    pub fn kernel(comptime _: OpId, comptime L: type, comptime R: type, comptime _: type) fn (Math2Ctx, L, R) f64 {
+        return math2Kernel(L, R);
+    }
+};
+
 const double_vec_sigs = [_]Sig2{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
 const double_wide_sigs = [_]Sig2{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
 const wide_div_sigs = [_]Sig2{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
 const wide_sigs = [_]Sig2{ .{ i128, i128, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 } };
 const dec_sigs = [_]Sig2{ .{ i64, i64, i64 }, .{ i64, i64, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 }, .{ i128, i128, i128 } };
+const dec_float_sigs = [_]Sig2{
+    .{ i64, f64, f64 }, .{ f64, i64, f64 },  .{ i128, f64, f64 }, .{ f64, i128, f64 },
+    .{ i64, i64, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 }, .{ i128, i128, f64 },
+};
+const math2_sigs = [_]Sig2{
+    .{ f64, f64, f64 },  .{ f64, i64, f64 },  .{ f64, i128, f64 },
+    .{ i64, f64, f64 },  .{ i64, i64, f64 },  .{ i64, i128, f64 },
+    .{ i128, f64, f64 }, .{ i128, i64, f64 }, .{ i128, i128, f64 },
+};
 
 /// The single compile-time operator table across arities 1, 2, and 3.
 pub const rules = blk: {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(50_000);
     break :blk concatRules(.{
         // Unary `.neg`: keeps operand's family/type (`DECIMAL` keeps exact `(p, s)`, `f64` flips sign bit)
         family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ f64, f64 }}, DoubleNegFamily, .{ .vector = vec_width }),
@@ -1052,9 +1537,58 @@ pub const rules = blk: {
         // Binary wide `i128` (`+ - * // %`)
         family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
 
-        // Binary DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide`)
+        // Binary DECIMAL (`+ - * %` exact + shared DECIMAL-to-DOUBLE for `/`, `//`, `DECIMAL op DOUBLE`, overflowing `%`)
         family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
         family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.{ .bin = .mod }}, &dec_sigs, DecModFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.dec_float_bin}, &dec_float_sigs, DecFloatFamily, .{ .scalar_only = .wide_128 }),
+
+        // Numeric functions: ABS, FLOOR, CEIL, TRUNC, ROUND, SQRT, SIGN, MathFn (unary + atan2)
+        [_]type{
+            rule(.int, .{ .func = .abs }, bindAbsInt, absIntKernel, .{ .scalar_only = .division }, null),
+            rule(.wide, .{ .func = .abs }, bindAbsWide, absWideKernel, .{ .scalar_only = .wide_128 }, null),
+            rule(.double, .{ .func = .abs }, bindAbsFloat, absFloatKernel, .{ .scalar_only = .division }, null),
+            rule(.decimal, .{ .func = .abs }, bindAbsDec(i64), absDecKernel(i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .abs }, bindAbsDec(i128), absDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.double, .{ .func = .floor }, bindFloorCeilFloat, floorFloatKernel, .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .floor }, bindFloorCeilInt(i64), floorCeilIntKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .floor }, bindFloorCeilInt(i128), floorCeilIntKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .floor }, bindFloorCeilTruncDec(i64), floorDecKernel(i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .floor }, bindFloorCeilTruncDec(i128), floorDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.double, .{ .func = .ceil }, bindFloorCeilFloat, ceilFloatKernel, .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .ceil }, bindFloorCeilInt(i64), floorCeilIntKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .ceil }, bindFloorCeilInt(i128), floorCeilIntKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .ceil }, bindFloorCeilTruncDec(i64), ceilDecKernel(i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .ceil }, bindFloorCeilTruncDec(i128), ceilDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.double, .{ .func = .trunc }, bindTruncFloat, truncFloatKernel, .{ .scalar_only = .division }, null),
+            rule(.int, .{ .func = .trunc }, bindIntId(i64), intIdKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.wide, .{ .func = .trunc }, bindIntId(i128), intIdKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .trunc }, bindFloorCeilTruncDec(i64), truncDecKernel(i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .trunc }, bindFloorCeilTruncDec(i128), truncDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.double, .{ .func = .round }, bindRoundFloat, roundFloatKernel, .{ .scalar_only = .division }, null),
+            rule(.int, .{ .func = .round }, bindRoundInt(i64), intIdKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.wide, .{ .func = .round }, bindRoundInt(i128), intIdKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .round }, bindRoundDec(i64, i64), roundDecKernel(i64, i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .round }, bindRoundDec(i64, i128), roundDecKernel(i64, i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .round }, bindRoundDec(i128, i128), roundDecKernel(i128, i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.double, .{ .func = .sqrt }, bindSqrt(i64), sqrtKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .sqrt }, bindSqrt(i128), sqrtKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.double, .{ .func = .sqrt }, bindSqrt(f64), sqrtKernel(f64), .{ .scalar_only = .division }, null),
+
+            rule(.int, .{ .func = .sign }, bindSign(i64), signKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.int, .{ .func = .sign }, bindSign(i128), signKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .{ .func = .sign }, bindSign(f64), signKernel(f64), .{ .scalar_only = .division }, null),
+
+            rule(.double, .{ .func = .math }, bindMath1(i64), math1Kernel(i64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .math }, bindMath1(i128), math1Kernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.double, .{ .func = .math }, bindMath1(f64), math1Kernel(f64), .{ .scalar_only = .division }, null),
+        },
+        family(&.{.{ .func = .math }}, &math2_sigs, Math2Family, .{ .scalar_only = .division }),
     });
 };
 
@@ -1066,11 +1600,8 @@ pub const refused_bin_ops = [_]RefusedOp{
     .{ .op = .concat, .reason = "string concatenation (bytes family not yet in table)" },
 };
 
-/// Every `ast.Op` must either be covered by `.decimal` `.bin` rules in `rules` or be explicitly refused here by name.
+/// Every `ast.Op` must either be covered by `.decimal` rules in `rules` or be explicitly refused here by name.
 pub const dec_refused_ops = [_]RefusedOp{
-    .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (Step B)" },
-    .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (Step B)" },
-    .{ .op = .mod, .reason = "DECIMAL % (Step B)" },
     .{ .op = .concat, .reason = "string-only operator" },
     .{ .op = .neg, .reason = "unary operator registered under OpId.unary.neg" },
 };
@@ -1088,7 +1619,7 @@ comptime {
             @compileError("ast.Op." ++ name ++ " must appear in binary rules XOR refused_bin_ops");
         }
 
-        const in_dec = for (rules) |R| {
+        const in_dec = (op == .div or op == .intdiv) or for (rules) |R| {
             if (R.family == .decimal and R.op == .bin and R.op.bin == op) break true;
         } else false;
         const in_dec_refused = for (dec_refused_ops) |r| {
@@ -1131,7 +1662,8 @@ pub const BoundRule = struct {
     }
 };
 
-fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand) ?BoundRule {
+fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand, extra: CallExtra) ?BoundRule {
+    @setEvalBranchQuota(20_000);
     var matched: ?BoundRule = null;
     inline for (rules, 0..) |Rule, idx| {
         if (comptime Rule.arity == arity) {
@@ -1141,7 +1673,7 @@ fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand) ?BoundRu
                     if (operands[i].meaning.lane() != Rule.in_lanes[i]) lanes_match = false;
                 }
                 if (lanes_match) {
-                    if (Rule.bindArgs(operands)) |res| {
+                    if (Rule.bindArgs(operands, extra)) |res| {
                         std.debug.assert(res.meaning.lane() == Rule.out_lane);
                         std.debug.assert(matched == null);
                         matched = .{
@@ -1159,18 +1691,26 @@ fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand) ?BoundRu
 }
 
 pub fn bindUnary(op: UnaryOp, a0: Operand) ?BoundRule {
-    return bindRuleArity(.{ .unary = op }, 1, .{ a0, undefined, undefined });
+    return bindRuleArity(.{ .unary = op }, 1, .{ a0, undefined, undefined }, .{});
 }
 
 pub fn bindBinOp(op: ast.Op, l: Operand, r: Operand) ?BoundRule {
-    return bindRuleArity(.{ .bin = op }, 2, .{ l, r, undefined });
+    if (bindRuleArity(.{ .bin = op }, 2, .{ l, r, undefined }, .{})) |b| return b;
+    if (l.meaning == .decimal or r.meaning == .decimal) {
+        return bindRuleArity(.dec_float_bin, 2, .{ l, r, undefined }, .{ .bin_op = op });
+    }
+    return null;
 }
 
 pub fn bindFunc(func: ast.Func, args: []const Operand) ?BoundRule {
+    return bindFuncWith(func, args, .{});
+}
+
+pub fn bindFuncWith(func: ast.Func, args: []const Operand, extra: CallExtra) ?BoundRule {
     return switch (args.len) {
-        1 => bindRuleArity(.{ .func = func }, 1, .{ args[0], undefined, undefined }),
-        2 => bindRuleArity(.{ .func = func }, 2, .{ args[0], args[1], undefined }),
-        3 => bindRuleArity(.{ .func = func }, 3, .{ args[0], args[1], args[2] }),
+        1 => bindRuleArity(.{ .func = func }, 1, .{ args[0], undefined, undefined }, extra),
+        2 => bindRuleArity(.{ .func = func }, 2, .{ args[0], args[1], undefined }, extra),
+        3 => bindRuleArity(.{ .func = func }, 3, .{ args[0], args[1], args[2] }, extra),
         else => null,
     };
 }
@@ -1218,6 +1758,7 @@ fn wrapScalar(comptime T: type, v: T) ScalarRow {
 }
 
 pub fn evalScalarRule(bound: BoundRule, args: [3]ScalarRow, scratch: std.mem.Allocator) anyerror!ScalarRow {
+    @setEvalBranchQuota(20_000);
     inline for (rules, 0..) |Rule, idx| {
         if (bound.rule_idx == idx) {
             const ctx = bound.getCtx(Rule.Ctx);
@@ -1782,6 +2323,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
         i64 => &.{
             c.Meaning.int64,
             .{ .decimal = .{ .precision = 9, .scale = 2 } },
+            .{ .decimal = .{ .precision = 18, .scale = 0 } },
             .{ .decimal = .{ .precision = 18, .scale = 2 } },
         },
         i128 => &.{
@@ -1794,6 +2336,27 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
     };
 }
 
+fn sampleExtra(comptime family_tag: FamilyTag, comptime op: OpId, comptime arity: usize) CallExtra {
+    return switch (op) {
+        .dec_float_bin => .{ .bin_op = .div },
+        .func => |f| switch (f) {
+            .round => .{ .round_digits = if (family_tag == .decimal) -1 else 0 },
+            .math => .{ .math_fn = if (arity == 1) .cbrt else .atan2 },
+            else => .{},
+        },
+        else => .{},
+    };
+}
+
+fn expectSameOut(comptime T: type, exp: T, got: T) !void {
+    if (T == f64) {
+        if (std.math.isNan(exp) and std.math.isNan(got)) return;
+        try std.testing.expectEqual(@as(u64, @bitCast(exp)), @as(u64, @bitCast(got)));
+        return;
+    }
+    try std.testing.expectEqual(exp, got);
+}
+
 fn readOutAt(comptime T: type, col: c.Column, row: usize) T {
     return switch (col.data) {
         .dictionary => |d| dictPlainSlice(T, d.values)[d.codes[row]],
@@ -1802,6 +2365,7 @@ fn readOutAt(comptime T: type, col: c.Column, row: usize) T {
 }
 
 test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plain, const, dict, and masked lanes" {
+    @setEvalBranchQuota(50_000);
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1813,13 +2377,14 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
 
     inline for (rules) |Rule| {
         var exercised = false;
+        const extra = comptime sampleExtra(Rule.family, Rule.op, Rule.arity);
         if (comptime Rule.arity == 1) {
             for (sampleMeanings(Rule.A0)) |m0| {
                 const op0: Operand = .{ .meaning = m0 };
-                const bound_res = Rule.bind(op0) orelse continue;
+                const bound_res = Rule.bindArgs(.{ op0, undefined, undefined }, extra) orelse continue;
                 exercised = true;
                 try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-                const bound = bindUnary(Rule.op.unary, op0).?;
+                const bound = bindRuleArity(Rule.op, 1, .{ op0, undefined, undefined }, extra).?;
                 try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
                 var p0: [len]Rule.A0 = undefined;
@@ -1839,9 +2404,9 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
                 for (0..len) |i| {
                     if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
                     const exp_p = (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)).?;
-                    try t.expectEqual(exp_p, readOutAt(Rule.Out, res_p.column, i));
+                    try expectSameOut(Rule.Out, exp_p, readOutAt(Rule.Out, res_p.column, i));
                     const exp_d = (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)).?;
-                    try t.expectEqual(exp_d, readOutAt(Rule.Out, res_d.column, i));
+                    try expectSameOut(Rule.Out, exp_d, readOutAt(Rule.Out, res_d.column, i));
                 }
                 break;
             }
@@ -1850,10 +2415,10 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
                 for (sampleMeanings(Rule.R)) |rm_raw| {
                     const lm: Operand = .{ .meaning = lm_raw };
                     const rm: Operand = .{ .meaning = rm_raw };
-                    const bound_res = Rule.bind(lm, rm) orelse continue;
+                    const bound_res = Rule.bindArgs(.{ lm, rm, undefined }, extra) orelse continue;
                     exercised = true;
                     try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-                    const bound = bindBinOp(Rule.op.bin, lm, rm).?;
+                    const bound = bindRuleArity(Rule.op, 2, .{ lm, rm, undefined }, extra).?;
                     try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
                     var l_plain: [len]Rule.L = undefined;

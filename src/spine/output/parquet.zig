@@ -5,7 +5,7 @@
 //! `Lease` (and freed on both `commit` and `abort`).
 //!
 //! - Tiles accumulate up to the target row-group size (clamped to the attempt's memory budget), encode
-//!   directly to `Target`, and free their tile buffers immediately.
+//!   directly to `Target`, and free their tile buffers immediately. See `Ends` for where a row group ends.
 //! - A raw row group goes straight to `Target` without a copy of its compressed bytes. Tiles collected
 //!   before it are written first, as a row group of their own.
 //! - Seekable targets (`Target.reset != null`, e.g. a temp file) are `.staged`: `abort` frees buffers
@@ -31,6 +31,10 @@ pub const RawRowGroup = frame.RawRowGroup;
 pub const default_rg_rows: usize = 122_880;
 pub const default_rg_bytes: usize = 64 * 1024 * 1024;
 const min_rg_bytes: usize = 64 * 1024;
+/// About what a column's chunk leaves in memory for the footer.
+const footer_bytes: usize = 1024;
+/// How many rows are taken in between two looks at whether a row group may end.
+const step = C.Lease.least_rows;
 const magic: [4]u8 = .{ 'P', 'A', 'R', '1' };
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -62,6 +66,7 @@ pub const ParquetSink = struct {
     source_schema: ?[]schema.SchemaElement = null,
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
     cur_tiles: ?rows.RowSet = null,
+    ends: Ends = .{},
 
     /// Per-attempt streaming state.
     bytes_written: usize = 0,
@@ -164,6 +169,7 @@ pub const ParquetSink = struct {
         if (a_opt) |a| {
             if (self.cur_tiles) |*t| t.deinit();
             self.cur_tiles = null;
+            self.ends = .{};
 
             self.row_groups.deinit(a);
             self.row_groups = .empty;
@@ -217,13 +223,15 @@ pub const ParquetSink = struct {
     }
 
     fn collect(self: *ParquetSink, t: C.Tile) !void {
-        if (self.cur_tiles == null) {
-            self.cur_tiles = try rows.RowSet.initSchema(self.alloc(), self.out_schema);
-        }
-        _ = try self.cur_tiles.?.append(t);
-        const cur = &self.cur_tiles.?;
-        if (cur.len >= self.rg_rows_limit or estimatedRowSetBytes(cur, self.out_schema) >= self.effective_rg_bytes) {
-            try self.flushTiles();
+        var lane: usize = 0;
+        while (true) {
+            if (self.cur_tiles == null) self.cur_tiles = try rows.RowSet.initSchema(self.alloc(), self.out_schema);
+            const cur = &self.cur_tiles.?;
+            const most = self.ends.look(cur.len, self.rg_rows_limit);
+            if (try cur.appendSome(t.columns, t, &lane, most) < most) return;
+            const bytes = estimatedRowSetBytes(cur, self.out_schema);
+            const may = self.ends.pass(cur.len, bytes, self.rg_rows_limit, self.rg_bytes_limit, self.out_schema.len);
+            if (may and (cur.len >= self.rg_rows_limit or bytes >= self.effective_rg_bytes)) try self.flushTiles();
         }
     }
 
@@ -233,6 +241,8 @@ pub const ParquetSink = struct {
         try self.flushTileSet(tiles);
         tiles.deinit();
         self.cur_tiles = null;
+        self.ends.rows = 0;
+        self.ends.bytes = 0;
     }
 
     fn writeRowGroup(self: *ParquetSink, f: C.Frame, g: *const frame.RawRowGroup) !void {
@@ -497,6 +507,31 @@ pub const ParquetSink = struct {
         }
         // Release all attempt-charged memory so `budget.used == 0` on normal exit.
         self.freeAttemptState();
+    }
+};
+
+/// Where a row group may end. That depends on the rows alone, not on how they come in tiles or on the memory there is.
+/// With little memory a row group ends wherever it may, and with more it goes on past some of these places. So it is
+/// made of whole small ones, and never takes less memory than they do.
+const Ends = struct {
+    /// So many there have been, and the last one is so many rows and bytes into the current row group.
+    n: usize = 0,
+    rows: usize = 0,
+    bytes: usize = 0,
+
+    /// How many rows may follow the `len` there are before `pass` has to be asked.
+    fn look(e: Ends, len: usize, most_rows: usize) usize {
+        const since = len - e.rows;
+        return @min(step - since % step, most_rows - since);
+    }
+
+    /// Whether the row group may end here. Every one leaves something in memory until the footer is written, so the
+    /// more there are, the more has to be in the next. Then all footers together stay as small as one row group.
+    fn pass(e: *Ends, len: usize, bytes: usize, most_rows: usize, most_bytes: usize, columns: usize) bool {
+        const least = @min(@max(min_rg_bytes, e.n *| columns *| footer_bytes), most_bytes);
+        if (len - e.rows < most_rows and bytes - e.bytes < least) return false;
+        e.* = .{ .n = e.n + 1, .rows = len, .bytes = bytes };
+        return true;
     }
 };
 
@@ -1291,5 +1326,75 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         s.abort(s.ctx);
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
         try t.expectEqualStrings("PAR1", dst.buf.items);
+    }
+}
+
+test "parquet output: where row groups end depends on the rows alone, and with more memory some go on" {
+    const t = std.testing;
+    const ledger = @import("../../core/ledger.zig");
+    const Memory = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+    const Written = struct { peak: usize, ends: []const usize };
+    const columns = 8;
+    const out_schema: [columns]C.Field = @splat(.{ .name = "n", .meaning = .{ .int = .{} } });
+    const Way = struct {
+        fn all(a: Allocator, lease: usize, tile_rows: usize) !Written {
+            var budget: ledger.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+            var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+            var target: Memory = .{};
+            defer target.bytes.deinit(t.allocator);
+            var ps = ParquetSink.initTarget(&out_schema, .{ .ctx = &target, .write = Memory.write });
+            defer ps.deinit();
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = lease });
+
+            const values = try a.alloc(i64, tile_rows);
+            const keep = try a.alloc(u64, (tile_rows + 63) / 64);
+            @memset(keep, 0xdddddddddddddddd);
+            var from: usize = 0;
+            while (from < 80_000) : (from += tile_rows) {
+                const len = @min(tile_rows, 80_000 - from);
+                for (values[0..len], from..) |*value, i| value.* = @intCast(i * 7919);
+                const cols: [columns]C.Column = @splat(.{ .data = .{ .int = values[0..len] } });
+                try s.write(s.ctx, .{ .tile = .{ .columns = &cols, .len = len, .keep = keep } });
+            }
+            try s.commit(s.ctx);
+
+            var meta = try metadata.open(t.allocator, target.bytes.items);
+            defer meta.deinit(t.allocator);
+            const ends = try a.alloc(usize, meta.row_groups.items.len);
+            var rows_in: usize = 0;
+            for (ends, meta.row_groups.items) |*end, g| {
+                rows_in += @intCast(g.num_rows);
+                end.* = rows_in;
+            }
+            try t.expectEqual(60_000, rows_in);
+            return .{ .peak = budget.peak.load(.monotonic), .ends = ends };
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const small = try Way.all(a, min_rg_bytes, C.Lease.least_rows);
+    // The keep mask has the same bits everywhere only if a tile ends with one of its words.
+    for ([_]usize{ 64, 704, C.Lease.most_rows }) |tile_rows| {
+        const same = try Way.all(a, min_rg_bytes, tile_rows);
+        try t.expectEqualSlices(usize, small.ends, same.ends);
+        try t.expectEqual(small.peak, same.peak);
+    }
+    // They get larger, or what is kept for the footer would.
+    try t.expectEqual(C.Lease.least_rows, small.ends[0]);
+    try t.expect(small.ends.len > 2 * columns and small.ends.len < 60_000 / C.Lease.least_rows * 3 / 4);
+    for ([_]usize{ 1 << 20, 2 << 20, 8 << 20 }) |lease| {
+        const large = try Way.all(a, lease, C.Lease.most_rows);
+        try t.expect(large.ends.len < small.ends.len);
+        try t.expect(large.peak > small.peak);
+        for (large.ends) |end| try t.expect(std.mem.indexOfScalar(usize, small.ends, end) != null);
     }
 }

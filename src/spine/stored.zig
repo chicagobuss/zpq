@@ -3,8 +3,9 @@
 const std = @import("std");
 const c = @import("contract.zig");
 
-/// Groups are gathered this many at a time. Each gathering is a segment, so workers can share them.
-const groups_per_segment = 2048;
+/// Groups are gathered this many at a time, whatever the lease says. Each gathering is a segment, so workers can share
+/// them.
+const groups_per_segment = c.Lease.least_rows;
 
 /// `seen`: they are not another table's, but were found where they will be looked for.
 pub const Keys = struct { set: c.KeySet, with_null: bool, seen: bool };

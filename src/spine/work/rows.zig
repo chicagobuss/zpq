@@ -869,6 +869,12 @@ pub const RowSet = struct {
     /// Append every kept lane of `columns` using `tile`'s keep mask, length,
     /// segment, and first offset. Rolls back the entire call on error.
     pub fn appendCols(self: *RowSet, columns: []const C.Column, tile: C.Tile) !usize {
+        var lane: usize = 0;
+        return self.appendSome(columns, tile, &lane, tile.len);
+    }
+
+    /// The same from lane `lane` on, until `most` rows are in. Leaves `lane` where the rest begins.
+    pub fn appendSome(self: *RowSet, columns: []const C.Column, tile: C.Tile, lane: *usize, most: usize) !usize {
         if (columns.len != self.cols.len) return error.SchemaMismatch;
         for (self.cols, columns) |dst, src| {
             if (dst.ty != columnType(src)) return error.SchemaMismatch;
@@ -879,7 +885,8 @@ pub const RowSet = struct {
 
         const src: Source = .{ .columns = columns };
         var added: usize = 0;
-        for (0..tile.len) |r| {
+        var r = lane.*;
+        while (r < tile.len and added < most) : (r += 1) {
             if (!valid(tile.keep, r)) continue;
             const pos: C.Position = .{
                 .segment = tile.segment,
@@ -889,6 +896,7 @@ pub const RowSet = struct {
             try self.positions.append(self.allocator, pos);
             added += 1;
         }
+        lane.* = r;
         return added;
     }
 

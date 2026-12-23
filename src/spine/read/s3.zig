@@ -42,7 +42,7 @@ pub const Object = struct {
     }
 };
 
-/// List with the driver's endpoint too. Match the CLI's single star in the last part of the name.
+/// Match the CLI's single star in the last part of the name.
 pub fn expand(t: *const store.Transport, a: A, path: []const u8) ![]const []const u8 {
     const star = std.mem.indexOfScalar(u8, path, '*') orelse {
         const one = try a.alloc([]const u8, 1);
@@ -54,10 +54,8 @@ pub fn expand(t: *const store.Transport, a: A, path: []const u8) ![]const []cons
     const url = try s3.Url.parse(path);
     const tail = path[star + 1 ..];
     const prefix = url.key[0 .. url.key.len - tail.len - 1];
-    var client = try s3.Client.init(a, credentialsFor(t, url), url.bucket);
-    defer client.deinit();
     var out: std.ArrayList([]const u8) = .empty;
-    for (try s3.listAll(a, &client, prefix)) |entry| {
+    for (try s3.listViaPool(t.io, t.pool, a, credentialsFor(t, url), url.bucket, prefix)) |entry| {
         const key = entry.key;
         if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
         if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;

@@ -462,3 +462,21 @@ test "spine read: a column only the filter needs is not fetched where the whole 
         }
     };
 }
+
+test "spine read: a pattern is listed and its files are read over one shared connection" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    // Not wanted: another ending, a file in a folder below, a name that differs before the star.
+    for ([_][]const u8{ "d/y b.parquet", "d/x.parquet", "d/x.csv", "d/below/x.parquet", "e/x.parquet" }) |key|
+        try f.server.serveBytes(key, f.bytes);
+    const src = try read.describe(&f.transport, arena.allocator(), "s3://bkt/d/*.parquet");
+    try t.expectEqual(2, src.paths.len);
+    try t.expectEqualStrings("s3://bkt/d/x.parquet", src.paths[0]);
+    try t.expectEqualStrings("s3://bkt/d/y b.parquet", src.paths[1]);
+    try t.expectEqual(8000, src.facts.?.rows.?);
+    try t.expectEqual(1, f.server.conns);
+    try t.expectError(error.NoFiles, read.describe(&f.transport, arena.allocator(), "s3://bkt/q/*.parquet"));
+}

@@ -116,7 +116,7 @@ test "first groups: the same as when all groups are made" {
         "SELECT k, sum(v) AS s FROM '{s}' GROUP BY k ORDER BY k NULLS FIRST LIMIT 3",
         "SELECT k, sum(v) AS s FROM '{s}' GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 3 OFFSET 4",
         "SELECT k, sum(v) AS s FROM '{s}' GROUP BY k ORDER BY k DESC NULLS FIRST LIMIT 1",
-        "SELECT k, count(*) AS n FROM '{s}' GROUP BY k ORDER BY k LIMIT 4000",
+        "SELECT d, count(*) AS n FROM '{s}' GROUP BY d ORDER BY d LIMIT 2500", // more than there are
         "SELECT k FROM '{s}' GROUP BY k ORDER BY k LIMIT 7",
         "SELECT DISTINCT k FROM '{s}' ORDER BY k LIMIT 7",
         "SELECT d, count(*) AS n FROM '{s}' GROUP BY d ORDER BY d LIMIT 5",

@@ -581,8 +581,9 @@ const Worker = struct {
     /// many matches waits here, on the stack, while the steps after it use what it has found so far.
     fn push(w: *Worker, i: usize, offer: c.Offer) anyerror!void {
         if (builtin.mode == .debug and offer == .tile) {
-            shapes.check(offer.tile, if (i == 0) w.arm.read else null) catch |err|
-                std.debug.panic("{t} in a tile that step {d} of an arm is given", .{ err, i });
+            const gaps = if (w.arm.read) |read| read.plan.unread.len > 0 else false;
+            const checked = if (i == 0) shapes.check(offer.tile, w.arm.read) else shapes.checkNext(offer.tile, gaps);
+            checked catch |err| std.debug.panic("{t} in a tile that step {d} of an arm is given", .{ err, i });
         }
         if (i == w.states.len) return w.arm.phase.publish(offer);
         const state = w.states[i];

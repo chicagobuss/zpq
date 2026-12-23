@@ -450,6 +450,15 @@ pub const Read = struct { schema: c.Schema, plan: c.ReadPlan };
 
 /// Whether a tile is one that every step has to take. It looks at each lane, so it is for tests and Debug.
 pub fn check(tile: c.Tile, read: ?Read) Illegal!void {
+    return checkWith(tile, read, false);
+}
+
+/// The same for one that a step hands on. What its reader left out since no step looks at it, `gaps`, is still missing.
+pub fn checkNext(tile: c.Tile, gaps: bool) Illegal!void {
+    return checkWith(tile, null, gaps);
+}
+
+fn checkWith(tile: c.Tile, read: ?Read, gaps: bool) Illegal!void {
     if (tile.len == 0) return error.EmptyTile;
     if (tile.keep.len > 0) {
         if (tile.keep.len != (tile.len + 63) / 64) return error.BitsOfKeep;
@@ -470,7 +479,7 @@ pub fn check(tile: c.Tile, read: ?Read) Illegal!void {
         switch (column.data) {
             .omitted => {
                 // Nobody reads it, or only the filter does, and the tile says that this filter is settled.
-                const from = read orelse return error.ColumnNotRead;
+                const from = read orelse if (gaps) continue else return error.ColumnNotRead;
                 const slot = from.plan.columns[id].column;
                 if (std.mem.indexOfScalar(c.ColumnId, from.plan.unread, slot) != null) continue;
                 const filter = from.plan.filter orelse return error.ColumnNotRead;
@@ -668,4 +677,5 @@ test "spine shapes: a tile that breaks a rule is told from one that only looks o
     plan.filter.?.only = &.{.of(0)};
     try t.expectError(error.ColumnNotRead, check(missing, .{ .schema = schema, .plan = plan }));
     try t.expectError(error.ColumnNotRead, check(missing, null)); // between steps every column is there
+    try checkNext(missing, true); // unless nobody looks at it
 }

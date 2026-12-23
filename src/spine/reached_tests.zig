@@ -77,6 +77,7 @@ fn reached(path: shapes.Path) Reached {
             .workers = 8,
             .memory = 16 << 20,
         } },
+        // Each worker keeps groups of its own up to 512 KB, which are up to about 12,000 of the 160,000 rows.
         .group_shared_by_key => .{ .by = .{
             .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
                 "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
@@ -84,8 +85,7 @@ fn reached(path: shapes.Path) Reached {
             \\{"low":0,"high":0.6000000000000001}
             \\{"low":0,"high":0.6000000000000001}
             ,
-            // Each worker keeps groups of its own up to 512 KB, about 5,000 of the 160,000 rows.
-            .rows = 80_000,
+            .rows = 60_000,
             .workers = 8,
             .memory = 32 << 20,
         } },
@@ -190,13 +190,15 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 2000,
         } },
+        // A block of the 2,048 rows in a row group goes by before there are keys to compare with.
         .sort_topk_dict => .{ .by = .{
-            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k ORDER BY k DESC LIMIT 2",
+            .sql = "SELECT l_returnflag, count(*) AS n FROM " ++ T ++
+                "lineitem.parquet' GROUP BY l_returnflag ORDER BY l_returnflag DESC LIMIT 2",
             .answer =
-            \\{"k":"zeta","s":1293200}
-            \\{"k":"omega","s":778302}
+            \\{"l_returnflag":"R","n":2000}
+            \\{"l_returnflag":"N","n":2000}
             ,
-            .rows = 8000,
+            .rows = 1000,
             .also = .first_keys_only,
         } },
         .first_keys_only => .{ .by = .{

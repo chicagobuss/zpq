@@ -180,11 +180,11 @@ const Planner = struct {
         return p.arm(sealed.*.?);
     }
 
-    /// Which of these keys are a column of their input just as it is.
-    fn slotsOf(p: *const Planner, keys: []const c.ProgramId) ![]const ?usize {
+    /// Which of these keys are a column of their input just as it is, and one that is held.
+    fn slotsOf(p: *const Planner, keys: []const c.ProgramId, held: []const bool) ![]const ?usize {
         const slots = try p.arena.alloc(?usize, keys.len);
         for (slots, keys) |*slot, key| slot.* = switch (p.programs.of(key).does) {
-            .column => |column| column,
+            .column => |column| if (held[column]) column else null,
             else => null,
         };
         return slots;
@@ -206,8 +206,11 @@ const Planner = struct {
             },
             .join => |join| {
                 // Its other side comes first, since the reads of this one can already keep to its keys.
-                const does = try p.otherSide(join, relation.inputs[1]);
-                const probe: c.ProbePlan = .{ .keys = join.left_keys, .does = does };
+                const width = p.relationAt(relation.inputs[0]).schema.len;
+                const out = try p.sidesOf(join.out.?, width);
+                const reads = if (join.residual) |residual| try p.sidesOf(p.programs.of(residual).reads, width) else &.{};
+                const does = try p.otherSide(join, relation.inputs[1], &.{ out, reads });
+                const probe: c.ProbePlan = .{ .keys = join.left_keys, .does = does, .out = out, .reads = reads };
                 const held = probe.held();
                 const from = try p.arms(relation.inputs[0]);
                 for (from) |*one| {
@@ -245,15 +248,35 @@ const Planner = struct {
         }
     }
 
-    /// The phase that seals what `join` has to know of its other side, and what is done with that.
-    fn otherSide(p: *Planner, join: c.Join, id: c.RelationId) !c.ProbePlan.Does {
+    /// Columns of a pair of rows, of which the first `width` are the left row's.
+    fn sidesOf(p: *const Planner, slots: []const usize, width: usize) ![]const c.ProbePlan.From {
+        const sides = try p.arena.alloc(c.ProbePlan.From, slots.len);
+        for (sides, slots) |*side, slot| side.* = if (slot < width) .{ .this = slot } else .{ .held = slot - width };
+        return sides;
+    }
+
+    /// The phase that seals what `join` has to know of its other side, and what is done with that. Of a held row only
+    /// the columns in `used` are ever looked at.
+    fn otherSide(p: *Planner, join: c.Join, id: c.RelationId, used: []const []const c.ProbePlan.From) !c.ProbePlan.Does {
         const from = try p.arms(id);
         if (join.asksOnlyForKeys()) {
             const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = try p.spanOf(id, join.right_keys) };
             const keys: c.Sealed(c.Keys) = .{ .step = try p.phase(from, id, &.{}, .{ .keys = plan }) };
             return .{ .keep = .{ .table = keys, .when = whenOf(join.kind) } };
         }
-        const plan: c.BuildPlan = .{ .keys = join.right_keys, .key_slots = try p.slotsOf(join.right_keys) };
+        const needed = try p.arena.alloc(bool, p.relationAt(id).schema.len);
+        @memset(needed, false);
+        for (used) |columns| for (columns) |column| switch (column) {
+            .this => {},
+            .held => |slot| needed[slot] = true,
+        };
+        var holds: std.ArrayList(usize) = .empty;
+        for (needed, 0..) |one, slot| if (one) try holds.append(p.arena, slot);
+        const plan: c.BuildPlan = .{
+            .keys = join.right_keys,
+            .holds = holds.items,
+            .key_slots = try p.slotsOf(join.right_keys, needed),
+        };
         const matches: c.Sealed(c.Matches) = .{ .step = try p.phase(from, id, &.{}, .{ .build = plan }) };
         return switch (join.kind) {
             .inner => .{ .pair = .{ .table = matches, .unmatched = .drop, .also = join.residual } },
@@ -396,7 +419,8 @@ const Planner = struct {
             },
             .join => {
                 const left = relation.inputs[0];
-                return if (slot < p.relationAt(left).schema.len) p.origin(left, slot) else null;
+                const at = relation.does.join.out.?[slot];
+                return if (at < p.relationAt(left).schema.len) p.origin(left, at) else null;
             },
             else => return null,
         }

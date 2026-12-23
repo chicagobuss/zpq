@@ -147,14 +147,15 @@ pub const Query = struct {
             },
         }
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound, q.programs.diag);
-        q.bound = try joins.ordered(arena, &q.programs, q.bound);
-        q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
-        q.answer = try answerOf(arena, &q.bound, &q.plan);
-        const sources = try arena.alloc([]const parquet.Element, q.answer.len);
+        // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
+        const sources = try arena.alloc([]const parquet.Element, q.bound.relations[q.bound.root.index()].schema.len);
         for (sources, 0..) |*dst, slot| {
             const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
             dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
         }
+        q.bound = try joins.ordered(arena, &q.programs, q.bound);
+        q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
+        q.answer = try answerOf(arena, &q.bound, &q.plan);
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;

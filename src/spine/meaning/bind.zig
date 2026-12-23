@@ -107,6 +107,42 @@ pub fn bindNode(
     };
 }
 
+/// The same query once its joins are in their order: each now says which columns of its rows go on, so nothing is held
+/// or handed on that is only there for a key or a condition before it. The last relation keeps all its columns.
+pub fn narrowed(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    const relations = try arena.dupe(c.Bound.Relation, bound.relations);
+    for (relations) |*relation| if (relation.does == .join) {
+        relation.does.join.out = try passedOn(arena, programs, bound.relations, relation.*);
+    };
+    const wanted = try arena.alloc(bool, relations[bound.root.index()].schema.len);
+    @memset(wanted, true);
+    const scalars = try arena.dupe(c.Bound.Scalar, bound.scalars);
+    _ = try prune(arena, bound.sources, relations, bound.root, programs, wanted, scalars);
+    var out = bound;
+    out.relations = relations;
+    out.scalars = scalars;
+    return out;
+}
+
+/// All columns of a join's rows, but a key of its right side as that of the left one where both are the same. That side
+/// needn't be held for it then.
+fn passedOn(arena: std.mem.Allocator, programs: *const Programs, all: []const c.Bound.Relation, relation: c.Bound.Relation) ![]const usize {
+    const out = try arena.alloc(usize, relation.schema.len);
+    for (out, 0..) |*slot, i| slot.* = i;
+    const join = relation.does.join;
+    if (join.kind != .inner) return out;
+    const width = all[relation.inputs[0].index()].schema.len;
+    for (join.left_keys, join.right_keys) |left_id, right_id| {
+        const left = programs.of(left_id);
+        const right = programs.of(right_id);
+        if (left.does != .column or right.does != .column or !left.field.meaning.eql(right.field.meaning)) continue;
+        // 0.0 and -0.0 are equal keys, and so is a NaN of any kind.
+        if (left.field.lane() == .double) continue;
+        out[width + right.does.column] = left.does.column;
+    }
+    return out;
+}
+
 const Kept = struct { relations: []c.Bound.Relation, root: c.RelationId };
 
 /// Which relations `root` and every scalar subquery are made of. A filter that moved below a join left the old join behind.
@@ -220,7 +256,14 @@ fn prune(
                 .source => {},
                 .rows => |rp| if (rp.project == null) Need.same(inputs[0], own, &changed),
                 .group => for (own) |*need| need.raise(.value, &changed),
-                .join => {
+                .join => |join| if (join.out) |out| {
+                    // A key may need a column's value where whoever reads it afterwards only asks for its presence.
+                    const left = inputs[0].len;
+                    for (out, own) |slot, need| {
+                        const from = if (slot < left) &inputs[0][slot] else &inputs[1][slot - left];
+                        from.raise(need, &changed);
+                    }
+                } else {
                     Need.same(inputs[0], own[0..inputs[0].len], &changed);
                     if (own.len > inputs[0].len) Need.same(inputs[1], own[inputs[0].len..], &changed);
                 },
@@ -255,7 +298,8 @@ fn prune(
                 .window => |window| maps[rel.inputs[0].index()][window.kept[slot]].?.presence,
                 .join, .sort => passed: {
                     const left = maps[rel.inputs[0].index()];
-                    const from = if (slot < left.len) left[slot] else maps[rel.inputs[1].index()][slot - left.len];
+                    const at = if (rel.does == .join and rel.does.join.out != null) rel.does.join.out.?[slot] else slot;
+                    const from = if (at < left.len) left[at] else maps[rel.inputs[1].index()][at - left.len];
                     break :passed from.?.presence;
                 },
                 .group, .union_all => unreachable,
@@ -307,7 +351,7 @@ fn prune(
             .group, .join, .sort, .union_all => {},
         }
         var join_map: []const ?Place = &.{};
-        if (rel.does == .join and rel.does.join.residual != null) {
+        if (rel.does == .join and (rel.does.join.residual != null or rel.does.join.out != null)) {
             const left_map = maps[rel.inputs[0].index()];
             const right_map = maps[rel.inputs[1].index()];
             const left_new_w = relations[rel.inputs[0].index()].schema.len;
@@ -317,6 +361,13 @@ fn prune(
                 dst.* = if (m) |place| .{ .slot = place.slot + left_new_w, .presence = place.presence } else null;
             }
             join_map = buf;
+            if (rel.does.join.out) |out| {
+                const still = try arena.alloc(usize, kept);
+                for (out, map.*) |slot, to| if (to) |place| {
+                    still[place.slot] = buf[slot].?.slot;
+                };
+                rel.does.join.out = still;
+            }
         }
         const Remap = struct {
             programs: *Programs,

@@ -36,7 +36,7 @@ comptime {
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 4);
-    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 3);
@@ -45,8 +45,8 @@ comptime {
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.KeysPlan).@"struct".field_names.len == 2);
-    std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 2);
-    std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
 }
 
@@ -214,6 +214,7 @@ pub const Programs = struct {
                     .left_keys = left_keys,
                     .right_keys = right_keys,
                     .residual = residual,
+                    .out = j.out,
                 } } else {};
             },
             .window => |w| {

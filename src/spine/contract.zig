@@ -493,6 +493,10 @@ pub const Join = struct {
     left_keys: []const ProgramId,
     right_keys: []const ProgramId,
     residual: ?ProgramId = null,
+    /// The columns of a row that goes on, counted over the left side's and then the right side's. SEMI, ANTI and NOT IN
+    /// have only the left side's. Null for all of them, in their order: so the binder leaves it, since joins can change
+    /// places until `joins.ordered` is through.
+    out: ?[]const usize = null,
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.
@@ -532,7 +536,10 @@ pub const KeysPlan = struct {
 /// Seals `Matches`.
 pub const BuildPlan = struct {
     keys: []const ProgramId,
-    /// For each key the column of the step's input that it is, as that input stands here. Null for a key that has to
+    /// The columns of the step's input that are held, in their order. The others are there only for the keys. A held row
+    /// has a place for them too, so that all count its columns alike, but nothing is in it.
+    holds: []const usize,
+    /// For each key the held column of the step's input that it is, as that input stands here. Null for a key that has to
     /// be worked out. A step keeps such a column only once. It never goes by a tile for this: a program may return the
     /// memory of a column for one tile, where it changes nothing, and other memory for the next.
     key_slots: []const ?usize,
@@ -540,6 +547,12 @@ pub const BuildPlan = struct {
 pub const ProbePlan = struct {
     keys: []const ProgramId,
     does: Does,
+    /// The columns of a row that goes on, and those that `also` reads. Nobody looks at the others.
+    out: []const From,
+    reads: []const From = &.{},
+
+    /// A column of this side's row or of the held one's.
+    pub const From = union(enum) { this: usize, held: usize };
 
     pub const Does = union(enum) {
         /// A row stays or goes, by whether its key is there.

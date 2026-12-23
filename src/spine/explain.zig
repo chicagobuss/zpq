@@ -182,6 +182,9 @@ pub const Explain = struct {
                 .build => |build| {
                     try e.out.writeAll("table of ");
                     try e.list(build.keys);
+                    for (build.holds, 0..) |slot, i| {
+                        try e.out.print("{s}{s}", .{ if (i > 0) ", " else " with ", one.schema[slot].name });
+                    }
                 },
                 .probe => |probe| {
                     const kind = switch (probe.does) {

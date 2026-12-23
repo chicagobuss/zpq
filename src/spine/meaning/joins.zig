@@ -9,20 +9,25 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const order = @import("../../core/expr/join_order.zig");
+const bind = @import("bind.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
-/// The same query with its joins in that order. Everything above a join finds its columns where they were.
+/// The same query with its joins in that order, and each says which columns of its rows go on.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    for (bound.relations) |relation| {
+        if (relation.does == .join) break;
+    } else return bound;
     const out = try inOrder(arena, programs, bound);
     for (out.relations) |relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
         Diag.set(programs.diag, "", .{ .unsupported = .of("A join without an equality between its tables") });
         return error.UnsupportedQuery;
     };
-    return out;
+    return bind.narrowed(arena, programs, out);
 }
 
+/// Everything above a join finds its columns where they were.
 fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
     const old = bound.relations;
     for (old) |relation| {

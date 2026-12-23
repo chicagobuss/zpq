@@ -181,3 +181,29 @@ test "spine read: a row that a join leaves out still fails where a step before t
         try t.expectEqual(0, counts.take(.keys_asked));
     }
 }
+
+test "spine read: a probe that isn't asked again still passes on only the columns that are needed" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "k IN (SELECT k FROM '" ++ file ++ "' WHERE id < 500)";
+    const Shown = struct { sql: []const u8, few: bool = false };
+    for ([_]Shown{
+        // Nobody needs `k` after its probe, so the second probe finds `id` where `k` was.
+        .{ .sql = "SELECT id FROM '" ++ file ++ "' a WHERE " ++ first ++ " AND id IN (SELECT id FROM '" ++ file ++ "')" },
+        // A join stands in between. It leaves so few rows that they go on without gaps.
+        .{ .few = true, .sql = "SELECT a.id FROM '" ++ file ++ "' a JOIN (SELECT id AS i FROM '" ++ file ++
+            "' WHERE id % 50 = 3) b ON a.id = b.i WHERE a." ++ first },
+    }) |shown| {
+        errdefer std.debug.print("{s}\n", .{shown.sql});
+        var want: std.Io.Writer.Allocating = .init(a);
+        for (0..rows) |id| {
+            if (Of.early(id) and (!shown.few or id % 50 == 3)) try want.writer.print("{{\"id\":{d}}}\n", .{id});
+        }
+        for ([_]usize{ 1, 4 }) |workers| for ([_]?usize{ null, 64 << 20 }) |memory| {
+            _ = counts.take(.keys_asked);
+            try t.expectEqualStrings(want.written(), try run(a, shown.sql, workers, memory));
+            try t.expect(counts.take(.keys_asked) > 0);
+        };
+    }
+}

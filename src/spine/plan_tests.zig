@@ -195,23 +195,53 @@ fn refusal(sql: []const u8, want: anyerror) !Diag {
     return diag;
 }
 
-test "plan: the table of a join knows which of its keys are columns, and where they stand in its input" {
+test "plan: a join holds of its other side what is read later, and a key as the side that is read has it" {
+    const Side = std.meta.Tag(c.ProbePlan.From);
+    const none: ?usize = null;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    defer lp.arena_destroy(parse);
-    var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-    // Of the table only its third column is read. One CAST changes values and the other doesn't, but both are worked out.
-    const sql = "SELECT count(*) AS n FROM far JOIN t ON far.d = t.d AND far.a = CAST(t.d AS BIGINT) AND far.d = CAST(t.d AS DOUBLE)";
-    const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
-    const bound = try joins.ordered(arena.allocator(), &programs, written);
-    const plan = try choose.choose(arena.allocator(), &bound, &programs, .{});
-    for (plan.attempts) |attempt| {
-        const build = for (attempt.steps) |step| {
-            if (step.op == .build) break step;
-        } else return error.NoTable;
-        try t.expectEqual(1, build.schema.len);
-        try t.expectEqualSlices(?usize, &.{ 0, null, null }, build.op.build.key_slots);
+    for ([_]struct { []const u8, []const []const u8, []const ?usize, []const Side }{
+        // Nothing of a row is read, only how many there are. One CAST changes values and the other doesn't, but both are
+        // worked out.
+        .{
+            "SELECT count(*) AS n FROM far JOIN t ON far.d = t.d AND far.a = CAST(t.d AS BIGINT) AND far.d = CAST(t.d AS DOUBLE)",
+            &.{},
+            &.{ none, none, none },
+            &.{},
+        },
+        // 0.0 is as good a key as -0.0, but it isn't the same.
+        .{
+            "SELECT t.d FROM far JOIN t ON far.d = t.d AND far.a = CAST(t.d AS BIGINT) AND far.d = CAST(t.d AS DOUBLE)",
+            &.{"d"},
+            &.{ 0, none, none },
+            &.{.held},
+        },
+        .{ "SELECT dim.k, dim.name FROM t JOIN dim ON t.a = dim.k", &.{"name"}, &.{none}, &.{ .this, .held } },
+        // Without a match there is no k, whatever a says.
+        .{ "SELECT dim.k, dim.name FROM t LEFT JOIN dim ON t.a = dim.k", &.{ "k", "name" }, &.{0}, &.{ .held, .held } },
+        // What only the rest of the condition reads is held for that and goes no further.
+        .{ "SELECT t.a FROM t LEFT JOIN dim ON t.a = dim.k AND t.d < dim.rate", &.{"rate"}, &.{none}, &.{.this} },
+        .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM dim WHERE k = t.a AND rate < t.d)", &.{"rate"}, &.{none}, &.{.this} },
+    }) |case| {
+        const sql, const holds, const key_slots, const out = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{});
+        for (plan.attempts) |attempt| {
+            const probe = for (attempt.steps) |step| {
+                if (step.op == .probe) break step.op.probe;
+            } else return error.NoProbe;
+            const build = attempt.steps[probe.held().index()];
+            try t.expectEqual(holds.len, build.op.build.holds.len);
+            for (holds, build.op.build.holds) |name, slot| try t.expectEqualStrings(name, build.schema[slot].name);
+            try t.expectEqualSlices(?usize, key_slots, build.op.build.key_slots);
+            try t.expectEqual(out.len, probe.out.len);
+            for (out, probe.out) |side, from| try t.expectEqual(side, std.meta.activeTag(from));
+        }
     }
 }
 
@@ -314,7 +344,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
         \\    [1] where rate > 1.0
-        \\    =>    [2] table of k
+        \\    =>    [2] table of k with name
         \\  phase 1
         \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
         \\    [4] where d < 3.0
@@ -344,7 +374,7 @@ test "plan: a left join keeps rows without a match, so the read gets only what t
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
         \\    [1] where rate > 1.0
-        \\    =>    [2] table of k
+        \\    =>    [2] table of k with name
         \\  phase 1
         \\    from [3] far (a, b), b = 'x'; the filter asks no more than this
         \\    [4] where b = 'x'
@@ -367,21 +397,21 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\3: 2, 0 -> inner join on k = k
         \\4: 3, 1 -> inner join on name = name
         \\5: 4 -> where rate < rate
-        \\6: 5 -> select k, name, rate, name, rate, k, name, rate
+        \\6: 5 -> select name, rate
         \\7: 6 -> select name, rate
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] small (name, rate)
-        \\    =>    [1] table of name
+        \\    =>    [1] table of name with rate
         \\  phase 1
         \\    from [2] small (k, name, rate)
-        \\    =>    [3] table of k
+        \\    =>    [3] table of k with name, rate
         \\  phase 2
         \\    from [4] large (k, name, rate), k only as found in [3], name only as found in [1]
         \\    [5] inner join with [3] on k
         \\    [6] inner join with [1] on name
         \\    [7] where rate < rate
-        \\    [8] select k, name, rate, name, rate, k, name, rate
+        \\    [8] select name, rate
         \\    [9] select name, rate
         \\    =>    [10] in input order
         \\
@@ -396,7 +426,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\2: 1 -> select k, count(*)
         \\3: large (k)
         \\4: 3, 2 -> inner join on k = k
-        \\5: 4 -> select k, n, k
+        \\5: 4 -> select n, k
         \\6: 5 -> select n, k
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
@@ -405,11 +435,11 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select k, count(*)
-        \\    =>    [3] table of k
+        \\    =>    [3] table of k with n
         \\  phase 2
         \\    from [4] large (k), k only as found in [3]
         \\    [5] inner join with [3] on k
-        \\    [6] select k, n, k
+        \\    [6] select n, k
         \\    [7] select n, k
         \\    =>    [8] in input order
         \\
@@ -450,7 +480,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\2: large (k)
         \\3: 0, 2 -> inner join on k = k
         \\4: 3, 1 -> inner join on k = k
-        \\5: 4 -> select k, k, k
+        \\5: 4 -> select k
         \\6: 5 -> select k
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
@@ -463,7 +493,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\    from [4] small (k), k only as found in [3], k only as found in [1]
         \\    [5] inner join with [3] on k
         \\    [6] inner join with [1] on k
-        \\    [7] select k, k, k
+        \\    [7] select k
         \\    [8] select k
         \\    =>    [9] in input order
         \\
@@ -640,6 +670,7 @@ test "plan: keys get their bits while they are read only if the footers say they
             .kind = .semi,
             .left_keys = &.{key},
             .right_keys = &.{right},
+            .out = &.{0},
         } } };
         const bound: c.Bound = .{ .sources = sources, .relations = &relations, .evaluator = undefined, .root = .of(2) };
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .scan_all = case.scan_all });
@@ -702,7 +733,8 @@ test "plan: what a group keeps for a sum goes by what is added, not by the type 
     const a = arena.allocator();
     var programs: Programs = .{ .arena = a, .parse = parse };
     const sql = "SELECT b, count(*) AS n, count(a) AS m, sum(a) AS s, sum(d) AS u FROM few GROUP BY b";
-    const bound = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+    const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+    const bound = try joins.ordered(a, &programs, written);
     const plan = try choose.choose(a, &bound, &programs, .{});
     const calls = for (bound.relations) |relation| {
         if (relation.does == .group) break relation.does.group.calls;
@@ -808,7 +840,7 @@ test "plan: what two read is worked out once" {
         \\    =>    [3] in input order
         \\  phase 2
         \\    from [3] what it holds
-        \\    =>    [4] table of a
+        \\    =>    [4] table of a with s
         \\  phase 3
         \\    from [3] what it holds
         \\    [5] inner join with [4] on a
@@ -1165,7 +1197,7 @@ test "plan: the best row groups come first where the first key is a column and n
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] dim (k, name)
-        \\    =>    [1] table of k
+        \\    =>    [1] table of k with name
         \\  phase 1
         \\    from [2] t (a, d), a only as found in [1]; smallest d first
         \\    [3] inner join with [1] on a
@@ -1305,7 +1337,8 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
         // With one worker and no limit there is nothing that could go better another time.
         const once = settings.workers == 1 and settings.memory == null;
@@ -1326,7 +1359,8 @@ test "plan: a fixed attempt asks a store for one row group at a time, and as muc
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, "SELECT a FROM far", .{});
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, "SELECT a FROM far", .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = workers, .memory = memory });
         for (plan.attempts) |attempt| {
             const window = attempt.steps[0].op.read.window;
@@ -1357,7 +1391,8 @@ test "plan: how much memory there is doesn't decide whether a file is read best 
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = memory });
         // What memory leads to from the first attempt on.
         var at: ?usize = 0;
@@ -1814,7 +1849,8 @@ fn quickLoop(sql: []const u8) !std.meta.Tag(c.GroupPlan.Loop) {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-    const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+    const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+    const bound = try joins.ordered(arena.allocator(), &programs, written);
     const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2 });
     return for (plan.attempts[0].steps) |step| {
         if (step.op == .group) break step.op.group.loop;
@@ -3283,7 +3319,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] dim (k, name, rate)
-        \\    =>    [1] table of k
+        \\    =>    [1] table of k with name, rate
         \\  phase 1
         \\    from [2] far (a, b), a only as found in [1]
         \\    [3] inner join with [1] on a
@@ -3616,7 +3652,8 @@ test "plan: uncorrelated scalar subqueries bind typed slots, show in explain, an
     // 2. LIMIT 0 still schedules the independent scalar phase eagerly before the 0-arm limit phase.
     {
         var programs: Programs = .{ .arena = aa, .parse = parse };
-        const bound = try bind.bind(aa, &programs, .{ .describe = describe }, "SELECT a, (SELECT max(k) FROM dim) AS m FROM t LIMIT 0", .{});
+        const written = try bind.bind(aa, &programs, .{ .describe = describe }, "SELECT a, (SELECT max(k) FROM dim) AS m FROM t LIMIT 0", .{});
+        const bound = try joins.ordered(aa, &programs, written);
         const plan = try choose.choose(aa, &bound, &programs, .{});
         const att = plan.attempts[0];
         try t.expectEqual(@as(usize, 1), bound.scalars.len);

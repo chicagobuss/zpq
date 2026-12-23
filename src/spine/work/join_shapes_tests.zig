@@ -50,8 +50,8 @@ fn isLess(a: ?rows.Value, b: ?rows.Value) ?bool {
     return (a orelse return null).int < (b orelse return null).int;
 }
 
-/// `span`: the keys that are asked for got their bits while they were read.
-const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false, span: bool = false };
+/// `span`: the keys that are asked for got their bits while they were read. `few`: not all columns go on.
+const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false, span: bool = false, few: bool = false };
 const plans = plans: {
     var out: []const Plan = &.{};
     for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } }) |keys| {
@@ -65,6 +65,9 @@ const plans = plans: {
     for ([_]c.Join.Kind{ .semi, .anti, .not_in }) |how| {
         out = out ++ [_]Plan{.{ .kind = how, .keys = &.{kind}, .span = true }};
     }
+    for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| for ([_]bool{ false, true }) |also| {
+        for ([_][]const usize{ &.{name}, &.{kind} }) |keys| out = out ++ [_]Plan{.{ .kind = how, .keys = keys, .rest = also, .few = true }};
+    };
     break :plans out;
 };
 
@@ -154,9 +157,23 @@ fn idsOf(comptime keys: []const usize) []const c.ProgramId {
 
 const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
 
+/// The columns that go on if all do, and if few do. One of them comes twice then, and no key is among them.
+fn goesOn(comptime plan: Plan) []const c.ProbePlan.From {
+    const both = plan.kind == .inner or plan.kind == .left;
+    if (plan.few) return if (both) &.{ .{ .held = number }, .{ .this = number }, .{ .held = number } } else &.{ .{ .this = number }, .{ .this = v } };
+    comptime var out: []const c.ProbePlan.From = &.{};
+    inline for (0..schema.len) |slot| out = out ++ [_]c.ProbePlan.From{.{ .this = slot }};
+    if (both) inline for (0..schema.len) |slot| {
+        out = out ++ [_]c.ProbePlan.From{.{ .held = slot }};
+    };
+    return out;
+}
+
 /// What a join holds of its other side: the rows, or only the keys.
 const Held = struct {
     rows: c.RunningStep,
+    /// The rows with only the columns that `Plan.few` and `rest` read.
+    few: c.RunningStep,
     keys: c.RunningStep,
     /// The keys as if a footer had said where they lie, if they lie close together.
     span: ?c.RunningStep,
@@ -169,34 +186,44 @@ const Held = struct {
         comptime var slots: []const ?usize = &.{};
         inline for (keys) |key| slots = slots ++ [_]?usize{key};
         const ids = comptime idsOf(keys);
-        const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = .{ .keys = ids, .key_slots = slots } } };
+        const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = .{
+            .keys = ids,
+            .holds = &.{ name, size, kind, far, v, number },
+            .key_slots = slots,
+        } } };
         const all = try join.startBuild(step, &.{}, own, workers, evaluator);
         errdefer all.deinit(all.ctx);
         var only = step;
+        only.op = .{ .build = .{ .keys = ids, .holds = &.{ v, number }, .key_slots = &@as([keys.len]?usize, @splat(null)) } };
+        const few = try join.startBuild(only, &.{}, own, workers, evaluator);
+        errdefer few.deinit(few.ctx);
         only.op = .{ .keys = .{ .keys = ids } };
         const some = try join.startBuild(only, &.{}, own, workers, evaluator);
         errdefer some.deinit(some.ctx);
         only.op.keys.span = .{ .lo = -5, .hi = 2000 };
         const close = keys.len == 1 and keys[0] == kind;
-        return .{ .rows = all, .keys = some, .span = if (close) try join_span.start(only, &.{}, own, workers, evaluator) else null };
+        return .{ .rows = all, .few = few, .keys = some, .span = if (close) try join_span.start(only, &.{}, own, workers, evaluator) else null };
     }
 
     fn deinit(h: Held) void {
         h.rows.deinit(h.rows.ctx);
+        h.few.deinit(h.few.ctx);
         h.keys.deinit(h.keys.ctx);
         if (h.span) |span| span.deinit(span.ctx);
     }
 
     fn take(h: Held, workers: usize, tile: c.Tile) !void {
         try collect(h.rows, workers, tile);
+        try collect(h.few, workers, tile);
         try collect(h.keys, workers, tile);
         if (h.span) |span| try collect(span, workers, tile);
     }
 
-    /// The products of steps 0, 1 and 2. Without a span the last one is that of step 1 again.
+    /// The products of steps 0 to 3. Without a span that of step 2 is step 1's again.
     fn sealed(h: Held, workers: usize) !Products {
         const keys = try seal(h.keys, workers);
-        return .{ try seal(h.rows, workers), keys, if (h.span) |span| try seal(span, workers) else keys };
+        const span = if (h.span) |span| try seal(span, workers) else keys;
+        return .{ try seal(h.rows, workers), keys, span, try seal(h.few, workers) };
     }
 };
 
@@ -218,7 +245,7 @@ fn seal(step: c.RunningStep, workers: usize) !c.Product {
     return (try step.seal(step.ctx)).sealed;
 }
 
-const Products = [3]c.Product;
+const Products = [4]c.Product;
 
 const Probe = struct {
     step: c.RunningStep,
@@ -226,6 +253,7 @@ const Probe = struct {
     want: []const Pair,
     probe: c.Tile,
     build: c.Tile,
+    out: []const c.ProbePlan.From,
     done: usize = 0,
 
     /// It hands out few rows at once, so that it has to go on in the middle of a block and among one row's partners.
@@ -242,32 +270,42 @@ const Probe = struct {
         build: c.Tile,
     ) !Probe {
         const both = plan.kind == .inner or plan.kind == .left;
+        const out = comptime goesOn(plan);
         const keys = comptime idsOf(plan.keys);
         const also = if (plan.rest) rest else null;
         const bound: c.Join = .{ .kind = plan.kind, .left_keys = keys, .right_keys = keys, .residual = also };
-        const rows_of: c.Sealed(c.Matches) = .{ .step = .of(0) };
+        const rows_of: c.Sealed(c.Matches) = .{ .step = .of(if (plan.few) 3 else 0) };
         const when: c.ProbePlan.When = switch (plan.kind) {
             .anti => .not_there,
             .not_in => .not_in,
             else => .there,
         };
-        const op: c.ProbePlan = .{ .keys = keys, .does = if (bound.asksOnlyForKeys())
+        const reads: []const c.ProbePlan.From = if (plan.rest) &.{ .{ .this = v }, .{ .held = v } } else &.{};
+        const op: c.ProbePlan = .{ .keys = keys, .out = out, .reads = reads, .does = if (bound.asksOnlyForKeys())
             .{ .keep = .{ .table = .{ .step = .of(if (plan.span) 2 else 1) }, .when = when } }
         else if (both)
             .{ .pair = .{ .table = rows_of, .unmatched = if (plan.kind == .left) .nulls else .drop, .also = also } }
         else
             .{ .keep_if = .{ .table = rows_of, .when = when, .also = also } } };
         const step: c.Step = .{
-            .relation = .of(3),
-            .inputs = &.{ .of(0), .of(1), .of(2) },
-            .schema = if (both) schema ++ schema else schema,
+            .relation = .of(4),
+            .inputs = &.{ .of(0), .of(1), .of(2), .of(3) },
+            .schema = comptime schema: {
+                var fields: []const c.Field = &.{};
+                for (out) |from| fields = fields ++ [_]c.Field{schema[
+                    switch (from) {
+                        inline else => |slot| slot,
+                    }
+                ]};
+                break :schema fields;
+            },
             .op = .{ .probe = op },
         };
         const running = if (op.does == .keep)
             try join_keep.start(step, &held, memory, 1, evaluator)
         else
             try join.startProbeWith(step, &held, memory, 1, evaluator, 700);
-        return .{ .step = running, .plan = plan, .want = want, .probe = probe, .build = build };
+        return .{ .step = running, .plan = plan, .want = want, .probe = probe, .build = build, .out = out };
     }
 
     fn take(p: *Probe, tile: c.Tile) !void {
@@ -288,15 +326,15 @@ const Probe = struct {
             if (!c.isSet(got.keep, i)) continue;
             try t.expect(p.done < p.want.len);
             const pair = p.want[p.done];
-            for (got.columns, 0..) |column, at| {
-                const its = at % schema.len;
-                if (!every and its != number) continue;
-                const want = if (at < schema.len)
-                    rows.value(p.probe.columns[its], pair.row)
-                else if (pair.with) |with|
-                    rows.value(p.build.columns[its], with)
-                else
-                    null;
+            try t.expectEqual(p.out.len, got.columns.len);
+            for (got.columns, p.out, 0..) |column, from, at| {
+                const want = switch (from) {
+                    .this => |its| if (every or its == number) rows.value(p.probe.columns[its], pair.row) else continue,
+                    .held => |its| if (!every and its != number) continue else if (pair.with) |with|
+                        rows.value(p.build.columns[its], with)
+                    else
+                        null,
+                };
                 const value = rows.value(column, i);
                 const same = if (want) |x| if (value) |y| x.equal(y) else false else value == null;
                 if (!same) {

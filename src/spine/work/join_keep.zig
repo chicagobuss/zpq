@@ -143,6 +143,7 @@ pub fn start(step: C.Step, products: []const C.Product, lease: C.Lease, workers:
         .a = a,
         .step = keep.step,
         .keys = plan.keys,
+        .out = plan.out,
         .evaluator = evaluator,
         .bytes = lease.bytes,
         .workers = try a.alloc(Keep.Worker, workers),
@@ -160,6 +161,7 @@ const Keep = struct {
     a: Allocator,
     step: ?C.StepId,
     keys: []const C.ProgramId,
+    out: []const C.ProbePlan.From,
     evaluator: C.Evaluator,
     bytes: usize,
     workers: []Worker,
@@ -176,20 +178,21 @@ const Keep = struct {
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.shared;
-            if (s.step) |own| if (std.mem.indexOfScalar(C.StepId, input.asked, own) != null) {
-                var out = input;
-                out.passed_filter = null;
-                return .{ .output = .{ .tile = out } };
-            };
             w.scratch.clear();
             const a = w.scratch.allocator();
-            const keys = try a.alloc(C.Column, s.keys.len);
-            for (keys, s.keys) |*key, program| key.* = try s.evaluator.eval(program, input, .{ .allocator = a, .bytes = s.bytes });
-            const stay: Bits = try .of(a, input);
-            try w.asking.ask(keys, input.len, input.segment, stay.words);
             var out = input;
             out.passed_filter = null;
-            out.keep = stay.keep(input.len) orelse return .{};
+            const asked = if (s.step) |own| std.mem.indexOfScalar(C.StepId, input.asked, own) != null else false;
+            if (!asked) {
+                const keys = try a.alloc(C.Column, s.keys.len);
+                for (keys, s.keys) |*key, program| key.* = try s.evaluator.eval(program, input, .{ .allocator = a, .bytes = s.bytes });
+                const stay: Bits = try .of(a, input);
+                try w.asking.ask(keys, input.len, input.segment, stay.words);
+                out.keep = stay.keep(input.len) orelse return .{};
+            }
+            const columns = try a.alloc(C.Column, s.out.len);
+            for (columns, s.out) |*column, from| column.* = input.columns[from.this];
+            out.columns = columns;
             return .{ .output = .{ .tile = out } };
         }
     };

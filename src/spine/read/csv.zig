@@ -3,6 +3,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const scan = @import("../../core/csv/scan.zig");
 const types = @import("../../core/csv/types.zig");
+const trues = @import("parquet.zig").trues;
 const lanesKept = @import("cuts.zig").lanesKept;
 const CsvConfig = @import("snapshot.zig").CsvConfig;
 const A = std.mem.Allocator;
@@ -70,10 +71,15 @@ pub const Batch = struct {
             return .{ .tile = .{ .columns = &.{}, .len = n } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (plan.columns, cols) |id, *col| {
+        for (plan.columns, cols) |slot, *col| {
+            const id = slot.column;
             if (id.index() >= b.schema.len) return error.BadColumn;
             const bits = try a.alloc(u64, (n + 63) / 64);
             @memset(bits, 0);
+            if (slot.wants == .presence) {
+                col.* = .{ .valid = bits, .data = .{ .boolean = trues(n) } };
+                continue;
+            }
             col.* = .{ .valid = bits, .data = switch (b.schema[id.index()].lane()) {
                 .int => .{ .int = try filled(i64, a, n, 0) },
                 .double => .{ .double = try filled(f64, a, n, 0) },
@@ -92,8 +98,9 @@ pub const Batch = struct {
             if (!isNullValue(v.quoted, v.bytes, b.nulls)) {
                 const i = row;
                 // These slices belong to this tile and are immutable once offered.
-                for (plan.columns, cols) |id, *col| if (id.index() == ci) {
+                for (plan.columns, cols) |slot, *col| if (slot.column.index() == ci) {
                     @constCast(col.valid)[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                    if (slot.wants == .presence) continue;
                     switch (col.data) {
                         .int => |x| @constCast(x)[i] = types.parseInt(v.bytes) orelse return error.BadInt,
                         .boolean => |x| @constCast(x)[i] = types.parseBool(v.bytes) orelse return error.BadBool,

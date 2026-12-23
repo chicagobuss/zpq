@@ -17,7 +17,7 @@ fn isField(bound: *const c.Bound, programs: *const Programs, id: c.RelationId, s
     const relation = &bound.relations[id.index()];
     const program = switch (relation.does) {
         .source => |source| {
-            for (bound.sources[source.id.index()].nested) |one| if (one.column == source.columns[slot]) return true;
+            for (bound.sources[source.id.index()].nested) |one| if (one.column == source.columns[slot].column) return true;
             return false;
         },
         .join => {

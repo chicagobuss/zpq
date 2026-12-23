@@ -446,7 +446,9 @@ pub fn check(tile: c.Tile, read: ?Read) Illegal!void {
         const field: ?c.Field = field: {
             const from = read orelse break :field null;
             if (from.schema.len == 0) break :field null;
-            break :field from.schema[from.plan.columns[id].index()];
+            const slot = from.plan.columns[id];
+            const field = from.schema[slot.column.index()];
+            break :field if (slot.wants == .value) field else .{ .name = field.name, .meaning = .boolean };
         };
         switch (column.data) {
             .omitted => {
@@ -454,7 +456,7 @@ pub fn check(tile: c.Tile, read: ?Read) Illegal!void {
                 const from = read orelse return error.ColumnNotRead;
                 const filter = from.plan.filter orelse return error.ColumnNotRead;
                 if (tile.passed_filter != filter.program) return error.ColumnNotRead;
-                const slot = from.plan.columns[id];
+                const slot = from.plan.columns[id].column;
                 if (std.mem.indexOfScalar(c.ColumnId, filter.only, slot) == null) return error.ColumnNotRead;
             },
             .dictionary => |d| {

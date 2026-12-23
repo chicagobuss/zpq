@@ -340,7 +340,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
 
     // Coalescing and gap bridging match S3 GET counts and byte bounds.
     const meta = try @import("footer_tools.zig").whole(a, "ci/fixtures/parquet/bloom_keys.parquet");
-    const Case = struct { columns: []const C.ColumnId, jobs: usize, gets: u32, gaps: bool = false };
+    const Case = struct { columns: []const C.ReadSlot, jobs: usize, gets: u32, gaps: bool = false };
     for ([_]Case{
         .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
         .{ .columns = &.{ .of(0), .of(1) }, .jobs = 16, .gets = 8 },
@@ -442,7 +442,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         const snap = @import("snapshot.zig").file(far, 0).?;
         try t.expect(snap.whole != null and snap.whole.?.len == f.bytes.len);
 
-        const cols = try a.alloc(C.ColumnId, near.schema.len);
+        const cols = try a.alloc(C.ReadSlot, near.schema.len);
         for (cols, 0..) |*id, i| id.* = .of(i);
         const p: C.ReadPlan = .{ .source = .of(0), .columns = cols, .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 1 } };
         const want: Dump = try .all(a, null, near, p);
@@ -509,7 +509,7 @@ test "spine azure: row groups page by page match local output across codecs and 
         defer f.deinit();
         const near = try read.describe(null, a, t.allocator, path);
         const far = try read.describe(&f.transport, a, t.allocator, az_url);
-        const columns = try a.alloc(C.ColumnId, near.schema.len);
+        const columns = try a.alloc(C.ReadSlot, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
         const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {

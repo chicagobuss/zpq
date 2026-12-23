@@ -63,7 +63,9 @@ pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cut
     var keep: []u64 = &.{};
     for (cuts) |cut| switch (cut) {
         .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
-            const col = cols[std.mem.indexOfScalar(C.ColumnId, plan.columns, c.id) orelse continue];
+            const col = for (plan.columns, cols) |slot, col| {
+                if (slot.column == c.id) break col;
+            } else continue;
             if (col.data == .omitted) continue;
             keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
         },

@@ -35,13 +35,13 @@ pub const File = struct {
     name: []const u8,
     bytes: []u8,
     meta: *const schema.FileMetaData,
-    columns: []const C.ColumnId,
+    columns: []const C.ReadSlot,
     all: [1]parquet.Span,
 
     pub fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
         const src = try read.describe(null, a, t.allocator, path);
-        var columns: std.ArrayList(C.ColumnId) = .empty;
+        var columns: std.ArrayList(C.ReadSlot) = .empty;
         for (src.schema, 0..) |_, id| {
             for (src.unsupported) |u| {
                 if (u.column.index() == id) break;
@@ -102,9 +102,14 @@ pub const Text = struct {
     fn whole(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan) !Text {
         var d: Text = .{};
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, plan.columns) |*col, id| col.* = wholeColumn(a, f, g, id) catch |err| {
+        for (cols, plan.columns) |*col, slot| col.* = wholeColumn(a, f, g, slot.column) catch |err| {
             d.failed = err;
             return d;
+        };
+        for (cols, plan.columns) |*col, slot| if (slot.wants == .presence) {
+            const yes = try a.alloc(bool, g.segment.rows);
+            @memset(yes, true);
+            col.data = .{ .boolean = yes };
         };
         try d.add(a, .{ .columns = cols, .len = g.segment.rows, .segment = g.segment.n, .first = 0 });
         return d;
@@ -259,6 +264,7 @@ const Compared = struct {
     same: usize = 0,
     failed: usize = 0,
     ids: usize = 0,
+    presence: usize = 0,
     /// Any error will do, as long as there is one.
     lax: bool = false,
 
@@ -295,6 +301,24 @@ const Compared = struct {
                     seen.ids += got.ids;
                     seen.same += 1;
                 }
+                if (want.failed == null and g.segment.rows > 0) try seen.levels(a, f, plan, n);
+            }
+        };
+    }
+
+    /// Asked only which rows have a value, a column whose values can be read says that, also from the middle on.
+    fn levels(seen: *Compared, a: A, f: File, values: C.ReadPlan, n: usize) !void {
+        var plan = values;
+        const slots = try a.dupe(C.ReadSlot, values.columns);
+        for (slots) |*slot| slot.wants = .presence;
+        plan.columns = slots;
+        const g = try f.group(a, plan, n);
+        const want: Text = try .whole(a, f, g, plan);
+        for ([_]usize{ 0, g.segment.rows / 3, g.segment.rows - 1 }) |from| for ([_]usize{ 16 << 10, 256 }) |most| {
+            for ([_]Text{ try .tiles(a, f, g, plan, most, from), try .fed(a, f, g, plan, most, from, 1) }) |got| {
+                try t.expectEqual(null, got.failed);
+                try t.expectEqualStrings(want.out.items[want.starts.items[from]..], got.out.items);
+                seen.presence += 1;
             }
         };
     }
@@ -313,7 +337,7 @@ test "spine read: tiles hold the values of the whole row group, whatever their s
         const f = File.open(arena.allocator(), entry.name) catch continue;
         try seen.all(arena.allocator(), f);
     }
-    try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100);
+    try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 2000);
 }
 
 /// What the same column may be in the other files of a query.
@@ -390,8 +414,8 @@ test "spine read: tiles hold a column's values in the type that all files agree 
         const metas: [2]schema.FileMetaData = if (other == .from_null_type) .{ far, near } else .{ near, far };
         const settled = try column_types.settle(a, &metas);
         f.meta = &settled[0];
-        for (f.columns) |id| {
-            const path = f.meta.row_groups.items[0].columns.items[id.index()].meta_data.?.path_in_schema.items;
+        for (f.columns) |slot| {
+            const path = f.meta.row_groups.items[0].columns.items[slot.column.index()].meta_data.?.path_in_schema.items;
             if (f.meta.widened(path) != null) converted[@backingInt(other)] += 1;
         }
         errdefer std.debug.print("{t}: ", .{other});
@@ -408,8 +432,8 @@ pub fn paged(a: A) !File {
     return .open(a, "decimal_int96_page_index.parquet");
 }
 /// Where page `n` of the data pages of a column is.
-pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, id: C.ColumnId, n: usize) ![]u8 {
-    const span = (try g.chunk(plan, id, f.bytes.len)).?;
+pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, slot: C.ReadSlot, n: usize) ![]u8 {
+    const span = (try g.chunk(plan, slot, f.bytes.len)).?;
     var at = span.start;
     var left = n;
     while (true) {

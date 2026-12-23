@@ -11,6 +11,7 @@ const c = @import("../contract.zig");
 const order = @import("../../core/expr/join_order.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Programs = @import("programs.zig").Programs;
+const Place = @import("programs.zig").Place;
 
 /// The same query with its joins in that order. Everything above a join finds its columns where they were.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
@@ -94,7 +95,7 @@ const Chain = struct {
     /// The members in the order to join them in.
     order: []usize = &.{},
     /// By column of a row before `workOutKeys`: where it is after that.
-    slots: ?[]const ?usize = null,
+    slots: ?[]const ?Place = null,
 };
 
 const Member = struct {
@@ -338,7 +339,7 @@ const Orderer = struct {
             switch (relation.does) {
                 .source => |source| {
                     const facts = o.bound.sources[source.id.index()].facts orelse return unknown;
-                    const column = source.columns[slot].index();
+                    const column = source.columns[slot].column.index();
                     if (column >= facts.columns.len) return unknown;
                     return facts.columns[column].distinct_upper orelse unknown;
                 },
@@ -374,11 +375,11 @@ const Orderer = struct {
         if (!any) return false;
 
         // Then the members with these columns, which moves all that come after.
-        const slots = try o.arena.alloc(?usize, chain.fields.len);
+        const slots = try o.arena.alloc(?Place, chain.fields.len);
         const before = try o.arena.dupe(Member, members);
         var fields: std.ArrayList(c.Field) = .empty;
         for (members, more) |*member, list| {
-            for (slots[member.at..][0..member.width], fields.items.len..) |*slot, now| slot.* = now;
+            for (slots[member.at..][0..member.width], fields.items.len..) |*slot, now| slot.* = .{ .slot = now };
             const own = chain.fields[member.at..][0..member.width];
             const at = fields.items.len;
             try fields.appendSlice(o.arena, own);
@@ -428,10 +429,10 @@ const Orderer = struct {
     }
 
     /// By column of the chain's row: which of the member's own columns it is.
-    fn ownSlots(o: *const Orderer, chain: *const Chain, member: Member) ![]?usize {
-        const own = try o.arena.alloc(?usize, chain.fields.len);
+    fn ownSlots(o: *const Orderer, chain: *const Chain, member: Member) ![]?Place {
+        const own = try o.arena.alloc(?Place, chain.fields.len);
         @memset(own, null);
-        for (own[member.at..][0..member.width], 0..) |*slot, i| slot.* = i;
+        for (own[member.at..][0..member.width], 0..) |*slot, i| slot.* = .{ .slot = i };
         return own;
     }
 
@@ -448,7 +449,7 @@ const Orderer = struct {
     fn make(o: *Orderer, chain: *const Chain, out: c.Schema) !c.RelationId {
         const members = chain.members.items;
         // By column of the chain's row: where it is by now.
-        const where = try o.arena.alloc(?usize, chain.fields.len);
+        const where = try o.arena.alloc(?Place, chain.fields.len);
         @memset(where, null);
         var fields: std.ArrayList(c.Field) = .empty;
         var there: u64 = 0;
@@ -472,7 +473,7 @@ const Orderer = struct {
                     }
                 }
             }
-            for (where[member.at..][0..member.width], fields.items.len..) |*slot, i| slot.* = i;
+            for (where[member.at..][0..member.width], fields.items.len..) |*slot, i| slot.* = .{ .slot = i };
             try fields.appendSlice(o.arena, chain.fields[member.at..][0..member.width]);
             const before = there;
             there |= bit(next);
@@ -503,8 +504,8 @@ const Orderer = struct {
         }
         const back = try o.arena.alloc(c.ProgramId, out.len);
         for (back, 0..) |*program, i| {
-            const slot = if (chain.slots) |slots| slots[i].? else i;
-            program.* = try o.programs.column(fields.items, where[slot].?);
+            const slot = if (chain.slots) |slots| slots[i].?.slot else i;
+            program.* = try o.programs.column(fields.items, where[slot].?.slot);
         }
         return o.add(try o.arena.dupe(c.RelationId, &.{now}), out, .{ .rows = .{ .project = back } });
     }

@@ -884,6 +884,12 @@ pub const SliceReader = struct {
                         continue;
                     }
                     const k = @min(left, r.pageValuesLeft(), 4096);
+                    if (self.levels_only) {
+                        if (discard_def.len < k) discard_def = try a.alloc(u32, k);
+                        if (try r.readLevels(discard_def[0..k]) != k) return error.ShortDecode;
+                        left -= k;
+                        continue;
+                    }
                     if (discard.len < k) {
                         discard = try a.alloc(T, k);
                         if (self.levels.max_def > 0) discard_def = try a.alloc(u32, k);

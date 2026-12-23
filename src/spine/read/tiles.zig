@@ -171,7 +171,7 @@ pub const Tiles = struct {
             try col.passPages();
             if (feed.err) |err| return err;
             const page = try feed.begin(from) orelse continue;
-            if (col.cast.lane == .bytes and (page - from >= least or t.most < grid)) to = @min(to, page);
+            if (col.texts and (page - from >= least or t.most < grid)) to = @min(to, page);
         };
         return to;
     }
@@ -222,20 +222,29 @@ pub const Tiles = struct {
         @memset(columns, .{});
         t.columns = columns;
         const codes = plan.mode == .codes;
-        for (columns, plan.columns, 0..) |*col, id, i| {
-            const span = try g.chunk(plan, id, std.math.maxInt(usize)) orelse continue; // nobody will look at it
+        for (columns, plan.columns, 0..) |*col, slot, i| {
+            const id = slot.column;
+            col.wants = slot.wants;
             col.decides = judging.decides(plan, id, g.passed != null);
+            const span = try g.chunk(plan, slot, std.math.maxInt(usize)) orelse {
+                col.full = g.full(slot);
+                continue; // nobody will look at it
+            };
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
             const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
             const own = g.meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
-            col.cast = try .init(&own.element, &settled);
+            col.null_type = own.element.isNullType();
+            if (slot.wants == .value) {
+                col.cast = try .init(&own.element, &settled);
+                col.texts = col.cast.lane == .bytes and !col.null_type;
+            }
             var first: usize = 0;
             const src: RGSrc = switch (file) {
                 .parts => |parts| src: {
                     const src = try parts.with(span);
                     const chunk = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len];
-                    if (col.cast.lane == .bytes and !col.cast.null_type) col.text = .{ .rest = chunk };
+                    if (col.texts) col.text = .{ .rest = chunk };
                     break :src src;
                 },
                 .feeds => |feeds| src: {
@@ -250,6 +259,7 @@ pub const Tiles = struct {
                 .fast_levels = true,
             }, &t.pages) orelse return error.UnsupportedColumn;
             const r = &col.reader.?;
+            if (slot.wants == .presence) r.levelsOnly();
             r.startsAt(first);
             col.behind = from - first;
             r.borrow_page = true;
@@ -287,7 +297,15 @@ const Pages = struct {
 const Column = struct {
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
+    /// Unless only presence is wanted.
     cast: Cast = undefined,
+    wants: C.ReadSlot.Wants = .value,
+    /// The format has no value for it to hold.
+    null_type: bool = false,
+    /// No reader is needed to know that every row has a value.
+    full: bool = false,
+    /// Whether what it has are texts that lie in its pages.
+    texts: bool = false,
     /// Whether it takes this column to say which rows are wanted. The others are read after that.
     decides: bool = false,
     /// Where its pages end, if it has texts and they are all here.
@@ -310,20 +328,20 @@ const Column = struct {
 
     /// `a` is for the tile, `chunk` for as long as the reader lives.
     fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize) !C.Column {
-        const r = if (col.reader) |*r| r else return .{ .data = .omitted };
+        const r = if (col.reader) |*r| r else return .{ .data = if (col.full) .{ .boolean = parquet.trues(n) } else .omitted };
         if (col.behind > 0) {
             try r.skip(a, col.behind);
             col.behind = 0;
         }
         switch (try r.next(a, n)) {
             inline else => |got| {
-                const levels = if (got.has_nulls or col.cast.null_type) got.def_levels else null;
-                if (col.cast.null_type) {
-                    // The format has no value for it to hold.
+                const levels = if (got.has_nulls or col.null_type) got.def_levels else null;
+                if (col.null_type) {
                     for (levels orelse return error.UnexpectedPage) |d| if (d >= got.max_def) return error.UnexpectedPage;
-                    return parquet.nulls(a, col.cast.lane, n);
+                    return parquet.nulls(a, if (col.wants == .value) col.cast.lane else .boolean, n);
                 }
                 const valid = try parquet.validity(a, levels, got.max_def, n);
+                if (col.wants == .presence) return .{ .valid = valid, .data = .{ .boolean = parquet.trues(n) } };
                 const codes = got.codes orelse switch (try col.cast.of(a, got.values, valid)) {
                     inline else => |values, lane| return .{
                         .valid = valid,

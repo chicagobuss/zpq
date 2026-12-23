@@ -178,7 +178,7 @@ pub const Query = struct {
         for (all, 0..) |*source, id| {
             var columns: std.ArrayList(c.ColumnId) = .empty;
             for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
-                try columns.appendSlice(arena, relation.does.source.columns);
+                for (relation.does.source.columns) |slot| try columns.append(arena, slot.column);
             source.* = try read.learn(transport, arena, allocator, source.*, columns.items);
         }
         return all;
@@ -211,7 +211,7 @@ pub const Query = struct {
     ) ?struct { source: c.SourceId, column: c.ColumnId } {
         const rel = bound.relations[id.index()];
         return switch (rel.does) {
-            .source => |s| .{ .source = s.id, .column = s.columns[slot] },
+            .source => |s| .{ .source = s.id, .column = s.columns[slot].column },
             .rows => |r| blk: {
                 const proj = r.project orelse break :blk originOf(bound, programs, rel.inputs[0], slot);
                 const prog = programs.of(proj[slot]);

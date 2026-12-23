@@ -58,7 +58,8 @@ pub const Source = struct {
     /// Columns whose type no step can handle yet, or whose files disagree on a
     /// type, in order. Such a field has a name and a place, and its meaning is
     /// unused. The binder refuses a query that uses one, so neither steps nor
-    /// readers see it.
+    /// readers see it. Where files disagree, a query may still ask which rows
+    /// have a value (ReadSlot).
     unsupported: []const Unsupported = &.{},
     /// Columns that lie in a group of the file, in order. Any other column has
     /// one literal name, even if that contains a dot. Field.name is a label to
@@ -126,8 +127,9 @@ pub const Bound = struct {
         /// concatenates its inputs in order. All other operations are unary.
         does: union(enum) {
             /// Each schema slot maps to one original source column. An empty
-            /// projection still preserves row counts.
-            source: struct { id: SourceId, columns: []const ColumnId },
+            /// projection still preserves row counts. A slot that only asks
+            /// for presence is BOOLEAN here, whatever the source's type.
+            source: struct { id: SourceId, columns: []const ReadSlot },
             rows: RowsPlan,
             group: Grouping,
             join: Join,
@@ -390,10 +392,28 @@ pub const ProbePlan = struct {
     /// Evaluate on candidate pairs (probe columns then build columns) before padding.
     residual: ?ProgramId = null,
 };
+/// A column of a source as a query uses it.
+pub const ReadSlot = struct {
+    column: ColumnId,
+    wants: Wants = .value,
+
+    /// Presence: every use of the slot only asks whether a row has a value. It
+    /// is a nullable BOOLEAN, TRUE where the row has one and NULL where it or
+    /// a group around it is NULL. READ takes that from the levels alone. It
+    /// converts no value, so the files need not agree on the column's type.
+    pub const Wants = enum { presence, value };
+
+    /// Inline for the same reason as in `Id`.
+    pub inline fn of(index: usize) ReadSlot {
+        // A name for it, or it would be written to where the result goes, which is that stack.
+        const slot: ReadSlot = .{ .column = ColumnId.of(index) };
+        return slot;
+    }
+};
 pub const ReadPlan = struct {
     source: SourceId,
     /// Preserve bound slot order.
-    columns: []const ColumnId,
+    columns: []const ReadSlot,
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
     /// on the columns it reads, and then leave the others undecoded where no

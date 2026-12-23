@@ -100,7 +100,11 @@ pub const Explain = struct {
             .read => |read| {
                 const source = p.bound.sources[read.source.index()];
                 try e.out.print("{s} (", .{source.name});
-                for (read.columns, 0..) |column, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", source.schema[column.index()].name });
+                for (read.columns, 0..) |slot, i| try e.out.print("{s}{s}{s}", .{
+                    if (i > 0) ", " else "",
+                    if (slot.wants == .presence) "nulls of " else "",
+                    source.schema[slot.column.index()].name,
+                });
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
                 for (read.cuts) |cut| try e.leftOut(source, cut);

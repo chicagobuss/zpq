@@ -21,9 +21,12 @@ const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
 
-fn sameMap(a: []const ?usize, b: []const ?usize) bool {
+/// Where a column goes when columns that nobody uses are dropped, and whether only its presence is left.
+pub const Place = struct { slot: usize, presence: bool = false };
+
+fn sameMap(a: []const ?Place, b: []const ?Place) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (x != y) return false;
+    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
     return true;
 }
 
@@ -60,7 +63,11 @@ pub const Program = struct {
     reads: []const usize,
     /// Meaning of each slot in `reads` (parallel to `reads`), used to bridge tiles to `core/expr` and `core/filter`.
     read_meanings: []const c.Meaning = &.{},
+    /// What it wants of each slot in `reads` (parallel to `reads`). A `column` wants what its result is wanted for.
+    wants: []const Wants = &.{},
 };
+
+const Wants = c.ReadSlot.Wants;
 
 pub const Programs = struct {
     pub const Admit = @import("admit.zig").Admit;
@@ -70,6 +77,8 @@ pub const Programs = struct {
     pub const ProgramUse = struct {
         input: ProgramInput,
         project_slot: ?usize = null,
+        /// What the result is wanted for.
+        wants: Wants = .value,
     };
 
     pub const RemapCache = struct {
@@ -77,11 +86,11 @@ pub const Programs = struct {
 
         const Entry = struct {
             old: c.ProgramId,
-            map: []const ?usize,
+            map: []const ?Place,
             new: c.ProgramId,
         };
 
-        fn lookup(cache: *const RemapCache, old: c.ProgramId, map: []const ?usize) ?c.ProgramId {
+        fn lookup(cache: *const RemapCache, old: c.ProgramId, map: []const ?Place) ?c.ProgramId {
             for (cache.entries.items) |e| {
                 if (e.old == old and sameMap(e.map, map)) return e.new;
             }
@@ -176,7 +185,7 @@ pub const Programs = struct {
             .join => |j| {
                 const left_keys = try forEachIds(mode, arena, j.left_keys, .first, cb);
                 const right_keys = try forEachIds(mode, arena, j.right_keys, .second, cb);
-                const residual = try forEachOptId(mode, j.residual, .both, cb);
+                const residual = try forEachOptId(mode, j.residual, .{ .input = .both }, cb);
                 return if (mode == .map) .{ .join = .{
                     .kind = j.kind,
                     .left_keys = left_keys,
@@ -213,14 +222,14 @@ pub const Programs = struct {
             .group => |g| {
                 _ = try forEachIds(.visit, {}, g.keys, .first, cb);
                 for (g.totals) |total| {
-                    try forEachOptId(.visit, total.arg, .first, cb);
-                    try forEachOptId(.visit, total.filter, .first, cb);
+                    try forEachOptId(.visit, total.arg, .{ .input = .first }, cb);
+                    try forEachOptId(.visit, total.filter, .{ .input = .first }, cb);
                 }
             },
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {
                 _ = try forEachIds(.visit, {}, pr.keys, .first, cb);
-                _ = try forEachOptId(.visit, pr.residual, .both, cb);
+                _ = try forEachOptId(.visit, pr.residual, .{ .input = .both }, cb);
             },
             .sort => |s| _ = try forEachSortKeys(.visit, {}, s.keys, cb),
             .window => |w| {
@@ -232,9 +241,9 @@ pub const Programs = struct {
         }
     }
 
-    fn forEachOptId(comptime mode: VisitMode, opt: ?c.ProgramId, input: ProgramInput, cb: anytype) anyerror!(if (mode == .map) ?c.ProgramId else void) {
+    fn forEachOptId(comptime mode: VisitMode, opt: ?c.ProgramId, use: ProgramUse, cb: anytype) anyerror!(if (mode == .map) ?c.ProgramId else void) {
         if (opt) |id| {
-            const res = try cb.call(id, .{ .input = input });
+            const res = try cb.call(id, use);
             return if (mode == .map) res else {};
         }
         return if (mode == .map) null else {};
@@ -262,7 +271,7 @@ pub const Programs = struct {
         rows: c.RowsPlan,
         cb: anytype,
     ) anyerror!(if (mode == .map) c.RowsPlan else void) {
-        const filter = try forEachOptId(mode, rows.filter, .first, cb);
+        const filter = try forEachOptId(mode, rows.filter, .{ .input = .first }, cb);
         const proj = rows.project orelse return if (mode == .map) .{ .filter = filter, .project = null } else {};
         if (mode == .visit) {
             for (proj, 0..) |id, slot| try cb.call(id, .{ .input = .first, .project_slot = slot });
@@ -281,19 +290,23 @@ pub const Programs = struct {
     ) anyerror!(if (mode == .map) []const c.Call else void) {
         if (mode == .visit) {
             for (calls) |call| {
-                _ = try forEachOptId(.visit, call.arg, .first, cb);
-                _ = try forEachOptId(.visit, call.filter, .first, cb);
+                _ = try forEachOptId(.visit, call.arg, argUse(call), cb);
+                _ = try forEachOptId(.visit, call.filter, .{ .input = .first }, cb);
             }
             return;
         }
         const out = try arena.alloc(c.Call, calls.len);
         for (calls, out) |call, *dst| dst.* = .{
             .kind = call.kind,
-            .arg = try forEachOptId(.map, call.arg, .first, cb),
-            .filter = try forEachOptId(.map, call.filter, .first, cb),
+            .arg = try forEachOptId(.map, call.arg, argUse(call), cb),
+            .filter = try forEachOptId(.map, call.filter, .{ .input = .first }, cb),
             .distinct = call.distinct,
         };
         return out;
+    }
+
+    fn argUse(call: c.Call) ProgramUse {
+        return .{ .input = .first, .wants = if (call.kind == .count and !call.distinct) .presence else .value };
     }
 
     fn forEachSortKeys(
@@ -336,21 +349,29 @@ pub const Programs = struct {
         return out;
     }
 
-    /// Return a `ProgramId` reading the remapped slot indices in `map`. Leaves the original `Program` untouched and
+    /// Return a `ProgramId` reading the remapped slots in `map`. One of which only the presence is left is a BOOLEAN from
+    /// here on, and `id` asks no more of it. Leaves the original `Program` untouched and
     /// reuses cached IDs when two operations share a program under an identical map.
-    pub fn remap(p: *Programs, cache: *RemapCache, id: c.ProgramId, map: []const ?usize) !c.ProgramId {
+    pub fn remap(p: *Programs, cache: *RemapCache, id: c.ProgramId, map: []const ?Place) !c.ProgramId {
         const prog = p.of(id);
         const identity = for (prog.reads) |slot| {
-            if (map[slot].? != slot) break false;
+            if (map[slot].?.slot != slot or map[slot].?.presence) break false;
         } else true;
         if (identity) return id;
         if (cache.lookup(id, map)) |cached| return cached;
 
         const reads = try p.arena.alloc(usize, prog.reads.len);
-        for (prog.reads, reads) |slot, *dst| dst.* = map[slot].?;
+        const read_meanings = try p.arena.dupe(c.Meaning, prog.read_meanings);
+        for (prog.reads, reads, read_meanings) |slot, *dst, *meaning| {
+            const place = map[slot].?;
+            dst.* = place.slot;
+            if (place.presence) meaning.* = .boolean;
+        }
+        var field = prog.field;
+        if (prog.does == .column) field.meaning = read_meanings[0];
         const new_id = try p.add(.{
             .does = switch (prog.does) {
-                .column => |slot| .{ .column = map[slot].? },
+                .column => |slot| .{ .column = map[slot].?.slot },
                 .coerce => |co| .{ .coerce = .{
                     .input = try p.remap(cache, co.input, map),
                     .from = co.from,
@@ -359,13 +380,14 @@ pub const Programs = struct {
                 // Bound expressions and filters index `reads` locally (0..reads.len-1), so slot remapping leaves them intact.
                 .value, .condition => prog.does,
             },
-            .field = prog.field,
+            .field = field,
             .reads = reads,
-            .read_meanings = prog.read_meanings,
+            .read_meanings = read_meanings,
+            .wants = prog.wants,
         });
         try cache.entries.append(p.arena, .{
             .old = id,
-            .map = try p.arena.dupe(?usize, map),
+            .map = try p.arena.dupe(?Place, map),
             .new = new_id,
         });
         return new_id;
@@ -377,6 +399,7 @@ pub const Programs = struct {
             .field = fields[slot],
             .reads = try p.arena.dupe(usize, &.{slot}),
             .read_meanings = try p.arena.dupe(c.Meaning, &.{fields[slot].meaning}),
+            .wants = &.{.value},
         });
     }
 
@@ -388,6 +411,7 @@ pub const Programs = struct {
             .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable },
             .reads = src.reads,
             .read_meanings = src.read_meanings,
+            .wants = src.wants,
         });
     }
 
@@ -420,6 +444,7 @@ pub const Programs = struct {
             .field = .{ .name = try p.nameOf(node, fields), .meaning = meaning, .nullable = true },
             .reads = reads,
             .read_meanings = read_meanings,
+            .wants = try p.wantsOf(node, reads),
         });
     }
 
@@ -434,7 +459,27 @@ pub const Programs = struct {
             .field = .{ .name = try p.nameOf(node, fields), .meaning = .boolean },
             .reads = reads,
             .read_meanings = read_meanings,
+            .wants = try p.wantsOf(node, reads),
         });
+    }
+
+    /// What `node` wants of each slot it reads.
+    fn wantsOf(p: *Programs, node: *const tree.Node, reads: []const usize) ![]const Wants {
+        const wants = try p.arena.alloc(Wants, reads.len);
+        @memset(wants, .presence);
+        var mark: struct {
+            reads: []const usize,
+            wants: []Wants,
+
+            pub fn enter(m: *@This(), at: *tree.Node) !tree.Walk {
+                if (tree.presenceOf(at) != null) return .skip;
+                const slot = tree.slotOf(at) orelse return .children;
+                m.wants[std.mem.indexOfScalar(usize, m.reads, slot).?] = .value;
+                return .skip;
+            }
+        } = .{ .reads = reads, .wants = wants };
+        try tree.walk(@constCast(node), &mark);
+        return wants;
     }
 
     /// Reject `--filter` tokens on string/binary columns that are not single-quoted and match a column name

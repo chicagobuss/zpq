@@ -208,7 +208,8 @@ const Columns = struct {
             if (x.column != y.column or !schema.pathEql(x.path, y.path)) return error.SchemaMismatch;
         for (all.fields, all.unsupported, all.mismatch, next.fields, next.unsupported) |*f, *ty, *mm, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
-            if (ty.* == null and other != null) {
+            // That a type can't be read at all comes first, whichever file it is in.
+            if (other != null and (ty.* == null or mm.*)) {
                 ty.* = other;
                 mm.* = false;
             }
@@ -369,6 +370,29 @@ test "spine read: conflicting column types across files are marked as mismatch" 
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Unsupported.Reason.mismatch, src.unsupported[0].reason);
+}
+
+test "spine read: a type that no query can use comes before files that disagree, whichever file is first" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kinds = [_]struct { C.Meaning, ?[]const u8 }{ .{ .int64, null }, .{ .text, null }, .{ .text, "BSON" } };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        var all: Columns = undefined;
+        for (order, 0..) |kind, i| {
+            const one: Columns = .{
+                .fields = try a.dupe(C.Field, &.{.{ .name = "h", .meaning = kinds[kind][0] }}),
+                .unsupported = try a.dupe(?[]const u8, &.{kinds[kind][1]}),
+                .mismatch = try a.dupe(bool, &.{false}),
+            };
+            if (i == 0) all = try one.dupe(a) else try all.merge(one);
+            // Of the first two, either one can't be used or they disagree.
+            if (i == 1) try t.expectEqual(order[2] == 2, all.mismatch[0]);
+        }
+        try t.expectEqualStrings("BSON", all.unsupported[0].?);
+        try t.expect(!all.mismatch[0]);
+    }
 }
 
 test "spine read: that a file is encrypted is said before anything about its types" {

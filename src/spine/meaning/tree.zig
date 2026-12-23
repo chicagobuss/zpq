@@ -102,6 +102,26 @@ pub fn neverFails(node: *Node) !bool {
     return look.sure;
 }
 
+/// The column that `node` only asks of whether it has a value: `h` in `count(h)`, `h IS NULL` and `h IS NOT NULL`.
+pub fn presenceOf(node: *const Node) ?*Node {
+    const column: *Node = switch (node.kind) {
+        lp.LP_EXPR_BINARY_OP => of: {
+            const both_sides = node.u.binary;
+            if (both_sides.op != lp.LP_OP_IS and both_sides.op != lp.LP_OP_ISNOT) return null;
+            if (both_sides.right.*.kind != lp.LP_EXPR_LITERAL_NULL) return null;
+            break :of both_sides.left;
+        },
+        lp.LP_EXPR_FUNCTION => of: {
+            const call = node.u.function;
+            if (!std.ascii.eqlIgnoreCase(std.mem.span(call.name), "count")) return null;
+            if (call.distinct != 0 or call.over != null or call.args.count != 1) return null;
+            break :of call.args.items[0];
+        },
+        else => return null,
+    };
+    return if (column.kind == lp.LP_EXPR_COLUMN_REF) column else null;
+}
+
 /// `node` as SQL. Two expressions over the same slots mean the same if their texts are equal.
 pub fn text(memory: Memory, node: *Node) ![]const u8 {
     return std.mem.span(lp.lp_ast_to_sql(node, memory) orelse return error.OutOfMemory);

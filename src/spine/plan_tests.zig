@@ -7,6 +7,7 @@ const Diag = @import("../core/diag.zig").Diag;
 const bind = @import("meaning/bind.zig");
 const joins = @import("meaning/joins.zig");
 const Programs = @import("meaning/programs.zig").Programs;
+const Place = @import("meaning/programs.zig").Place;
 const choose = @import("choose.zig");
 const Explain = @import("explain.zig").Explain;
 const t = std.testing;
@@ -1302,15 +1303,15 @@ test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coer
     const not_in_null_id = b_null.relations[1].does.rows.filter.?;
 
     var cache: Programs.RemapCache = .{};
-    const map1 = [_]?usize{ 2, 0, 1 };
-    const map2 = [_]?usize{ 2, 0, 1 };
+    const map1 = [_]?Place{ .{ .slot = 2 }, .{ .slot = 0 }, .{ .slot = 1 } };
+    const map2 = [_]?Place{ .{ .slot = 2 }, .{ .slot = 0 }, .{ .slot = 1 } };
     const r0 = try programs.remap(&cache, proj[0], &map1);
     const r0_again = try programs.remap(&cache, proj[0], &map2);
     try t.expectEqual(r0, r0_again);
     const r_coerce = try programs.remap(&cache, coerce_id, &map1);
     const r_case = try programs.remap(&cache, proj[1], &map1);
     const r_cond = try programs.remap(&cache, cond_id, &map1);
-    const r_not_in_null = try programs.remap(&cache, not_in_null_id, &[_]?usize{2});
+    const r_not_in_null = try programs.remap(&cache, not_in_null_id, &[_]?Place{.{ .slot = 2 }});
 
     // Permuted tile matching map1: slot 0 = b, slot 1 = d, slot 2 = a.
     const tile: c.Tile = .{
@@ -1871,13 +1872,39 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
 
     for ([_][]const u8{
         "SELECT conflict FROM mix",
-        "SELECT * FROM mix",
         "SELECT id FROM mix WHERE conflict = 1",
+        "SELECT count(conflict) AS n, max(conflict) AS m FROM mix",
+        "SELECT v FROM (SELECT conflict AS v FROM mix) q",
     }) |sql| {
         diag = .{};
         try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Mix.desc }, sql, .{}));
         try t.expectEqual(std.meta.Tag(@TypeOf(diag.detail)).none, std.meta.activeTag(diag.detail));
         try t.expectEqualStrings("conflict", diag.column.get());
+    }
+    for ([_][]const u8{ "SELECT * FROM mix", "SELECT count(bad) AS n FROM mix", "SELECT id FROM mix WHERE bad IS NULL" }) |sql|
+        try t.expectError(error.UnsupportedColumn, bind.bind(a, &programs, .{ .describe = Mix.desc }, sql, .{}));
+
+    // Whether there is a value is no question of the type. The slot is a BOOLEAN wherever it is passed on.
+    const b = try bind.bind(a, &programs, .{ .describe = Mix.desc }, "SELECT count(v) AS n FROM " ++
+        "(SELECT id, conflict AS v FROM mix ORDER BY id LIMIT 2) q WHERE v IS NOT NULL", .{});
+    try t.expectEqualDeep(&[_]c.ReadSlot{ .of(0), .{ .column = .of(1), .wants = .presence } }, b.relations[0].does.source.columns);
+    var passed: usize = 0;
+    for (b.relations) |relation| for (relation.schema) |field| if (field.nullable) {
+        try t.expect(field.meaning == .boolean);
+        passed += 1;
+    };
+    try t.expect(passed > 2);
+    // A type that is known makes no difference, and one use of the value is enough to read it.
+    for ([_]struct { []const u8, c.ReadSlot.Wants }{
+        .{ "SELECT count(b) AS n FROM t WHERE b IS NOT NULL", .presence },
+        .{ "SELECT count(b) AS n FROM t WHERE b IS NOT NULL AND b = 'x'", .value },
+        .{ "SELECT count(DISTINCT b) AS n FROM t", .value },
+        .{ "SELECT count(v) AS n FROM (SELECT DISTINCT b AS v FROM t) q", .value },
+        .{ "WITH q AS (SELECT a, b FROM t) SELECT count(x.b) AS n, max(y.b) AS m FROM q x JOIN q y ON x.a = y.a", .value },
+    }) |case| {
+        const one = try bind.bind(a, &programs, .{ .describe = Mix.desc }, case[0], .{});
+        const read_slots = one.relations[0].does.source.columns;
+        try t.expectEqual(case[1], read_slots[read_slots.len - 1].wants);
     }
 }
 

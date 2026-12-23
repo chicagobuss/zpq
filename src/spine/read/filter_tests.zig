@@ -45,7 +45,7 @@ const Case = struct {
     lost: std.ArrayList([2]usize) = .empty,
 
     fn init(a: A, file: File, n: usize, slot: usize) !Case {
-        const reads = try a.dupe(C.ColumnId, &.{file.columns[slot]});
+        const reads = try a.dupe(C.ColumnId, &.{file.columns[slot].column});
         var plan: C.ReadPlan = .{ .source = .of(0), .columns = file.columns, .mode = .codes };
         const good: helpers.Text = try .tiles(a, file, try file.group(a, plan, n), plan, 16 << 10, 0);
         plan.filter = .{ .program = .of(0), .reads = reads, .only = &.{}, .implied = false };
@@ -179,11 +179,21 @@ test "spine read: a filter in the reader lets the same rows out, whatever is dam
     var rng: std.Random.DefaultPrng = .init(t.random_seed);
     const random = rng.random();
     var ends: [3]usize = @splat(0);
+    var asked: usize = 0;
     for (0..60) |round| {
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
-        const file: File = if (round % 4 == 0) try .open(a, helpers.texts) else try helpers.paged(a);
+        var file: File = if (round % 4 == 0) try .open(a, helpers.texts) else try helpers.paged(a);
         const slot = random.uintLessThan(usize, file.columns.len);
+        // Of some columns, maybe the one that decides, only the levels are wanted.
+        const columns = try a.dupe(C.ReadSlot, file.columns);
+        const group = try file.group(a, .{ .source = .of(0), .columns = columns }, 0);
+        for (columns) |*one| if (random.uintLessThan(u32, 3) == 0) {
+            one.wants = .presence;
+            // Damage in a page that nobody reads would be no error.
+            if (group.full(one.*)) one.wants = .value else asked += 1;
+        };
+        file.columns = columns;
         var x: Case = try .init(a, file, random.uintLessThan(usize, 2), slot);
         const keep = try a.alloc(bool, x.group.segment.rows);
         // In runs, so that whole pages and tiles have none, or few.
@@ -203,6 +213,7 @@ test "spine read: a filter in the reader lets the same rows out, whatever is dam
         try x.all(f, &.{ 16 << 10, 1 << 10, 64 });
     }
     for (ends) |n| try t.expect(n > 0);
+    try t.expect(asked > 0);
 }
 
 test "spine read: a dictionary that no wanted row needs may be damaged" {

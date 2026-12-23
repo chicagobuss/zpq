@@ -235,7 +235,8 @@ def dotted_twin(out_dir):
 
 def struct_fields(out_dir):
     """the fixtures for fields of groups as ordinary columns: groups in every mix of optional and required, the same rows
-    in flat columns with the same labels, and a file of the same shape where one field has another type."""
+    in flat columns with the same labels, and the first rows twice more, once with another type in one
+    field."""
     deep = pa.struct([("x", pa.int64()), pa.field("r", pa.int64(), nullable=False)])
     st = pa.struct([("a", pa.int64()), ("s", pa.string()), ("deep", deep), ("f", pa.float64())])
     req = pa.struct([pa.field("n", pa.int64(), nullable=False), ("o", pa.int64())])
@@ -271,6 +272,8 @@ def struct_fields(out_dir):
     other = pa.schema([nested.field("id"), ("st", texts), nested.field("req")])
     few = [{**r, "st": r["st"] and {**r["st"], "a": "text"}} for r in rows[:5]]
     pq.write_table(pa.Table.from_pylist(few, other), out_dir / "struct_fields_text.parquet", compression="NONE")
+    # The same five rows, with NULL in the same places, and no other type.
+    pq.write_table(pa.Table.from_pylist(rows[:5], nested), out_dir / "struct_fields_few.parquet", compression="NONE")
 
 
 def full_match(out_dir):

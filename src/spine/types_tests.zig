@@ -3334,7 +3334,7 @@ test "spine types: integer width edges across all widths, operators, and legacy 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
         for (scan_cols, tile_cols) |cid, *dst| {
-            const cell = try aa.dupe(i64, &.{vals[cid.index()]});
+            const cell = try aa.dupe(i64, &.{vals[cid.column.index()]});
             dst.* = .{ .data = .{ .int = cell } };
         }
         const tile: C.Tile = .{ .len = 1, .columns = tile_cols };

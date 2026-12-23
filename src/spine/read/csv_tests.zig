@@ -17,6 +17,21 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     try t.expectEqualStrings("d\ne", tile.columns[0].data.bytes[3]);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, tile.columns[1].data.int);
 }
+test "spine read: a CSV column that is only asked which rows have a value may hold anything" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int: C.Meaning = .{ .int = .{} };
+    const fields: C.Schema = &.{ .{ .name = "k", .meaning = int }, .{ .name = "h", .meaning = int, .nullable = true } };
+    const batches = try csv.Batch.split(a, "k,h\n1,10\n2,\n3,ten\n", fields);
+    var plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
+    try t.expectError(error.BadInt, batches[0].offer(a, plan, &.{}));
+    plan.columns = &.{ .{ .column = .of(1), .wants = .presence }, .of(0) };
+    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    try t.expectEqual(0b101, tile.columns[0].valid[0]);
+    try t.expectEqualSlices(bool, &.{ true, true, true }, tile.columns[0].data.boolean);
+    try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, tile.columns[1].data.int);
+}
 test "spine read: CSV projection through the driver contract" {
     const fields: C.Schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } }, .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "s", .meaning = .text },

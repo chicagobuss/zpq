@@ -293,12 +293,14 @@ const Planner = struct {
             const source = p.sourceAt(plan.source);
             const facts: c.Facts = source.facts orelse .{};
             var bytes: ?u64 = 0;
-            for (plan.columns) |id| {
+            for (plan.columns) |slot| {
+                const id = slot.column;
                 const unpacked = factsOf(source, id).unpacked orelse {
                     bytes = null;
                     break;
                 };
-                bytes.? +|= @max(unpacked, (facts.rows orelse 0) *| source.schema[id.index()].lane().width());
+                const lane: c.Lane = if (slot.wants == .value) source.schema[id.index()].lane() else .boolean;
+                bytes.? +|= @max(unpacked, (facts.rows orelse 0) *| lane.width());
             }
             most = @max(most, c.workersFor(facts.segments, bytes));
         }
@@ -333,7 +335,7 @@ const Planner = struct {
     fn origin(p: *const Planner, id: c.RelationId, slot: usize) ?Origin {
         const relation = p.relationAt(id);
         switch (relation.does) {
-            .source => |source| return .{ .relation = id, .column = source.columns[slot] },
+            .source => |source| return .{ .relation = id, .column = source.columns[slot].column },
             .rows => |rows| {
                 const proj = rows.project orelse return p.origin(relation.inputs[0], slot);
                 const program = p.programs.of(proj[slot]);
@@ -380,11 +382,11 @@ const Planner = struct {
         const reads = try p.arena.alloc(c.ColumnId, slots.len);
         var only: std.ArrayList(c.ColumnId) = .empty;
         for (slots, reads) |slot, *column| {
-            column.* = columns[slot];
+            column.* = columns[slot].column;
             const wanted = if (rows.project) |proj| for (proj) |program| {
                 if (std.mem.indexOfScalar(usize, p.programs.of(program).reads, slot) != null) break true;
             } else false else true;
-            if (!wanted) try only.append(p.arena, columns[slot]);
+            if (!wanted) try only.append(p.arena, column.*);
         }
         for (from) |one| p.stepAt(one.read).op.read.filter = .{
             .program = rows.filter.?,

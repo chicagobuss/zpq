@@ -40,8 +40,8 @@ pub const RowGroup = struct {
             return g;
         }
         var spans: std.ArrayList(Span) = try .initCapacity(a, plan.columns.len);
-        for (plan.columns) |id| {
-            const span = try g.chunk(plan, id, len) orelse continue;
+        for (plan.columns) |slot| {
+            const span = try g.chunk(plan, slot, len) orelse continue;
             if (span.len > 0) spans.appendAssumeCapacity(span);
         }
         std.mem.sort(Span, spans.items, {}, struct {
@@ -54,10 +54,11 @@ pub const RowGroup = struct {
     }
 
     /// Where the file of `len` bytes holds a column. Null when nobody will read it.
-    pub fn chunk(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId, len: usize) !?Span {
-        if (id.index() >= g.rg.columns.items.len) return error.BadColumn;
-        if (g.omits(plan, id)) return null;
-        const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+    pub fn chunk(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot, len: usize) !?Span {
+        const id = slot.column.index();
+        if (id >= g.rg.columns.items.len) return error.BadColumn;
+        if (g.omits(plan, slot)) return null;
+        const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
         return fast.chunkRange(&cm, len) orelse error.InvalidColumnOffsets;
     }
 
@@ -70,11 +71,12 @@ pub const RowGroup = struct {
     /// About how much memory the wanted columns take once decoded: their pages, decompressed, and a value for each row.
     pub fn decoded(g: RowGroup, plan: C.ReadPlan) usize {
         var n: usize = 0;
-        for (plan.columns) |id| {
-            if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
-            const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
+        for (plan.columns) |slot| {
+            const id = slot.column.index();
+            if (id >= g.rg.columns.items.len or g.omits(plan, slot)) continue;
+            const cm = g.rg.columns.items[id].meta_data orelse continue;
             const se = g.meta.settledSchema(cm.path_in_schema.items);
-            const value: usize = if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
+            const value: usize = if (slot.wants == .presence) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
                 const k = decimal.kindFromSchema(&se.?).?;
                 const narrow = k.precision <= 18;
                 const dst: usize = if (narrow) 8 else @sizeOf(i128);
@@ -112,9 +114,10 @@ pub const RowGroup = struct {
         const all = g.decoded(plan);
         if (g.segment.rows <= rows) return all;
         var pages: usize = 0;
-        for (plan.columns) |id| {
-            if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
-            const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
+        for (plan.columns) |slot| {
+            const id = slot.column.index();
+            if (id >= g.rg.columns.items.len or g.omits(plan, slot)) continue;
+            const cm = g.rg.columns.items[id].meta_data orelse continue;
             pages +|= @min(1 << 20, std.math.lossyCast(usize, cm.total_uncompressed_size));
         }
         return @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
@@ -136,8 +139,16 @@ pub const RowGroup = struct {
         } };
     }
 
-    pub fn omits(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId) bool {
-        return g.passed != null and forFilterOnly(plan, id);
+    /// Whether nobody will look at the column's chunk.
+    fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot) bool {
+        return (g.passed != null and forFilterOnly(plan, slot.column)) or g.full(slot);
+    }
+
+    /// Whether all that is wanted is where the column has values, and this file's schema says that every row has one.
+    pub fn full(g: RowGroup, slot: C.ReadSlot) bool {
+        if (slot.wants == .value) return false;
+        const cm = g.rg.columns.items[slot.column.index()].meta_data orelse return false;
+        return g.meta.storedLevels(cm.path_in_schema.items).max_def == 0;
     }
 };
 
@@ -156,6 +167,12 @@ fn canCopyMeta(meta: *const schema.FileMetaData) bool {
     }
     return true;
 }
+
+/// The values of a column that only says which rows have one.
+pub fn trues(n: usize) []const bool {
+    return all_true[0..n];
+}
+const all_true: [C.Lease.most_rows]bool = @splat(true);
 
 /// `n` rows that are all NULL.
 pub fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {

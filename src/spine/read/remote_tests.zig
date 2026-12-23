@@ -498,7 +498,7 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
     const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
     const src = try read.describe(&f.transport, a, t.allocator, url);
     const meta = try @import("footer_tools.zig").whole(a, "ci/fixtures/parquet/bloom_keys.parquet");
-    const Case = struct { columns: []const C.ColumnId, jobs: usize, gets: usize, gaps: bool = false };
+    const Case = struct { columns: []const C.ReadSlot, jobs: usize, gets: usize, gaps: bool = false };
     for ([_]Case{
         // The first and the last column: two requests for each row group.
         .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
@@ -551,7 +551,7 @@ test "spine read: a row group too large to hold comes page by page with every va
         defer f.deinit();
         const near = try read.describe(null, a, t.allocator, path);
         const far = try read.describe(&f.transport, a, t.allocator, url);
-        const columns = try a.alloc(C.ColumnId, near.schema.len);
+        const columns = try a.alloc(C.ReadSlot, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
         const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {

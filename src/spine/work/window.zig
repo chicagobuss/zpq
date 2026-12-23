@@ -12,7 +12,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
-const exact = @import("exact.zig");
+const groups = @import("groups.zig");
 const Allocator = std.mem.Allocator;
 
 const tile_rows: usize = 256;
@@ -20,63 +20,6 @@ const tile_rows: usize = 256;
 comptime {
     _ = @as(C.Start, start);
 }
-
-const ComputedCol = struct {
-    ty: C.Type,
-    valid: []bool,
-    ints: []i64 = &.{},
-    doubles: []f64 = &.{},
-
-    fn alloc(a: Allocator, ty: C.Type, n: usize) !ComputedCol {
-        const valid = try a.alloc(bool, n);
-        errdefer a.free(valid);
-        @memset(valid, true);
-        return switch (ty) {
-            .int => .{ .ty = ty, .valid = valid, .ints = try a.alloc(i64, n) },
-            .double => .{ .ty = ty, .valid = valid, .doubles = try a.alloc(f64, n) },
-            else => error.UnsupportedWindowType,
-        };
-    }
-
-    fn deinit(self: ComputedCol, a: Allocator) void {
-        a.free(self.valid);
-        if (self.ints.len != 0) a.free(self.ints);
-        if (self.doubles.len != 0) a.free(self.doubles);
-    }
-
-    fn gatherColumn(self: ComputedCol, arena: Allocator, slice: []const usize) !C.Column {
-        const take = slice.len;
-        var any_null = false;
-        for (slice) |r| if (!self.valid[r]) {
-            any_null = true;
-            break;
-        };
-        var valid_bits: []u64 = &.{};
-        if (any_null) {
-            valid_bits = try arena.alloc(u64, (take + 63) / 64);
-            @memset(valid_bits, 0);
-            for (slice, 0..) |r, i| if (self.valid[r]) {
-                valid_bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-            };
-        }
-        return .{
-            .valid = valid_bits,
-            .data = switch (self.ty) {
-                .int => blk: {
-                    const o = try arena.alloc(i64, take);
-                    for (slice, o) |r, *d| d.* = self.ints[r];
-                    break :blk .{ .int = o };
-                },
-                .double => blk: {
-                    const o = try arena.alloc(f64, take);
-                    for (slice, o) |r, *d| d.* = self.doubles[r];
-                    break :blk .{ .double = o };
-                },
-                else => unreachable,
-            },
-        };
-    }
-};
 
 fn samePart(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize) bool {
     for (0..n_part) |ci| {
@@ -96,9 +39,10 @@ fn sameOrder(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize, order: [
 
 fn materializeWithWindows(
     arena: Allocator,
+    output_schema: C.Schema,
     tbl: *const rows.RowSet,
     order: []const usize,
-    computed: []const ComputedCol,
+    computed: []const []const ?rows.Value,
 ) ![]C.Tile {
     if (order.len == 0) return &.{};
     const n_tiles = (order.len + tile_rows - 1) / tile_rows;
@@ -111,8 +55,22 @@ fn materializeWithWindows(
         const cols = try arena.alloc(C.Column, in_cols + computed.len);
         const gathered = try rows.gather(arena, .{ .set = tbl }, .{ .rows = slice }, .{ .copy_text = true });
         @memcpy(cols[0..in_cols], gathered.columns);
-        for (computed, 0..) |wc, wi| {
-            cols[in_cols + wi] = try wc.gatherColumn(arena, slice);
+        for (computed, 0..) |vals, wi| {
+            const Picker = struct {
+                vals: []const ?rows.Value,
+                slice: []const usize,
+
+                pub fn at(p: @This(), i: usize) ?rows.Value {
+                    return p.vals[p.slice[i]];
+                }
+            };
+            cols[in_cols + wi] = try rows.columnFrom(
+                arena,
+                output_schema[in_cols + wi].ty,
+                take,
+                Picker{ .vals = vals, .slice = slice },
+                true,
+            );
         }
         t.* = .{ .columns = cols, .len = take, .segment = 0, .first = ti * tile_rows };
         off += take;
@@ -250,15 +208,14 @@ pub const WindowStore = struct {
             .perm = perm,
         });
 
-        const computed = try a.alloc(ComputedCol, self.plan.calls.len);
+        const computed = try a.alloc([]?rows.Value, self.plan.calls.len);
         var built: usize = 0;
         defer {
-            for (computed[0..built]) |wc| wc.deinit(a);
+            for (computed[0..built]) |vals| a.free(vals);
             a.free(computed);
         }
-        for (self.plan.calls, computed, 0..) |call, *dst, ci| {
-            const out_ty = self.output_schema[self.input_schema.len + ci].ty;
-            dst.* = try ComputedCol.alloc(a, if (call == .rank) .int else out_ty, n);
+        for (computed) |*dst| {
+            dst.* = try a.alloc(?rows.Value, n);
             built += 1;
         }
 
@@ -273,7 +230,7 @@ pub const WindowStore = struct {
             const part = perm[p_start..p_end];
 
             var sum_arg_idx: usize = 0;
-            for (self.plan.calls, computed) |call, *dst| {
+            for (self.plan.calls, computed, 0..) |call, dst, ci| {
                 switch (call) {
                     .rank => {
                         var cur_rank: i64 = 1;
@@ -283,49 +240,19 @@ pub const WindowStore = struct {
                                     cur_rank = @intCast(k + 1);
                                 }
                             }
-                            dst.ints[r] = cur_rank;
+                            dst[r] = .{ .int = cur_rank };
                         }
                     },
                     .partition_sum => {
                         const col_idx = n_part + n_ord + sum_arg_idx;
                         sum_arg_idx += 1;
                         const ce = &combined_evals.?;
-                        switch (dst.ty) {
-                            .int => {
-                                var total: i128 = 0;
-                                var present: usize = 0;
-                                for (part) |r| if (ce.value(col_idx, r)) |v| {
-                                    total += v.int;
-                                    present += 1;
-                                };
-                                const fits = std.math.cast(i64, total);
-                                if (present > 0 and fits == null) return error.IntegerOverflow;
-                                for (part) |r| {
-                                    dst.valid[r] = present > 0;
-                                    dst.ints[r] = if (present > 0) fits.? else 0;
-                                }
-                            },
-                            .double => {
-                                var total: exact.Sum = .{};
-                                defer total.deinit(a);
-                                var present: usize = 0;
-                                for (part) |r| if (ce.value(col_idx, r)) |v| {
-                                    const x: f64 = switch (v) {
-                                        .double => |d| d,
-                                        .int => |x| @floatFromInt(x),
-                                        else => return error.UnsupportedWindowType,
-                                    };
-                                    try total.add(a, x);
-                                    present += 1;
-                                };
-                                const out_val = if (present > 0) total.value() else 0;
-                                for (part) |r| {
-                                    dst.valid[r] = present > 0;
-                                    dst.doubles[r] = out_val;
-                                }
-                            },
-                            else => return error.UnsupportedWindowType,
-                        }
+                        const out_ty = self.output_schema[self.input_schema.len + ci].ty;
+                        var acc = try groups.Accum.init(.sum, out_ty);
+                        defer acc.deinit(a);
+                        for (part) |r| try acc.add(a, ce.value(col_idx, r));
+                        const val = try acc.finish();
+                        for (part) |r| dst[r] = val;
                     },
                 }
             }
@@ -346,7 +273,7 @@ pub const WindowStore = struct {
             }
         };
         std.sort.pdqContext(0, n, PosCtx{ .positions = combined.positions.items, .perm = perm });
-        self.sealed_tiles = try materializeWithWindows(self.out_arena.allocator(), &combined, perm, computed);
+        self.sealed_tiles = try materializeWithWindows(self.out_arena.allocator(), self.output_schema, &combined, perm, computed);
         return .{ .sealed = .{ .rows = .{ .tiles = self.sealed_tiles } } };
     }
 

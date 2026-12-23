@@ -128,7 +128,7 @@ const Attempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        var shared: Arm = .{ .reader = reader, .phase = phase, .busy = .init(a.spec.workers) };
+        var shared: Arm = .{ .reader = reader, .phase = phase, .budget = a.budget, .busy = .init(a.spec.workers) };
         const workers = try a.arena.alloc(Worker, a.spec.workers);
         for (workers, 0..) |*w, n| {
             const steps = try a.arena.alloc(c.Worker, stores.len);
@@ -272,12 +272,13 @@ const Phase = struct {
 const Arm = struct {
     reader: c.Reader,
     phase: *Phase,
+    budget: *const ledger.SharedBudget,
     /// The next segment nobody has taken, and how many there are once a worker has asked for one too many.
     next: std.atomic.Value(usize) = .init(0),
     count: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Workers that are not through yet, counted before any has started.
     busy: std.atomic.Value(usize),
-    /// A step is short of memory: every worker leaves after its current tile. Happens only once.
+    /// Memory is short: every worker leaves after its current tile. Happens only once.
     tight: std.atomic.Value(bool) = .init(false),
     mode: enum { parallel, begun, rest } = .parallel,
 
@@ -330,9 +331,10 @@ const Worker = struct {
         const arm = w.arm;
         while (try w.enter()) |segment| {
             const n = arm.phase.first + segment;
-            while (try arm.reader.nextTile(w.n, w.feedback)) |offer| {
+            while (try w.next()) |offer| {
                 try w.push(0, stamp(offer, n));
                 w.at.?.row = end(offer);
+                if (arm.budget.tight()) arm.pause();
                 w.feedback.stop = w.hasEnough() or !arm.needs(segment);
             }
             if (w.feedback.stop) return;
@@ -341,6 +343,17 @@ const Worker = struct {
             for (w.steps, 0..) |step, i| try w.follow(i, try step.endBlock(step.ctx, n));
             w.at = null;
         }
+    }
+
+    /// The next offer of the segment. A reader that runs out of memory has handed nothing out, so no row is lost if this
+    /// worker leaves and comes back when the others are gone. Most often it was their tiles that took the room.
+    fn next(w: *Worker) !?c.Offer {
+        const arm = w.arm;
+        while (true) return arm.reader.nextTile(w.n, w.feedback) catch |err| {
+            if (err != error.OutOfMemory or arm.mode != .parallel) return err;
+            arm.pause();
+            continue;
+        };
     }
 
     /// Go back into the segment a pause left open, or take the next one. Null when there is nothing left to do.

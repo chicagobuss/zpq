@@ -71,6 +71,8 @@ const Disk = struct {
     files: []const File,
     /// A worker further ahead of the oldest open segment than this waits, as one does whose memory credit is not free.
     window: usize = none,
+    /// How many workers can hold a tile at once before there is no memory for one more.
+    room: usize = none,
     opened: std.atomic.Value(u32) = .init(0),
     pauses: u32 = 0,
     /// Workers that hold a tile, and the most there have been since the last pause ended.
@@ -157,14 +159,18 @@ const Input = struct {
             return null;
         }
         if (in.state.load(.acquire) != running) return null;
+        const now = in.disk.holding.fetchAdd(1, .monotonic) + 1;
+        if (now > in.disk.room) {
+            _ = in.disk.holding.fetchSub(1, .monotonic);
+            return error.OutOfMemory;
+        }
+        lane.holds = true;
         defer lane.piece += 1;
         switch (in.file[n][lane.piece]) {
             .damage => return error.DamagedPage,
             .rows => |rows| {
                 @memcpy(lane.buffer[0..rows.len], rows);
                 defer lane.row += rows.len;
-                lane.holds = true;
-                const now = in.disk.holding.fetchAdd(1, .monotonic) + 1;
                 if (in.resumed) _ = in.disk.most_after_pause.fetchMax(now, .monotonic);
                 lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
                 return .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } };
@@ -224,7 +230,7 @@ const Input = struct {
 const Bench = struct {
     disk: Disk,
     times: usize = 1,
-    /// The group step answers `tight` from this row on, until a pause has come.
+    /// From this row on the group step holds most of the memory there is.
     tight_after: usize = none,
     /// How it fails, in the first `failing` attempts.
     failing: u32 = 0,
@@ -441,13 +447,13 @@ const Sum = struct {
     handed_in: std.atomic.Value(u32) = .init(0),
     total: [1]i64 = .{0},
     column: [1]c.Column = undefined,
+    ballast: []u8 = &.{},
 
     pub const Worker = struct {
         shared: *Sum,
         n: usize,
         sum: i64 = 0,
         round: u32 = 0,
-        ballast: []u8 = &.{},
 
         pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
             const s = w.shared;
@@ -456,11 +462,10 @@ const Sum = struct {
             if (s.fails) switch (s.bench.failure) {
                 .none => {},
                 .not_proven => return .{ .flow = .{ .not_proven = .proof } },
-                .out_of_memory => {
-                    w.ballast = try s.gpa.alloc(u8, 2 << 20);
-                },
+                .out_of_memory => _ = try s.gpa.alloc(u8, 2 << 20),
             };
-            return .{ .tight = before + input.len > s.bench.tight_after };
+            if (before <= s.bench.tight_after and s.bench.tight_after < before + input.len) s.ballast = try s.gpa.alloc(u8, 800 << 10);
+            return .{};
         }
         pub fn drain(w: *Worker) !c.Reply {
             const s = w.shared;
@@ -496,6 +501,7 @@ const Sum = struct {
         return .{ .columns = &s.column, .len = 1 };
     }
     pub fn deinit(s: *Sum) void {
+        s.gpa.free(s.ballast);
         s.gpa.free(s.workers);
         s.gpa.destroy(s);
         _ = Bench.current.live.fetchSub(1, .monotonic);
@@ -586,6 +592,21 @@ test "a keeper short of memory gets its workers one after another, and no row is
         try std.testing.expectEqual(200, bench.disk.pauses);
         try std.testing.expectEqual(2, bench.most_live); // the sum, beside the step before it and then the one after
     };
+}
+
+test "a reader with no memory for one more tile gets its workers one after another, and no row is lost" {
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    for (each_worker_count) |workers| for ([_]usize{ 1, 2, 7 }) |room| for ([_]Shape{ summed, in_order }) |phases| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .room = room } };
+        // With a second attempt on offer, so that a start from the beginning would show.
+        const attempts = [_]c.Attempt{ attemptOf(phases, workers, edges), attemptOf(phases, 1, &.{}) };
+        try often(&bench, &attempts, if (phases.ptr == summed.ptr) &.{78} else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+        try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
+        if (workers <= room) try std.testing.expectEqual(0, bench.disk.pauses);
+    };
+    // Not even one tile fits: that is no reason to go on for ever.
+    var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .room = 0 } };
+    try often(&bench, &.{attemptOf(summed, 3, &.{})}, error.OutOfMemory);
 }
 
 test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {

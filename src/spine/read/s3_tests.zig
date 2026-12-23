@@ -122,6 +122,45 @@ test "spine read: driver pauses S3 with one segment of credit, joins pumps and r
     }
 }
 
+test "spine read: S3 workers without room to decode side by side take turns and fetch nothing twice" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = 0, .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const steps = [_]C.Step{
+            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .read = plan(8) } },
+            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+        };
+        var peak: usize = 256 << 10;
+        var least = peak;
+        while (peak > 0) : (peak -= 4 << 10) {
+            const attempt: C.Attempt = .{
+                .steps = &steps,
+                .workers = workers,
+                .root = 1,
+                .budget = .{ .peak = peak },
+                .phases = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{} }}, .into = 1 }},
+            };
+            const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
+            var run: C.Run = .{ .plan = &spec };
+            var total: i64 = 0;
+            const before = f.server.gets;
+            if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .staged = true })) {
+                try t.expectEqual(4000, total);
+                // The footer in two requests, and each row group in one. With less room, what was fetched ahead of
+                // time may have to go and be fetched again.
+                if (peak >= 128 << 10) try t.expectEqual(10, f.server.gets - before);
+                least = peak;
+            } else |err| {
+                try t.expectEqual(error.ExceededMemoryBudget, err);
+                try t.expectEqual(0, total);
+            }
+        }
+        try t.expect(least <= 128 << 10);
+    }
+}
+
 test "spine read: empty projection counts S3 rows with no data GET" {
     var f: Fixture = undefined;
     try f.start();

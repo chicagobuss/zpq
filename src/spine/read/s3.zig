@@ -60,15 +60,10 @@ const State = struct {
         defer r.lock.unlock(io);
         r.paused = on;
         if (!on) {
-            // Joined. Keep the original validators and any deferred failure, but
-            // surrender all speculative payloads before resuming in cursor order.
+            // Joined. Keep the original validators, any deferred failure, and what has been fetched: it is
+            // read next, in cursor order. A request that ran out of memory says nothing about the data.
             r.serial = true;
-            for (r.pieces) |*p| {
-                if (p.state != .ready and p.state != .fetching) continue;
-                r.release(p);
-                p.issued = 0;
-                p.state = if (p.err == null) .pending else .ready;
-            }
+            for (r.pieces, 0..) |*p, i| if (p.err) |err| if (err == error.OutOfMemory) r.forget(i);
         }
         r.change.broadcast(io);
     }
@@ -110,6 +105,26 @@ const State = struct {
         }
         p.state = .done;
         r.change.broadcast(io);
+    }
+    /// As if this piece had never been asked for.
+    fn forget(r: *State, i: usize) void {
+        const p = &r.pieces[i];
+        r.release(p);
+        r.front = @min(r.front, i);
+        p.issued = 0;
+        p.err = null;
+        p.failed_at = std.math.maxInt(usize);
+        p.state = .pending;
+    }
+    /// Make room for the only worker left, at the price of asking again later. False if nothing was held for later.
+    fn surrender(r: *State, n: usize) bool {
+        var any = false;
+        for (r.pieces, 0..) |*p, i| {
+            if (i == n or p.bytes.len == 0 or p.err != null or (p.state != .ready and p.state != .fetching)) continue;
+            r.forget(i);
+            any = true;
+        }
+        return any;
     }
     fn narrow(r: *State, fb: C.Feedback) void {
         if (fb.lower == null and fb.upper == null and fb.membership == null) return;
@@ -172,8 +187,7 @@ const State = struct {
         var scratch = Arena.init(r.arena.child_allocator);
         defer scratch.deinit();
         const p = j.piece;
-        const body = try p.object.fetch(scratch.allocator(), p.group.bytes.start + j.offset, j.len);
-        @memcpy(p.bytes[j.offset..][0..j.len], body);
+        _ = try p.object.fetch(scratch.allocator(), p.group.bytes.start + j.offset, p.bytes[j.offset..][0..j.len]);
     }
     fn transfer(r: *State, j: Job) void {
         r.lock.unlock(io);
@@ -228,18 +242,32 @@ const State = struct {
         while (!r.closed and !r.paused) {
             if (p.skip or p.state == .done) break;
             if (p.state == .ready) {
-                if (p.err) |err| return err;
+                if (p.err) |err| {
+                    if (err != error.OutOfMemory or !r.serial or !r.surrender(n)) return err;
+                    r.forget(n);
+                    continue;
+                }
                 p.state = .borrowed;
                 w.borrowed = true;
                 r.lock.unlock(io);
-                defer r.lock.lockUncancelable(io);
-                return try p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, r.initial, fb);
+                const offer = p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, r.initial, fb);
+                r.lock.lockUncancelable(io);
+                return offer catch |err| {
+                    // Nothing was handed out, so the piece can be decoded again.
+                    p.state = .ready;
+                    w.borrowed = false;
+                    if (err != error.OutOfMemory or !r.serial or !r.surrender(n)) return err;
+                    _ = w.scratch.reset(.free_all);
+                    continue;
+                };
             }
             if (r.claim(w.n)) |job| {
                 r.transfer(job);
                 continue;
             }
-            if (p.state != .ready) r.change.waitUncancelable(io, &r.lock);
+            if (p.state == .ready or r.serial and r.surrender(n)) continue;
+            if (r.serial) return error.OutOfMemory; // nobody is left to wait for
+            r.change.waitUncancelable(io, &r.lock);
         }
         w.n = null;
         return null;

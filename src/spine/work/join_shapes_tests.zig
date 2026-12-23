@@ -138,7 +138,7 @@ fn idsOf(comptime keys: []const usize) []const c.ProgramId {
 
 const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
 
-fn startBuild(comptime keys: []const usize) !c.RunningStep {
+fn startBuild(comptime keys: []const usize, workers: usize) !c.RunningStep {
     comptime var slots: []const ?usize = &.{};
     inline for (keys) |key| slots = slots ++ [_]?usize{key};
     const op: c.BuildPlan = .{ .keys = comptime idsOf(keys), .key_slots = slots };
@@ -146,14 +146,26 @@ fn startBuild(comptime keys: []const usize) !c.RunningStep {
         .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = op } },
         &.{},
         lease,
-        1,
+        workers,
         evaluator,
     );
 }
 
-fn seal(step: c.RunningStep) !c.JoinTable {
-    const worker = step.worker(step.ctx, 0);
-    while (try worker.drain(worker.ctx) == .again) {}
+fn collect(step: c.RunningStep, workers: usize, tile: c.Tile) !void {
+    const worker = step.worker(step.ctx, tile.segment % workers);
+    _ = try worker.tile(worker.ctx, tile);
+}
+
+/// The workers take turns, each with its part of a round.
+fn seal(step: c.RunningStep, workers: usize) !c.JoinTable {
+    var again = true;
+    while (again) {
+        again = false;
+        for (0..workers) |n| {
+            const worker = step.worker(step.ctx, n);
+            again = try worker.drain(worker.ctx) == .again or again;
+        }
+    }
     return (try step.seal(step.ctx)).sealed.lookup;
 }
 
@@ -250,12 +262,15 @@ test "spine join: the same rows find each other in whatever way tiles say either
         var steps: [key_sets.len]c.RunningStep = undefined;
         var tables: [key_sets.len]c.JoinTable = undefined;
         inline for (key_sets, &steps, &tables) |keys, *step, *table| {
-            step.* = try startBuild(keys);
-            const worker = step.worker(step.ctx, 0);
-            if (build.len > 0) _ = try worker.tile(worker.ctx, build);
-            table.* = try seal(step.*);
+            step.* = try startBuild(keys, 1);
+            if (build.len > 0) try collect(step.*, 1, build);
+            table.* = try seal(step.*, 1);
             // A row that can find only one other goes on in its tile, and any other in a tile of pairs.
-            try t.expectEqual(other == .one_each or other == .empty, JoinIndex.fromTable(table.*).alone());
+            const index = JoinIndex.fromTable(table.*);
+            try t.expectEqual(other == .one_each or other == .empty, index.alone());
+            // Whole numbers have to be close together to have a bit each.
+            const close = keys.len == 1 and keys[0] == kind and build.len > 0;
+            try t.expectEqual(close, index.bits != null);
         }
         defer for (steps) |step| step.deinit(step.ctx);
 
@@ -305,17 +320,15 @@ test "spine join: the same rows find each other in whatever way tiles say either
         for (plans, &want) |plan, *pairs| pairs.* = try pairsOf(arena.allocator(), plan, probe, build);
         var ways: shapes.Ways = try .init(t.allocator, build);
         defer ways.deinit();
-        while (ways.next()) |way| {
+        var workers: usize = 1;
+        while (ways.next()) |way| : (workers = 4 - workers) {
             errdefer way.print();
             var steps: [key_sets.len]c.RunningStep = undefined;
             var tables: [key_sets.len]c.JoinTable = undefined;
-            inline for (key_sets, &steps) |keys, *step| step.* = try startBuild(keys);
+            inline for (key_sets, &steps) |keys, *step| step.* = try startBuild(keys, workers);
             defer for (steps) |step| step.deinit(step.ctx);
-            while (try way.next()) |tile| for (steps) |step| {
-                const worker = step.worker(step.ctx, 0);
-                _ = try worker.tile(worker.ctx, tile);
-            };
-            for (steps, &tables) |step, *table| table.* = try seal(step);
+            while (try way.next()) |tile| for (steps) |step| try collect(step, workers, tile);
+            for (steps, &tables) |step, *table| table.* = try seal(step, workers);
             inline for (plans, want) |plan, pairs| {
                 errdefer std.debug.print("plan {any}\n", .{plan});
                 var one: Probe = try .start(plan, tableOf(tables, plan.keys), pairs, probe, build);

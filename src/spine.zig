@@ -14,6 +14,7 @@ pub const work = struct {
     pub const group_tests = @import("spine/work/group_tests.zig");
     pub const group_shapes_tests = @import("spine/work/group_shapes_tests.zig");
     pub const candidates = @import("spine/work/candidates.zig");
+    pub const keys = @import("spine/work/keys.zig");
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join_find = @import("spine/work/join_find.zig");
     pub const join = @import("spine/work/join.zig");

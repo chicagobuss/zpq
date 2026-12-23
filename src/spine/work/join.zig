@@ -13,8 +13,9 @@ const stage = @import("../stage.zig");
 const R = @import("rows.zig");
 const JT = @import("join_table.zig");
 const Finder = @import("join_find.zig").Finder;
-const Found = @import("join_find.zig").Found;
 const mark = @import("../shapes.zig").mark;
+const K = @import("keys.zig");
+const Found = K.Rows.Found;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
@@ -382,11 +383,9 @@ const BuildStore = struct {
     computed: []const C.ProgramId,
     workers: []Worker,
     sealed_index: ?*JT.JoinIndex = null,
-    prepared: bool = false,
+    /// Whether the index is filled, and whether it can be handed out.
     filled: bool = false,
-    concat_alloced: bool = false,
-    drain_round: std.atomic.Value(usize) = .init(0),
-    index_ready: std.atomic.Value(bool) = .init(false),
+    finished: bool = false,
     tile_arena: std.heap.ArenaAllocator,
     payload_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
     key_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
@@ -403,6 +402,8 @@ const BuildStore = struct {
         keys: ?HeldCols = null,
         runs: std.ArrayList(Run) = .empty,
         drains: usize = 0,
+        /// Of the rows it brought into one tile, if their only key is a whole number.
+        bounds: K.Bounds = .{},
         eval_memory: Scratch,
 
         fn init(store: *BuildStore, n: usize, workers: usize) !Worker {
@@ -469,40 +470,44 @@ const BuildStore = struct {
             if (w.keys) |*keys| keys.release();
         }
 
+        /// Each worker counts its own rounds. A shared count could move on while others are still in the round before.
         pub fn drain(w: *Worker) !C.Drained {
             const s = w.store;
+            const round = w.drains;
             w.drains += 1;
-            // Count this worker's drain calls. A shared round flag can flip
-            // while other workers are still in the first round, which would
-            // fill twice and scramble duplicate chains.
-            if (w.drains == 1) {
-                if (w.n == 0) try s.allocBuild();
-                return .again;
-            }
-            if (w.drains == 2) {
-                s.copyBuild(w.n);
-                return .again;
-            }
-            if (w.drains == 3) {
-                w.release();
-                if (w.n == 0) try s.makeIndex();
-                return .again;
-            }
-            if (s.sealed_index) |idx| idx.fill(w.n, s.workers.len);
-            return .done;
+            if (round > 0 and s.filled) return .done;
+            const again = try s.oneRound(round, .{ .n = w.n, .of = s.workers.len });
+            if (round == 0 and w.n == 0 and s.workers.len > 1 and s.nrows <= few_rows) try s.fillAlone(1);
+            return if (again) .again else .done;
         }
     };
 
-    fn prepare(s: *BuildStore) !void {
-        if (s.prepared) return;
-        try s.allocBuild();
-        for (0..s.workers.len) |n| s.copyBuild(n);
-        for (s.workers) |*w| w.release();
-        try s.makeIndex();
+    /// So few rows are done before other workers would have started.
+    const few_rows = 1 << 14;
+
+    /// All rows go into one tile, in the order of the input, and then into the index. True if there is another round.
+    fn oneRound(s: *BuildStore, round: usize, share: K.Share) !bool {
+        switch (round) {
+            0 => if (share.n == 0) try s.allocBuild(),
+            1 => s.copyBuild(share),
+            2 => {
+                var n = share.n;
+                while (n < s.workers.len) : (n += share.of) s.workers[n].release();
+                if (share.n == 0) try s.makeIndex();
+            },
+            else => return s.sealed_index.?.fill(round - 3, share),
+        }
+        return true;
+    }
+
+    /// All rounds from one on, by one worker.
+    fn fillAlone(s: *BuildStore, from: usize) !void {
+        var round = from;
+        while (try s.oneRound(round, .{ .n = 0, .of = 1 })) round += 1;
+        s.filled = true;
     }
 
     fn allocBuild(s: *BuildStore) !void {
-        if (s.concat_alloced) return;
         const alloc = s.alloc;
         const tiles = s.tile_arena.allocator();
 
@@ -545,58 +550,42 @@ const BuildStore = struct {
             };
             s.key_tile = .{ .columns = keys, .len = nrows };
         }
-        s.concat_alloced = true;
         for (s.workers) |*w| w.eval_memory.release();
     }
 
-    fn copyBuild(s: *BuildStore, worker: usize) void {
-        if (s.nrows == 0) return;
-        const n = if (s.workers.len == 0) 1 else s.workers.len;
-        const nwords = (s.nrows + 63) / 64;
-        const per = (nwords + n - 1) / n;
-        const begin = @min(s.nrows, worker * per * 64);
-        const end = @min(s.nrows, (worker + 1) * per * 64);
-        if (begin < end) {
-            copyConcatRange(s.workers, s.runs, &s.payload_hold, begin, end, .payload);
-            if (s.computed.len > 0) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
-        }
+    fn copyBuild(s: *BuildStore, share: K.Share) void {
+        const begin, const end = share.part(s.nrows);
+        if (begin == end) return;
+        copyConcatRange(s.workers, s.runs, &s.payload_hold, begin, end, .payload);
+        if (s.computed.len > 0) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
+        if (s.wholeKeys()) |key| s.workers[share.n].bounds = .of(key.data.int, key.valid, begin, end);
+    }
+
+    /// The key's column, if there is only one and it is a whole number.
+    fn wholeKeys(s: *const BuildStore) ?C.Column {
+        const keys = s.key_tile.columns;
+        return if (keys.len == 1 and keys[0].data == .int) keys[0] else null;
     }
 
     fn makeIndex(s: *BuildStore) !void {
-        if (s.prepared) return;
+        var bounds: K.Bounds = .{};
+        for (s.workers) |*w| bounds = bounds.with(w.bounds);
         s.sealed_index = try JT.JoinIndex.create(
             s.alloc,
             s.schema,
             s.plan.keys.len,
             s.payload_tile,
             s.key_tile,
+            if (s.wholeKeys() != null) bounds else null,
             s.workers.len,
         );
-        s.prepared = true;
-        s.drain_round.store(1, .release);
-        s.index_ready.store(true, .release);
-    }
-
-    fn fillAll(s: *BuildStore) !void {
-        if (s.filled) return;
-        const idx = s.sealed_index orelse return error.JoinIndexMissing;
-        for (0..s.workers.len) |n| idx.fill(n, s.workers.len);
-        try idx.finish();
-        s.filled = true;
     }
 
     pub fn seal(s: *BuildStore) !C.Outcome {
-        if (s.sealed_index) |existing| {
-            if (s.filled) return .{ .sealed = .{ .lookup = existing.table() } };
-        }
-        if (!s.prepared) try s.prepare();
-        if (!s.filled) {
-            if (s.drain_round.load(.acquire) == 1 and s.sealed_index.?.filled.load(.monotonic) == s.workers.len) {
-                try s.sealed_index.?.finish();
-                s.filled = true;
-            } else {
-                try s.fillAll();
-            }
+        if (!s.finished) {
+            if (s.workers[0].drains == 0) try s.fillAlone(0);
+            try s.sealed_index.?.finish();
+            s.finished = true;
         }
         return .{ .sealed = .{ .lookup = s.sealed_index.?.table() } };
     }
@@ -894,7 +883,6 @@ const ProbeStore = struct {
         cand_probe: []usize,
         cand_build: []usize,
         cand_cols: []C.Column,
-        cand_b_rows: []u32,
         key_memory: Scratch,
         eval_memory: Scratch,
         /// Owns the most recently emitted tile buffers; cleared at the start of
@@ -935,8 +923,6 @@ const ProbeStore = struct {
             errdefer if (cand_build.len > 0) alloc.free(cand_build);
             const cand_cols: []C.Column = if (has_res) try alloc.alloc(C.Column, cand_len) else &.{};
             errdefer if (cand_cols.len > 0) alloc.free(cand_cols);
-            const cand_b_rows: []u32 = if (store.plan.kind == .not_in and has_res) try alloc.alloc(u32, cap) else &.{};
-            errdefer if (cand_b_rows.len > 0) alloc.free(cand_b_rows);
 
             return .{
                 .store = store,
@@ -946,7 +932,6 @@ const ProbeStore = struct {
                 .cand_probe = cand_probe,
                 .cand_build = cand_build,
                 .cand_cols = cand_cols,
-                .cand_b_rows = cand_b_rows,
                 .key_memory = .of(alloc, store.lease_bytes, workers),
                 .eval_memory = .of(alloc, store.lease_bytes, workers),
                 .out_memory = .of(alloc, store.lease_bytes, workers),
@@ -962,7 +947,6 @@ const ProbeStore = struct {
             if (w.cand_probe.len > 0) alloc.free(w.cand_probe);
             if (w.cand_build.len > 0) alloc.free(w.cand_build);
             if (w.cand_cols.len > 0) alloc.free(w.cand_cols);
-            if (w.cand_b_rows.len > 0) alloc.free(w.cand_b_rows);
             w.finder.deinit();
             w.key_memory.deinit();
             w.eval_memory.deinit();
@@ -1017,14 +1001,11 @@ const ProbeStore = struct {
             return .{};
         }
 
-        fn evalResidualBatch(w: *Worker, t: C.Tile, p_row: usize, b_rows: []const u32) !C.Column {
+        /// The rest of the ON condition for probe row `p_row` and the first `n` build rows in `cand_build`.
+        fn evalResidualBatch(w: *Worker, t: C.Tile, p_row: usize, n: usize) !C.Column {
             const store = w.store;
-            const n = b_rows.len;
             const p_len = store.probe_col_count;
-            for (b_rows, 0..) |br, i| {
-                w.cand_probe[i] = p_row;
-                w.cand_build[i] = br;
-            }
+            @memset(w.cand_probe[0..n], p_row);
             w.eval_memory.clear();
             const a = w.eval_memory.allocator();
             const pt = try R.gather(a, .{ .columns = t.columns }, .{ .rows = w.cand_probe[0..n] }, .{ .copy_text = false });
@@ -1038,18 +1019,22 @@ const ProbeStore = struct {
             });
         }
 
+        fn anyPasses(w: *Worker, t: C.Tile, p_row: usize, n: usize) !bool {
+            if (n == 0) return false;
+            const mask = try w.evalResidualBatch(t, p_row, n);
+            for (0..n) |bi| if (try residualTrue(mask, bi)) return true;
+            return false;
+        }
+
         /// True if any candidate build row passes the optional residual predicate.
-        fn hasPassingMatch(w: *Worker, t: C.Tile, p_row: usize, candidates: []const u32) !bool {
-            if (candidates.len == 0) return false;
-            if (w.store.plan.residual == null) return true;
+        fn hasPassingMatch(w: *Worker, t: C.Tile, p_row: usize, found: Found) !bool {
+            if (w.store.plan.residual == null) return found.len > 0;
             var m: usize = 0;
-            while (m < candidates.len) {
-                const take_n = @min(w.store.out_cap, candidates.len - m);
-                const mask = try w.evalResidualBatch(t, p_row, candidates[m..][0..take_n]);
-                for (0..take_n) |bi| {
-                    if (try residualTrue(mask, bi)) return true;
-                }
-                m += take_n;
+            while (m < found.len) {
+                const n = @min(w.store.out_cap, found.len - m);
+                for (w.cand_build[0..n], found.first + m..) |*row, place| row.* = w.store.index.rows.at(place);
+                if (try w.anyPasses(t, p_row, n)) return true;
+                m += n;
             }
             return false;
         }
@@ -1079,11 +1064,11 @@ const ProbeStore = struct {
                 var bn: usize = 0;
                 while (b_idx < index.row_count and bn < store.out_cap) : (b_idx += 1) {
                     if (index.tupleMayEqual(w.probe_key_cols, p_row, b_idx)) {
-                        w.cand_b_rows[bn] = @intCast(b_idx);
+                        w.cand_build[bn] = b_idx;
                         bn += 1;
                     }
                 }
-                if (try w.hasPassingMatch(t, p_row, w.cand_b_rows[0..bn])) return true;
+                if (try w.anyPasses(t, p_row, bn)) return true;
             }
             return false;
         }
@@ -1162,7 +1147,7 @@ const ProbeStore = struct {
                 } else if (alone) {
                     for (lanes.each, found) |lane, its| if (its.len > 0) {
                         fits.set(lane);
-                        partner[lane] = its[0];
+                        partner[lane] = store.index.rows.at(its.first);
                     };
                 } else for (lanes.each, found) |lane, its| {
                     if (try w.hasPassingMatch(t, lane, its)) fits.set(lane);
@@ -1253,14 +1238,15 @@ const ProbeStore = struct {
             var n = out_len.*;
             defer out_len.* = n;
             var from = w.match_idx;
+            const held = &w.store.index.rows;
             for (w.at.., w.lanes[w.at..], w.found[w.at..w.lanes.len]) |at, row, found| {
-                for (from.., found[from..]) |match, build| {
+                for (from..found.len) |match| {
                     if (n == w.out_probe.len) {
                         w.at = at;
                         w.match_idx = match;
                         return false;
                     }
-                    w.pair(&n, row, build);
+                    w.pair(&n, row, held.at(found.first + match));
                 }
                 from = 0;
             }
@@ -1272,16 +1258,19 @@ const ProbeStore = struct {
         fn pairSome(w: *Worker, t: C.Tile, out_len: *usize) !bool {
             const row = w.lanes[w.at];
             const found = w.found[w.at];
+            const held = &w.store.index.rows;
             while (w.match_idx < found.len) {
                 const n = @min(w.store.out_cap - out_len.*, found.len - w.match_idx);
                 if (n == 0) return false;
-                const some = found[w.match_idx..][0..n];
-                const rest = w.store.plan.residual != null;
-                const passes: ?C.Column = if (rest) try w.evalResidualBatch(t, row, some) else null;
-                for (some, 0..) |build, i| {
+                const first = found.first + w.match_idx;
+                const passes: ?C.Column = if (w.store.plan.residual == null) null else column: {
+                    for (w.cand_build[0..n], first..) |*build, place| build.* = held.at(place);
+                    break :column try w.evalResidualBatch(t, row, n);
+                };
+                for (first..first + n, 0..) |place, i| {
                     if (passes) |column| if (!try residualTrue(column, i)) continue;
                     w.matched_any = true;
-                    w.pair(out_len, row, build);
+                    w.pair(out_len, row, held.at(place));
                 }
                 w.match_idx += n;
             }
@@ -1669,6 +1658,7 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
         .{ .keys = &.{ 100, 102, 105, 110 }, .valid = &.{}, .tag = .dense },
         .{ .keys = &.{ 10, 10, 12 }, .valid = &.{}, .tag = .dense },
         .{ .keys = &.{ -1_000_000, 0, 1_000_000 }, .valid = &.{}, .tag = .dense },
+        .{ .keys = &.{ -10_000_000, 0, 10_000_000 }, .valid = &.{}, .tag = .sorted },
         .{ .keys = &.{ 99, 100 }, .valid = &.{0}, .tag = null },
     };
     for (cases) |mc| {

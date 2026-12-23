@@ -2,7 +2,7 @@
 //!
 //! How they are found depends on the key and on the form it comes in:
 //!
-//!     by number   one whole number, and the table has a slot for each: nothing has to be searched
+//!     by number   one whole number, and the table has a bit for each: nothing has to be searched
 //!     by code     one key in codes: each code is looked up when the first row asks for it, once for the dictionary
 //!     by hash     all others
 //!
@@ -10,13 +10,13 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
+const K = @import("keys.zig");
 const JoinIndex = @import("join_table.zig").JoinIndex;
 const block = @import("block.zig");
 const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
-
-/// The rows of one key in the order of the build side. None if there are none or a part of the key is NULL.
-pub const Found = []const u32;
+/// Of a row with a NULL in its key too, that there are none.
+const Found = K.Rows.Found;
 
 /// One worker's.
 pub const Finder = struct {
@@ -37,7 +37,7 @@ pub const Finder = struct {
     /// How many rows ahead of the one that is looked up the memory for another is asked for.
     const ahead = 16;
     /// Stands for a code that no row has asked for.
-    const unasked: Found = &.{0};
+    const unasked: Found = .{ .first = std.math.maxInt(usize) };
 
     /// What all workers remember takes no more than an eighth of the memory.
     pub fn init(a: Allocator, index: *const JoinIndex, workers: usize, memory: usize) Finder {
@@ -54,7 +54,7 @@ pub const Finder = struct {
         f.keys = keys;
         f.match = .init(.{ .columns = keys }, .{ .columns = f.index.key_tile.columns }, .distinct);
         f.codes = null;
-        if (keys.len != 1 or f.index.dense != null) return;
+        if (keys.len != 1 or f.index.bits != null) return;
         const codes = block.Codes.of(keys[0]) orelse return;
         const id = codes.dictionary.id;
         const known = if (f.dictionary) |last| last.segment == input.segment and last.id == id else false;
@@ -79,20 +79,27 @@ pub const Finder = struct {
 
     /// What each of these rows has, in their order. They are at most a block.
     pub fn find(f: *Finder, lanes: rows.Lanes, out: []Found) void {
-        if (f.index.dense != null) return f.byNumber(lanes, out);
+        if (f.index.bits) |*bits| return f.byNumber(bits, lanes, out);
         if (f.codes) |codes| return switch (codes.block(lanes)) {
             inline else => |some| f.byCode(some, out),
         };
         f.byHash(lanes, out);
     }
 
-    fn byNumber(f: *const Finder, lanes: rows.Lanes, out: []Found) void {
+    fn byNumber(f: *const Finder, bits: *const K.Bits, lanes: rows.Lanes, out: []Found) void {
         mark(.join_by_number, out.len);
+        var room: [rows.block]u32 = undefined;
+        const numbers = room[0..out.len];
         switch (block.Block(i64).of(f.keys[0], lanes)) {
-            inline else => |numbers| for (out, 0..) |*found, i| {
-                if (i + ahead < out.len) if (numbers.at(i + ahead)) |number| f.index.fetchNumber(number);
-                found.* = if (numbers.at(i)) |number| f.index.findDenseKey(number) else &.{};
+            inline else => |some| for (numbers, 0..) |*number, i| {
+                if (i + ahead < out.len) if (some.at(i + ahead)) |key| bits.fetch(key);
+                number.* = if (some.at(i)) |key| bits.find(key) else K.none;
             },
+        }
+        const held = &f.index.rows;
+        for (out, numbers, 0..) |*found, number, i| {
+            if (i + ahead < out.len) held.fetch(numbers[i + ahead]);
+            found.* = held.of(number);
         }
     }
 
@@ -103,7 +110,7 @@ pub const Finder = struct {
         rows.hash(.{ .columns = f.keys }, lanes.indices(), .distinct, hashes[0..out.len], whole[0..out.len]);
         for (out, lanes.each, 0..) |*found, lane, i| {
             if (i + ahead < out.len) f.index.fetchHash(hashes[i + ahead]);
-            found.* = if (whole[i]) f.index.findMatches(&f.match, hashes[i], lane) else &.{};
+            found.* = if (whole[i]) f.index.findMatches(&f.match, hashes[i], lane) else .{};
         }
     }
 
@@ -111,17 +118,17 @@ pub const Finder = struct {
         mark(.join_by_code, out.len);
         var asked = true;
         for (out, 0..) |*found, i| {
-            found.* = if (codes.at(i)) |code| f.by_code[code] else &.{};
-            asked = asked and found.ptr != unasked.ptr;
+            found.* = if (codes.at(i)) |code| f.by_code[code] else .{};
+            asked = asked and found.first != unasked.first;
         }
         if (asked) return;
 
         var new: [rows.block]u32 = undefined;
         var n: usize = 0;
-        for (out, 0..) |found, i| if (found.ptr == unasked.ptr) {
+        for (out, 0..) |found, i| if (found.first == unasked.first) {
             const code = codes.at(i).?;
-            if (f.by_code[code].ptr != unasked.ptr) continue;
-            f.by_code[code] = &.{}; // so that a second row doesn't ask for it too
+            if (f.by_code[code].first != unasked.first) continue;
+            f.by_code[code] = .{}; // so that a second row doesn't ask for it too
             new[n] = code;
             n += 1;
         };
@@ -137,7 +144,7 @@ pub const Finder = struct {
             .distinct,
         );
         for (new[0..n], hashes[0..n]) |code, hash| f.by_code[code] = f.index.findMatches(&match, hash, code);
-        for (out, 0..) |*found, i| if (found.ptr == unasked.ptr) {
+        for (out, 0..) |*found, i| if (found.first == unasked.first) {
             found.* = f.by_code[codes.at(i).?];
         };
     }

@@ -242,11 +242,13 @@ const Facts = struct {
     }
 
     /// The joins that have to have each key once for this to be so. A fact comes after those that it needs, so this ends.
-    fn collect(f: *const Facts, how: []const ?How, value: Value, once: *std.ArrayList(c.RelationId)) Error!void {
+    /// What has been asked for is marked as known, since many facts can need the same value.
+    fn collect(f: *const Facts, how: []?How, value: Value, once: *std.ArrayList(c.RelationId)) Error!void {
         const fact = switch (how[value].?) {
             .itself => return,
             .fact => |i| f.list.items[i],
         };
+        how[value] = .itself;
         if (fact.once) |id| if (std.mem.indexOfScalar(c.RelationId, once.items, id) == null) try once.append(f.arena, id);
         for (fact.from) |from| try f.collect(how, from, once);
     }

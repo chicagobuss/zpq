@@ -61,6 +61,13 @@ const Files = struct {
             &[_]?i64{ 0, 1, 2, 3, 4, 5 },
             &[_]?c.Text{ "here", "there", null, "nowhere", "here", "everywhere" },
         }, 100);
+        // Each row's `c` and `d` are the next one's `a` and `b`.
+        try f.write("ring", &.{ "a", "b", "c", "d" }, &.{ whole, whole, whole, whole }, .{
+            &[_]?i64{ 0, 1, 2, 3, 4 },
+            &[_]?i64{ 0, 2, 4, 1, 3 },
+            &[_]?i64{ 1, 2, 3, 4, 0 },
+            &[_]?i64{ 2, 4, 1, 3, 0 },
+        }, 100);
     }
 
     fn deinit(f: *Files) void {
@@ -107,7 +114,7 @@ const Files = struct {
     fn sql(f: *Files, form: []const u8) ![]const u8 {
         const a = f.arena.allocator();
         var out = form;
-        for ([_][]const u8{ "rows", "people", "twice", "places" }) |name| {
+        for ([_][]const u8{ "rows", "people", "twice", "places", "ring" }) |name| {
             const path = try std.fmt.allocPrint(a, "'{s}'", .{try std.fs.path.join(a, &.{ f.tmp.path, try std.fmt.allocPrint(a, "{s}.parquet", .{name}) })});
             out = try std.mem.replaceOwned(u8, a, out, try std.fmt.allocPrint(a, "{{{s}}}", .{name}), path);
         }
@@ -169,6 +176,11 @@ const cases = [_]Case{
     // others.
     .{ .sql = "SELECT p.k, p.name, p.place, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 } },
     .{ .sql = "SELECT r.id, p.name, p.place, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k GROUP BY r.id, p.name, p.place", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.k, p.name, count(*) AS n, sum(r.v) AS s FROM {people} p RIGHT JOIN {rows} r ON r.id = p.k GROUP BY p.k, p.name", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.k, p.name, count(*) AS n, sum(r.v) AS s FROM {twice} p RIGHT JOIN {rows} r ON r.id = p.k GROUP BY p.k, p.name", .enough = .{ 1, 1 }, .twice = true },
+    // The person's place may be missing, and the person as well.
+    .{ .sql = "SELECT x.k, x.name, x.place, count(*) AS n FROM {rows} r LEFT JOIN (SELECT p.k, p.name, w.name AS place FROM {people} p LEFT JOIN {places} w ON p.place = w.k) x ON r.id = x.k GROUP BY x.k, x.name, x.place", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT x.k, x.name, x.place, count(*) AS n FROM {rows} r LEFT JOIN (SELECT p.k, p.name, w.name AS place FROM {twice} p LEFT JOIN {places} w ON p.place = w.k) x ON r.id = x.k GROUP BY x.k, x.name, x.place", .enough = .{ 1, 1 }, .twice = true },
     // It takes more than the row's key to know whether it found anybody, but the person's own key says it.
     .{ .sql = "SELECT r.id, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k AND r.v > 5 GROUP BY r.id, p.name" },
     .{ .sql = "SELECT p.k, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k AND r.v > 5 GROUP BY p.k, p.name", .enough = .{ 1, 1 } },
@@ -219,4 +231,24 @@ test "keys that follow from others: the groups are the same as by all keys" {
             try t.expectEqual(case.enough != null and !case.twice, got.rows > 0);
         };
     }
+}
+
+test "keys that follow from others: a long way costs no more than its length" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    const a = files.arena.allocator();
+    // Every table needs two columns of the one before, so there are 2^joins ways to the last one's.
+    const joins = 40;
+    var sql: std.Io.Writer.Allocating = .init(a);
+    try sql.writer.writeAll("SELECT t0.a, t0.b, t40.c, count(*) AS n FROM {ring} t0");
+    for (1..joins + 1) |i| try sql.writer.print(" JOIN {{ring}} t{d} ON t{d}.c = t{d}.a AND t{d}.d = t{d}.b", .{ i, i - 1, i, i - 1, i });
+    try sql.writer.writeAll(" GROUP BY t0.a, t0.b, t40.c");
+    const all = try files.sql(sql.written());
+    const want = try run(a, all, 1, null, true);
+    const got = try run(a, all, 1, null, false);
+    try t.expectEqualStrings(want.said, got.said);
+    try t.expectEqual(@as(?usize, 2), got.keys);
+    try t.expectEqual(joins, got.tables);
+    try t.expectEqual(@as(u64, 5), got.rows);
 }

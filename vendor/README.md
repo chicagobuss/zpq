@@ -14,8 +14,9 @@ diffed against upstream here.
 - The parser is generated, not written: `lp_parse.y` (upstream's grammar, github.com/sqliteai/liteparser `src/lp_parse.y` at
   7591a18) and the template `lp_lempar.c` make `parse.c` and `parse.h` with `vendor/lemon/lemon.c` (SQLite 3.52.0's
   `tool/lemon.c`, pinned by sha256 in `tools/grammar.sh`). `tools/grammar.sh regen` rewrites them and `check` (the
-  `grammar` stage of the check tiers) fails when they differ from what the grammar makes. Local change to the grammar
+  `grammar` stage of the check tiers) fails when they differ from what the grammar makes. Local changes to the grammar
   from upstream's: `lp_parser_stack_limit` returns `LP_PARSER_STACK_LIMIT` (`liteparser.h`) where upstream has 1000.
+  ON or USING after the first table is a syntax error, as in SQLite; upstream drops the condition.
   Edit the `.y`, never `parse.c`.
 - `lp_tokenize.c`: a `/* comment */` may hold others and has to end, as in PostgreSQL. Upstream follows SQLite, which
   ends at the first `*/` and lets the end of the text close a comment.

@@ -492,6 +492,14 @@ as(X) ::= .            {X.n = 0; X.z = 0;}
 %type stl_prefix {LpNode*}
 %type from {LpNode*}
 
+%include {
+  /* ON or USING after the first table: there is no join they could belong to. */
+  static void lp_error_no_join(LpParseContext *ctx) {
+    lp_error(ctx, LP_ERR_SYNTAX, ctx->cur_pos, "%u:%u: a JOIN is required before ON or USING",
+             ctx->cur_pos.line, ctx->cur_pos.col);
+  }
+}
+
 from(A) ::= .                {A = 0;}
 from(A) ::= FROM seltablist(X). { A = X; }
 
@@ -521,6 +529,7 @@ seltablist(A) ::= stl_prefix(A) nm(Y) dbnm(D) as(Z) on_using(N). {
     if( N.pUsing ) j->u.join.using_columns = *N.pUsing;
     A = j;
   }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
     A = t;
   }
 }
@@ -541,6 +550,7 @@ seltablist(A) ::= stl_prefix(A) nm(Y) dbnm(D) as(Z) indexed_by(I) on_using(N). {
     if( N.pUsing ) j->u.join.using_columns = *N.pUsing;
     A = j;
   }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
     A = t;
   }
 }
@@ -560,6 +570,7 @@ seltablist(A) ::= stl_prefix(A) nm(Y) dbnm(D) LP exprlist(E) RP as(Z) on_using(N
     if( N.pUsing ) j->u.join.using_columns = *N.pUsing;
     A = j;
   }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
     A = t;
   }
 }
@@ -578,6 +589,7 @@ seltablist(A) ::= stl_prefix(A) LP select(S) RP as(Z) on_using(N). {
     if( N.pUsing ) j->u.join.using_columns = *N.pUsing;
     A = j;
   }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
     A = t;
   }
 }
@@ -602,6 +614,7 @@ seltablist(A) ::= stl_prefix(A) LP seltablist(F) RP as(Z) on_using(N). {
     if( N.pUsing ) j->u.join.using_columns = *N.pUsing;
     A = j;
   }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
     A = t;
   }
 }

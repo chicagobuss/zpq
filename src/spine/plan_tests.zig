@@ -681,6 +681,9 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         .{ "SELECT *, * FROM t", error.DuplicateOutputColumn, "a" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "" },
         .{ "SELECT count(a, b) AS n FROM t", error.WrongArity, "" },
+        // The condition would belong to a join, and there is none.
+        .{ "SELECT a FROM t ON a = 1", error.SqlParseError, "" },
+        .{ "SELECT s.a FROM (SELECT a FROM t) AS s USING (a)", error.SqlParseError, "" },
         .{ "SELECT a FROM t /* open", error.SqlParseError, "" },
         .{ "SELECT a FROM t /* one /* two */", error.SqlParseError, "" },
     }) |case| {

@@ -415,13 +415,23 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
             *tokenType = TK_INTDIV;
             return 2;
         }
-        if (z[1] != '*' || z[2] == 0) {
+        if (z[1] != '*') {
             *tokenType = TK_SLASH;
             return 1;
         }
-        for (i = 3, c = z[2]; (c != '*' || z[i] != '/') && (c = z[i]) != 0; i++) {}
-        if (c) i++;
-        *tokenType = TK_COMMENT;
+        /* A comment may hold others, and one that never ends is an error, as in
+        ** PostgreSQL. SQLite ends at the first close, or at the end of the text. */
+        int open = 1;
+        for (i = 2; open > 0 && z[i] != 0; i++) {
+            if (z[i] == '/' && z[i + 1] == '*') {
+                open++;
+                i++;
+            } else if (z[i] == '*' && z[i + 1] == '/') {
+                open--;
+                i++;
+            }
+        }
+        *tokenType = open > 0 ? TK_ILLEGAL : TK_COMMENT;
         return i;
     }
     case CC_PERCENT: {

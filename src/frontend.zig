@@ -1095,6 +1095,7 @@ fn printDetail(diag: *const Diag) void {
             .{name},
         ),
         .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
+        .unsupported => |what| diagnosticPrint("{s} can't be run here yet\n", .{what.get()}),
         // Printed with the error itself.
         .nested_selected, .type_mismatch, .invalid_time => {},
         .bare_non_boolean => |b| diagnosticPrint(

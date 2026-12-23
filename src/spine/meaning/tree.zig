@@ -63,6 +63,33 @@ pub fn readable(arena: std.mem.Allocator, memory: Memory, node: *const Node, fie
     return text(memory, copy);
 }
 
+/// The first part of a node that is set and that `read` doesn't name, in the words of SQL: `order_by` is ORDER BY.
+pub fn unread(all: anytype, comptime read: []const []const u8) ?[]const u8 {
+    inline for (comptime std.meta.fieldNames(@TypeOf(all))) |name| {
+        const known = comptime for (read) |one| {
+            if (std.mem.eql(u8, one, name)) break true;
+        } else false;
+        if (!known and isSet(@field(all, name))) return comptime inSql(name);
+    }
+    comptime for (read) |one| if (!@hasField(@TypeOf(all), one)) @compileError("no part is called " ++ one);
+    return null;
+}
+
+fn isSet(part: anytype) bool {
+    return switch (@typeInfo(@TypeOf(part))) {
+        .int => part != 0,
+        .pointer, .optional => part != null,
+        else => part.count != 0, // a list
+    };
+}
+
+fn inSql(comptime name: []const u8) []const u8 {
+    var word: [name.len]u8 = undefined;
+    for (name, &word) |letter, *out| out.* = if (letter == '_') ' ' else std.ascii.toUpper(letter);
+    const whole = word;
+    return &whole;
+}
+
 pub fn list(nodes: lp.LpNodeList) []const *Node {
     if (nodes.count == 0) return &.{};
     return @ptrCast(nodes.items[0..@intCast(nodes.count)]);

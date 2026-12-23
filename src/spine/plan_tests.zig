@@ -613,3 +613,56 @@ test "plan: the best row groups come first where the first key is a column and n
         \\
     );
 }
+
+test "plan: a part of a query that nobody reads is refused by its name" {
+    for ([_][2][]const u8{
+        .{ "SELECT DISTINCT a FROM t", "DISTINCT" },
+        .{ "SELECT a FROM main.t", "SCHEMA" },
+        .{ "SELECT a FROM t JOIN t AS s USING (a)", "USING COLUMNS" },
+        .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
+        .{ "WITH x(z) AS (SELECT a FROM t) SELECT z FROM x", "COLUMNS" },
+        .{ "SELECT max(a) AS m FROM t", "max" },
+        .{ "SELECT b, avg(a) AS m FROM t GROUP BY b", "avg" },
+        .{ "SELECT b FROM t GROUP BY b HAVING Min(a) > 1", "Min" },
+        .{ "SELECT count(DISTINCT a) AS n FROM t", "DISTINCT" },
+        .{ "SELECT sum(a) FILTER (WHERE a > 1) AS s FROM t", "FILTER" },
+        .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
+        .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
+        .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
+        .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
+        .{
+            "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",
+            "An expression in the SELECT list of EXISTS",
+        },
+    }) |case| {
+        const said = try refusal(case[0], error.UnsupportedQuery);
+        try t.expectEqualStrings(case[1], said.detail.unsupported.get());
+    }
+}
+
+test "plan: names and positions that mean nothing, or two things, are refused" {
+    for ([_]struct { []const u8, anyerror, []const u8 }{
+        .{ "SELECT a FROM t ORDER BY 2", error.UnknownColumn, "2" },
+        .{ "SELECT a FROM t ORDER BY 99999999999999999999999", error.UnknownColumn, "99999999999999999999999" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY 0", error.UnknownColumn, "0" },
+        .{ "SELECT a FROM t WHERE EXISTS (SELECT nope FROM t AS s WHERE s.a = t.a)", error.UnknownColumn, "nope" },
+        .{ "SELECT a, b AS A FROM t", error.DuplicateOutputColumn, "a" },
+        .{ "SELECT *, * FROM t", error.DuplicateOutputColumn, "a" },
+        .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "" },
+        .{ "SELECT count(a, b) AS n FROM t", error.WrongArity, "" },
+        .{ "SELECT a FROM t /* open", error.SqlParseError, "" },
+        .{ "SELECT a FROM t /* one /* two */", error.SqlParseError, "" },
+    }) |case| {
+        const said = try refusal(case[0], case[1]);
+        try t.expect(std.ascii.eqlIgnoreCase(case[2], said.column.get()));
+    }
+    // An inner WITH may use a name again, and a list of the same column twice is one list for EXISTS.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    _ = try explained(arena.allocator(), parse,
+        \\WITH x AS (SELECT a FROM t) SELECT a FROM (WITH x AS (SELECT a, b FROM t) SELECT a FROM x) AS y
+        \\WHERE EXISTS (SELECT s.a, y.a FROM t AS s WHERE s.a = y.a)
+    , .{});
+}

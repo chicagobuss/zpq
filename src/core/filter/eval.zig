@@ -1360,7 +1360,8 @@ fn evalExprCompareRows(x: ast.ExprCompare, batch: *const Batch, sel: *selection.
     const rs = Side.of(x.right.*);
     const lane = expr_ast.Type.promote(ls.lane, rs.lane) orelse return error.TypeMismatch;
     const float32 = lane == .f64 and (ls.lane != .f64 or ls.float32) and (rs.lane != .f64 or rs.float32);
-    const common: ?expr_ast.Dec = if (lane == .dec) commonDec(ls.dec.?, rs.dec.?) else null;
+    const any_dec = x.left.isDecimal() or x.right.isDecimal();
+    const common: ?expr_ast.Dec = if (lane == .dec and any_dec) commonDec(ls.dec.?, rs.dec.?) else null;
     var it = sel.iterator();
     while (it.next()) |row| {
         const a = valueAt(l, row) orelse {
@@ -1377,7 +1378,10 @@ fn evalExprCompareRows(x: ast.ExprCompare, batch: *const Batch, sel: *selection.
                 ast.applyOp(f32, @floatCast(ls.double(a)), x.op, @floatCast(rs.double(b)))
             else
                 ast.applyOp(f64, ls.double(a), x.op, rs.double(b)),
-            .dec => ast.applyOp(i256, try rescaled(ls.int(a), ls.dec.?.scale, common.?), x.op, try rescaled(rs.int(b), rs.dec.?.scale, common.?)),
+            .dec => if (common) |cm|
+                ast.applyOp(i256, try rescaled(ls.int(a), ls.dec.?.scale, cm), x.op, try rescaled(rs.int(b), rs.dec.?.scale, cm))
+            else
+                ast.applyOp(i128, ls.int(a), x.op, rs.int(b)),
             .i64 => ast.applyOp(i128, ls.int(a), x.op, rs.int(b)),
         };
         if (!keep) sel.set(row, false);
@@ -1518,11 +1522,23 @@ const DecimalSide = struct {
 /// common type's 10^precision (the general path's `ComparisonValueOutOfRange`), or the columns hold no exact
 /// integers, this returns false with `sel` untouched, and the general path answers, with its error where it has one.
 fn compareDecimals(x: ast.ExprCompare, batch: *const Batch, sel: *selection.SelectionVector, column_lookup: []const ?usize, arena: std.mem.Allocator) Error!bool {
+    const l = DecimalSide.of(batch.cols[column_lookup[x.left.col_ref.col_idx] orelse return error.BadColumn]) orelse return false;
+    const r = DecimalSide.of(batch.cols[column_lookup[x.right.col_ref.col_idx] orelse return error.BadColumn]) orelse return false;
+    if (!x.left.isDecimal() and !x.right.isDecimal()) {
+        for (sel.mask, 0..) |*w, wi| {
+            var bits = w.*;
+            while (bits != 0) : (bits &= bits - 1) {
+                const row = wi * 64 + @ctz(bits);
+                const keep = !rowIsNull(l.def_levels, l.max_def, row) and !rowIsNull(r.def_levels, r.max_def, row) and
+                    ast.applyOp(i128, l.at(row), x.op, r.at(row));
+                if (!keep) w.* &= ~(@as(u64, 1) << @intCast(row & 63));
+            }
+        }
+        return true;
+    }
     const ls = x.left.decSpec() orelse return false;
     const rs = x.right.decSpec() orelse return false;
     const common = commonDec(ls, rs);
-    const l = DecimalSide.of(batch.cols[column_lookup[x.left.col_ref.col_idx] orelse return error.BadColumn]) orelse return false;
-    const r = DecimalSide.of(batch.cols[column_lookup[x.right.col_ref.col_idx] orelse return error.BadColumn]) orelse return false;
     const bound: u128 = @intCast(expr_ast.pow10(common.precision));
     const lf = expr_ast.pow10(common.scale - ls.scale);
     const rf = expr_ast.pow10(common.scale - rs.scale);

@@ -261,7 +261,7 @@ pub const FloatPlan = struct {
             var lane: Lane = .f64;
             const src: Src = switch (n.tag) {
                 .lit => switch (prog.attrs[n.aux].lit) {
-                    .str, .bool_, .null_ => return null,
+                    .str, .bool_, .null_, .i128 => return null,
                     .i64 => |x| blk: {
                         lane = .i64;
                         break :blk .{ .lit_i64 = x };
@@ -342,7 +342,7 @@ pub const FloatPlan = struct {
         var lane: Lane = .f64;
         const children: ?[2]usize = switch (e.*) {
             .literal => |l| switch (l) {
-                .str, .bool_, .null_ => return null,
+                .str, .bool_, .null_, .i128 => return null,
                 .i64 => blk: {
                     lane = .i64;
                     break :blk null;
@@ -479,7 +479,7 @@ pub const FloatPlan = struct {
                     ),
                     .f64 => |x| try literalAsColumn(a, .{ .f64 = x }, batch.num_rows),
                     .dec => |x| try literalAsColumn(a, .{ .f64 = x.f }, batch.num_rows),
-                    .str, .bool_, .null_ => unreachable,
+                    .str, .bool_, .null_, .i128 => unreachable,
                 } else if (node.lane == .i64)
                     try colRefAsColumn(a, batch, lookup, e.col_ref)
                 else
@@ -648,16 +648,19 @@ const RowAssembly = struct {
                 },
                 // To the result's scale, exactly; a value its precision cannot hold is an error, never rounded.
                 .dec => |v| {
-                    const spec = self.dec.?;
                     const raw: i128 = switch (col) {
                         .i128 => |x| x.values[i],
                         .i64 => |x| x.values[i],
                         .i32 => |x| x.values[i],
                         else => return error.TypeMismatch,
                     };
-                    const scaled = std.math.mul(i128, raw, ast.pow10(spec.scale - scale)) catch return error.DecimalOverflow;
-                    if (@abs(scaled) >= @as(u128, @intCast(spec.bound()))) return error.DecimalOverflow;
-                    v[i] = scaled;
+                    if (self.dec) |spec| {
+                        const scaled = std.math.mul(i128, raw, ast.pow10(spec.scale - scale)) catch return error.DecimalOverflow;
+                        if (@abs(scaled) >= @as(u128, @intCast(spec.bound()))) return error.DecimalOverflow;
+                        v[i] = scaled;
+                    } else {
+                        v[i] = raw;
+                    }
                 },
             }
         }
@@ -1112,7 +1115,11 @@ fn evalAs(
     if (target == .f64 and e.typeOf() == .dec) switch (e) {
         .literal => |l| {
             const out = try arena.alloc(f64, batch.num_rows);
-            @memset(out, l.dec.f);
+            @memset(out, switch (l) {
+                .dec => |d| d.f,
+                .i128 => |v| @floatFromInt(v),
+                else => unreachable,
+            });
             return .{ .f64 = .{ .values = out } };
         },
         else => {},
@@ -1142,6 +1149,11 @@ fn literalAsColumn(arena: std.mem.Allocator, lit: ast.Literal, num_rows: usize) 
             const out = try arena.alloc(i64, num_rows);
             @memset(out, v);
             break :blk .{ .i64 = .{ .values = out } };
+        },
+        .i128 => |v| blk: {
+            const out = try arena.alloc(i128, num_rows);
+            @memset(out, v);
+            break :blk .{ .i128 = .{ .values = out } };
         },
         .f64 => |v| blk: {
             const out = try arena.alloc(f64, num_rows);
@@ -1403,7 +1415,7 @@ pub const ExactPlan = struct {
             var kids: [2]u32 = .{ no_kid, no_kid };
             switch (n.tag) {
                 .lit => switch (prog.attrs[n.aux].lit) {
-                    .str, .f64, .bool_, .null_ => return null,
+                    .str, .f64, .bool_, .null_, .i128 => return null,
                     else => {},
                 },
                 .col => {
@@ -1413,13 +1425,14 @@ pub const ExactPlan = struct {
                         continue;
                     }
                     if (c.expr_type != .dec and c.expr_type != .i64) return null;
-                    if (c.unsigned_64 or c.unsigned_32) return null;
+                    if (c.unsigned_64 or c.unsigned_32 or c.int_type == .i128) return null;
                     const col = batch.cols[lookup[c.col_idx] orelse return null];
                     if (col.codes() != null or col.levelsOnly() or col.nullInfo().max_rep != 0) return null;
                 },
                 .binop => {
-                    const op = prog.attrs[n.aux].bin.op;
-                    if (n.kind != .dec or op == .div or op == .mod or op == .concat) return null;
+                    const bin = prog.attrs[n.aux].bin;
+                    const op = bin.op;
+                    if (n.kind != .dec or bin.dec == null or op == .div or op == .mod or op == .concat) return null;
                     kids = .{ self.at.get(n.a).?, self.at.get(n.b).? };
                 },
                 else => return null,
@@ -1444,15 +1457,15 @@ pub const ExactPlan = struct {
         };
         if (e.* == .col_ref) if (self.leafColumn(e.col_ref.col_idx)) |i| return i;
         switch (e.*) {
-            .literal => |l| if (l == .str or l == .f64 or l == .bool_ or l == .null_) return null,
+            .literal => |l| if (l == .str or l == .f64 or l == .bool_ or l == .null_ or l == .i128) return null,
             .col_ref => |c| {
                 if (c.expr_type != .dec and c.expr_type != .i64) return null;
-                if (c.unsigned_64 or c.unsigned_32) return null;
+                if (c.unsigned_64 or c.unsigned_32 or c.int_type == .i128) return null;
                 const col = batch.cols[lookup[c.col_idx] orelse return null];
                 if (col.codes() != null or col.levelsOnly() or col.nullInfo().max_rep != 0) return null;
             },
             .binop => |b| {
-                if (b.result_type != .dec or b.op == .div or b.op == .mod or b.op == .concat) return null;
+                if (b.result_type != .dec or b.dec == null or b.op == .div or b.op == .mod or b.op == .concat) return null;
                 _ = (try self.addTree(a, batch, lookup, b.left)) orelse return null;
                 _ = (try self.addTree(a, batch, lookup, b.right)) orelse return null;
             },
@@ -1635,7 +1648,7 @@ pub const ExactPlan = struct {
             return .{ .op = .{ .scalar = one.values[0] }, .nulls = null };
         }
         const unsigned_32 = l != null and l.? == .col and l.?.col.unsigned_32;
-        return decOperandOf(a, self.nodes.items[i].value.?, own, unsigned_32, scale, batch.sel);
+        return decOperandOf(a, self.nodes.items[i].value.?, own, unsigned_32, false, scale, batch.sel);
     }
 };
 
@@ -1686,16 +1699,18 @@ fn decColumnAt(
     sel: ?*const selection.SelectionVector,
 ) Error!ColumnT(i128) {
     const own = e.decSpec() orelse return error.TypeMismatch;
-    return decColumnOf(arena, col, own, e == .col_ref and e.col_ref.unsigned_32, scale, sel);
+    return decColumnOf(arena, col, own, e == .col_ref and e.col_ref.unsigned_32, e.isInt128(), scale, sel);
 }
 
 /// `decColumnAt` of a column whose expression has the DECIMAL type `own`; `unsigned_32` is a 32-bit column annotated
-/// unsigned, which widens by zero extension.
+/// unsigned, which widens by zero extension. When `check_38` is set (an INT128 operand entering DECIMAL arithmetic),
+/// values must fit DECIMAL(38, scale), catching 39-digit integers and rescaling overflows even when i128 fits.
 fn decColumnOf(
     arena: std.mem.Allocator,
     col: Batch.Column,
     own: ast.Dec,
     unsigned_32: bool,
+    check_38: bool,
     scale: u8,
     sel: ?*const selection.SelectionVector,
 ) Error!ColumnT(i128) {
@@ -1703,10 +1718,22 @@ fn decColumnOf(
     const factor = ast.pow10(scale - own.scale);
     switch (col) {
         .i128 => |c| {
-            if (factor == 1) return c;
+            if (factor == 1) {
+                if (check_38) {
+                    const dec_bound: u128 = @intCast(ast.pow10(ast.Dec.max_precision));
+                    for (c.values, 0..) |v, i| {
+                        if (@abs(v) >= dec_bound) {
+                            if ((c.def_levels != null and rowIsNull(col, i)) or (sel != null and !sel.?.isActive(i))) continue;
+                            return error.DecimalOverflow;
+                        }
+                    }
+                }
+                return c;
+            }
             const out = try arena.alloc(i128, c.values.len);
-            // |v| <= limit multiplies without leaving i128.
-            const limit = @divTrunc(std.math.maxInt(i128), factor);
+            // |v| <= limit multiplies without leaving i128 (or DECIMAL(38) when `check_38` is set).
+            const max_unscaled: i128 = if (check_38) ast.pow10(ast.Dec.max_precision) - 1 else std.math.maxInt(i128);
+            const limit = @divTrunc(max_unscaled, factor);
             for (c.values, out, 0..) |v, *o, i| {
                 if (v > limit or v < -limit) {
                     if ((c.def_levels != null and rowIsNull(col, i)) or (sel != null and !sel.?.isActive(i))) {
@@ -1789,7 +1816,7 @@ fn decOperandCached(
     } else {
         raw = try evalGroupKeyExpr(arena, batch, column_lookup, e);
     }
-    return decOperandOf(arena, raw, e.decSpec().?, e == .col_ref and e.col_ref.unsigned_32, scale, batch.sel);
+    return decOperandOf(arena, raw, e.decSpec().?, e == .col_ref and e.col_ref.unsigned_32, e.isInt128(), scale, batch.sel);
 }
 
 /// The exact operand of the column `raw` an expression of DECIMAL type `own` evaluated to, at `scale`.
@@ -1798,6 +1825,7 @@ fn decOperandOf(
     raw: Batch.Column,
     own: ast.Dec,
     unsigned_32: bool,
+    check_38: bool,
     scale: u8,
     sel: ?*const selection.SelectionVector,
 ) Error!DecSide {
@@ -1809,7 +1837,7 @@ fn decOperandOf(
             return .{ .op = .{ .i64s = .{ .v = raw.i64.values, .factor = factor } }, .nulls = nulls };
         }
     }
-    return .{ .op = .{ .i128 = (try decColumnOf(arena, raw, own, unsigned_32, scale, sel)).values }, .nulls = nulls };
+    return .{ .op = .{ .i128 = (try decColumnOf(arena, raw, own, unsigned_32, check_38, scale, sel)).values }, .nulls = nulls };
 }
 
 /// Whether some row of `col` is null. An OPTIONAL column with no nulls has levels but none below max, and not every
@@ -1822,13 +1850,14 @@ fn columnHasNullRows(col: Batch.Column) bool {
     };
 }
 
-/// `b` (a DECIMAL `+`, `-` or `*`) over the batch, in the i128 lane every exact expression result takes.
+/// `b` (a DECIMAL or INT128 `+`, `-`, `*`, `//`, `%`) over the batch, in the i128 lane every exact expression result takes.
 fn decBinOp(
     arena: std.mem.Allocator,
     batch: *const Batch,
     column_lookup: []const ?usize,
     b: ast.BinOp,
 ) Error!ColumnT(i128) {
+    if (b.dec == null) return int128BinOp(arena, batch, column_lookup, b);
     switch (try decBinOpLane(arena, batch, column_lookup, b)) {
         .i128 => |c| return c,
         .i64 => |c| {
@@ -1838,6 +1867,67 @@ fn decBinOp(
         },
         else => unreachable,
     }
+}
+
+fn widenToI128(arena: std.mem.Allocator, col: Batch.Column, e: ast.Expr) Error!ColumnT(i128) {
+    const unsigned_64 = e == .col_ref and e.col_ref.unsigned_64;
+    const unsigned_32 = e == .col_ref and e.col_ref.unsigned_32;
+    return switch (col) {
+        .i128 => |c| c,
+        .i64 => |c| blk: {
+            const out = try arena.alloc(i128, c.values.len);
+            for (c.values, out) |v, *o| o.* = if (unsigned_64) @as(u64, @bitCast(v)) else v;
+            break :blk .{ .values = out, .def_levels = c.def_levels, .max_def = c.max_def, .has_nulls = c.has_nulls };
+        },
+        .i32 => |c| blk: {
+            const out = try arena.alloc(i128, c.values.len);
+            for (c.values, out) |v, *o| o.* = if (unsigned_32) @as(u32, @bitCast(v)) else v;
+            break :blk .{ .values = out, .def_levels = c.def_levels, .max_def = c.max_def, .has_nulls = c.has_nulls };
+        },
+        .boolean => |c| blk: {
+            const out = try arena.alloc(i128, c.values.len);
+            for (c.values, out) |v, *o| o.* = @intFromBool(v);
+            break :blk .{ .values = out, .def_levels = c.def_levels, .max_def = c.max_def, .has_nulls = c.has_nulls };
+        },
+        else => error.TypeMismatch,
+    };
+}
+
+/// Checked 128-bit integer arithmetic (`+`, `-`, `*`, `//`, `%`) for HUGEINT operands, without DECIMAL's 38-digit cap.
+fn int128BinOp(
+    arena: std.mem.Allocator,
+    batch: *const Batch,
+    column_lookup: []const ?usize,
+    b: ast.BinOp,
+) Error!ColumnT(i128) {
+    const l_raw = try evalGroupKeyExpr(arena, batch, column_lookup, b.left.*);
+    const r_raw = try evalGroupKeyExpr(arena, batch, column_lookup, b.right.*);
+    const l_col = try widenToI128(arena, l_raw, b.left.*);
+    const r_col = try widenToI128(arena, r_raw, b.right.*);
+    const n = batch.num_rows;
+    const out = try arena.alloc(i128, n);
+    const l_wrap: Batch.Column = .{ .i128 = l_col };
+    const r_wrap: Batch.Column = .{ .i128 = r_col };
+    const needs_nulls = colHasNulls(l_wrap) or colHasNulls(r_wrap);
+    const def_out: ?[]u32 = if (needs_nulls) try arena.alloc(u32, n) else null;
+    const consumed: Consumed = .{ .sel = batch.sel };
+    var any_null = false;
+    for (l_col.values, r_col.values, out, 0..) |lv, rv, *o, i| {
+        if (rowIsNull(l_wrap, i) or rowIsNull(r_wrap, i)) {
+            if (def_out) |dl| dl[i] = 0;
+            o.* = 0;
+            any_null = true;
+            continue;
+        }
+        if (def_out) |dl| dl[i] = 1;
+        o.* = applyScalarKernel(i128, b.op, lv, rv) catch |err| if (consumed.has(i)) return err else 0;
+    }
+    return .{
+        .values = out,
+        .def_levels = def_out,
+        .max_def = if (needs_nulls) 1 else 0,
+        .has_nulls = any_null,
+    };
 }
 
 /// `b` over the batch, at the narrowest lane its type allows: a result of at most 18 digits in `.i64`, which an
@@ -1861,6 +1951,7 @@ fn decBinOpLaneCached(
     b: ast.BinOp,
     plan: ?*ExactPlan,
 ) Error!Batch.Column {
+    if (b.dec == null) return .{ .i128 = try int128BinOp(arena, batch, column_lookup, b) };
     if (b.op == .mod) return decModLane(arena, batch, column_lookup, b);
     const spec = b.dec.?;
     const lhs_scale, const rhs_scale = switch (b.op) {
@@ -2091,8 +2182,12 @@ inline fn mulExact(x: i128, y: i128) error{Overflow}!i128 {
 
 /// Exact values of `e` (unscaled) as doubles: each converted once, the way decode converts a decimal column.
 fn decToF64(arena: std.mem.Allocator, values: []const i128, e: ast.Expr) Error![]f64 {
-    const scale = (e.decSpec() orelse return error.TypeMismatch).scale;
     const out = try arena.alloc(f64, values.len);
+    if (e.isInt128()) {
+        for (values, out) |v, *o| o.* = @floatFromInt(v);
+        return out;
+    }
+    const scale = (e.decSpec() orelse return error.TypeMismatch).scale;
     for (values, out) |v, *o| o.* = ast.decimalToDouble(v, scale);
     return out;
 }
@@ -2754,8 +2849,29 @@ fn evalAbs(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const
     }
 }
 
-/// `abs` of an exact DECIMAL: its unscaled integers, read as any exact operand is, at their own scale.
+/// `abs` of an exact DECIMAL or INT128: its unscaled integers, read as any exact operand is, at their own scale.
 fn evalAbsDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, arg: ast.Expr) Error!Batch.Column {
+    if (arg.isInt128()) {
+        const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+        const in = try widenToI128(arena, col, arg);
+        const out = try arena.alloc(i128, in.values.len);
+        for (in.values, out, 0..) |v, *o, i| {
+            if (v >= 0) {
+                o.* = v;
+                continue;
+            }
+            if (std.math.negate(v)) |m| {
+                o.* = m;
+                continue;
+            } else |_| {}
+            if (rowIsNull(col, i) or (batch.sel != null and !batch.sel.?.isActive(i))) {
+                o.* = 0;
+                continue;
+            }
+            return error.IntegerOverflowAbs;
+        }
+        return .{ .i128 = .{ .values = out, .def_levels = in.def_levels, .max_def = in.max_def, .has_nulls = in.has_nulls } };
+    }
     const o = try decOperandCached(arena, batch, column_lookup, arg, arg.decSpec().?.scale, null);
     const n = batch.num_rows;
     const out = try arena.alloc(i128, n);
@@ -2847,6 +2963,17 @@ fn evalMath(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
     const arg = c.args[0].*;
     const n = batch.num_rows;
     const digits: i32 = if (c.args.len == 2) @intCast(c.args[1].literal.i64) else 0;
+    if (arg.isInt128()) {
+        const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+        const in = try widenToI128(arena, col, arg);
+        if (c.func == .round or c.func == .trunc) return .{ .i128 = in };
+        const out = try arena.alloc(f64, n);
+        for (in.values, out) |v, *r| {
+            const x: f64 = @floatFromInt(v);
+            r.* = if (c.func == .sqrt) @sqrt(x) else x;
+        }
+        return f64Column(out, in.def_levels, in.max_def, in.has_nulls);
+    }
     if (arg.typeOf() == .dec) {
         const spec = arg.decSpec().?;
         const rows = try decRows(arena, batch, column_lookup, arg, spec.scale);
@@ -2983,6 +3110,12 @@ fn evalSign(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []cons
     const arg = c.args[0].*;
     const n = batch.num_rows;
     const out = try arena.alloc(i64, n);
+    if (arg.isInt128()) {
+        const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+        const in = try widenToI128(arena, col, arg);
+        for (in.values, out) |x, *r| r.* = if (x > 0) 1 else if (x < 0) -1 else 0;
+        return .{ .i64 = .{ .values = out, .def_levels = in.def_levels, .max_def = in.max_def, .has_nulls = in.has_nulls } };
+    }
     if (arg.typeOf() == .dec) {
         const spec = arg.decSpec().?;
         const rows = try decRows(arena, batch, column_lookup, arg, spec.scale);
@@ -3066,15 +3199,26 @@ fn evalLeastGreatest(arena: std.mem.Allocator, batch: *const Batch, column_looku
             return f64Column(out, def, 1, std.mem.indexOfScalar(u32, def, 0) != null);
         },
         .dec => {
-            const scale = c.dec.?.scale;
             const out = try arena.alloc(i128, n);
             @memset(out, 0);
-            for (c.args) |a| {
-                const rows = try decRows(arena, batch, column_lookup, a.*, scale);
-                for (rows.v, out, def, 0..) |v, *o, *d, i| {
-                    if (rows.nulls) |nc| if (rowIsNull(nc, i)) continue;
-                    if (d.* == 0 or (if (largest) v > o.* else v < o.*)) o.* = v;
-                    d.* = 1;
+            if (c.dec) |spec| {
+                for (c.args) |a| {
+                    const rows = try decRows(arena, batch, column_lookup, a.*, spec.scale);
+                    for (rows.v, out, def, 0..) |v, *o, *d, i| {
+                        if (rows.nulls) |nc| if (rowIsNull(nc, i)) continue;
+                        if (d.* == 0 or (if (largest) v > o.* else v < o.*)) o.* = v;
+                        d.* = 1;
+                    }
+                }
+            } else {
+                for (c.args) |a| {
+                    const col = try evalGroupKeyExpr(arena, batch, column_lookup, a.*);
+                    const in = try widenToI128(arena, col, a.*);
+                    for (in.values, out, def, 0..) |v, *o, *d, i| {
+                        if (rowIsNull(col, i)) continue;
+                        if (d.* == 0 or (if (largest) v > o.* else v < o.*)) o.* = v;
+                        d.* = 1;
+                    }
                 }
             }
             return .{ .i128 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = std.mem.indexOfScalar(u32, def, 0) != null } };
@@ -3749,19 +3893,32 @@ test "casting between DATE and TIMESTAMP matches DuckDB 2.0.0" {
     try T.expectEqual(@as(i64, 86400_000_000_000), try temporalCast(false, .time_ms, .time_ns, false, 86400_000));
 }
 
-/// `evalCast` of an exact DECIMAL argument, read at its own scale.
+/// `evalCast` of an exact DECIMAL or INT128 argument, read at its own scale.
 fn evalCastDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []const ?usize, c: ast.Call, arg: ast.Expr) Error!Batch.Column {
-    const spec = arg.decSpec().?;
-    const rows = try decRows(arena, batch, column_lookup, arg, spec.scale);
+    const is_i128 = arg.isInt128();
+    const spec: ast.Dec = if (is_i128) ast.Dec.ofInt(38) else arg.decSpec().?;
+    var v: []const i128 = undefined;
+    var def: ?[]const u32 = null;
+    var nulls_col: ?Batch.Column = null;
+    if (is_i128) {
+        const col = try evalGroupKeyExpr(arena, batch, column_lookup, arg);
+        const in = try widenToI128(arena, col, arg);
+        v = in.values;
+        def = in.def_levels;
+        if (columnHasNullRows(col)) nulls_col = col;
+    } else {
+        const rows = try decRows(arena, batch, column_lookup, arg, spec.scale);
+        v = rows.v;
+        def = rows.def;
+        nulls_col = rows.nulls;
+    }
     const n = batch.num_rows;
-    const v = rows.v;
-    const def = rows.def;
     const levels: u32 = if (def != null) 1 else 0;
     var nulls: CastNulls = .{ .arena = arena, .n = n, .base = def };
     switch (c.func) {
         .cast_double => {
             const out = try arena.alloc(f64, n);
-            for (v, out) |x, *r| r.* = ast.decimalToDouble(x, spec.scale);
+            for (v, out) |x, *r| r.* = if (is_i128) @floatFromInt(x) else ast.decimalToDouble(x, spec.scale);
             return .{ .f64 = .{ .values = out, .def_levels = def, .max_def = levels, .has_nulls = def != null } };
         },
         .cast_i8, .cast_i16, .cast_i32, .cast_i64 => {
@@ -3769,13 +3926,13 @@ fn evalCastDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup:
             const out = try arena.alloc(i64, n);
             const divisor = ast.pow10(spec.scale);
             for (v, out, 0..) |x, *r, i| {
-                const q = divRoundHalfAway(x, divisor);
+                const q = if (is_i128) x else divRoundHalfAway(x, divisor);
                 if (t.holds(q)) {
                     r.* = @intCast(q);
                 } else if (c.lenient) {
                     try nulls.mark(i);
                     r.* = 0;
-                } else if (quietDecimalRow(batch, rows.nulls, i)) {
+                } else if (quietDecimalRow(batch, nulls_col, i)) {
                     r.* = 0;
                 } else return error.ConversionOutOfRange;
             }
@@ -3795,7 +3952,7 @@ fn evalCastDecimal(arena: std.mem.Allocator, batch: *const Batch, column_lookup:
                 } else if (c.lenient) {
                     try nulls.mark(i);
                     r.* = 0;
-                } else if (quietDecimalRow(batch, rows.nulls, i)) {
+                } else if (quietDecimalRow(batch, nulls_col, i)) {
                     r.* = 0;
                 } else return error.ConversionOutOfRange;
             }
@@ -4251,13 +4408,22 @@ fn evalCoalesceColLit(
             .values = try firstPresent([]const u8, arena, col, try strValues(arena, col), &.{try defaultStr(lit)}),
         } },
         .dec => blk: {
-            const spec = c_dec.?;
             const ref: ast.Expr = .{ .col_ref = col_ref };
-            const a = try decColumnAt(arena, try exactView(col, ref), ref, spec.scale, batch.sel);
-            const one = try literalAsColumn(arena, lit, 1);
-            const fallback = try decColumnAt(arena, one, .{ .literal = lit }, spec.scale, null);
-            const out = try firstPresent(i128, arena, .{ .i128 = a }, a.values, fallback.values[0..1]);
-            break :blk .{ .i128 = .{ .values = try checkBound(out, spec, batch.sel) } };
+            if (c_dec) |spec| {
+                const a = try decColumnAt(arena, try exactView(col, ref), ref, spec.scale, batch.sel);
+                const one = try literalAsColumn(arena, lit, 1);
+                const fallback = try decColumnAt(arena, one, .{ .literal = lit }, spec.scale, null);
+                const out = try firstPresent(i128, arena, .{ .i128 = a }, a.values, fallback.values[0..1]);
+                break :blk .{ .i128 = .{ .values = try checkBound(out, spec, batch.sel) } };
+            }
+            const a = try widenToI128(arena, col, ref);
+            const fv: i128 = switch (lit) {
+                .i64 => |v| v,
+                .i128 => |v| v,
+                else => return error.TypeMismatch,
+            };
+            const out = try firstPresent(i128, arena, .{ .i128 = a }, a.values, &.{fv});
+            break :blk .{ .i128 = .{ .values = out } };
         },
     };
 }
@@ -4340,16 +4506,26 @@ fn evalCoalesceColCol(
             .has_nulls = has_nulls,
         } },
         .dec => blk: {
-            const spec = c_dec.?;
             const ea: ast.Expr = .{ .col_ref = lhs_ref };
             const eb: ast.Expr = .{ .col_ref = rhs_ref };
-            const a = try decColumnAt(arena, try exactView(col_a, ea), ea, spec.scale, batch.sel);
-            const b = try decColumnAt(arena, try exactView(col_b, eb), eb, spec.scale, batch.sel);
+            if (c_dec) |spec| {
+                const a = try decColumnAt(arena, try exactView(col_a, ea), ea, spec.scale, batch.sel);
+                const b = try decColumnAt(arena, try exactView(col_b, eb), eb, spec.scale, batch.sel);
+                const out = try firstPresent(i128, arena, .{ .i128 = a }, a.values, b.values);
+                // A both-null row holds col_b's placeholder, which the bound check must not read as a value.
+                const sel = if (levels) |l| try presentRows(arena, l, batch.sel) else batch.sel;
+                break :blk .{ .i128 = .{
+                    .values = try checkBound(out, spec, sel),
+                    .def_levels = levels,
+                    .max_def = 1,
+                    .has_nulls = has_nulls,
+                } };
+            }
+            const a = try widenToI128(arena, col_a, ea);
+            const b = try widenToI128(arena, col_b, eb);
             const out = try firstPresent(i128, arena, .{ .i128 = a }, a.values, b.values);
-            // A both-null row holds col_b's placeholder, which the bound check must not read as a value.
-            const sel = if (levels) |l| try presentRows(arena, l, batch.sel) else batch.sel;
             break :blk .{ .i128 = .{
-                .values = try checkBound(out, spec, sel),
+                .values = out,
                 .def_levels = levels,
                 .max_def = 1,
                 .has_nulls = has_nulls,
@@ -4402,6 +4578,7 @@ fn defaultI64(lit: ast.Literal) Error!i64 {
 fn defaultF64(lit: ast.Literal) Error!f64 {
     return switch (lit) {
         .i64 => |v| @floatFromInt(v),
+        .i128 => |v| @floatFromInt(v),
         .f64 => |v| v,
         // A DOUBLE column's default `0.0` is a DECIMAL literal, which DuckDB casts to DOUBLE for the result.
         .dec => |d| d.f,

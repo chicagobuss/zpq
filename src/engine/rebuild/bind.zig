@@ -1904,6 +1904,7 @@ fn constOf(p: *Planner, expr: ast.Expr) PlanError!plan.Const {
     };
     return switch (lit) {
         .i64 => |v| .{ .int = v },
+        .i128 => return p.no(.column_type),
         .dec => |d| .{ .decimal = .{ .unscaled = d.unscaled, .spec = d.spec } },
         .str => |s| .{ .text = s },
         .f64 => |v| .{ .double = v },

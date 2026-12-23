@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
+const types = @import("../types.zig");
 const filter_ast = @import("../filter/ast.zig");
 const regex = @import("regex.zig");
 const calendar = @import("calendar.zig");
@@ -326,6 +327,9 @@ const pow10_table: [Dec.max_precision + 1]i128 = blk: {
 
 pub const Literal = union(enum) {
     i64: i64,
+    /// An integer literal outside i64 range (e.g. `9223372036854775808` in `HAVING sum(a) > ...`), traveling on the
+    /// 128-bit lane with `isInt128() == true`.
+    i128: i128,
     f64: f64,
     str: []const u8,
     /// A numeric literal with a decimal point (`0.05`): exact, as SQL types it. `f` is its correctly rounded double,
@@ -341,7 +345,7 @@ pub const Literal = union(enum) {
             .i64, .bool_, .null_ => .i64,
             .f64 => .f64,
             .str => .str,
-            .dec => .dec,
+            .dec, .i128 => .dec,
         };
     }
 };
@@ -370,8 +374,10 @@ pub const ColRef = struct {
     /// INT32-physical column annotated UNSIGNED at <=32 bits. Decoders that keep such a column in the i32 lane
     /// store its raw bits, so widening must zero-extend rather than sign-extend.
     unsigned_32: bool = false,
-    /// The column's DECIMAL type when `expr_type == .dec`.
+    /// The column's DECIMAL type when `expr_type == .dec` (null for INT96 and INT128).
     dec: ?Dec = null,
+    /// The SQL integer width of this column when it is an integer (i8..i128, u8..u64).
+    int_type: ?IntType = null,
     /// The column can hold NULL (a definition level above zero). Unknown is assumed nullable.
     nullable: bool = true,
     /// A DATE, TIME or TIMESTAMP column: the unit its integers count.
@@ -663,6 +669,32 @@ pub const Comparand = enum {
     pub const hint = "compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`)\n" ++
         "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
 
+    pub fn ofMeaning(m: types.Meaning) Comparand {
+        return switch (m) {
+            .boolean => .boolean,
+            .int, .decimal, .null_only => .exact,
+            .float => |fl| switch (fl) {
+                .f16, .f32 => .float,
+                .f64 => .double,
+            },
+            .date => .date,
+            .time => |cl| switch (cl.unit) {
+                .millis => .time_ms,
+                .micros => .time_us,
+                .nanos => .time_ns,
+            },
+            .timestamp => |cl| switch (cl.unit) {
+                .millis => .ts_ms,
+                .micros => .ts_us,
+                .nanos => .ts_ns,
+            },
+            .int96 => .ts_ns,
+            .text, .binary => .string,
+            .uuid => .uuid,
+            .interval => .interval,
+        };
+    }
+
     pub fn ofElement(e: *const schema.SchemaElement) Comparand {
         if (schema.isFloat16(e.*)) return .float;
         switch (e.type orelse return .exact) {
@@ -877,6 +909,8 @@ pub const Case = struct {
     depth: u32,
     /// The result's DECIMAL type when `result_type == .dec`: every non-NULL branch has this one.
     dec: ?Dec = null,
+    /// Set to `.i128` when `result_type == .dec` carries a HUGEINT result rather than a DECIMAL.
+    int: ?IntType = null,
     /// This node in the query's program, set once the whole query is bound.
     ref: ?*const Ref = null,
 
@@ -988,6 +1022,62 @@ pub const Expr = union(enum) {
     /// INT96 shares the exact integer lane with DECIMAL but counts nanoseconds.
     pub fn isInt96(self: Expr) bool {
         return self.temporal() == .ts_ns and self.typeOf() == .dec;
+    }
+
+    /// INT128 (HUGEINT) shares the 128-bit lane (`.dec`) without a DECIMAL spec.
+    pub fn isInt128(self: Expr) bool {
+        return switch (self) {
+            .literal => |l| l == .i128,
+            .col_ref => |c| c.expr_type == .dec and c.int_type == .i128,
+            .binop => |b| b.result_type == .dec and b.int == .i128 and b.dec == null,
+            .call => |c| c.result_type == .dec and c.int == .i128 and c.dec == null,
+            .case_ => |c| c.result_type == .dec and c.int == .i128 and c.dec == null,
+        };
+    }
+
+    /// True DECIMAL expression (as opposed to INT96 or INT128 traveling on the 128-bit lane).
+    pub fn isDecimal(self: Expr) bool {
+        return self.typeOf() == .dec and !self.isInt96() and !self.isInt128();
+    }
+
+    /// Format-neutral logical `Meaning` of this bound expression.
+    pub fn meaning(self: Expr) error{UnsupportedType}!types.Meaning {
+        if (self.isBoolean()) return .boolean;
+        return switch (self.typeOf()) {
+            .dec => if (self.isInt96())
+                .int96
+            else if (self.isInt128())
+                types.Meaning.int128
+            else if (self.decSpec()) |d|
+                .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
+            else
+                return error.UnsupportedType,
+            .i64 => if (self.temporal()) |t| switch (t) {
+                .date => .date,
+                .time_ms => .{ .time = .{ .unit = .millis, .utc = self.isUtc() } },
+                .time_us => .{ .time = .{ .unit = .micros, .utc = self.isUtc() } },
+                .time_ns => .{ .time = .{ .unit = .nanos, .utc = self.isUtc() } },
+                .ts_ms => .{ .timestamp = .{ .unit = .millis, .utc = self.isUtc() } },
+                .ts_us => .{ .timestamp = .{ .unit = .micros, .utc = self.isUtc() } },
+                .ts_ns => .{ .timestamp = .{ .unit = .nanos, .utc = self.isUtc() } },
+            } else if (self == .col_ref and self.col_ref.unsigned_64)
+                types.Meaning.uint64
+            else
+                types.Meaning.int64,
+            .f64 => if (self.isFloat16())
+                types.Meaning.float16
+            else if (self.float32() != .none)
+                types.Meaning.float32
+            else
+                types.Meaning.float64,
+            .str => switch (self.bytesKind()) {
+                .text => .text,
+                .blob => types.Meaning.bytes,
+                .fixed => .{ .binary = .{ .fixed_len = if (self.fixedLen()) |fl| std.math.cast(u32, fl) else null } },
+                .uuid => .uuid,
+                .interval => .interval,
+            },
+        };
     }
 
     /// Whether the TIMESTAMP this expression stands for is UTC-adjusted.
@@ -1130,7 +1220,7 @@ pub const Expr = union(enum) {
     /// BIGINT's 19); null for DOUBLE and strings, which never become exact.
     pub fn decSpec(self: Expr) ?Dec {
         return switch (self.typeOf()) {
-            .dec => switch (self) {
+            .dec => if (self.isInt128()) Dec.ofInt(38) else switch (self) {
                 .literal => |l| l.dec.spec,
                 .col_ref => |c| c.dec.?,
                 .binop => |b| b.dec.?,
@@ -1173,6 +1263,7 @@ pub const Expr = union(enum) {
         return switch (a) {
             .literal => |la| switch (la) {
                 .i64 => |v| b.literal == .i64 and b.literal.i64 == v,
+                .i128 => |v| b.literal == .i128 and b.literal.i128 == v,
                 .f64 => |v| b.literal == .f64 and @as(u64, @bitCast(b.literal.f64)) == @as(u64, @bitCast(v)),
                 .str => |v| b.literal == .str and std.mem.eql(u8, b.literal.str, v),
                 .dec => |v| b.literal == .dec and b.literal.dec.unscaled == v.unscaled and
@@ -1421,6 +1512,19 @@ pub const IntType = enum {
             .i64 => 19,
             .u64 => 20,
             .i128 => 38,
+        };
+    }
+
+    pub fn ofMeaning(m: types.Meaning) ?IntType {
+        if (m != .int) return null;
+        const i = m.int;
+        return switch (i.bits) {
+            8 => if (i.signed) .i8 else .u8,
+            16 => if (i.signed) .i16 else .u16,
+            32 => if (i.signed) .i32 else .u32,
+            64 => if (i.signed) .i64 else .u64,
+            128 => if (i.signed) .i128 else null,
+            else => null,
         };
     }
 

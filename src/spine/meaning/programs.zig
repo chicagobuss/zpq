@@ -14,7 +14,7 @@ const filters = @import("../../core/filter/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
 const Selection = @import("../../core/filter/selection.zig").SelectionVector;
-const schema = @import("../../core/schema.zig");
+const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
 
@@ -303,8 +303,8 @@ pub const Programs = struct {
                     .from = co.from,
                     .to = co.to,
                 } },
-                .value => |expr| .{ .value = try remapExpr(p.arena, expr, map) },
-                .condition => |filter| .{ .condition = try remapFilter(p.arena, filter, map) },
+                // Bound expressions and filters index `reads` locally (0..reads.len-1), so slot remapping leaves them intact.
+                .value, .condition => prog.does,
             },
             .field = prog.field,
             .reads = reads,
@@ -358,9 +358,9 @@ pub const Programs = struct {
         if (node.kind == lp.LP_EXPR_COLUMN_REF) return p.column(fields, reads[0]);
         try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const meta = try p.footerFor(fields);
-        const bound = try expressions.bindSyntaxWithRules(p.arena, try lower.expression(node, 0), meta, p.rules, p.diag);
-        const meaning = try exprMeaning(meta, bound);
+        const sr = resolver_mod.SchemaResolver.initSlots(fields, reads);
+        const bound = try expressions.bindSyntaxWith(p.arena, try lower.expression(node, 0), sr.resolver(), p.rules, p.diag);
+        const meaning = try bound.meaning();
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .value = bound },
@@ -373,8 +373,8 @@ pub const Programs = struct {
     pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
         try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const meta = try p.footerFor(fields);
-        const bound = try filters.bindSyntaxWithRules(p.arena, try lower.predicate(node, 0), meta, p.rules, p.diag);
+        const sr = resolver_mod.SchemaResolver.initSlots(fields, reads);
+        const bound = try filters.bindSyntaxWith(p.arena, try lower.predicate(node, 0), sr.resolver(), p.rules, p.diag);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .condition = bound },
@@ -483,11 +483,6 @@ pub const Programs = struct {
         return all;
     }
 
-    fn slotMeaning(reads: []const usize, meanings: []const c.Meaning, slot: usize) ?c.Meaning {
-        for (reads, meanings) |s, m| if (s == slot) return m;
-        return null;
-    }
-
     fn collect(
         a: std.mem.Allocator,
         filter: filter_ast.Filter,
@@ -506,7 +501,7 @@ pub const Programs = struct {
                 return;
             },
             .null_check => |check| .{
-                .slot = check.col_idx,
+                .slot = reads[check.col_idx],
                 .set = if (check.is_not) .all else .none,
                 .keep_null = !check.is_not,
             },
@@ -514,31 +509,31 @@ pub const Programs = struct {
                 const widened: filter_ast.Leaf(i64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try compared(a, widened);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
             },
             .float => |leaf| one: {
                 const widened: filter_ast.Leaf(f64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try compared(a, widened);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
             },
             .uint64 => |leaf| one: {
-                const lane = if (slotMeaning(reads, meanings, leaf.col_idx)) |m| m.lane() else .wide;
+                const lane = meanings[leaf.col_idx].lane();
                 const widened: filter_ast.Leaf(i128) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try comparedDecimal(a, widened, lane);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
             },
             .decimal => |leaf| one: {
-                const lane = if (slotMeaning(reads, meanings, leaf.col_idx)) |m| m.lane() else .wide;
+                const lane = meanings[leaf.col_idx].lane();
                 const set = try comparedDecimal(a, leaf, lane);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
             },
             inline .int64, .double, .string, .boolean => |leaf| one: {
                 const set = try compared(a, leaf);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
             },
             else => {
                 all.exact = false;
@@ -591,7 +586,7 @@ pub const Programs = struct {
                     if (child.int32.op != .Eq or child.int32.col_idx != first.col_idx) return null;
                     key.* = child.int32.value;
                 }
-                return dedupKeys(i64, first.col_idx, keys);
+                return dedupKeys(i64, reads[first.col_idx], keys);
             },
             .float => |first| {
                 const keys = try a.alloc(f64, any.children.len);
@@ -600,10 +595,11 @@ pub const Programs = struct {
                     if (child.float.op != .Eq or child.float.col_idx != first.col_idx) return null;
                     key.* = child.float.value;
                 }
-                return dedupKeys(f64, first.col_idx, keys);
+                return dedupKeys(f64, reads[first.col_idx], keys);
             },
             .uint64 => |first| {
-                const lane = if (slotMeaning(reads, meanings, first.col_idx)) |m| m.lane() else .wide;
+                const lane = meanings[first.col_idx].lane();
+                const slot = reads[first.col_idx];
                 if (lane == .wide) {
                     const keys = try a.alloc(i128, any.children.len);
                     for (keys, any.children) |*key, child| {
@@ -611,7 +607,7 @@ pub const Programs = struct {
                         if (child.uint64.op != .Eq or child.uint64.col_idx != first.col_idx) return null;
                         key.* = child.uint64.value;
                     }
-                    return dedupKeys(i128, first.col_idx, keys);
+                    return dedupKeys(i128, slot, keys);
                 }
                 const keys = try a.alloc(i64, any.children.len);
                 var n: usize = 0;
@@ -623,11 +619,12 @@ pub const Programs = struct {
                         n += 1;
                     }
                 }
-                if (n == 0) return .{ .slot = first.col_idx, .set = .none, .keep_null = false };
-                return dedupKeys(i64, first.col_idx, keys[0..n]);
+                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = false };
+                return dedupKeys(i64, slot, keys[0..n]);
             },
             .decimal => |first| {
-                const lane = if (slotMeaning(reads, meanings, first.col_idx)) |m| m.lane() else .wide;
+                const lane = meanings[first.col_idx].lane();
+                const slot = reads[first.col_idx];
                 if (lane == .wide) {
                     const keys = try a.alloc(i128, any.children.len);
                     for (keys, any.children) |*key, child| {
@@ -635,7 +632,7 @@ pub const Programs = struct {
                         if (child.decimal.op != .Eq or child.decimal.col_idx != first.col_idx) return null;
                         key.* = child.decimal.value;
                     }
-                    return dedupKeys(i128, first.col_idx, keys);
+                    return dedupKeys(i128, slot, keys);
                 }
                 const keys = try a.alloc(i64, any.children.len);
                 var n: usize = 0;
@@ -647,8 +644,8 @@ pub const Programs = struct {
                         n += 1;
                     }
                 }
-                if (n == 0) return .{ .slot = first.col_idx, .set = .none, .keep_null = false };
-                return dedupKeys(i64, first.col_idx, keys[0..n]);
+                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = false };
+                return dedupKeys(i64, slot, keys[0..n]);
             },
             inline .int64, .double, .string => |first, tag| {
                 const T = @TypeOf(first.value);
@@ -659,7 +656,7 @@ pub const Programs = struct {
                     if (leaf.op != .Eq or leaf.col_idx != first.col_idx) return null;
                     key.* = leaf.value;
                 }
-                return dedupKeys(T, first.col_idx, keys);
+                return dedupKeys(T, reads[first.col_idx], keys);
             },
             else => return null,
         }
@@ -704,158 +701,7 @@ pub const Programs = struct {
         try p.list.append(p.arena, program);
         return .of(p.list.items.len - 1);
     }
-
-    /// On loan: the expression code binds against a Parquet file's metadata, so an input is made to look like one. Its
-    /// columns go by slot, so nothing in there can be confused by what a query calls them.
-    fn footerFor(p: *Programs, fields: c.Schema) !*const schema.FileMetaData {
-        var elements: std.ArrayList(schema.SchemaElement) = try .initCapacity(p.arena, fields.len + 1);
-        elements.appendAssumeCapacity(element("schema", null, null, @intCast(fields.len)));
-        for (fields, 0..) |field, slot| {
-            elements.appendAssumeCapacity(elementFor(try tree.slotName(p.arena, slot), field));
-        }
-        const meta = try p.arena.create(schema.FileMetaData);
-        meta.* = .{ .version = 2, .schema = elements, .num_rows = 0, .row_groups = .empty, .created_by = null };
-        return meta;
-    }
 };
-
-fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
-    if (bound.isBoolean()) return .boolean;
-    return switch (bound.typeOf()) {
-        .dec => if (bound.isInt96())
-            .int96
-        else if (bound.decSpec()) |d|
-            .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
-        else
-            return error.UnsupportedType,
-        .i64 => if (bound.temporal()) |t| switch (t) {
-            .date => .date,
-            .time_ms => .{ .time = .{ .unit = .millis, .utc = bound.isUtc() } },
-            .time_us => .{ .time = .{ .unit = .micros, .utc = bound.isUtc() } },
-            .time_ns => .{ .time = .{ .unit = .nanos, .utc = bound.isUtc() } },
-            .ts_ms => .{ .timestamp = .{ .unit = .millis, .utc = bound.isUtc() } },
-            .ts_us => .{ .timestamp = .{ .unit = .micros, .utc = bound.isUtc() } },
-            .ts_ns => .{ .timestamp = .{ .unit = .nanos, .utc = bound.isUtc() } },
-        } else if (expressions.intTypeOf(meta, bound)) |it| switch (it) {
-            .u64 => c.Meaning.uint64,
-            .i128 => c.Meaning.int128,
-            // Computed narrow integers widen to INT64 (bare columns keep their source width via `p.column`).
-            else => c.Meaning.int64,
-        } else c.Meaning.int64,
-        .f64 => if (bound.isFloat16())
-            c.Meaning.float16
-        else if (bound.float32() != .none)
-            c.Meaning.float32
-        else
-            c.Meaning.float64,
-        .str => switch (bound.bytesKind()) {
-            .text => .text,
-            .blob => c.Meaning.bytes,
-            .fixed => .{ .binary = .{ .fixed_len = if (bound.fixedLen()) |fl| std.math.cast(u32, fl) else null } },
-            .uuid => .uuid,
-            .interval => .interval,
-        },
-    };
-}
-
-fn elementFor(name: []const u8, field: c.Field) schema.SchemaElement {
-    const rep: schema.FieldRepetitionType = if (field.nullable) .OPTIONAL else .REQUIRED;
-    var one = element(name, null, rep, null);
-    switch (field.meaning) {
-        .boolean => one.type = .BOOLEAN,
-        .int => |i| {
-            if (i.bits > 64) {
-                // Wide integer sums enter `core/expr` as INT64 (never DECIMAL(38,0)), so `//` does
-                // integer division, `*` enforces 64-bit overflow, and Parquet writes INT64.
-                one.type = .INT64;
-            } else {
-                one.type = if (i.bits <= 32) .INT32 else .INT64;
-                if (i.bits < 32 or !i.signed) {
-                    one.logical_type = .{ .INTEGER = .{ .bitWidth = @intCast(i.bits), .isSigned = i.signed } };
-                }
-            }
-        },
-        .float => |fl| switch (fl) {
-            .f16 => {
-                one.type = .FIXED_LEN_BYTE_ARRAY;
-                one.type_length = 2;
-                one.logical_type = .{ .FLOAT16 = .{} };
-            },
-            .f32 => one.type = .FLOAT,
-            .f64 => one.type = .DOUBLE,
-        },
-        .decimal => |d| {
-            one.type = if (d.precision <= 9) .INT32 else if (d.precision <= 18) .INT64 else .FIXED_LEN_BYTE_ARRAY;
-            if (one.type == .FIXED_LEN_BYTE_ARRAY) one.type_length = 16;
-            one.precision = d.precision;
-            one.scale = d.scale;
-            one.logical_type = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } };
-        },
-        .text => {
-            one.type = .BYTE_ARRAY;
-            one.converted_type = .UTF8;
-            one.logical_type = .{ .STRING = .{} };
-        },
-        .binary => |b| {
-            if (b.fixed_len) |len| {
-                one.type = .FIXED_LEN_BYTE_ARRAY;
-                one.type_length = @intCast(len);
-            } else {
-                one.type = .BYTE_ARRAY;
-            }
-            if (b.always_base64) one.logical_type = .{ .BSON = .{} };
-        },
-        .uuid => {
-            one.type = .FIXED_LEN_BYTE_ARRAY;
-            one.type_length = 16;
-            one.logical_type = .{ .UUID = .{} };
-        },
-        .interval => {
-            one.type = .FIXED_LEN_BYTE_ARRAY;
-            one.type_length = 12;
-            one.converted_type = .INTERVAL;
-        },
-        .date => {
-            one.type = .INT32;
-            one.logical_type = .{ .DATE = .{} };
-        },
-        .time => |cl| {
-            one.type = if (cl.unit == .millis) .INT32 else .INT64;
-            one.logical_type = .{ .TIME = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-        },
-        .timestamp => |cl| {
-            one.type = .INT64;
-            one.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-        },
-        .int96 => one.type = .INT96,
-        .null_only => {
-            one.type = .INT32;
-            one.logical_type = .{ .UNKNOWN = .{} };
-        },
-    }
-    return one;
-}
-
-fn timeUnit(u: c.Meaning.TimeUnit) schema.TimeUnit {
-    return switch (u) {
-        .millis => .{ .MILLIS = .{} },
-        .micros => .{ .MICROS = .{} },
-        .nanos => .{ .NANOS = .{} },
-    };
-}
-
-fn element(name: []const u8, ty: ?schema.Type, repetition: ?schema.FieldRepetitionType, children: ?i32) schema.SchemaElement {
-    return .{
-        .type = ty,
-        .type_length = null,
-        .repetition_type = repetition,
-        .name = name,
-        .num_children = children,
-        .scale = null,
-        .precision = null,
-        .field_id = null,
-    };
-}
 
 fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
     const p: *const Programs = @ptrCast(@alignCast(ctx));
@@ -868,12 +714,11 @@ fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lea
         return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
     }
 
-    const columns = try a.alloc(filter_eval.Batch.Column, tile.columns.len);
-    const lookup = try a.alloc(?usize, tile.columns.len);
-    @memset(lookup, null);
-    for (program.reads, program.read_meanings) |slot, meaning| {
-        columns[slot] = try batchColumn(a, tile.columns[slot], meaning, tile.len, tile.keep);
-        lookup[slot] = slot;
+    const columns = try a.alloc(filter_eval.Batch.Column, program.reads.len);
+    const lookup = try a.alloc(?usize, program.reads.len);
+    for (program.reads, program.read_meanings, 0..) |slot, meaning, local| {
+        columns[local] = try batchColumn(a, tile.columns[slot], meaning, tile.len, tile.keep);
+        lookup[local] = local;
     }
     var kept = try Selection.init(a, tile.len);
     if (tile.keep.len > 0) for (kept.mask, tile.keep) |*word, keep| {
@@ -1101,16 +946,6 @@ fn view(
         }
         return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
     }
-    if (meaning == .int and meaning.int.bits > 64 and lane == .wide) {
-        const out = try a.alloc(i64, values.len);
-        for (out, values, 0..) |*dst, v, i| {
-            dst.* = if (c.isSet(readable, i))
-                std.math.cast(i64, v) orelse return error.AggIntTooWide
-            else
-                0;
-        }
-        return .{ .i64 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-    }
     if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and lane == .wide) {
         const out = try a.alloc(i64, values.len);
         for (out, values, 0..) |*dst, v, i| {
@@ -1152,96 +987,6 @@ fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, readable: [
         else => 0,
     };
     return rows;
-}
-
-fn remapExprPtr(a: std.mem.Allocator, expr: *const ast.Expr, map: []const ?usize) anyerror!*ast.Expr {
-    const out = try a.create(ast.Expr);
-    out.* = try remapExpr(a, expr.*, map);
-    return out;
-}
-
-fn remapExpr(a: std.mem.Allocator, expr: ast.Expr, map: []const ?usize) anyerror!ast.Expr {
-    return switch (expr) {
-        .literal => expr,
-        .col_ref => |cr| blk: {
-            std.debug.assert(cr.fetch == null);
-            var out = cr;
-            out.col_idx = map[cr.col_idx].?;
-            break :blk .{ .col_ref = out };
-        },
-        .binop => |b| blk: {
-            var out = b;
-            out.left = try remapExprPtr(a, b.left, map);
-            out.right = try remapExprPtr(a, b.right, map);
-            out.ref = null;
-            break :blk .{ .binop = out };
-        },
-        .call => |call| blk: {
-            const args = try a.alloc(*ast.Expr, call.args.len);
-            for (call.args, args) |arg, *dst| dst.* = try remapExprPtr(a, arg, map);
-            var out = call;
-            out.args = args;
-            out.ref = null;
-            break :blk .{ .call = out };
-        },
-        .case_ => |cs| blk: {
-            const whens = try a.alloc(ast.Case.When, cs.whens.len);
-            for (cs.whens, whens) |w, *dst| dst.* = .{
-                .cond = try remapFilter(a, w.cond, map),
-                .then = if (w.then) |t| try remapExprPtr(a, t, map) else null,
-            };
-            var out = cs;
-            out.whens = whens;
-            out.else_ = if (cs.else_) |e| try remapExprPtr(a, e, map) else null;
-            out.ref = null;
-            break :blk .{ .case_ = out };
-        },
-    };
-}
-
-fn remapFilter(a: std.mem.Allocator, filter: filter_ast.Filter, map: []const ?usize) anyerror!filter_ast.Filter {
-    return switch (filter) {
-        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => |leaf, tag| blk: {
-            var out = leaf;
-            out.col_idx = map[leaf.col_idx].?;
-            break :blk @unionInit(filter_ast.Filter, @tagName(tag), out);
-        },
-        inline .and_filter, .or_filter => |comp, tag| blk: {
-            const children = try a.alloc(filter_ast.Filter, comp.children.len);
-            for (comp.children, children) |child, *dst| dst.* = try remapFilter(a, child, map);
-            var out = comp;
-            out.children = children;
-            if (comp.in_set) |set| {
-                const copy = try a.create(@TypeOf(set.*));
-                copy.* = set.*;
-                copy.col_idx = map[set.col_idx].?;
-                out.in_set = copy;
-            }
-            break :blk @unionInit(filter_ast.Filter, @tagName(tag), out);
-        },
-        .expr => |e| .{ .expr = .{
-            .op = e.op,
-            .left = try remapExprPtr(a, e.left, map),
-            .right = try remapExprPtr(a, e.right, map),
-        } },
-        .expr_like => |m| blk: {
-            var out = m;
-            out.expr = try remapExprPtr(a, m.expr, map);
-            break :blk .{ .expr_like = out };
-        },
-        .expr_in => |ei| blk: {
-            const copy = try a.create(@TypeOf(ei.*));
-            copy.* = ei.*;
-            copy.expr = try remapExprPtr(a, ei.expr, map);
-            break :blk .{ .expr_in = copy };
-        },
-        .expr_null_check => |m| blk: {
-            var out = m;
-            out.expr = try remapExprPtr(a, m.expr, map);
-            break :blk .{ .expr_null_check = out };
-        },
-        .lookup => unreachable,
-    };
 }
 
 fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, meaning: c.Meaning, n: usize) !c.Column {

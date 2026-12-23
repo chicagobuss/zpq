@@ -19,6 +19,7 @@ const ast = @import("ast.zig");
 const syntax = @import("syntax.zig");
 const agg = @import("agg.zig");
 const schema = @import("../schema.zig");
+const types = @import("../types.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
 const filter_ast = @import("../filter/ast.zig");
@@ -548,9 +549,10 @@ fn bindNullableSyntaxWith(arena: std.mem.Allocator, node: ?*const syntax.Expr, r
 
 /// `approx_count_distinct` hashes a column's values at the width DuckDB's type for it has, so the column must be one
 /// whose type zpq reproduces (`hll.kindOf`): refused by name otherwise.
-fn checkSketchColumn(func: agg.AggFunc, arg: ?ast.Expr, file: *const schema.FileMetaData) Error!void {
+fn checkSketchColumn(func: agg.AggFunc, arg: ?ast.Expr, file: ?*const schema.FileMetaData) Error!void {
     if (func != .approx_count_distinct) return;
-    if (hll.kindOf(file, arg orelse return error.BadAggArg) == null) return error.UnsupportedAggType;
+    const f = file orelse return error.UnsupportedAggType;
+    if (hll.kindOf(f, arg orelse return error.BadAggArg) == null) return error.UnsupportedAggType;
 }
 
 pub fn bindAggSyntax(arena: std.mem.Allocator, node: syntax.Aggregate, file: *const schema.FileMetaData, diag: ?*Diag) Error!agg.AggCall {
@@ -578,7 +580,7 @@ pub fn bindAggSyntaxWith(arena: std.mem.Allocator, node: syntax.Aggregate, resol
 }
 
 /// `bool_and`/`bool_or` (`min`/`max` of a BOOLEAN) over another type, the one type mismatch an aggregate's binding has.
-fn noteAggError(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr, second: ?ast.Expr) Error {
+fn noteAggError(err: Error, diag: ?*Diag, file: ?*const schema.FileMetaData, func: agg.AggFunc, arg: ?ast.Expr, second: ?ast.Expr) Error {
     if (err == error.UnsupportedAggType and ((arg != null and arg.?.isInterval()) or (second != null and second.?.isInterval()))) {
         const d = noteMismatch(diag) orelse return error.TypeMismatch;
         d.what.append(@tagName(func));
@@ -962,12 +964,17 @@ fn columnUtc(elem: *const schema.SchemaElement) bool {
 
 /// Whether DuckDB types `e` INTEGER or narrower, as `make_date` takes it: such a column (not BIGINT or UINTEGER), a
 /// literal in range, and `+`, `-`, `*`, CASE and coalesce over those, whose results `make_date` range-checks.
-fn integerArgument(e: ast.Expr, file: *const schema.FileMetaData) bool {
+fn integerArgument(e: ast.Expr, file: ?*const schema.FileMetaData) bool {
     if (e.typeOf() != .i64 or e.temporal() != null or e.isBoolean()) return false;
     return switch (e) {
         .literal => |l| l == .i64 and std.math.cast(i32, l.i64) != null,
         .col_ref => |c| blk: {
-            const elem = metadata.leafSchemaElement(file, c.col_idx) orelse break :blk false;
+            if (c.int_type) |t| break :blk switch (t) {
+                .i8, .i16, .i32, .u8, .u16 => true,
+                else => false,
+            };
+            const f = file orelse break :blk false;
+            const elem = metadata.leafSchemaElement(f, c.col_idx) orelse break :blk false;
             break :blk filter_parser.integerDays(&elem);
         },
         .binop => |b| b.op != .div and integerArgument(b.left.*, file) and integerArgument(b.right.*, file),
@@ -1146,7 +1153,7 @@ fn separateClock(e: ast.Expr) ?u2 {
     return if (e.isUtc() and t != .date) 1 else null;
 }
 
-fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.FileMetaData) Error!ast.Type {
+fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: ?*const schema.FileMetaData) Error!ast.Type {
     switch (func) {
         .widen_timestamp_ns, .store_timestamp_ns => unreachable,
         .coalesce => {
@@ -1306,7 +1313,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
         .floor, .ceil => {
             if (args.len != 1) return error.WrongArity;
             if (!plainNumber(args[0].*)) return error.TypeMismatch;
-            return if (args[0].typeOf() == .dec) .dec else .f64;
+            return if (args[0].isDecimal()) .dec else .f64;
         },
         .sqrt => {
             if (args.len != 1) return error.WrongArity;
@@ -1388,7 +1395,7 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: *const schema.
                 if (!isIntLiteral(args[1].*)) return error.TypeMismatch;
                 const d = args[1].literal.i64;
                 if (d < std.math.minInt(i32) or d > std.math.maxInt(i32)) return error.TypeMismatch;
-                if (args[0].typeOf() == .i64 and d < 0) return error.TypeMismatch;
+                if ((args[0].typeOf() == .i64 or args[0].isInt128()) and d < 0) return error.TypeMismatch;
             }
             return args[0].typeOf();
         },
@@ -1474,28 +1481,32 @@ pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, 
     if ((op == .mod or op == .intdiv) and (l.temporal() != null or r.temporal() != null or l.isBoolean() or r.isBoolean()))
         return error.TypeMismatch;
     if (!temporalArithmetic(op, l, r)) return error.TypeMismatch;
+    const any_dec = l.isDecimal() or r.isDecimal();
+    const int128_arith = result_type == .dec and !any_dec;
     // DuckDB's `/` divides in DOUBLE whatever the operands (7 / 2 is 3.5), exact division having no closed result
     // scale; `//` is an integer division only between integers, and `/` with a zero-divisor error between the rest.
     // A remainder of DECIMALs is a DECIMAL unless it needs more than 38 digits, then a DOUBLE.
     switch (op) {
         .div => result_type = .f64,
-        .intdiv => if (result_type != .i64) {
+        .intdiv => if (result_type != .i64 and !int128_arith) {
             result_type = .f64;
         },
-        .mod => if (result_type == .dec and ast.Dec.mod(l.decSpec().?, r.decSpec().?) == null) {
+        .mod => if (result_type == .dec and any_dec and ast.Dec.mod(l.decSpec().?, r.decSpec().?) == null) {
             result_type = .f64;
         },
         .add, .sub, .mul, .concat, .neg => {},
     }
-    const dec: ?ast.Dec = if (result_type != .dec) null else switch (op) {
+    const dec: ?ast.Dec = if (result_type != .dec or !any_dec) null else switch (op) {
         .add, .sub => ast.Dec.addSub(l.decSpec().?, r.decSpec().?),
         .mul => try ast.Dec.mul(l.decSpec().?, r.decSpec().?),
         .mod => ast.Dec.mod(l.decSpec().?, r.decSpec().?).?,
         .div, .intdiv, .concat, .neg => unreachable, // `.div` and `.intdiv` became f64, `.concat` returned above, and `.neg` is built by `negate`
     };
     // The SQL type DuckDB resolves for two integers, which `+ - *` overflow in and `%` and `//` fault on at its minimum.
-    const int: ?ast.IntType = if (result_type == .i64 and op != .concat and op != .div)
-        if (file) |f| arithInt(f, l, r) else null
+    const int: ?ast.IntType = if (result_type == .dec and !any_dec and op != .concat and op != .div)
+        .i128
+    else if (result_type == .i64 and op != .concat and op != .div)
+        arithInt(file, l, r)
     else
         null;
 
@@ -1536,7 +1547,7 @@ fn temporalArithmetic(op: ast.Op, l: ast.Expr, r: ast.Expr) bool {
 }
 
 /// `makeBinopIn`, a type mismatch named in `diag` by the operator over its operands' types.
-fn bindBinop(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag, op: ast.Op, l: ast.Expr, r: ast.Expr) Error!ast.Expr {
+fn bindBinop(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: ?*Diag, op: ast.Op, l: ast.Expr, r: ast.Expr) Error!ast.Expr {
     return makeBinopIn(arena, file, op, l, r) catch |err| {
         if (err != error.TypeMismatch) return err;
         const d = noteMismatch(diag) orelse return err;
@@ -1572,7 +1583,7 @@ fn bindPlus(inner: ast.Expr) Error!ast.Expr {
 
 /// `negateIn`, a type mismatch named in `diag`. DuckDB has no `-` of a DATE or TIMESTAMP, and zpq's would negate the
 /// stored integer.
-fn bindNegate(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag, inner: ast.Expr) Error!ast.Expr {
+fn bindNegate(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: ?*Diag, inner: ast.Expr) Error!ast.Expr {
     const e = if (inner.temporal() != null) error.TypeMismatch else negateIn(arena, file, inner);
     return e catch |err| {
         if (err != error.TypeMismatch) return err;
@@ -1600,7 +1611,7 @@ fn noteMismatch(diag: ?*Diag) ?*@FieldType(diag_mod.Detail, "type_mismatch") {
 
 /// `err` from binding the call `name(args)`; a type mismatch is named in `diag` by the function over its arguments'
 /// types, a text constant shown as itself.
-pub fn noteCall(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, name: []const u8, func: ast.Func, args: []const *ast.Expr) Error {
+pub fn noteCall(err: Error, diag: ?*Diag, file: ?*const schema.FileMetaData, name: []const u8, func: ast.Func, args: []const *ast.Expr) Error {
     if (err != error.TypeMismatch and !(err == error.UnsupportedDatePart and
         for (args) |a| {
             if (a.isInt96()) break true;
@@ -1640,7 +1651,7 @@ pub fn noteCall(err: Error, diag: ?*Diag, file: *const schema.FileMetaData, name
 
 /// The SQL type DuckDB gives `e`, as far as zpq knows it (an integer whose width zpq cannot prove is a BIGINT, the lane
 /// it computes in); a text constant is shown as itself.
-fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) void {
+fn appendType(t: *diag_mod.Text, file: ?*const schema.FileMetaData, e: ast.Expr) void {
     if (e == .literal and e.literal == .str) {
         t.append("'");
         t.append(e.literal.str);
@@ -1670,6 +1681,7 @@ fn appendType(t: *diag_mod.Text, file: *const schema.FileMetaData, e: ast.Expr) 
         }),
         .f64 => t.append(if (e.float32() == .exact) "FLOAT" else "DOUBLE"),
         .dec => {
+            if (e.isInt128()) return t.append("HUGEINT");
             var buf: [24]u8 = undefined;
             const spec = e.decSpec().?;
             t.append(std.fmt.bufPrint(&buf, "DECIMAL({d},{d})", .{ spec.precision, spec.scale }) catch "DECIMAL");
@@ -1739,7 +1751,7 @@ fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
 
 /// A WHERE comparison of two expressions whose types do not compare (text with a number, a DATE with a TIMESTAMP):
 /// named in `diag` by the comparison over the sides' types.
-pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_ast.Operator, l: ast.Expr, r: ast.Expr) error{TypeMismatch} {
+pub fn noteCompare(diag: ?*Diag, file: ?*const schema.FileMetaData, op: filter_ast.Operator, l: ast.Expr, r: ast.Expr) error{TypeMismatch} {
     const d = noteMismatch(diag) orelse return error.TypeMismatch;
     const lt = ast.Comparand.of(l);
     const rt = ast.Comparand.of(r);
@@ -1773,7 +1785,7 @@ pub fn noteCompare(diag: ?*Diag, file: *const schema.FileMetaData, op: filter_as
 /// `make_date(days)` or `make_timestamp(us)` of it, so it is a DATE or TIMESTAMP wherever a column's would be. Null
 /// for any other call. A text that is no date or timestamp is a type mismatch for `CAST`; for `TRY_CAST` (`lenient`) it
 /// is NULL of the type, the same call marked lenient over a placeholder 0, which evaluates to NULL in every row.
-fn temporalConstant(arena: std.mem.Allocator, file: *const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr, lenient: bool) Error!?ast.Expr {
+fn temporalConstant(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr, lenient: bool) Error!?ast.Expr {
     if ((func != .cast_date and func != .cast_timestamp) or args.len != 1 or !isStrLiteral(args[0].*)) return null;
     const is_date = func == .cast_date;
     // `parseMoment` keeps a TIMESTAMP within TIMESTAMP's range, so its microseconds fit an i64.
@@ -2062,19 +2074,21 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
     const resolved = resolver.resolveName(name, diag) catch |err| {
         if (err == error.AmbiguousColumn) Diag.set(diag, name, .{ .ambiguous_column = .{
             .parser = .expression,
-            .hint = metadata.ambiguityHint(file, name),
+            .hint = if (file) |f| metadata.ambiguityHint(f, name) else "",
         } });
         // A group by that name: say so, and name a leaf to select instead.
         if (err == error.UnknownColumn) {
-            const leaves = metadata.resolveProjection(arena, file, name) catch &.{};
-            if (leaves.len > 0) {
-                const path = (try metadata.leafPathSegments(arena, file, leaves[0])) orelse return error.UnknownColumn;
-                const example = try std.mem.join(arena, ".", path);
-                Diag.set(diag, name, .{ .nested_selected = .{
-                    .example = .of(example),
-                    .repeated = file.settledLevels(path).max_rep > 0,
-                } });
-                return error.NestedColumnSelected;
+            if (file) |f| {
+                const leaves = metadata.resolveProjection(arena, f, name) catch &.{};
+                if (leaves.len > 0) {
+                    const path = (try metadata.leafPathSegments(arena, f, leaves[0])) orelse return error.UnknownColumn;
+                    const example = try std.mem.join(arena, ".", path);
+                    Diag.set(diag, name, .{ .nested_selected = .{
+                        .example = .of(example),
+                        .repeated = f.settledLevels(path).max_rep > 0,
+                    } });
+                    return error.NestedColumnSelected;
+                }
             }
             if (diag) |d| d.unknown.set(name);
             return error.UnknownColumn;
@@ -2084,8 +2098,9 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
             else => error.UnknownColumn,
         };
     };
+    if (resolved.field) |field| return bindFieldColRef(resolved.slot, field);
     const col_idx = resolved.slot;
-    const elem = resolved.elem;
+    const elem = resolved.elem orelse return error.UnsupportedColumnType;
     const phys = elem.type orelse return error.UnsupportedColumnType;
     // DECIMAL columns are exact: expressions and aggregates read the unscaled integers the consumer decodes
     // beside the f64 view (see core/parquet/decimal.zig `decodeColumnExact`).
@@ -2117,6 +2132,7 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
             // zero-extends at decode).
             .unsigned_64 = phys == .INT64 and schema.isUnsignedInt64(elem),
             .unsigned_32 = phys == .INT32 and schema.isUnsignedIntTo32(elem),
+            .int_type = ast.IntType.ofElement(elem),
             .dec = dec,
             .temporal = columnTemporal(&elem),
             .utc = columnUtc(&elem),
@@ -2127,8 +2143,110 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
     };
 }
 
+fn bindFieldColRef(col_idx: usize, field: types.Field) Error!ast.Expr {
+    var cr: ast.ColRef = .{
+        .col_idx = col_idx,
+        .physical_type = .INT64,
+        .expr_type = .i64,
+        .nullable = field.nullable,
+    };
+    switch (field.meaning) {
+        .boolean => {
+            cr.physical_type = .BOOLEAN;
+            cr.expr_type = .i64;
+        },
+        .int => |i| {
+            cr.int_type = ast.IntType.ofMeaning(field.meaning);
+            if (i.bits > 64) {
+                cr.physical_type = .INT64;
+                cr.expr_type = .dec;
+            } else {
+                cr.physical_type = if (i.bits <= 32) .INT32 else .INT64;
+                cr.expr_type = .i64;
+                cr.unsigned_32 = i.bits <= 32 and !i.signed;
+                cr.unsigned_64 = i.bits == 64 and !i.signed;
+            }
+        },
+        .float => |fl| {
+            cr.expr_type = .f64;
+            cr.physical_type = switch (fl) {
+                .f16 => .FIXED_LEN_BYTE_ARRAY,
+                .f32 => .FLOAT,
+                .f64 => .DOUBLE,
+            };
+        },
+        .decimal => |d| {
+            if (!ast.Dec.valid(d.precision, d.scale)) return error.InvalidDecimalType;
+            cr.expr_type = .dec;
+            cr.dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
+            cr.physical_type = cr.dec.?.physical();
+        },
+        .text => {
+            cr.physical_type = .BYTE_ARRAY;
+            cr.expr_type = .str;
+            cr.bytes = .text;
+        },
+        .binary => |b| {
+            cr.expr_type = .str;
+            if (b.fixed_len) |len| {
+                cr.physical_type = .FIXED_LEN_BYTE_ARRAY;
+                cr.bytes = .fixed;
+                cr.fixed_len = @intCast(len);
+            } else {
+                cr.physical_type = .BYTE_ARRAY;
+                cr.bytes = .blob;
+            }
+        },
+        .uuid => {
+            cr.physical_type = .FIXED_LEN_BYTE_ARRAY;
+            cr.expr_type = .str;
+            cr.bytes = .uuid;
+        },
+        .interval => {
+            cr.physical_type = .FIXED_LEN_BYTE_ARRAY;
+            cr.expr_type = .str;
+            cr.bytes = .interval;
+        },
+        .date => {
+            cr.physical_type = .INT32;
+            cr.expr_type = .i64;
+            cr.temporal = .date;
+        },
+        .time => |cl| {
+            cr.physical_type = if (cl.unit == .millis) .INT32 else .INT64;
+            cr.expr_type = .i64;
+            cr.temporal = switch (cl.unit) {
+                .millis => .time_ms,
+                .micros => .time_us,
+                .nanos => .time_ns,
+            };
+            cr.utc = cl.utc;
+        },
+        .timestamp => |cl| {
+            cr.physical_type = .INT64;
+            cr.expr_type = .i64;
+            cr.temporal = switch (cl.unit) {
+                .millis => .ts_ms,
+                .micros => .ts_us,
+                .nanos => .ts_ns,
+            };
+            cr.utc = cl.utc;
+        },
+        .int96 => {
+            cr.physical_type = .INT96;
+            cr.expr_type = .i64;
+            cr.temporal = .ts_ns;
+        },
+        .null_only => {
+            cr.physical_type = .INT32;
+            cr.expr_type = .i64;
+        },
+    }
+    return .{ .col_ref = cr };
+}
+
 /// `negate` with the file that proves the SQL integer type the negation overflows in (`-(-128)` of a TINYINT).
-pub fn negateIn(arena: std.mem.Allocator, file: *const schema.FileMetaData, inner: ast.Expr) Error!ast.Expr {
+pub fn negateIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, inner: ast.Expr) Error!ast.Expr {
     var e = try negate(arena, inner);
     if (e == .binop and e.binop.result_type == .i64) e.binop.int = arithInt(file, .{ .literal = .{ .i64 = 0 } }, inner);
     return e;
@@ -2137,7 +2255,15 @@ pub fn negateIn(arena: std.mem.Allocator, file: *const schema.FileMetaData, inne
 pub fn negate(arena: std.mem.Allocator, inner: ast.Expr) Error!ast.Expr {
     switch (inner) {
         .literal => |lit| switch (lit) {
-            .i64 => |v| return .{ .literal = .{ .i64 = -v } },
+            .i64 => |v| return if (v == std.math.minInt(i64))
+                .{ .literal = .{ .i128 = -@as(i128, v) } }
+            else
+                .{ .literal = .{ .i64 = -v } },
+            .i128 => |v| {
+                if (v == -@as(i128, std.math.minInt(i64))) return .{ .literal = .{ .i64 = std.math.minInt(i64) } };
+                if (v == std.math.minInt(i128)) return error.BadNumber;
+                return .{ .literal = .{ .i128 = -v } };
+            },
             .f64 => |v| return .{ .literal = .{ .f64 = -v } },
             .dec => |d| return .{ .literal = .{
                 .dec = .{ .unscaled = -d.unscaled, .spec = d.spec, .f = -d.f },
@@ -2163,14 +2289,23 @@ pub fn negate(arena: std.mem.Allocator, inner: ast.Expr) Error!ast.Expr {
                 .right = rp,
                 .result_type = result_type,
                 .depth = depth,
-                .dec = if (result_type == .dec) inner.decSpec() else null,
+                .dec = if (inner.isDecimal()) inner.decSpec() else null,
+                .int = if (inner.isInt128()) .i128 else null,
             } };
         },
     }
 }
 
 pub fn bindNumber(text: []const u8, floating: bool) Error!ast.Expr {
-    if (!floating) return .{ .literal = .{ .i64 = std.fmt.parseInt(i64, text, 10) catch return error.BadNumber } };
+    if (!floating) {
+        if (std.fmt.parseInt(i64, text, 10)) |v| return .{ .literal = .{ .i64 = v } } else |err| switch (err) {
+            error.Overflow => {
+                const v = std.fmt.parseInt(i128, text, 10) catch return error.BadNumber;
+                return .{ .literal = .{ .i128 = v } };
+            },
+            else => return error.BadNumber,
+        }
+    }
     if (!isFloatToken(text)) return error.BadNumber;
     const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
     // An exponent makes a DOUBLE, as DuckDB has it; without one the digits are an exact DECIMAL.
@@ -2193,7 +2328,7 @@ fn commonInt(a: ?ast.IntType, b: ?ast.IntType) ?ast.IntType {
 /// A literal takes the type of the others when its value fits it, as DuckDB resolves `coalesce(tinyint_col, 0)`; the
 /// others join by `commonInt`, and a literal that does not fit widens them.
 const IntBranches = struct {
-    file: *const schema.FileMetaData,
+    file: ?*const schema.FileMetaData,
     ty: ?ast.IntType = null,
     typed: bool = false,
     lit_min: i128 = std.math.maxInt(i128),
@@ -2204,6 +2339,10 @@ const IntBranches = struct {
         switch (e) {
             .literal => |l| switch (l) {
                 .i64 => |v| {
+                    self.lit_min = @min(self.lit_min, v);
+                    self.lit_max = @max(self.lit_max, v);
+                },
+                .i128 => |v| {
                     self.lit_min = @min(self.lit_min, v);
                     self.lit_max = @max(self.lit_max, v);
                 },
@@ -2233,11 +2372,11 @@ const IntBranches = struct {
 
 /// The SQL integer type of `l op r` for `+ - * % //` as DuckDB resolves it (`ast.IntType.combine`), or null where an
 /// operand's cannot be proved. A literal takes the other operand's type when it fits (`tinyint_col + 0` is a TINYINT).
-fn arithInt(file: *const schema.FileMetaData, l: ast.Expr, r: ast.Expr) ?ast.IntType {
+fn arithInt(file: ?*const schema.FileMetaData, l: ast.Expr, r: ast.Expr) ?ast.IntType {
     // `DATE - DATE` is a BIGINT (`temporalArithmetic` lets no other operator join two DATEs).
     if (l.temporal() == .date and r.temporal() == .date) return .i64;
-    const lit_l = if (l == .literal and l.literal == .i64) l.literal.i64 else null;
-    const lit_r = if (r == .literal and r.literal == .i64) r.literal.i64 else null;
+    const lit_l: ?i128 = if (l == .literal and l.literal == .i64) l.literal.i64 else if (l == .literal and l.literal == .i128) l.literal.i128 else null;
+    const lit_r: ?i128 = if (r == .literal and r.literal == .i64) r.literal.i64 else if (r == .literal and r.literal == .i128) r.literal.i128 else null;
     if (lit_l == null or lit_r == null) {
         if (lit_r) |v| {
             const t = intTypeOf(file, l) orelse return null;
@@ -2254,18 +2393,22 @@ fn arithInt(file: *const schema.FileMetaData, l: ast.Expr, r: ast.Expr) ?ast.Int
 /// The SQL integer type of an integer-valued expression as DuckDB resolves it, or null where zpq cannot prove it. Row
 /// arithmetic runs in i64 whatever the operands' widths, so the type is not in the values: it comes from the columns'
 /// schema elements, the casts' targets and the literals' magnitudes, joined by DuckDB's rules.
-pub fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
+pub fn intTypeOf(file: ?*const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
     switch (e) {
         .literal => |l| return switch (l) {
             .i64 => |v| ast.IntType.ofValue(v),
+            .i128 => .i128,
             else => null,
         },
         .col_ref => |c| {
-            const elem = metadata.leafSchemaElement(file, c.col_idx) orelse return null;
+            if (c.int_type) |t| return t;
+            const f = file orelse return null;
+            const elem = metadata.leafSchemaElement(f, c.col_idx) orelse return null;
             return ast.IntType.ofElement(elem);
         },
         .binop => |b| {
             if (b.op == .div or b.op == .concat) return null;
+            if (b.int) |t| return t;
             return arithInt(file, b.left.*, b.right.*);
         },
         .call => |c| switch (c.func) {
@@ -2274,6 +2417,7 @@ pub fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
             .strlen, .length, .date_part, .date_diff, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .strpos => return .i64,
             .round => return intTypeOf(file, c.args[0].*),
             .coalesce, .least, .greatest => {
+                if (c.int == .i128) return .i128;
                 var br: IntBranches = .{ .file = file };
                 for (c.args) |a| br.add(a.*);
                 return br.result();
@@ -2281,6 +2425,7 @@ pub fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
             else => return null,
         },
         .case_ => |c| {
+            if (c.int == .i128) return .i128;
             // A NULL branch has no type of its own.
             var br: IntBranches = .{ .file = file };
             for (c.whens) |w| if (w.then) |v| br.add(v.*);
@@ -2291,7 +2436,7 @@ pub fn intTypeOf(file: *const schema.FileMetaData, e: ast.Expr) ?ast.IntType {
 }
 
 /// `bindCall` of the function `name` spells; a `TRY_CAST` (`try_cast$integer`...) is the cast, lenient.
-fn bindNamedCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag, name: []const u8, func_named: ast.Func, args_named: []const *ast.Expr) Error!ast.Expr {
+fn bindNamedCall(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: ?*Diag, name: []const u8, func_named: ast.Func, args_named: []const *ast.Expr) Error!ast.Expr {
     if (temporalConstant(arena, file, func_named, args_named, isTryCast(name)) catch |err|
         return noteCall(err, diag, file, name, func_named, args_named)) |c| return c;
     var func = func_named;
@@ -2359,7 +2504,7 @@ pub fn isTryCast(name: []const u8) bool {
     return name.len > 9 and asciiEqIgnoreCase(name[0..9], "try_cast$");
 }
 
-pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr) Error!ast.Expr {
+pub fn bindCall(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr) Error!ast.Expr {
     // A DECIMAL cast reads a UINT64 column whole: its i128 lane holds every value.
     for (args, 0..) |arg, i| if (!(func == .cast_dec and i == 0)) try rejectUnsigned64Operand(arg.*);
     for (args) |a| if (a.isInterval()) return error.TypeMismatch;
@@ -2382,9 +2527,15 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
             if (a.isBinary()) break .{ .bytes = .blob, .fixed_len = null };
         } else .{ .bytes = .text, .fixed_len = null },
     };
+    const any_dec_arg = for (args) |a| {
+        if (a.isDecimal() or a.isInt96()) break true;
+    } else false;
     var dec: ?ast.Dec = null;
+    var call_i128 = false;
     if (func == .cast_dec) {
         dec = .{ .precision = @intCast(args[1].literal.i64), .scale = @intCast(args[2].literal.i64) };
+    } else if (result_type == .dec and !any_dec_arg) {
+        call_i128 = true;
     } else if ((func == .floor or func == .ceil or func == .trunc) and result_type == .dec) {
         dec = .{ .precision = args[0].decSpec().?.precision, .scale = 0 };
     } else if (func == .round and result_type == .dec) {
@@ -2396,6 +2547,8 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
     // `abs` overflows at its argument's SQL type, which the i64 lane has lost: refused where zpq cannot prove it.
     const abs_int: ?ast.IntType = if (func == .abs and args[0].typeOf() == .i64)
         intTypeOf(file, args[0].*) orelse return error.TypeMismatch
+    else if (func == .abs and args[0].isInt128())
+        .i128
     else
         null;
     var deepest: u32 = 0;
@@ -2433,14 +2586,14 @@ pub fn bindCall(arena: std.mem.Allocator, file: *const schema.FileMetaData, func
             .bytes = call_bytes.bytes,
             .fixed_len = call_bytes.fixed_len,
             .int = switch (func) {
-                .abs => if (args[0].typeOf() == .i64) abs_int else null,
+                .abs => abs_int,
                 .cast_i8 => .i8,
                 .cast_i16 => .i16,
                 .cast_i32 => .i32,
                 .cast_i64 => .i64,
                 .sign => .i8,
                 .ascii => .i32,
-                else => null,
+                else => if (call_i128) .i128 else null,
             },
             .part = switch (func) {
                 .date_trunc, .date_part => ast.DatePart.parse(args[0].literal.str) orelse unreachable,
@@ -2530,7 +2683,7 @@ pub fn timeInUnit(arena: std.mem.Allocator, e: ast.Expr, target: ast.Temporal) E
     } };
 }
 
-pub fn asTimestamp(arena: std.mem.Allocator, file: *const schema.FileMetaData, e: ast.Expr) Error!ast.Expr {
+pub fn asTimestamp(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, e: ast.Expr) Error!ast.Expr {
     if (e.temporal() == .ts_us) return e;
     const args = try arena.alloc(*ast.Expr, 1);
     args[0] = try arena.create(ast.Expr);
@@ -2538,11 +2691,12 @@ pub fn asTimestamp(arena: std.mem.Allocator, file: *const schema.FileMetaData, e
     return bindCall(arena, file, .cast_timestamp, args);
 }
 
-pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag: ?*Diag, whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr {
+pub fn bindCase(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: ?*Diag, whens: []const ast.Case.When, else_: ?*ast.Expr) Error!ast.Expr {
     // The common type of the non-NULL branches: strings with strings, numbers promoted; a DECIMAL result holds every
     // branch's digits (`Dec.common`), integers widened as SQL widens them.
     var result: ?ast.Type = null;
     var dec: ?ast.Dec = null;
+    var any_dec = false;
     var deepest: u32 = 0;
     const Branches = struct {
         whens: []const ast.Case.When,
@@ -2597,6 +2751,7 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         try rejectUnsigned64Operand(v.*);
         const t = v.typeOf();
         result = if (result) |r| ast.Type.promote(r, t) orelse return error.UnsupportedCase else t;
+        if (v.isDecimal() or v.isInt96()) any_dec = true;
         if (v.decSpec()) |spec| dec = if (dec) |d| ast.Dec.common(d, spec) else spec;
     }
     const result_type = result orelse return error.UnsupportedCase;
@@ -2621,7 +2776,8 @@ pub fn bindCase(arena: std.mem.Allocator, file: *const schema.FileMetaData, diag
         .fixed_len = case_bytes.fixed_len,
         .result_type = result_type,
         .depth = depth,
-        .dec = if (result_type == .dec) dec else null,
+        .dec = if (result_type == .dec and any_dec) dec else null,
+        .int = if (result_type == .dec and !any_dec) .i128 else null,
     } };
 }
 
@@ -2710,6 +2866,7 @@ fn literalNumber(e: ast.Expr) ?f64 {
     if (e != .literal) return null;
     return switch (e.literal) {
         .i64 => |v| @floatFromInt(v),
+        .i128 => |v| @floatFromInt(v),
         .f64 => |v| v,
         .dec => |d| d.f,
         .str, .bool_, .null_ => null,

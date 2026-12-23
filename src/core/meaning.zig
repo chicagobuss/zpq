@@ -389,12 +389,13 @@ pub fn bindAggregate(
             .keys = keys_exprs orelse &.{},
             .filter = if (filter_opt) |*f| f else null,
         };
-        const charged = try roots.attachWith(arena, resolver.meta, .{
+        const file = resolver.meta.?;
+        const charged = try roots.attachWith(arena, file, .{
             .budget = opts.ledger,
             .tree_plans = opts.tree_plans,
         });
         errdefer if (opts.ledger) |l| l.release(charged);
-        try scan_binding.refuseRepeated(arena, resolver.meta, calls, keys_exprs, opts.diag);
+        try scan_binding.refuseRepeated(arena, file, calls, keys_exprs, opts.diag);
         break :blk charged;
     } else 0;
     errdefer if (opts.ledger) |l| l.release(program_charged);
@@ -410,7 +411,8 @@ pub fn bindAggregate(
     var semantic_order = parsed.result_order;
     if (hidden_cols.len > 0) semantic_order.hidden = hidden_cols;
 
-    var key_names = try scan_binding.KeyNames.init(arena, resolver.meta, key_items_opt orelse &.{});
+    const file = resolver.meta.?;
+    var key_names = try scan_binding.KeyNames.init(arena, file, key_items_opt orelse &.{});
     key_names.resolver = resolver;
     key_names.sql = scan_binding.sqlBound(select_cols);
     try scan_binding.nameUnaliasedAggs(arena, calls, &key_names);
@@ -439,7 +441,7 @@ pub fn bindAggregate(
                 if (item.alias == null and item.expr == .col_ref) {
                     _ = key_names.label(k) catch |err| {
                         if (err == error.DuplicateOutputColumn) {
-                            if (try metadata.leafPathSegments(arena, resolver.meta, item.expr.col_ref.col_idx)) |segments| {
+                            if (try metadata.leafPathSegments(arena, file, item.expr.col_ref.col_idx)) |segments| {
                                 Diag.setColumn(opts.diag, try metadata.quotePath(arena, segments));
                             }
                         }
@@ -449,7 +451,7 @@ pub fn bindAggregate(
             }
             break :blk try bindSqlOutputsResolved(arena, items, calls, select_cols, hidden_cols, resolver, opts.diag);
         }
-        break :blk try scan_binding.bindGroupOutputsWith(arena, &key_names, calls, resolver.meta, .{
+        break :blk try scan_binding.bindGroupOutputsWith(arena, &key_names, calls, file, .{
             .select_cols = if (select_cols.len == 0) null else select_cols,
             .hidden = hidden_cols,
             .column_order = if (rules.column_order_flag == .allow_non_csv) parsed.column_order else null,
@@ -461,10 +463,10 @@ pub fn bindAggregate(
     };
 
     const agg_sources = try arena.alloc(?schema.SchemaElement, calls.len);
-    for (calls, agg_sources) |call, *src| src.* = scan_binding.passThroughSource(call, resolver.meta);
+    for (calls, agg_sources) |call, *src| src.* = scan_binding.passThroughSource(call, file);
 
     const scan_col_types: []const scan_types.GroupColType = if (outputs) |outs|
-        try scan_binding.groupColTypes(arena, outs, keys_exprs.?, calls, agg_sources, resolver.meta)
+        try scan_binding.groupColTypes(arena, outs, keys_exprs.?, calls, agg_sources, file)
     else blk: {
         const ts = try arena.alloc(scan_types.GroupColType, calls.len);
         for (calls, agg_sources, ts) |call, src, *ct| ct.* = scan_types.GroupColType.ofAgg(call, src);
@@ -560,7 +562,7 @@ pub const BoundCache = struct {
         resolver: Resolver,
         opts: CacheOptions,
     ) !*const BoundAggregate {
-        const items = resolver.meta.schema.items;
+        const items = resolver.meta.?.schema.items;
         if (self.first) |*e| if (sameBinding(e.schema_items, items)) {
             if (e.err) |err| {
                 if (opts.diag) |d| d.* = e.diag;

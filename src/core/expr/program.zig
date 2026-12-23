@@ -400,6 +400,7 @@ fn litEql(a: ast.Literal, b: ast.Literal) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
         .i64 => |v| v == b.i64,
+        .i128 => |v| v == b.i128,
         .f64 => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.f64)),
         .str => |v| std.mem.eql(u8, v, b.str),
         .dec => |v| v.unscaled == b.dec.unscaled and std.meta.eql(v.spec, b.dec.spec),
@@ -481,6 +482,7 @@ fn hashAttr(h: *std.hash.Wyhash, a: Attr) void {
     switch (a) {
         .lit => |l| switch (l) {
             .i64 => |v| h.update(std.mem.asBytes(&v)),
+            .i128 => |v| h.update(std.mem.asBytes(&v)),
             .f64 => |v| h.update(std.mem.asBytes(&@as(u64, @bitCast(v)))),
             .str => |v| h.update(v),
             .dec => |v| h.update(std.mem.asBytes(&v.unscaled)),
@@ -980,6 +982,7 @@ pub const Builder = struct {
             .lit => |l| {
                 p.dec = switch (l) {
                     .dec => |d| d.spec,
+                    .i128 => ast.Dec.ofInt(38),
                     .i64 => |v| ast.Dec.ofInt(if (std.math.cast(i32, v) != null) 10 else 19),
                     .bool_ => ast.Dec.ofInt(1),
                     .null_ => ast.Dec.ofInt(10),
@@ -990,8 +993,10 @@ pub const Builder = struct {
                 if (l == .i64) {
                     p.int = ast.IntType.ofValue(l.i64);
                     p.range = .{ .lo = l.i64, .hi = l.i64 };
+                } else if (l == .i128) {
+                    p.int = .i128;
                 }
-                p.exact = l == .dec or l == .i64;
+                p.exact = l == .dec or l == .i64 or l == .i128;
                 p.float_safe = l != .str;
                 p.tiles = switch (l) {
                     .i64 => true,

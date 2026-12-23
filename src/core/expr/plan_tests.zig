@@ -103,6 +103,7 @@ fn show(a: std.mem.Allocator, e: *const ast.Expr) ![]const u8 {
     return switch (e.*) {
         .literal => |l| switch (l) {
             .i64 => |v| std.fmt.allocPrint(a, "{d}", .{v}),
+            .i128 => |v| std.fmt.allocPrint(a, "{d}", .{v}),
             .f64 => |v| std.fmt.allocPrint(a, "{d}f", .{v}),
             .dec => |d| std.fmt.allocPrint(a, "{d}d{d}", .{ d.unscaled, d.spec.scale }),
             .str => |v| std.fmt.allocPrint(a, "'{s}'", .{v}),

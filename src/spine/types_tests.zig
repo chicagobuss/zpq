@@ -1319,7 +1319,16 @@ test "spine types: unused conflicting column, post-agg intdiv/overflow, and comp
             .{path},
         );
         defer a.free(sql_ovf);
-        try t.expectError(error.IntegerOverflowMul, runJsonl(a, sql_ovf, 2));
+        // Native INT128 keeps wide sums exact across piped expressions (matching DuckDB); Parquet writer still refuses.
+        const got_wide_mul = try runJsonl(a, sql_ovf, 2);
+        defer a.free(got_wide_mul);
+        try t.expectEqualStrings("{\"t\":13835058055282163730}\n", got_wide_mul);
+        try t.expectError(error.AggIntTooWide, runParquet(a, sql_ovf, false, 2));
+
+        // Plain BIGINT arithmetic still enforces 64-bit overflow.
+        const sql_i64_ovf = try std.fmt.allocPrint(a, "SELECT w * 3 AS t FROM '{s}'", .{path});
+        defer a.free(sql_i64_ovf);
+        try t.expectError(error.IntegerOverflowMul, runJsonl(a, sql_i64_ovf, 2));
 
         const sql_pa_pq = try std.fmt.allocPrint(a, "SELECT sum(n) + 1 AS s FROM '{s}'", .{path});
         defer a.free(sql_pa_pq);
@@ -1463,4 +1472,243 @@ test "spine types: no program reads a lane that the tile leaves out" {
     try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], tile, scratch)).data.bytes[0]);
     try std.testing.expectEqual(2, (try eval.eval(projected[6], tile, scratch)).data.int[0]);
     for (projected[7..]) |program| _ = try eval.eval(program, tile, scratch);
+}
+
+test "spine types: native INT128 expressions, comparisons, DECIMAL boundary, and masks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. End-to-end SUM over [INT64_MAX, 2]: HAVING > 2^63, COALESCE(SUM, 0) + 1, both operand orders, //, %,
+    //    sum + INT64_MAX (postagg ints:3 shape), unary negate, and empty-input NULL handling.
+    {
+        const s_i64 = [_]C.Field{
+            .{ .name = "g", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "a", .meaning = C.Meaning.int64, .nullable = false },
+        };
+        const gs = [_]i64{ 1, 1, 2, 2 };
+        const as = [_]i64{ std.math.maxInt(i64), 2, 10, 20 };
+        try writeParquetFile(a, tmp.dir, "wide_sum.parquet", &s_i64, .{
+            .len = 4,
+            .columns = &.{
+                .{ .data = .{ .int = &gs } },
+                .{ .data = .{ .int = &as } },
+            },
+        });
+        const path = try tmp.dir.realPathFileAlloc(futex_io, "wide_sum.parquet", a);
+        defer a.free(path);
+
+        const sql_having = try std.fmt.allocPrint(
+            a,
+            "SELECT g, SUM(a) AS s, COALESCE(SUM(a), 0) + 1 AS c, 1 + SUM(a) AS q, SUM(a) // 2 AS d, SUM(a) % 2 AS r, -SUM(a) AS neg " ++
+                "FROM '{s}' GROUP BY g HAVING SUM(a) > 9223372036854775808",
+            .{path},
+        );
+        defer a.free(sql_having);
+        const got_having = try runJsonl(a, sql_having, 2);
+        defer a.free(got_having);
+        try t.expectEqualStrings(
+            "{\"g\":1,\"s\":9223372036854775809,\"c\":9223372036854775810,\"q\":9223372036854775810," ++
+                "\"d\":4611686018427387904,\"r\":1,\"neg\":-9223372036854775809}\n",
+            got_having,
+        );
+
+        const sql_postagg = try std.fmt.allocPrint(
+            a,
+            "SELECT SUM(a) + 9223372036854775807 AS x FROM '{s}' WHERE g = 2",
+            .{path},
+        );
+        defer a.free(sql_postagg);
+        const got_postagg = try runJsonl(a, sql_postagg, 2);
+        defer a.free(got_postagg);
+        try t.expectEqualStrings("{\"x\":9223372036854775837}\n", got_postagg);
+
+        const sql_empty = try std.fmt.allocPrint(
+            a,
+            "SELECT SUM(a) AS s, COALESCE(SUM(a), 0) + 1 AS c FROM '{s}' WHERE g = 99",
+            .{path},
+        );
+        defer a.free(sql_empty);
+        const got_empty = try runJsonl(a, sql_empty, 2);
+        defer a.free(got_empty);
+        try t.expectEqualStrings("{\"s\":null,\"c\":1}\n", got_empty);
+    }
+
+    // 2. Direct Programs evaluation over an INT128 column: minInt // -1, minInt % -1, abs(minInt),
+    //    10^37 + 0.0 and 10^38 * 0.0 (DecimalOverflow), CASE/keep masked overflow.
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const opened = struct {
+            fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+                return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                    .{ .name = "x", .meaning = C.Meaning.int128, .nullable = true },
+                    .{ .name = "flag", .meaning = .boolean, .nullable = false },
+                } };
+            }
+        };
+        const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+        const min128 = std.math.minInt(i128);
+        const ten37: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
+        const ten38: i128 = ten37 * 10;
+
+        // minInt % -1 == 0, CASE WHEN flag THEN x // -1 ELSE 7 END avoids fault on false row.
+        var p_ok: Programs = .{ .arena = aa, .parse = parse };
+        const b_ok = try bind.bind(aa, &p_ok, .{ .describe = opened.describe }, "SELECT x % -1 AS m, CASE WHEN flag THEN x // -1 ELSE 7 END AS c, COALESCE(x, 0) + 1 AS p FROM t", .{});
+        const eval_ok = p_ok.evaluator();
+        const tile_ok: C.Tile = .{ .len = 2, .columns = &.{
+            .{ .valid = &.{0b01}, .data = .{ .wide = &.{ min128, 0 } } },
+            .{ .data = .{ .boolean = &.{ false, false } } },
+        } };
+        const proj_ok = b_ok.relations[1].does.rows.project.?;
+        try t.expectEqual(@as(i128, 0), (try eval_ok.eval(proj_ok[0], tile_ok, scratch)).data.wide[0]);
+        try t.expectEqual(@as(i128, 7), (try eval_ok.eval(proj_ok[1], tile_ok, scratch)).data.wide[0]);
+        try t.expectEqual(@as(i128, 1), (try eval_ok.eval(proj_ok[2], tile_ok, scratch)).data.wide[1]);
+
+        // Unmasked minInt // -1 -> IntegerOverflowDiv; masked by tile.keep -> succeeds.
+        var p_div: Programs = .{ .arena = aa, .parse = parse };
+        const b_div = try bind.bind(aa, &p_div, .{ .describe = opened.describe }, "SELECT x // -1 AS d FROM t", .{});
+        const eval_div = p_div.evaluator();
+        const tile_div_all: C.Tile = .{ .len = 2, .columns = &.{
+            .{ .data = .{ .wide = &.{ min128, 10 } } },
+            .{ .data = .{ .boolean = &.{ true, true } } },
+        } };
+        try t.expectError(error.IntegerOverflowDiv, eval_div.eval(b_div.relations[1].does.rows.project.?[0], tile_div_all, scratch));
+        const tile_div_masked: C.Tile = .{ .len = 2, .keep = &.{0b10}, .columns = tile_div_all.columns };
+        try t.expectEqual(@as(i128, -10), (try eval_div.eval(b_div.relations[1].does.rows.project.?[0], tile_div_masked, scratch)).data.wide[1]);
+
+        // abs(minInt(i128)) -> IntegerOverflowAbs.
+        var p_abs: Programs = .{ .arena = aa, .parse = parse };
+        const b_abs = try bind.bind(aa, &p_abs, .{ .describe = opened.describe }, "SELECT abs(x) AS a FROM t", .{});
+        try t.expectError(error.IntegerOverflowAbs, p_abs.evaluator().eval(b_abs.relations[1].does.rows.project.?[0], tile_div_all, scratch));
+
+        // 10^37 + 0.0 -> DecimalOverflow (rescaling to scale 1 reaches 10^38).
+        var p_dec1: Programs = .{ .arena = aa, .parse = parse };
+        const b_dec1 = try bind.bind(aa, &p_dec1, .{ .describe = opened.describe }, "SELECT x + 0.0 AS s FROM t", .{});
+        const tile_37: C.Tile = .{ .len = 1, .columns = &.{
+            .{ .data = .{ .wide = &.{ten37} } },
+            .{ .data = .{ .boolean = &.{true} } },
+        } };
+        try t.expectError(error.DecimalOverflow, p_dec1.evaluator().eval(b_dec1.relations[1].does.rows.project.?[0], tile_37, scratch));
+
+        // 10^38 * 0.0 -> DecimalOverflow (39-digit integer exceeds DECIMAL(38,0) precision).
+        var p_dec2: Programs = .{ .arena = aa, .parse = parse };
+        const b_dec2 = try bind.bind(aa, &p_dec2, .{ .describe = opened.describe }, "SELECT x * 0.0 AS m FROM t", .{});
+        const tile_38: C.Tile = .{ .len = 1, .columns = &.{
+            .{ .data = .{ .wide = &.{ten38} } },
+            .{ .data = .{ .boolean = &.{true} } },
+        } };
+        try t.expectError(error.DecimalOverflow, p_dec2.evaluator().eval(b_dec2.relations[1].does.rows.project.?[0], tile_38, scratch));
+    }
+}
+
+test "spine types: local reads pruning translates predicate slots correctly" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // SELECT a FROM t WHERE b = 5 on [a=[0,1], b=[5,6]]: predicate's local index 0 is slot 1 (b), never slot 0 (a).
+    const s = [_]C.Field{
+        .{ .name = "a", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "b", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const col_a = [_]i64{ 0, 1 };
+    const col_b = [_]i64{ 5, 6 };
+    try writeParquetFile(a, tmp.dir, "ab.parquet", &s, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &col_a } },
+            .{ .data = .{ .int = &col_b } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "ab.parquet", a);
+    defer a.free(path);
+
+    inline for ([_][]const u8{
+        "SELECT a FROM '{s}' WHERE b = 5",
+        "SELECT a FROM '{s}' WHERE b IN (5, 7)",
+        "SELECT a FROM '{s}' WHERE b IS NOT NULL AND b < 6",
+    }) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"a\":0}\n", got);
+    }
+
+    // Verify Programs.demands reports slot 1 (b), not local 0.
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "a", .meaning = C.Meaning.int64, .nullable = true },
+                .{ .name = "b", .meaning = C.Meaning.int64, .nullable = true },
+            } };
+        }
+    };
+    var programs: Programs = .{ .arena = aa, .parse = parse };
+    const bound = try bind.bind(aa, &programs, .{ .describe = opened.describe }, "SELECT a FROM t WHERE b = 5", .{});
+    const demands = try programs.demands(aa, bound.relations[1].does.rows.filter.?);
+    try t.expect(demands.exact);
+    try t.expectEqual(@as(usize, 1), demands.list.items.len);
+    try t.expectEqual(@as(usize, 1), demands.list.items[0].slot);
+}
+
+test "spine types: poisoned dictionary entry faults only when a kept non-NULL row consumes it" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "x", .meaning = C.Meaning.int32, .nullable = true },
+                .{ .name = "keep", .meaning = .boolean, .nullable = false },
+            } };
+        }
+    };
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    // Dictionary holds [INT32_MAX, 5]; rows are (poisoned, keep=false), (5, keep=true), (NULL with code 0, keep=true).
+    const dict_vals = [_]i64{ std.math.maxInt(i32), 5 };
+    const codes = [_]u32{ 0, 1, 0 };
+    const valid = [_]u64{0b011}; // row 2 is NULL even though its code points at INT32_MAX
+    const keeps = [_]bool{ false, true, true };
+    const cols = [_]C.Column{
+        .{ .valid = &valid, .data = .{ .dictionary = .{ .values = .{ .int = &dict_vals }, .codes = &codes } } },
+        .{ .data = .{ .boolean = &keeps } },
+    };
+
+    var p1: Programs = .{ .arena = aa, .parse = parse };
+    const b1 = try bind.bind(aa, &p1, .{ .describe = opened.describe }, "SELECT x + 1 FROM t WHERE keep", .{});
+    const eval1 = p1.evaluator();
+    // With keep mask excluding row 0, row 1 evaluates to 6 and NULL row 2 stays NULL without overflowing.
+    const masked_tile: C.Tile = .{ .len = 3, .keep = &.{0b110}, .columns = &cols };
+    const out1 = try eval1.eval(b1.relations[2].does.rows.project.?[0], masked_tile, scratch);
+    try t.expectEqual(@as(i64, 6), out1.data.int[1]);
+    try t.expect(!C.isSet(out1.valid, 2));
+
+    // Without keep mask, row 0 consumes INT32_MAX + 1 -> IntegerOverflowAdd.
+    const full_tile: C.Tile = .{ .len = 3, .columns = &cols };
+    try t.expectError(error.IntegerOverflowAdd, eval1.eval(b1.relations[2].does.rows.project.?[0], full_tile, scratch));
+
+    // CASE WHEN keep THEN x + 1 ELSE 0 END over all rows avoids poisoned row 0 and handles NULL row 2.
+    var p2: Programs = .{ .arena = aa, .parse = parse };
+    const b2 = try bind.bind(aa, &p2, .{ .describe = opened.describe }, "SELECT CASE WHEN keep THEN x + 1 ELSE 0 END AS c FROM t", .{});
+    const out2 = try p2.evaluator().eval(b2.relations[1].does.rows.project.?[0], full_tile, scratch);
+    try t.expectEqual(@as(i64, 0), out2.data.int[0]);
+    try t.expectEqual(@as(i64, 6), out2.data.int[1]);
+    try t.expect(!C.isSet(out2.valid, 2));
 }

@@ -654,6 +654,7 @@ fn litSame(a: ast.Literal, b: ast.Literal) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
         .i64 => |v| v == b.i64,
+        .i128 => |v| v == b.i128,
         .f64 => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.f64)),
         .str => |v| std.mem.eql(u8, v, b.str),
         .dec => |v| v.unscaled == b.dec.unscaled and std.meta.eql(v.spec, b.dec.spec),

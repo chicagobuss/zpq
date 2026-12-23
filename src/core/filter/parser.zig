@@ -20,6 +20,7 @@ const ast = @import("ast.zig");
 const syntax = @import("../expr/syntax.zig");
 const in_set = @import("in_set.zig");
 const schema = @import("../schema.zig");
+const types = @import("../types.zig");
 const expr_ast = @import("../expr/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
@@ -112,11 +113,16 @@ fn intoError(err: @import("../expr/parser.zig").Error) Error {
 /// `left op right`, each side bound as an expression: kinds that compare (`ast.ExprCompare`), and times only against
 /// times in the same unit. The sides hang one level below the group this predicate, `depth` bind levels deep, is in.
 fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag, depth: u32) Error!ast.Filter {
+    const r = SingleTableResolver.init(file);
+    return bindExprCompareWith(arena, left, op, right, r.resolver(), Rules.sql, diag, depth);
+}
+
+fn bindExprCompareWith(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator, right: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag, depth: u32) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
     const sides = try arena.alloc(expr_ast.Expr, 2);
     const level = Limits.groupLevel(depth) + 1;
-    sides[0] = expr_parser.bindSyntaxIn(arena, left, file, diag, level) catch |err| return intoError(err);
-    sides[1] = expr_parser.bindSyntaxIn(arena, right, file, diag, level) catch |err| return intoError(err);
+    sides[0] = expr_parser.bindSyntaxInWith(arena, left, resolver, rules, diag, level) catch |err| return intoError(err);
+    sides[1] = expr_parser.bindSyntaxInWith(arena, right, resolver, rules, diag, level) catch |err| return intoError(err);
     // Bind both sides for name errors first. A bare NULL compares as UNKNOWN even against text or dates.
     if (left == .null_ or right == .null_) return unknown;
     // A computed UUID against a quoted UUID literal (`coalesce(u1, u2) = '00000000-...'`), matching the column path.
@@ -180,7 +186,7 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
         }
     }
     if (expr_ast.Type.promote(sides[0].typeOf(), sides[1].typeOf()) == null)
-        return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
+        return expr_parser.noteCompare(diag, resolver.meta, op, sides[0], sides[1]);
     // DuckDB rounds FLOAT arithmetic to FLOAT at every step; zpq's DOUBLE lane would compare other values.
     for (sides) |e| if (e.float32() == .computed) return error.FloatArithmeticComparison;
     // A DATE literal against a computed TIMESTAMP means midnight, just as on the column-literal path.
@@ -190,7 +196,7 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
         }
         if (side.* == .call and side.call.func == .make_date and side.call.args.len == 1 and
             side.call.args[0].* == .literal and sides[1 - i].temporal() == .ts_us and !sides[1 - i].isUtc())
-            side.* = expr_parser.asTimestamp(arena, file, side.*) catch |err| return intoError(err);
+            side.* = expr_parser.asTimestamp(arena, resolver.meta, side.*) catch |err| return intoError(err);
     }
     // Exact widening when two TIMEs meet at different units: ms -> us, or ms/us -> ns (never ns -> us).
     if (sides[0].temporal()) |t0| if (sides[1].temporal()) |t1| {
@@ -200,7 +206,7 @@ fn bindExprCompare(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Operator
         }
     };
     if (!expr_ast.Comparand.of(sides[0]).comparable(.of(sides[1])))
-        return expr_parser.noteCompare(diag, file, op, sides[0], sides[1]);
+        return expr_parser.noteCompare(diag, resolver.meta, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
 }
 
@@ -350,7 +356,7 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: 
         .not_ => |inner| negateFilter(arena, try bindSyntaxAtWith(arena, inner.*, resolver, rules, diag, depth + 1)),
         .comparison => |c| blk: {
             const operand = try bindOperandWith(resolver, c.operand.column, c.operand.make_date, diag);
-            break :blk bindSyntaxComparisonWith(arena, resolver.meta, c.operand.column, operand, c.op, c.value, rules, diag, depth);
+            break :blk bindSyntaxComparisonWith(arena, resolver, c.operand.column, operand, c.op, c.value, rules, diag, depth);
         },
         .null_check => |n| .{ .null_check = .{ .col_idx = (try resolveColWith(resolver, n.column, diag)).slot, .is_not = n.is_not } },
         .like => |l| blk: {
@@ -364,15 +370,15 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: 
             var leaves: std.ArrayList(ast.Filter) = .empty;
             var has_null = false;
             const op: ast.Operator = if (list.negate) .NotEq else .Eq;
-            const int_cast = !operand.make_date and isStringColumn(&operand.elem) and anySqlInt(list.values);
+            const int_cast = !operand.make_date and operand.isString() and anySqlInt(list.values);
             for (list.values) |value| {
                 if (isNullSyntaxLiteral(value)) {
                     has_null = true;
                 } else {
                     const leaf = if (int_cast)
-                        try bindStringInMemberWith(arena, resolver.meta, list.operand.column, operand, op, value, rules, diag, depth)
+                        try bindStringInMemberWith(arena, resolver, list.operand.column, operand, op, value, rules, diag, depth)
                     else
-                        try bindSyntaxComparisonWith(arena, resolver.meta, list.operand.column, operand, op, value, rules, diag, depth);
+                        try bindSyntaxComparisonWith(arena, resolver, list.operand.column, operand, op, value, rules, diag, depth);
                     try leaves.append(arena, leaf);
                 }
             }
@@ -380,24 +386,24 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: 
         },
         .expr_compare => |x| blk: {
             if (!surface.col_vs_col and exprReadsColumn(x.right.*)) return error.BadValue;
-            break :blk bindExprCompare(arena, x.left.*, x.op, x.right.*, resolver.meta, diag, depth);
+            break :blk bindExprCompareWith(arena, x.left.*, x.op, x.right.*, resolver, rules, diag, depth);
         },
         .expr_like => |l| blk: {
             if (!surface.expr_like or (l.fold and !surface.ilike)) return if (l.fold and !surface.ilike) error.BadOperator else error.BadValue;
-            break :blk bindSyntaxExprLike(arena, l, resolver.meta, diag, depth);
+            break :blk bindSyntaxExprLike(arena, l, resolver, rules, diag, depth);
         },
         .expr_in => |list| blk: {
             if (!surface.expr_in) return error.BadValue;
-            break :blk bindSyntaxExprIn(arena, list, resolver.meta, diag, depth);
+            break :blk bindSyntaxExprIn(arena, list, resolver, rules, diag, depth);
         },
         .expr_null_check => |n| blk: {
             if (!surface.expr_null_check) return error.BadValue;
-            break :blk bindSyntaxExprNullCheck(arena, n, resolver.meta, diag, depth);
+            break :blk bindSyntaxExprNullCheck(arena, n, resolver, rules, diag, depth);
         },
         .between => |b| blk: {
             const operand = try bindOperandWith(resolver, b.operand.column, b.operand.make_date, diag);
-            const lo = try bindSyntaxComparisonWith(arena, resolver.meta, b.operand.column, operand, .GtEq, b.low, rules, diag, depth);
-            const hi = try bindSyntaxComparisonWith(arena, resolver.meta, b.operand.column, operand, .LtEq, b.high, rules, diag, depth);
+            const lo = try bindSyntaxComparisonWith(arena, resolver, b.operand.column, operand, .GtEq, b.low, rules, diag, depth);
+            const hi = try bindSyntaxComparisonWith(arena, resolver, b.operand.column, operand, .LtEq, b.high, rules, diag, depth);
             const inner = try ast.join(arena, true, &.{ lo, hi });
             break :blk if (b.negate) negateFilter(arena, inner) else inner;
         },
@@ -636,7 +642,7 @@ fn resolveColWith(resolver: Resolver, name: []const u8, diag: ?*Diag) Error!reso
     const resolved = resolver.resolveName(ident, diag) catch |err| {
         if (err == error.AmbiguousColumn) Diag.set(diag, ident, .{ .ambiguous_column = .{
             .parser = .filter,
-            .hint = metadata.ambiguityHint(resolver.meta, ident),
+            .hint = if (resolver.meta) |m| metadata.ambiguityHint(m, ident) else "",
         } });
         // No column by that name: an operator outside quotes says what it is instead.
         if (err == error.UnknownColumn) if (try operatorOutsideQuotes(name)) |op| {
@@ -1053,7 +1059,166 @@ fn parseComparisonLeaf(
 
 /// A comparison's column side: a column, or `make_date(c)` over an integer column. That is the DATE its integer
 /// counts, the same number, so the leaf compares (and statistics prune) the stored days themselves.
-pub const Operand = struct { col_idx: usize, elem: schema.SchemaElement, make_date: bool };
+pub const Operand = struct {
+    col_idx: usize,
+    elem: ?schema.SchemaElement = null,
+    field: ?types.Field = null,
+    make_date: bool,
+
+    fn colName(self: *const Operand) []const u8 {
+        if (self.field) |f| return f.name;
+        return self.elem.?.name;
+    }
+
+    fn isUnsigned(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .int and !f.meaning.int.signed;
+        return schema.isUnsignedInt(self.elem.?);
+    }
+
+    fn isInt96(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .int96;
+        return self.elem.?.type == .INT96;
+    }
+
+    fn isInt128(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .int and f.meaning.int.bits > 64;
+        return false;
+    }
+
+    fn isFloat32(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .float and f.meaning.float == .f32;
+        return self.elem.?.type == .FLOAT;
+    }
+
+    fn isFloat16(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .float and f.meaning.float == .f16;
+        return schema.isFloat16(self.elem.?);
+    }
+
+    fn isInterval(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .interval;
+        return isIntervalColumn(&self.elem.?);
+    }
+
+    fn isUuid(self: *const Operand) bool {
+        if (self.field) |f| return f.meaning == .uuid;
+        const e = &self.elem.?;
+        return e.logical_type != null and e.logical_type.? == .UUID and e.type == .FIXED_LEN_BYTE_ARRAY;
+    }
+
+    fn isString(self: *const Operand) bool {
+        if (self.field) |f| return switch (f.meaning) {
+            .text, .binary => true,
+            else => false,
+        };
+        return isStringColumn(&self.elem.?);
+    }
+
+    fn decimalKind(self: *const Operand) ?struct { precision: u8, scale: u8 } {
+        if (self.field) |f| return switch (f.meaning) {
+            .decimal => |d| .{ .precision = d.precision, .scale = @intCast(d.scale) },
+            else => null,
+        };
+        const k = decimal_mod.kindFromSchema(&self.elem.?) orelse return null;
+        return .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) };
+    }
+
+    fn temporal(self: *const Operand) ?TemporalKind {
+        if (self.field) |f| return temporalKindOfMeaning(f.meaning);
+        return temporalKind(&self.elem.?);
+    }
+
+    fn comparand(self: *const Operand) expr_ast.Comparand {
+        if (self.make_date) return .date;
+        if (self.field) |f| return expr_ast.Comparand.ofMeaning(f.meaning);
+        return expr_ast.Comparand.ofElement(&self.elem.?);
+    }
+
+    fn columnClass(self: *const Operand) rules_mod.ColumnClass {
+        if (self.make_date) return .temporal;
+        if (self.field) |f| return columnClassOfMeaning(f.meaning);
+        return columnClassOf(&self.elem.?, false);
+    }
+
+    fn roundsAsDouble(self: *const Operand, number: f64) bool {
+        if (self.field) |f| return switch (f.meaning) {
+            .decimal => |d| blk: {
+                const units = @abs(number) * std.math.pow(f64, 10, @floatFromInt(d.scale));
+                break :blk d.precision > 15 and units >= 1e15;
+            },
+            .boolean => true,
+            .int => std.math.isFinite(number) and @abs(number) >= 9007199254740992.0,
+            else => false,
+        };
+        return roundsAsDoubleElem(&self.elem.?, number);
+    }
+
+    fn primitiveType(self: *const Operand) ?schema.Type {
+        if (self.field) |f| return switch (f.meaning) {
+            .boolean => .BOOLEAN,
+            .int => |i| if (i.bits <= 32) .INT32 else .INT64,
+            .float => |fl| switch (fl) {
+                .f32 => .FLOAT,
+                .f16, .f64 => .DOUBLE,
+            },
+            .text => .BYTE_ARRAY,
+            .binary => |b| if (b.fixed_len != null) .FIXED_LEN_BYTE_ARRAY else .BYTE_ARRAY,
+            .null_only => .INT32,
+            else => null,
+        };
+        return self.elem.?.type;
+    }
+};
+
+fn temporalKindOfMeaning(m: types.Meaning) ?TemporalKind {
+    return switch (m) {
+        .date => .{ .literal = .date_time, .ns_per_tick = ns_per_day, .lane = .int32 },
+        .int96 => .{ .literal = .date_time, .ns_per_tick = 1, .lane = .int64 },
+        .timestamp => |t| .{
+            .literal = .date_time,
+            .ns_per_tick = switch (t.unit) {
+                .millis => 1_000_000,
+                .micros => 1_000,
+                .nanos => 1,
+            },
+            .lane = .int64,
+        },
+        .time => |t| .{
+            .literal = .time_of_day,
+            .ns_per_tick = switch (t.unit) {
+                .millis => 1_000_000,
+                .micros => 1_000,
+                .nanos => 1,
+            },
+            .lane = if (t.unit == .millis) .int32 else .int64,
+        },
+        else => null,
+    };
+}
+
+fn columnClassOfMeaning(m: types.Meaning) rules_mod.ColumnClass {
+    return switch (m) {
+        .interval => .interval,
+        .decimal => .decimal,
+        .float => |f| switch (f) {
+            .f16 => .float16,
+            .f32 => .float32,
+            .f64 => .float64,
+        },
+        .uuid => .uuid,
+        .date, .time, .timestamp, .int96 => .temporal,
+        .int, .null_only => .integer,
+        .boolean => .boolean,
+        .text, .binary => .varchar,
+    };
+}
+
+fn integerDaysOfMeaning(m: types.Meaning) bool {
+    return switch (m) {
+        .int => |i| if (i.signed) i.bits <= 32 else i.bits <= 16,
+        else => false,
+    };
+}
 
 pub fn resolveOperand(file: *const schema.FileMetaData, text: []const u8, diag: ?*Diag) Error!Operand {
     const operand = try parseOperandSyntax(text);
@@ -1068,11 +1233,14 @@ pub fn bindOperand(file: *const schema.FileMetaData, name: []const u8, make_date
 
 fn bindOperandWith(resolver: Resolver, name: []const u8, make_date: bool, diag: ?*Diag) Error!Operand {
     const resolved = try resolveColWith(resolver, name, diag);
-    if (make_date and !integerDays(&resolved.elem)) {
-        Diag.setColumn(diag, metadata.unquoteIdent(name));
-        return error.UnsupportedType;
+    if (make_date) {
+        const ok = if (resolved.field) |f| integerDaysOfMeaning(f.meaning) else integerDays(&resolved.elem.?);
+        if (!ok) {
+            Diag.setColumn(diag, metadata.unquoteIdent(name));
+            return error.UnsupportedType;
+        }
     }
-    return .{ .col_idx = resolved.slot, .elem = resolved.elem, .make_date = make_date };
+    return .{ .col_idx = resolved.slot, .elem = resolved.elem, .field = resolved.field, .make_date = make_date };
 }
 
 /// An INT32 column DuckDB's `make_date(INTEGER)` takes: plain, or an integer annotation it casts to INTEGER (signed
@@ -1099,45 +1267,48 @@ pub fn typedLiteral(val_str: []const u8) ?TypedLiteral {
 /// A typed literal compares in its own type, as DuckDB casts the narrower side up: a DATE column against a TIMESTAMP
 /// keeps the time of day (the untyped string would drop it), a DATE literal against a TIMESTAMP column is midnight.
 /// Against a column of no such kind (text, a boolean, a number for a date) there is no cast to make, so it refuses.
-fn buildTypedLiteralComparison(
+fn buildTypedLiteralComparisonWith(
     arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
     operand: Operand,
     op: ast.Operator,
     t: TypedLiteral,
     diag: ?*Diag,
 ) Error!ast.Filter {
-    const elem = &operand.elem;
+    const col_name = operand.colName();
     const refuse = struct {
-        fn go(d: ?*Diag, e: *const schema.SchemaElement) Error {
-            Diag.setColumn(d, e.name);
+        fn go(d: ?*Diag, name: []const u8) Error {
+            Diag.setColumn(d, name);
             return error.TypedLiteralColumn;
         }
     }.go;
     if (operand.make_date) {
-        if (t.kind == .decimal) return refuse(diag, elem);
+        if (t.kind == .decimal) return refuse(diag, col_name);
         const lit = try parseDateTimeNs(t.text);
-        const lane: Lane = if (schema.isUnsignedInt(elem.*)) .uint64 else .int32;
+        const lane: Lane = if (operand.isUnsigned()) .uint64 else .int32;
         const inexact = lit.sub_ns or @mod(lit.ns, ns_per_day) != 0;
         return markStored(bindExact(operand.col_idx, op, lane, @divFloor(lit.ns, ns_per_day), inexact));
     }
     if (t.kind == .decimal) {
-        const numeric = decimal_mod.kindFromSchema(elem) != null or schema.isFloat16(elem.*) or
-            (temporalKind(elem) == null and (elem.type == .INT32 or elem.type == .INT64 or elem.type == .FLOAT or elem.type == .DOUBLE));
-        if (!numeric) return refuse(diag, elem);
+        const numeric = operand.decimalKind() != null or operand.isFloat16() or operand.isInt128() or
+            (operand.temporal() == null and switch (operand.primitiveType() orelse .BYTE_ARRAY) {
+                .INT32, .INT64, .FLOAT, .DOUBLE => true,
+                else => false,
+            });
+        if (!numeric) return refuse(diag, col_name);
         // `n < CAST(24.0 AS DECIMAL(5,1))`: a whole number written with a scale is that integer for an integer column.
-        const whole = if (decimal_mod.kindFromSchema(elem) == null and std.mem.indexOfScalar(u8, t.text, '.') != null)
+        const whole = if (operand.decimalKind() == null and std.mem.indexOfScalar(u8, t.text, '.') != null)
             wholeNumberText(t.text)
         else
             t.text;
-        return buildTypedComparison(arena, file, operand.col_idx, elem, op, whole, diag);
+        return buildTypedComparisonWith(arena, resolver, operand, op, whole, diag);
     }
-    const tk = temporalKind(elem) orelse return refuse(diag, elem);
-    if (tk.literal != .date_time) return refuse(diag, elem);
-    if (elem.type == .INT96) return .{ .decimal = try int96Leaf(operand.col_idx, op, t.text) };
+    const tk = operand.temporal() orelse return refuse(diag, col_name);
+    if (tk.literal != .date_time) return refuse(diag, col_name);
+    if (operand.isInt96()) return .{ .decimal = try int96Leaf(operand.col_idx, op, t.text) };
     const lit = try parseDateTimeNs(t.text);
     if (!convertsToColumn(lit.ns, t.kind == .date, tk.ns_per_tick)) {
-        Diag.setColumn(diag, elem.name);
+        Diag.setColumn(diag, col_name);
         return error.TemporalOutOfRange;
     }
     const inexact = lit.sub_ns or @mod(lit.ns, tk.ns_per_tick) != 0;
@@ -1170,13 +1341,25 @@ pub fn buildOperandComparison(
     val_str: []const u8,
     diag: ?*Diag,
 ) Error!ast.Filter {
-    if (typedLiteral(val_str)) |t| return buildTypedLiteralComparison(arena, file, operand, op, t, diag);
+    const r = SingleTableResolver.init(file);
+    return buildOperandComparisonWith(arena, r.resolver(), operand, op, val_str, diag);
+}
+
+fn buildOperandComparisonWith(
+    arena: std.mem.Allocator,
+    resolver: Resolver,
+    operand: Operand,
+    op: ast.Operator,
+    val_str: []const u8,
+    diag: ?*Diag,
+) Error!ast.Filter {
+    if (typedLiteral(val_str)) |t| return buildTypedLiteralComparisonWith(arena, resolver, operand, op, t, diag);
     if (!operand.make_date)
-        return buildTypedComparison(arena, file, operand.col_idx, &operand.elem, op, val_str, diag);
+        return buildTypedComparisonWith(arena, resolver, operand, op, val_str, diag);
     // DuckDB casts the literal to the DATE's type, so a time of day is dropped, not compared: `make_date(x) =
     // '2013-07-01 12:00'` holds on that day.
     const lit = try parseDateTimeNs(stripStringQuotes(val_str));
-    const lane: Lane = if (schema.isUnsignedInt(operand.elem)) .uint64 else .int32;
+    const lane: Lane = if (operand.isUnsigned()) .uint64 else .int32;
     return markStored(bindExact(operand.col_idx, op, lane, @divFloor(lit.ns, ns_per_day), false));
 }
 
@@ -1188,13 +1371,19 @@ fn bindBooleanColumnWith(
     diag: ?*Diag,
 ) Error!ast.Filter {
     const resolved = try resolveColWith(resolver, name, diag);
-    const elem = resolved.elem;
-    if (elem.type != .BOOLEAN) {
-        const type_name = if (isIntervalColumn(&elem)) "INTERVAL" else @tagName(elem.type orelse .BOOLEAN);
+    const is_bool = if (resolved.field) |f| f.meaning == .boolean else resolved.elem.?.type == .BOOLEAN;
+    if (!is_bool) {
+        const type_name = if (resolved.field) |f|
+            @tagName(f.meaning)
+        else if (isIntervalColumn(&resolved.elem.?))
+            "INTERVAL"
+        else
+            @tagName(resolved.elem.?.type orelse .BOOLEAN);
         Diag.set(diag, metadata.unquoteIdent(name), .{ .bare_non_boolean = .{ .type_name = type_name } });
         return error.BadOperator;
     }
-    return buildTypedComparison(arena, resolver.meta, resolved.slot, &elem, .Eq, "true", diag);
+    const operand: Operand = .{ .col_idx = resolved.slot, .elem = resolved.elem, .field = resolved.field, .make_date = false };
+    return buildTypedComparisonWith(arena, resolver, operand, .Eq, "true", diag);
 }
 
 fn bindBooleanColumn(
@@ -1278,43 +1467,44 @@ fn findComparison(expr: []const u8) Error!?Comparison {
 /// exact unscaled lane) and DATE/TIMESTAMP columns (SQL-style literals
 /// → stored epoch ints). Shared by the comparison path and the IN-list
 /// expansion so both get identical type handling.
-fn buildTypedComparison(
+fn buildTypedComparisonWith(
     arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
-    col_idx: usize,
-    elem: *const schema.SchemaElement,
+    resolver: Resolver,
+    operand: Operand,
     op: ast.Operator,
     val_str: []const u8,
     diag: ?*Diag,
 ) Error!ast.Filter {
+    const col_idx = operand.col_idx;
     // Every leaf that compares a stored value is marked `stored` here and nowhere else, so what membership pruning
     // hashes (filter/membership.zig) can never drift from what evaluation compares.
     // Exact epoch nanoseconds (`decimal.exactKind`), so a literal before 1677 or after 2262 compares as written.
-    if (elem.type == .INT96) return .{ .decimal = try int96Leaf(col_idx, op, val_str) };
-    if (decimal_mod.kindFromSchema(elem)) |k| {
+    if (operand.isInt96()) return .{ .decimal = try int96Leaf(col_idx, op, val_str) };
+    if (operand.isInt128()) return .{ .decimal = try integerLeaf(i128, col_idx, op, val_str) };
+    if (operand.decimalKind()) |k| {
         // Compared on the unscaled integers: through f64, values past 2^53 matched their neighbours.
         const lit = try scaledLiteral(val_str, k.scale);
         return .{ .decimal = ast.exactLeaf(i128, col_idx, op, lit.floor, lit.inexact) };
     }
-    if (schema.isUnsignedInt(elem.*)) return markStored(try buildUnsignedLeaf(col_idx, op, val_str));
-    if (temporalKind(elem)) |tk| {
+    if (operand.isUnsigned()) return markStored(try buildUnsignedLeaf(col_idx, op, val_str));
+    if (operand.temporal()) |tk| {
         const leaf = try buildTemporalLeaf(col_idx, op, val_str, tk);
         // INT96 decodes to nanoseconds; every other temporal lane holds the stored ticks.
-        return if (elem.type == .INT96) leaf else markStored(leaf);
+        return if (operand.isInt96()) leaf else markStored(leaf);
     }
     // FLOAT16 decodes into the f64 lane; leave `stored` unset so membership pruning never hashes f64 bytes against FLBA(2).
-    if (schema.isFloat16(elem.*)) return buildLeafFilter(col_idx, op, val_str, .DOUBLE);
+    if (operand.isFloat16()) return buildLeafFilter(col_idx, op, val_str, .DOUBLE);
     // INTERVAL values are 12-byte (months, days, millis) tuples; raw-byte comparisons disagree with SQL.
-    if (isIntervalColumn(elem)) return refuseIntervalCompare(diag, elem.name);
+    if (operand.isInterval()) return refuseIntervalCompare(diag, operand.colName());
     // A UUID is stored as its 16 bytes; the literal is its text. Compared as text, it never matched.
-    if (elem.logical_type != null and elem.logical_type.? == .UUID and elem.type == .FIXED_LEN_BYTE_ARRAY) {
+    if (operand.isUuid()) {
         const bytes = try arena.create([16]u8);
         bytes.* = parseUuid(stripStringQuotes(val_str)) orelse return error.BadValue;
         return markStored(.{ .string = .{ .col_idx = col_idx, .op = op, .value = bytes } });
     }
-    const ptype = elem.type orelse return error.UnsupportedType;
+    const ptype = operand.primitiveType() orelse return error.UnsupportedType;
     if (ptype == .BYTE_ARRAY or ptype == .FIXED_LEN_BYTE_ARRAY) {
-        const value = try stringValue(arena, file, elem.name, val_str, diag);
+        const value = try stringValueWith(arena, resolver, operand.colName(), val_str, diag);
         return markStored(.{ .string = .{ .col_idx = col_idx, .op = op, .value = value } });
     }
     return markStored(try buildLeafFilter(col_idx, op, val_str, ptype));
@@ -1762,7 +1952,7 @@ fn refuseTimeAgainstNumber(diag: ?*Diag, col: []const u8, kind: expr_ast.Compara
 /// exact comparison with it would answer otherwise, so the expression's is the one to make, which skips no row group.
 /// Only a number as large as the values that round can tell: from 15 digits on in a DECIMAL's own units, and from 2^53
 /// on in a 64-bit integer.
-fn roundsAsDouble(elem: *const schema.SchemaElement, number: f64) bool {
+fn roundsAsDoubleElem(elem: *const schema.SchemaElement, number: f64) bool {
     if (decimal_mod.kindFromSchema(elem)) |k| {
         const units = @abs(number) * std.math.pow(f64, 10, @floatFromInt(k.scale));
         return k.precision > 15 and units >= 1e15;
@@ -1823,7 +2013,7 @@ fn columnClassOf(elem: *const schema.SchemaElement, make_date: bool) rules_mod.C
 /// dialect flags in callers.
 fn bindSyntaxComparisonWith(
     arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
     col_name: []const u8,
     operand: Operand,
     op: ast.Operator,
@@ -1832,28 +2022,28 @@ fn bindSyntaxComparisonWith(
     diag: ?*Diag,
     depth: u32,
 ) Error!ast.Filter {
-    const kind: expr_ast.Comparand = if (operand.make_date) .date else .ofElement(&operand.elem);
-    const action = rules.compare(compareOpOf(op), literalKindOf(lit), columnClassOf(&operand.elem, operand.make_date));
+    const kind = operand.comparand();
+    const action = rules.compare(compareOpOf(op), literalKindOf(lit), operand.columnClass());
     return switch (action) {
         .always_unknown => unknown,
         .refuse => |why| switch (why) {
-            .interval_compare => refuseIntervalCompare(diag, operand.elem.name),
-            .varchar_vs_number => refuseStringLiteral(diag, operand.elem.name, .number),
-            .varchar_vs_bool => refuseStringLiteral(diag, operand.elem.name, .boolean),
-            .temporal_vs_number => refuseTimeAgainstNumber(diag, operand.elem.name, kind),
+            .interval_compare => refuseIntervalCompare(diag, operand.colName()),
+            .varchar_vs_number => refuseStringLiteral(diag, operand.colName(), .number),
+            .varchar_vs_bool => refuseStringLiteral(diag, operand.colName(), .boolean),
+            .temporal_vs_number => refuseTimeAgainstNumber(diag, operand.colName(), kind),
             .typed_literal_column => blk: {
-                Diag.setColumn(diag, operand.elem.name);
+                Diag.setColumn(diag, operand.colName());
                 break :blk error.TypedLiteralColumn;
             },
         },
         .cast_varchar_to_i64 => blk: {
             const v = std.fmt.parseInt(i64, lit.text(), 10) catch return error.BadValue;
-            break :blk bindStringIntCast(arena, file, col_name, op, .{ .int = v }, diag, depth);
+            break :blk bindStringIntCast(arena, resolver, rules, col_name, op, .{ .int = v }, diag, depth);
         },
         .float_keep_double => blk: {
             const text = lit.text();
             const double = isDoubleNumber(text);
-            if (operand.elem.type == .FLOAT)
+            if (operand.isFloat32())
                 break :blk markStored(.{ .float = try floatLeaf(operand.col_idx, op, text, double) });
             const d = std.fmt.parseFloat(f64, text) catch return error.BadValue;
             // FLOAT16 reads as FLOAT, in the DOUBLE lane.
@@ -1863,38 +2053,38 @@ fn bindSyntaxComparisonWith(
                 .value = if (double) d else std.fmt.parseFloat(f32, text) catch return error.BadValue,
             } };
             if (double) {
-                if (roundsAsDouble(&operand.elem, d)) {
+                if (operand.roundsAsDouble(d)) {
                     const value = try numberExpr(arena, text);
-                    break :blk bindExprCompare(arena, .{ .column = col_name }, op, value, file, diag, depth);
+                    break :blk bindExprCompareWith(arena, .{ .column = col_name }, op, value, resolver, rules, diag, depth);
                 }
                 // The digits that the DOUBLE has, not those written past them.
                 const shortest = if (std.math.isFinite(d)) try std.fmt.allocPrint(arena, "{e}", .{d}) else text;
-                break :blk buildOperandComparison(arena, file, operand, op, shortest, diag);
+                break :blk buildOperandComparisonWith(arena, resolver, operand, op, shortest, diag);
             }
-            break :blk buildOperandComparison(arena, file, operand, op, text, diag);
+            break :blk buildOperandComparisonWith(arena, resolver, operand, op, text, diag);
         },
         .float_round_f32 => blk: {
             const text = lit.text();
             if (text.len == 0) return error.BadValue;
-            if (operand.elem.type == .FLOAT)
+            if (operand.isFloat32())
                 break :blk markStored(.{ .float = try floatLeaf(operand.col_idx, op, text, false) });
-            break :blk buildOperandComparison(arena, file, operand, op, text, diag);
+            break :blk buildOperandComparisonWith(arena, resolver, operand, op, text, diag);
         },
         .temporal_raw_ticks => blk: {
             const text = lit.text();
             if (text.len == 0) return error.BadValue;
-            break :blk buildOperandComparison(arena, file, operand, op, text, diag);
+            break :blk buildOperandComparisonWith(arena, resolver, operand, op, text, diag);
         },
         .temporal_string_strict => blk: {
             const text = lit.text();
             if (text.len == 0) return error.BadValue;
             if (std.fmt.parseInt(i128, stripStringQuotes(text), 10)) |_| return error.BadValue else |_| {}
-            break :blk buildOperandComparison(arena, file, operand, op, text, diag);
+            break :blk buildOperandComparisonWith(arena, resolver, operand, op, text, diag);
         },
         .compare_as_column => blk: {
             const text = lit.text();
             if (text.len == 0) return error.BadValue;
-            break :blk buildOperandComparison(arena, file, operand, op, text, diag);
+            break :blk buildOperandComparisonWith(arena, resolver, operand, op, text, diag);
         },
     };
 }
@@ -1909,53 +2099,81 @@ fn bindSyntaxLikeWith(
     const col_name = trimSpace(l.column);
     if (col_name.len == 0) return error.BadOperator;
     const resolved = try resolveColWith(resolver, col_name, diag);
-    const elem = resolved.elem;
-    if (elem.type != .BYTE_ARRAY) {
-        const type_name = if (elem.logical_type != null and elem.logical_type.? == .UUID)
+    const is_byte_array = if (resolved.field) |f| switch (f.meaning) {
+        .text => true,
+        .binary => |b| b.fixed_len == null,
+        else => false,
+    } else resolved.elem.?.type == .BYTE_ARRAY;
+    const field_name = if (resolved.field) |f| f.name else resolved.elem.?.name;
+    if (!is_byte_array) {
+        const type_name = if (resolved.field) |f| switch (f.meaning) {
+            .uuid => "UUID",
+            .interval => "INTERVAL",
+            else => @tagName(f.meaning),
+        } else if (resolved.elem.?.logical_type != null and resolved.elem.?.logical_type.? == .UUID)
             "UUID"
-        else if (isIntervalColumn(&elem))
+        else if (isIntervalColumn(&resolved.elem.?))
             "INTERVAL"
         else
-            @tagName(elem.type orelse .BYTE_ARRAY);
+            @tagName(resolved.elem.?.type orelse .BYTE_ARRAY);
         Diag.set(diag, col_name, .{ .like_non_string = .{ .type_name = type_name } });
         return error.UnsupportedType;
     }
     return switch (rules.compare(.ord, literalKindOf(l.pattern), .varchar)) {
         .always_unknown => unknown,
         .refuse => |why| switch (why) {
-            .varchar_vs_number => refuseStringLiteral(diag, elem.name, .number),
-            .varchar_vs_bool => refuseStringLiteral(diag, elem.name, .boolean),
+            .varchar_vs_number => refuseStringLiteral(diag, field_name, .number),
+            .varchar_vs_bool => refuseStringLiteral(diag, field_name, .boolean),
             else => error.BadValue,
         },
-        else => parseLike(true, arena, l.column, l.pattern.text(), l.negate, l.fold, resolver.meta, diag),
+        else => blk: {
+            const pat_trimmed = trimSpace(l.pattern.text());
+            if (isNullLiteral(pat_trimmed)) break :blk unknown;
+            const pattern = try stringValueWith(arena, resolver, col_name, pat_trimmed, diag);
+            if (l.fold) {
+                const lowered = try arena.alloc(u8, pattern.len);
+                for (pattern, lowered) |ch, *out| {
+                    if (ch >= 0x80) {
+                        Diag.setColumn(diag, metadata.unquoteIdent(col_name));
+                        return error.IlikePatternNotAscii;
+                    }
+                    out.* = std.ascii.toLower(ch);
+                }
+                break :blk ast.Filter{ .like = .{ .col_idx = resolved.slot, .kind = .general, .operand = lowered, .negate = l.negate, .fold = true } };
+            }
+            const c = classifyLike(pattern);
+            break :blk ast.Filter{ .like = .{ .col_idx = resolved.slot, .kind = c.kind, .operand = c.operand, .negate = l.negate } };
+        },
     };
 }
 
 fn bindSyntaxExprNullCheck(
     arena: std.mem.Allocator,
     n: @FieldType(syntax.Predicate, "expr_null_check"),
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
+    rules: Rules,
     diag: ?*Diag,
     depth: u32,
 ) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
     const level = Limits.groupLevel(depth) + 1;
     const e = try arena.create(expr_ast.Expr);
-    e.* = expr_parser.bindSyntaxIn(arena, n.expr.*, file, diag, level) catch |err| return intoError(err);
+    e.* = expr_parser.bindSyntaxInWith(arena, n.expr.*, resolver, rules, diag, level) catch |err| return intoError(err);
     return .{ .expr_null_check = .{ .expr = e, .is_not = n.is_not } };
 }
 
 fn bindSyntaxExprLike(
     arena: std.mem.Allocator,
     l: @FieldType(syntax.Predicate, "expr_like"),
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
+    rules: Rules,
     diag: ?*Diag,
     depth: u32,
 ) Error!ast.Filter {
     const expr_parser = @import("../expr/parser.zig");
     const level = Limits.groupLevel(depth) + 1;
     const e = try arena.create(expr_ast.Expr);
-    e.* = expr_parser.bindSyntaxIn(arena, l.expr.*, file, diag, level) catch |err| return intoError(err);
+    e.* = expr_parser.bindSyntaxInWith(arena, l.expr.*, resolver, rules, diag, level) catch |err| return intoError(err);
     if (l.expr.* != .null_ and e.typeOf() != .str) {
         Diag.set(diag, "LIKE", .{ .like_non_string = .{ .type_name = @tagName(e.typeOf()) } });
         return error.UnsupportedType;
@@ -1964,7 +2182,7 @@ fn bindSyntaxExprLike(
         .sql_null => return unknown,
         .sql_int, .sql_number => return refuseStringLiteral(diag, "LIKE", .number),
         .sql_bool => return refuseStringLiteral(diag, "LIKE", .boolean),
-        .flag, .sql_string, .sql_typed => |s| try stringValue(arena, file, "LIKE", s, diag),
+        .flag, .sql_string, .sql_typed => |s| try stringValueWith(arena, resolver, "LIKE", s, diag),
     };
     if (l.expr.* == .null_) return unknown;
     if (l.fold) {
@@ -1985,7 +2203,8 @@ fn bindSyntaxExprLike(
 fn bindSyntaxExprIn(
     arena: std.mem.Allocator,
     list: @FieldType(syntax.Predicate, "expr_in"),
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
+    rules: Rules,
     diag: ?*Diag,
     depth: u32,
 ) Error!ast.Filter {
@@ -1994,7 +2213,7 @@ fn bindSyntaxExprIn(
     const eval = @import("eval.zig");
     const level = Limits.groupLevel(depth) + 1;
     const lhs = try arena.create(expr_ast.Expr);
-    lhs.* = expr_parser.bindSyntaxIn(arena, list.expr.*, file, diag, level) catch |err| return intoError(err);
+    lhs.* = expr_parser.bindSyntaxInWith(arena, list.expr.*, resolver, rules, diag, level) catch |err| return intoError(err);
     const op: ast.Operator = if (list.negate) .NotEq else .Eq;
 
     const bound = try arena.alloc(expr_ast.Expr, list.values.len);
@@ -2005,7 +2224,7 @@ fn bindSyntaxExprIn(
     var by_pair = false;
     if (list.expr.* != .null_ and lhs.float32() == .computed) return error.FloatArithmeticComparison;
     for (list.values, bound, is_null) |val, *bm, *nul| {
-        bm.* = expr_parser.bindSyntaxIn(arena, val, file, diag, level) catch |err| return intoError(err);
+        bm.* = expr_parser.bindSyntaxInWith(arena, val, resolver, rules, diag, level) catch |err| return intoError(err);
         if (list.expr.* == .null_ or val == .null_) {
             nul.* = true;
             if (val == .null_) null_member = true;
@@ -2018,21 +2237,21 @@ fn bindSyntaxExprIn(
             continue;
         }
         if (expr_ast.Type.promote(lhs.typeOf(), bm.typeOf()) == null)
-            return expr_parser.noteCompare(diag, file, op, lhs.*, bm.*);
+            return expr_parser.noteCompare(diag, resolver.meta, op, lhs.*, bm.*);
         if (bm.float32() == .computed) return error.FloatArithmeticComparison;
         if (bm.isInt96() and lhs.temporal() != null and !lhs.isUtc()) {
             can_set = false;
         } else if (bm.* == .call and bm.call.func == .make_date and bm.call.args.len == 1 and
             bm.call.args[0].* == .literal and lhs.temporal() == .ts_us and !lhs.isUtc())
         {
-            bm.* = expr_parser.asTimestamp(arena, file, bm.*) catch |err| return intoError(err);
+            bm.* = expr_parser.asTimestamp(arena, resolver.meta, bm.*) catch |err| return intoError(err);
         } else if (lhs.* == .call and lhs.call.func == .make_date and lhs.call.args.len == 1 and
             lhs.call.args[0].* == .literal and bm.temporal() == .ts_us and !bm.isUtc())
         {
             can_set = false;
         }
         if (!expr_ast.Comparand.of(lhs.*).comparable(.of(bm.*)))
-            return expr_parser.noteCompare(diag, file, op, lhs.*, bm.*);
+            return expr_parser.noteCompare(diag, resolver.meta, op, lhs.*, bm.*);
         non_null_count += 1;
     }
 
@@ -2060,7 +2279,7 @@ fn bindSyntaxExprIn(
         } else if (by_pair or lhs.isInt96() or bm.isInt96() or
             (lhs.* == .call and lhs.call.func == .make_date and bm.temporal() == .ts_us))
         {
-            try children.append(arena, try bindExprCompare(arena, list.expr.*, op, val, file, diag, depth));
+            try children.append(arena, try bindExprCompareWith(arena, list.expr.*, op, val, resolver, rules, diag, depth));
         } else {
             try children.append(arena, .{ .expr = .{ .op = op, .left = lhs, .right = bm } });
         }
@@ -2178,7 +2397,8 @@ const StringCastRhs = union(enum) { int: i64, text: []const u8 };
 /// `CAST(col AS BIGINT) op rhs`, so string statistics, dictionary equality and Bloom filters never prune on text.
 fn bindStringIntCast(
     arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
+    rules: Rules,
     col_name: []const u8,
     op: ast.Operator,
     rhs: StringCastRhs,
@@ -2189,17 +2409,17 @@ fn bindStringIntCast(
     const ea = @import("../expr/ast.zig");
     if (Limits.groupLevel(depth) + 2 > ep.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
     const col = try arena.create(ea.Expr);
-    col.* = ep.bindColumn(arena, file, metadata.unquoteIdent(col_name), diag) catch |e| return intoError(e);
+    col.* = ep.bindSyntaxInWith(arena, .{ .column = metadata.unquoteIdent(col_name) }, resolver, rules, diag, Limits.groupLevel(depth) + 1) catch |e| return intoError(e);
     const sides = try arena.alloc(ea.Expr, 2);
     const lhs_args = try arena.dupe(*ea.Expr, &.{col});
-    sides[0] = ep.bindCall(arena, file, .cast_i64, lhs_args) catch |e| return intoError(e);
+    sides[0] = ep.bindCall(arena, resolver.meta, .cast_i64, lhs_args) catch |e| return intoError(e);
     sides[1] = switch (rhs) {
         .int => |v| .{ .literal = .{ .i64 = v } },
         .text => |t| blk: {
             const lit = try arena.create(ea.Expr);
             lit.* = .{ .literal = .{ .str = t } };
             const rhs_args = try arena.dupe(*ea.Expr, &.{lit});
-            break :blk ep.bindCall(arena, file, .cast_i64, rhs_args) catch |e| return intoError(e);
+            break :blk ep.bindCall(arena, resolver.meta, .cast_i64, rhs_args) catch |e| return intoError(e);
         },
     };
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
@@ -2207,7 +2427,7 @@ fn bindStringIntCast(
 
 fn bindStringInMemberWith(
     arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
+    resolver: Resolver,
     col_name: []const u8,
     operand: Operand,
     op: ast.Operator,
@@ -2216,27 +2436,27 @@ fn bindStringInMemberWith(
     diag: ?*Diag,
     depth: u32,
 ) Error!ast.Filter {
-    const elem = &operand.elem;
+    const field_name = operand.colName();
     return switch (rules.inMemberOnVarchar(literalKindOf(value))) {
         .always_unknown => unknown,
         .cast_varchar_to_i64 => switch (value) {
             .sql_int => |s| blk: {
                 const v = std.fmt.parseInt(i64, s, 10) catch return error.BadValue;
-                break :blk bindStringIntCast(arena, file, col_name, op, .{ .int = v }, diag, depth);
+                break :blk bindStringIntCast(arena, resolver, rules, col_name, op, .{ .int = v }, diag, depth);
             },
             .sql_string, .flag => |s| blk: {
                 if (s.len == 0) return error.BadValue;
-                const text = try stringValue(arena, file, elem.name, s, diag);
+                const text = try stringValueWith(arena, resolver, field_name, s, diag);
                 const rhs: StringCastRhs = if (text_cast.parseInt(text)) |v| .{ .int = v } else .{ .text = text };
-                break :blk bindStringIntCast(arena, file, col_name, op, rhs, diag, depth);
+                break :blk bindStringIntCast(arena, resolver, rules, col_name, op, rhs, diag, depth);
             },
             else => error.BadValue,
         },
         .refuse => |why| switch (why) {
-            .varchar_vs_number => refuseStringLiteral(diag, elem.name, .number),
-            .varchar_vs_bool => refuseStringLiteral(diag, elem.name, .boolean),
+            .varchar_vs_number => refuseStringLiteral(diag, field_name, .number),
+            .varchar_vs_bool => refuseStringLiteral(diag, field_name, .boolean),
             .typed_literal_column => blk: {
-                Diag.setColumn(diag, elem.name);
+                Diag.setColumn(diag, field_name);
                 break :blk error.TypedLiteralColumn;
             },
             else => error.BadValue,
@@ -2244,7 +2464,7 @@ fn bindStringInMemberWith(
         else => blk: {
             const text = value.text();
             if (text.len == 0) return error.BadValue;
-            break :blk buildTypedComparison(arena, file, operand.col_idx, elem, op, text, diag);
+            break :blk buildTypedComparisonWith(arena, resolver, operand, op, text, diag);
         },
     };
 }
@@ -2259,6 +2479,17 @@ fn stringValue(
     val_str: []const u8,
     diag: ?*Diag,
 ) Error![]const u8 {
+    const r = SingleTableResolver.init(file);
+    return stringValueWith(arena, r.resolver(), col, val_str, diag);
+}
+
+fn stringValueWith(
+    arena: std.mem.Allocator,
+    resolver: Resolver,
+    col: []const u8,
+    val_str: []const u8,
+    diag: ?*Diag,
+) Error![]const u8 {
     if (val_str.len == 0) return error.BadValue;
     const quoted = val_str[0] == '\'' or val_str[0] == '"';
     const one_token = if (quoted)
@@ -2266,15 +2497,15 @@ fn stringValue(
     else for (val_str) |c| {
         if (isSpace(c) or c == '(' or c == ')' or c == '\'' or c == '"' or c == '|') break false;
     } else true;
-    if (!one_token or (val_str[0] != '\'' and namesColumn(file, val_str))) {
+    if (!one_token or (val_str[0] != '\'' and namesColumnWith(resolver, val_str))) {
         Diag.set(diag, col, .non_literal_value);
         return error.BadValue;
     }
     return unquoteLiteral(arena, val_str);
 }
 
-fn namesColumn(file: *const schema.FileMetaData, word: []const u8) bool {
-    _ = metadata.resolveColumn(file, metadata.unquoteIdent(word)) catch |err| return err == error.AmbiguousColumn;
+fn namesColumnWith(resolver: Resolver, word: []const u8) bool {
+    _ = resolver.resolveName(metadata.unquoteIdent(word), null) catch |err| return err == error.AmbiguousColumn;
     return true;
 }
 

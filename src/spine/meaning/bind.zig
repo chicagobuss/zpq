@@ -526,16 +526,19 @@ const Binder = struct {
             },
             lp.LP_JOIN_CLAUSE => {
                 const j = try b.parts(node.u.join, &.{ "left", "right", "join_type", "on_expr" });
+                const is_right = j.join_type == lp.LP_JOIN_RIGHT or j.join_type == (lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER);
                 const kind: c.Join.Kind = switch (j.join_type) {
                     lp.LP_JOIN_INNER => .inner,
                     lp.LP_JOIN_LEFT, lp.LP_JOIN_LEFT | lp.LP_JOIN_OUTER => .left,
-                    else => return b.unsupported("A join other than INNER and LEFT"),
+                    lp.LP_JOIN_RIGHT, lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER => .left,
+                    else => return b.unsupported("A join other than INNER, LEFT and RIGHT"),
                 };
                 if (j.on_expr == null) return b.unsupported("A join without ON");
                 const left = try b.from(j.left);
                 const right = try b.from(j.right);
                 var on: Nodes = .empty;
                 try b.conjuncts(j.on_expr, &on);
+                if (is_right) return b.rightJoin(left, right, on.items);
                 return b.join(kind, left, right, on.items);
             },
             lp.LP_COMPOUND_SELECT => return b.unionAll(node),
@@ -566,6 +569,32 @@ const Binder = struct {
         const columns = try b.arena.dupe(Table.Name, table.columns);
         for (columns) |*column| column.table = called;
         return .{ .relation = table.relation, .columns = columns };
+    }
+
+    /// `A RIGHT JOIN B ON P` is `B LEFT JOIN A ON P` followed by a column-reordering projection `[A..., B...]`.
+    /// That preserves B's row order (then A within B) independent of file sizes and worker count, keeps B-only ON
+    /// predicates in residual while pushing A-only ON predicates below A, and marks A's output columns nullable.
+    fn rightJoin(b: *Binder, left: Table, right_: Table, on: []const *Node) !Table {
+        const swapped = try b.join(.left, right_, left, on);
+        const lw = left.columns.len;
+        const rw = right_.columns.len;
+        const swapped_fields = b.schemaOf(swapped.relation);
+        std.debug.assert(swapped_fields.len == rw + lw);
+        const fields = try b.arena.alloc(c.Field, lw + rw);
+        const proj = try b.arena.alloc(c.ProgramId, lw + rw);
+        for (0..lw) |i| {
+            fields[i] = swapped_fields[rw + i];
+            proj[i] = try b.programs.column(swapped_fields, rw + i);
+        }
+        for (0..rw) |i| {
+            fields[lw + i] = swapped_fields[i];
+            proj[lw + i] = try b.programs.column(swapped_fields, i);
+        }
+        const columns = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        return .{
+            .relation = try b.add(&.{swapped.relation}, fields, .{ .rows = .{ .project = proj } }),
+            .columns = columns,
+        };
     }
 
     /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone

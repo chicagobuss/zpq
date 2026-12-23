@@ -355,7 +355,48 @@ pub fn meanInt(t: Int, count: u64) ?rows.Value {
 
 pub fn meanWide(t: Wide) ?rows.Value {
     if (t.sum.n == 0) return null;
-    return .{ .double = @as(f64, @floatFromInt(t.sum.get())) / @as(f64, @floatFromInt(t.sum.n)) };
+    return .{ .double = nearest(t.sum.get()) / @as(f64, @floatFromInt(t.sum.n)) };
+}
+
+/// The double nearest to `x`, or the even one of two. LLVM can't convert more than 128 bits for aarch64: it aborts.
+fn nearest(x: i192) f64 {
+    if (std.math.cast(i128, x)) |small| return @floatFromInt(small);
+    const size = @abs(x);
+    // The highest 64 bits, with the last one set if anything below them is. That is rounded once, by the conversion.
+    const below: u8 = 192 - 64 - @as(u8, @clz(size));
+    const highest: u64 = @truncate(size >> below);
+    const rounded: f64 = @floatFromInt(highest | @intFromBool(@ctz(size) < below));
+    return std.math.ldexp(if (x < 0) -rounded else rounded, below);
+}
+
+test "totals: a sum past 128 bits becomes the nearest double" {
+    const t = std.testing;
+    const two = struct {
+        fn to(n: i32) f64 {
+            return std.math.ldexp(@as(f64, 1), n);
+        }
+    };
+    const one: i192 = 1;
+    for ([_]u8{ 127, 128, 150, 190 }) |n| {
+        const step = one << @intCast(n - 52); // from one double to the next
+        const half = @divExact(step, 2);
+        const x = one << @intCast(n);
+        for ([_]struct { i192, f64 }{
+            .{ x, 0 },
+            .{ x + step, 1 },
+            .{ x + half, 0 }, // halfway, and 0 is even
+            .{ x + half + 1, 1 },
+            .{ x + half - 1, 0 },
+            .{ x + step + half, 2 },
+            .{ x + step + half - 1, 1 },
+            .{ x + (x - 1), @as(f64, 1 << 52) }, // up to the next power of two
+        }) |case| {
+            const want = two.to(n) + case[1] * two.to(@as(i32, n) - 52);
+            try t.expectEqual(want, nearest(case[0]));
+            try t.expectEqual(-want, nearest(-case[0]));
+        }
+    }
+    try t.expectEqual(-two.to(191), nearest(std.math.minInt(i192)));
 }
 
 pub fn meanDouble(t: Double, count: u64) ?rows.Value {

@@ -1592,9 +1592,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
-        .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
-        .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
-        .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
             "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",

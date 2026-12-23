@@ -67,6 +67,13 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 100_000,
         } },
+        .group_count_bits => .{ .by = .{
+            .sql = "SELECT count(*) AS n, count(k) AS nk FROM " ++ F ++ "group_order.parquet' WHERE i < 300",
+            .answer =
+            \\{"n":3233,"nk":3233}
+            ,
+            .rows = 12_000,
+        } },
         .group_hands_over, .group_shared_by_code => .{ .by = .{
             .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =

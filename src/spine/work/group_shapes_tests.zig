@@ -232,6 +232,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_code, .group_shared_by_code => said.data == .codes,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
             .group_counted => said.data == .codes and said.data.codes.named,
+            // Ungrouped counts are checked in their own test below.
+            .group_count_bits,
             // Tiles this short never have so many values. `group_tests.zig` has some that do.
             .distinct_shared,
             .limit_passes_on,
@@ -272,4 +274,222 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             return error.TestUnexpectedResult;
         };
     };
+}
+
+fn evalUngrouped(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, lease: c.Lease) anyerror!c.Column {
+    return switch (id.index()) {
+        10 => blk: {
+            const out = try lease.allocator.alloc(bool, tile.len);
+            for (out, 0..) |*y, i| y.* = i % 2 == 0;
+            break :blk .{ .data = .{ .boolean = out } };
+        },
+        11 => blk: {
+            const out = try lease.allocator.alloc(bool, tile.len);
+            @memset(out, false);
+            break :blk .{ .data = .{ .boolean = out } };
+        },
+        12 => blk: {
+            const out = try lease.allocator.alloc(bool, tile.len);
+            @memset(out, true);
+            break :blk .{ .data = .{ .boolean = out } };
+        },
+        else => tile.columns[id.index()],
+    };
+}
+
+test "spine group: ungrouped counts match row-by-row across every tile shape and run from bitmasks" {
+    const u_eval: c.Evaluator = .{ .ctx = "", .evaluate = evalUngrouped };
+    const u_plans = [_]struct {
+        totals: []const c.Total,
+        schema: c.Schema,
+        kind: enum { star, col, mixed, filtered, distinct_mix },
+    }{
+        .{ .kind = .star, .totals = &.{.{ .keep = .count }}, .schema = &.{n_field} },
+        .{ .kind = .col, .totals = &.{.{ .keep = .count, .arg = .of(3) }}, .schema = &.{n_field} },
+        .{ .kind = .mixed, .totals = totals, .schema = totals_of },
+        .{
+            .kind = .filtered,
+            .totals = &.{
+                .{ .keep = .count, .filter = .of(10) },
+                .{ .keep = .count, .arg = .of(3), .filter = .of(10) },
+                .{ .keep = .count, .filter = .of(11) },
+                .{ .keep = .count, .arg = .of(3), .filter = .of(11) },
+                .{ .keep = .count, .filter = .of(12) },
+                .{ .keep = .count, .arg = .of(3), .filter = .of(12) },
+            },
+            .schema = &.{ n_field, n_field, n_field, n_field, n_field, n_field },
+        },
+        .{
+            .kind = .distinct_mix,
+            .totals = &.{
+                .{ .keep = .count },
+                .{ .keep = .count, .arg = .of(3), .distinct = .int },
+            },
+            .schema = &.{ n_field, n_field },
+        },
+    };
+
+    var seen_col: [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool = @splat(@splat(false));
+    for (std.enums.values(Example)) |which| {
+        errdefer std.debug.print("rows: {t}\n", .{which});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const plain = try example(aa, which);
+
+        var want_star: i64 = 0;
+        var want_v: i64 = 0;
+        var want_sum_v: i128 = 0;
+        var want_sum_d: f64 = 0;
+        var distinct_v: std.AutoHashMapUnmanaged(i64, void) = .empty;
+        for (0..plain.len) |i| {
+            want_star += 1;
+            if (rows.value(plain.columns[3], i)) |x| {
+                want_v += 1;
+                want_sum_v += x.int;
+                try distinct_v.put(aa, x.int, {});
+            }
+            want_sum_d += plain.columns[4].data.double[i];
+        }
+        const want_distinct: i64 = @intCast(distinct_v.count());
+
+        const worker_counts = [_]usize{ 1, 3 };
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            var brief: std.heap.ArenaAllocator = .init(t.allocator);
+            defer brief.deinit();
+            var running: [worker_counts.len][u_plans.len]c.RunningStep = undefined;
+            var begun: [worker_counts.len]usize = @splat(0);
+            defer for (worker_counts, 0..) |_, wi| {
+                for (running[wi][0..begun[wi]]) |one| one.deinit(one.ctx);
+            };
+            for (worker_counts, 0..) |workers, wi| {
+                inline for (u_plans, &running[wi]) |p, *one| {
+                    const step: c.Step = .{
+                        .relation = .of(0),
+                        .inputs = &.{},
+                        .schema = p.schema,
+                        .op = .{ .group = .{ .keys = &.{}, .totals = p.totals, .loop = .general } },
+                    };
+                    one.* = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 40 }, workers, u_eval);
+                    begun[wi] += 1;
+                }
+            }
+
+            var want_even: i64 = 0;
+            var want_even_v: i64 = 0;
+            var tile_no: usize = 0;
+            var base_row: usize = 0;
+            while (try way.next()) |tile| : (tile_no += 1) {
+                for (0..tile.len) |lane| {
+                    if (!c.isSet(tile.keep, lane)) continue;
+                    const present = c.isSet(plain.columns[3].valid, base_row);
+                    if (lane % 2 == 0) {
+                        want_even += 1;
+                        if (present) want_even_v += 1;
+                    }
+                    base_row += 1;
+                }
+                for (worker_counts, 0..) |workers, wi| {
+                    inline for (u_plans, running[wi]) |p, one| {
+                        shapes.forget();
+                        const worker = one.worker(one.ctx, tile.segment / 2 % workers);
+                        _ = try worker.tile(worker.ctx, tile);
+                        try t.expect(shapes.rowsBy(.group_count_bits) == tile.len);
+                        if (p.kind == .col and workers == 1) {
+                            const said = way.said(tile_no, 3);
+                            const form = for (shapes.Said.all, 0..) |f, i| {
+                                if (std.meta.eql(f, said)) break i;
+                            } else unreachable;
+                            seen_col[form][@backingInt(way.keep(tile_no))] = true;
+                        }
+                    }
+                }
+            }
+            try t.expectEqual(plain.len, base_row);
+
+            for (worker_counts, 0..) |workers, wi| {
+                inline for (u_plans, running[wi]) |p, one| {
+                    var more = true;
+                    while (more) {
+                        more = false;
+                        for (0..workers) |id| {
+                            const worker = one.worker(one.ctx, id);
+                            if (try worker.drain(worker.ctx) == .again) more = true;
+                        }
+                    }
+                    const table = (try one.seal(one.ctx)).sealed.groups;
+                    try t.expectEqual(@as(usize, 1), table.len);
+                    const got = (try table.gather(table.ctx, &.{0}, .{ .allocator = brief.allocator(), .bytes = 0 })).columns;
+                    switch (p.kind) {
+                        .star => try expect(.{ .int = want_star }, rows.value(got[0], 0)),
+                        .col => try expect(.{ .int = want_v }, rows.value(got[0], 0)),
+                        .mixed => {
+                            try expect(.{ .int = want_star }, rows.value(got[0], 0));
+                            try expect(.{ .int = want_v }, rows.value(got[1], 0));
+                            try expect(if (want_v > 0) .{ .wide = want_sum_v } else null, rows.value(got[2], 0));
+                            try expect(if (want_star > 0) .{ .double = want_sum_d } else null, rows.value(got[3], 0));
+                        },
+                        .filtered => {
+                            try expect(.{ .int = want_even }, rows.value(got[0], 0));
+                            try expect(.{ .int = want_even_v }, rows.value(got[1], 0));
+                            try expect(.{ .int = 0 }, rows.value(got[2], 0));
+                            try expect(.{ .int = 0 }, rows.value(got[3], 0));
+                            try expect(.{ .int = want_star }, rows.value(got[4], 0));
+                            try expect(.{ .int = want_v }, rows.value(got[5], 0));
+                        },
+                        .distinct_mix => {
+                            try expect(.{ .int = want_star }, rows.value(got[0], 0));
+                            try expect(.{ .int = want_distinct }, rows.value(got[1], 0));
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    for (shapes.Said.all, 0..) |said, form| {
+        for (seen_col[form], std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
+            std.debug.print("group_count_bits never ran for {any} with keep {t}\n", .{ said, keep });
+            return error.TestUnexpectedResult;
+        };
+    }
+
+    // Tile.position overflow preserves exact kept-lane semantics on the fast path.
+    const pos_step: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{n_field},
+        .op = .{ .group = .{ .keys = &.{}, .totals = &.{.{ .keep = .count }}, .loop = .general } },
+    };
+    const vals = [_]i64{ 1, 2 };
+    for ([_]struct { keep: []const u64, overflows: bool, want: i64 }{
+        .{ .keep = &.{0b00}, .overflows = false, .want = 0 },
+        .{ .keep = &.{0b01}, .overflows = false, .want = 1 },
+        .{ .keep = &.{0b10}, .overflows = true, .want = 0 },
+        .{ .keep = &.{}, .overflows = true, .want = 0 },
+    }) |case| {
+        const step = try group.start(pos_step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 1, u_eval);
+        defer step.deinit(step.ctx);
+        const w = step.worker(step.ctx, 0);
+        const tile: c.Tile = .{
+            .len = 2,
+            .first = std.math.maxInt(u64),
+            .keep = case.keep,
+            .columns = &.{.{ .data = .{ .int = &vals } }},
+        };
+        if (case.overflows) {
+            try t.expectError(error.Overflow, w.tile(w.ctx, tile));
+        } else {
+            _ = try w.tile(w.ctx, tile);
+            while (try w.drain(w.ctx) == .again) {}
+            const table = (try step.seal(step.ctx)).sealed.groups;
+            var brief: std.heap.ArenaAllocator = .init(t.allocator);
+            defer brief.deinit();
+            const got = (try table.gather(table.ctx, &.{0}, .{ .allocator = brief.allocator(), .bytes = 0 })).columns;
+            try expect(.{ .int = case.want }, rows.value(got[0], 0));
+        }
+    }
 }

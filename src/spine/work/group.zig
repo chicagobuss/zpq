@@ -194,6 +194,7 @@ const Group = struct {
                 };
             }
 
+            if (keys.len == 0) return w.tileUngrouped(input, args, filter_keeps, filter_any);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
             const counted = by_code and w.codes.?.only_counts;
@@ -206,11 +207,6 @@ const Group = struct {
             var buffer: [rows.block]u32 = undefined;
             while (rows.nextBlock(left, &from, &buffer)) |lanes| {
                 _ = try left.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
-                if (keys.len == 0) {
-                    try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
-                    try w.note(null, null, lanes, args, filter_keeps);
-                    continue;
-                }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
                 try w.find(by_code, keys, left, lanes, groups);
@@ -222,6 +218,43 @@ const Group = struct {
                     const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
                     return w.lend(still, keys, args, filter_keeps, left, from);
                 }
+            }
+            return .{};
+        }
+
+        fn tileUngrouped(
+            w: *Worker,
+            input: c.Tile,
+            args: []const ?c.Column,
+            filter_keeps: []const []const u64,
+            filter_any: []const bool,
+        ) !Reply {
+            const s = w.shared;
+            var needs_lanes = w.pairs.len > 0;
+            var any_fast_count = false;
+            for (s.plan.totals, args, 0..) |total, arg, which| {
+                if (s.layout.isDistinct(which)) continue;
+                if (total.keep != .count) {
+                    needs_lanes = true;
+                    continue;
+                }
+                any_fast_count = true;
+                if (filter_any.len > 0 and !filter_any[which]) continue;
+                const keep = if (filter_keeps.len > 0 and filter_keeps[which].len > 0) filter_keeps[which] else input.keep;
+                const valid: []const u64 = if (arg) |col| col.valid else &.{};
+                w.own.total(.count, which, 0).n += countBits(keep, valid, input.len);
+            }
+            if (any_fast_count) mark(.group_count_bits, input.len);
+            if (!needs_lanes) {
+                if (lastKeptLane(input)) |last| _ = try input.position(last);
+                return .{};
+            }
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (rows.nextBlock(input, &from, &buffer)) |lanes| {
+                _ = try input.position(lanes.each[lanes.each.len - 1]);
+                try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
+                try w.note(null, null, lanes, args, filter_keeps);
             }
             return .{};
         }
@@ -628,6 +661,7 @@ const Group = struct {
         var f_groups: [rows.block]u32 = undefined;
         for (args, 0..) |arg, which| {
             if (s.layout.isDistinct(which)) continue;
+            if (groups == null and s.plan.totals[which].keep == .count) continue;
             const mask = if (filter_keeps.len > 0) filter_keeps[which] else &.{};
             const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
             if (eff.groups) |gs|
@@ -746,3 +780,89 @@ const Group = struct {
         s.layout.deinit(a);
     }
 };
+
+/// Count rows active in both `keep` and `valid` within `0..len`. `valid` may be longer than `(len + 63) / 64`
+/// with arbitrary trailing bits beyond `len`.
+fn countBits(keep: []const u64, valid: []const u64, len: usize) u64 {
+    if (len == 0) return 0;
+    if (keep.len == 0 and valid.len == 0) return len;
+    const full = len / 64;
+    const rem: u6 = @intCast(len % 64);
+    const tail_mask: u64 = if (rem == 0) 0 else (@as(u64, 1) << rem) - 1;
+    var n: u64 = 0;
+    if (valid.len == 0) {
+        for (keep[0..full]) |w| n += @popCount(w);
+        if (rem != 0) n += @popCount(keep[full] & tail_mask);
+    } else if (keep.len == 0) {
+        for (valid[0..full]) |w| n += @popCount(w);
+        if (rem != 0) n += @popCount(valid[full] & tail_mask);
+    } else {
+        for (keep[0..full], valid[0..full]) |k, v| n += @popCount(k & v);
+        if (rem != 0) n += @popCount(keep[full] & valid[full] & tail_mask);
+    }
+    return n;
+}
+
+fn lastKeptLane(input: c.Tile) ?usize {
+    if (input.len == 0) return null;
+    if (input.keep.len == 0) return input.len - 1;
+    const full = input.len / 64;
+    const rem: u6 = @intCast(input.len % 64);
+    if (rem != 0) {
+        const tail_mask = (@as(u64, 1) << rem) - 1;
+        const w = input.keep[full] & tail_mask;
+        if (w != 0) return full * 64 + (63 - @clz(w));
+    }
+    var i = full;
+    while (i > 0) {
+        i -= 1;
+        const w = input.keep[i];
+        if (w != 0) return i * 64 + (63 - @clz(w));
+    }
+    return null;
+}
+
+test "spine group: countBits and lastKeptLane handle boundaries, dirty trailing valid bits, and empty masks" {
+    const t = std.testing;
+    const a = t.allocator;
+    var prng = std.Random.DefaultPrng.init(0xC097);
+    const rng = prng.random();
+    const lens = [_]usize{ 0, 1, 63, 64, 65, 127, 128, 129 };
+    for (lens) |len| {
+        const words = (len + 63) / 64;
+        const keep_buf = try a.alloc(u64, words);
+        defer a.free(keep_buf);
+        const valid_buf = try a.alloc(u64, words + 2);
+        defer a.free(valid_buf);
+        for (keep_buf, 0..) |*w, wi| {
+            var val = rng.int(u64);
+            if (wi + 1 == words and len % 64 != 0) val &= (@as(u64, 1) << @intCast(len % 64)) - 1;
+            w.* = val;
+        }
+        // Fill valid_buf including dirty 1 bits beyond `len` and extra trailing words.
+        for (valid_buf) |*w| w.* = rng.int(u64);
+        if (len % 64 != 0) valid_buf[words - 1] |= ~((@as(u64, 1) << @intCast(len % 64)) - 1);
+        valid_buf[words] = ~@as(u64, 0);
+        valid_buf[words + 1] = ~@as(u64, 0);
+
+        for ([_][]const u64{ &.{}, keep_buf }) |keep| {
+            for ([_][]const u64{ &.{}, valid_buf }) |valid| {
+                var want: u64 = 0;
+                var want_last: ?usize = null;
+                for (0..len) |i| {
+                    if (c.isSet(keep, i) and c.isSet(valid, i)) want += 1;
+                    if (c.isSet(keep, i)) want_last = i;
+                }
+                try t.expectEqual(want, countBits(keep, valid, len));
+                try t.expectEqual(want_last, lastKeptLane(.{ .columns = &.{}, .len = len, .keep = keep }));
+            }
+        }
+
+        if (words > 0) {
+            @memset(keep_buf, 0);
+            try t.expectEqual(@as(u64, 0), countBits(keep_buf, &.{}, len));
+            try t.expectEqual(@as(u64, 0), countBits(keep_buf, valid_buf, len));
+            try t.expectEqual(@as(?usize, null), lastKeptLane(.{ .columns = &.{}, .len = len, .keep = keep_buf }));
+        }
+    }
+}

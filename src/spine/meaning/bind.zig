@@ -59,6 +59,7 @@ pub const Error = error{
     UnknownColumn,
     UnsupportedAggType,
     UnsupportedColumn,
+    UnsupportedJoin,
     UnsupportedQuery,
 };
 
@@ -719,7 +720,7 @@ const Binder = struct {
         if (s.group_by_all != 0) for (list(s.result_columns)) |col| {
             if (expression(col).kind == lp.LP_EXPR_STAR) return error.ColumnMustBeGrouped;
         };
-        const joined = s.from != null and s.from.*.kind == lp.LP_JOIN_CLAUSE;
+        const joined = s.from != null and withoutParentheses(s.from).kind == lp.LP_JOIN_CLAUSE;
         const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0 or s.group_by_all != 0, joined);
         const explicit_keys = list(s.group_by);
         const order = list(s.order_by);
@@ -880,23 +881,25 @@ const Binder = struct {
             },
             lp.LP_FROM_SUBQUERY => {
                 const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias", "columns" });
+                if (withoutParentheses(node) != node) return b.fromWithWhere(inner.select, where_conj, used_where);
                 const saved_unnamed = b.unnamed_select;
                 b.unnamed_select = false;
                 defer b.unnamed_select = saved_unnamed;
-                return b.aliasColumns(try b.rename(try b.query(inner.select), if (inner.alias) |alias| try b.unquoted(alias) else ""), inner.columns);
+                const table = if (isFrom(inner.select)) try b.from(inner.select) else try b.query(inner.select);
+                return b.aliasColumns(try b.rename(table, if (inner.alias) |alias| try b.unquoted(alias) else ""), inner.columns);
             },
             lp.LP_JOIN_CLAUSE => {
-                if (try b.isCommaCluster(node)) return b.commaJoin(node, where_conj, used_where);
+                if (try b.isCluster(node)) return b.cluster(node, where_conj, used_where);
                 const j = try b.parts(node.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
                 const is_right = j.join_type == lp.LP_JOIN_RIGHT or j.join_type == (lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER);
                 const kind: c.Join.Kind = switch (j.join_type) {
-                    lp.LP_JOIN_INNER => .inner,
+                    lp.LP_JOIN_INNER, lp.LP_JOIN_CROSS => .inner,
                     lp.LP_JOIN_LEFT, lp.LP_JOIN_LEFT | lp.LP_JOIN_OUTER => .left,
                     lp.LP_JOIN_RIGHT, lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER => .left,
-                    else => return b.unsupported("A join other than INNER, LEFT and RIGHT"),
+                    else => return error.UnsupportedJoin, // FULL and NATURAL
                 };
                 if (j.using_columns.count != 0) {
-                    if (is_right) return b.unsupported("RIGHT JOIN with USING");
+                    if (is_right) return error.UnsupportedJoin;
                     if (j.on_expr != null) return error.SqlParseError;
                     const left = try b.fromWithWhere(j.left, where_conj, used_where);
                     const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
@@ -914,22 +917,42 @@ const Binder = struct {
         }
     }
 
-    /// An inner join, with or without ON. A CROSS JOIN is one without, as a comma is.
-    fn isPlain(j: @FieldType(@FieldType(Node, "u"), "join")) bool {
-        if (j.using_columns.count != 0) return false;
-        return j.join_type == lp.LP_JOIN_INNER or (j.join_type == lp.LP_JOIN_CROSS and j.on_expr == null);
+    /// Whether this is something that can stand in FROM, and no query. In parentheses the parser takes it for a subquery.
+    fn isFrom(node: *Node) bool {
+        return switch (node.kind) {
+            lp.LP_JOIN_CLAUSE, lp.LP_FROM_TABLE, lp.LP_FROM_SUBQUERY => true,
+            else => false,
+        };
     }
 
-    fn isCommaCluster(b: *Binder, root: *Node) !bool {
+    /// What stands in parentheses, if all that they do is to say what is joined first. Its tables keep their names.
+    fn withoutParentheses(node: *Node) *Node {
+        var in = node;
+        while (in.kind == lp.LP_FROM_SUBQUERY) {
+            const it = in.u.from_subquery;
+            if (it.alias != null or it.columns.count > 0 or !isFrom(it.select)) break;
+            in = it.select;
+        }
+        return in;
+    }
+
+    /// The inner join that this is, with or without ON, as a comma or CROSS JOIN is one too.
+    fn plainJoin(node: *Node) ?@FieldType(@FieldType(Node, "u"), "join") {
+        const in = withoutParentheses(node);
+        if (in.kind != lp.LP_JOIN_CLAUSE) return null;
+        const j = in.u.join;
+        const plain = (j.join_type == lp.LP_JOIN_INNER or j.join_type == lp.LP_JOIN_CROSS) and j.using_columns.count == 0;
+        return if (plain) j else null;
+    }
+
+    /// Whether these inner joins are more than a chain where each has an ON: then `cluster` binds them together.
+    fn isCluster(b: *Binder, root: *Node) !bool {
         var stack: Nodes = .empty;
         try stack.append(b.arena, root);
-        while (stack.pop()) |cur| {
-            if (cur.kind != lp.LP_JOIN_CLAUSE) continue;
-            const j = cur.u.join;
-            if (!isPlain(j)) continue;
-            if (j.on_expr == null) return true;
+        while (stack.pop()) |node| {
+            const j = plainJoin(node) orelse continue;
+            if (j.on_expr == null or plainJoin(j.right) != null) return true;
             try stack.append(b.arena, j.left);
-            try stack.append(b.arena, j.right);
         }
         return false;
     }
@@ -1032,23 +1055,30 @@ const Binder = struct {
         return true;
     }
 
-    /// Flatten a contiguous INNER join cluster containing at least one comma join (`on_expr == null`) and emit
-    /// inner joins in `FROM` order with no top projection. `joins.ordered` chooses the execution order.
-    fn commaJoin(b: *Binder, root: *Node, where_conj: []const *Node, used_where: []bool) !Table {
-        var stack: Nodes = .empty;
-        var factor_nodes: Nodes = .empty;
-        var inner_on: Nodes = .empty;
-        try stack.append(b.arena, root);
-        while (stack.pop()) |cur| {
-            if (cur.kind == lp.LP_JOIN_CLAUSE and isPlain(cur.u.join)) {
-                const j = try b.parts(cur.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
-                if (j.on_expr != null) try b.conjuncts(j.on_expr, &inner_on);
-                try stack.append(b.arena, j.right);
-                try stack.append(b.arena, j.left);
-                continue;
-            }
-            try factor_nodes.append(b.arena, cur);
+    /// What inner joins connect, from left to right, and their conditions. Each says which of the tables it can name:
+    /// those that stand between its own parentheses.
+    const Cluster = struct {
+        factors: Nodes = .empty,
+        on: std.ArrayList(struct { node: *Node, first: usize, end: usize }) = .empty,
+
+        fn add(all: *Cluster, b: *Binder, node: *Node) anyerror!void {
+            if (plainJoin(node) == null) return all.factors.append(b.arena, node);
+            const j = try b.parts(withoutParentheses(node).u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
+            const first = all.factors.items.len;
+            try all.add(b, j.left);
+            try all.add(b, j.right);
+            var on: Nodes = .empty;
+            if (j.on_expr != null) try b.conjuncts(j.on_expr, &on);
+            for (on.items) |cond| try all.on.append(b.arena, .{ .node = cond, .first = first, .end = all.factors.items.len });
         }
+    };
+
+    /// Inner joins put together from parts that aren't in a chain, or with a condition that is only in WHERE: each part
+    /// is joined to those before it in the order of FROM. `joins.ordered` chooses the order they run in.
+    fn cluster(b: *Binder, root: *Node, where_conj: []const *Node, used_where: []bool) !Table {
+        var all: Cluster = .{};
+        try all.add(b, root);
+        const factor_nodes = all.factors;
 
         const m = factor_nodes.items.len;
         const factors = try b.arena.alloc(Table, m);
@@ -1066,9 +1096,13 @@ const Binder = struct {
 
         const Candidate = struct { node: *Node, where_idx: ?usize, used: bool = false };
         var cands: std.ArrayList(Candidate) = .empty;
-        for (inner_on.items) |cond| {
-            try b.resolve(cond, all_cols, &.{});
-            try cands.append(b.arena, .{ .node = cond, .where_idx = null });
+        const visible = try b.arena.alloc(Name, all_cols.len);
+        for (all.on.items) |cond| {
+            for (visible, all_cols, slot_factor) |*name, column, factor| {
+                name.* = if (cond.first <= factor and factor < cond.end) column else .{ .column = "", .there = true };
+            }
+            try b.resolve(cond.node, visible, &.{});
+            try cands.append(b.arena, .{ .node = cond.node, .where_idx = null });
         }
         for (where_conj, used_where, 0..) |cond, already, wi| {
             if (already) continue;

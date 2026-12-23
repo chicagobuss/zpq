@@ -236,6 +236,41 @@ test "join: without an equality there are many more rows than a tile holds" {
     try expect(&.{ many, few }, "SELECT a.k, b.k AS v FROM $a CROSS JOIN $b LIMIT 2 OFFSET 100000", "{\"k\":1429,\"v\":41}\n{\"k\":1429,\"v\":42}\n");
 }
 
+test "join: parentheses say what is joined first and which names a condition has" {
+    const a: Table = .{ .name = "a", .k = &.{ 1, 2, 3 }, .v = &.{ 10, 20, 30 } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 2 }, .v = &.{ 1, 2, 3 } };
+    const d: Table = .{ .name = "d", .k = &.{2}, .v = &.{5} };
+    const tables: []const Table = &.{ a, b, d };
+    const both = "{\"v\":20,\"x\":2,\"y\":5}\n{\"v\":20,\"x\":3,\"y\":5}\n";
+    const nobody = "{\"v\":30,\"x\":null,\"y\":null}\n";
+    for ([_][2][]const u8{
+        .{ "$a LEFT JOIN ($b JOIN $d ON b.k = d.k) ON a.k = b.k", "{\"v\":10,\"x\":null,\"y\":null}\n" ++ both ++ nobody },
+        .{ "$a LEFT JOIN ($b LEFT JOIN $d ON b.k = d.k) ON a.k = b.k", "{\"v\":10,\"x\":1,\"y\":null}\n" ++ both ++ nobody },
+        .{ "$a LEFT JOIN $b ON a.k = b.k JOIN $d ON b.k = d.k", both },
+        .{ "$a JOIN ($b JOIN $d ON b.k = d.k) ON a.k = b.k", both },
+        .{ "($a JOIN (($b) CROSS JOIN $d) ON a.k = b.k AND b.k = d.k)", both },
+        .{ "$a CROSS JOIN $b ON a.k = b.k JOIN $d ON b.k = d.k", both },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const sql = try std.fmt.allocPrint(t.allocator, "SELECT a.v, b.v AS x, d.v AS y FROM {s}", .{case[0]});
+        defer t.allocator.free(sql);
+        try expect(tables, sql, case[1]);
+    }
+    // Between them `v` is only one table's, and a table outside isn't there.
+    try expect(
+        tables,
+        "SELECT count(*) AS n FROM $a JOIN ((SELECT v AS w FROM $b) AS e JOIN $d ON v = 5) ON a.k = d.k",
+        "{\"n\":3}\n",
+    );
+    try t.expectError(error.UnknownColumn, expect(tables, "SELECT a.v FROM $a JOIN ($b JOIN $d ON a.k = d.k) ON a.k = b.k", ""));
+    try expect(tables, "SELECT count(*) AS n, sum(w) AS s FROM ((SELECT v AS w FROM $b) AS e JOIN $d ON w > 1) AS f", "{\"n\":2,\"s\":5}\n");
+    for ([_][]const u8{ "$a FULL JOIN $b ON a.k = b.k", "$a NATURAL JOIN $b", "$a RIGHT JOIN $b USING (k)" }) |from| {
+        const sql = try std.fmt.allocPrint(t.allocator, "SELECT count(*) AS n FROM {s}", .{from});
+        defer t.allocator.free(sql);
+        try t.expectError(error.UnsupportedJoin, expect(tables, sql, ""));
+    }
+}
+
 test "join: a name with a quote in it is the same name wherever it stands" {
     const b: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 7, 8 } };
     for ([_][]const u8{

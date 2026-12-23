@@ -2125,7 +2125,7 @@ test "plan: JOIN USING handles inner, left, chained, star visibility, and refusa
 
     var p_err: Programs = .{ .arena = a, .parse = parse };
     try t.expectError(error.AmbiguousColumn, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la JOIN lb USING (k, k)", .{}));
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la RIGHT JOIN lb USING (k)", .{}));
+    try t.expectError(error.UnsupportedJoin, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la RIGHT JOIN lb USING (k)", .{}));
 }
 
 test "plan: comma joins bind in FROM order with WHERE equalities attached when the second table arrives" {

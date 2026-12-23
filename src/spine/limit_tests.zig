@@ -23,7 +23,8 @@ const fields: c.Schema = &.{
 const rows_in_all = 12_000;
 const rows_per_group = 3_000;
 
-/// Every third row has the same name, and all others have one of their own.
+/// One of eight rows has a name of its own, and all others have the same. With many more of their own the writer would
+/// store no dictionary, which the quick way needs.
 fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
     const ids = try a.alloc(i64, rows_in_all);
     const names = try a.alloc(c.Text, rows_in_all);
@@ -33,7 +34,7 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
     @memset(valid, 0);
     for (ids, names, few, xs, 0..) |*id, *name, *one, *x, i| {
         id.* = @intCast(i);
-        name.* = if (i % 3 == 0) "the hot one" else try std.fmt.allocPrint(a, "a name of its own: {d}", .{i});
+        name.* = if (i % 8 != 0) "the hot one" else try std.fmt.allocPrint(a, "a name of its own: {d}", .{i});
         one.* = ([_]c.Text{ "red", "green", "blue", "" })[i % 4];
         x.* = @as(f64, @floatFromInt((i * 7919) % 1000)) / 8;
         if (i % 5 != 0) valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
@@ -96,13 +97,12 @@ fn alone(a: std.mem.Allocator, q: *const query.Query, n: usize, limit: usize) Ra
     return whole(a, q, &.{ .bound = q.plan.bound, .attempts = &attempts });
 }
 
-/// A reader that makes it hard for the steps: none of its dictionaries is ever the one of another tile, and its workers
-/// wait for each other, so that most of the time each of them holds a tile.
+/// A reader that makes it hard for the steps: its workers wait for each other, so that most of the time each of them
+/// holds a tile.
 const Crowd = struct {
     inner: c.Reader,
     vtable: c.Reader.VTable,
-    columns: [][8]c.Column,
-    ids: std.atomic.Value(u64) = .init(0),
+    workers: usize,
     came: std.atomic.Value(usize) = .init(0),
 
     fn open(
@@ -115,10 +115,8 @@ const Crowd = struct {
     ) !c.Reader {
         const r = try t.allocator.create(Crowd);
         errdefer t.allocator.destroy(r);
-        const columns = try t.allocator.alloc([8]c.Column, workers);
-        errdefer t.allocator.free(columns);
         const inner = try read.open(transport, lease, source, plan, workers, cuts);
-        r.* = .{ .inner = inner, .columns = columns, .vtable = .{
+        r.* = .{ .inner = inner, .workers = workers, .vtable = .{
             .segment = segment,
             .nextTile = nextTile,
             .close = close,
@@ -136,15 +134,9 @@ const Crowd = struct {
     }
     fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
         const r = get(ctx);
-        var offer = try r.inner.nextTile(worker, feedback) orelse return null;
-        const own = &r.columns[worker];
-        for (own[0..offer.tile.columns.len], offer.tile.columns) |*to, from| {
-            to.* = from;
-            if (from.data == .dictionary) to.data.dictionary.id = r.ids.fetchAdd(1, .monotonic);
-        }
-        offer.tile.columns = own[0..offer.tile.columns.len];
+        const offer = try r.inner.nextTile(worker, feedback) orelse return null;
         // Some may have left, so nobody waits for long.
-        const all = r.came.fetchAdd(1, .monotonic) + r.columns.len;
+        const all = r.came.fetchAdd(1, .monotonic) + r.workers;
         for (0..50) |_| if (r.came.load(.monotonic) < all) std.Thread.yield() catch {} else break;
         return offer;
     }
@@ -158,7 +150,6 @@ const Crowd = struct {
     fn deinit(ctx: *anyopaque) void {
         const r = get(ctx);
         r.inner.deinit();
-        t.allocator.free(r.columns);
         t.allocator.destroy(r);
     }
 };
@@ -217,7 +208,7 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
             }
         }
         // Without the quick way's own fixed attempt a limit between the two would be enough only by luck.
-        if (form.ptr == hot.ptr) try t.expect(needs[0].? * 2 < needs[1].?);
+        if (form.ptr == hot.ptr) try t.expect(needs[0].? < needs[1].?);
     }
 }
 

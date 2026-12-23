@@ -275,6 +275,11 @@ pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Predicate, file: *const
     return bindSyntaxWith(arena, node, r.resolver(), Rules.sql, diag);
 }
 
+pub fn bindSyntaxWithRules(arena: std.mem.Allocator, node: syntax.Predicate, file: *const schema.FileMetaData, rules: Rules, diag: ?*Diag) Error!ast.Filter {
+    const r = SingleTableResolver.init(file);
+    return bindSyntaxWith(arena, node, r.resolver(), rules, diag);
+}
+
 pub fn bindSyntaxWith(arena: std.mem.Allocator, node: syntax.Predicate, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!ast.Filter {
     return bindSyntaxAtWith(arena, node, resolver, rules, diag, 0);
 }

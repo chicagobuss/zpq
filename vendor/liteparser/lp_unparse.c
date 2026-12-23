@@ -301,6 +301,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
             break;
 
         case LP_EXPR_LITERAL_BLOB:
+        case LP_EXPR_FLAG_TOKEN:
             lp_buf_puts(out, node->u.literal.value);
             break;
 
@@ -834,6 +835,7 @@ static void sql_column_constraint(LpNode *node, LpBuf *out) {
                             e->kind == LP_EXPR_LITERAL_BLOB ||
                             e->kind == LP_EXPR_LITERAL_NULL ||
                             e->kind == LP_EXPR_LITERAL_BOOL ||
+                            e->kind == LP_EXPR_FLAG_TOKEN ||
                             (e->kind == LP_EXPR_FUNCTION && e->u.function.is_ctime_kw) ||
                             (e->kind == LP_EXPR_UNARY_OP &&
                              (e->u.unary.op == LP_UOP_MINUS || e->u.unary.op == LP_UOP_PLUS) &&

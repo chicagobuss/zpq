@@ -1570,6 +1570,7 @@ const char *lp_node_kind_name(LpNodeKind kind) {
         case LP_EXPR_LITERAL_BLOB:   return "EXPR_LITERAL_BLOB";
         case LP_EXPR_LITERAL_NULL:   return "EXPR_LITERAL_NULL";
         case LP_EXPR_LITERAL_BOOL:   return "EXPR_LITERAL_BOOL";
+        case LP_EXPR_FLAG_TOKEN:     return "EXPR_FLAG_TOKEN";
         case LP_EXPR_COLUMN_REF:     return "EXPR_COLUMN_REF";
         case LP_EXPR_BINARY_OP:      return "EXPR_BINARY_OP";
         case LP_EXPR_UNARY_OP:       return "EXPR_UNARY_OP";
@@ -1889,6 +1890,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
         case LP_EXPR_LITERAL_STRING:
         case LP_EXPR_LITERAL_BLOB:
         case LP_EXPR_LITERAL_BOOL:
+        case LP_EXPR_FLAG_TOKEN:
             SE(a->u.literal.value, b->u.literal.value);
             break;
 
@@ -2291,6 +2293,7 @@ static void fix_node(FixStack *s, LpNode *node) {
         case LP_EXPR_LITERAL_BLOB:
         case LP_EXPR_LITERAL_NULL:
         case LP_EXPR_LITERAL_BOOL:
+        case LP_EXPR_FLAG_TOKEN:
         case LP_EXPR_COLUMN_REF:
             break;
 
@@ -2757,6 +2760,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
         case LP_EXPR_LITERAL_STRING:
         case LP_EXPR_LITERAL_BLOB:
         case LP_EXPR_LITERAL_BOOL:
+        case LP_EXPR_FLAG_TOKEN:
             n->u.literal.value = CS(node->u.literal.value);
             break;
 
@@ -3150,6 +3154,7 @@ static void walk_children(LpNode *node, WalkStack *s) {
         case LP_EXPR_LITERAL_BLOB:
         case LP_EXPR_LITERAL_NULL:
         case LP_EXPR_LITERAL_BOOL:
+        case LP_EXPR_FLAG_TOKEN:
             break;
 
         case LP_EXPR_COLUMN_REF:

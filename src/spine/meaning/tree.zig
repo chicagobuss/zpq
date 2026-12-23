@@ -101,6 +101,59 @@ pub fn unquoted(name: [*:0]const u8) []const u8 {
     return if ((quote == '"' or quote == '\'' or quote == '`') and all[all.len - 1] == quote) all[1 .. all.len - 1] else all;
 }
 
+fn quotedSegmentLen(s: []const u8) ?usize {
+    if (s.len == 0 or s[0] != '"') return null;
+    var pos: usize = 1;
+    while (pos < s.len) : (pos += 1) {
+        if (s[pos] != '"') continue;
+        if (pos + 1 < s.len and s[pos + 1] == '"') {
+            pos += 1;
+            continue;
+        }
+        return pos + 1;
+    }
+    return null;
+}
+
+pub fn isQuotedPath(name: []const u8) bool {
+    var rest = name;
+    while (true) {
+        const n = quotedSegmentLen(rest) orelse return false;
+        rest = rest[n..];
+        if (rest.len == 0) return true;
+        if (rest[0] != '.') return false;
+        rest = rest[1..];
+    }
+}
+
+pub fn unquoteIdent(name: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, name, " \t");
+    if (trimmed.len < 2 or trimmed[0] != '"' or trimmed[trimmed.len - 1] != '"') return trimmed;
+    const one_plain_segment = quotedSegmentLen(trimmed) == trimmed.len and std.mem.indexOf(u8, trimmed[1 .. trimmed.len - 1], "\"\"") == null;
+    if (isQuotedPath(trimmed) and !one_plain_segment) return trimmed;
+    return trimmed[1 .. trimmed.len - 1];
+}
+
+pub fn quotedPathSegments(arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var rest = name;
+    while (true) {
+        const n = quotedSegmentLen(rest).?;
+        try out.append(arena, try std.mem.replaceOwned(u8, arena, rest[1 .. n - 1], "\"\"", "\""));
+        rest = rest[n..];
+        if (rest.len == 0) return out.toOwnedSlice(arena);
+        rest = rest[1..];
+    }
+}
+
+pub fn unquoteColumnName(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (isQuotedPath(trimmed)) {
+        return std.mem.join(arena, ".", try quotedPathSegments(arena, trimmed));
+    }
+    return unquoteIdent(trimmed);
+}
+
 pub const Walk = enum { children, skip, stop };
 
 /// Visit `root` and what lies under it, parents first. `visitor.enter` may replace the node it is given.
@@ -128,4 +181,19 @@ pub fn walk(root: *Node, visitor: anytype) !void {
     const ended = lp.lp_ast_walk(root, &v);
     if (visit.failed) |err| return err;
     if (ended < 0) return error.OutOfMemory;
+}
+
+/// Attach `--limit` as an `LP_LIMIT` node on `root` (or the final arm of a `UNION ALL` chain).
+pub fn attachLimit(arena: std.mem.Allocator, mem: Memory, root: *Node, limit: usize) error{ OutOfMemory, LimitConflict }!void {
+    var target = root;
+    while (target.kind == lp.LP_COMPOUND_SELECT) {
+        target = target.u.compound.right orelse return;
+    }
+    if (target.kind != lp.LP_STMT_SELECT) return;
+    if (target.u.select.limit != null) return error.LimitConflict;
+    const lim: *Node = lp.lp_node_alloc(mem, lp.LP_LIMIT) orelse return error.OutOfMemory;
+    const count_node: *Node = lp.lp_node_alloc(mem, lp.LP_EXPR_LITERAL_INT) orelse return error.OutOfMemory;
+    count_node.u = .{ .literal = .{ .value = (try std.fmt.allocPrintSentinel(arena, "{d}", .{limit}, 0)).ptr } };
+    lim.u = .{ .limit = .{ .count = count_node, .offset = null } };
+    target.u.select.limit = lim;
 }

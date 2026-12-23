@@ -1432,3 +1432,143 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
         try t.expectEqualStrings("conflict", diag.column.get());
     }
 }
+
+test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
+    const flags = @import("meaning/flags.zig");
+    const admit = @import("meaning/admit.zig");
+    const tree = @import("meaning/tree.zig");
+    const Rules = @import("../core/rules.zig").Rules;
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const FlagTbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = .{ .int = .{} } },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "t_col", .meaning = .text, .nullable = true },
+            .{ .name = "f32", .meaning = .{ .float = .f32 }, .nullable = true },
+            .{ .name = "d", .meaning = .date, .nullable = true },
+            .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "bad", .meaning = .text, .nullable = true },
+            .{ .name = "conflict", .meaning = .text, .nullable = true },
+        };
+        const unsup: []const c.Source.Unsupported = &.{
+            .{ .column = .of(6), .type = "MAP", .reason = .unsupported },
+            .{ .column = .of(7), .type = "conflicting types", .reason = .mismatch },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "ft")) {
+                return .{ .name = "ft", .schema = schema, .unsupported = unsup, .versions = &.{"1"}, .replayable = true };
+            }
+            return describe(null, undefined, name);
+        }
+    };
+
+    const runFlags = struct {
+        fn go(alloc: std.mem.Allocator, mem: *lp.arena_t, fq: flags.FlagQuery, dg: *Diag) !struct { bound: c.Bound, programs: Programs } {
+            var p: Programs = .{ .arena = alloc, .parse = mem, .diag = dg, .rules = Rules.flags };
+            const built = try flags.build(alloc, mem, fq, dg);
+            const bound = try bind.bindNode(alloc, &p, .{ .describe = FlagTbl.desc }, built.node, built.column_set);
+            return .{ .bound = bound, .programs = p };
+        }
+    }.go;
+
+    var diag: Diag = .{};
+
+    // 1. --columns keeps file order, deduplicates, and defers unsupported/mismatched columns until named.
+    const cols_res = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "v,id,v,s" }, &diag);
+    const cols_schema = cols_res.bound.relations[cols_res.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 3), cols_schema.len);
+    try t.expectEqualStrings("id", cols_schema[0].name);
+    try t.expectEqualStrings("s", cols_schema[1].name);
+    try t.expectEqualStrings("v", cols_schema[2].name);
+
+    diag = .{};
+    try t.expectError(error.UnsupportedColumn, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "bad" }, &diag));
+    try t.expect(diag.detail == .unsupported_type);
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "conflict" }, &diag));
+    try t.expectEqualStrings("conflict", diag.column.get());
+
+    // 2. --select requires alias on computed expressions.
+    diag = .{};
+    try t.expectError(error.SelectAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "id + 1" }, &diag));
+    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "v, id + 1 AS x" }, &diag);
+
+    // 3. --filter supports bare words, quoted strings, VARCHAR vs int, FLOAT32 rounding, DATE raw ticks, make_date,
+    //    and refuses unquoted/double-quoted RHS matching a column name on text columns.
+    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "s = foo AND s != 123 AND d >= 19000 AND make_date(id) >= 19000" }, &diag);
+
+    const f32_res = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "f32 = 0.1" }, &diag);
+    var saw_f32_leaf = false;
+    for (f32_res.programs.list.items) |prog| {
+        if (prog.does == .condition and prog.does.condition == .float) {
+            saw_f32_leaf = true;
+            try t.expectEqual(@as(f32, 0.1), prog.does.condition.float.value);
+        }
+    }
+    try t.expect(saw_f32_leaf);
+
+    for ([_][]const u8{ "s = t_col", "s = \"t_col\"" }) |bad_cmp| {
+        diag = .{};
+        try t.expectError(error.BadValue, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = bad_cmp }, &diag));
+        try t.expect(diag.detail == .non_literal_value);
+    }
+
+    // 4. SQL refuses DATE raw ticks and sum(DATE); flags accept both.
+    {
+        var p_sql: Programs = .{ .arena = a, .parse = parse, .diag = &diag, .rules = Rules.sql };
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT id FROM ft WHERE d >= 19000", .{}));
+        try t.expectError(error.UnsupportedType, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT sum(d) FROM ft", .{}));
+    }
+    const date_sum = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = "sum(d)" }, &diag);
+    const date_sum_schema = date_sum.bound.relations[date_sum.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 1), date_sum_schema.len);
+    try t.expectEqualStrings("sum", date_sum_schema[0].name);
+    try t.expect(date_sum_schema[0].meaning.eql(c.Meaning.int128));
+
+    // 5. --group-by + --aggregate default names, empty --aggregate "", --column-order, AmbiguousOutputColumn.
+    const agg_dup = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "sum(id), sum(v)" }, &diag);
+    const agg_dup_s = agg_dup.bound.relations[agg_dup.bound.root.index()].schema;
+    try t.expectEqualStrings("id", agg_dup_s[0].name);
+    try t.expectEqualStrings("sum(id)", agg_dup_s[1].name);
+    try t.expectEqualStrings("sum(v)", agg_dup_s[2].name);
+
+    const agg_empty = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "" }, &diag);
+    try t.expectEqual(@as(usize, 1), agg_empty.bound.relations[agg_empty.bound.root.index()].schema.len);
+
+    const co = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id AS k", .aggregate = "count(*) AS n", .column_order = "n, id" }, &diag);
+    const co_s = co.bound.relations[co.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 2), co_s.len);
+    try t.expectEqualStrings("n", co_s[0].name);
+    try t.expectEqualStrings("k", co_s[1].name);
+
+    diag = .{};
+    try t.expectError(error.AmbiguousOutputColumn, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "count(*) AS id", .column_order = "id" }, &diag));
+    diag = .{};
+    try t.expectError(error.GroupKeyAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1", .aggregate = "count(*)" }, &diag));
+
+    // 6. Unbuilt aggregates remain refused by name.
+    for ([_][]const u8{ "min(v)", "max(v)", "avg(v)", "count_distinct(v)", "avg_state(v)", "bool_or(v)", "count(*) FILTER (WHERE v > 1)" }) |agg_spec| {
+        diag = .{};
+        try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
+        try t.expect(diag.detail == .unsupported);
+    }
+
+    // 7. --limit attaches LP_LIMIT to SQL and reports LimitConflict when SQL already has LIMIT.
+    const sql_no_lim = try admit.parseOne(a, parse, "SELECT id FROM ft", .{});
+    try tree.attachLimit(a, parse, sql_no_lim, 3);
+    var p_lim: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+    const b_lim = try bind.bindNode(a, &p_lim, .{ .describe = FlagTbl.desc }, sql_no_lim, null);
+    var saw_sort_lim = false;
+    for (b_lim.relations) |rel| {
+        if (rel.does == .sort and rel.does.sort.limit == 3) saw_sort_lim = true;
+    }
+    try t.expect(saw_sort_lim);
+    const sql_with_lim = try admit.parseOne(a, parse, "SELECT id FROM ft LIMIT 2", .{});
+    try t.expectError(error.LimitConflict, tree.attachLimit(a, parse, sql_with_lim, 3));
+}

@@ -22,13 +22,31 @@ pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
 }
 
 pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
+    return describeMany(transport, arena, &.{name});
+}
+
+pub fn describeMany(transport: ?*anyopaque, arena: A, inputs: []const []const u8) !C.Source {
+    if (inputs.len == 0) return error.NoFiles;
     const io = std.Io.Threaded.global_single_threaded.io();
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
     const input_format: Snapshot.InputFormat = if (tr) |t| t.input_format else .auto;
     const csv_opts: csv.Options = if (tr) |t| t.csv else .{};
-    const cloud = if (store.isRemote(name)) try store.Transport.of(transport) else null;
-    const paths = if (cloud) |t| try store.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
-    if (paths.len == 0) return error.NoFiles;
+    const first_remote = store.isRemote(inputs[0]);
+    for (inputs[1..]) |inp| {
+        if (store.isRemote(inp) != first_remote) return error.UnsupportedQuery;
+    }
+    const cloud = if (first_remote) try store.Transport.of(transport) else null;
+    var all_paths: std.ArrayList([]const u8) = .empty;
+    for (inputs) |inp| {
+        const expanded = if (cloud) |t|
+            try store.expand(t, arena, inp)
+        else
+            try @import("../../frontend.zig").expandGlob(arena, io, inp, .empty, null);
+        if (expanded.len == 0) return error.NoFiles;
+        try all_paths.appendSlice(arena, expanded);
+    }
+    const paths = all_paths.items;
+    const name = inputs[0];
     const versions = try arena.alloc([]const u8, paths.len);
     const files = try arena.alloc(Snapshot.File, paths.len);
     const metas = try arena.alloc(schema.FileMetaData, paths.len);

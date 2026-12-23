@@ -32,7 +32,7 @@ const Diag = diag_mod.Diag;
 const sql_literals = @import("sql_literals.zig");
 const rules_mod = @import("../rules.zig");
 const resolver_mod = @import("../resolver.zig");
-const Rules = rules_mod.Rules;
+pub const Rules = rules_mod.Rules;
 const Resolver = resolver_mod.Resolver;
 const SingleTableResolver = resolver_mod.SingleTableResolver;
 
@@ -445,6 +445,11 @@ pub fn parseAggSyntaxPrefix(arena: std.mem.Allocator, src: []const u8) error{Out
 pub fn bindSyntax(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, diag: ?*Diag) Error!ast.Expr {
     const r = SingleTableResolver.init(file);
     return bindSyntaxWith(arena, node, r.resolver(), Rules.sql, diag);
+}
+
+pub fn bindSyntaxWithRules(arena: std.mem.Allocator, node: syntax.Expr, file: *const schema.FileMetaData, rules: Rules, diag: ?*Diag) Error!ast.Expr {
+    const r = SingleTableResolver.init(file);
+    return bindSyntaxWith(arena, node, r.resolver(), rules, diag);
 }
 
 pub fn bindSyntaxWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resolver, rules: Rules, diag: ?*Diag) Error!ast.Expr {

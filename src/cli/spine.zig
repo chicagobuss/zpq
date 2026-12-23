@@ -8,7 +8,9 @@ const spine = zpq.spine;
 pub const Format = enum { jsonl, json, csv, parquet };
 
 pub const Options = struct {
-    sql: []const u8,
+    sql: ?[]const u8 = null,
+    flags: ?spine.Query.FlagQuery = null,
+    limit: ?usize = null,
     /// A destination path, or `null` / `"-"` for standard output.
     output: ?[]const u8,
     format: Format = .jsonl,
@@ -36,14 +38,27 @@ pub fn run(
         return error.BadArgs;
     }
 
+    const source: spine.Query.Source = if (options.sql) |sql|
+        .{ .sql = sql }
+    else if (options.flags) |fq|
+        .{ .flags = fq }
+    else
+        return error.BadArgs;
+
     var q: spine.Query = undefined;
-    try q.init(gpa, options.sql, .{
+    q.initSource(gpa, source, options.limit, .{
         .workers = options.workers,
         .memory = options.memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
         .admit = options.admit,
-    }, transport, diag);
+    }, transport, diag) catch |err| {
+        if (err == error.LimitConflict) {
+            std.debug.print("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+            return error.BadArgs;
+        }
+        return err;
+    };
     defer q.deinit();
 
     if (options.explain) {
@@ -569,4 +584,111 @@ test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
             "{\"ax\":40,\"k\":1,\"ak\":1,\"bk\":1}\n",
         out_using_left,
     );
+}
+
+test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semantics" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const p1 = try std.fs.path.join(a, &.{ dir_path, "p1.csv" });
+    defer a.free(p1);
+    const p2 = try std.fs.path.join(a, &.{ dir_path, "p2.csv" });
+    defer a.free(p2);
+    const out_a = try std.fs.path.join(a, &.{ dir_path, "out_a" });
+    defer a.free(out_a);
+    const out_b = try std.fs.path.join(a, &.{ dir_path, "out_b" });
+    defer a.free(out_b);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "p1.csv", .data = "k,s,v,code\n1,hi,10,123\n2,bye,20,456\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "p2.csv", .data = "k,s,v,code\n1,hi,30,123\n3,ok,40,789\n" });
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    // 1. Byte-for-byte parity between flags and SQL across formats (jsonl, json, csv).
+    for ([_]Format{ .jsonl, .json, .csv }) |fmt| {
+        const sql = try std.fmt.allocPrint(a, "SELECT k, v + 1 AS vp FROM '{s}' WHERE v >= 20 LIMIT 1", .{p1});
+        defer a.free(sql);
+        try run(a, io, .{ .sql = sql, .output = out_a, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .select = "k, v + 1 AS vp", .filter = "v >= 20" }, .limit = 1, .output = out_b, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const bytes_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+        defer a.free(bytes_sql);
+        const bytes_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
+        defer a.free(bytes_flags);
+        try std.testing.expectEqualStrings(bytes_sql, bytes_flags);
+    }
+
+    // 2. Multi-file parity (Parquet output re-read as JSONL for comparison).
+    const sql_multi = try std.fmt.allocPrint(a, "SELECT count(*) AS count, sum(v) AS sum FROM '{s}/p*.csv'", .{dir_path});
+    defer a.free(sql_multi);
+    try run(a, io, .{ .sql = sql_multi, .output = out_a, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{ p1, p2 }, .aggregate = "count(*), sum(v)" }, .output = out_b, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const out_ja = try std.fs.path.join(a, &.{ dir_path, "ja.jsonl" });
+    defer a.free(out_ja);
+    const out_jb = try std.fs.path.join(a, &.{ dir_path, "jb.jsonl" });
+    defer a.free(out_jb);
+    const read_a = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_a});
+    defer a.free(read_a);
+    const read_b = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_b});
+    defer a.free(read_b);
+    try run(a, io, .{ .sql = read_a, .output = out_ja, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .sql = read_b, .output = out_jb, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const ja = try tmp.dir.readFileAlloc(io, "ja.jsonl", a, .limited(1 << 20));
+    defer a.free(ja);
+    const jb = try tmp.dir.readFileAlloc(io, "jb.jsonl", a, .limited(1 << 20));
+    defer a.free(jb);
+    try std.testing.expectEqualStrings("{\"count\":4,\"sum\":100}\n", ja);
+    try std.testing.expectEqualStrings(ja, jb);
+
+    // 3. Real Parquet fixture parity.
+    const pq_path = "ci/fixtures/parquet/bloom_keys.parquet";
+    const sql_pq = try std.fmt.allocPrint(a, "SELECT count(*) AS count FROM '{s}'", .{pq_path});
+    defer a.free(sql_pq);
+    try run(a, io, .{ .sql = sql_pq, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{pq_path}, .aggregate = "count(*)" }, .output = out_b, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const pq_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(pq_sql);
+    const pq_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
+    defer a.free(pq_flags);
+    try std.testing.expectEqualStrings(pq_sql, pq_flags);
+
+    // 4. Flags-only behaviors: --columns file-order dedup, bare-word filter, VARCHAR vs number, --limit 0 scalar agg,
+    //    and --group-by with empty --aggregate "".
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "v,k,v", .filter = "s = hi" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_cols = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_cols);
+    try std.testing.expectEqualStrings("{\"k\":1,\"v\":10}\n", got_cols);
+
+    // Make code explicitly text in a CSV so Rules.flags text comparison is exercised at runtime.
+    const txt_path = try std.fs.path.join(a, &.{ dir_path, "txt.csv" });
+    defer a.free(txt_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "txt.csv", .data = "k,code\n1,123\n2,abc\n" });
+    try run(a, io, .{ .flags = .{ .inputs = &.{txt_path}, .columns = "k", .filter = "code = 123" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_vchar = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_vchar);
+    try std.testing.expectEqualStrings("{\"k\":1}\n", got_vchar);
+
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .aggregate = "count(*)" }, .limit = 0, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_lim0 = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_lim0);
+    try std.testing.expectEqualStrings("", got_lim0);
+
+    try run(a, io, .{ .flags = .{ .inputs = &.{ p1, p2 }, .group_by = "k", .aggregate = "" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_keys = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_keys);
+    var key_lines: std.ArrayList([]const u8) = .empty;
+    defer key_lines.deinit(a);
+    var kit = std.mem.tokenizeScalar(u8, got_keys, '\n');
+    while (kit.next()) |ln| try key_lines.append(a, ln);
+    try std.testing.expectEqual(@as(usize, 3), key_lines.items.len);
+
+    // 5. --limit conflicts with SQL LIMIT.
+    const sql_conflict = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' LIMIT 1", .{p1});
+    defer a.free(sql_conflict);
+    try std.testing.expectError(error.BadArgs, run(a, io, .{ .sql = sql_conflict, .limit = 2, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
 }

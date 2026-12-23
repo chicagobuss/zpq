@@ -32,11 +32,15 @@ pub const Catalog = struct {
 
 pub const Error = error{
     AmbiguousColumn,
+    AmbiguousOutputColumn,
     ColumnNotInGroupBy,
     CteDuplicate,
     DuplicateOutputColumn,
     DuplicateTable,
+    EmptyColumnList,
+    GroupKeyAliasRequired,
     SchemaMismatch,
+    SelectAliasRequired,
     SqlParseError,
     UnknownColumn,
     UnsupportedColumn,
@@ -45,8 +49,8 @@ pub const Error = error{
 
 /// Everything in the result lives in `arena`, and the expressions in `programs`.
 ///
-/// The query is parsed and bound once against full source schemas so `*` (and future column-selection clauses) expand
-/// against every name before `prune` drops unused columns and compacts slot indices.
+/// The query is parsed and bound once against full source schemas so `*` (and `--columns` / future column-selection
+/// clauses) expand against every name before `prune` drops unused columns and compacts slot indices.
 pub fn bind(
     arena: std.mem.Allocator,
     programs: *Programs,
@@ -54,8 +58,19 @@ pub fn bind(
     sql: []const u8,
     admit_opts: ?Admit,
 ) !c.Bound {
-    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog };
-    const table = try b.query(try admit.parseOne(arena, programs.parse, sql, admit_opts));
+    return bindNode(arena, programs, catalog, try admit.parseOne(arena, programs.parse, sql, admit_opts), null);
+}
+
+/// Bind an already-parsed `LP_STMT_SELECT` / `LP_COMPOUND_SELECT` tree (from SQL or CLI flags).
+pub fn bindNode(
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    catalog: Catalog,
+    root: *Node,
+    column_set: ?[]const []const u8,
+) !c.Bound {
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set };
+    const table = try b.query(root);
     const relations = try needed(arena, b.relations.items, table.relation);
     try prune(arena, relations, programs);
     return .{
@@ -305,6 +320,8 @@ const Binder = struct {
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
     with: ?*const With = null,
+    /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
+    root_columns: ?[]const []const u8 = null,
 
     // ---- what is refused ----
 
@@ -438,7 +455,9 @@ const Binder = struct {
         for (where_conj.items, used_where) |cond, used| if (!used) try remaining.append(b.arena, cond);
         if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
 
-        const items = try b.selectList(input, s.result_columns);
+        const column_set = b.root_columns;
+        b.root_columns = null;
+        const items = try b.selectList(input, s.result_columns, column_set);
         const keys = list(s.group_by);
         const order = list(s.order_by);
         for (items) |item| try b.resolve(item.node, input.columns, &.{});
@@ -1104,7 +1123,7 @@ const Binder = struct {
                     .count => .{ .name = called, .meaning = c.Meaning.int64 },
                     .sum => .{
                         .name = called,
-                        .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning),
+                        .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning, r.b.programs.rules),
                         .nullable = true,
                     },
                     else => return error.UnsupportedQuery,
@@ -1168,6 +1187,7 @@ const Binder = struct {
                     lp.LP_EXPR_LITERAL_STRING,
                     lp.LP_EXPR_LITERAL_NULL,
                     lp.LP_EXPR_LITERAL_BOOL,
+                    lp.LP_EXPR_FLAG_TOKEN,
                     => true,
                     else => false,
                 };
@@ -1258,7 +1278,7 @@ const Binder = struct {
                     if (args.len != 1) return error.WrongArity;
                     const arg = try b.value(relation, args[0]);
                     const summed = b.programs.of(arg).field;
-                    const out_meaning = try sumMeaning(summed.meaning);
+                    const out_meaning = try sumMeaning(summed.meaning, b.programs.rules);
                     try calls.append(b.arena, .{ .partition_sum = arg });
                     const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
                     try fields.append(b.arena, .{ .name = called, .meaning = out_meaning, .nullable = true });
@@ -1300,7 +1320,8 @@ const Binder = struct {
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
     /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
     /// refused, in a subquery too.
-    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8) ![]const Item {
+        if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
         const starred = for (list(columns)) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
@@ -1339,6 +1360,48 @@ const Binder = struct {
             Diag.setColumn(b.programs.diag, item.name);
             return error.DuplicateOutputColumn;
         };
+        return items.items;
+    }
+
+    /// Resolve `--columns` as a file-order, deduplicated mask over `input.columns`, calling `b.use` only on kept slots.
+    fn selectColumnSet(b: *Binder, input: Table, wanted: []const []const u8) ![]const Item {
+        if (wanted.len == 0) return error.EmptyColumnList;
+        const kept = try b.arena.alloc(bool, input.columns.len);
+        @memset(kept, false);
+        for (wanted) |raw| {
+            const col_name = try tree.unquoteColumnName(b.arena, raw);
+            var matched: ?usize = null;
+            for (input.columns, 0..) |name, slot| {
+                if (!std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
+                if (matched != null) {
+                    Diag.setColumn(b.programs.diag, col_name);
+                    return error.AmbiguousColumn;
+                }
+                matched = slot;
+            }
+            if (matched) |slot| {
+                kept[slot] = true;
+                continue;
+            }
+            for (input.columns) |name| {
+                if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
+                if (name.column.len > col_name.len and name.column[col_name.len] == '.' and
+                    std.ascii.eqlIgnoreCase(name.column[0..col_name.len], col_name))
+                {
+                    try b.use(name);
+                }
+            }
+            Diag.setColumn(b.programs.diag, col_name);
+            return error.UnknownColumn;
+        }
+        var items: std.ArrayList(Item) = .empty;
+        for (input.columns, kept, 0..) |name, keep, slot| {
+            if (!keep) continue;
+            try b.use(name);
+            const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            _ = try b.becomes(one, slot);
+            try items.append(b.arena, .{ .node = one, .name = name.column, .column = name.column });
+        }
         return items.items;
     }
 
@@ -1647,13 +1710,19 @@ const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.s
     .{ "arg_min", null },
     .{ "max_by", null },
     .{ "min_by", null },
+    .{ "bool_or", null },
+    .{ "bool_and", null },
 });
 
-fn sumMeaning(arg: c.Meaning) error{UnsupportedType}!c.Meaning {
+fn sumMeaning(arg: c.Meaning, rules: Programs.Rules) error{UnsupportedType}!c.Meaning {
     return switch (arg) {
         .int => c.Meaning.int128,
         .float => c.Meaning.float64,
         .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
+        .date, .time, .timestamp, .int96 => if (rules.temporalAgg(.sum) == .raw_ticks)
+            c.Meaning.int128
+        else
+            error.UnsupportedType,
         else => return error.UnsupportedType,
     };
 }

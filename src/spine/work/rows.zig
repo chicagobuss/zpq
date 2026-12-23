@@ -181,6 +181,14 @@ inline fn clearBit(bits: []u64, row: usize) void {
 
 pub const valid = C.isSet;
 
+/// Make room for `n` more, in the steps in which a list grows that gets one at a time. So what it has to spare doesn't
+/// depend on how many come at once, which is up to the length of the tiles.
+pub fn reserve(list: anytype, alloc: Allocator, n: usize) !void {
+    var capacity = list.capacity;
+    while (capacity - list.items.len < n) capacity = @TypeOf(list.*).growCapacity(capacity + 1);
+    try list.ensureTotalCapacityPrecise(alloc, capacity);
+}
+
 /// Packed NULL bits for one column. Empty `bits` with `has_null == false`
 /// means every row is present. New words are appended as 0. A NULL's bit is
 /// cleared explicitly.
@@ -200,13 +208,13 @@ pub const NullBits = struct {
 
     fn growZero(self: *NullBits, alloc: Allocator, words: usize) !void {
         if (self.bits.items.len >= words) return;
-        try self.bits.ensureTotalCapacity(alloc, words);
+        try reserve(&self.bits, alloc, words - self.bits.items.len);
         while (self.bits.items.len < words) self.bits.appendAssumeCapacity(0);
     }
 
     pub fn markNull(self: *NullBits, alloc: Allocator, row_idx: usize) !void {
         const needed = wordCount(row_idx + 1);
-        try self.bits.ensureTotalCapacity(alloc, needed);
+        try reserve(&self.bits, alloc, needed -| self.bits.items.len);
         if (!self.has_null) {
             const full_words = row_idx >> 6;
             const rem: u6 = @truncate(row_idx);
@@ -243,7 +251,7 @@ pub const NullBits = struct {
 
     fn beginFromPresent(self: *NullBits, alloc: Allocator, prev_len: usize, total: usize) !void {
         const needed = wordCount(total);
-        try self.bits.ensureTotalCapacity(alloc, needed);
+        try reserve(&self.bits, alloc, needed -| self.bits.items.len);
         if (!self.has_null) {
             const full_words = prev_len >> 6;
             const rem: u6 = @truncate(prev_len);

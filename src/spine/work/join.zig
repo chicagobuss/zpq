@@ -304,11 +304,12 @@ const HeldCols = struct {
         const alloc = self.allocator;
         for (self.cols, columns) |*dst, src| {
             switch (dst.ty) {
-                .boolean => try dst.boolean.appendSlice(alloc, src.data.boolean[0..kept]),
-                .int => try dst.int.appendSlice(alloc, src.data.int[0..kept]),
-                .wide => try dst.wide.appendSlice(alloc, src.data.wide[0..kept]),
-                .double => try dst.double.appendSlice(alloc, src.data.double[0..kept]),
                 .bytes => unreachable,
+                inline else => |lane| {
+                    const list = &@field(dst, @tagName(lane));
+                    try R.reserve(list, alloc, kept);
+                    list.appendSliceAssumeCapacity(@field(src.data, @tagName(lane))[0..kept]);
+                },
             }
             try dst.nulls.appendValid(alloc, self.len, src.valid, kept);
         }
@@ -448,18 +449,23 @@ const BuildStore = struct {
                     return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
                 };
             }
-            if (added > 0) {
-                var first_lane: usize = 0;
-                if (t.keep.len > 0) {
-                    while (first_lane < t.len and !R.valid(t.keep, first_lane)) first_lane += 1;
-                }
-                try w.runs.append(store.alloc, .{
-                    .worker = w.n,
-                    .start = prev_len,
-                    .len = added,
-                    .first = try t.position(first_lane),
-                });
+            if (added == 0) return .{};
+            // A worker reads a segment alone, so what it keeps of one is a single run, however long the tiles are.
+            const runs = w.runs.items;
+            if (runs.len > 0 and runs[runs.len - 1].first.segment == t.segment) {
+                runs[runs.len - 1].len += added;
+                return .{};
             }
+            var first_lane: usize = 0;
+            if (t.keep.len > 0) {
+                while (first_lane < t.len and !R.valid(t.keep, first_lane)) first_lane += 1;
+            }
+            try w.runs.append(store.alloc, .{
+                .worker = w.n,
+                .start = prev_len,
+                .len = added,
+                .first = try t.position(first_lane),
+            });
             return .{};
         }
 

@@ -73,6 +73,7 @@ const queries = [_][]const u8{
     "SELECT DISTINCT few FROM '{s}'",
     "SELECT count(DISTINCT name) AS n FROM '{s}'",
     "SELECT a.id, b.name FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.x > 60",
+    "SELECT a.id, b.x FROM '{s}' a JOIN '{s}' b ON a.id = b.id",
     "SELECT a.id, b.few FROM '{s}' a LEFT JOIN '{s}' b ON a.id = b.id * 2 AND b.x > a.x",
     "SELECT b.few, count(*) AS n FROM '{s}' a JOIN '{s}' b ON a.name = b.name WHERE a.id < 30 GROUP BY b.few",
 };

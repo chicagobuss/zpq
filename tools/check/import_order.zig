@@ -61,6 +61,11 @@ const rules = [_]Rule{
         &.{ "spine/work.zig", "spine/work/" },
         &.{ contract, shapes, passing, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/scratch.zig" },
     },
+    // The one place that writes to a file here. How row groups are laid out it takes from the Parquet writer.
+    .{
+        &.{"spine/output/file.zig"},
+        &.{ "spine/output/parquet.zig", "core/writer/fastpath.zig", "core/remote_url.zig", "core/system.zig", "local_fs.zig" },
+    },
     .{
         &.{"spine/output/"},
         &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig" },

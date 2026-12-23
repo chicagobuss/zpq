@@ -32,6 +32,7 @@ pub const json = @import("output/json.zig");
 pub const csv = @import("output/csv.zig");
 pub const parquet = @import("output/parquet.zig");
 pub const arrow = @import("output/arrow.zig");
+pub const output_file = @import("output/file.zig");
 pub const Restart = @import("output/text.zig").Restart;
 
 test {

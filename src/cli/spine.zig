@@ -309,134 +309,6 @@ fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t,
     };
 }
 
-const FdTarget = struct {
-    fd: zpq.local_fs.fd_t,
-    seekable: bool,
-    share: bool = false,
-    writeback: zpq.local_fs.Writeback = .{},
-
-    fn target(self: *FdTarget) spine.parquet.Target {
-        const can_share = self.share and zpq.local_fs.isRegular(self.fd);
-        return .{
-            .ctx = self,
-            .write = write,
-            .reset = if (self.seekable) reset else null,
-            .copy_range = if (can_share) copyRange else null,
-            .dup_fd = if (can_share) dupFd else null,
-            .close_fd = if (can_share) closeFd else null,
-        };
-    }
-
-    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
-        const self: *FdTarget = @ptrCast(@alignCast(ctx));
-        try zpq.local_fs.writeAll(self.fd, bytes);
-        try self.writeback.advance(self.fd, bytes.len);
-    }
-
-    fn reset(ctx: *anyopaque) anyerror!void {
-        const self: *FdTarget = @ptrCast(@alignCast(ctx));
-        try zpq.local_fs.truncateToStart(self.fd);
-        self.writeback.reset();
-    }
-
-    fn copyRange(
-        ctx: *anyopaque,
-        in_fd: std.posix.fd_t,
-        offset: u64,
-        len: usize,
-        expected_stamp: ?spine.parquet.RawRowGroup.Stamp,
-    ) anyerror!usize {
-        const self: *FdTarget = @ptrCast(@alignCast(ctx));
-        return self.copyRangeWith(in_fd, offset, len, expected_stamp, zpq.local_fs.copyFileRange);
-    }
-
-    fn copyRangeWith(
-        self: *FdTarget,
-        in_fd: std.posix.fd_t,
-        offset: u64,
-        len: usize,
-        expected_stamp: ?spine.parquet.RawRowGroup.Stamp,
-        copier: anytype,
-    ) anyerror!usize {
-        if (expected_stamp) |want| {
-            const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
-            if (!sameStamp(cur, want)) return error.InputChanged;
-        }
-        const block = zpq.core.writer.fastpath.share_block;
-        const end = offset + len;
-        const first = @min(std.mem.alignForward(u64, offset, block), end);
-        const last = @max(std.mem.alignBackward(u64, end, block), first);
-        var done: usize = 0;
-        for ([_]u64{ first, last, end }) |stop| {
-            while (offset + done < stop) {
-                const want_bytes: usize = @intCast(stop - offset - done);
-                const n = copier(in_fd, offset + done, self.fd, want_bytes) catch |e| switch (e) {
-                    error.Unsupported => break,
-                    else => return e,
-                };
-                if (n == 0) break;
-                done += n;
-            }
-            if (offset + done < stop) break;
-        }
-        // Always re-check the source stamp even after a zero-byte transfer: if the source was truncated
-        // between the pre-check and `copy_file_range`, a 0 return must not fall through to mapped bytes.
-        if (expected_stamp) |want| {
-            const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
-            if (!sameStamp(cur, want)) return error.InputChanged;
-        }
-        try self.writeback.advance(self.fd, done);
-        return done;
-    }
-
-    fn dupFd(_: *anyopaque, fd: std.posix.fd_t) ?std.posix.fd_t {
-        if (@import("builtin").os.tag != .linux) return null;
-        const linux = std.os.linux;
-        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        return @intCast(rc);
-    }
-
-    fn closeFd(_: *anyopaque, fd: std.posix.fd_t) void {
-        if (@import("builtin").os.tag == .wasi) return;
-        zpq.local_fs.close(fd);
-    }
-};
-
-fn sameStamp(a: zpq.local_fs.Stamp, b: spine.parquet.RawRowGroup.Stamp) bool {
-    return a.dev == b.dev and a.ino == b.ino and a.size == b.size and
-        a.mtime_sec == b.mtime_sec and a.mtime_nsec == b.mtime_nsec;
-}
-
-/// Whether `out_fd` (still empty, freshly created by zpq) shares blocks with every local input file
-/// (`local_fs.sharesBlocks`, probed once via `FICLONERANGE`). Disabled when `ZPQ_SHARE_BLOCKS=0`.
-fn probeSharesBlocks(env: std.process.Environ, inputs: []const []const u8, out_fd: zpq.local_fs.fd_t) !bool {
-    if (@import("builtin").os.tag != .linux) return false;
-    if (inputs.len == 0) return false;
-    if (zpq.core.system.winEnvValue(env, "ZPQ_SHARE_BLOCKS")) |v| if (std.mem.eql(u8, v, "0")) return false;
-    const out_stamp = zpq.local_fs.fdStamp(out_fd) catch return false;
-    var first_fd: ?zpq.local_fs.fd_t = null;
-    defer if (first_fd) |fd| zpq.local_fs.close(fd);
-    for (inputs) |in_path| {
-        if (zpq.core.remote_url.isRemoteUrl(in_path)) return false;
-        const in_fd = zpq.local_fs.openRead(in_path) catch return false;
-        const in_stamp = zpq.local_fs.fdStamp(in_fd) catch {
-            zpq.local_fs.close(in_fd);
-            return false;
-        };
-        if (in_stamp.dev != out_stamp.dev) {
-            zpq.local_fs.close(in_fd);
-            return false;
-        }
-        if (first_fd == null) {
-            first_fd = in_fd;
-        } else {
-            zpq.local_fs.close(in_fd);
-        }
-    }
-    return zpq.local_fs.sharesBlocks(first_fd.?, out_fd);
-}
-
 fn toStdout(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -454,7 +326,7 @@ fn toStdout(
 }
 
 /// The answer in the format asked for. `how` is for Parquet alone.
-fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how: spine.parquet.Options, to: FdTarget, diag: *zpq.core.diag.Diag) !Ran {
+fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how: spine.parquet.Options, to: spine.output_file.Target, diag: *zpq.core.diag.Diag) !Ran {
     return switch (options.format) {
         .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary),
         .arrow => arrowTo(gpa, q, to.fd, diag, options.summary),
@@ -466,7 +338,7 @@ fn parquetTo(
     gpa: std.mem.Allocator,
     q: *const spine.Query,
     how: spine.parquet.Options,
-    to: FdTarget,
+    to: spine.output_file.Target,
     timed: bool,
 ) !Ran {
     var dst = to;
@@ -597,30 +469,17 @@ fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq
     };
 }
 
-fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]const u8) {
-    var list: std.ArrayList([]const u8) = .empty;
-    errdefer list.deinit(gpa);
-    for (sources) |src| {
-        if (src.paths.len == 0) {
-            try list.append(gpa, src.name);
-        } else {
-            try list.appendSlice(gpa, src.paths);
-        }
-    }
-    return list;
-}
-
 /// The file is there in full or not at all.
 fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, options: Options, how: spine.parquet.Options, diag: *zpq.core.diag.Diag) !Ran {
-    var inputs = try collectInputs(gpa, q.bound.sources);
+    var inputs = try spine.output_file.inputPaths(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = options.fsync };
     defer publication.abort();
     _ = try publication.prepare(io, options.output.?, inputs.items);
-    var to: FdTarget = .{ .fd = publication.fd orelse return error.BadOutputUrl, .seekable = true };
+    var to: spine.output_file.Target = .{ .fd = publication.fd orelse return error.BadOutputUrl, .seekable = true };
     if (options.format == .parquet) {
         const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
-        to.share = try probeSharesBlocks(env, inputs.items, to.fd);
+        to.share = try spine.output_file.sharesBlocks(env, inputs.items, to.fd);
     }
     var ran = try writeTo(gpa, q, options, how, to, diag);
     try publication.commit(io);
@@ -675,13 +534,13 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
     }
 }
 
-test "spine cli: collectInputs uses name when paths is empty" {
+test "spine cli: a source without paths is an input by its name" {
     const FakeSource = struct { name: []const u8, paths: []const []const u8 = &.{} };
     const sources = [_]FakeSource{
         .{ .name = "one.parquet" },
         .{ .name = "*.parquet", .paths = &.{ "a.parquet", "b.parquet" } },
     };
-    var got = try collectInputs(std.testing.allocator, &sources);
+    var got = try spine.output_file.inputPaths(std.testing.allocator, &sources);
     defer got.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), got.items.len);
     try std.testing.expectEqualStrings("one.parquet", got.items[0]);
@@ -2478,7 +2337,7 @@ test "spine cli: zero-byte range transfer with changed source returns InputChang
     Race.dir = tmp.dir;
     Race.io_handle = io;
 
-    var fd_target: FdTarget = .{ .fd = out_fd, .seekable = true, .share = true };
+    var fd_target: spine.output_file.Target = .{ .fd = out_fd, .seekable = true, .share = true };
     try t.expectError(error.InputChanged, fd_target.copyRangeWith(in_fd, 0, payload.len, want, Race.zeroAfterTruncate));
 
     // Restore original size + capture fresh stamp and check the Unsupported 0-byte fallback too.

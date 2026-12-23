@@ -16,7 +16,8 @@ pub fn meaningOf(e: *const schema.SchemaElement) ?types.Meaning {
         return .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } };
     }
     if (e.effectiveLogicalType()) |lt| return switch (lt) {
-        .STRING, .ENUM, .JSON => if (e.type == .BYTE_ARRAY) .text else null,
+        .STRING, .ENUM => if (e.type == .BYTE_ARRAY) .text else null,
+        .JSON => if (e.type == .BYTE_ARRAY) .json else null,
         .BSON => if (e.type == .BYTE_ARRAY) .{ .binary = .{ .always_base64 = true } } else null,
         .UUID => if (e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16) .uuid else null,
         .UNKNOWN => blk: {

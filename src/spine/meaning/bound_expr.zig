@@ -800,7 +800,7 @@ fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meani
                 if (reject_bool) return null;
                 has_bool = true;
             },
-            .text => {
+            .text, .json => {
                 has_str = true;
                 all_same_fixed = false;
             },

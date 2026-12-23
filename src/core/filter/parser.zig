@@ -1108,7 +1108,7 @@ pub const Operand = struct {
 
     fn isString(self: *const Operand) bool {
         if (self.field) |f| return switch (f.meaning) {
-            .text, .binary => true,
+            .text, .json, .binary => true,
             else => false,
         };
         return isStringColumn(&self.elem.?);
@@ -1161,7 +1161,7 @@ pub const Operand = struct {
                 .f32 => .FLOAT,
                 .f16, .f64 => .DOUBLE,
             },
-            .text => .BYTE_ARRAY,
+            .text, .json => .BYTE_ARRAY,
             .binary => |b| if (b.fixed_len != null) .FIXED_LEN_BYTE_ARRAY else .BYTE_ARRAY,
             .null_only => .INT32,
             else => null,
@@ -1209,7 +1209,7 @@ fn columnClassOfMeaning(m: types.Meaning) rules_mod.ColumnClass {
         .date, .time, .timestamp, .int96 => .temporal,
         .int, .null_only => .integer,
         .boolean => .boolean,
-        .text, .binary => .varchar,
+        .text, .json, .binary => .varchar,
     };
 }
 

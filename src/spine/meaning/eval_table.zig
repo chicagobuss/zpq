@@ -1642,7 +1642,7 @@ fn bindCastIntText(a: Operand, extra: CallExtra) ?BindResult(CastIntCtx) {
         else => return null,
     };
     if (ci.target != .i8 and ci.target != .i16 and ci.target != .i32 and ci.target != .i64) return null;
-    if (a.meaning != .text) return null;
+    if (a.meaning != .text and a.meaning != .json) return null;
     return .{
         .meaning = meaningOfIntType(ci.target),
         .ctx = .{ .target = ci.target, .lenient = ci.lenient },
@@ -1695,7 +1695,7 @@ fn bindCastDoubleText(a: Operand, extra: CallExtra) ?BindResult(CastDoubleCtx) {
         .cast_double => |v| v,
         else => return null,
     };
-    if (a.meaning != .text) return null;
+    if (a.meaning != .text and a.meaning != .json) return null;
     return .{
         .meaning = c.Meaning.float64,
         .ctx = .{ .lenient = cd.lenient },
@@ -1995,7 +1995,7 @@ const CastTextBytesCtx = struct { kind: enum { text, blob, uuid } };
 fn bindCastTextBytes(a: Operand, extra: CallExtra) ?BindResult(CastTextBytesCtx) {
     if (extra != .cast_text) return null;
     return switch (a.meaning) {
-        .text => .{ .meaning = .text, .ctx = .{ .kind = .text } },
+        .text, .json => .{ .meaning = .text, .ctx = .{ .kind = .text } },
         .binary => .{ .meaning = .text, .ctx = .{ .kind = .blob } },
         .uuid => .{ .meaning = .text, .ctx = .{ .kind = .uuid } },
         else => null,

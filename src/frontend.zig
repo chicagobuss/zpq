@@ -707,6 +707,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: --bloom-filter applies to written rows, not to an aggregate\n",
             .{},
         ),
+        error.SetOperationTypes => diagnosticPrint(
+            "zpq query: SetOperationTypes: set operation branches have incompatible column types; CAST one side to match\n",
+            .{},
+        ),
         else => if (diag.input) |in|
             diagnosticPrint("zpq query: {s} (input file {s})\n", .{ @errorName(err), zpq.core.remote_url.stripQuery(in) })
         else

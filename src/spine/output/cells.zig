@@ -59,7 +59,7 @@ fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Pl
         .time => |cl| try Style.temporal(w, .{ .kind = .time, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
         .timestamp => |cl| try Style.temporal(w, .{ .kind = .timestamp, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
         .int96 => try Style.temporal(w, .{ .kind = .timestamp, .unit = .ns, .int96 = true }, values.wide[i]),
-        .text => try Style.bytes(w, values.bytes[i], .utf8),
+        .text, .json => try Style.bytes(w, values.bytes[i], .utf8),
         .binary => |b| try Style.bytes(w, values.bytes[i], if (b.always_base64) .base64 else .bytes),
         .uuid => try Style.bytes(w, values.bytes[i], .uuid),
         .interval => try Style.bytes(w, values.bytes[i], .interval),

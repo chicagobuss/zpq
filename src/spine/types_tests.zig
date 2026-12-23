@@ -538,18 +538,22 @@ test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and C
     try t.expectEqualStrings("{\"f\":0.1,\"s\":\"0.1\"}\n", got_txt);
 
     // 2. A FLOAT compared with a BIGINT rounds it to a FLOAT, as DuckDB does: 16777217 equals 16777216.0. A join of
-    // the two says the same, and so does what UNION ALL makes of them.
+    // the two says the same; UNION ALL refuses FLOAT with BIGINT (SetOperationTypes) to match today's setops rules.
     for ([_][2][]const u8{
         .{ "SELECT i FROM '{s}' WHERE f = i", "{\"i\":16777217}\n" },
         .{ "SELECT y.i FROM '{s}' AS x JOIN '{s}' AS y ON x.f = y.i", "{\"i\":16777217}\n" },
         .{ "SELECT y.i FROM '{s}' AS x JOIN '{s}' AS y ON y.i = x.f", "{\"i\":16777217}\n" },
-        .{ "SELECT f AS v FROM '{s}' WHERE i = 0 UNION ALL SELECT i FROM '{s}' WHERE i > 0", "{\"v\":0.1}\n{\"v\":16777216}\n" },
     }) |case| {
         const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", path);
         defer a.free(sql);
         const got = try runJsonl(a, sql, 1);
         defer a.free(got);
         try t.expectEqualStrings(case[1], got);
+    }
+    {
+        const sql = try std.mem.replaceOwned(u8, a, "SELECT f AS v FROM '{s}' WHERE i = 0 UNION ALL SELECT i FROM '{s}' WHERE i > 0", "{s}", path);
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
     }
 }
 
@@ -624,7 +628,8 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         got_grp,
     );
 
-    // 4. Cross-width JOIN (u32 = u64) and UNION ALL (u32 + u64) through the binder's coercion.
+    // 4. Cross-width JOIN (u32 = u64) coerces via commonMeaning; cross-width unsigned UNION ALL refuses with
+    // SetOperationTypes while same-width unsigned UNION ALL succeeds.
     const sql_join = try std.fmt.allocPrint(
         a,
         "SELECT a.u32, b.u64 FROM '{s}' a JOIN '{s}' b ON a.u32 = b.u64",
@@ -635,15 +640,23 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
     defer a.free(got_join);
     try t.expectEqualStrings("{\"u32\":0,\"u64\":0}\n", got_join);
 
-    const sql_union = try std.fmt.allocPrint(
+    const sql_union_diff = try std.fmt.allocPrint(
         a,
         "SELECT u32 AS v FROM '{s}' WHERE u32 = 4294967295 UNION ALL SELECT u64 AS v FROM '{s}' WHERE u64 = 18446744073709551615",
         .{ path, path },
     );
-    defer a.free(sql_union);
-    const got_union = try runJsonl(a, sql_union, 2);
-    defer a.free(got_union);
-    try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":18446744073709551615}\n", got_union);
+    defer a.free(sql_union_diff);
+    try t.expectError(error.SetOperationTypes, runJsonl(a, sql_union_diff, 2));
+
+    const sql_union_same = try std.fmt.allocPrint(
+        a,
+        "SELECT u32 AS v FROM '{s}' WHERE u32 = 4294967295 UNION ALL SELECT u32 AS v FROM '{s}' WHERE u32 = 100",
+        .{ path, path },
+    );
+    defer a.free(sql_union_same);
+    const got_union_same = try runJsonl(a, sql_union_same, 2);
+    defer a.free(got_union_same);
+    try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":100}\n", got_union_same);
 
     // A BIGINT and a UBIGINT have only a wider type in common.
     const signed = try std.mem.replaceOwned(u8, a,
@@ -5198,6 +5211,428 @@ test "spine types: scalar subquery filter specialization hits SIMD and dictionar
             }
             try t.expectEqualSlices(bool, &.{ false, true, true, false }, got_ten.items);
             try t.expectEqualSlices(bool, &.{ false, false, false, false }, got_null.items);
+        }
+    }
+}
+
+test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs refuse with SetOperationTypes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dec10_2: C.Meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } };
+    const dec9_2: C.Meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } };
+    const dec18_6: C.Meaning = .{ .decimal = .{ .precision = 18, .scale = 6 } };
+    const ts_loc: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
+    const ts_utc: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } };
+    const tm_utc: C.Meaning = .{ .time = .{ .unit = .micros, .utc = true } };
+    const tm_loc: C.Meaning = .{ .time = .{ .unit = .micros, .utc = false } };
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "i32", .meaning = C.Meaning.int32 },
+        .{ .name = "u8", .meaning = .{ .int = .{ .bits = 8, .signed = false } } },
+        .{ .name = "u32", .meaning = .{ .int = .{ .bits = 32, .signed = false } } },
+        .{ .name = "fl", .meaning = C.Meaning.float32 },
+        .{ .name = "db", .meaning = C.Meaning.float64 },
+        .{ .name = "dc", .meaning = dec10_2 },
+        .{ .name = "d92", .meaning = dec9_2 },
+        .{ .name = "d186", .meaning = dec18_6 },
+        .{ .name = "s", .meaning = .text },
+        .{ .name = "js", .meaning = .json },
+        .{ .name = "flag", .meaning = .boolean },
+        .{ .name = "dt", .meaning = .date },
+        .{ .name = "ts", .meaning = ts_loc },
+        .{ .name = "ts_utc", .meaning = ts_utc },
+        .{ .name = "tm_utc", .meaning = tm_utc },
+        .{ .name = "tm_loc", .meaning = tm_loc },
+    };
+    const ids = [_]i64{ 1, 2 };
+    const i32s = [_]i64{ 10, 20 };
+    const u8s = [_]i64{ 3, 4 };
+    const u32s = [_]i64{ 30, 40 };
+    const fls = [_]f64{ 1.5, 2.5 };
+    const dbs = [_]f64{ 3.5, 4.5 };
+    const dcs = [_]i64{ 1234, -5678 };
+    const d92s = [_]i64{ 100, 200 };
+    const d186s = [_]i64{ 1000000, 2000000 };
+    const ss = [_]C.Text{ "alpha", "beta" };
+    const jss = [_]C.Text{ "{\"a\":1}", "{\"b\":2}" };
+    const flags = [_]bool{ true, false };
+    const dts = [_]i64{ 19723, 19724 }; // 2024-01-01, 2024-01-02
+    const tss = [_]i64{ 1_704_067_200_000_000, 1_704_153_600_000_000 };
+    const tms = [_]i64{ 3_600_000_000, 7_200_000_000 };
+    try writeParquetFile(a, tmp.dir, "setops.parquet", &fields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &ids } },
+            .{ .data = .{ .int = &i32s } },
+            .{ .data = .{ .int = &u8s } },
+            .{ .data = .{ .int = &u32s } },
+            .{ .data = .{ .double = &fls } },
+            .{ .data = .{ .double = &dbs } },
+            .{ .data = .{ .int = &dcs } },
+            .{ .data = .{ .int = &d92s } },
+            .{ .data = .{ .int = &d186s } },
+            .{ .data = .{ .bytes = &ss } },
+            .{ .data = .{ .bytes = &jss } },
+            .{ .data = .{ .boolean = &flags } },
+            .{ .data = .{ .int = &dts } },
+            .{ .data = .{ .int = &tss } },
+            .{ .data = .{ .int = &tss } },
+            .{ .data = .{ .int = &tms } },
+            .{ .data = .{ .int = &tms } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "setops.parquet", a);
+    defer a.free(path);
+
+    // 1. Bare NULL first/middle/last with DECIMAL(10, 2) must write DECIMAL(10, 2), NOT DECIMAL(21, 2).
+    const dec_queries = [_][]const u8{
+        "SELECT id, 0 AS b, NULL AS x FROM '{s}' UNION ALL SELECT id, 1 AS b, dc AS x FROM '{s}' UNION ALL SELECT id, 2 AS b, dc AS x FROM '{s}' ORDER BY id, b",
+        "SELECT id, 0 AS b, dc AS x FROM '{s}' UNION ALL SELECT id, 1 AS b, NULL AS x FROM '{s}' UNION ALL SELECT id, 2 AS b, dc AS x FROM '{s}' ORDER BY id, b",
+        "SELECT id, 0 AS b, dc AS x FROM '{s}' UNION ALL SELECT id, 1 AS b, dc AS x FROM '{s}' UNION ALL SELECT id, 2 AS b, NULL AS x FROM '{s}' ORDER BY id, b",
+    };
+    inline for (dec_queries) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{ path, path, path });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        const x_col = meta.schema.items[3];
+        try t.expectEqualStrings("x", x_col.name);
+        try t.expectEqual(schema.FieldRepetitionType.OPTIONAL, x_col.repetition_type.?);
+        const dk = decimal.kindFromSchema(&x_col).?;
+        try t.expectEqual(@as(i32, 10), dk.precision);
+        try t.expectEqual(@as(i32, 2), dk.scale);
+    }
+
+    // 2. Bare NULL adopts VARCHAR, BOOLEAN, DATE, TIMESTAMP (first/last/3-way/empty-branch/CTE).
+    {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT id, 0 AS b, NULL AS x FROM '{s}'
+            \\UNION ALL SELECT id, 1 AS b, NULL AS x FROM '{s}'
+            \\UNION ALL SELECT id, 2 AS b, s AS x FROM '{s}'
+            \\ORDER BY id, b
+        , .{ path, path, path });
+        defer a.free(sql);
+        const out = try runJsonl(a, sql, 2);
+        defer a.free(out);
+        try t.expect(std.mem.indexOf(u8, out, "\"x\":null") != null);
+        try t.expect(std.mem.indexOf(u8, out, "\"x\":\"alpha\"") != null);
+        try t.expect(std.mem.indexOf(u8, out, "\"x\":\"beta\"") != null);
+    }
+    {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT count(*) AS n FROM (
+            \\  SELECT NULL AS v FROM '{s}' WHERE id < 0
+            \\  UNION ALL SELECT flag AS v FROM '{s}'
+            \\) WHERE CAST(v AS VARCHAR) = 'true'
+        , .{ path, path });
+        defer a.free(sql);
+        const out = try runJsonl(a, sql, 1);
+        defer a.free(out);
+        try t.expectEqualStrings("{\"n\":1}\n", out);
+    }
+    {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT id, 0 AS b, NULL AS x FROM '{s}'
+            \\UNION ALL SELECT id, 1 AS b, dt AS x FROM '{s}'
+            \\ORDER BY id, b
+        , .{ path, path });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        try t.expect(meta.schema.items[3].effectiveLogicalType().? == .DATE);
+    }
+    {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT id, 0 AS b, NULL AS x FROM '{s}'
+            \\UNION ALL SELECT id, 1 AS b, NULL AS x FROM '{s}'
+            \\UNION ALL SELECT id, 2 AS b, ts AS x FROM '{s}'
+            \\ORDER BY id, b
+        , .{ path, path, path });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        const lt = meta.schema.items[3].effectiveLogicalType().?;
+        try t.expect(lt == .TIMESTAMP);
+        try t.expectEqual(false, lt.TIMESTAMP.isAdjustedToUTC);
+    }
+    {
+        // Bare NULL preserved through CTE into UNION ALL.
+        const sql = try std.fmt.allocPrint(a,
+            \\WITH n AS (SELECT id, NULL AS x FROM '{s}')
+            \\SELECT id, x FROM n UNION ALL SELECT id, s AS x FROM '{s}'
+        , .{ path, path });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        try t.expect(meta.schema.items[2].effectiveLogicalType().? == .STRING);
+    }
+    {
+        // All-NULL UNION ALL stays BIGINT (INT64).
+        const sql = try std.fmt.allocPrint(a, "SELECT NULL AS x FROM '{s}' UNION ALL SELECT NULL AS x FROM '{s}'", .{ path, path });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+    }
+
+    // 3. Column-count mismatch refuses with SetOperationColumns.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT id, s FROM '{s}' UNION ALL SELECT id FROM '{s}'", .{ path, path });
+        defer a.free(sql);
+        try t.expectError(error.SetOperationColumns, runJsonl(a, sql, 1));
+    }
+
+    // 4. Every mismatched pair refused by today's engine refuses with SetOperationTypes.
+    const bad_pairs = [_][]const u8{
+        "SELECT NULL AS v FROM '{s}' UNION ALL SELECT fl AS v FROM '{s}'",
+        "SELECT CAST(NULL AS INTEGER) AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT flag AS v FROM '{s}'",
+        "SELECT flag AS v FROM '{s}' UNION ALL SELECT CAST(NULL AS INTEGER) AS v FROM '{s}' WHERE id < 0",
+        "SELECT id AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT flag AS v FROM '{s}'",
+        "SELECT flag AS v FROM '{s}' UNION ALL SELECT id AS v FROM '{s}' WHERE id < 0",
+        "SELECT id AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT dt AS v FROM '{s}'",
+        "SELECT id AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT ts AS v FROM '{s}'",
+        "SELECT fl AS v FROM '{s}' UNION ALL SELECT db AS v FROM '{s}'",
+        "SELECT d92 AS v FROM '{s}' UNION ALL SELECT d186 AS v FROM '{s}'",
+        "SELECT 999999 AS v FROM '{s}' UNION ALL SELECT dc AS v FROM '{s}'",
+        "SELECT u8 AS v FROM '{s}' UNION ALL SELECT u32 AS v FROM '{s}'",
+        "SELECT u32 AS v FROM '{s}' UNION ALL SELECT i32 AS v FROM '{s}'",
+        "SELECT s AS v FROM '{s}' UNION ALL SELECT js AS v FROM '{s}'",
+        "SELECT ts_utc AS v FROM '{s}' UNION ALL SELECT ts AS v FROM '{s}'",
+        "SELECT tm_utc AS v FROM '{s}' UNION ALL SELECT tm_loc AS v FROM '{s}'",
+        "SELECT dt AS v FROM '{s}' UNION ALL SELECT id AS v FROM '{s}'",
+        "SELECT dt AS v FROM '{s}' UNION ALL SELECT ts AS v FROM '{s}'",
+        "SELECT s AS v FROM '{s}' UNION ALL SELECT id AS v FROM '{s}'",
+    };
+    inline for (bad_pairs) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{ path, path });
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
+    }
+    // 3-way: bare NULL + empty typed INT locks column to INT, then BOOLEAN refuses with SetOperationTypes.
+    {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT NULL AS v FROM '{s}'
+            \\UNION ALL SELECT id AS v FROM '{s}' WHERE id < 0
+            \\UNION ALL SELECT flag AS v FROM '{s}'
+        , .{ path, path, path });
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
+    }
+
+    // 5. JSON logical type preserved across UNION ALL on v1/v2/dual fixtures, and text vs JSON refused.
+    for ([_][2][]const u8{
+        .{ "ci/fixtures/parquet/union_ann_v1.parquet", "ci/fixtures/parquet/union_ann_v2.parquet" },
+        .{ "ci/fixtures/parquet/union_ann_v2_dual.parquet", "ci/fixtures/parquet/union_ann_v1.parquet" },
+    }) |pair| {
+        const sql = try std.fmt.allocPrint(a,
+            \\SELECT id, ts_us, ts_ms, tm_us, tm_ms, u32, u8, js FROM '{s}'
+            \\UNION ALL SELECT id, ts_us, ts_ms, tm_us, tm_ms, u32, u8, js FROM '{s}'
+            \\ORDER BY id
+        , .{ pair[0], pair[1] });
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        const js_col = meta.schema.items[8];
+        try t.expectEqualStrings("js", js_col.name);
+        try t.expect(js_col.effectiveLogicalType().? == .JSON);
+        try t.expectEqual(schema.ConvertedType.JSON, js_col.converted_type.?);
+    }
+    // COALESCE(js, js), COALESCE(js, 'x'), and CAST(js AS VARCHAR) all yield STRING (matching shipping).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT COALESCE(js, js) AS j, COALESCE(js, 'x') AS t1, CAST(js AS VARCHAR) AS t2 FROM '{s}'", .{path});
+        defer a.free(sql);
+        const out = try runParquet(a, sql, false, 1);
+        defer a.free(out.bytes);
+        var meta = try metadata.open(a, out.bytes);
+        defer meta.deinit(a);
+        try t.expect(meta.schema.items[1].effectiveLogicalType().? == .STRING);
+        try t.expect(meta.schema.items[2].effectiveLogicalType().? == .STRING);
+        try t.expect(meta.schema.items[3].effectiveLogicalType().? == .STRING);
+    }
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT s AS v FROM '{s}' UNION ALL SELECT js FROM 'ci/fixtures/parquet/union_ann_v2_dual.parquet'",
+            .{path},
+        );
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
+    }
+
+    // 6. Folded all-NULL calls (COALESCE/LEAST/GREATEST) are NOT bare SQL NULL literals and refuse SetOperationTypes,
+    //    while actual bare NULL succeeds.
+    const folded_nulls = [_][]const u8{
+        "SELECT COALESCE(NULL, NULL) AS v FROM '{s}' UNION ALL SELECT flag AS v FROM '{s}'",
+        "SELECT flag AS v FROM '{s}' UNION ALL SELECT COALESCE(NULL, NULL) AS v FROM '{s}'",
+        "SELECT LEAST(NULL, NULL) AS v FROM '{s}' UNION ALL SELECT flag AS v FROM '{s}'",
+        "SELECT flag AS v FROM '{s}' UNION ALL SELECT LEAST(NULL, NULL) AS v FROM '{s}'",
+        "SELECT GREATEST(NULL, NULL) AS v FROM '{s}' UNION ALL SELECT flag AS v FROM '{s}'",
+        "SELECT flag AS v FROM '{s}' UNION ALL SELECT GREATEST(NULL, NULL) AS v FROM '{s}'",
+    };
+    inline for (folded_nulls) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{ path, path });
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
+    }
+
+    // 7. Empty and filled signed-integer branches get the same bind-time SetOperationTypes refusal against VARCHAR
+    //    and DECIMAL, while explicit CAST succeeds with and without rows.
+    const empty_or_filled_refuse = [_][]const u8{
+        "SELECT id AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT s AS v FROM '{s}'",
+        "SELECT id AS v FROM '{s}' UNION ALL SELECT s AS v FROM '{s}'",
+        "SELECT id AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT dc AS v FROM '{s}'",
+        "SELECT id AS v FROM '{s}' UNION ALL SELECT dc AS v FROM '{s}'",
+    };
+    inline for (empty_or_filled_refuse) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{ path, path });
+        defer a.free(sql);
+        try t.expectError(error.SetOperationTypes, runJsonl(a, sql, 1));
+    }
+    const empty_or_filled_cast = [_][]const u8{
+        "SELECT CAST(id AS VARCHAR) AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT s AS v FROM '{s}'",
+        "SELECT CAST(id AS VARCHAR) AS v FROM '{s}' UNION ALL SELECT s AS v FROM '{s}'",
+        "SELECT CAST(id AS DECIMAL(10, 2)) AS v FROM '{s}' WHERE id < 0 UNION ALL SELECT dc AS v FROM '{s}'",
+        "SELECT CAST(id AS DECIMAL(10, 2)) AS v FROM '{s}' UNION ALL SELECT dc AS v FROM '{s}'",
+    };
+    inline for (empty_or_filled_cast) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{ path, path });
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 1);
+        defer a.free(got);
+        try t.expect(got.len > 0);
+    }
+
+    // 8. JSON columns participate in --filter column-name clash rejection (`js = id`, `js IN (id)`, `js BETWEEN id AND id`)
+    //    while single-quoted `js = 'id'` is accepted.
+    for ([_][]const u8{ "js = id", "js IN (id)", "js BETWEEN id AND id" }) |flt| {
+        var q: Query = undefined;
+        try t.expectError(error.BadValue, q.initSource(
+            a,
+            .{ .flags = .{ .inputs = &.{"ci/fixtures/parquet/union_ann_v2_dual.parquet"}, .filter = flt } },
+            null,
+            .{ .workers = 1 },
+            null,
+            null,
+        ));
+    }
+    {
+        var q: Query = undefined;
+        try q.initSource(
+            a,
+            .{ .flags = .{ .inputs = &.{"ci/fixtures/parquet/union_ann_v2_dual.parquet"}, .filter = "js = 'id'" } },
+            null,
+            .{ .workers = 1 },
+            null,
+            null,
+        );
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+        _ = try q.run(a, sink.sink());
+    }
+
+    // 9. Required vs optional plain kinds refuse SetOperationNullability, and signed INT8..64 widen to BIGINT (INT64)
+    //    both in written Parquet schema and in outer arithmetic.
+    {
+        const req_fields = [_]C.Field{
+            .{ .name = "i8", .meaning = C.Meaning.int8, .nullable = false },
+            .{ .name = "i16", .meaning = C.Meaning.int16, .nullable = false },
+            .{ .name = "i32", .meaning = C.Meaning.int32, .nullable = false },
+            .{ .name = "fl", .meaning = C.Meaning.float32, .nullable = false },
+            .{ .name = "u32", .meaning = C.Meaning.uint32, .nullable = false },
+            .{ .name = "js", .meaning = .json, .nullable = false },
+        };
+        const opt_fields = [_]C.Field{
+            .{ .name = "i8", .meaning = C.Meaning.int8, .nullable = true },
+            .{ .name = "i16", .meaning = C.Meaning.int16, .nullable = true },
+            .{ .name = "i32", .meaning = C.Meaning.int32, .nullable = true },
+            .{ .name = "fl", .meaning = C.Meaning.float32, .nullable = true },
+            .{ .name = "u32", .meaning = C.Meaning.uint32, .nullable = true },
+            .{ .name = "js", .meaning = .json, .nullable = true },
+        };
+        const v_i8 = [_]i64{7};
+        const v_i16 = [_]i64{300};
+        const v_i32 = [_]i64{std.math.maxInt(i32)};
+        const v_fl = [_]f64{1.5};
+        const v_u32 = [_]i64{42};
+        const v_js = [_]C.Text{"{\"ok\":true}"};
+        const one_tile: C.Tile = .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &v_i8 } },
+                .{ .data = .{ .int = &v_i16 } },
+                .{ .data = .{ .int = &v_i32 } },
+                .{ .data = .{ .double = &v_fl } },
+                .{ .data = .{ .int = &v_u32 } },
+                .{ .data = .{ .bytes = &v_js } },
+            },
+        };
+        try writeParquetFile(a, tmp.dir, "setops_req.parquet", &req_fields, one_tile);
+        try writeParquetFile(a, tmp.dir, "setops_opt.parquet", &opt_fields, one_tile);
+        const req_path = try tmp.dir.realPathFileAlloc(futex_io, "setops_req.parquet", a);
+        defer a.free(req_path);
+        const opt_path = try tmp.dir.realPathFileAlloc(futex_io, "setops_opt.parquet", a);
+        defer a.free(opt_path);
+
+        // Plain kinds (FLOAT, UINT32, JSON) refuse SetOperationNullability when nullability differs.
+        inline for ([_][]const u8{
+            "SELECT fl FROM '{s}' UNION ALL SELECT fl FROM '{s}'",
+            "SELECT u32 FROM '{s}' UNION ALL SELECT u32 FROM '{s}'",
+            "SELECT js FROM '{s}' UNION ALL SELECT js FROM '{s}'",
+        }) |tmpl| {
+            const sql_ro = try std.fmt.allocPrint(a, tmpl, .{ req_path, opt_path });
+            defer a.free(sql_ro);
+            try t.expectError(error.SetOperationNullability, runJsonl(a, sql_ro, 1));
+            const sql_or = try std.fmt.allocPrint(a, tmpl, .{ opt_path, req_path });
+            defer a.free(sql_or);
+            try t.expectError(error.SetOperationNullability, runJsonl(a, sql_or, 1));
+            const sql_rr = try std.fmt.allocPrint(a, tmpl, .{ req_path, req_path });
+            defer a.free(sql_rr);
+            const ok = try runJsonl(a, sql_rr, 1);
+            defer a.free(ok);
+            try t.expect(ok.len > 0);
+        }
+
+        // Signed INT8..64 widen to INT64 (BIGINT) in -o schema and outer arithmetic (no i32 overflow).
+        inline for ([_][]const u8{
+            "SELECT i32 AS x FROM '{s}' UNION ALL SELECT i32 AS x FROM '{s}'",
+            "SELECT i16 AS x FROM '{s}' UNION ALL SELECT i8 AS x FROM '{s}'",
+            "SELECT NULL AS x FROM '{s}' UNION ALL SELECT i8 AS x FROM '{s}'",
+        }) |tmpl| {
+            const sql = try std.fmt.allocPrint(a, tmpl, .{ req_path, opt_path });
+            defer a.free(sql);
+            const out = try runParquet(a, sql, false, 1);
+            defer a.free(out.bytes);
+            var meta = try metadata.open(a, out.bytes);
+            defer meta.deinit(a);
+            try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+        }
+        {
+            const sql = try std.fmt.allocPrint(
+                a,
+                "SELECT x + 1 AS ans FROM (SELECT i32 AS x FROM '{s}' UNION ALL SELECT i32 AS x FROM '{s}') t",
+                .{ req_path, opt_path },
+            );
+            defer a.free(sql);
+            const got = try runJsonl(a, sql, 1);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"ans\":2147483648}\n{\"ans\":2147483648}\n", got);
         }
     }
 }

@@ -39,6 +39,7 @@ pub const Meaning = union(enum) {
     timestamp: Clock,
     int96,
     text,
+    json,
     binary: Binary,
     uuid,
     interval,
@@ -73,7 +74,7 @@ pub const Meaning = union(enum) {
             .decimal => |d| if (d.precision <= 18) .int else .wide,
             .date, .time, .timestamp => .int,
             .int96 => .wide,
-            .text, .binary, .uuid, .interval => .bytes,
+            .text, .json, .binary, .uuid, .interval => .bytes,
         };
     }
 

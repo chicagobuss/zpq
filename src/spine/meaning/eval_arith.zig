@@ -725,7 +725,7 @@ fn evalVal(
     }
 }
 
-fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.Column {
+pub fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.Column {
     switch (val) {
         .column => |col| return col,
         .null_const => {

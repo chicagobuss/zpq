@@ -50,6 +50,9 @@ pub const Error = error{
     MixedSelectNotSupported,
     SchemaMismatch,
     SelectAliasRequired,
+    SetOperationColumns,
+    SetOperationNullability,
+    SetOperationTypes,
     SqlParseError,
     SubqueryNotSupported,
     TypeMismatch,
@@ -407,6 +410,8 @@ pub const Name = struct {
     origin: usize = 0,
     /// True if a LEFT or RIGHT JOIN may leave this column's table without a match.
     optional: bool = false,
+    /// True when this column comes strictly from a bare SQL `NULL` literal (no type of its own until unified).
+    bare_null: bool = false,
 
     fn readable(name: Name) bool {
         return name.unsupported == null and !name.conflicting;
@@ -535,27 +540,47 @@ const Binder = struct {
         const right = if (alike) right_ else try b.withoutGroups(right_);
         const l = b.schemaOf(left.relation);
         const r = b.schemaOf(right.relation);
-        if (l.len != r.len) return b.unsupported("UNION ALL of different numbers of columns");
+        if (l.len != r.len) return error.SetOperationColumns;
         const schema = try b.arena.dupe(c.Field, l);
+        const columns = try b.arena.dupe(Name, left.columns);
         var coerce_l = false;
         var coerce_r = false;
-        for (schema, l, r) |*field, lf, rf| {
-            const common = commonMeaning(lf.meaning, rf.meaning) orelse return b.unsupported("UNION ALL of different types");
-            field.meaning = common;
-            field.nullable = lf.nullable or rf.nullable;
-            if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
-            if (Programs.needsCoerce(rf.meaning, common)) coerce_r = true;
+        for (schema, columns, l, r, left.columns, right.columns) |*field, *out_name, lf, rf, ln, rn| {
+            if (ln.bare_null and rn.bare_null) {
+                field.meaning = setOpNormalizeInt(lf.meaning);
+                field.nullable = true;
+                out_name.bare_null = true;
+            } else if (ln.bare_null) {
+                if (!setOpTakesNullLiteral(rf.meaning)) return error.SetOperationTypes;
+                const adopted = setOpNormalizeInt(rf.meaning);
+                field.meaning = adopted;
+                field.nullable = true;
+                out_name.bare_null = false;
+                if (!lf.meaning.eql(adopted)) coerce_l = true;
+            } else if (rn.bare_null) {
+                if (!setOpTakesNullLiteral(lf.meaning)) return error.SetOperationTypes;
+                const adopted = setOpNormalizeInt(lf.meaning);
+                field.meaning = adopted;
+                field.nullable = true;
+                out_name.bare_null = false;
+                if (!rf.meaning.eql(adopted)) coerce_r = true;
+            } else {
+                const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return error.SetOperationTypes;
+                if (!setOpTakesNullLiteral(common) and lf.nullable != rf.nullable) return error.SetOperationNullability;
+                field.meaning = common;
+                field.nullable = lf.nullable or rf.nullable;
+                out_name.bare_null = false;
+                if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
+                if (Programs.needsCoerce(rf.meaning, common)) coerce_r = true;
+            }
+            out_name.whole = out_name.whole or rn.whole;
+            out_name.lost = out_name.lost or rn.lost;
+            const lacks = try b.arena.dupe(bool, out_name.lacks);
+            for (lacks, rn.lacks) |*one, too| one.* = one.* or too;
+            out_name.lacks = lacks;
         }
-        const l_rel = if (coerce_l) try b.coerceRelation(left.relation, schema) else left.relation;
-        const r_rel = if (coerce_r) try b.coerceRelation(right.relation, schema) else right.relation;
-        const columns = try b.arena.dupe(Name, left.columns);
-        for (columns, right.columns) |*name, other| {
-            name.whole = name.whole or other.whole;
-            name.lost = name.lost or other.lost;
-            const lacks = try b.arena.dupe(bool, name.lacks);
-            for (lacks, other.lacks) |*one, too| one.* = one.* or too;
-            name.lacks = lacks;
-        }
+        const l_rel = if (coerce_l) try b.coerceRelation(left.relation, left.columns, schema) else left.relation;
+        const r_rel = if (coerce_r) try b.coerceRelation(right.relation, right.columns, schema) else right.relation;
         return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = columns };
     }
 
@@ -581,12 +606,15 @@ const Binder = struct {
         return .{ .relation = relation, .columns = columns.items };
     }
 
-    fn coerceRelation(b: *Binder, input: c.RelationId, target: c.Schema) !c.RelationId {
+    fn coerceRelation(b: *Binder, input: c.RelationId, src_names: []const Name, target: c.Schema) !c.RelationId {
         const src = b.schemaOf(input);
         const proj = try b.arena.alloc(c.ProgramId, target.len);
-        for (proj, target, 0..) |*dst, field, slot| {
+        for (proj, target, src_names, 0..) |*dst, field, name, slot| {
             const col = try b.programs.column(src, slot);
-            dst.* = try b.programs.coerce(col, field.meaning);
+            dst.* = if (name.bare_null and !src[slot].meaning.eql(field.meaning))
+                try b.programs.coerceNull(col, field.meaning)
+            else
+                try b.programs.coerce(col, field.meaning);
         }
         return b.add(&.{input}, target, .{ .rows = .{ .project = proj } });
     }
@@ -644,9 +672,19 @@ const Binder = struct {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
             var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node };
             try walk(item.node, &lookup);
-            if (item.from == null) if (slotOf(item.node)) |slot| if (slot < scalar_slot) {
-                item.from = .{ .column = item.name, .conflicting = input.columns[slot].conflicting };
-            };
+            if (item.from == null) {
+                if (slotOf(item.node)) |slot| {
+                    if (slot < scalar_slot) {
+                        item.from = .{
+                            .column = item.name,
+                            .conflicting = input.columns[slot].conflicting,
+                            .bare_null = input.columns[slot].bare_null,
+                        };
+                    }
+                } else if (item.node.kind == lp.LP_EXPR_LITERAL_NULL) {
+                    item.from = .{ .column = item.name, .bare_null = true };
+                }
+            }
         }
         if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
         var all_keys: Nodes = .empty;
@@ -2560,6 +2598,7 @@ fn meaningLabel(m: c.Meaning) []const u8 {
         .timestamp => "TIMESTAMP",
         .int96 => "INT96",
         .text => "VARCHAR",
+        .json => "JSON",
         .binary => "BLOB",
         .uuid => "UUID",
         .interval => "INTERVAL",
@@ -2651,6 +2690,38 @@ const Digits = struct {
         };
     }
 };
+
+/// Signed integer results up to 64 bits widen to BIGINT across set operations (`docs/capabilities.md`), keeping INT128 separate.
+fn setOpNormalizeInt(m: c.Meaning) c.Meaning {
+    return if (m == .int and m.int.signed and m.int.bits <= 64) c.Meaning.int64 else m;
+}
+
+/// Types a bare SQL `NULL` literal adopts across `UNION ALL`, matching `engine/setops.zig`.
+/// Types where this returns false are shipping `.plain` kinds that also require matching nullability (`SetOperationNullability`).
+fn setOpTakesNullLiteral(m: c.Meaning) bool {
+    return switch (m) {
+        .int => |i| i.signed,
+        .float => |f| f == .f64,
+        .decimal, .text, .boolean, .date => true,
+        .timestamp => |t| !t.utc and t.unit == .micros,
+        else => false,
+    };
+}
+
+/// Strict set-operation type unification for non-bare-NULL branches, matching `engine/setops.zig`.
+/// Unlike `commonMeaning` (joins), normalizes signed INT8..64 to BIGINT and refuses FLOAT/DOUBLE, differing DECIMALs,
+/// INT/DECIMAL, unsigned/signed, differing unsigned widths, and text/JSON.
+fn setOpCommonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
+    const na = setOpNormalizeInt(a);
+    const nb = setOpNormalizeInt(b);
+    if (na.eql(nb)) return na;
+    if (na == .int and nb == .int and na.int.signed and nb.int.signed) {
+        return if (na.int.bits >= nb.int.bits) na else nb;
+    }
+    if (na == .int and na.int.signed and na.int.bits <= 64 and nb == .float and nb.float == .f64) return c.Meaning.float64;
+    if (nb == .int and nb.int.signed and nb.int.bits <= 64 and na == .float and na.float == .f64) return c.Meaning.float64;
+    return null;
+}
 
 /// The type two columns are compared or combined as, null where we have none. `Programs.coerce` takes them there.
 fn commonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {

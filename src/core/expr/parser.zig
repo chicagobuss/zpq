@@ -2181,7 +2181,7 @@ fn bindFieldColRef(col_idx: usize, field: types.Field, elem_phys: ?schema.Type) 
             cr.dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
             cr.physical_type = elem_phys orelse cr.dec.?.physical();
         },
-        .text => {
+        .text, .json => {
             cr.physical_type = .BYTE_ARRAY;
             cr.expr_type = .str;
             cr.bytes = .text;

@@ -466,6 +466,18 @@ pub const Programs = struct {
         });
     }
 
+    /// Re-type a bare SQL `NULL` literal column to `to`, materializing an all-null column in `to.lane()`.
+    pub fn coerceNull(p: *Programs, input: c.ProgramId, to: c.Meaning) !c.ProgramId {
+        const src = p.of(input);
+        return p.add(.{
+            .does = .{ .coerce = .{ .input = input, .from = .null_only, .to = to } },
+            .field = .{ .name = src.field.name, .meaning = to, .nullable = true },
+            .reads = src.reads,
+            .read_meanings = src.read_meanings,
+            .wants = src.wants,
+        });
+    }
+
     /// True if converting `from` to `to` changes runtime representation (scale, lane, or int/dec -> double).
     pub fn needsCoerce(from: c.Meaning, to: c.Meaning) bool {
         if (from.eql(to)) return false;
@@ -663,7 +675,7 @@ pub const Programs = struct {
                 const slot = tree.slotOf(l) orelse return;
                 if (slot >= fs.len) return;
                 const m = fs[slot].meaning;
-                if (m != .text and m != .binary) return;
+                if (m != .text and m != .json and m != .binary) return;
                 const tok = std.mem.span(r.u.literal.value);
                 if (tok.len == 0 or tok[0] == '\'' or std.ascii.eqlIgnoreCase(tok, "NULL")) return;
                 const unq = tree.unquoteIdent(tok);
@@ -1468,7 +1480,8 @@ fn scalarCompareLeaf(
             };
             break :blk .{ .decimal = .{ .col_idx = col_idx, .op = op, .value = sv } };
         },
-        .text, .binary, .uuid => if (std.meta.activeTag(scalar_m) == std.meta.activeTag(real_m) and val == .bytes)
+        .text, .json, .binary, .uuid => if ((std.meta.activeTag(scalar_m) == std.meta.activeTag(real_m) or
+            ((real_m == .text or real_m == .json) and (scalar_m == .text or scalar_m == .json))) and val == .bytes)
             .{ .string = .{ .col_idx = col_idx, .op = op, .value = val.bytes } }
         else
             null,
@@ -1593,6 +1606,7 @@ fn coerceColumn(
     to: c.Meaning,
 ) !c.Column {
     if (col.data == .omitted) return error.ColumnNotRead;
+    if (from == .null_only) return eval_arith.materializeVal(a, .null_const, to.lane(), n);
     if (col.data == .dictionary) {
         const d = col.data.dictionary;
         const plain_vals = try coercePlain(a, d.values, &.{}, &.{}, from, to);
@@ -1608,7 +1622,6 @@ fn coerceColumn(
         .dictionary, .omitted => unreachable,
     };
     const out = try coercePlain(a, src_plain, col.valid, keep, from, to);
-    _ = n;
     return .{ .valid = col.valid, .data = switch (out) {
         .boolean => |v| .{ .boolean = v },
         .int => |v| .{ .int = v },

@@ -499,7 +499,7 @@ pub const ParquetSink = struct {
                     }
                     break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
                 },
-                .text, .binary, .uuid, .interval => blk: {
+                .text, .json, .binary, .uuid, .interval => blk: {
                     const strs = try aa.alloc([]const u8, n);
                     for (strs, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.bytes else "";
                     break :blk .{ .string = .{ .values = strs, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
@@ -744,9 +744,10 @@ fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
         else
             false,
         .text => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| switch (lt) {
-            .STRING, .ENUM, .JSON => true,
+            .STRING, .ENUM => true,
             else => false,
         } else false,
+        .json => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| lt == .JSON else false,
         .binary => |b| blk: {
             if (b.fixed_len) |len| {
                 if (e.type != .FIXED_LEN_BYTE_ARRAY or e.type_length != @as(i32, @intCast(len))) break :blk false;
@@ -804,7 +805,7 @@ fn canEncodeAs(e: *const schema.SchemaElement, f: C.Field) bool {
         .date => e.type == .INT32,
         .time => |cl| if (cl.unit == .millis) e.type == .INT32 else e.type == .INT64,
         .timestamp => e.type == .INT64,
-        .text => e.type == .BYTE_ARRAY,
+        .text, .json => e.type == .BYTE_ARRAY,
         .binary => |b| if (b.fixed_len) |len|
             e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == @as(i32, @intCast(len))
         else
@@ -984,6 +985,11 @@ fn buildSchemaElement(f: C.Field) schema.SchemaElement {
             e.type = .BYTE_ARRAY;
             e.converted_type = .UTF8;
             e.logical_type = .{ .STRING = .{} };
+        },
+        .json => {
+            e.type = .BYTE_ARRAY;
+            e.converted_type = .JSON;
+            e.logical_type = .{ .JSON = .{} };
         },
         .binary => |b| {
             if (b.fixed_len) |len| {

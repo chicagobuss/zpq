@@ -689,7 +689,7 @@ pub const Comparand = enum {
                 .nanos => .ts_ns,
             },
             .int96 => .ts_ns,
-            .text, .binary => .string,
+            .text, .json, .binary => .string,
             .uuid => .uuid,
             .interval => .interval,
         };

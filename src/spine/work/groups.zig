@@ -129,7 +129,7 @@ const Cells = struct {
 
 /// Where a group's keys and totals stand. They are made of whole words, in one record or in two.
 pub const Layout = struct {
-    keys: []const Key,
+    keys: []Key,
     totals: []const Total,
     answers: []const c.Answer,
     /// Shared distinct sets: one per unique `(arg, filter, lane)` among distinct totals.
@@ -139,7 +139,8 @@ pub const Layout = struct {
     /// How long a group's records are.
     words: [2]usize,
 
-    const Key = struct { lane: c.Lane, in: Words };
+    /// `follows`: from the others, so two groups that have those in common have this one too.
+    const Key = struct { lane: c.Lane, in: Words, follows: bool = false };
     const Total = struct { keep: totals_of.Keep, in: Words };
     const Words = struct { record: u1, at: usize };
 
@@ -227,6 +228,12 @@ pub const Layout = struct {
             .total_distinct = total_distinct,
             .words = words,
         };
+    }
+
+    /// From now on these keys alone tell the groups apart. Whoever hashes a key has to go by the same ones.
+    pub fn onlyBy(layout: *Layout, enough: []const u32) void {
+        for (layout.keys) |*key| key.follows = true;
+        for (enough) |key| layout.keys[key].follows = false;
     }
 
     pub fn isDistinct(layout: *const Layout, which: usize) bool {
@@ -369,7 +376,7 @@ pub const Part = struct {
                 known.* = number != 0;
                 group.* = number -| 1;
             }
-            for (part.layout.keys, keys, 0..) |key, column, i| switch (key.lane) {
+            for (part.layout.keys, keys, 0..) |key, column, i| if (!key.follows) switch (key.lane) {
                 inline else => |lane| if (part.nulls.items.len > 0 or column.valid.len > 0)
                     part.compare(lane, true, i, column, some, groups, found)
                 else
@@ -429,6 +436,7 @@ pub const Part = struct {
 
     fn has(part: *const Part, group: u32, key: Lent) bool {
         return for (part.layout.keys, 0..) |own, i| {
+            if (own.follows) continue;
             const x = key.value(i) orelse if (part.isNull(i, group)) continue else break false;
             const same = !part.isNull(i, group) and switch (own.lane) {
                 inline else => |lane| part.holds(lane, part.field(own.in).in(group), @field(x, @tagName(lane))),

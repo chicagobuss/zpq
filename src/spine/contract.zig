@@ -484,6 +484,15 @@ pub const GroupPlan = struct {
     /// One per output aggregate column. Empty defaults to 1-to-1 `.itself` on `totals`.
     answers: []const Answer = &.{},
     loop: Loop = .general,
+    /// Fewer keys that make the same groups. Only for the general loop.
+    enough: ?Enough = null,
+
+    pub const Enough = struct {
+        /// Indices of `GroupPlan.keys`, in order, at least one.
+        keys: []const u32,
+        /// It holds only if each of these tables has every key once. If one doesn't, all keys count.
+        once: []const Sealed(Matches),
+    };
 };
 /// Key programs see their own input. The residual sees left then right
 /// before padding. The current physical join probes left and builds right.
@@ -1043,6 +1052,8 @@ pub const Matches = struct {
     rows: StoredRows,
     index: *const anyopaque, // private to build and probe
     key_set: KeySet = .all,
+    /// Whether no row can find more than one, since each complete key is there once, from all workers together.
+    once: bool = false,
 };
 pub const ScalarValue = union(enum) {
     null_,

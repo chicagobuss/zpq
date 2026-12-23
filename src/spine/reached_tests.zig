@@ -62,6 +62,17 @@ fn reached(path: shapes.Path) Reached {
                 else => 12_000,
             },
         } },
+        // The other keys follow from an order's own.
+        .group_by_enough => .{ .by = .{
+            .sql = "SELECT o.o_orderkey, o.o_shippriority, o.o_custkey, count(*) AS n FROM " ++ T ++
+                "lineitem.parquet' l JOIN " ++ T ++ "orders.parquet' o ON l.l_orderkey = o.o_orderkey " ++
+                "GROUP BY o.o_orderkey, o.o_shippriority, o.o_custkey ORDER BY n DESC, o.o_orderkey LIMIT 2",
+            .answer =
+            \\{"o_orderkey":2,"o_shippriority":0,"o_custkey":75,"n":4}
+            \\{"o_orderkey":3,"o_shippriority":1,"o_custkey":112,"n":4}
+            ,
+            .rows = 5628,
+        } },
         .group_counted => .{ .by = .{
             .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k ORDER BY n, k LIMIT 2",
             .answer =

@@ -234,6 +234,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_counted => said.data == .codes and said.data.codes.named,
             // Ungrouped counts are checked in their own test below.
             .group_count_bits,
+            // Only a plan with a join leaves keys out. `enough_tests.zig` has some.
+            .group_by_enough,
             // Tiles this short never have so many values. `group_tests.zig` has some that do.
             .distinct_shared,
             .limit_passes_on,

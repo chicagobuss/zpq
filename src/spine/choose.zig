@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const enough = @import("meaning/enough.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
 pub const Settings = struct {
@@ -167,7 +168,12 @@ const Planner = struct {
                     }
                     break :blk .coded;
                 } else .general;
-                sealed.* = try p.phase(from, id, &.{}, .{ .group = try p.grouped(grouping, loop) });
+                var plan = try p.grouped(grouping, loop);
+                if (loop == .general) plan.enough = try p.enoughFor(id, from);
+                const tables = if (plan.enough) |found| found.once else &.{};
+                const inputs = try p.arena.alloc(c.StepId, tables.len);
+                for (inputs, tables) |*input, table| input.* = table.step;
+                sealed.* = try p.phase(from, id, inputs, .{ .group = plan });
             },
             .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = try p.windowed(window) }),
             .sort => |sort| {
@@ -522,6 +528,26 @@ const Planner = struct {
     }
 
     // ---- quicker ways ----
+
+    /// The keys that tell the groups apart if some tables have each key once. They have to be there while the groups are
+    /// made, so all rows come straight from those joins.
+    fn enoughFor(p: *const Planner, id: c.RelationId, from: []const Draft) !?c.GroupPlan.Enough {
+        const found = try enough.of(p.arena, p.bound, p.programs, id) orelse return null;
+        const once = try p.arena.alloc(c.Sealed(c.Matches), found.once.len);
+        for (once, found.once) |*table, join| for (from, 0..) |one, i| {
+            const held = for (one.steps.items) |sid| {
+                const taken = p.stepAt(sid);
+                if (taken.op == .probe and taken.relation == join) break taken.op.probe.does;
+            } else return null;
+            const its: c.Sealed(c.Matches) = switch (held) {
+                .pair => |pair| pair.table,
+                .keep, .keep_if => return null,
+            };
+            if (i > 0 and its.step != table.step) return null;
+            table.* = its;
+        };
+        return .{ .keys = found.keys, .once = once };
+    }
 
     /// How wide a total is kept goes by what is added, not by the type of the answer: SUM of an integer is an INT128.
     /// Totals with the same `(keep, arg, filter, distinct)` are shared across calls (e.g. SUM(x), COUNT(x), and AVG(x)).

@@ -33,7 +33,7 @@ const at_once = 64 << 10;
 
 pub fn start(
     step: c.Step,
-    _: []const c.Product,
+    products: []const c.Product,
     lease: c.Lease,
     workers: usize,
     evaluator: c.Evaluator,
@@ -51,6 +51,14 @@ pub fn start(
         .parts = .{ .schema = step.schema },
     };
     errdefer s.free();
+    if (plan.enough) |enough| {
+        for (enough.once) |table| {
+            if (!(try table.from(step, products)).once) break;
+        } else {
+            s.by = enough.keys;
+            s.layout.onlyBy(enough.keys);
+        }
+    }
     s.workers = try a.alloc(Group.Worker, workers);
     for (s.workers, 0..) |*w, n|
         w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers), .own = .init(a, &s.layout) };
@@ -90,6 +98,8 @@ const Group = struct {
     evaluator: c.Evaluator,
     lease: c.Lease,
     layout: groups_of.Layout,
+    /// The keys that tell the groups apart, if not all are needed for that.
+    by: ?[]const u32 = null,
     workers: []Worker,
     /// The finished groups, a part for each share.
     parts: groups_of.Parts,
@@ -145,6 +155,12 @@ const Group = struct {
                 };
             }
 
+            const by = if (s.by) |enough| blk: {
+                const some = try a.alloc(c.Column, enough.len);
+                for (some, enough) |*column, key| column.* = keys[key];
+                break :blk some;
+            } else keys;
+
             // Evaluate per-total FILTER masks (deduplicated by ProgramId) and mask `arg` evaluation so filtered-out
             // rows never trigger expression errors (e.g. `SUM(1 / x) FILTER (WHERE x != 0)`).
             const has_filters = for (s.plan.totals) |total| {
@@ -196,7 +212,7 @@ const Group = struct {
 
             if (keys.len == 0) return w.tileUngrouped(input, args, filter_keeps, filter_any);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
-            if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
+            if (w.lends) return w.lend(by_code, keys, by, args, filter_keeps, input, 0);
             const counted = by_code and w.codes.?.only_counts;
             const left = if (counted)
                 try w.codes.?.countKnown(a, input) orelse return .{}
@@ -209,14 +225,14 @@ const Group = struct {
                 _ = try left.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
-                try w.find(by_code, keys, left, lanes, groups);
+                try w.find(by_code, keys, by, left, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 try w.note(groups, null, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                 if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
                     const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
-                    return w.lend(still, keys, args, filter_keeps, left, from);
+                    return w.lend(still, keys, by, args, filter_keeps, left, from);
                 }
             }
             return .{};
@@ -288,6 +304,7 @@ const Group = struct {
             w: *Worker,
             by_code: bool,
             keys: []const c.Column,
+            by: []const c.Column,
             args: []const ?c.Column,
             filter_keeps: []const []const u64,
             input: c.Tile,
@@ -310,7 +327,7 @@ const Group = struct {
                 if (codes) |known|
                     known.hashAll(some, theirs)
                 else
-                    rows.hash(.{ .columns = keys }, some.indices(), .equal, theirs, null);
+                    s.hashBy(by, some, theirs);
                 @memset(ends, 0);
                 for (theirs) |hash| ends[Part.shareOf(hash, ends.len)] += 1;
                 var begin: u32 = 0;
@@ -354,6 +371,7 @@ const Group = struct {
             w: *Worker,
             by_code: bool,
             keys: []const c.Column,
+            by: []const c.Column,
             input: c.Tile,
             lanes: rows.Lanes,
             groups: []u32,
@@ -367,7 +385,7 @@ const Group = struct {
             mark(.group_by_key, lanes.each.len);
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
-            rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes, null);
+            w.shared.hashBy(by, lanes, hashes);
             try w.own.findAll(keys, input, lanes, hashes, groups);
         }
 
@@ -613,6 +631,12 @@ const Group = struct {
                 }
             },
         }
+    }
+
+    /// The hashes of some rows' keys.
+    fn hashBy(s: *const Group, by: []const c.Column, lanes: rows.Lanes, out: []u64) void {
+        if (s.by != null) mark(.group_by_enough, lanes.each.len);
+        rows.hash(.{ .columns = by }, lanes.indices(), .equal, out, null);
     }
 
     /// Add rows whose keys all belong to one share. Only for who has its lock. `names`: where to say what their groups

@@ -172,6 +172,11 @@ pub const Explain = struct {
                         }),
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
+                    if (g.enough) |enough| {
+                        for (enough.keys, 0..) |key, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "; ", e.text(g.keys[key]) });
+                        try e.out.writeAll(if (enough.keys.len == 1) " is enough" else " are enough");
+                        for (enough.once, 0..) |table, i| try e.out.print("{s}[{d}]", .{ if (i > 0) ", " else " if each key is there once in ", table.step.index() });
+                    }
                 },
                 .keys => |plan| {
                     try e.out.writeAll("which ");

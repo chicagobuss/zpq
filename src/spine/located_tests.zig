@@ -220,6 +220,40 @@ test "spine errors: files that don't fit together are named, with what differs" 
     , try answer(a, sql, .{}, &diag));
 }
 
+test "spine errors: two sides of a UNION ALL that don't fit are told apart" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "one.csv" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.csv", .data = "id,name\n1,x\n" });
+    const rule = "; zpq combines equal types, integers of any width, and an integer with a DOUBLE)";
+    for ([_]struct { []const u8, []const u8, anyerror, []const u8 }{
+        .{ "id, name", "id", error.SetOperationColumns, "the two sides of a set operation have 2 and 1 columns" },
+        .{ "id, id", "id, name", error.SetOperationTypes, "column 2 of the set operation has different types on its two sides (BIGINT and VARCHAR" ++ rule },
+        .{
+            "CAST(id AS DECIMAL(9, 2))",
+            "CAST(id AS DECIMAL(9, 3))",
+            error.SetOperationTypes,
+            "column 1 of the set operation has different types on its two sides (DECIMAL(9, 2) and DECIMAL(9, 3)" ++ rule,
+        },
+        .{
+            "NULL",
+            "CAST(id AS FLOAT)",
+            error.SetOperationTypes,
+            "column 1 of the set operation has different types on its two sides (NULL and FLOAT; a NULL takes the other side's type " ++
+                "only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN)",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s} | {s}\n", .{ case[0], case[1] });
+        var diag: Diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' UNION ALL SELECT {s} FROM '{s}'", .{ case[0], file, case[1], file });
+        try t.expectError(case[2], answer(a, sql, .{}, &diag));
+        try t.expectEqualStrings(case[3], diag.detail.refused.get());
+    }
+}
+
 test "spine errors: a column's name may be in capitals in one file and not in another" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

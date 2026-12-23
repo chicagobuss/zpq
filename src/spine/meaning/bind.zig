@@ -596,33 +596,41 @@ const Binder = struct {
         const right = if (alike) right_ else try b.withoutGroups(right_);
         const l = b.schemaOf(left.relation);
         const r = b.schemaOf(right.relation);
-        if (l.len != r.len) return error.SetOperationColumns;
+        if (l.len != r.len) {
+            Diag.refuse(b.programs.diag, "the two sides of a set operation have {d} and {d} columns", .{ l.len, r.len });
+            return error.SetOperationColumns;
+        }
         const schema = try b.arena.dupe(c.Field, l);
         const columns = try b.arena.dupe(Name, left.columns);
         var coerce_l = false;
         var coerce_r = false;
-        for (schema, columns, l, r, left.columns, right.columns) |*field, *out_name, lf, rf, ln, rn| {
+        for (schema, columns, l, r, left.columns, right.columns, 1..) |*field, *out_name, lf, rf, ln, rn, at| {
             if (ln.bare_null and rn.bare_null) {
                 field.meaning = setOpNormalizeInt(lf.meaning);
                 field.nullable = true;
                 out_name.bare_null = true;
             } else if (ln.bare_null) {
-                if (!setOpTakesNullLiteral(rf.meaning)) return error.SetOperationTypes;
+                if (!setOpTakesNullLiteral(rf.meaning)) return b.unlikeSides(at, .null_only, rf.meaning);
                 const adopted = setOpNormalizeInt(rf.meaning);
                 field.meaning = adopted;
                 field.nullable = true;
                 out_name.bare_null = false;
                 if (!lf.meaning.eql(adopted)) coerce_l = true;
             } else if (rn.bare_null) {
-                if (!setOpTakesNullLiteral(lf.meaning)) return error.SetOperationTypes;
+                if (!setOpTakesNullLiteral(lf.meaning)) return b.unlikeSides(at, lf.meaning, .null_only);
                 const adopted = setOpNormalizeInt(lf.meaning);
                 field.meaning = adopted;
                 field.nullable = true;
                 out_name.bare_null = false;
                 if (!rf.meaning.eql(adopted)) coerce_r = true;
             } else {
-                const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return error.SetOperationTypes;
-                if (!setOpTakesNullLiteral(common) and lf.nullable != rf.nullable) return error.SetOperationNullability;
+                const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return b.unlikeSides(at, lf.meaning, rf.meaning);
+                if (!setOpTakesNullLiteral(common) and lf.nullable != rf.nullable) {
+                    const sides: [2][]const u8 = if (lf.nullable) .{ "nullable", "NOT NULL" } else .{ "NOT NULL", "nullable" };
+                    Diag.refuse(b.programs.diag, "column {d} of the set operation is {s} on one side and {s} on the other; " ++
+                        "zpq cannot rewrite a {s} column to match", .{ at, sides[0], sides[1], common.name() });
+                    return error.SetOperationNullability;
+                }
                 field.meaning = common;
                 field.nullable = lf.nullable or rf.nullable;
                 out_name.bare_null = false;
@@ -638,6 +646,16 @@ const Binder = struct {
         const l_rel = if (coerce_l) try b.coerceRelation(left.relation, left.columns, schema) else left.relation;
         const r_rel = if (coerce_r) try b.coerceRelation(right.relation, right.columns, schema) else right.relation;
         return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = columns };
+    }
+
+    /// No one type holds column `at`, counted from 1, of both sides. A NULL that the query writes is `null_only`.
+    fn unlikeSides(b: *Binder, at: usize, left: c.Meaning, right: c.Meaning) error{SetOperationTypes} {
+        const rule = if (left == .null_only or right == .null_only)
+            "a NULL takes the other side's type only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN"
+        else
+            "zpq combines equal types, integers of any width, and an integer with a DOUBLE";
+        Diag.refuse(b.programs.diag, "column {d} of the set operation has different types on its two sides ({f} and {f}; {s})", .{ at, left, right, rule });
+        return error.SetOperationTypes;
     }
 
     /// The same columns, each by itself. As rows, a group that a SELECT named is refused while it is still known as one.

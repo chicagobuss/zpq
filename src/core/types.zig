@@ -98,6 +98,16 @@ pub const Meaning = union(enum) {
         };
     }
 
+    /// Its name with the parameters, for a sentence about two types that may have the same one.
+    pub fn format(m: Meaning, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(m.name());
+        switch (m) {
+            .decimal => |d| try w.print("({d}, {d})", .{ d.precision, d.scale }),
+            .time, .timestamp => |clock| try w.print("({t}{s})", .{ clock.unit, if (clock.utc) ", UTC" else "" }),
+            else => {},
+        }
+    }
+
     pub fn lane(m: Meaning) Lane {
         return switch (m) {
             .boolean, .null_only => .boolean,

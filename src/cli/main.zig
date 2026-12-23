@@ -1699,11 +1699,11 @@ fn queryExitCode(err: anyerror, execution_started: bool) u8 {
         "NestedFilterNotSupported",  "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported",
         "UnsupportedDatePart",       "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",
         "IntervalNotSupported",      "TemporalOutOfRange",          "IlikePatternNotAscii",  "PostAggNotSupported",          "UpdateWithoutWhere",          "UnparseError",
-        "SetOperationAll",           "SetOperationByName",          "SetOperationOrder",     "SetOperationNesting",          "SetOperationColumns",         "SetOperationTypes",
-        "SetOperationNullability",   "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",
+        "SetOperationAll",           "SetOperationByName",          "SetOperationOrder",     "SetOperationNesting",          "InputOutputSame",             "OutputNotRegular",
+        "NoFiles",                   "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",
         "CteRecursive",              "CteDuplicate",                "CteCircular",           "LateralNotSupported",          "JoinRowsNotSupported",        "JoinRowsShape",
         "StarWithItemsNotSupported", "GroupingSetsQualify",         "QueryTooDeep",          "PostAggregateTooDeep",         "UnsupportedQuery",            "UnsupportedFormat",
-        "UnsupportedColumn",         "UnsupportedStep",             "InputOutputSame",       "OutputNotRegular",             "NoFiles",
+        "UnsupportedColumn",         "UnsupportedStep",
     };
     for (usage) |name| if (std.mem.eql(u8, name, @errorName(err))) return 2;
     return 1;
@@ -2664,6 +2664,12 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
                 try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
             }
         }
+    }
+}
+
+test "two sides of a set operation that don't fit exit with 1, whether that shows before the query runs or after" {
+    for ([_]anyerror{ error.SetOperationColumns, error.SetOperationTypes, error.SetOperationNullability }) |err| {
+        for ([_]bool{ false, true }) |started| try std.testing.expectEqual(@as(u8, 1), queryExitCode(err, started));
     }
 }
 

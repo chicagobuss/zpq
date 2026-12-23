@@ -712,6 +712,20 @@ const Planner = struct {
                     else => return error.UnsupportedAggregate,
                 }
             },
+            .arg_min, .arg_max => {
+                const arg_id = call.arg orelse return error.UnsupportedAggregate;
+                const arg2_id = call.arg2 orelse return error.UnsupportedAggregate;
+                if (call.distinct) return error.UnsupportedAggregate;
+                if (p.programs.of(arg_id).field.meaning == .interval or
+                    p.programs.of(arg2_id).field.meaning == .interval) return error.UnsupportedAggregate;
+                const of = try addTotal(&totals, p.arena, .{
+                    .keep = if (call.kind == .arg_max) .arg_max else .arg_min,
+                    .arg = arg_id,
+                    .arg2 = arg2_id,
+                    .filter = call.filter,
+                });
+                answer.* = .{ .of = of, .as = .itself };
+            },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }
@@ -730,6 +744,7 @@ const Planner = struct {
         for (list.items, 0..) |existing, i| {
             if (existing.keep == total.keep and
                 existing.arg == total.arg and
+                existing.arg2 == total.arg2 and
                 existing.filter == total.filter and
                 existing.distinct == total.distinct) return @intCast(i);
         }
@@ -849,6 +864,7 @@ const Planner = struct {
         for (group.keys) |key| if (p.programs.canFail(key)) return true;
         for (group.calls) |call| {
             if (call.filter) |filter| if (p.programs.canFail(filter)) return true;
+            if (call.arg2) |arg2| if (p.programs.canFail(arg2)) return true;
             const arg = call.arg orelse continue;
             // The sum of numbers this wide may not fit.
             if (p.programs.canFail(arg) or p.programs.of(arg).field.lane() == .wide) return true;

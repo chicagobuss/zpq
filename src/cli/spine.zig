@@ -1631,3 +1631,335 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
         try std.testing.expectEqual(zpq.core.schema.CompressionCodec.ZSTD, col.meta_data.?.codec);
     };
 }
+test "spine cli: arg_max and arg_min match today across row groups, files, groups, floats, joins, flags, and refusals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+            rg_rows: usize,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            ps.options.cuts.rows = rg_rows;
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const schema: spine.contract.Schema = &.{
+        .{ .name = "id", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = false },
+        .{ .name = "g", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = false },
+        .{ .name = "arg_i", .meaning = spine.contract.Meaning.int64, .nullable = true },
+        .{ .name = "val_i", .meaning = spine.contract.Meaning.int64, .nullable = true },
+        .{ .name = "v", .meaning = spine.contract.Meaning.float64, .nullable = true },
+        .{ .name = "fl", .meaning = spine.contract.Meaning.float32, .nullable = true },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        .{ .name = "u64", .meaning = spine.contract.Meaning.uint64, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    };
+
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    // 16 rows written as 4 row groups of 4 rows each.
+    try writeRg(a, io, tmp.dir, "multi_rg.parquet", schema, &.{.{
+        .len = 16,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } } },
+            .{ .data = .{ .int = &.{ 1, 2, 1, 2, 1, 2, 1, 2, 3, 3, 3, 3, 4, 4, 5, 5 } } },
+            // g=3 has NULL arg at max val (row 8) and non-NULL arg at same max val (row 10); g=4 is all-NULL arg; g=5 has NaN/inf/-inf.
+            .{ .valid = &.{0b1100_0110_1111_1111}, .data = .{ .int = &.{
+                100, 101, 102, 103, 104, 105, 106, 107,
+                0,   500, 999, 100, 0,   0,   140, 150,
+            } } },
+            // Every row in g=1 and g=2 ties on val_i=7 across all 4 row groups.
+            .{ .valid = &.{0b1111_0111_1111_1111}, .data = .{ .int = &.{
+                7,   7,  7,   7, 7,  7,  7, 7,
+                100, 50, 100, 0, 10, 20, 1, 2,
+            } } },
+            .{ .valid = &.{0b1111_1111_1111_1111}, .data = .{ .double = &.{
+                -0.0, 0.0, 0.0, -0.0, -0.0, 0.0, 1.0, 2.0,
+                1.0,  2.0, 3.0, 4.0,  1.0,  2.0, nan, -inf,
+            } } },
+            .{ .data = .{ .double = &.{
+                1.5, 2.5, 0.5, 3.5, 1.5, 2.5, 0.5, 3.5,
+                1.0, 2.0, 3.0, 4.0, 1.0, 2.0, inf, -inf,
+            } } },
+            .{ .data = .{ .int = &.{
+                100, 200, 300, 400, 500, 600, 700, 800,
+                150, 250, 999, 50,  10,  20,  30,  40,
+            } } },
+            .{ .data = .{ .wide = &.{
+                1, 2,  3,  4,  5,  6,  7,  8,
+                9, 10, 11, 12, 13, 14, 15, 16,
+            } } },
+            .{ .data = .{ .boolean = &.{
+                false, true, false, true, false, true, false, true,
+                false, true, false, true, false, true, false, true,
+            } } },
+            .{ .data = .{ .bytes = &.{
+                "r0", "r1", "r2",  "r3",  "r4",  "r5",  "r6",  "r7",
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+            } } },
+        },
+    }}, 4);
+
+    // Three separate files that all tie on val_i = 42.
+    const f_schema: spine.contract.Schema = &.{
+        .{ .name = "id", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = false },
+        .{ .name = "k", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = false },
+        .{ .name = "v", .meaning = spine.contract.Meaning.int64, .nullable = false },
+    };
+    try writeRg(a, io, tmp.dir, "f0.parquet", f_schema, &.{.{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 10, 11 } } },
+        .{ .data = .{ .int = &.{ 1, 2 } } },
+        .{ .data = .{ .int = &.{ 42, 42 } } },
+    } }}, 2);
+    try writeRg(a, io, tmp.dir, "f1.parquet", f_schema, &.{.{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 20, 21 } } },
+        .{ .data = .{ .int = &.{ 1, 2 } } },
+        .{ .data = .{ .int = &.{ 42, 42 } } },
+    } }}, 2);
+    try writeRg(a, io, tmp.dir, "f2.parquet", f_schema, &.{.{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 30, 31 } } },
+        .{ .data = .{ .int = &.{ 1, 2 } } },
+        .{ .data = .{ .int = &.{ 42, 42 } } },
+    } }}, 2);
+
+    const p_multi = try std.fmt.allocPrint(a, "{s}/multi_rg.parquet", .{dir_path});
+    defer a.free(p_multi);
+    const p_f0 = try std.fmt.allocPrint(a, "{s}/f0.parquet", .{dir_path});
+    defer a.free(p_f0);
+    const p_f1 = try std.fmt.allocPrint(a, "{s}/f1.parquet", .{dir_path});
+    defer a.free(p_f1);
+    const p_f2 = try std.fmt.allocPrint(a, "{s}/f2.parquet", .{dir_path});
+    defer a.free(p_f2);
+    const p_glob = try std.fmt.allocPrint(a, "{s}/f*.parquet", .{dir_path});
+    defer a.free(p_glob);
+    const p_int96 = "ci/fixtures/parquet/mixed_int96.parquet";
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            if (opts.sql) |sql| {
+                try q.initSource(alloc, .{ .sql = sql }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            } else {
+                try q.initSource(alloc, .{ .flags = opts.flags.? }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            }
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodaySql(alloc: std.mem.Allocator, io_: std.Io, paths: []const []const u8, sql: []const u8) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
+            defer pq.deinit(aa);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = paths,
+                .plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order),
+                .select_cols = pq.select_cols,
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodayFlags(alloc: std.mem.Allocator, io_: std.Io, fq: spine.FlagQuery) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const parsed = try aa.create(zpq.core.meaning.ParsedQuery);
+            parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(aa, .{
+                .aggregate = fq.aggregate,
+                .group_by = fq.group_by,
+                .filter = fq.filter,
+                .column_order = fq.column_order,
+                .rules = zpq.core.meaning.Rules.flags,
+            });
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = fq.inputs,
+                .plan_source = zpq.engine.meaning_plan.source(parsed),
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const sql_cases = [_]struct { paths: []const []const u8, sql: []u8 }{
+        // Ties across row groups (ungrouped & grouped), aliases, NULL arg/val, NaN/inf, FILTER, HAVING, ORDER BY.
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, val_i) AS mx, arg_min(id, val_i) AS mn, max_by(s, val_i) AS mb, min_by(s, val_i) AS mnb, argmax(fl, d9) AS afl, argmin(id, u64) AS au FROM '{s}' WHERE g IN (1, 2)", .{p_multi}) },
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT g, arg_max(id, val_i) AS mx, arg_min(id, val_i) AS mn, arg_max(arg_i, val_i) AS ai FROM '{s}' GROUP BY g ORDER BY g", .{p_multi}) },
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT g, arg_max(id, v) AS mx_v, arg_min(id, v) AS mn_v FROM '{s}' WHERE g >= 3 GROUP BY g ORDER BY g", .{p_multi}) },
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, val_i) FILTER (WHERE g = 3) AS f3, arg_max(id, val_i) FILTER (WHERE g = 4) AS f4, arg_min(s, val_i) FILTER (WHERE id < 0) AS fe FROM '{s}'", .{p_multi}) },
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT g, arg_max(id, d9) AS x FROM '{s}' GROUP BY g HAVING arg_max(id, d9) > 2 ORDER BY arg_max(id, d9) DESC, g", .{p_multi}) },
+        // Ties across multiple files (ungrouped & grouped).
+        .{ .paths = &.{ p_f0, p_f1, p_f2 }, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, v) AS mx, arg_min(id, v) AS mn FROM '{s}'", .{p_glob}) },
+        .{ .paths = &.{ p_f0, p_f1, p_f2 }, .sql = try std.fmt.allocPrint(a, "SELECT k, arg_max(id, v) AS mx, arg_min(id, v) AS mn FROM '{s}' GROUP BY k ORDER BY k", .{p_glob}) },
+        // Combined arg_max/arg_min and plain max/min on -0.0 and +0.0 (both orders).
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, v) AS amx, max(v) AS mx, arg_min(id, v) AS amn, min(v) AS mn FROM '{s}' WHERE id IN (0, 1)", .{p_multi}) },
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, v) AS amx, max(v) AS mx, arg_min(id, v) AS amn, min(v) AS mn FROM '{s}' WHERE id IN (2, 3)", .{p_multi}) },
+        // arg NULL protecting faulting arg2 (id=8 has arg_i=NULL, val_i=100; id=10 has arg_i=999, val_i=100).
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(arg_i, 10 // (id - 8)) AS x FROM '{s}' WHERE id IN (8, 10)", .{p_multi}) },
+        // INT96 as val is allowed.
+        .{ .paths = &.{p_int96}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(g, h) AS mx, arg_min(g, h) AS mn FROM '{s}'", .{p_int96}) },
+        // Unaliased SQL naming.
+        .{ .paths = &.{p_multi}, .sql = try std.fmt.allocPrint(a, "SELECT arg_max(s, id), arg_min(s, id), max_by(s, id), min_by(s, id) FROM '{s}'", .{p_multi}) },
+    };
+    defer for (sql_cases) |sc| a.free(sc.sql);
+
+    for (sql_cases) |sc| {
+        const want = try Helpers.runTodaySql(a, io, sc.paths, sc.sql);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{
+                .sql = sc.sql,
+                .output = null,
+                .workers = workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // JOIN + arg_max (every g=1 row ties on b.val_i=7, so earliest id=0 wins at every worker count).
+    {
+        const join_sql = try std.fmt.allocPrint(a, "SELECT arg_max(a.id, b.val_i) AS mx FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.g = 1", .{ p_multi, p_multi });
+        defer a.free(join_sql);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{
+                .sql = join_sql,
+                .output = null,
+                .workers = workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            });
+            defer a.free(got);
+            try std.testing.expectEqualStrings("{\"mx\":0}\n", got);
+        }
+    }
+
+    // Check raw sign bits of arg_max/max/arg_min/min on (-0.0, +0.0) and (+0.0, -0.0) in one query.
+    for ([_][]const u8{ "id IN (0, 1)", "id IN (2, 3)" }, [_]i64{ 0, 2 }) |where, want_id| {
+        const sql = try std.fmt.allocPrint(a, "SELECT arg_max(id, v) AS amx, max(v) AS mx, arg_min(id, v) AS amn, min(v) AS mn FROM '{s}' WHERE {s}", .{ p_multi, where });
+        defer a.free(sql);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var q: spine.Query = undefined;
+        var dg: zpq.core.diag.Diag = .{};
+        try q.initSource(a, .{ .sql = sql }, null, .{ .workers = 3 }, &tr, &dg);
+        defer q.deinit();
+        const Capture = struct {
+            amx: i64 = -1,
+            amn: i64 = -1,
+            mx: f64 = 0,
+            mn: f64 = 0,
+            rows: usize = 0,
+            fn write(ctx: *anyopaque, offer: spine.contract.Offer) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const tl = offer.tile;
+                self.amx = tl.columns[0].data.int[0];
+                self.mx = tl.columns[1].data.double[0];
+                self.amn = tl.columns[2].data.int[0];
+                self.mn = tl.columns[3].data.double[0];
+                self.rows += tl.len;
+            }
+            fn commit(_: *anyopaque) anyerror!void {}
+            fn abort(_: *anyopaque) void {}
+        };
+        var cap: Capture = .{};
+        _ = try q.run(a, .{ .ctx = &cap, .mode = .resumable, .write = Capture.write, .commit = Capture.commit, .abort = Capture.abort });
+        try std.testing.expectEqual(@as(usize, 1), cap.rows);
+        try std.testing.expectEqual(want_id, cap.amx);
+        try std.testing.expectEqual(want_id, cap.amn);
+        try std.testing.expect(!std.math.signbit(cap.mx));
+        try std.testing.expect(std.math.signbit(cap.mn));
+    }
+
+    // Flags (--aggregate) parity across 1, 3, 8 workers.
+    const flag_cases = [_]spine.FlagQuery{
+        .{ .inputs = &.{p_multi}, .aggregate = "arg_max(s, val_i), arg_min(s, val_i)" },
+        .{ .inputs = &.{p_multi}, .group_by = "g", .aggregate = "max_by(id, val_i) AS mx, min_by(id, d9) AS mn" },
+    };
+    for (flag_cases) |fq| {
+        const want = try Helpers.runTodayFlags(a, io, fq);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{
+                .flags = fq,
+                .output = null,
+                .workers = workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // Refusals match today's error tags.
+    const bad = [_]struct { path: []const u8, expr: []const u8, err: anyerror }{
+        .{ .path = p_multi, .expr = "arg_max(id)", .err = error.WrongArity },
+        .{ .path = p_multi, .expr = "arg_max(DISTINCT id, val_i)", .err = error.DistinctNotSupported },
+        .{ .path = p_multi, .expr = "arg_max(b, id)", .err = error.UnsupportedAggType },
+        .{ .path = p_multi, .expr = "arg_max(id, b)", .err = error.UnsupportedAggType },
+        .{ .path = p_multi, .expr = "arg_max(d9, id)", .err = error.UnsupportedAggType },
+        .{ .path = p_multi, .expr = "arg_max(u64, id)", .err = error.UnsupportedAggType },
+        .{ .path = p_multi, .expr = "arg_max(fl + fl, id)", .err = error.UnsupportedAggType },
+        .{ .path = p_int96, .expr = "arg_min(h, g)", .err = error.TypeMismatch },
+    };
+    for (bad) |bc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM '{s}'", .{ bc.expr, bc.path });
+        defer a.free(sql);
+        try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{
+            .sql = sql,
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }));
+    }
+}

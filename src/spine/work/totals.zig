@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
+const cmp = @import("../../core/cmp.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
 const rows = @import("rows.zig");
@@ -30,6 +31,8 @@ pub fn Of(comptime keep: Keep) type {
         .max_double => ExtremeDouble(true),
         .min_bytes => ExtremeBytes(false),
         .max_bytes => ExtremeBytes(true),
+        .arg_min => ArgExtreme(false),
+        .arg_max => ArgExtreme(true),
     };
 }
 
@@ -346,6 +349,199 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
     };
 }
 
+/// Inline `arg_min(arg, val)` / `arg_max(arg, val)` across any pair of lanes.
+/// Uses `core/cmp.zig:orderScalar` (`NaN > +inf`, `NaN == NaN`, `-0.0 == +0.0`) and breaks ties by earliest `c.Position`.
+pub fn ArgExtreme(comptime is_max: bool) type {
+    return struct {
+        pos: c.Position = .{ .segment = 0, .row = 0 },
+        val: Cell = .{ .int = 0 },
+        arg: Cell = .{ .int = 0 },
+        /// Bit 0 = has value; bits 1..3 = arg `c.Lane`; bits 4..6 = val `c.Lane`.
+        flags: u64 = 0,
+
+        const Self = @This();
+
+        const OwnedBytes = struct {
+            ptr: [*]u8 = undefined,
+            len: u64 = 0,
+            cap: u64 = 0,
+
+            inline fn slice(b: OwnedBytes) c.Text {
+                return if (b.len == 0) "" else b.ptr[0..@intCast(b.len)];
+            }
+
+            inline fn capacity(b: OwnedBytes) usize {
+                return @intCast(b.cap);
+            }
+        };
+
+        const Cell = union {
+            boolean: bool,
+            int: i64,
+            wide: i128 align(8),
+            double: f64,
+            bytes: OwnedBytes,
+        };
+
+        comptime {
+            std.debug.assert(@typeInfo(c.Lane).@"enum".field_names.len <= 8);
+            std.debug.assert(@alignOf(Self) <= @alignOf(u64) and @sizeOf(Self) % @sizeOf(u64) == 0);
+        }
+
+        pub inline fn has(t: Self) bool {
+            return (t.flags & 1) != 0;
+        }
+
+        inline fn argLane(t: Self) c.Lane {
+            return @fromBackingInt(@as(std.meta.Tag(c.Lane), @intCast((t.flags >> 1) & 7)));
+        }
+
+        inline fn valLane(t: Self) c.Lane {
+            return @fromBackingInt(@as(std.meta.Tag(c.Lane), @intCast((t.flags >> 4) & 7)));
+        }
+
+        inline fn packFlags(arg_lane: c.Lane, val_lane: c.Lane) u64 {
+            return 1 | (@as(u64, @backingInt(arg_lane)) << 1) | (@as(u64, @backingInt(val_lane)) << 4);
+        }
+
+        inline fn getCell(comptime lane: c.Lane, cell: Cell) rows.Of(lane) {
+            return switch (lane) {
+                .boolean => cell.boolean,
+                .int => cell.int,
+                .wide => cell.wide,
+                .double => cell.double,
+                .bytes => cell.bytes.slice(),
+            };
+        }
+
+        pub inline fn beatsVal(
+            comptime ValT: type,
+            cand_val: ValT,
+            cand_pos: c.Position,
+            cur_val: ValT,
+            cur_pos: c.Position,
+        ) bool {
+            const ord = cmp.orderScalar(ValT, cand_val, cur_val);
+            return (if (is_max) ord == .gt else ord == .lt) or (ord == .eq and cand_pos.before(cur_pos));
+        }
+
+        pub inline fn wouldBeat(
+            t: *const Self,
+            comptime val_lane: c.Lane,
+            cand_val: rows.Of(val_lane),
+            cand_pos: c.Position,
+        ) bool {
+            if (!t.has()) return true;
+            std.debug.assert(t.valLane() == val_lane);
+            return beatsVal(rows.Of(val_lane), cand_val, cand_pos, getCell(val_lane, t.val), t.pos);
+        }
+
+        fn allocBytesIfNeeded(a: Allocator, existing: OwnedBytes, src: c.Text) !?[]u8 {
+            const cur_cap = existing.capacity();
+            if (src.len <= cur_cap) return null;
+            const new_cap = @max(src.len, cur_cap *| 2);
+            return try a.alloc(u8, new_cap);
+        }
+
+        fn commitBytes(a: Allocator, existing: OwnedBytes, new_buf: ?[]u8, src: c.Text) OwnedBytes {
+            if (new_buf) |buf| {
+                if (src.len > 0) @memcpy(buf[0..src.len], src);
+                if (existing.cap > 0) a.free(existing.ptr[0..existing.capacity()]);
+                return .{ .ptr = buf.ptr, .len = src.len, .cap = buf.len };
+            }
+            if (src.len > 0) @memcpy(existing.ptr[0..src.len], src);
+            return .{ .ptr = existing.ptr, .len = src.len, .cap = existing.cap };
+        }
+
+        /// Replaces the incumbent winner. Both byte buffers (if needed) are allocated before mutating `t` or freeing old ones.
+        pub fn replace(
+            t: *Self,
+            a: Allocator,
+            comptime arg_lane: c.Lane,
+            comptime val_lane: c.Lane,
+            cand_arg: rows.Of(arg_lane),
+            cand_val: rows.Of(val_lane),
+            cand_pos: c.Position,
+        ) !void {
+            const had = t.has();
+            if (had) std.debug.assert(t.argLane() == arg_lane and t.valLane() == val_lane);
+            const old_val_bytes: OwnedBytes = if (had and val_lane == .bytes) t.val.bytes else .{};
+            const old_arg_bytes: OwnedBytes = if (had and arg_lane == .bytes) t.arg.bytes else .{};
+
+            const new_val_buf = if (val_lane == .bytes) try allocBytesIfNeeded(a, old_val_bytes, cand_val) else null;
+            errdefer if (new_val_buf) |buf| a.free(buf);
+            const new_arg_buf = if (arg_lane == .bytes) try allocBytesIfNeeded(a, old_arg_bytes, cand_arg) else null;
+            errdefer if (new_arg_buf) |buf| a.free(buf);
+
+            t.val = switch (val_lane) {
+                .boolean => .{ .boolean = cand_val },
+                .int => .{ .int = cand_val },
+                .wide => .{ .wide = cand_val },
+                .double => .{ .double = cand_val },
+                .bytes => .{ .bytes = commitBytes(a, old_val_bytes, new_val_buf, cand_val) },
+            };
+            t.arg = switch (arg_lane) {
+                .boolean => .{ .boolean = cand_arg },
+                .int => .{ .int = cand_arg },
+                .wide => .{ .wide = cand_arg },
+                .double => .{ .double = cand_arg },
+                .bytes => .{ .bytes = commitBytes(a, old_arg_bytes, new_arg_buf, cand_arg) },
+            };
+            t.pos = cand_pos;
+            t.flags = packFlags(arg_lane, val_lane);
+        }
+
+        pub fn addPair(
+            t: *Self,
+            a: Allocator,
+            comptime arg_lane: c.Lane,
+            comptime val_lane: c.Lane,
+            cand_arg: rows.Of(arg_lane),
+            cand_val: rows.Of(val_lane),
+            cand_pos: c.Position,
+        ) !void {
+            if (t.wouldBeat(val_lane, cand_val, cand_pos)) {
+                try t.replace(a, arg_lane, val_lane, cand_arg, cand_val, cand_pos);
+            }
+        }
+
+        pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
+            if (!more.has()) return;
+            switch (more.valLane()) {
+                inline else => |val_lane| {
+                    const mv = getCell(val_lane, more.val);
+                    if (!t.wouldBeat(val_lane, mv, more.pos)) return;
+                    switch (more.argLane()) {
+                        inline else => |arg_lane| {
+                            const ma = getCell(arg_lane, more.arg);
+                            try t.replace(a, arg_lane, val_lane, ma, mv, more.pos);
+                        },
+                    }
+                },
+            }
+        }
+
+        pub fn deinit(t: *Self, a: Allocator) void {
+            if (t.has()) {
+                if (t.valLane() == .bytes and t.val.bytes.cap > 0) a.free(t.val.bytes.ptr[0..t.val.bytes.capacity()]);
+                if (t.argLane() == .bytes and t.arg.bytes.cap > 0) a.free(t.arg.bytes.ptr[0..t.arg.bytes.capacity()]);
+            }
+            t.* = .{};
+        }
+
+        pub fn value(t: Self) !?rows.Value {
+            if (!t.has()) return null;
+            return switch (t.argLane()) {
+                .boolean => .{ .boolean = t.arg.boolean },
+                .int => .{ .int = t.arg.int },
+                .wide => .{ .wide = t.arg.wide },
+                .double => .{ .double = t.arg.double },
+                .bytes => .{ .bytes = t.arg.bytes.slice() },
+            };
+        }
+    };
+}
+
 // ---- Derived answers (e.g. AVG from sum + count) ----
 
 pub fn meanInt(t: Int, count: u64) ?rows.Value {
@@ -584,7 +780,7 @@ test "totals: of two values, the same one is further out as in an extreme" {
     const t = std.testing;
     var random: std.Random.DefaultPrng = .init(4);
     const r = random.random();
-    inline for (comptime std.enums.values(Keep)) |keep| if (comptime @backingInt(keep) >= @backingInt(Keep.min_bool)) {
+    inline for (comptime std.enums.values(Keep)) |keep| if (comptime @backingInt(keep) >= @backingInt(Keep.min_bool) and @backingInt(keep) <= @backingInt(Keep.max_bytes)) {
         const T = Of(keep).Arg;
         const is_max = comptime std.mem.startsWith(u8, @tagName(keep), "max");
         for (0..500) |_| {
@@ -604,4 +800,146 @@ test "totals: of two values, the same one is further out as in an extreme" {
             try t.expect(sameValue(try want.value(), @unionInit(rows.Value, lane, got)));
         }
     };
+}
+
+test "totals: ArgExtreme covers all lanes, ties by Position, floats, bytes, merge, and OOM" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lanes = std.enums.values(c.Lane);
+
+    // All 5 arg lanes x all 5 val lanes for both arg_min and arg_max.
+    inline for (.{ false, true }) |is_max| {
+        const Agg = ArgExtreme(is_max);
+        inline for (lanes) |arg_lane| {
+            inline for (lanes) |val_lane| {
+                var agg: Agg = .{};
+                defer agg.deinit(a);
+                try t.expectEqual(@as(?rows.Value, null), try agg.value());
+
+                const arg_lo: rows.Of(arg_lane) = switch (arg_lane) {
+                    .boolean => false,
+                    .int => -10,
+                    .wide => -100,
+                    .double => 1.5,
+                    .bytes => "lo",
+                };
+                const arg_hi: rows.Of(arg_lane) = switch (arg_lane) {
+                    .boolean => true,
+                    .int => 20,
+                    .wide => 200,
+                    .double => 2.5,
+                    .bytes => "hi",
+                };
+                const val_lo: rows.Of(val_lane) = switch (val_lane) {
+                    .boolean => false,
+                    .int => -5,
+                    .wide => -50,
+                    .double => -1.0,
+                    .bytes => "aa",
+                };
+                const val_hi: rows.Of(val_lane) = switch (val_lane) {
+                    .boolean => true,
+                    .int => 5,
+                    .wide => 50,
+                    .double => 1.0,
+                    .bytes => "zz",
+                };
+
+                try agg.addPair(a, arg_lane, val_lane, arg_lo, val_lo, .{ .segment = 1, .row = 0 });
+                try agg.addPair(a, arg_lane, val_lane, arg_hi, val_hi, .{ .segment = 0, .row = 5 });
+                // Tie at the winning value with a later Position must not replace.
+                const win_val = if (is_max) val_hi else val_lo;
+                const win_pos: c.Position = if (is_max) .{ .segment = 0, .row = 5 } else .{ .segment = 1, .row = 0 };
+                try agg.addPair(a, arg_lane, val_lane, arg_lo, win_val, .{ .segment = win_pos.segment, .row = win_pos.row + 1 });
+                const want: rows.Value = @unionInit(rows.Value, @tagName(arg_lane), if (is_max) arg_hi else arg_lo);
+                const got = (try agg.value()).?;
+                try t.expect(want.equal(got));
+
+                // Earlier Position on a tie replaces in both directions (commutative merge).
+                var earlier: Agg = .{};
+                defer earlier.deinit(a);
+                const early_arg: rows.Of(arg_lane) = switch (arg_lane) {
+                    .boolean => true,
+                    .int => 99,
+                    .wide => 999,
+                    .double => 9.5,
+                    .bytes => "early",
+                };
+                try earlier.addPair(a, arg_lane, val_lane, early_arg, win_val, .{ .segment = 0, .row = 0 });
+                try agg.merge(a, &earlier);
+                try earlier.merge(a, &agg);
+                const want_early: rows.Value = @unionInit(rows.Value, @tagName(arg_lane), early_arg);
+                try t.expect(want_early.equal((try agg.value()).?));
+                try t.expect(want_early.equal((try earlier.value()).?));
+            }
+        }
+    }
+
+    // Float total order: NaN > +inf > finite > -inf, NaN == -NaN, -0.0 == +0.0 (earliest Position wins ties).
+    const nan = std.math.nan(f64);
+    const neg_nan = -nan;
+    const inf = std.math.inf(f64);
+    {
+        var mx: ArgExtreme(true) = .{};
+        var mn: ArgExtreme(false) = .{};
+        try mx.addPair(a, .int, .double, 1, inf, .{ .segment = 0, .row = 0 });
+        try mx.addPair(a, .int, .double, 2, nan, .{ .segment = 0, .row = 2 });
+        try mx.addPair(a, .int, .double, 3, neg_nan, .{ .segment = 0, .row = 1 });
+        try t.expectEqual(@as(i64, 3), (try mx.value()).?.int);
+
+        try mn.addPair(a, .int, .double, 1, -inf, .{ .segment = 0, .row = 1 });
+        try mn.addPair(a, .int, .double, 2, nan, .{ .segment = 0, .row = 0 });
+        try t.expectEqual(@as(i64, 1), (try mn.value()).?.int);
+
+        var mn_nan: ArgExtreme(false) = .{};
+        try mn_nan.addPair(a, .int, .double, 10, nan, .{ .segment = 1, .row = 0 });
+        try mn_nan.addPair(a, .int, .double, 20, neg_nan, .{ .segment = 0, .row = 9 });
+        try t.expectEqual(@as(i64, 20), (try mn_nan.value()).?.int);
+    }
+    inline for (.{ false, true }) |is_max| {
+        inline for (.{ .{ -0.0, 0.0 }, .{ 0.0, -0.0 } }) |pair| {
+            var agg: ArgExtreme(is_max) = .{};
+            try agg.addPair(a, .int, .double, 2, pair[1], .{ .segment = 0, .row = 2 });
+            try agg.addPair(a, .int, .double, 1, pair[0], .{ .segment = 0, .row = 1 });
+            try t.expectEqual(@as(i64, 1), (try agg.value()).?.int);
+        }
+    }
+
+    // Bytes grow/reuse, empty strings, const-donor independence, and OOM when val succeeds and arg fails.
+    {
+        var dst: ArgExtreme(true) = .{};
+        defer dst.deinit(a);
+        try dst.addPair(a, .bytes, .bytes, "", "", .{ .segment = 1, .row = 0 });
+        try t.expectEqualStrings("", (try dst.value()).?.bytes);
+        try dst.addPair(a, .bytes, .bytes, "short", "a", .{ .segment = 0, .row = 9 });
+        try dst.addPair(a, .bytes, .bytes, "much longer arg value", "longer key", .{ .segment = 0, .row = 5 });
+        try t.expectEqualStrings("much longer arg value", (try dst.value()).?.bytes);
+
+        var donor: ArgExtreme(true) = .{};
+        const d_arg = try a.dupe(u8, "from donor arg that is very long");
+        const d_val = try a.dupe(u8, "zzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+        try donor.addPair(a, .bytes, .bytes, d_arg, d_val, .{ .segment = 0, .row = 1 });
+        a.free(d_arg);
+        a.free(d_val);
+        try dst.merge(a, &donor);
+        donor.deinit(a);
+        try t.expectEqualStrings("from donor arg that is very long", (try dst.value()).?.bytes);
+        try dst.addPair(a, .bytes, .bytes, "", "zzzzzzzzzzzzzzzzzzzzzzzzzzzz", .{ .segment = 0, .row = 0 });
+        try t.expectEqualStrings("", (try dst.value()).?.bytes);
+    }
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 3 });
+        const fa = failing.allocator();
+        var agg: ArgExtreme(true) = .{};
+        defer agg.deinit(fa);
+        // Alloc 0 & 1 succeed (initial val & arg), alloc 2 succeeds (new val), alloc 3 fails (new arg).
+        try agg.addPair(fa, .bytes, .bytes, "old_arg", "a", .{ .segment = 0, .row = 1 });
+        try t.expectError(
+            error.OutOfMemory,
+            agg.addPair(fa, .bytes, .bytes, "new_arg_much_longer", "zzz_much_longer", .{ .segment = 0, .row = 0 }),
+        );
+        try t.expectEqualStrings("old_arg", (try agg.value()).?.bytes);
+        try t.expectEqualStrings("a", agg.val.bytes.slice());
+        try t.expectEqual(@as(u64, 1), agg.pos.row);
+    }
 }

@@ -1415,3 +1415,266 @@ test "DISTINCT with more values than one worker keeps to itself" {
         }
     };
 }
+
+test "spine group: arg_min and arg_max: ties by Position, -0.0/+0.0 vs min/max, NULL masking, error order, and OOM" {
+    const a = t.allocator;
+
+    // 1. Ties across segments & parts (grouped + ungrouped + handover) at 1, 3, and 8 workers.
+    {
+        const total_groups: usize = 64;
+        const out_schema: c.Schema = &.{
+            .{ .name = "k", .meaning = c.Meaning.int64 },
+            .{ .name = "mx_i", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "mn_i", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "mx_s", .meaning = .text, .nullable = true },
+            .{ .name = "mn_s", .meaning = .text, .nullable = true },
+        };
+        const grouped_step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = out_schema,
+            .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{
+                    .{ .keep = .arg_max, .arg = .of(1), .arg2 = .of(2) },
+                    .{ .keep = .arg_min, .arg = .of(1), .arg2 = .of(2) },
+                    .{ .keep = .arg_max, .arg = .of(3), .arg2 = .of(2) },
+                    .{ .keep = .arg_min, .arg = .of(3), .arg2 = .of(2) },
+                },
+            } },
+        };
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const labels = try aa.alloc(c.Text, 8 * total_groups);
+        for (labels, 0..) |*lbl, i| lbl.* = try std.fmt.allocPrint(aa, "row-{d:04}", .{i});
+
+        for ([_]usize{ 1, 3, 8 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
+            const st = try group.start(grouped_step, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
+            defer st.deinit(st.ctx);
+            // Feed segments in reverse order so later Positions arrive first.
+            var seg: usize = 8;
+            while (seg > 0) {
+                seg -= 1;
+                const keys = try aa.alloc(i64, total_groups);
+                const ids = try aa.alloc(i64, total_groups);
+                const vals = try aa.alloc(i64, total_groups);
+                const strs = try aa.alloc(c.Text, total_groups);
+                for (0..total_groups) |g| {
+                    keys[g] = @intCast(g);
+                    ids[g] = @intCast(seg * total_groups + g);
+                    // All segments tie on val=7 for every group.
+                    vals[g] = 7;
+                    strs[g] = labels[seg * total_groups + g];
+                }
+                const w = st.worker(st.ctx, seg % workers);
+                _ = try w.tile(w.ctx, .{ .segment = seg, .len = total_groups, .columns = &.{
+                    .{ .data = .{ .int = keys } },
+                    .{ .data = .{ .int = ids } },
+                    .{ .data = .{ .int = vals } },
+                    .{ .data = .{ .bytes = strs } },
+                } });
+            }
+            try drain(st, workers);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(total_groups, tbl.len);
+            const idxs = try aa.alloc(usize, total_groups);
+            for (idxs, 0..) |*idx, i| idx.* = i;
+            const got = try tbl.gather(tbl.ctx, idxs, .{ .allocator = aa, .bytes = 0 });
+            for (0..total_groups) |g| {
+                // Segment 0 always wins every tie regardless of arrival order, handover, or worker count.
+                try expectValue(.{ .int = @intCast(g) }, got.columns[0], g);
+                try expectValue(.{ .int = @intCast(g) }, got.columns[1], g);
+                try expectValue(.{ .int = @intCast(g) }, got.columns[2], g);
+                try expectValue(.{ .bytes = labels[g] }, got.columns[3], g);
+                try expectValue(.{ .bytes = labels[g] }, got.columns[4], g);
+            }
+        };
+    }
+
+    // 2. Single ungrouped query combining arg_max/arg_min with plain max/min on -0.0 and +0.0 (both orders).
+    {
+        const out_schema: c.Schema = &.{
+            .{ .name = "amx", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "mx", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "amn", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "mn", .meaning = c.Meaning.float64, .nullable = true },
+        };
+        const step_spec: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = out_schema,
+            .op = .{ .group = .{
+                .keys = &.{},
+                .totals = &.{
+                    .{ .keep = .arg_max, .arg = .of(0), .arg2 = .of(1) },
+                    .{ .keep = .max_double, .arg = .of(1) },
+                    .{ .keep = .arg_min, .arg = .of(0), .arg2 = .of(1) },
+                    .{ .keep = .min_double, .arg = .of(1) },
+                },
+            } },
+        };
+        for ([_][2]f64{ .{ -0.0, 0.0 }, .{ 0.0, -0.0 } }) |pair| {
+            const st = try group.start(step_spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, evaluator);
+            defer st.deinit(st.ctx);
+            const ids = [_]i64{ 10, 20 };
+            const w = st.worker(st.ctx, 0);
+            _ = try w.tile(w.ctx, .{ .segment = 0, .len = 2, .columns = &.{
+                .{ .data = .{ .int = &ids } },
+                .{ .data = .{ .double = &pair } },
+            } });
+            try drain(st, 1);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            var brief: std.heap.ArenaAllocator = .init(a);
+            defer brief.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = brief.allocator(), .bytes = 0 });
+            try expectValue(.{ .int = 10 }, got.columns[0], 0);
+            try t.expect(!std.math.signbit(got.columns[1].data.double[0])); // max picks +0.0
+            try expectValue(.{ .int = 10 }, got.columns[2], 0);
+            try t.expect(std.math.signbit(got.columns[3].data.double[0])); // min picks -0.0
+        }
+    }
+
+    // 3. NULL arg masks faulting arg2, NULL val ignored, all-filtered group preserved, and resolveTileError ordering.
+    {
+        const FaultEval = struct {
+            fn eval(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerror!c.Column {
+                // Program 1 (arg) faults on row 2; program 2 (arg2) faults on any kept row 1 or 2.
+                if (id.index() == 1 and tile.len > 2 and c.isSet(tile.keep, 2)) return error.DivisionByZero;
+                if (id.index() == 2) {
+                    if (tile.len > 1 and c.isSet(tile.keep, 1)) return error.IntegerOverflowMul;
+                    if (tile.len > 2 and c.isSet(tile.keep, 2)) return error.IntegerOverflowAdd;
+                }
+                return tile.columns[id.index()];
+            }
+            fn firstFail(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerror!?c.Failure {
+                if (id.index() == 1 and tile.len > 2 and c.isSet(tile.keep, 2)) return .{ .row = 2, .err = error.DivisionByZero };
+                if (id.index() == 2) {
+                    if (tile.len > 1 and c.isSet(tile.keep, 1)) return .{ .row = 1, .err = error.IntegerOverflowMul };
+                    if (tile.len > 2 and c.isSet(tile.keep, 2)) return .{ .row = 2, .err = error.IntegerOverflowAdd };
+                }
+                return null;
+            }
+        };
+        const feval: c.Evaluator = .{ .ctx = "", .evaluate = FaultEval.eval, .first_failure = FaultEval.firstFail };
+        const out_schema: c.Schema = &.{
+            .{ .name = "k", .meaning = c.Meaning.int64 },
+            .{ .name = "amx", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "flt", .meaning = c.Meaning.int64, .nullable = true },
+        };
+        const spec: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = out_schema,
+            .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{
+                    .{ .keep = .arg_max, .arg = .of(1), .arg2 = .of(2) },
+                    .{ .keep = .arg_max, .arg = .of(1), .arg2 = .of(2), .filter = .of(3) },
+                },
+            } },
+        };
+        const ks = [_]i64{ 1, 2, 1 };
+        const args_i = [_]i64{ 100, 0, 300 };
+        const vals_i = [_]i64{ 5, 999, 10 };
+        const flt = [_]bool{ true, false, false };
+
+        // Row 1 has arg=NULL, so arg2 must NOT fire on row 1; row 2 is kept and arg faults before arg2 (same row).
+        {
+            const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
+            defer st.deinit(st.ctx);
+            const w = st.worker(st.ctx, 0);
+            try t.expectError(error.DivisionByZero, w.tile(w.ctx, .{
+                .len = 3,
+                .columns = &.{
+                    .{ .data = .{ .int = &ks } },
+                    .{ .valid = &.{0b101}, .data = .{ .int = &args_i } },
+                    .{ .data = .{ .int = &vals_i } },
+                    .{ .data = .{ .boolean = &flt } },
+                },
+            }));
+        }
+        // Row 1 has arg non-NULL and arg2 faults on row 1 (earlier than arg's row 2) -> arg2 wins.
+        {
+            const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
+            defer st.deinit(st.ctx);
+            const w = st.worker(st.ctx, 0);
+            try t.expectError(error.IntegerOverflowMul, w.tile(w.ctx, .{
+                .len = 3,
+                .columns = &.{
+                    .{ .data = .{ .int = &ks } },
+                    .{ .data = .{ .int = &args_i } },
+                    .{ .data = .{ .int = &vals_i } },
+                    .{ .data = .{ .boolean = &flt } },
+                },
+            }));
+        }
+        // Mask out row 2 via keep and mark row 1 arg=NULL -> succeeds, group 2 preserved as NULL.
+        {
+            const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
+            defer st.deinit(st.ctx);
+            const w = st.worker(st.ctx, 0);
+            _ = try w.tile(w.ctx, .{
+                .len = 3,
+                .keep = &.{0b011},
+                .columns = &.{
+                    .{ .data = .{ .int = &ks } },
+                    .{ .valid = &.{0b001}, .data = .{ .int = &args_i } },
+                    .{ .data = .{ .int = &vals_i } },
+                    .{ .data = .{ .boolean = &flt } },
+                },
+            });
+            try drain(st, 1);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            var brief: std.heap.ArenaAllocator = .init(a);
+            defer brief.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{ 0, 1 }, .{ .allocator = brief.allocator(), .bytes = 0 });
+            try expectValue(.{ .int = 100 }, got.columns[1], 0);
+            try expectValue(null, got.columns[1], 1);
+            try expectValue(.{ .int = 100 }, got.columns[2], 0);
+            try expectValue(null, got.columns[2], 1);
+        }
+    }
+
+    // 4. OOM during grouped bytes arg_min/arg_max loses nothing.
+    const RunOom = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const out_schema: c.Schema = &.{
+                .{ .name = "k", .meaning = c.Meaning.int64 },
+                .{ .name = "mx", .meaning = .text, .nullable = true },
+                .{ .name = "mn", .meaning = .text, .nullable = true },
+            };
+            const st = try group.start(.{
+                .relation = .of(0),
+                .inputs = &.{},
+                .schema = out_schema,
+                .op = .{ .group = .{
+                    .keys = &.{.of(0)},
+                    .totals = &.{
+                        .{ .keep = .arg_max, .arg = .of(1), .arg2 = .of(1) },
+                        .{ .keep = .arg_min, .arg = .of(1), .arg2 = .of(1) },
+                    },
+                } },
+            }, &.{}, .{ .allocator = alloc, .bytes = 1 << 20 }, 2, evaluator);
+            defer st.deinit(st.ctx);
+            const ks0 = [_]i64{ 1, 2, 1 };
+            const ss0 = [_]c.Text{ "alpha_long_text", "beta", "gamma_even_longer_text" };
+            const ks1 = [_]i64{ 1, 2 };
+            const ss1 = [_]c.Text{ "aaa", "zzzzzzzzzzzzzzzz" };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks0 } }, .{ .data = .{ .bytes = &ss0 } } },
+                .len = 3,
+                .segment = 0,
+            });
+            _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks1 } }, .{ .data = .{ .bytes = &ss1 } } },
+                .len = 2,
+                .segment = 1,
+            });
+            try drain(st, 2);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 2), tbl.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}

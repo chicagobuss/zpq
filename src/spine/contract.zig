@@ -411,8 +411,9 @@ pub const WindowTotal = struct {
     as: @FieldType(Answer, "as") = .itself,
 };
 pub const Call = struct {
-    kind: enum { count, sum, min, max, avg },
+    kind: enum { count, sum, min, max, avg, arg_min, arg_max },
     arg: ?ProgramId = null, // absent only for count(*)
+    arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
     distinct: bool = false,
 };
@@ -424,7 +425,8 @@ pub const Grouping = struct {
 /// What a group keeps for one call, and the values that go into it.
 pub const Total = struct {
     /// Integers are added up in 128 bits, so no number of rows is too many. Decimals can fill 128 bits themselves and
-    /// are added up in 192. Extremes keep one value per lane (`min_*`, `max_*`).
+    /// are added up in 192. Extremes keep one value per lane (`min_*`, `max_*`). `arg_min` and `arg_max` keep
+    /// `(arg, arg2, Position)` inline across any lane pair, breaking ties by earliest logical position.
     keep: enum {
         count,
         int,
@@ -440,8 +442,11 @@ pub const Total = struct {
         max_double,
         min_bytes,
         max_bytes,
+        arg_min,
+        arg_max,
     },
     arg: ?ProgramId = null, // absent only for count(*)
+    arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
     /// Non-null for DISTINCT aggregates: deduplicate non-NULL argument values per group in this lane.
     distinct: ?Lane = null,

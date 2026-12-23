@@ -44,6 +44,7 @@ pub const Error = error{
     AmbiguousOutputColumn,
     ColumnMustBeGrouped,
     CteDuplicate,
+    DistinctNotSupported,
     DuplicateOutputColumn,
     DuplicateTable,
     EmptyColumnList,
@@ -1618,6 +1619,9 @@ const Binder = struct {
                 if (call.arg) |expr| {
                     if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
                 }
+                if (call.arg2) |expr| {
+                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
+                }
                 if (call.filter) |f_node| {
                     if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
                 }
@@ -1650,6 +1654,7 @@ const Binder = struct {
     /// An aggregate over rows of `input`, and what its answer is. The same for groups and for windows.
     fn callOf(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8) !struct { call: c.Call, field: c.Field } {
         var arg: ?c.ProgramId = if (of.arg) |expr| try b.value(input, expr) else null;
+        const arg2: ?c.ProgramId = if (of.arg2) |expr| try b.value(input, expr) else null;
         const only: ?c.ProgramId = if (of.filter) |node| try b.condition(input, node) else null;
         const diag = b.programs.diag;
         const rules = b.programs.rules;
@@ -1677,9 +1682,15 @@ const Binder = struct {
                 }
                 break :meaning arg_meaning;
             },
+            .arg_min, .arg_max => blk: {
+                const arg_prog = b.programs.of(arg.?);
+                const val_prog = b.programs.of(arg2.?);
+                try checkArgMinMax(diag, @tagName(of.kind), arg_prog, val_prog);
+                break :blk arg_prog.field.meaning;
+            },
         };
         return .{
-            .call = .{ .kind = of.kind, .arg = arg, .filter = only, .distinct = of.distinct },
+            .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct },
             .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count },
         };
     }
@@ -2709,6 +2720,18 @@ const Binder = struct {
         const f = try b.parts(node.u.function, &.{ "name", "args", "distinct", "filter" });
         const args = list(f.args);
         const is_distinct = f.distinct != 0;
+        if (entry.kind == .arg_min or entry.kind == .arg_max) {
+            if (args.len != 2 or args[0].kind == lp.LP_EXPR_STAR or args[1].kind == lp.LP_EXPR_STAR)
+                return error.WrongArity;
+            if (is_distinct) return error.DistinctNotSupported;
+            return .{
+                .kind = entry.kind,
+                .arg = args[0],
+                .arg2 = args[1],
+                .filter = f.filter,
+                .distinct = false,
+            };
+        }
         const rows = args.len == 0 or (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR);
         if (rows and entry.kind == .count and !is_distinct)
             return .{ .kind = .count, .arg = null, .filter = f.filter };
@@ -2787,6 +2810,7 @@ const grouped_slot = 1 << 20;
 const Aggregate = struct {
     kind: @FieldType(c.Call, "kind"),
     arg: ?*Node,
+    arg2: ?*Node = null,
     filter: ?*Node = null,
     distinct: bool = false,
     boolean_only: bool = false,
@@ -2819,12 +2843,12 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "string_agg", null },
     .{ "group_concat", null },
     .{ "listagg", null },
-    .{ "arg_max", null },
-    .{ "argmax", null },
-    .{ "max_by", null },
-    .{ "arg_min", null },
-    .{ "argmin", null },
-    .{ "min_by", null },
+    .{ "arg_max", AggEntry{ .kind = .arg_max } },
+    .{ "argmax", AggEntry{ .kind = .arg_max } },
+    .{ "max_by", AggEntry{ .kind = .arg_max } },
+    .{ "arg_min", AggEntry{ .kind = .arg_min } },
+    .{ "argmin", AggEntry{ .kind = .arg_min } },
+    .{ "min_by", AggEntry{ .kind = .arg_min } },
 });
 
 /// Whether `name` is an aggregate that is known and refused.
@@ -2865,6 +2889,77 @@ fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void 
 
 fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
     setTypeMismatch(diag, func_name, arg, "INTERVAL values can only be selected, counted, or checked for NULL");
+}
+
+fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, val: c.Meaning) void {
+    const d = diag orelse return;
+    var what = diag_mod.Text.of(func_name);
+    what.append("(");
+    what.append(arg.name());
+    what.append(", ");
+    what.append(val.name());
+    what.append(")");
+    d.detail = .{ .type_mismatch = .{
+        .what = what,
+        .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+    } };
+}
+
+const ArgRefusal = struct {
+    role: enum { arg, val, either },
+    kind: enum { interval, int96, boolean, decimal, uint64, computed_float },
+    err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
+};
+
+/// Refusals kept to match today's engine; `work/` handles every lane, so deleting an entry lifts it later.
+const arg_minmax_refusals = [_]ArgRefusal{
+    .{ .role = .either, .kind = .interval, .err = .interval_mismatch },
+    .{ .role = .arg, .kind = .int96, .err = .int96_mismatch },
+    .{ .role = .either, .kind = .boolean, .err = .unsupported_agg },
+    .{ .role = .arg, .kind = .decimal, .err = .unsupported_agg },
+    .{ .role = .arg, .kind = .uint64, .err = .unsupported_agg },
+    .{ .role = .arg, .kind = .computed_float, .err = .unsupported_agg },
+};
+
+fn matchesArgRefusal(kind: @FieldType(ArgRefusal, "kind"), prog: programs_mod.Program) bool {
+    const m = prog.field.meaning;
+    return switch (kind) {
+        .interval => m == .interval,
+        .int96 => m == .int96,
+        .boolean => m == .boolean,
+        .decimal => m == .decimal,
+        .uint64 => m == .int and !m.int.signed and m.int.bits == 64,
+        .computed_float => prog.does == .value and prog.does.value.involvesFloat(),
+    };
+}
+
+fn checkArgMinMax(
+    diag: ?*Diag,
+    fn_name: []const u8,
+    arg_prog: programs_mod.Program,
+    val_prog: programs_mod.Program,
+) error{ TypeMismatch, UnsupportedAggType }!void {
+    const m_arg = arg_prog.field.meaning;
+    const m_val = val_prog.field.meaning;
+    for (arg_minmax_refusals) |rule| {
+        const hit = switch (rule.role) {
+            .arg => matchesArgRefusal(rule.kind, arg_prog),
+            .val => matchesArgRefusal(rule.kind, val_prog),
+            .either => matchesArgRefusal(rule.kind, arg_prog) or matchesArgRefusal(rule.kind, val_prog),
+        };
+        if (!hit) continue;
+        switch (rule.err) {
+            .interval_mismatch => {
+                setArgIntervalMismatch(diag, fn_name, m_arg, m_val);
+                return error.TypeMismatch;
+            },
+            .int96_mismatch => {
+                setTypeMismatch(diag, fn_name, m_arg, "not supported for these types");
+                return error.TypeMismatch;
+            },
+            .unsupported_agg => return error.UnsupportedAggType,
+        }
+    }
 }
 
 fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {

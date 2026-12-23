@@ -580,11 +580,13 @@ pub const Part = struct {
         return @ptrCast(part.field(part.layout.totals[which].in).in(group));
     }
 
-    /// Each lane of `arg` goes to one total of its group. Without an argument every row counts.
-    pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: rows.Lanes, arg: ?c.Column) !void {
+    /// Each lane of `arg` (and `arg2` for `arg_min`/`arg_max`) goes to one total of its group. Without an argument every row counts.
+    pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: rows.Lanes, arg: ?c.Column, arg2: ?c.Column, base: c.Position) !void {
         const own = part.layout.totals[which];
         const kept = part.field(own.in);
         switch (own.keep) {
+            .arg_min => try part.foldArg(false, which, groups, lanes, arg orelse return, arg2 orelse return, base),
+            .arg_max => try part.foldArg(true, which, groups, lanes, arg orelse return, arg2 orelse return, base),
             inline else => |keep| {
                 const Total = totals_of.Of(keep);
                 switch (Block(Total.Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
@@ -598,8 +600,10 @@ pub const Part = struct {
     }
 
     /// The same with one group for all lanes, of which there are some and at most a block.
-    pub fn foldInto(part: *Part, which: usize, group: usize, lanes: rows.Lanes, arg: ?c.Column) !void {
+    pub fn foldInto(part: *Part, which: usize, group: usize, lanes: rows.Lanes, arg: ?c.Column, arg2: ?c.Column, base: c.Position) !void {
         switch (part.layout.totals[which].keep) {
+            .arg_min => try part.foldArgInto(false, which, group, lanes, arg orelse return, arg2 orelse return, base),
+            .arg_max => try part.foldArgInto(true, which, group, lanes, arg orelse return, arg2 orelse return, base),
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 const kept = part.total(keep, which, group);
@@ -619,6 +623,85 @@ pub const Part = struct {
         }
     }
 
+    fn foldArg(
+        part: *Part,
+        comptime is_max: bool,
+        which: usize,
+        groups: []const u32,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+        val_col: c.Column,
+        base: c.Position,
+    ) !void {
+        const Total = totals_of.ArgExtreme(is_max);
+        const kept = part.field(part.layout.totals[which].in);
+        switch (val_col.lane()) {
+            inline else => |val_lane| switch (Block(rows.Of(val_lane)).of(val_col, lanes)) {
+                inline else => |from| for (groups, lanes.each, 0..) |group, lane, i| {
+                    if (!c.isSet(arg_col.valid, lane)) continue;
+                    const v = from.at(i) orelse continue;
+                    const pos: c.Position = .{ .segment = base.segment, .row = try std.math.add(u64, base.row, lane) };
+                    const into: *Total = @ptrCast(kept.in(group));
+                    if (!into.wouldBeat(val_lane, v, pos)) continue;
+                    try replaceArgCell(Total, into, part.a, arg_col, val_lane, lane, v, pos);
+                },
+            },
+        }
+    }
+
+    fn foldArgInto(
+        part: *Part,
+        comptime is_max: bool,
+        which: usize,
+        group: usize,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+        val_col: c.Column,
+        base: c.Position,
+    ) !void {
+        const Total = totals_of.ArgExtreme(is_max);
+        const kept = part.total(if (is_max) .arg_max else .arg_min, which, group);
+        switch (val_col.lane()) {
+            inline else => |val_lane| {
+                const ValT = rows.Of(val_lane);
+                var best_lane: ?u32 = null;
+                var best_val: ValT = undefined;
+                var best_pos: c.Position = undefined;
+                switch (Block(ValT).of(val_col, lanes)) {
+                    inline else => |from| for (lanes.each, 0..) |lane, i| {
+                        if (!c.isSet(arg_col.valid, lane)) continue;
+                        const v = from.at(i) orelse continue;
+                        const pos: c.Position = .{ .segment = base.segment, .row = try std.math.add(u64, base.row, lane) };
+                        if (best_lane == null or Total.beatsVal(ValT, v, pos, best_val, best_pos)) {
+                            best_lane = lane;
+                            best_val = v;
+                            best_pos = pos;
+                        }
+                    },
+                }
+                const win_lane = best_lane orelse return;
+                if (!kept.wouldBeat(val_lane, best_val, best_pos)) return;
+                try replaceArgCell(Total, kept, part.a, arg_col, val_lane, win_lane, best_val, best_pos);
+            },
+        }
+    }
+
+    fn replaceArgCell(
+        comptime Total: type,
+        into: *Total,
+        a: Allocator,
+        arg_col: c.Column,
+        comptime val_lane: c.Lane,
+        lane: u32,
+        val: rows.Of(val_lane),
+        pos: c.Position,
+    ) !void {
+        const av = rows.value(arg_col, lane).?;
+        switch (av) {
+            inline else => |x, arg_lane| try into.replace(a, arg_lane, val_lane, x, val, pos),
+        }
+    }
+
     /// Values that their groups haven't had yet go to the totals of one DISTINCT argument.
     pub fn foldDistinct(
         part: *Part,
@@ -629,6 +712,7 @@ pub const Part = struct {
         rests: []const distinct.Rest(lane),
     ) !void {
         for (spec.totals) |which| switch (part.layout.totals[which].keep) {
+            .arg_min, .arg_max => unreachable,
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 if (Arg != void and Arg != rows.Of(lane)) unreachable;

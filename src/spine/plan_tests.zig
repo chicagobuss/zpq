@@ -1382,7 +1382,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
         .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
         .{ "SELECT approx_count_distinct(a) AS n FROM t", "approx_count_distinct" },
-        .{ "SELECT arg_max(a, b) AS m FROM t", "arg_max" },
         .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
@@ -2603,7 +2602,6 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
         "median(v)",
         "string_agg(s, ',')",
         "approx_count_distinct(v)",
-        "arg_max(v, id)",
     }) |agg_spec| {
         diag = .{};
         try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
@@ -3857,4 +3855,159 @@ test "plan: --columns preserves user order for ordered_columns sources and file 
         try t.expectEqualStrings(case.want[0], schema[0].name);
         try t.expectEqualStrings(case.want[1], schema[1].name);
     }
+}
+
+test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain, and enforce refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "i", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "u", .meaning = c.Meaning.uint64, .nullable = true },
+            .{ .name = "fl", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "f", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+        };
+        const conflict_schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "bad", .meaning = .text },
+        };
+        const conflict_u: []const c.Source.Unsupported = &.{
+            .{ .column = .of(1), .reason = .{ .mismatch = .{ .type = .text, .other = 1, .other_type = .int64 } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "cf")) return .{ .name = "cf", .schema = conflict_schema, .unsupported = conflict_u, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // Bind aliases, preserve arg meaning, and deduplicate identical SQL call text.
+    const sql =
+        \\SELECT arg_max(g, i), arg_max(g, i) AS dup, max_by(g, i), argmax(fl, t96) AS af, arg_min(i, d9) AS ai, argmin(i, u) AS au, min_by(CAST(fl AS DOUBLE), fl) AS cd FROM tbl
+    ;
+    var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+    const out_s = bound.relations[bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 7), out_s.len);
+    try t.expectEqualStrings("arg_max", out_s[0].name);
+    try t.expectEqualStrings("dup", out_s[1].name);
+    try t.expectEqualStrings("max_by", out_s[2].name);
+    try t.expect(out_s[0].meaning.eql(.text));
+    try t.expect(out_s[3].meaning.eql(c.Meaning.float32));
+    try t.expect(out_s[4].meaning.eql(c.Meaning.int64));
+    try t.expect(out_s[5].meaning.eql(c.Meaning.int64));
+    try t.expect(out_s[6].meaning.eql(c.Meaning.float64));
+
+    const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+    var found_group: ?c.GroupPlan = null;
+    for (planned.attempts[0].steps) |step| {
+        if (step.op == .group) found_group = step.op.group;
+    }
+    const gp = found_group.?;
+    // `arg_max(g, i)` and `dup` share the same SQL call slot; `max_by(g, i)` has distinct call text and ProgramIds.
+    try t.expectEqual(@as(usize, 6), gp.answers.len);
+    try t.expectEqual(@as(usize, 6), gp.totals.len);
+    try t.expect(gp.answers[0].of != gp.answers[1].of);
+    try t.expect(gp.answers[3].of != gp.answers[4].of);
+
+    // Direct `choose.choose` check: `addTotal` shares totals only when `(keep, arg, arg2, filter, distinct)` all match.
+    const col_g = try programs.column(Tbl.schema, 0);
+    const col_i = try programs.column(Tbl.schema, 1);
+    const col_d9 = try programs.column(Tbl.schema, 3);
+    const synth_calls = [_]c.Call{
+        .{ .kind = .arg_max, .arg = col_g, .arg2 = col_i },
+        .{ .kind = .arg_max, .arg = col_g, .arg2 = col_i },
+        .{ .kind = .arg_max, .arg = col_g, .arg2 = col_d9 },
+    };
+    const synth_sources = [_]c.Source{.{ .name = "tbl", .schema = Tbl.schema, .versions = &.{"1"}, .replayable = true }};
+    const synth_cols = [_]c.ReadSlot{
+        .{ .column = .of(0), .wants = .value },
+        .{ .column = .of(1), .wants = .value },
+        .{ .column = .of(3), .wants = .value },
+    };
+    const synth_out = [_]c.Field{
+        .{ .name = "a0", .meaning = .text, .nullable = true },
+        .{ .name = "a1", .meaning = .text, .nullable = true },
+        .{ .name = "a2", .meaning = .text, .nullable = true },
+    };
+    const synth_rels = [_]c.Bound.Relation{
+        .{ .inputs = &.{}, .schema = Tbl.schema, .does = .{ .source = .{ .id = .of(0), .columns = &synth_cols } } },
+        .{ .inputs = &.{.of(0)}, .schema = &synth_out, .does = .{ .group = .{ .keys = &.{}, .calls = &synth_calls } } },
+    };
+    const synth_bound: c.Bound = .{ .sources = &synth_sources, .relations = &synth_rels, .root = .of(1), .evaluator = bound.evaluator };
+    const synth_plan = try choose.choose(a, &synth_bound, &programs, .{ .workers = 1 });
+    var synth_gp: ?c.GroupPlan = null;
+    for (synth_plan.attempts[0].steps) |step| {
+        if (step.op == .group) synth_gp = step.op.group;
+    }
+    try t.expectEqual(@as(usize, 3), synth_gp.?.answers.len);
+    try t.expectEqual(@as(usize, 2), synth_gp.?.totals.len);
+    try t.expectEqual(synth_gp.?.answers[0].of, synth_gp.?.answers[1].of);
+    try t.expect(synth_gp.?.answers[2].of != synth_gp.?.answers[0].of);
+
+    // Explain prints arg_max(arg, arg2).
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const exp: Explain = .{ .out = &aw.writer, .programs = &programs };
+    try exp.planned(planned);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "arg_max(g, i)") != null);
+
+    // Flag binding works for arg_max/max_by/arg_min/min_by.
+    const flags = @import("meaning/flags.zig");
+    const fb = try flags.build(a, parse, .{ .inputs = &.{"tbl"}, .aggregate = "arg_max(g, i), min_by(i, d9)" }, &diag);
+    const fb_bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, fb.node, fb.column_set, false);
+    const fb_s = fb_bound.relations[fb_bound.root.index()].schema;
+    try t.expectEqualStrings("arg_max", fb_s[0].name);
+    try t.expectEqualStrings("min_by", fb_s[1].name);
+
+    // `prune` demands `.value` on `arg2`, so a conflicting column in `arg2` fails with SchemaMismatch.
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_max(id, bad) FROM cf", .{}));
+
+    // All refusals matching today's engine.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT arg_max(i) FROM tbl", error.WrongArity },
+        .{ "SELECT arg_max(i, f, g) FROM tbl", error.WrongArity },
+        .{ "SELECT arg_max(*) FROM tbl", error.WrongArity },
+        .{ "SELECT arg_max(*, i) FROM tbl", error.SqlParseError },
+        .{ "SELECT arg_max(i, *) FROM tbl", error.SqlParseError },
+        .{ "SELECT arg_max(DISTINCT i, f) FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT arg_min(DISTINCT i, f) FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT arg_max(iv, i) FROM tbl", error.TypeMismatch },
+        .{ "SELECT arg_max(i, iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT arg_max(t96, i) FROM tbl", error.TypeMismatch },
+        .{ "SELECT arg_min(t96, g) FROM tbl", error.TypeMismatch },
+        .{ "SELECT arg_max(b, i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(i, b) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(d9, i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(u, i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(fl + fl, i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(abs(fl), i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(coalesce(fl, fl), i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(CASE WHEN i > 0 THEN fl ELSE fl END, i) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT arg_max(sum(i), i) FROM tbl", error.UnsupportedQuery },
+        .{ "SELECT arg_max(i, sum(i)) FROM tbl", error.UnsupportedQuery },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+    // Check INT96 diagnostic substring matches today's engine.
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_min(t96, g) FROM tbl", .{}));
+    try t.expectEqualStrings("arg_min(INT96)", diag.detail.type_mismatch.what.get());
+    // Check INTERVAL diagnostic contains INTERVAL.
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_max(i, iv) FROM tbl", .{}));
+    try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.what.get(), "INTERVAL") != null);
 }

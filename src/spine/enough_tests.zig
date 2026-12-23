@@ -207,6 +207,10 @@ const cases = [_]Case{
     .{ .sql = "SELECT r.d, CAST(r.d AS VARCHAR) AS said, count(*) AS n FROM {rows} r GROUP BY r.d, CAST(r.d AS VARCHAR)" },
     .{ .sql = "SELECT p.d, p.name, count(*) AS n FROM {rows} r JOIN {people} p ON CAST(r.d AS VARCHAR) = CAST(p.d AS VARCHAR) GROUP BY p.d, p.name" },
     .{ .sql = "SELECT p.d, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON CAST(r.d AS VARCHAR) = CAST(p.d AS VARCHAR) GROUP BY p.d, p.name" },
+    // arg_max/arg_min with a key that follows from another as arg or order column, with the rule on and on fallback.
+    .{ .sql = "SELECT p.k, p.name, p.place, arg_max(p.name, r.v) AS hi_n, arg_min(r.v, p.place) AS lo_v, arg_max(r.other, p.name) AS hi_o FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.k, p.name, p.place, arg_max(p.name, r.v) AS hi_n, arg_min(r.v, p.place) AS lo_v FROM {rows} r LEFT JOIN {people} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.k, p.name, p.place, arg_max(p.name, r.v) AS hi_n, arg_min(r.v, p.place) AS lo_v FROM {rows} r JOIN {twice} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 }, .twice = true },
 };
 
 test "keys that follow from others: the groups are the same as by all keys" {

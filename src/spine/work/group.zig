@@ -212,14 +212,56 @@ const Group = struct {
                 };
             }
 
-            if (keys.len == 0) return w.tileUngrouped(input, args, filter_keeps, filter_any);
+            const has_arg2 = for (s.plan.totals) |total| {
+                if (total.arg2 != null) break true;
+            } else false;
+            const args2: []?c.Column = if (has_arg2) try a.alloc(?c.Column, s.plan.totals.len) else &.{};
+            if (has_arg2) {
+                // Promise matching today's engine (not merely an optimization): arg2 is evaluated only where FILTER holds and arg is non-NULL, so a faulting ordering expression never fires on a NULL-arg row.
+                for (args2, s.plan.totals, 0..) |*arg2, total, i| {
+                    const program = total.arg2 orelse {
+                        arg2.* = null;
+                        continue;
+                    };
+                    if (has_filters and !filter_any[i]) {
+                        arg2.* = null;
+                        continue;
+                    }
+                    const arg_col = args[i] orelse {
+                        arg2.* = null;
+                        continue;
+                    };
+                    if (findEarlierArg2(s.plan.totals[0..i], total.arg, program, total.filter)) |prev| {
+                        arg2.* = args2[prev];
+                        continue;
+                    }
+                    const base_keep = if (has_filters and filter_keeps[i].len > 0) filter_keeps[i] else input.keep;
+                    var eval_tile = input;
+                    if (arg_col.valid.len > 0) {
+                        const words = try a.alloc(u64, (input.len + 63) / 64);
+                        if (!intersectKeepValid(words, base_keep, arg_col.valid, input.len)) {
+                            arg2.* = null;
+                            continue;
+                        }
+                        eval_tile.keep = words;
+                    } else {
+                        eval_tile.keep = base_keep;
+                    }
+                    arg2.* = s.evaluator.eval(program, eval_tile, lease) catch |err| {
+                        return resolveTileError(s, input, lease, err);
+                    };
+                }
+            }
+
+            if (keys.len == 0) return w.tileUngrouped(input, args, args2, filter_keeps, filter_any);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
-            if (w.lends) return w.lend(by_code, keys, by, args, filter_keeps, input, 0);
+            if (w.lends) return w.lend(by_code, keys, by, args, args2, filter_keeps, input, 0);
             const counted = by_code and w.codes.?.only_counts;
             const left = if (counted)
                 try w.codes.?.countKnown(a, input) orelse return .{}
             else
                 input;
+            const base: c.Position = .{ .segment = left.segment, .row = left.first };
 
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
@@ -228,13 +270,13 @@ const Group = struct {
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
                 try w.find(by_code, keys, by, left, lanes, groups);
-                try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
+                try s.foldBlock(&w.own, groups, lanes, args, args2, filter_keeps, base);
                 try w.note(groups, null, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                 if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
                     const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
-                    return w.lend(still, keys, by, args, filter_keeps, left, from);
+                    return w.lend(still, keys, by, args, args2, filter_keeps, left, from);
                 }
             }
             return .{};
@@ -244,10 +286,12 @@ const Group = struct {
             w: *Worker,
             input: c.Tile,
             args: []const ?c.Column,
+            args2: []const ?c.Column,
             filter_keeps: []const []const u64,
             filter_any: []const bool,
         ) !Reply {
             const s = w.shared;
+            const base: c.Position = .{ .segment = input.segment, .row = input.first };
             var needs_lanes = w.pairs.len > 0;
             var any_fast_count = false;
             for (s.plan.totals, args, 0..) |total, arg, which| {
@@ -271,7 +315,7 @@ const Group = struct {
             var buffer: [rows.block]u32 = undefined;
             while (rows.nextBlock(input, &from, &buffer)) |lanes| {
                 _ = try input.position(lanes.each[lanes.each.len - 1]);
-                try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
+                try s.foldBlock(&w.own, null, lanes, args, args2, filter_keeps, base);
                 try w.note(null, null, lanes, args, filter_keeps);
             }
             return .{};
@@ -308,6 +352,7 @@ const Group = struct {
             keys: []const c.Column,
             by: []const c.Column,
             args: []const ?c.Column,
+            args2: []const ?c.Column,
             filter_keeps: []const []const u64,
             input: c.Tile,
             first: usize,
@@ -353,7 +398,7 @@ const Group = struct {
                     const its_groups = if (groups.len > 0) groups[its_first..its_end] else groups;
                     const its_lanes = sorted_lanes[its_first..its_end];
                     const its_hashes = sorted_hashes[its_first..its_end];
-                    try s.addTo(share, codes, keys, args, filter_keeps, input, its_lanes, its_hashes, its_groups);
+                    try s.addTo(share, codes, keys, args, args2, filter_keeps, input, its_lanes, its_hashes, its_groups);
                 }
                 if (groups.len == 0) continue;
                 for (0..left.len) |share| {
@@ -649,6 +694,7 @@ const Group = struct {
         codes: ?*Codes,
         keys: []const c.Column,
         args: []const ?c.Column,
+        args2: []const ?c.Column,
         filter_keeps: []const []const u64,
         input: c.Tile,
         lanes: []const u32,
@@ -656,6 +702,7 @@ const Group = struct {
         names: []u32,
     ) !void {
         const part = &s.parts.list[share];
+        const base: c.Position = .{ .segment = input.segment, .row = input.first };
         var from: usize = 0;
         while (from < lanes.len) : (from += rows.block) {
             const to = @min(lanes.len, from + rows.block);
@@ -668,7 +715,7 @@ const Group = struct {
                 std.debug.assert(try known.findAll(part, keys, input, some, groups))
             else
                 try part.findAll(keys, input, some, hashes[from..to], groups);
-            try s.foldBlock(part, groups, some, args, filter_keeps);
+            try s.foldBlock(part, groups, some, args, args2, filter_keeps, base);
             if (names.len > 0) for (names[from..to], groups) |*name, group| {
                 name.* = try Part.nameOf(share, s.parts.list.len, group);
             };
@@ -681,7 +728,9 @@ const Group = struct {
         groups: ?[]const u32,
         lanes: rows.Lanes,
         args: []const ?c.Column,
+        args2: []const ?c.Column,
         filter_keeps: []const []const u64,
+        base: c.Position,
     ) !void {
         var f_lanes: [rows.block]u32 = undefined;
         var f_groups: [rows.block]u32 = undefined;
@@ -690,10 +739,11 @@ const Group = struct {
             if (groups == null and s.plan.totals[which].keep == .count) continue;
             const mask = if (filter_keeps.len > 0) filter_keeps[which] else &.{};
             const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
+            const arg2 = if (args2.len > 0) args2[which] else null;
             if (eff.groups) |gs|
-                try part.fold(which, gs, eff.lanes, arg)
+                try part.fold(which, gs, eff.lanes, arg, arg2, base)
             else
-                try part.foldInto(which, 0, eff.lanes, arg);
+                try part.foldInto(which, 0, eff.lanes, arg, arg2, base);
         }
     }
 
@@ -728,6 +778,40 @@ const Group = struct {
         return null;
     }
 
+    fn findEarlierArg2(totals: []const c.Total, arg: ?c.ProgramId, arg2: c.ProgramId, filter: ?c.ProgramId) ?usize {
+        for (totals, 0..) |t, i| if (t.arg == arg and t.arg2 == arg2 and t.filter == filter) return i;
+        return null;
+    }
+
+    fn intersectKeepValid(out: []u64, keep: []const u64, valid: []const u64, len: usize) bool {
+        if (len == 0) return false;
+        var any = false;
+        for (out, 0..) |*word, wi| {
+            var w = if (keep.len > 0) keep[wi] else ~@as(u64, 0);
+            if (valid.len > 0) w &= valid[wi];
+            if (wi + 1 == out.len) {
+                const rem = len % 64;
+                if (rem != 0) w &= (@as(u64, 1) << @intCast(rem)) - 1;
+            }
+            word.* = w;
+            if (w != 0) any = true;
+        }
+        return any;
+    }
+
+    fn clipTile(tile: c.Tile, limit_row: usize, lease: c.Lease) !c.Tile {
+        var out = tile;
+        if (limit_row < tile.len) {
+            const pwords = try lease.allocator.alloc(u64, (tile.len + 63) / 64);
+            @memset(pwords, 0);
+            for (0..limit_row) |r| if (c.isSet(tile.keep, r)) {
+                pwords[r / 64] |= @as(u64, 1) << @intCast(r % 64);
+            };
+            out.keep = pwords;
+        }
+        return out;
+    }
+
     /// Cold error path: resolve the earliest failing `(row, program_order)` across keys, FILTERs, and totals
     /// so tile size never changes which error wins when multiple expressions fault in the same tile.
     noinline fn resolveTileError(s: *const Group, input: c.Tile, lease: c.Lease, initial_err: anyerror) anyerror {
@@ -743,42 +827,57 @@ const Group = struct {
             }
         }
         for (s.plan.totals) |total| {
+            var eval_tile = input;
+            var have_eval_tile = true;
             if (total.filter) |fprog| {
                 const ffail = try s.evaluator.firstFailure(fprog, input, lease);
                 if (ffail) |f| {
                     if (best == null or f.row < best.?.row) best = f;
                     if (best.?.row == 0) return best.?.err;
                 }
-                if (total.arg) |aprog| {
+                if (total.arg != null) {
                     const limit_row = if (ffail) |f|
                         (if (best) |b| @min(f.row, b.row) else f.row)
                     else
                         (if (best) |b| b.row else input.len);
                     if (limit_row == 0) continue;
-                    var prefix = input;
-                    if (limit_row < input.len) {
-                        const pwords = try lease.allocator.alloc(u64, (input.len + 63) / 64);
-                        @memset(pwords, 0);
-                        for (0..limit_row) |r| if (c.isSet(input.keep, r)) {
-                            pwords[r / 64] |= @as(u64, 1) << @intCast(r % 64);
-                        };
-                        prefix.keep = pwords;
-                    }
+                    const prefix = try clipTile(input, limit_row, lease);
                     const fcol = try s.evaluator.eval(fprog, prefix, lease);
                     const words = try lease.allocator.alloc(u64, (input.len + 63) / 64);
                     if (try passing(words, fcol, prefix)) {
-                        var eval_tile = input;
                         eval_tile.keep = words;
-                        if (try s.evaluator.firstFailure(aprog, eval_tile, lease)) |f| {
-                            if (best == null or f.row < best.?.row) best = f;
-                            if (best.?.row == 0) return best.?.err;
-                        }
+                    } else {
+                        have_eval_tile = false;
                     }
                 }
-            } else if (total.arg) |aprog| {
-                if (try s.evaluator.firstFailure(aprog, input, lease)) |f| {
+            }
+            if (!have_eval_tile) continue;
+            if (total.arg) |aprog| {
+                const afail = try s.evaluator.firstFailure(aprog, eval_tile, lease);
+                if (afail) |f| {
                     if (best == null or f.row < best.?.row) best = f;
                     if (best.?.row == 0) return best.?.err;
+                }
+                if (total.arg2) |a2prog| {
+                    const a2_limit = if (afail) |f|
+                        (if (best) |b| @min(f.row, b.row) else f.row)
+                    else
+                        (if (best) |b| b.row else input.len);
+                    if (a2_limit == 0) continue;
+                    const arg_prefix = try clipTile(eval_tile, a2_limit, lease);
+                    const acol = try s.evaluator.eval(aprog, arg_prefix, lease);
+                    var a2_tile = input;
+                    if (acol.valid.len > 0) {
+                        const a2_words = try lease.allocator.alloc(u64, (input.len + 63) / 64);
+                        if (!intersectKeepValid(a2_words, arg_prefix.keep, acol.valid, input.len)) continue;
+                        a2_tile.keep = a2_words;
+                    } else {
+                        a2_tile.keep = arg_prefix.keep;
+                    }
+                    if (try s.evaluator.firstFailure(a2prog, a2_tile, lease)) |f| {
+                        if (best == null or f.row < best.?.row) best = f;
+                        if (best.?.row == 0) return best.?.err;
+                    }
                 }
             }
         }

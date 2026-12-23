@@ -1361,6 +1361,6 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         const s: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} } }};
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .ordinal = 0, .rows = 0 }));
+        try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .rows = 0, .format = "", .retain = undefined }));
     }
 }

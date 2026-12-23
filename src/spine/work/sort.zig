@@ -10,6 +10,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
@@ -128,7 +129,8 @@ pub const SortStore = struct {
     cap: ?usize,
     evaluator: C.Evaluator,
     workers: []Worker,
-    out_arena: std.heap.ArenaAllocator,
+    /// The product: one block for each column of a tile.
+    sorted: Scratch,
 
     // For a read that goes best first, under the lock:
     lock: std.Io.Mutex = .init,
@@ -147,14 +149,14 @@ pub const SortStore = struct {
     pub const Worker = struct {
         shared: *SortStore,
         held: Held,
-        scratch: std.heap.ArenaAllocator,
+        scratch: Scratch,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
             const s = w.shared;
             if (input.len == 0 or s.cap == 0) return .{};
             try checkSchema(s.schema, input.columns);
 
-            _ = w.scratch.reset(.retain_capacity);
+            w.scratch.clear();
             const lease: C.Lease = .{ .allocator = w.scratch.allocator(), .bytes = 0 };
             const keys = try lease.allocator.alloc(C.Column, s.plan.keys.len);
             for (s.plan.keys, keys) |key, *column| column.* = try s.evaluator.eval(key.expr, input, lease);
@@ -248,11 +250,11 @@ pub const SortStore = struct {
         // The keys have done their work, and the tiles need the room.
         for (s.workers) |*w| {
             dropKeys(&w.held);
-            _ = w.scratch.reset(.free_all);
+            w.scratch.release();
         }
         dropKeys(&s.first);
 
-        const arena = s.out_arena.allocator();
+        const arena = s.sorted.allocator();
         const tiles = try arena.alloc(C.Tile, std.math.divCeil(usize, wanted.len, tile_rows) catch unreachable);
         for (tiles, 0..) |*tile, i| {
             const at = i * tile_rows;
@@ -291,7 +293,7 @@ pub const SortStore = struct {
         s.freeWaiting();
         s.first.deinit();
         a.free(s.workers);
-        s.out_arena.deinit();
+        s.sorted.deinit();
         a.destroy(s);
     }
 };
@@ -318,7 +320,7 @@ pub fn start(
         .cap = if (plan.limit) |limit| plan.offset +| limit else null,
         .evaluator = evaluator,
         .workers = &.{},
-        .out_arena = .init(a),
+        .sorted = .init(a, 0),
         .first = undefined,
     };
     s.first = try .init(s);
@@ -328,7 +330,7 @@ pub fn start(
     var made: usize = 0;
     errdefer for (list[0..made]) |*w| w.held.deinit();
     for (list) |*w| {
-        w.* = .{ .shared = s, .held = try .init(s), .scratch = .init(a) };
+        w.* = .{ .shared = s, .held = try .init(s), .scratch = .of(a, lease.bytes, workers) };
         made += 1;
     }
     s.workers = list;

@@ -91,8 +91,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     };
     var committed = false;
     defer if (!committed) sink.abort(sink.ctx);
-    const copy_end = spec.phases.len > 0 and spec.steps[spec.phases[spec.phases.len - 1].into.index()].op == .copy;
-    if (sink.begin) |begin| begin(sink.ctx, a.lease(), copy_end) catch |err| return charged.refusal(err);
+    if (sink.begin) |begin| begin(sink.ctx, a.lease()) catch |err| return charged.refusal(err);
     a.run() catch |err| return charged.refusal(err);
     if (sink.mode != .staged) r.torn = true;
     sink.commit(sink.ctx) catch |err| return charged.refusal(err);
@@ -124,17 +123,20 @@ const RunningAttempt = struct {
 
         for (a.spec.phases, 1..) |spec, done| {
             const keeper = try a.start(spec.into);
-            const is_last = done == a.spec.phases.len;
-            const copy_end = is_last and a.spec.steps[spec.into.index()].op == .copy;
-            var phase: RunningPhase = .{ .output = if (is_last) a else null, .copy_end = copy_end };
-            for (spec.arms) |one| try a.arm(one, keeper, &phase);
+            const last = done == a.spec.phases.len;
+            const encoder = if (last) try a.encoding(spec.into) else null;
+            defer if (encoder) |step| step.deinit(step.ctx);
+            const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
+            const ends = if (encoder == null) both[1..] else both[0..];
+            var phase: RunningPhase = .{ .output = if (last) a else null };
+            for (spec.arms) |one| try a.arm(one, ends, &phase);
             try a.drain(keeper);
             switch (try keeper.seal(keeper.ctx)) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
-                .sealed => |product| if (done == a.spec.phases.len) return error.AnswerNotHandedOut else {
+                .sealed => |product| if (last) return error.AnswerNotHandedOut else {
                     a.products[spec.into.index()] = product;
                 },
-                .streamed => if (done < a.spec.phases.len) return error.NothingSealed,
+                .streamed => if (!last) return error.NothingSealed,
                 .not_proven => |reason| return setback(reason),
             }
             a.release(done);
@@ -142,12 +144,25 @@ const RunningAttempt = struct {
         if (a.skip > 0) return error.SourceChanged; // or there would be as many rows as before
     }
 
-    /// Run one arm: its workers, and the reader's pumps beside them.
-    fn arm(a: *RunningAttempt, spec: c.Arm, keeper: c.RunningStep, phase: *RunningPhase) !void {
+    /// The sink's own step, if it has one and several workers can use it. Rows that a LIMIT or an earlier attempt
+    /// leaves out have to be counted one by one, which nobody can do in a finished text.
+    fn encoding(a: *RunningAttempt, keeper: c.StepId) !?c.RunningStep {
+        const encode = a.sink.encode orelse return null;
+        const limit = switch (a.spec.steps[keeper.index()].op) {
+            .limit => |limit| limit,
+            else => return null,
+        };
+        if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
+        if (a.spec.workers == 1 or !a.recovers()) return null;
+        return try encode(a.sink.ctx, a.lease(), a.spec.workers);
+    }
+
+    /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
+    fn arm(a: *RunningAttempt, spec: c.Arm, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
-        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + 1);
+        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
-        steps[spec.steps.len] = keeper;
+        @memcpy(steps[spec.steps.len..], ends);
 
         const reader = try a.open(spec.read);
         defer reader.deinit();
@@ -335,13 +350,10 @@ const RunningPhase = struct {
     failed: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Where the last phase's keeper sends its rows. No other keeper has an output.
     output: ?*RunningAttempt,
-    /// Whether this phase ends in a final `.copy` keeper that notifies the sink on segment end.
-    copy_end: bool = false,
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
     /// so this error doesn't go by segment: it always counts.
     unwritten: ?anyerror = null,
-    /// A sink gets one offer at a time. The keeper decides whether they come in order: rows do, whole row groups say
-    /// themselves where they belong.
+    /// A sink gets one offer at a time. The keeper hands them out in order.
     writing: std.Io.Mutex = .init,
 
     fn publish(p: *RunningPhase, offer: c.Offer) !void {
@@ -350,19 +362,6 @@ const RunningPhase = struct {
         defer p.writing.unlock(blocking.io);
         if (p.unwritten) |err| return err; // what comes later must not follow a gap
         a.write(offer) catch |err| {
-            p.unwritten = err;
-            return err;
-        };
-    }
-
-    fn endSegment(p: *RunningPhase, ordinal: u64) !void {
-        const a = p.output orelse return;
-        const cb = a.sink.endSegment orelse return;
-        p.writing.lockUncancelable(blocking.io);
-        defer p.writing.unlock(blocking.io);
-        if (p.unwritten) |err| return err;
-        if (a.sink.mode == .irreversible) a.query.torn = true;
-        cb(a.sink.ctx, ordinal) catch |err| {
             p.unwritten = err;
             return err;
         };
@@ -484,7 +483,6 @@ const Worker = struct {
             if (arm.tight.load(.monotonic)) return;
             const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
             for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
-            if (arm.phase.copy_end) try arm.phase.endSegment(n);
             w.at = null;
             arm.leave(w);
         }
@@ -581,8 +579,7 @@ const Share = struct {
 fn stamp(offer: c.Offer, segment: usize) c.Offer {
     var stamped = offer;
     switch (stamped) {
-        .tile => |*tile| tile.segment = segment,
-        .frame => {}, // knows its place in the file by itself
+        inline else => |*one| one.segment = segment,
     }
     return stamped;
 }

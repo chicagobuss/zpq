@@ -20,7 +20,7 @@ const C = @import("../contract.zig");
 const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
-const Scratch = @import("scratch.zig").Scratch;
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const Segment = @import("cuts.zig").Segment;
 const best = @import("best.zig");
 const parquet = @import("parquet.zig");
@@ -550,8 +550,7 @@ pub fn open(
     }
     try join(r);
     r.workers = try a.alloc(Worker, workers);
-    const kept = lease.bytes / 16 / @max(1, workers);
-    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, kept) };
+    for (r.workers) |*w| w.* = .{ .scratch = .of(lease.allocator, lease.bytes, workers) };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;
     return .{ .ctx = r, .vtable = &Remote.best_first, .promising = visits.promising };

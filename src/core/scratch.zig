@@ -1,8 +1,9 @@
-//! Memory for one tile. Small pieces come from an arena. Large ones, such as a decompressed page, are taken by
-//! themselves: an arena adds half again to each block, which for a page can be what a memory limit has no room for.
+//! Memory for one tile, in a reader or in a step. Small pieces come from an arena. Large ones, such as a decompressed
+//! page or a column of values, are taken by themselves: with each block an arena takes half of all it has once more,
+//! which can be what a memory limit has no room for.
 //!
 //! The next tile mostly needs large blocks of about the same sizes. So they are kept for it, unless that is more than
-//! the reader may hold on to. Taken from the system each time, every page of them would be a fault again.
+//! the holder may keep. Taken from the system each time, every page of them would be a fault again.
 const std = @import("std");
 const Alignment = std.mem.Alignment;
 const A = std.mem.Allocator;
@@ -15,12 +16,19 @@ pub const Scratch = struct {
     large: std.ArrayList(Block) = .empty,
     /// What the large blocks have together.
     held: usize = 0,
+    /// How many large blocks nobody has.
+    idle: usize = 0,
 
     const Block = struct { bytes: []u8, alignment: Alignment, lent: bool };
-    const least = 32 << 10;
+    /// A column of 512 integers. What is smaller is too small for the arena's extra to matter.
+    const least = 4 << 10;
 
     pub fn init(a: A, most: usize) Scratch {
         return .{ .a = a, .most = most, .small = .init(a) };
+    }
+    /// For one of `workers` that share `bytes`: together they keep no more than a small part of it between tiles.
+    pub fn of(a: A, bytes: usize, workers: usize) Scratch {
+        return .init(a, bytes / 16 / @max(1, workers));
     }
     pub fn deinit(s: *Scratch) void {
         s.release();
@@ -29,6 +37,7 @@ pub const Scratch = struct {
     pub fn clear(s: *Scratch) void {
         if (s.held > s.most) return s.release();
         for (s.large.items) |*b| b.lent = false;
+        s.idle = s.large.items.len;
         _ = s.small.reset(.{ .retain_with_limit = s.most });
     }
     /// Give everything back.
@@ -40,6 +49,7 @@ pub const Scratch = struct {
     fn drop(s: *Scratch, n: usize) void {
         const b = s.large.swapRemove(n);
         s.held -= b.bytes.len;
+        if (!b.lent) s.idle -= 1;
         s.a.rawFree(b.bytes, b.alignment, @returnAddress());
     }
 
@@ -54,6 +64,7 @@ pub const Scratch = struct {
             // One that is much larger would be missing where it is needed.
             if (b.bytes.len >= len and b.bytes.len - len <= len / 4 and alignment.check(@intFromPtr(b.bytes.ptr))) {
                 b.lent = true;
+                s.idle -= 1;
                 return b.bytes.ptr;
             }
             // The new one takes its place, so there are never more than some tile needed.
@@ -62,7 +73,7 @@ pub const Scratch = struct {
         s.large.ensureUnusedCapacity(s.a, 1) catch return null;
         const p = s.a.rawAlloc(len, alignment, ret) orelse again: {
             var n = s.large.items.len;
-            while (n > 0) : (n -= 1) if (!s.large.items[n - 1].lent) s.drop(n - 1);
+            while (n > 0 and s.idle > 0) : (n -= 1) if (!s.large.items[n - 1].lent) s.drop(n - 1);
             break :again s.a.rawAlloc(len, alignment, ret) orelse return null;
         };
         s.large.appendAssumeCapacity(.{ .bytes = p[0..len], .alignment = alignment, .lent = true });
@@ -73,7 +84,7 @@ pub const Scratch = struct {
     fn nearest(s: *const Scratch, len: usize) ?usize {
         var best: ?usize = null;
         var off: usize = std.math.maxInt(usize);
-        for (s.large.items, 0..) |b, n| if (!b.lent) {
+        if (s.idle > 0) for (s.large.items, 0..) |b, n| if (!b.lent) {
             const by = @max(b.bytes.len, len) - @min(b.bytes.len, len);
             if (by < off) {
                 best = n;
@@ -84,9 +95,12 @@ pub const Scratch = struct {
     }
     /// The large block that `memory` is; null if it is a small one.
     fn find(s: *Scratch, memory: []u8) ?usize {
-        return for (s.large.items, 0..) |b, n| {
-            if (b.lent and b.bytes.ptr == memory.ptr) break n;
-        } else null;
+        var n = s.large.items.len; // most often it is one of the last
+        while (n > 0) : (n -= 1) {
+            const b = s.large.items[n - 1];
+            if (b.lent and b.bytes.ptr == memory.ptr) return n - 1;
+        }
+        return null;
     }
     fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ret: usize) bool {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
@@ -109,13 +123,15 @@ pub const Scratch = struct {
     fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ret: usize) void {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         const n = s.find(memory) orelse return s.small.allocator().rawFree(memory, alignment, ret);
-        if (s.held > s.most) s.drop(n) else s.large.items[n].lent = false;
+        s.large.items[n].lent = false;
+        s.idle += 1;
+        if (s.held > s.most) s.drop(n);
     }
 };
 
-test "spine read: scratch memory takes no more for a large block than its size, and gives all of it back" {
+test "scratch memory takes no more for a large block than its size, and gives all of it back" {
     const t = std.testing;
-    const ledger = @import("../../core/ledger.zig");
+    const ledger = @import("ledger.zig");
     // Whether it keeps nothing or as much as it likes.
     for ([_]usize{ 0, 1 << 30 }) |most| {
         var budget: ledger.SharedBudget = .{ .limit = 1 << 20 };
@@ -140,7 +156,7 @@ test "spine read: scratch memory takes no more for a large block than its size, 
     }
 }
 
-test "spine read: scratch memory lends a block again for the next tile, and to only one at a time" {
+test "scratch memory lends a block again for the next tile, and to only one at a time" {
     const t = std.testing;
     var s: Scratch = .init(t.allocator, 1 << 20);
     defer s.deinit();

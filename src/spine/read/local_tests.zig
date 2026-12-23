@@ -50,7 +50,6 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
             const d = x.data.dictionary;
             try t.expectEqual(-1, d.values.int[d.codes[1]]);
         } else {
-            try t.expectEqual(4, offer.frame.chunks.len);
             try t.expectEqual(2048, offer.frame.rows);
             try t.expect(offer.frame.metadata != null);
         }
@@ -111,12 +110,10 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     try t.expectEqualStrings(frame.format, f.format);
     const desc: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
     try t.expect(desc.rg == &desc.meta.row_groups.items[0]);
-    try t.expectEqual(2, f.chunks.len);
-    for (f.chunks, desc.rg.columns.items) |chunk, col| {
-        const cm = col.meta_data.?;
-        const span = fast.chunkRange(&cm, desc.byte_origin + f.bytes.len).?;
-        try t.expectEqual(span.len, chunk.len);
-        try t.expect(chunk.ptr == f.bytes.ptr + (span.start - desc.byte_origin));
+    try t.expectEqual(2, desc.rg.columns.items.len);
+    for (desc.rg.columns.items) |col| {
+        const span = fast.chunkRange(&col.meta_data.?, desc.byte_origin + f.bytes.len).?;
+        try t.expect(span.start >= desc.byte_origin);
     }
     try t.expect(try r.nextTile(0, .{}) == null);
     try t.expect(try r.segment(0, 1, 0));

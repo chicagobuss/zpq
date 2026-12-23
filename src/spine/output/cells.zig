@@ -2,15 +2,40 @@
 //! a `Style` has `float(w, value)`, for f32 and f64, and `text(w, bytes)`.
 const std = @import("std");
 const c = @import("../contract.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const json_string = @import("../../engine/json_string.zig");
 
-/// The value in `row`, which must not be NULL.
-pub fn write(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, column: c.Column, row: usize) !void {
-    switch (column.data) {
-        .dictionary => |d| try one(Style, w, meaning, d.values, d.codes[row]),
+/// The value in `row`, which must not be NULL. If it can't be written, `diag` gets the column's name.
+pub fn write(
+    comptime Style: type,
+    w: *std.Io.Writer,
+    field: c.Field,
+    column: c.Column,
+    row: usize,
+    diag: ?*Diag,
+) !void {
+    const written = switch (column.data) {
+        .dictionary => |d| one(Style, w, field.meaning, d.values, d.codes[row]),
         .omitted => return error.ColumnNotRead,
-        inline else => |values, lane| try one(Style, w, meaning, @unionInit(c.Plain, @tagName(lane), values), row),
+        inline else => |values, lane| one(Style, w, field.meaning, @unionInit(c.Plain, @tagName(lane), values), row),
+    };
+    written catch |err| {
+        if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(diag, field.name);
+        return err;
+    };
+}
+
+/// A row as a JSON object.
+pub fn object(w: *std.Io.Writer, schema: c.Schema, tile: c.Tile, row: usize, diag: ?*Diag) !void {
+    try w.writeByte('{');
+    for (schema, tile.columns, 0..) |field, column, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeByte('"');
+        try json_string.writeJsonString(w, field.name);
+        try w.writeAll("\":");
+        if (c.isSet(column.valid, row)) try write(Json, w, field, column, row, diag) else try w.writeAll("null");
     }
+    try w.writeByte('}');
 }
 
 fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Plain, i: usize) !void {
@@ -49,7 +74,7 @@ fn unitOf(u: c.Meaning.TimeUnit) @FieldType(json_string.TemporalSpec, "unit") {
     };
 }
 
-pub const Json = struct {
+const Json = struct {
     pub fn float(w: *std.Io.Writer, value: anytype) !void {
         try json_string.writeJsonFloat(w, value);
     }

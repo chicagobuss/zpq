@@ -694,7 +694,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
             defer q_s3.deinit();
             var s3_out: std.Io.Writer.Allocating = .init(t.allocator);
             defer s3_out.deinit();
-            var s3_sink = query.jsonl.Sink.init(q_s3.schema(), &s3_out.writer);
+            var s3_sink = query.jsonl.Sink.init(q_s3.schema(), &s3_out.writer, null);
             _ = try q_s3.run(t.allocator, s3_sink.sink());
 
             var q_az: query.Query = undefined;
@@ -702,7 +702,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
             defer q_az.deinit();
             var az_out: std.Io.Writer.Allocating = .init(t.allocator);
             defer az_out.deinit();
-            var az_sink = query.jsonl.Sink.init(q_az.schema(), &az_out.writer);
+            var az_sink = query.jsonl.Sink.init(q_az.schema(), &az_out.writer, null);
             _ = try q_az.run(t.allocator, az_sink.sink());
 
             try t.expectEqualStrings(s3_out.written(), az_out.written());
@@ -764,7 +764,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
 
         var ans_aw: std.Io.Writer.Allocating = .init(t.allocator);
         defer ans_aw.deinit();
-        var sink = query.jsonl.Sink.init(q.schema(), &ans_aw.writer);
+        var sink = query.jsonl.Sink.init(q.schema(), &ans_aw.writer, null);
         _ = try q.run(t.allocator, sink.sink());
         try t.expectEqualStrings("{\"n\":100,\"s\":4900}\n", ans_aw.written());
         try t.expect(std.mem.indexOf(u8, ans_aw.written(), marker) == null);

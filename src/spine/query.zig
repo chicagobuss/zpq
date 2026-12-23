@@ -31,6 +31,7 @@ pub const Query = struct {
     programs: Programs,
     bound: c.Bound,
     plan: c.Plan,
+    answer: c.Schema,
     transport: ?*Transport,
 
     /// `transport`: how to reach files that are not on this machine. `diag`: what an error was about.
@@ -51,6 +52,7 @@ pub const Query = struct {
         q.transport = transport;
         q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql, settings.admit);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
+        q.answer = try answerOf(arena, &q.bound, &q.plan);
     }
 
     pub fn deinit(q: *Query) void {
@@ -60,7 +62,19 @@ pub const Query = struct {
 
     /// The names and types of the answer's columns.
     pub fn schema(q: *const Query) c.Schema {
-        return q.bound.relations[q.bound.root.index()].schema;
+        return q.answer;
+    }
+
+    /// Steps work with FLOAT16 as DOUBLE, and it is written as that too, unless whole row groups are copied.
+    fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, plan: *const c.Plan) !c.Schema {
+        const fields = try arena.dupe(c.Field, bound.relations[bound.root.index()].schema);
+        for (plan.attempts) |attempt| for (attempt.steps) |step| {
+            if (step.op == .read and step.op.read.mode == .raw) return fields;
+        };
+        for (fields) |*field| if (field.meaning == .float and field.meaning.float == .f16) {
+            field.meaning = c.Meaning.float64;
+        };
+        return fields;
     }
 
     /// Run it, and say which of the plan's attempts gave the answer.

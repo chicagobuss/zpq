@@ -5,6 +5,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const rows = @import("rows.zig");
 const totals = @import("totals.zig");
 const Allocator = std.mem.Allocator;
@@ -80,7 +81,8 @@ pub const WindowStore = struct {
     evaluator: C.Evaluator,
     n_sum_args: usize,
     workers: []Worker,
-    out_arena: std.heap.ArenaAllocator,
+    /// The product: one block for each column of a tile.
+    out: Scratch,
     sealed_tiles: []C.Tile = &.{},
 
     pub const Worker = struct {
@@ -88,13 +90,13 @@ pub const WindowStore = struct {
         rows: rows.RowSet,
         /// Evaluated helper columns in order: [partition..., order..., sum_args...].
         evals: ?rows.RowSet = null,
-        eval_arena: std.heap.ArenaAllocator,
+        scratch: Scratch,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
             if (input.len == 0) return .{};
             const p = w.parent;
-            _ = w.eval_arena.reset(.retain_capacity);
-            const scratch: C.Lease = .{ .allocator = w.eval_arena.allocator(), .bytes = 0 };
+            w.scratch.clear();
+            const scratch: C.Lease = .{ .allocator = w.scratch.allocator(), .bytes = 0 };
 
             const n_eval = p.plan.partition.len + p.plan.order.len + p.n_sum_args;
             const eval_cols = try scratch.allocator.alloc(C.Column, n_eval);
@@ -257,7 +259,7 @@ pub const WindowStore = struct {
             }
         };
         std.sort.pdqContext(0, n, PosCtx{ .positions = combined.positions.items, .perm = perm });
-        self.sealed_tiles = try materializeWithWindows(self.out_arena.allocator(), self.output_schema, &combined, perm, computed);
+        self.sealed_tiles = try materializeWithWindows(self.out.allocator(), self.output_schema, &combined, perm, computed);
         return .{ .sealed = .{ .rows = .{ .tiles = self.sealed_tiles } } };
     }
 
@@ -266,10 +268,10 @@ pub const WindowStore = struct {
         for (self.workers) |*w| {
             w.rows.deinit();
             if (w.evals) |*et| et.deinit();
-            w.eval_arena.deinit();
+            w.scratch.deinit();
         }
         a.free(self.workers);
-        self.out_arena.deinit();
+        self.out.deinit();
         a.destroy(self);
     }
 };
@@ -303,7 +305,7 @@ pub fn start(
     errdefer {
         for (ws[0..inited]) |*w| {
             w.rows.deinit();
-            w.eval_arena.deinit();
+            w.scratch.deinit();
         }
         a.free(ws);
     }
@@ -311,7 +313,7 @@ pub fn start(
         w.* = .{
             .parent = self,
             .rows = try rows.RowSet.initSchema(a, input_schema),
-            .eval_arena = std.heap.ArenaAllocator.init(a),
+            .scratch = .of(a, lease.bytes, workers),
         };
         inited += 1;
     }
@@ -324,7 +326,7 @@ pub fn start(
         .evaluator = evaluator,
         .n_sum_args = n_sum_args,
         .workers = ws,
-        .out_arena = std.heap.ArenaAllocator.init(a),
+        .out = .init(a, 0),
     };
     return stage.running(WindowStore, self);
 }

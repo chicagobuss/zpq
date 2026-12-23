@@ -1,82 +1,25 @@
-//! JSONL output sink implementing `contract.Sink`.
-//!
-//! Writes one JSON object per kept row of each contract `Tile` directly to an `std.Io.Writer`
-//! (or stdout via `Stdout`), using `engine/json_string.zig` for JSON key and UTF-8 text escaping.
-//! Knows only the output `Schema` — nothing about SQL, queries, or file formats.
+//! JSONL: an object for each row, on a line of its own.
 const std = @import("std");
 const C = @import("../contract.zig");
-const json_string = @import("../../engine/json_string.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const cells = @import("cells.zig");
+const text = @import("text.zig");
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+pub const Sink = text.Sink(Format);
+pub const Stdout = text.Stdout(Format);
 
-/// Streaming JSONL sink backed by any `*std.Io.Writer`. `staged = false` because bytes
-/// flushed to stdout or a stream cannot be rolled back.
-pub const Sink = struct {
-    schema: C.Schema,
-    writer: *std.Io.Writer,
+const Format = struct {
+    pub const name = "jsonl";
+    pub const between = "";
 
-    pub fn init(schema: C.Schema, writer: *std.Io.Writer) Sink {
-        return .{ .schema = schema, .writer = writer };
+    pub fn open(_: *std.Io.Writer, _: C.Schema) !void {}
+
+    pub fn row(w: *std.Io.Writer, schema: C.Schema, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
+        try cells.object(w, schema, tile, lane, diag);
+        try w.writeByte('\n');
     }
 
-    pub fn sink(self: *Sink) C.Sink {
-        return .{
-            .ctx = self,
-            .mode = .resumable,
-            .write = writeFn,
-            .commit = commitFn,
-            .abort = abortFn,
-        };
-    }
-
-    fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        const tile = switch (offer) {
-            .tile => |t| t,
-            .frame => return error.UnexpectedFrame,
-        };
-        if (tile.columns.len != self.schema.len) return error.SchemaMismatch;
-        const w = self.writer;
-
-        for (0..tile.len) |r| {
-            if (!C.isSet(tile.keep, r)) continue;
-            try w.writeByte('{');
-            for (self.schema, tile.columns, 0..) |field, col, ci| {
-                if (ci > 0) try w.writeByte(',');
-                try w.writeByte('"');
-                try json_string.writeJsonString(w, field.name);
-                try w.writeAll("\":");
-                if (!C.isSet(col.valid, r)) {
-                    try w.writeAll("null");
-                } else {
-                    try cells.write(cells.Json, w, field.meaning, col, r);
-                }
-            }
-            try w.writeAll("}\n");
-        }
-    }
-
-    fn commitFn(ctx: *anyopaque) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        try self.writer.flush();
-    }
-
-    fn abortFn(_: *anyopaque) void {}
-};
-
-/// Buffered JSONL sink writing straight to process stdout. Call `open` in place so the
-/// internal buffer pointer stays valid for the lifetime of the sink.
-pub const Stdout = struct {
-    buf: [4096]u8 = undefined,
-    file_writer: std.Io.File.Writer = undefined,
-    inner: Sink = undefined,
-
-    pub fn open(self: *Stdout, schema: C.Schema) C.Sink {
-        self.file_writer = std.Io.File.stdout().writer(futex_io, &self.buf);
-        self.inner = Sink.init(schema, &self.file_writer.interface);
-        return self.inner.sink();
-    }
+    pub fn close(_: *std.Io.Writer) !void {}
 };
 
 // ---------------------------------------------------------------------------
@@ -93,7 +36,7 @@ fn runJsonlScenario(a: std.mem.Allocator) !void {
     };
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
-    var out = Sink.init(&schema, &aw.writer);
+    var out = Sink.init(&schema, &aw.writer, null);
     const s = out.sink();
 
     const ok = [_]bool{ true, false, true, false };
@@ -131,7 +74,7 @@ test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with 
     const schema = [_]C.Field{.{ .name = "s", .meaning = .text }};
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    var out = Sink.init(&schema, &aw.writer);
+    var out = Sink.init(&schema, &aw.writer, null);
     const s = out.sink();
 
     // Empty tile writes nothing
@@ -141,11 +84,11 @@ test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with 
 
     // Raw frames (null or non-null metadata) are cleanly refused on both Sink and Stdout
     const dummy: u8 = 0;
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1, .format = "parquet/rg-v1" } }));
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 1, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .rows = 1, .format = "parquet/rg-v1", .retain = undefined } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .segment = 1, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
     var stdout_sink: Stdout = .{};
-    const ss = stdout_sink.open(&schema);
-    try std.testing.expectError(error.UnexpectedFrame, ss.write(ss.ctx, .{ .frame = .{ .ordinal = 0, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    const ss = stdout_sink.open(&schema, null);
+    try std.testing.expectError(error.UnexpectedFrame, ss.write(ss.ctx, .{ .frame = .{ .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
 
     // Wrong column count refused cleanly
     try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));

@@ -18,6 +18,7 @@ const groups_of = @import("groups.zig");
 const Codes = @import("group_coded.zig").Codes;
 const Part = groups_of.Part;
 const stage = @import("../stage.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const io = std.Io.Threaded.global_single_threaded.io();
 
 /// How much memory all workers' own groups may take. More than that doesn't stay in a cache that they have in common.
@@ -47,7 +48,7 @@ pub fn start(
     };
     errdefer s.free();
     s.workers = try a.alloc(Group.Worker, workers);
-    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .init(a), .own = .init(a, &s.layout) };
+    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .of(a, lease.bytes, workers), .own = .init(a, &s.layout) };
     // Some more than workers, so that nobody waits long for the last one.
     s.parts.list = try a.alloc(Part, if (workers == 1) 1 else try std.math.ceilPowerOfTwo(usize, 4 * workers));
     for (s.parts.list) |*part| part.* = .init(a, &s.layout);
@@ -105,7 +106,7 @@ const Group = struct {
 
     pub const Worker = struct {
         shared: *Group,
-        scratch: std.heap.ArenaAllocator,
+        scratch: Scratch,
         own: Part,
         /// Whether its rows go straight to the shares, because there are too many groups to have them more than once.
         lends: bool = false,
@@ -118,7 +119,7 @@ const Group = struct {
         pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
             if (input.len == 0) return .{};
             const s = w.shared;
-            _ = w.scratch.reset(.retain_capacity);
+            w.scratch.clear();
             const a = w.scratch.allocator();
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
@@ -319,7 +320,7 @@ const Group = struct {
         }
 
         fn free(w: *Worker) void {
-            _ = w.scratch.reset(.free_all);
+            w.scratch.release();
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
             if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
@@ -335,8 +336,7 @@ const Group = struct {
             defer w.rounds += 1;
             switch (w.rounds) {
                 0 => {
-                    w.scratch.deinit();
-                    w.scratch = .init(a);
+                    w.scratch.release();
                     if (w.codes) |*codes| codes.deinit();
                     w.codes = null;
                     if (shares.len == 1)

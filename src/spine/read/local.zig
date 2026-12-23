@@ -8,7 +8,7 @@ const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
 const Strip = @import("strip.zig").Strip;
 const snapshot = @import("snapshot.zig");
-const Scratch = @import("scratch.zig").Scratch;
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
 const Arena = std.heap.ArenaAllocator;
 
@@ -253,7 +253,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
         }
     };
     r.workers = try a.alloc(Worker, workers);
-    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, r.share / 8) };
+    for (r.workers) |*w| w.* = .{ .scratch = .of(lease.allocator, lease.bytes, workers) };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
     return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };
 }

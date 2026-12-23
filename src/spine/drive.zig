@@ -94,6 +94,7 @@ fn setback(reason: c.Reason) anyerror {
 /// One attempt on a ledger of its own. All it borrowed is back before the next one starts.
 fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     r.stopped = null;
+    shapes.forget();
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     budget.force(host.held);
     var refusal: ledger.Refusal = .{};

@@ -316,15 +316,15 @@ const Column = struct {
                     .plain => |all| copy(T, out, all.each),
                     // With each NULL comes the value that stands there. Its bit says that nobody should look.
                     .some_plain => |given| if (given.loaded()) |all| copy(T, out, all) else {
-                        shapes.mark(.kept_picked);
+                        shapes.mark(.kept_picked, out.len);
                         for (out, given.lanes) |*to, lane| to.* = given.of_lanes[lane];
                     },
                     .coded => |all| {
-                        shapes.mark(.kept_picked);
+                        shapes.mark(.kept_picked, out.len);
                         for (out, all.codes.each) |*to, code| to.* = all.values[code];
                     },
                     .some_coded => |given| {
-                        shapes.mark(.kept_checked);
+                        shapes.mark(.kept_checked, out.len);
                         for (out, 0..) |*to, i| to.* = given.at(i) orelse std.mem.zeroes(T);
                     },
                 }
@@ -333,7 +333,7 @@ const Column = struct {
     }
 
     fn copy(comptime T: type, out: []T, from: []const T) void {
-        shapes.mark(.kept_copied);
+        shapes.mark(.kept_copied, out.len);
         @memcpy(out, from);
     }
 
@@ -491,7 +491,7 @@ test "spine kept: rows are kept as they are, in whatever way tiles say them, for
             var tile_no: usize = 0;
             while (try way.next()) |tile| : (tile_no += 1) {
                 try appendAll(&k, tile);
-                for (&shapes.ran) |*path| path.store(false, .monotonic);
+                shapes.forget();
                 var narrow = tile;
                 narrow.columns = tile.columns[1..2];
                 try appendAll(&ints, narrow);
@@ -499,7 +499,7 @@ test "spine kept: rows are kept as they are, in whatever way tiles say them, for
                 const form = for (shapes.Said.all, 0..) |form, i| {
                     if (std.meta.eql(form, said)) break i;
                 } else unreachable;
-                for (std.enums.values(shapes.Path)) |path| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                for (std.enums.values(shapes.Path)) |path| if (shapes.rowsBy(path) > 0) {
                     seen.getPtr(path)[form][@backingInt(way.keep(tile_no))] = true;
                 };
             }

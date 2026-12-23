@@ -181,7 +181,7 @@ test "spine limit: the rows are the same in whatever way tiles say them, straigh
                 one.* = try .start(plain, plans[i / 2], i % 2 == 1);
                 begun += 1;
             }
-            for (&shapes.ran) |*path| path.store(false, .monotonic);
+            shapes.forget();
             var tile_no: usize = 0;
             while (try way.next()) |tile| : (tile_no += 1) {
                 for (&running) |*one| {
@@ -192,9 +192,10 @@ test "spine limit: the rows are the same in whatever way tiles say them, straigh
                 const form = for (shapes.Said.all, 0..) |form, i| {
                     if (std.meta.eql(form, said)) break i;
                 } else unreachable;
-                for (std.enums.values(shapes.Path)) |path| if (shapes.ran[@backingInt(path)].swap(false, .monotonic)) {
+                for (std.enums.values(shapes.Path)) |path| if (shapes.rowsBy(path) > 0) {
                     seen.getPtr(path)[form][@backingInt(way.keep(tile_no))] = true;
                 };
+                shapes.forget();
             }
             for (&running) |*one| {
                 errdefer std.debug.print("{any}, waits: {}\n", .{ one.plan, one.waits });

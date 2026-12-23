@@ -261,7 +261,7 @@ fn CheckedRule(comptime op: ast.Op, comptime kind: NarrowKind) type {
 
 /// Shared checked vectorized integer loop (1K-chunked when unmasked, `@select`-masked on partial words, scalar tail).
 pub fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []i64) anyerror!void {
-    shapes.mark(.eval_arith_checked_vec);
+    shapes.mark(.eval_arith_checked_vec, out.len);
     const V = @Vector(vec_width, i64);
     const Ov = @Vector(vec_width, Rule.OvElem);
     const B = @Vector(vec_width, bool);
@@ -355,7 +355,7 @@ pub inline fn vecDoubleOp(comptime op: ast.Op, comptime V: type, a: V, b: V) V {
 
 /// Shared infallible vectorized `f64` loop (`+ - * / neg`).
 pub fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) void {
-    shapes.mark(.eval_arith_pure_vec);
+    shapes.mark(.eval_arith_pure_vec, out.len);
     const V = @Vector(vec_width, f64);
     var i: usize = 0;
     while (i + vec_width <= out.len) : (i += vec_width) {
@@ -2159,7 +2159,7 @@ fn evalOneDict(
         return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
     }
 
-    shapes.mark(.eval_arith_dict_lazy);
+    shapes.mark(.eval_arith_dict_lazy, len);
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
     @memset(seen, false);
@@ -2206,7 +2206,7 @@ fn runGathered2(
     out_valid: ?[]u64,
     scratch: std.mem.Allocator,
 ) anyerror!void {
-    shapes.mark(.eval_arith_gathered);
+    shapes.mark(.eval_arith_gathered, out.len);
     var lbuf: [gather_chunk]Rule.A0 = undefined;
     var rbuf: [gather_chunk]Rule.A1 = undefined;
     var start: usize = 0;
@@ -2232,7 +2232,7 @@ fn runGathered3(
     out_valid: ?[]u64,
     scratch: std.mem.Allocator,
 ) anyerror!void {
-    shapes.mark(.eval_arith_gathered);
+    shapes.mark(.eval_arith_gathered, out.len);
     var b0: [gather_chunk]Rule.A0 = undefined;
     var b1: [gather_chunk]Rule.A1 = undefined;
     var b2: [gather_chunk]Rule.A2 = undefined;

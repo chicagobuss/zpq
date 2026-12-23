@@ -324,7 +324,7 @@ fn evalDictMask(
 ) void {
     const active_count = countBits(non_null);
     if (d_vals.len <= active_count) {
-        shapes.mark(.sort_topk_dict);
+        shapes.mark(.sort_topk_dict, active_count);
         const n_dict = d_vals.len;
         const d_words = cmp.wordCount(n_dict);
         var dict_mask: [chunk_words]u64 = undefined;
@@ -415,7 +415,7 @@ fn evalDictSplit(
 ) bool {
     const active_count = countBits(non_null);
     if (d_vals.len <= active_count) {
-        shapes.mark(.sort_topk_dict);
+        shapes.mark(.sort_topk_dict, active_count);
         const n_dict = d_vals.len;
         const d_words = cmp.wordCount(n_dict);
         var dict_all: [chunk_words]u64 = undefined;
@@ -749,7 +749,7 @@ pub const SortStore = struct {
 
                 var win: [chunk_words]u64 = undefined;
                 if (held.best) {
-                    shapes.mark(.sort_topk_bulk);
+                    shapes.mark(.sort_topk_bulk, chunk_len);
                     const cutoff_pos = held.rows.positions.items[cap - 1];
                     const chunk_first_pos: C.Position = .{ .segment = input.segment, .row = input.first + chunk_start };
                     const strict_pos = cutoff_pos.before(chunk_first_pos);
@@ -798,7 +798,7 @@ pub const SortStore = struct {
         ) !void {
             const win_count = countBits(win);
             if (win_count > cap) {
-                shapes.mark(.sort_topk_choose);
+                shapes.mark(.sort_topk_choose, win_count);
                 var cands: [chunk_rows]u16 = undefined;
                 var n_cands: usize = 0;
                 for (win, 0..) |w_bits, wi| {

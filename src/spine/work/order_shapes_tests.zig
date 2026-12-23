@@ -292,7 +292,7 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
                     errdefer std.debug.print("sort {d}\n", .{number});
                     var tile = from;
                     tile.segment = if (one.backwards) 10_000 - segment else segment;
-                    for (paths) |path| shapes.ran[@backingInt(path)].store(false, .monotonic);
+                    shapes.forget();
                     const worker = step.worker(step.ctx, segment % one.workers);
                     _ = try worker.tile(worker.ctx, tile);
                     if (!one.every_loop) continue;
@@ -300,7 +300,7 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
                     const form = for (shapes.Said.all, 0..) |form, i| {
                         if (std.meta.eql(form, said)) break i;
                     } else unreachable;
-                    for (paths, &ran[number]) |path, *seen| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                    for (paths, &ran[number]) |path, *seen| if (shapes.rowsBy(path) > 0) {
                         seen[form][@backingInt(way.keep(way.tiles - 1))] = true;
                     };
                 }
@@ -603,14 +603,14 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
                 var brief: std.heap.ArenaAllocator = .init(t.allocator);
                 defer brief.deinit();
                 for (known) |one| {
-                    for (paths) |path| shapes.ran[@backingInt(path)].store(false, .monotonic);
+                    shapes.forget();
                     try one.check(brief.allocator(), way, tile);
                     if (one.keys.len > 1) continue;
                     const said = way.said(way.tiles - 1, one.keys[0]);
                     const form = for (shapes.Said.all, 0..) |form, i| {
                         if (std.meta.eql(form, said)) break i;
                     } else unreachable;
-                    for (paths, &hashed) |path, *seen| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                    for (paths, &hashed) |path, *seen| if (shapes.rowsBy(path) > 0) {
                         seen[form][@backingInt(way.keep(way.tiles - 1))] = true;
                     };
                 }

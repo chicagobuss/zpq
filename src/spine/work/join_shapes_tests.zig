@@ -262,13 +262,13 @@ test "spine join: the same rows find each other in whatever way tiles say either
             var tile_no: usize = 0;
             while (try way.next()) |tile| : (tile_no += 1) for (&probes) |*one| {
                 errdefer std.debug.print("plan {any}\n", .{one.plan});
-                for (paths) |path| shapes.ran[@backingInt(path)].store(false, .monotonic);
+                shapes.forget();
                 try one.take(tile);
                 const said = way.said(tile_no, one.plan.keys[0]);
                 const form = for (shapes.Said.all, 0..) |form, i| {
                     if (std.meta.eql(form, said)) break i;
                 } else unreachable;
-                for (paths, &seen) |path, *its| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                for (paths, &seen) |path, *its| if (shapes.rowsBy(path) > 0) {
                     its[form][@backingInt(way.keep(tile_no))] = true;
                 };
             };

@@ -141,7 +141,7 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
     const a = arena.allocator();
 
     // Clear fast-path trackers before the sweep.
-    for (&shapes.ran) |*flag| flag.store(false, .monotonic);
+    shapes.forget();
 
     const reads = [_]usize{ 0, 1, 2, 3, 4, 5 };
     const meanings = [_]c.Meaning{
@@ -261,7 +261,7 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
         .eval_arith_gathered,
     };
     for (required) |p| {
-        if (!shapes.ran[@backingInt(p)].load(.monotonic)) {
+        if (shapes.rowsBy(p) == 0) {
             std.debug.print("SHAPES fast path never ran: {t}\n", .{p});
             return error.TestExpectedEqual;
         }
@@ -278,7 +278,7 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
     defer arena.deinit();
     const a = arena.allocator();
 
-    for (&shapes.ran) |*flag| flag.store(false, .monotonic);
+    shapes.forget();
 
     const low_pool = [_]c.Text{ "", "a", "Alpha", "ALPHA", "beta", "Long_AlPhA_str", "GAMMA", "a_b" };
     const high_pool = try a.alloc(c.Text, 300);
@@ -381,7 +381,7 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
         .eval_tile_dict_sparse,
     };
     for (required) |p| {
-        if (!shapes.ran[@backingInt(p)].load(.monotonic)) {
+        if (shapes.rowsBy(p) == 0) {
             std.debug.print("ILIKE SHAPES fast path never ran: {t}\n", .{p});
             return error.TestExpectedEqual;
         }

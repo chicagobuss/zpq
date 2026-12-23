@@ -147,7 +147,7 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
 
     const Gen = struct {
         fn evalDictSparse(values: c.Plain, codes: []const u32, rhs_s: Scalar, mask: []u64, len: usize) void {
-            shapes.mark(.eval_tile_dict_sparse);
+            shapes.mark(.eval_tile_dict_sparse, len);
             const vals = plainSlice(lane, values);
             const rhs = scalarValue(lane, rhs_s);
             const words = wordCount(len);
@@ -168,7 +168,7 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
         fn evalPlain(col: c.Column, rhs_s: Scalar, mask: []u64, len: usize) void {
             const vals = colSlice(lane, col.data);
             const rhs = scalarValue(lane, rhs_s);
-            if (comptime mode == .vector) shapes.mark(.eval_tile_vec);
+            if (comptime mode == .vector) shapes.mark(.eval_tile_vec, len);
             core_cmp.evalPlainMask(comptime op.toCmp(), T, vals, rhs, col.valid, mask, len);
         }
 
@@ -419,7 +419,7 @@ fn unpackMaskToBytes(bits: []const u64, out: []u8, len: usize) void {
 /// SIMD 64-row code equality/inequality pass (`codes[r] == code` or `!= code`). Safe on nullable/masked tiles because
 /// every code slot is readable memory and `mask[w] &= bits` preserves every inactive or NULL zero bit.
 fn applySingleCode(comptime eq: bool, codes: []const u32, code: u32, mask: []u64, len: usize) void {
-    shapes.mark(.eval_tile_dict_single_code);
+    shapes.mark(.eval_tile_dict_single_code, len);
     const V = @Vector(64, u32);
     const target: V = @splat(code);
     const full_words = len / 64;
@@ -567,7 +567,7 @@ fn tryEvalDictSubtree(
     const kept = countSet(mask);
     if (kept == 0) return true;
     if (n_dict > kept) return false;
-    shapes.mark(.eval_tile_dict_subtree);
+    shapes.mark(.eval_tile_dict_subtree, len);
 
     const dict_words = wordCount(n_dict);
     var stack_bits: [stack_dict_words]u64 = undefined;
@@ -738,7 +738,7 @@ fn evalCompareLeaf(col: c.Column, plan: LeafPlan, mask: []u64, len: usize) void 
 
 fn evalLikeLeaf(col: c.Column, m: filter_ast.LikeMatch, mask: []u64, len: usize) void {
     if (col.data == .dictionary) {
-        shapes.mark(.eval_tile_dict_sparse);
+        shapes.mark(.eval_tile_dict_sparse, len);
         const d = col.data.dictionary;
         const entries = d.values.bytes;
         const words = wordCount(len);

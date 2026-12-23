@@ -375,7 +375,8 @@ fn unused(comptime T: type) T {
 }
 
 /// The loops that a step may choose between, by what it finds in a tile. Its test makes sure that each of them ran for
-/// every shape it is meant for: a step that always takes the slow one gives the right answers too.
+/// every shape it is meant for: a step that always takes the slow one gives the right answers too. And
+/// `reached_tests.zig` has a query over a file for each, to show that such tiles come to the step at all.
 pub const Path = enum {
     group_by_key,
     group_by_code,
@@ -411,12 +412,22 @@ pub const Path = enum {
     join_by_hash,
 };
 
-/// Those that ran since a test last cleared this.
-pub var ran: [std.enums.values(Path).len]std.atomic.Value(bool) = @splat(.init(false));
+var taken: [std.enums.values(Path).len]std.atomic.Value(u64) = @splat(.init(0));
 
-/// This one runs. It says so in tests only.
-pub inline fn mark(path: Path) void {
-    if (builtin.is_test) ran[@backingInt(path)].store(true, .monotonic);
+/// This loop takes so many rows, or values of a dictionary that stand for them. It counts in tests only.
+pub inline fn mark(path: Path, count: usize) void {
+    if (builtin.is_test) _ = taken[@backingInt(path)].fetchAdd(count, .monotonic);
+}
+
+/// Count from zero. Each attempt at a query does it, so what is left belongs to the one that gave the answer.
+pub inline fn forget() void {
+    if (builtin.is_test) for (&taken) |*count| count.store(0, .monotonic);
+}
+
+/// How many rows this loop has taken since.
+pub fn rowsBy(path: Path) u64 {
+    comptime std.debug.assert(builtin.is_test);
+    return taken[@backingInt(path)].load(.monotonic);
 }
 
 pub const Illegal = error{

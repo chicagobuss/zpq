@@ -204,11 +204,11 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             while (try way.next()) |tile| : (tile_no += 1) {
                 for (&running, 0..) |one, number| {
                     errdefer std.debug.print("plan {d}\n", .{number});
-                    for (&shapes.ran) |*path| path.store(false, .monotonic);
+                    shapes.forget();
                     // Segments go from one worker to the next.
                     const worker = one.step.worker(one.step.ctx, tile.segment / 2 % one.workers);
                     _ = try worker.tile(worker.ctx, tile);
-                    for (std.enums.values(shapes.Path)) |path| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                    for (std.enums.values(shapes.Path)) |path| if (shapes.rowsBy(path) > 0) {
                         const said = way.said(tile_no, one.plan.keys[0].index());
                         const form = for (shapes.Said.all, 0..) |form, i| {
                             if (std.meta.eql(form, said)) break i;

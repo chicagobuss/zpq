@@ -87,7 +87,7 @@ pub const Finder = struct {
     }
 
     fn byNumber(f: *const Finder, lanes: rows.Lanes, out: []Found) void {
-        mark(.join_by_number);
+        mark(.join_by_number, out.len);
         switch (block.Block(i64).of(f.keys[0], lanes)) {
             inline else => |numbers| for (out, 0..) |*found, i| {
                 if (i + ahead < out.len) if (numbers.at(i + ahead)) |number| f.index.fetchNumber(number);
@@ -97,7 +97,7 @@ pub const Finder = struct {
     }
 
     fn byHash(f: *const Finder, lanes: rows.Lanes, out: []Found) void {
-        mark(.join_by_hash);
+        mark(.join_by_hash, out.len);
         var hashes: [rows.block]u64 = undefined;
         var whole: [rows.block]bool = undefined;
         rows.hash(.{ .columns = f.keys }, lanes.indices(), .distinct, hashes[0..out.len], whole[0..out.len]);
@@ -108,7 +108,7 @@ pub const Finder = struct {
     }
 
     fn byCode(f: *Finder, codes: anytype, out: []Found) void {
-        mark(.join_by_code);
+        mark(.join_by_code, out.len);
         var asked = true;
         for (out, 0..) |*found, i| {
             found.* = if (codes.at(i)) |code| f.by_code[code] else &.{};

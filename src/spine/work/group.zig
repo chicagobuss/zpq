@@ -160,7 +160,6 @@ const Group = struct {
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
             const counted = by_code and w.codes.?.only_counts;
-            if (counted) mark(.group_counted);
             const left = if (counted)
                 try w.codes.?.countKnown(a, input) orelse return .{}
             else
@@ -196,7 +195,7 @@ const Group = struct {
         /// From here on this worker's rows go to the shares.
         fn handOver(w: *Worker) !void {
             const s = w.shared;
-            mark(.group_hands_over);
+            mark(.group_hands_over, w.own.len());
             if (w.codes) |*codes| codes.settle(&w.own);
             var shares = try w.own.share(s.lease.allocator, s.locks.len);
             defer shares.deinit(s.lease.allocator);
@@ -304,11 +303,11 @@ const Group = struct {
         ) !void {
             if (by_code) if (w.codes) |*codes| {
                 if (try codes.findAll(&w.own, keys, input, lanes, groups))
-                    return mark(if (keys.len == 1) .group_by_code else .group_by_grid);
+                    return mark(if (keys.len == 1) .group_by_code else .group_by_grid, lanes.each.len);
                 codes.deinit();
                 w.codes = null;
             };
-            mark(.group_by_key);
+            mark(.group_by_key, lanes.each.len);
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
             rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes, null);
@@ -387,7 +386,7 @@ const Group = struct {
             const some: rows.Lanes = .of(lanes[from..to]);
             mark(if (codes == null)
                 .group_shared_by_key
-            else if (some.run) .group_shared_by_code else .group_shared_by_code_apart);
+            else if (some.run) .group_shared_by_code else .group_shared_by_code_apart, groups.len);
             // With one key there is no grid that could become too large.
             if (codes) |known|
                 std.debug.assert(try known.findAll(part, keys, input, some, groups))

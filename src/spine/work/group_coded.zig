@@ -12,6 +12,7 @@ const groups_of = @import("groups.zig");
 const Part = groups_of.Part;
 const rows = @import("rows.zig");
 const block = @import("block.zig");
+const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
 /// The most keys a grid is made for.
@@ -152,6 +153,7 @@ pub const Codes = struct {
         while (rows.nextBlock(input, &from, &lanes_buffer)) |lanes| {
             const places = placesOf(known, lanes, &buffer);
             var first = false;
+            var counted = places.len;
             for (places) |place| {
                 const n = known.counts[place];
                 first = first or n == 0;
@@ -161,8 +163,10 @@ pub const Codes = struct {
             if (first) for (places, lanes.each) |place, lane| if (known.by_code[place] == 0) {
                 known.counts[place] -= 1;
                 others[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+                counted -= 1;
                 any = true;
             };
+            mark(.group_counted, counted);
         }
         if (!any) return null;
         var rest = input;

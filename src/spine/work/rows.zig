@@ -543,7 +543,7 @@ fn hashDictCol(
 ) void {
     // Not for a few rows of a large dictionary: most of its values may not be among them.
     if (dict_vals.len <= @min(dict_hash_stack_max, indices.count())) {
-        shapes.mark(.hash_each_value);
+        shapes.mark(.hash_each_value, indices.count());
         var table: [dict_hash_stack_max]u64 = undefined;
         for (dict_vals, 0..) |v, c| table[c] = hashScalar(ty, v);
         const TableReader = struct {
@@ -564,7 +564,7 @@ fn hashDictCol(
         return;
     }
 
-    shapes.mark(.hash_through_codes);
+    shapes.mark(.hash_through_codes, indices.count());
     const DirectReader = struct {
         dict_vals: []const @FieldType(Value, @tagName(ty)),
         codes: []const u32,

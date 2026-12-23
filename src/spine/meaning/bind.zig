@@ -2168,7 +2168,8 @@ const Binder = struct {
         };
         return .{
             .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param, .sep = of.sep },
-            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count },
+            // A number of rows or values is there even if there are none.
+            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count and of.kind != .approx_count_distinct },
         };
     }
 

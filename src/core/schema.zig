@@ -1451,6 +1451,15 @@ pub const RowGroup = struct {
     // sorting_columns skipped
 
     pub fn read(allocator: std.mem.Allocator, reader: *thrift.Reader) !RowGroup {
+        return readNoting(allocator, reader, null);
+    }
+
+    /// `read`. Where each chunk's entry lies in `reader.data` is appended to `entries`.
+    pub fn readNoting(
+        allocator: std.mem.Allocator,
+        reader: *thrift.Reader,
+        entries: ?*std.ArrayList([]const u8),
+    ) !RowGroup {
         const saved_id = reader.last_field_id;
         reader.last_field_id = 0;
         defer reader.last_field_id = saved_id;
@@ -1479,10 +1488,12 @@ pub const RowGroup = struct {
                     var i: usize = 0;
                     while (i < size) : (i += 1) {
                         const col = try rg.columns.addOne(allocator);
+                        const start = reader.pos;
                         ColumnChunk.readInto(allocator, reader, col) catch |err| {
                             rg.columns.items.len -= 1;
                             return err;
                         };
+                        if (entries) |all| try all.append(allocator, reader.data[start..reader.pos]);
                     }
                 },
                 2 => rg.total_byte_size = try reader.readZigZag(i64),
@@ -1667,9 +1678,46 @@ pub const FileMetaData = struct {
         errdefer if (meta.column_orders) |*co| co.deinit(allocator);
 
         reader.readStructBegin();
+        while (try meta.readFields(allocator, reader)) {
+            const size = try rowGroupCount(reader);
+            try meta.row_groups.ensureTotalCapacityPrecise(
+                allocator,
+                safeListReserve(RowGroup, size, reader.remaining()),
+            );
+            var i: usize = 0;
+            while (i < size) : (i += 1) {
+                try meta.row_groups.append(allocator, try RowGroup.read(allocator, reader));
+            }
+        }
+        // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
+        // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
+        const writers = @import("parquet/writer_statistics.zig");
+        if (writers.policy(meta.created_by, .BYTE_ARRAY, null) != .trust) {
+            var leaves = LeafIterator.init(meta.schema.items);
+            while (leaves.next()) |leaf| {
+                for (meta.row_groups.items) |*rg| {
+                    if (leaf.index >= rg.columns.items.len) continue;
+                    if (rg.columns.items[leaf.index].meta_data) |*cm|
+                        cm.writer_stats = writers.policy(meta.created_by, cm.type, .{ .element = leaf.element.* });
+                }
+            }
+        }
+        return meta;
+    }
+
+    /// How many row groups follow, where `readFields` stopped.
+    pub fn rowGroupCount(reader: *thrift.Reader) !usize {
+        const header = try reader.readByte();
+        const size = @as(usize, header >> 4);
+        return if (size == 0xF) try reader.readVarInt(usize) else size;
+    }
+
+    /// Read fields up to a list of row groups, and return true there: the caller reads that and comes back for the
+    /// fields after it. False at the footer's end.
+    pub fn readFields(meta: *FileMetaData, allocator: std.mem.Allocator, reader: *thrift.Reader) !bool {
         while (true) {
             const field = try reader.readFieldBegin();
-            if (field.type == .Stop) break;
+            if (field.type == .Stop) return false;
 
             switch (field.id) {
                 1 => meta.version = try reader.readZigZag(i32),
@@ -1690,19 +1738,7 @@ pub const FileMetaData = struct {
                     meta.schema_bytes = if (meta.schema.items.len == size) reader.data[start..reader.pos] else &.{};
                 },
                 3 => meta.num_rows = try reader.readZigZag(i64),
-                4 => {
-                    const header = try reader.readByte();
-                    var size = @as(usize, header >> 4);
-                    if (size == 0xF) size = try reader.readVarInt(usize);
-                    try meta.row_groups.ensureTotalCapacityPrecise(
-                        allocator,
-                        safeListReserve(RowGroup, size, reader.remaining()),
-                    );
-                    var i: usize = 0;
-                    while (i < size) : (i += 1) {
-                        try meta.row_groups.append(allocator, try RowGroup.read(allocator, reader));
-                    }
-                },
+                4 => return true,
                 6 => meta.created_by = try reader.readString(),
                 // A repeated field replaces the earlier one only once it has been read whole: freeing the old list
                 // first left it to the errdefer above to free again when the new one failed.
@@ -1718,20 +1754,6 @@ pub const FileMetaData = struct {
                 else => try reader.skip(field.type),
             }
         }
-        // Modern files need no provenance walk. Older/unknown versions of known writers classify each chunk
-        // through one leaf walk, before the lookup index exists (never a schema walk per chunk on wide files).
-        const writers = @import("parquet/writer_statistics.zig");
-        if (writers.policy(meta.created_by, .BYTE_ARRAY, null) != .trust) {
-            var leaves = LeafIterator.init(meta.schema.items);
-            while (leaves.next()) |leaf| {
-                for (meta.row_groups.items) |*rg| {
-                    if (leaf.index >= rg.columns.items.len) continue;
-                    if (rg.columns.items[leaf.index].meta_data) |*cm|
-                        cm.writer_stats = writers.policy(meta.created_by, cm.type, .{ .element = leaf.element.* });
-                }
-            }
-        }
-        return meta;
     }
 
     fn readColumnOrders(allocator: std.mem.Allocator, reader: *thrift.Reader) !std.ArrayList(i16) {

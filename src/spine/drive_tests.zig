@@ -285,6 +285,9 @@ const Bench = struct {
     attempts: std.atomic.Value(u32) = .init(0),
     live: std.atomic.Value(u32) = .init(0),
     most_live: u32 = 0,
+    /// After how many rows the last step runs out of memory: in the first attempt, in the second, and so on.
+    runs_out_after: []const usize = &.{},
+    last_steps: usize = 0,
     /// The group step hands a row out while draining, which nobody may.
     drains_a_row: bool = false,
     out: Out = .{},
@@ -296,7 +299,11 @@ const Bench = struct {
         const bench = current;
         const made = switch (plan.op) {
             .rows => try Repeat.create(lease.allocator, workers, bench.times),
-            .sort => |sort| try InOrder.create(lease.allocator, workers, sort.limit orelse none),
+            .sort => |sort| made: {
+                defer bench.last_steps += 1;
+                const room = if (bench.last_steps < bench.runs_out_after.len) bench.runs_out_after[bench.last_steps] else none;
+                break :made try InOrder.create(lease.allocator, workers, sort.limit orelse none, room);
+            },
             .group, .build => try Sum.create(lease.allocator, workers, bench, plan.op == .build),
             else => return error.Unsupported,
         };
@@ -309,6 +316,7 @@ const Bench = struct {
         bench.disk.opened = .init(0);
         bench.live = .init(0);
         bench.attempts = .init(0);
+        bench.last_steps = 0;
         bench.out.rows.clearRetainingCapacity();
         const plan: c.Plan = .{ .bound = &bound, .attempts = attempts };
         var r: c.Run = .{ .plan = &plan };
@@ -327,6 +335,7 @@ const Out = struct {
     rows: std.ArrayList(i64) = .empty,
     staged: bool = true,
     writes: usize = none, // how many succeed
+    failure: anyerror = error.NoSpaceLeft,
     commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
@@ -334,9 +343,11 @@ const Out = struct {
     }
     fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
-        if (out.writes == 0) return error.NoSpaceLeft;
+        if (out.writes == 0) return out.failure;
         if (out.writes != none) out.writes -= 1;
-        try out.rows.appendSlice(std.testing.allocator, offer.tile.columns[0].data.int);
+        for (offer.tile.columns[0].data.int, 0..) |row, lane| {
+            if (c.isSet(offer.tile.keep, lane)) try out.rows.append(std.testing.allocator, row);
+        }
     }
     fn commit(ctx: *anyopaque) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
@@ -392,7 +403,8 @@ const Repeat = struct {
     }
 };
 
-/// Hands rows out in the order of the segments, as soon as all before them are out, and stops at a limit.
+/// Hands rows out in the order of the segments, as soon as all before them are out, and stops at a limit. Each of its
+/// tiles begins with a lane that isn't kept.
 const InOrder = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -401,6 +413,8 @@ const InOrder = struct {
     segments: std.ArrayList(Segment) = .empty,
     head: usize = 0,
     left: usize,
+    /// Rows it can hand out until it has no memory for more.
+    room: usize,
     emitting: bool = false,
 
     const Segment = struct { tiles: std.ArrayList([]const i64) = .empty, sent: usize = 0, ended: bool = false };
@@ -440,7 +454,7 @@ const InOrder = struct {
     }
 
     /// One worker at a time hands out: whoever finds rows that are next and nobody at it. The others leave theirs here.
-    fn handOut(s: *InOrder, w: *Worker) c.Reply {
+    fn handOut(s: *InOrder, w: *Worker) !c.Reply {
         if (w.emitting) {
             w.emitting = false;
             s.emitting = false;
@@ -450,11 +464,15 @@ const InOrder = struct {
             const segment = &s.segments.items[s.head];
             if (segment.sent < segment.tiles.items.len) {
                 const rows = segment.tiles.items[segment.sent];
-                const given = rows[0..@min(rows.len, s.left)];
+                if (s.room == 0) return error.OutOfMemory;
+                const given = rows[0..@min(rows.len, s.left, s.room)];
                 segment.sent += 1;
                 s.left -= given.len;
-                w.column = .{.{ .data = .{ .int = given } }};
-                const out: c.Offer = .{ .tile = .{ .columns = &w.column, .len = given.len } };
+                s.room -= given.len;
+                const a = s.arena.allocator();
+                w.column = .{.{ .data = .{ .int = try std.mem.concat(a, i64, &.{ &.{-1}, given }) } }};
+                const keep = try a.dupe(u64, &.{~@as(u64, 1)});
+                const out: c.Offer = .{ .tile = .{ .columns = &w.column, .len = 1 + given.len, .keep = keep } };
                 if (s.left == 0) return .{ .output = out, .enough = s.head };
                 w.emitting = true;
                 s.emitting = true;
@@ -466,10 +484,11 @@ const InOrder = struct {
         return .{ .enough = if (s.left == 0) s.head else null };
     }
 
-    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize) !c.RunningStep {
+    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize, room: usize) !c.RunningStep {
         const s = try gpa.create(InOrder);
         errdefer gpa.destroy(s);
-        s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = try gpa.alloc(Worker, workers), .left = limit };
+        const each = try gpa.alloc(Worker, workers);
+        s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = each, .left = limit, .room = room };
         @memset(s.workers, .{ .shared = s });
         return stage.running(InOrder, s);
     }
@@ -724,6 +743,43 @@ test "an attempt that proves nothing or runs out of memory is followed by the on
         try often(&bench, &attempts, error.DamagedPage);
         try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
     }
+}
+
+test "rows that are out stay out, and the next attempt writes only what comes after them" {
+    const edges = [_][1]c.Edge{ .{.{ .reason = .capacity, .target = 1 }}, .{.{ .reason = .capacity, .target = 2 }} };
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    for (each_worker_count) |workers| for ([_]bool{ false, true }) |staged| {
+        const attempts = [_]c.Attempt{
+            attemptOf(in_order, workers, &edges[0]), attemptOf(in_order, workers, &edges[1]), attemptOf(in_order, 1, &.{}),
+        };
+        for (0..all.len) |first| for (0..all.len) |second| {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .runs_out_after = &.{ first, second } };
+            bench.out.staged = staged;
+            defer bench.out.rows.deinit(std.testing.allocator);
+            for (0..5) |_| {
+                try bench.run(&attempts);
+                try std.testing.expectEqualSlices(i64, all, bench.out.rows.items);
+                try std.testing.expectEqual(3, bench.last_steps);
+            }
+        };
+        // What fails in the middle of a write leaves nothing to go on from, unless all of it can be taken back.
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+        bench.out = .{ .staged = staged, .writes = 2, .failure = error.OutOfMemory };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        try std.testing.expectError(error.OutOfMemory, bench.run(&attempts));
+        try std.testing.expectEqual(@as(usize, if (staged) 3 else 1), bench.last_steps);
+    };
+}
+
+test "a source with fewer rows than are out already has changed" {
+    const the_other: Shape = &.{.{ .arms = &.{.{ .read = .of(2), .steps = &.{} }}, .into = .of(4) }};
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    for (each_worker_count) |workers| for ([_]File{ &.{&.{rowsOf(&.{ 1, 2, 3 })}}, &.{&.{rowsOf(&.{ 1, 2 })}} }, 3..) |now, rows| {
+        var bench: Bench = .{ .disk = .{ .files = &.{ numbers, now } }, .runs_out_after = &.{3} };
+        bench.out.staged = false;
+        const attempts = [_]c.Attempt{ attemptOf(in_order, workers, edges), attemptOf(the_other, 1, &.{}) };
+        try often(&bench, &attempts, if (rows == 3) &.{ 1, 2, 3 } else error.SourceChanged);
+    };
 }
 
 test "the answer is the same when only some threads start, or none" {

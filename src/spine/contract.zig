@@ -117,7 +117,9 @@ pub const Bound = struct {
 
 pub const Plan = struct {
     bound: *const Bound,
-    attempts: []const Attempt, // enter at zero, edges point strictly forward
+    /// Enter at zero, edges point strictly forward. All of them give the same
+    /// rows in the same order, so one can go on where another had to stop.
+    attempts: []const Attempt,
 };
 pub const Attempt = struct {
     steps: []const Step, // dependency order
@@ -141,7 +143,11 @@ pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
 pub const Run = struct {
     plan: *const Plan,
     attempt: usize = 0,
-    published: bool = false,
+    /// Rows of the answer that are out and can't be taken back. The next
+    /// attempt leaves out as many from its front.
+    written: u64 = 0,
+    /// The sink failed inside a row or between two, so nothing can follow.
+    torn: bool = false,
     /// The bytes a reader needs at least, if this attempt ended because it had
     /// no room for its next tile and it could tell.
     short: ?usize = null,
@@ -659,8 +665,8 @@ pub const StepWorker = struct {
     /// another worker inside drain, since calls may run serially.
     drain: *const fn (*anyopaque) anyerror!Reply,
 };
-/// Staged output can abort. Irreversible writes require all retryable
-/// choices to be settled before the first byte.
+/// Staged output can abort: it takes back all it was given. Otherwise abort
+/// keeps every row written, and what the next attempt writes follows them.
 pub const Sink = struct {
     ctx: *anyopaque,
     staged: bool,

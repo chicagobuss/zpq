@@ -26,7 +26,8 @@ pub const Host = struct {
 };
 
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
-/// the next one, unless rows are already out that nobody can take back. Incorrect data is never a reason to try again.
+/// the next one. All of them give the same rows in the same order, so where rows are out already that nobody can take
+/// back, the next one writes only what comes after them. Incorrect data is never a reason to try again.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
@@ -35,9 +36,8 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
             return sink.commit(sink.ctx);
         } else |err| {
             sink.abort(sink.ctx);
-            if (r.published and !sink.staged) return err;
+            if (sink.staged) r.written = 0 else if (r.torn) return err;
             r.attempt = next(r, spec, err) orelse return err;
-            r.published = false;
         }
     }
 }
@@ -78,6 +78,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
         .budget = &budget,
         .memory = charged.allocator(),
         .arena = arena.allocator(),
+        .skip = r.written,
     };
     a.run() catch |err| return charged.refusal(err);
 }
@@ -94,6 +95,8 @@ const RunningAttempt = struct {
     /// Both by step: what has been started, and what it sealed.
     running: []?c.RunningStep = &.{},
     products: []?c.Product = &.{},
+    /// So many rows of the answer were written by earlier attempts and have yet to come by here again.
+    skip: u64,
 
     fn run(a: *RunningAttempt) !void {
         a.running = try a.arena.alloc(?c.RunningStep, a.spec.steps.len);
@@ -117,6 +120,7 @@ const RunningAttempt = struct {
             }
             a.release(done);
         }
+        if (a.skip > 0) return error.SourceChanged; // or there would be as many rows as before
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them.
@@ -209,6 +213,27 @@ const RunningAttempt = struct {
         return a.host.open(a.host.transport, a.lease(), source, plan, a.spec.workers, cuts);
     }
 
+    /// What is left of an offer without the rows that earlier attempts wrote.
+    fn unwritten(a: *RunningAttempt, offer: c.Offer) !?c.Offer {
+        if (a.skip == 0) return offer;
+        const rows = kept(offer);
+        if (rows <= a.skip) {
+            a.skip -= rows;
+            return null;
+        }
+        var tile = switch (offer) {
+            .tile => |tile| tile,
+            .frame => return error.UnexpectedFrame, // only a staged sink takes frames, and that starts again from nothing
+        };
+        const keep = try a.arena.alloc(u64, std.math.divCeil(usize, tile.len, 64) catch unreachable);
+        @memset(keep, 0);
+        for (0..tile.len) |lane| if (c.isSet(tile.keep, lane)) {
+            if (a.skip > 0) a.skip -= 1 else keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
+        };
+        tile.keep = keep;
+        return .{ .tile = tile };
+    }
+
     fn window(a: *const RunningAttempt, id: c.StepId) c.Window {
         return switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan.window,
@@ -271,11 +296,14 @@ const RunningPhase = struct {
         const a = p.output orelse return error.OutputBeforeLastPhase;
         p.writing.lockUncancelable(blocking.io);
         defer p.writing.unlock(blocking.io);
-        a.query.published = true;
-        a.sink.write(a.sink.ctx, offer) catch |err| {
+        const new = try a.unwritten(offer) orelse return;
+        a.query.torn = !a.sink.staged;
+        a.sink.write(a.sink.ctx, new) catch |err| {
             p.unwritten = err;
             return err;
         };
+        a.query.torn = false;
+        a.query.written += kept(new);
     }
 };
 
@@ -492,6 +520,18 @@ fn stamp(offer: c.Offer, segment: usize) c.Offer {
         .frame => {}, // knows its place in the file by itself
     }
     return stamped;
+}
+
+/// How many rows an offer has.
+fn kept(offer: c.Offer) u64 {
+    const tile = switch (offer) {
+        .tile => |tile| tile,
+        .frame => |frame| return frame.rows,
+    };
+    if (tile.keep.len == 0) return tile.len;
+    var n: u64 = 0;
+    for (0..tile.len) |lane| n += @intFromBool(c.isSet(tile.keep, lane));
+    return n;
 }
 
 fn end(offer: c.Offer) u64 {

@@ -12,6 +12,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
+const exact = @import("exact.zig");
 const Allocator = std.mem.Allocator;
 
 const tile_rows: usize = 256;
@@ -305,19 +306,22 @@ pub const WindowStore = struct {
                                 }
                             },
                             .double => {
-                                var total: f64 = 0;
+                                var total: exact.Sum = .{};
+                                defer total.deinit(a);
                                 var present: usize = 0;
                                 for (part) |r| if (ce.value(col_idx, r)) |v| {
-                                    total += switch (v) {
+                                    const x: f64 = switch (v) {
                                         .double => |d| d,
                                         .int => |x| @floatFromInt(x),
                                         else => return error.UnsupportedWindowType,
                                     };
+                                    try total.add(a, x);
                                     present += 1;
                                 };
+                                const out_val = if (present > 0) total.value() else 0;
                                 for (part) |r| {
                                     dst.valid[r] = present > 0;
-                                    dst.doubles[r] = if (present > 0) total else 0;
+                                    dst.doubles[r] = out_val;
                                 }
                             },
                             else => return error.UnsupportedWindowType,
@@ -328,6 +332,20 @@ pub const WindowStore = struct {
             p_start = p_end;
         }
 
+        // Emit rows in logical input Position order (matching shipping `engine/window.zig`)
+        // so window evaluation attaches columns without reordering partitions or rows.
+        const PosCtx = struct {
+            positions: []const C.Position,
+            perm: []usize,
+
+            pub fn lessThan(c: @This(), i: usize, j: usize) bool {
+                return c.positions[c.perm[i]].before(c.positions[c.perm[j]]);
+            }
+            pub fn swap(c: @This(), i: usize, j: usize) void {
+                std.mem.swap(usize, &c.perm[i], &c.perm[j]);
+            }
+        };
+        std.sort.pdqContext(0, n, PosCtx{ .positions = combined.positions.items, .perm = perm });
         self.sealed_tiles = try materializeWithWindows(self.out_arena.allocator(), &combined, perm, computed);
         return .{ .sealed = .{ .rows = .{ .tiles = self.sealed_tiles } } };
     }
@@ -468,16 +486,21 @@ fn runWindowQ7Scenario(a: Allocator) !void {
     const out = try st.seal(st.ctx);
     const t = out.sealed.rows.tiles[0];
     try std.testing.expectEqual(@as(usize, 7), t.len);
+    // Input Position order preserved: seg 0 (a, b, z) then seg 1 (c, e1, e2, e3).
     try std.testing.expectEqualStrings("a", t.columns[1].data.text[0]);
-    try std.testing.expectEqualStrings("c", t.columns[1].data.text[1]);
-    try std.testing.expectEqualStrings("b", t.columns[1].data.text[2]);
+    try std.testing.expectEqualStrings("b", t.columns[1].data.text[1]);
+    try std.testing.expectEqualStrings("z", t.columns[1].data.text[2]);
+    try std.testing.expectEqualStrings("c", t.columns[1].data.text[3]);
+    try std.testing.expectEqualStrings("e1", t.columns[1].data.text[4]);
+    try std.testing.expectEqualStrings("e2", t.columns[1].data.text[5]);
+    try std.testing.expectEqualStrings("e3", t.columns[1].data.text[6]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[0]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[1]);
-    try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[2]);
-    try std.testing.expect(!rows.valid(t.columns[3].valid, 3));
+    try std.testing.expect(!rows.valid(t.columns[3].valid, 2));
+    try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[3]);
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[4]);
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[6]);
-    try std.testing.expectEqualSlices(i64, &.{ 1, 1, 3, 1, 1, 1, 3 }, t.columns[4].data.int);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 3, 1, 1, 1, 1, 3 }, t.columns[4].data.int);
 }
 
 test "window: Q7 partition_sum + rank with NULL partitions, cross-segment ties, all-NULL sum, and OOM" {
@@ -505,16 +528,18 @@ test "window: empty input, rank without ORDER BY, and double partition_sum with 
         try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
     }
 
-    // Double sum + rank without ORDER BY
+    // Double sum + rank without ORDER BY, including extreme magnitude swings that require exact.Sum.
     {
-        const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 1, col_eval);
+        const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 2, col_eval);
         defer st.deinit(st.ctx);
-        const w = st.worker(st.ctx, 0);
-        const xs = [_]f64{ 1.5, 0.0, 2.5 };
-        const xv = [_]u64{0b101};
-        _ = try w.take(w.ctx, .{ .tile = .{ .columns = &.{.{ .valid = &xv, .data = .{ .double = &xs } }}, .len = 3 } });
+        const xs0 = [_]f64{ 1e16, 0.0, 1.0 };
+        const xv0 = [_]u64{0b101};
+        const xs1 = [_]f64{ -1e16, 1e-16 };
+        _ = try st.worker(st.ctx, 1).take(st.worker(st.ctx, 1).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .double = &xs1 } }}, .len = 2, .segment = 1 } });
+        _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .valid = &xv0, .data = .{ .double = &xs0 } }}, .len = 3, .segment = 0 } });
         const t = (try st.seal(st.ctx)).sealed.rows.tiles[0];
-        try std.testing.expectEqualSlices(f64, &.{ 4.0, 4.0, 4.0 }, t.columns[1].data.double);
-        try std.testing.expectEqualSlices(i64, &.{ 1, 1, 1 }, t.columns[2].data.int);
+        const expected: f64 = 1.0 + 1e-16;
+        try std.testing.expectEqualSlices(f64, &.{ expected, expected, expected, expected, expected }, t.columns[1].data.double);
+        try std.testing.expectEqualSlices(i64, &.{ 1, 1, 1, 1, 1 }, t.columns[2].data.int);
     }
 }

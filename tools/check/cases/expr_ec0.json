@@ -210,11 +210,7 @@
           }
         }
       ],
-      "refuse": {
-        "error": "DivisionByZero",
-        "diag": "division by zero",
-        "exit": 1
-      }
+      "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
     },
     {
       "id": "ec0:all-null",

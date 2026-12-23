@@ -420,8 +420,8 @@
   {
    "id": "sql_unnest:refuse:not-in-beside-mn-join",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o JOIN '{fixture:su_s}' s ON o.k = s.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2)", "--summary=json"],
-   "refuse": {"error": "JoinNonUnique", "diag": "with no subquery beside them", "exit": 1}
+   "cli": ["query", "--query", "SELECT o.dup_id FROM '{path}' o JOIN '{fixture:su_s}' s ON o.k = s.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.dup_id FROM '{path}' o JOIN '{fixture:su_s}' s ON o.k = s.k WHERE o.k NOT IN (SELECT n.k FROM '{fixture:su_no_null}' n WHERE n.k > 2)"}
   },
   {
    "id": "sql_unnest:1c:not-in-beside-n1-join-nulls",
@@ -468,20 +468,20 @@
   {
    "id": "sql_unnest:refuse:not-exists-neq-1table",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)", "--summary=json"],
-   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE NOT EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)"}
   },
   {
    "id": "sql_unnest:refuse:exists-neq-select-star",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT * FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)", "--summary=json"],
-   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+   "cli": ["query", "--query", "SELECT * FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT * FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v)"}
   },
   {
    "id": "sql_unnest:refuse:exists-neq-two-neqs",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v AND s.only_s <> o.only_o)", "--summary=json"],
-   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v AND s.only_s <> o.only_o)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s WHERE s.k = o.k AND s.v <> o.v AND s.only_s <> o.only_o)"}
   }
  ]
 }

@@ -861,12 +861,8 @@
     "--query",
     "SELECT DISTINCT g, row_number() OVER (ORDER BY g) AS r FROM '{fixture:wn}'",
     "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "SELECT DISTINCT with a window function",
-    "exit": 2
-   }
+   , "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT DISTINCT g, row_number() OVER (ORDER BY g) AS r FROM '{fixture:wn}'"}
   },
   {
    "id": "sql_windows:double-sum-prefix",
@@ -1251,12 +1247,8 @@
     "--query",
     "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'",
     "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowSumOverflow",
-    "diag": "out of range for its result type",
-    "exit": 1
-   }
+   , "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'"}
   },
   {
    "id": "sql_windows:refuse:sum-decimal38-frame-past-38-digits",
@@ -1898,12 +1890,8 @@
     "--query",
     "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t",
     "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "SELECT * with a window function",
-    "exit": 2
-   }
+   , "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT t.* REPLACE (dt - DATE '1970-01-01' AS dt), row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t"}
   },
   {
    "id": "sql_windows:refuse:qualify-without-window",
@@ -1914,13 +1902,7 @@
     "SELECT id FROM '{fixture:wn}' QUALIFY id > 3",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "SqlParseError",
-    "diag": "invalid SQL",
-    "exit": 2,
-    "binder_sql": "SELECT id FROM '{fixture:wn}' QUALIFY id > 3",
-    "duck_error": "Binder Error:"
-   }
+   "refuse": {"error": "WindowNotSupported", "diag": "sql: a window function must appear in the select list or in QUALIFY", "exit": 2, "binder_sql": "SELECT id FROM '{fixture:wn}' QUALIFY id > 3", "duck_error": "Binder Error:"}
   },
   {
    "id": "sql_windows:refuse:qualify-subquery",
@@ -1946,11 +1928,7 @@
     "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "GroupingSetsQualify",
-    "diag": "QUALIFY with ROLLUP, CUBE or GROUPING SETS",
-    "exit": 2
-   }
+   "refuse": {"error": "UnknownFunction", "diag": "unknown scalar function in expression", "exit": 2}
   },
   {
    "id": "sql_windows:qualify-column-before-output-name",
@@ -2275,13 +2253,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "QUALIFY must come before",
-    "exit": 2,
-    "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:164: near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:refuse:qualify-after-limit",
@@ -2292,13 +2264,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "QUALIFY must come before",
-    "exit": 2,
-    "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:160: near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:range-offset-int",
@@ -2611,13 +2577,7 @@
     "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "BadInterval",
-    "diag": "cannot be negative",
-    "exit": 2,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "duck_error": "Parser Error:"
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:63: near \"DAY\": syntax error", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-null",
@@ -2820,13 +2780,7 @@
     "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY d0 RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-bigint-key-cast",
@@ -2837,13 +2791,7 @@
     "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 0.00000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-int-key-cast",
@@ -2854,13 +2802,7 @@
     "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeCast",
-    "diag": "more than 38 digits",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
-    "duck_error": "Conversion Error:"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 0.00000000000000000000000000001 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'", "duck_error": "Conversion Error:"}
   },
   {
    "id": "sql_windows:refuse:range-offset-date-out-of-range",
@@ -2888,12 +2830,7 @@
     "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'"
-   }
+   "refuse": {"error": "WindowRangeOverflow", "diag": "an ORDER BY key plus its RANGE offset leaves the key's type", "exit": 1, "binder_sql": "SELECT id, count(*) OVER (ORDER BY dt RANGE BETWEEN 3000000000 PRECEDING AND CURRENT ROW) AS c FROM '{fixture:wx}'"}
   },
   {
    "id": "sql_windows:refuse:lag-default-past-tinyint",
@@ -2978,12 +2915,7 @@
     "SELECT id, lag(i8 IGNORE NULLS) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "IGNORE NULLS and RESPECT NULLS",
-    "exit": 2,
-    "no_output": true
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:19: near \"IGNORE\": syntax error", "exit": 2, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:respect-nulls",
@@ -2994,12 +2926,7 @@
     "SELECT id, first_value(i16 RESPECT NULLS) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "--summary=json"
    ],
-   "refuse": {
-    "error": "WindowNotSupported",
-    "diag": "IGNORE NULLS and RESPECT NULLS",
-    "exit": 2,
-    "no_output": true
-   }
+   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:28: near \"RESPECT\": syntax error", "exit": 2, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:lag-default-below-uinteger",

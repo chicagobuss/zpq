@@ -370,7 +370,7 @@
   {"id": "join:keyprune:string:row-groups", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.sk = d.sk WHERE d.band = 3", "--summary=json"], "oracle": {"compare": "summary", "rg_pruned": 0}},
   {"id": "join:keyprune:scan-all", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"], "axes": [{}, {"scan_all": true}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"}},
   {"id": "join:keyprune:scan-all:row-groups", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n, sum(f.v) AS s FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g", "--summary=json", "--scan-all"], "oracle": {"compare": "summary", "rg_pruned": 0}},
-  {"id": "join:keyprune:float", "fixture": "jkp_floatfact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_floatfact}' f JOIN '{fixture:jkp_dim}' d ON f.dk = d.dk WHERE d.band = 3"], "refuse": {"error": "exit 1", "diag": "is not an integer", "exit": 1, "no_output": true}},
+  {"id": "join:keyprune:float", "fixture": "jkp_floatfact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_floatfact}' f JOIN '{fixture:jkp_dim}' d ON f.dk = d.dk WHERE d.band = 3"], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:jkp_floatfact}' f JOIN '{fixture:jkp_dim}' d ON f.dk = d.dk WHERE d.band = 3"}},
   {
    "id": "join:glob-group:fk",
    "fixture": "group_glob",
@@ -3525,10 +3525,7 @@
      }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "LIMIT or OFFSET is not supported"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' LIMIT 0)"}
   },
   {
    "id": "review:r2:in-order-limit-offset",
@@ -3555,10 +3552,7 @@
      }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "LIMIT or OFFSET is not supported"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:review-fact}' WHERE fk IN (SELECT pk FROM '{fixture:review-dim}' ORDER BY pk LIMIT 1 OFFSET 3)"}
   },
   {
    "id": "review:r2:in-order-only",
@@ -6809,10 +6803,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "name the item with AS"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT sum(a.w) AS sum, sum(b.w) AS sb FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk"}
   },
   {
    "id": "join:same-name:refuse-unqualified",
@@ -7350,10 +7341,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "this build joins N:1 only"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f RIGHT JOIN '{fixture:dim}' d ON f.fk = d.pk"}
   },
   {
    "id": "join:right:basic",
@@ -7495,10 +7483,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "this build joins N:1 only"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:dim_dup}' x RIGHT JOIN '{fixture:fact}' f ON f.fk = x.pk"}
   },
   {
    "id": "join:refuse:right-using",
@@ -7534,10 +7519,7 @@
     "--query",
     "SELECT count(*) AS n FROM ('{fixture:dim}' d JOIN '{fixture:dim_nullkey}' z ON d.pk = z.pk) RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk"
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join is a tree of N:1 tables"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM ('{fixture:dim}' d JOIN '{fixture:dim_nullkey}' z ON d.pk = z.pk) RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk"}
   },
   {
    "id": "join:refuse:right-three-tables",
@@ -7547,10 +7529,7 @@
     "--query",
     "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk"
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join is a tree of N:1 tables"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk JOIN '{fixture:dim_nullkey}' z ON f.q = z.pk"}
   },
   {
    "id": "join:refuse:right-on-cross",
@@ -7560,10 +7539,7 @@
     "--query",
     "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND d.w < f.amt"
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a LEFT JOIN's ON is one key equality"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk AND d.w < f.amt"}
   },
   {
    "id": "join:refuse:right-where-null-side",
@@ -7573,10 +7549,7 @@
     "--query",
     "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk WHERE d.pk IS NULL"
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a condition outside a LEFT JOIN's ON reads its table"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:dim}' d RIGHT JOIN '{fixture:fact}' f ON f.fk = d.pk WHERE d.pk IS NULL"}
   },
   {
    "id": "join:refuse:full",
@@ -13934,10 +13907,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "span more values together than fit 63 bits"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:range_fact}' f JOIN '{fixture:range_dim}' d ON f.b4 = d.b4 AND f.a = d.a"}
   },
   {
    "id": "join:composite:range:refuse-left",
@@ -13955,10 +13925,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "span more values together than fit 63 bits"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n, count(d.g) AS m FROM '{fixture:range_fact}' f LEFT JOIN '{fixture:range_dim}' d ON f.a = d.a AND f.b = d.b"}
   },
   {
    "id": "join:composite:range:refuse-exists",
@@ -13976,10 +13943,7 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "span more values together than fit 63 bits"
-   }
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:range_fact}' f WHERE NOT EXISTS (SELECT 1 FROM '{fixture:range_dim}' d WHERE d.a = f.a AND d.b = f.b)"}
   },
   {
    "id": "join:composite:range:same-names-answer",
@@ -15290,7 +15254,7 @@
     "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_dup}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND f.x IN (SELECT k FROM '{fixture:inrep_dup}')"
    ],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "holds a key of k twice", "exit": 1, "no_output": true}
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_dup}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND f.x IN (SELECT k FROM '{fixture:inrep_dup}')"}
   },
   {
    "id": "join:in-repeats:list-alias-spells-the-mark",
@@ -15369,14 +15333,14 @@
    "fixture": "hb0_a",
    "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x / 2 = b.x / 2"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "a.x / 2 is not an integer", "exit": 1, "no_output": true}
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.x / 2 = b.x / 2"}
   },
   {
    "id": "join:hb0:needed-float-expr-mixed-refuse",
    "fixture": "hb0_a",
    "cli": ["query", "--query", "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.f + 0 = b.f"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "a.f + 0 is not an integer", "exit": 1, "no_output": true}
+   "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS c FROM '{fixture:hb0_a}' a JOIN '{fixture:hb0_b}' b ON a.f + 0 = b.f"}
   },
   {
    "id": "join:hb0:cast-unmatched-bad",

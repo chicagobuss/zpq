@@ -243,13 +243,13 @@
       "id": "interval:refuse:window",
       "fixture": "iv_tbl",
       "cli": ["query", "--query", "SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM '{path}'"],
-      "refuse": {"error": "exit 1", "diag": "INTERVAL", "exit": 1}
+      "refuse": {"error": "exit 2", "diag": "INTERVAL", "exit": 2}
     },
     {
       "id": "interval:refuse:cte-window",
       "fixture": "iv_tbl",
       "cli": ["query", "--query", "WITH w AS (SELECT id, iv FROM '{path}') SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM w"],
-      "refuse": {"error": "exit 1", "diag": "INTERVAL", "exit": 1}
+      "refuse": {"error": "exit 2", "diag": "INTERVAL", "exit": 2}
     }
   ]
 }

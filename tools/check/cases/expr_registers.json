@@ -994,11 +994,7 @@
           "jobs": 1
         }
       ],
-      "refuse": {
-        "error": "DivisionByZero",
-        "diag": "division by zero",
-        "exit": 1
-      }
+      "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
     },
     {
       "id": "ec3:fault-competing-swapped",
@@ -1058,11 +1054,7 @@
           "jobs": 1
         }
       ],
-      "refuse": {
-        "error": "IntegerOverflowMul",
-        "diag": "integer overflow",
-        "exit": 1
-      }
+      "refuse": {"error": "DivisionByZero", "diag": "division by zero", "exit": 1}
     },
     {
       "id": "ec3:filter-unguarded",

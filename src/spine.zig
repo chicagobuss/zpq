@@ -4,9 +4,12 @@ pub const contract = @import("spine/contract.zig");
 pub const drive = @import("spine/drive.zig");
 pub const Wire = @import("core/wire.zig").Wire;
 pub const work = struct {
+    pub const rows = @import("spine/work/rows.zig");
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join = @import("spine/work/join.zig");
     pub const sort = @import("spine/work/sort.zig");
+    pub const window = @import("spine/work/window.zig");
+    pub const copy = @import("spine/work/copy.zig");
 };
 pub const output = struct {
     pub const jsonl = @import("spine/output/jsonl.zig");

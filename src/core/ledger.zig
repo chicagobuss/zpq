@@ -178,7 +178,10 @@ pub const Refusal = struct {
     fn set(self: *Refusal, who: *const Charged, requested: usize) void {
         self.lock.lockUncancelable(blocking.io);
         defer self.lock.unlock(blocking.io);
-        self.last = .{ .who = who, .held = who.budget.used.load(.monotonic), .requested = requested };
+        const held = who.budget.used.load(.monotonic);
+        // Once something was counted past the limit, every request is refused, and that something is the reason.
+        if (self.last != null and held > who.budget.limit) return;
+        self.last = .{ .who = who, .held = held, .requested = requested };
     }
 };
 
@@ -224,6 +227,14 @@ pub const Charged = struct {
         }
         if (self.refusal_note) |note| note.set(self, n);
         self.refused.store(true, .monotonic);
+        return false;
+    }
+
+    /// Count `n` bytes that somebody else allocated and that can't be refused any more. False if the budget has no room
+    /// for them: a refusal like any other, but the bytes count all the same. `budget.release` gives them back.
+    pub fn count(self: *Charged, n: usize) bool {
+        if (self.take(n)) return true;
+        self.budget.force(n);
         return false;
     }
 
@@ -298,6 +309,14 @@ test "Charged draws what it hands out, gives it back on free, and refuses past t
     try std.testing.expectEqual(error.ExceededMemoryBudget, c.refusal(error.OutOfMemory));
     try std.testing.expectEqual(error.Overflow, c.refusal(error.Overflow));
     try std.testing.expectEqual(@as(usize, 600), budget.used.load(.monotonic));
+    // What is there already counts even where it doesn't fit, and then nothing else does.
+    try std.testing.expect(c.count(1400));
+    try std.testing.expect(!c.count(50));
+    try std.testing.expectEqual(2050, budget.used.load(.monotonic));
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1));
+    try std.testing.expectEqual(2000, note.last.?.held);
+    try std.testing.expectEqual(50, note.last.?.requested);
+    budget.release(1450);
     // A list grown and shrunk through it holds exactly its capacity.
     var list: std.ArrayList(u8) = .empty;
     try list.appendNTimes(a, 7, 300);

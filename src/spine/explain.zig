@@ -21,6 +21,8 @@ pub fn doing(op: c.Step.Op) []const u8 {
 pub const Explain = struct {
     out: *std.Io.Writer,
     programs: *const Programs,
+    /// What the query keeps from first to last, which every attempt has to do without.
+    held: ?usize = null,
 
     pub fn meaning(e: Explain, b: c.Bound) !void {
         for (b.relations, 0..) |relation, id| {
@@ -79,6 +81,7 @@ pub const Explain = struct {
                 try e.step(p, attempt, phase.into, false);
             }
         }
+        if (e.held) |held| try e.out.print("{Bi} of memory hold the meaning, these plans and the footers of the files\n", .{held});
     }
 
     /// The attempt that this one repeats with fixed sizes. All that do so stand at the end, in the order of the others.

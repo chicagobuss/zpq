@@ -30,6 +30,9 @@ struct arena_t {
     size_t                  limit;          // soft limit on bytes handed out since arena_set_limit; 0 is none
     size_t                  charged;        // bytes handed out since then
     int                     exceeded;       // charged passed limit
+    arena_count_fn          count;          // hears of every block allocated and freed; may be NULL
+    void                    *count_ctx;
+    int                     full;           // count said that there is no room
 };
 
 static int __attribute__((unused)) is_pow2(size_t x) {
@@ -43,7 +46,11 @@ static size_t align_up(size_t x, size_t a) {
 
 // MARK: -
 
-static arena_block_t *arena_block_new (size_t capacity) {
+static void arena_count (arena_t *a, ptrdiff_t bytes) {
+    if (a->count && a->count(a->count_ctx, bytes) != 0) a->full = 1;
+}
+
+static arena_block_t *arena_block_new (arena_t *a, size_t capacity) {
     // guard against overflow in malloc size computation
     if (capacity > SIZE_MAX - sizeof(arena_block_t)) return NULL;
     
@@ -53,20 +60,33 @@ static arena_block_t *arena_block_new (size_t capacity) {
     b->next = NULL;
     b->used = 0;
     b->capacity = capacity;
+    arena_count(a, (ptrdiff_t)(sizeof(arena_block_t) + capacity));
     return b;
 }
 
+static void arena_block_free (arena_t *a, arena_block_t *b) {
+    arena_count(a, -(ptrdiff_t)(sizeof(arena_block_t) + b->capacity));
+    free(b);
+}
+
 arena_t *arena_create (size_t block_size) {
+    return arena_create_counted(block_size, NULL, NULL);
+}
+
+arena_t *arena_create_counted (size_t block_size, arena_count_fn count, void *ctx) {
     if (block_size < 1024) block_size = 1024; // tiny floor
     
     arena_t *a = (arena_t*)calloc(1, sizeof(arena_t));
     if (!a) return NULL;
     a->default_cap = block_size;
+    a->count = count;
+    a->count_ctx = ctx;
 
     // eagerly allocate first block
-    a->head = arena_block_new(block_size);
+    a->head = arena_block_new(a, block_size);
     if (!a->head) {free(a); return NULL;}
     a->current = a->head;
+    arena_count(a, (ptrdiff_t)sizeof(arena_t));
     return a;
 }
 
@@ -76,9 +96,10 @@ void arena_destroy (arena_t *a) {
     arena_block_t *b = a->head;
     while (b) {
         arena_block_t *next = b->next;
-        free(b);
+        arena_block_free(a, b);
         b = next;
     }
+    arena_count(a, -(ptrdiff_t)sizeof(arena_t));
     free(a);
 }
 
@@ -89,7 +110,7 @@ void arena_reset (arena_t *a) {
     arena_block_t *b = a->head ? a->head->next : NULL;
     while (b) {
         arena_block_t *next = b->next;
-        free(b);
+        arena_block_free(a, b);
         b = next;
     }
     
@@ -117,7 +138,7 @@ void arena_set_limit(arena_t *a, size_t bytes) {
 }
 
 int arena_exceeded(const arena_t *a) {
-    return a && a->exceeded;
+    return a && (a->exceeded || a->full);
 }
 
 static void arena_charge(arena_t *a, size_t size) {
@@ -179,7 +200,7 @@ static void *arena_alloc_internal (arena_t *a, size_t size, size_t align) {
     arena_block_t *cur = a->current;
     if (!cur) {
         // lazily re-create head if all was freed (shouldn't happen if create succeeded, but be robust)
-        a->head = a->current = cur = arena_block_new(a->default_cap);
+        a->head = a->current = cur = arena_block_new(a, a->default_cap);
         if (!cur) return NULL;
     }
 
@@ -195,7 +216,7 @@ static void *arena_alloc_internal (arena_t *a, size_t size, size_t align) {
     size_t need = size + (align - 1);               // account for potential padding
     size_t cap  = (need > a->default_cap) ? need : a->default_cap;
 
-    arena_block_t *nb = arena_block_new(cap);
+    arena_block_t *nb = arena_block_new(a, cap);
     if (!nb) return NULL;
     a->current->next = nb;
     a->current = nb;

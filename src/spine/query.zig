@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const lp = @import("liteparser_c");
 const Diag = @import("../core/diag.zig").Diag;
+const ledger = @import("../core/ledger.zig");
 const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
 const flags = @import("meaning/flags.zig");
@@ -35,13 +36,19 @@ test {
     _ = @import("meaning/eval_shapes_tests.zig");
 }
 
-/// A query that is bound and planned, and can run as often as you like.
+/// A query that is bound and planned, and can run as often as you like. It has to stay where it is.
 pub const Query = struct {
     pub const Source = union(enum) {
         sql: []const u8,
         flags: FlagQuery,
     };
 
+    /// What it keeps from first to last counts towards its memory limit like everything else: its meaning, its plans
+    /// and the footers of all its files, which can be larger than the rows at hand.
+    held: ledger.SharedBudget,
+    charged: ledger.Charged,
+    /// What planning last asked for and didn't get.
+    refused: ledger.Refusal,
     arena: std.heap.ArenaAllocator,
     parse: *lp.arena_t,
     programs: Programs,
@@ -71,14 +78,33 @@ pub const Query = struct {
         transport: ?*Transport,
         diag: ?*Diag,
     ) !void {
-        q.arena = .init(allocator);
+        q.held = .{ .limit = settings.memory orelse std.math.maxInt(usize) };
+        q.refused = .{};
+        q.charged = .{ .child = allocator, .budget = &q.held, .refusal_note = &q.refused };
+        q.arena = .init(q.charged.allocator());
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();
-        q.parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        q.parse = lp.arena_create_counted(16 * 1024, countBlock, &q.charged) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
-        var files: Files = .{ .transport = transport, .brief = allocator };
+        q.prepare(source, limit, settings) catch |err| {
+            const refusal = q.charged.refusal(err);
+            if (refusal == error.ExceededMemoryBudget) if (q.refused.last) |at| Diag.set(diag, "", .{ .memory = .{
+                .limit = q.held.limit,
+                .held = at.held,
+                .requested = at.requested,
+                .doing = "planning",
+            } });
+            return refusal;
+        };
+    }
+
+    fn prepare(q: *Query, source: Source, limit: ?usize, settings: choose.Settings) !void {
+        const arena = q.arena.allocator();
+        // What is given back before planning goes on counts too while it is there.
+        const brief = q.charged.allocator();
+        var files: Files = .{ .transport = q.transport, .brief = brief };
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
@@ -92,15 +118,26 @@ pub const Query = struct {
                     fq.limit = lim;
                 }
                 q.programs.rules = Programs.Rules.flags;
-                const built = try flags.build(arena, q.parse, fq, diag);
+                const built = try flags.build(arena, q.parse, fq, q.programs.diag);
                 files.inputs = fq.inputs;
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set);
             },
         }
-        q.bound.sources = try learned(arena, allocator, transport, &q.bound);
+        q.bound.sources = try learned(arena, brief, q.transport, &q.bound);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
+        // Only the parser's memory can pass the limit, and binding adds to it too.
+        if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
+    }
+
+    /// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
+    /// word once one of them was too much.
+    fn countBlock(ctx: ?*anyopaque, bytes: lp.ptrdiff_t) callconv(.c) c_int {
+        const charged: *ledger.Charged = @ptrCast(@alignCast(ctx.?));
+        if (bytes > 0) return @intFromBool(!charged.count(@intCast(bytes)));
+        charged.budget.release(@intCast(-bytes));
+        return 0;
     }
 
     /// Hands the readers what the binder has no use for: memory that is given back before it goes on.
@@ -140,6 +177,7 @@ pub const Query = struct {
     pub fn deinit(q: *Query) void {
         lp.arena_destroy(q.parse);
         q.arena.deinit();
+        std.debug.assert(q.held.used.load(.monotonic) == 0);
     }
 
     /// The names and types of the answer's columns.
@@ -164,6 +202,7 @@ pub const Query = struct {
         var state: c.Run = .{ .plan = &q.plan };
         const host: drive.Host = .{
             .allocator = allocator,
+            .held = q.held.used.load(.monotonic),
             .open = read.open,
             .transport = q.transport,
             .start = work.start,

@@ -22,6 +22,8 @@ const stored = @import("stored.zig");
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
 pub const Host = struct {
     allocator: std.mem.Allocator,
+    /// What the query holds already and keeps to the end. It is part of every attempt's budget.
+    held: usize = 0,
     open: c.Open,
     transport: ?*anyopaque = null,
     start: c.Start,
@@ -90,9 +92,10 @@ fn setback(reason: c.Reason) anyerror {
 fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     r.stopped = null;
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
+    budget.force(host.held);
     var refusal: ledger.Refusal = .{};
     var own: ledger.Charged = .{ .child = host.allocator, .budget = &budget, .refusal_note = &refusal };
-    defer std.debug.assert(budget.used.load(.monotonic) == 0);
+    defer std.debug.assert(budget.used.load(.monotonic) == host.held);
     defer r.peak = budget.peak.load(.monotonic);
     var arena: std.heap.ArenaAllocator = .init(own.allocator());
     defer arena.deinit();

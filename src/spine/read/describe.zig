@@ -57,7 +57,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
     var footers = true;
-    // Small remote files are kept whole, up to this much in all: it lies outside the query's memory limit.
+    // Small remote files are kept whole, up to this much in all.
     var keep: usize = 1 << 20;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);

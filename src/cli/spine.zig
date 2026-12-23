@@ -66,7 +66,11 @@ pub fn run(
     if (options.explain) {
         var buffer: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writer(io, &buffer);
-        const explain: spine.Explain = .{ .out = &out.interface, .programs = &q.programs };
+        const explain: spine.Explain = .{
+            .out = &out.interface,
+            .programs = &q.programs,
+            .held = q.held.used.load(.monotonic),
+        };
         try explain.meaning(q.bound);
         try explain.planned(q.plan);
         return out.interface.flush();

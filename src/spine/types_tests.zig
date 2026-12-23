@@ -307,7 +307,10 @@ test "spine types: whole row groups are copied between filtered ones, in order a
         // From far too little to more than enough.
         const limit: ?usize = if (step == 0) null else step * (24 << 10);
         var q: Query = undefined;
-        try q.init(a, sql, .{ .workers = workers, .all_workers = true, .copies = true, .memory = limit }, null, null);
+        q.init(a, sql, .{ .workers = workers, .all_workers = true, .copies = true, .memory = limit }, null, null) catch |err| {
+            try t.expectEqual(error.ExceededMemoryBudget, err);
+            continue;
+        };
         defer q.deinit();
         const ps = try parquet_out.ParquetSink.init(a, q.schema());
         defer ps.deinit();

@@ -548,19 +548,20 @@ test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
     defer a.free(out_comma2);
     try std.testing.expectEqualStrings("{\"ax\":10,\"bv\":\"b1\"}\n{\"ax\":40,\"bv\":\"b1\"}\n", out_comma2);
 
-    const sql_comma3 = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a, '{s}' b, '{s}' c WHERE a.ax = c.cx AND c.cy = b.bx ORDER BY a.ax", .{ a_path, b_path, c_path });
+    const sql_comma3 = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a, '{s}' c, '{s}' b WHERE a.ax = c.cx AND c.cy = b.bx ORDER BY a.ax", .{ a_path, c_path, b_path });
     defer a.free(sql_comma3);
     const out_comma3 = try runQuery(a, io, &tmp, dir_path, sql_comma3, &transport, &diag);
     defer a.free(out_comma3);
     try std.testing.expectEqualStrings(
-        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\",\"cx\":10,\"cy\":100,\"cv\":\"c1\"}\n" ++
-            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\",\"cx\":40,\"cy\":100,\"cv\":\"c2\"}\n",
+        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"cx\":10,\"cy\":100,\"cv\":\"c1\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\"}\n" ++
+            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"cx\":40,\"cy\":100,\"cv\":\"c2\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\"}\n",
         out_comma3,
     );
 
     const sql_cartesian = try std.fmt.allocPrint(a, "SELECT a.ax FROM '{s}' a, '{s}' b WHERE a.ax = 10", .{ a_path, b_path });
     defer a.free(sql_cartesian);
-    try std.testing.expectError(error.UnsupportedQuery, runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag));
+    // Until joins.ordered merges, empty-key inner joins leave bind and fail at execution with EmptyJoinKeys.
+    try std.testing.expectError(error.EmptyJoinKeys, runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag));
 
     // 4. INNER and LEFT JOIN ... USING including SELECT * and qualified/unqualified key refs.
     const sql_using_star = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });

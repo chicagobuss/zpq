@@ -306,6 +306,10 @@ const Table = struct {
         unsupported_reason: c.Source.Unsupported.Reason = .unsupported,
         /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
         using_hidden: bool = false,
+        /// Which leaf table/subquery in FROM produced this column.
+        origin: usize = 0,
+        /// True if a LEFT or RIGHT JOIN may leave this column's table without a match.
+        optional: bool = false,
     };
 };
 
@@ -324,6 +328,7 @@ const Binder = struct {
     with: ?*const With = null,
     /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
     root_columns: ?[]const []const u8 = null,
+    next_origin: usize = 0,
 
     // ---- what is refused ----
 
@@ -579,15 +584,14 @@ const Binder = struct {
                     const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
                     return b.joinUsing(kind, left, right, list(j.using_columns));
                 }
-                if (j.on_expr == null) return b.unsupported("A join without ON");
                 const left = try b.fromWithWhere(j.left, if (is_right) &.{} else where_conj, if (is_right) &.{} else used_where);
                 const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
                 var on: Nodes = .empty;
-                try b.conjuncts(j.on_expr, &on);
+                if (j.on_expr != null) try b.conjuncts(j.on_expr, &on);
                 if (is_right) return b.rightJoin(left, right, on.items);
                 return b.join(kind, left, right, on.items, &.{});
             },
-            lp.LP_COMPOUND_SELECT => return b.unionAll(node),
+            lp.LP_COMPOUND_SELECT => return b.rename(try b.unionAll(node), ""),
             else => return b.unsupported("What stands in FROM"),
         }
     }
@@ -672,71 +676,36 @@ const Binder = struct {
         return b.join(kind, left, right, on.items, right_hidden.items);
     }
 
-    fn connectsJoined(b: *Binder, node: *Node, joined: []const bool, next_f: usize, slot_factor: []const usize) !bool {
-        if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return false;
-        const l_slots = try b.slots(node.u.binary.left);
-        const r_slots = try b.slots(node.u.binary.right);
-        if (l_slots.len == 0 or r_slots.len == 0) return false;
-        var l_all_joined = true;
-        var l_only_next = true;
-        for (l_slots) |s| {
-            const f = slot_factor[s];
-            if (!joined[f]) l_all_joined = false;
-            if (f != next_f) l_only_next = false;
+    fn singleTableFactor(b: *Binder, node: *Node, all_cols: []const Table.Name, slot_factor: []const usize) !?usize {
+        const used = try b.slots(node);
+        if (used.len == 0) return null;
+        const first = used[0];
+        if (all_cols[first].optional) return null;
+        const origin = all_cols[first].origin;
+        const factor = slot_factor[first];
+        for (used[1..]) |s| {
+            if (all_cols[s].optional or all_cols[s].origin != origin or slot_factor[s] != factor) return null;
         }
-        var r_all_joined = true;
-        var r_only_next = true;
-        for (r_slots) |s| {
-            const f = slot_factor[s];
-            if (!joined[f]) r_all_joined = false;
-            if (f != next_f) r_only_next = false;
-        }
-        return (l_all_joined and r_only_next) or (r_all_joined and l_only_next);
+        return factor;
     }
 
-    fn subsetOfJoinedOrNext(b: *Binder, node: *Node, joined: []const bool, next_f: usize, slot_factor: []const usize) !bool {
+    fn whereJoinKey(b: *Binder, node: *Node, step_i: usize, all_cols: []const Table.Name, slot_factor: []const usize) !bool {
+        if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return false;
+        const lf = try b.singleTableFactor(node.u.binary.left, all_cols, slot_factor) orelse return false;
+        const rf = try b.singleTableFactor(node.u.binary.right, all_cols, slot_factor) orelse return false;
+        return (lf < step_i and rf == step_i) or (rf < step_i and lf == step_i);
+    }
+
+    fn withinStep(b: *Binder, node: *Node, step_i: usize, slot_factor: []const usize) !bool {
         for (try b.slots(node)) |s| {
-            const f = slot_factor[s];
-            if (!joined[f] and f != next_f) return false;
+            if (slot_factor[s] > step_i) return false;
         }
         return true;
     }
 
-    fn remapClusterNode(b: *Binder, node: *Node, cur_offset: []const ?usize, cur_width: usize, next_f: ?usize, slot_factor: []const usize, slot_local: []const usize) !*Node {
-        const copy = try tree.clone(b.programs.parse, node);
-        const Remap = struct {
-            b: *Binder,
-            cur_offset: []const ?usize,
-            cur_width: usize,
-            next_f: ?usize,
-            slot_factor: []const usize,
-            slot_local: []const usize,
-            pub fn enter(r: *@This(), n: *Node) !Walk {
-                const slot = slotOf(n) orelse return .children;
-                const f = r.slot_factor[slot];
-                const local = r.slot_local[slot];
-                const mapped = if (r.next_f != null and f == r.next_f.?)
-                    r.cur_width + local
-                else
-                    r.cur_offset[f].? + local;
-                return r.b.becomes(n, mapped);
-            }
-        };
-        var remapper: Remap = .{
-            .b = b,
-            .cur_offset = cur_offset,
-            .cur_width = cur_width,
-            .next_f = next_f,
-            .slot_factor = slot_factor,
-            .slot_local = slot_local,
-        };
-        try walk(copy, &remapper);
-        return copy;
-    }
-
-    /// Flatten a contiguous INNER join cluster containing at least one comma join (`on_expr == null`), greedily
-    /// connect factors using equality conjuncts from `inner_on` and unconsumed `where_conj`, refuse Cartesian
-    /// products, and permute the output back into `FROM` order if factors joined out of order.
+    /// Flatten a contiguous INNER join cluster containing at least one comma join (`on_expr == null`) and emit
+    /// inner joins in `FROM` order with no top projection. `joins.ordered` chooses the execution order and refuses
+    /// any join that remains without a key.
     fn commaJoin(b: *Binder, root: *Node, where_conj: []const *Node, used_where: []bool) !Table {
         var stack: Nodes = .empty;
         var factor_nodes: Nodes = .empty;
@@ -757,18 +726,15 @@ const Binder = struct {
         const factors = try b.arena.alloc(Table, m);
         var all_cols_list: std.ArrayList(Table.Name) = .empty;
         var slot_factor_list: std.ArrayList(usize) = .empty;
-        var slot_local_list: std.ArrayList(usize) = .empty;
         for (factor_nodes.items, factors, 0..) |fn_node, *tbl, fi| {
             tbl.* = try b.fromWithWhere(fn_node, where_conj, used_where);
-            for (tbl.columns, 0..) |col, local| {
+            for (tbl.columns) |col| {
                 try all_cols_list.append(b.arena, col);
                 try slot_factor_list.append(b.arena, fi);
-                try slot_local_list.append(b.arena, local);
             }
         }
         const all_cols = all_cols_list.items;
         const slot_factor = slot_factor_list.items;
-        const slot_local = slot_local_list.items;
 
         const Candidate = struct { node: *Node, where_idx: ?usize, used: bool = false };
         var cands: std.ArrayList(Candidate) = .empty;
@@ -788,73 +754,21 @@ const Binder = struct {
             try cands.append(b.arena, .{ .node = clone_node, .where_idx = wi });
         }
 
-        const joined = try b.arena.alloc(bool, m);
-        @memset(joined, false);
-        const cur_offset = try b.arena.alloc(?usize, m);
-        @memset(cur_offset, null);
-        var cur_order: std.ArrayList(usize) = .empty;
-
-        joined[0] = true;
-        cur_offset[0] = 0;
-        try cur_order.append(b.arena, 0);
         var current = factors[0];
-
-        var step_i: usize = 1;
-        while (step_i < m) : (step_i += 1) {
-            var pick: ?usize = null;
-            for (0..m) |cand_f| {
-                if (joined[cand_f]) continue;
-                for (cands.items) |cand| {
-                    if (cand.used) continue;
-                    if (try b.connectsJoined(cand.node, joined, cand_f, slot_factor)) {
-                        pick = cand_f;
-                        break;
-                    }
-                }
-                if (pick != null) break;
-            }
-            const next_f = pick orelse return b.unsupported("A comma join without an equality condition");
+        for (1..m) |step_i| {
             var step_on: Nodes = .empty;
-            const cur_width = current.columns.len;
             for (cands.items) |*cand| {
                 if (cand.used) continue;
                 const take = if (cand.where_idx != null)
-                    try b.connectsJoined(cand.node, joined, next_f, slot_factor)
+                    try b.whereJoinKey(cand.node, step_i, all_cols, slot_factor)
                 else
-                    try b.subsetOfJoinedOrNext(cand.node, joined, next_f, slot_factor);
+                    try b.withinStep(cand.node, step_i, slot_factor);
                 if (!take) continue;
                 cand.used = true;
                 if (cand.where_idx) |wi| used_where[wi] = true;
-                try step_on.append(b.arena, try b.remapClusterNode(cand.node, cur_offset, cur_width, next_f, slot_factor, slot_local));
+                try step_on.append(b.arena, cand.node);
             }
-            current = try b.join(.inner, current, factors[next_f], step_on.items, &.{});
-            cur_offset[next_f] = cur_width;
-            joined[next_f] = true;
-            try cur_order.append(b.arena, next_f);
-        }
-
-        for (cands.items) |cand| {
-            if (cand.used or cand.where_idx != null) continue;
-            const remapped = try b.remapClusterNode(cand.node, cur_offset, current.columns.len, null, slot_factor, slot_local);
-            current.relation = try b.filter(current.relation, remapped);
-        }
-
-        const is_identity = for (cur_order.items, 0..) |f, i| {
-            if (f != i) break false;
-        } else true;
-        if (!is_identity) {
-            const cur_schema = b.schemaOf(current.relation);
-            const perm = try b.arena.alloc(c.ProgramId, all_cols.len);
-            const fields = try b.arena.alloc(c.Field, all_cols.len);
-            for (0..all_cols.len) |dst| {
-                const src = cur_offset[slot_factor[dst]].? + slot_local[dst];
-                perm[dst] = try b.programs.column(cur_schema, src);
-                fields[dst] = cur_schema[src];
-            }
-            current = .{
-                .relation = try b.add(&.{current.relation}, fields, .{ .rows = .{ .project = perm } }),
-                .columns = all_cols,
-            };
+            current = try b.join(.inner, current, factors[step_i], step_on.items, &.{});
         }
         return current;
     }
@@ -862,6 +776,8 @@ const Binder = struct {
     /// A table read from outside, bound once with all its columns; `prune` drops unused ones afterward.
     fn source(b: *Binder, name: []const u8, called: []const u8) !Table {
         const id = b.sources.items.len;
+        const origin = b.next_origin;
+        b.next_origin += 1;
         const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
         try b.sources.append(b.arena, described);
 
@@ -877,6 +793,7 @@ const Binder = struct {
                 .column = field.name,
                 .unsupported = if (refused) |one| one.type else null,
                 .unsupported_reason = if (refused) |one| one.reason else .unsupported,
+                .origin = origin,
             };
         }
         const does: Does = .{ .source = .{ .id = .of(id), .columns = columns } };
@@ -884,8 +801,14 @@ const Binder = struct {
     }
 
     fn rename(b: *Binder, table: Table, called: []const u8) !Table {
+        const origin = b.next_origin;
+        b.next_origin += 1;
         const columns = try b.arena.dupe(Table.Name, table.columns);
-        for (columns) |*column| column.table = called;
+        for (columns) |*column| {
+            column.table = called;
+            column.origin = origin;
+            column.optional = false;
+        }
         return .{ .relation = table.relation, .columns = columns };
     }
 
@@ -909,6 +832,7 @@ const Binder = struct {
             proj[lw + i] = try b.programs.column(swapped_fields, i);
         }
         const columns = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        for (columns[0..lw]) |*name| name.optional = true;
         return .{
             .relation = try b.add(&.{swapped.relation}, fields, .{ .rows = .{ .project = proj } }),
             .columns = columns,
@@ -956,9 +880,10 @@ const Binder = struct {
             }
         }
         const rest: ?c.ProgramId = if (residual) |node| try b.programs.condition(fields, node, try b.slots(node)) else null;
-        if (kind == .left) for (fields[width..]) |*field| {
-            field.nullable = true;
-        };
+        if (kind == .left) {
+            for (fields[width..]) |*field| field.nullable = true;
+            for (pair[width..]) |*name| name.optional = true;
+        }
         const keeps_right = kind == .inner or kind == .left;
         return .{
             .relation = try b.add(&.{ l, r }, if (keeps_right) fields else fields[0..width], .{ .join = .{

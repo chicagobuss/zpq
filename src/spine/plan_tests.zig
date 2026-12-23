@@ -1302,7 +1302,7 @@ test "plan: JOIN USING handles inner, left, chained, star visibility, and refusa
     try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la RIGHT JOIN lb USING (k)", .{}));
 }
 
-test "plan: comma joins connect tables from WHERE, preserve FROM column order, and refuse Cartesian products" {
+test "plan: comma joins bind in FROM order with WHERE equalities attached when the second table arrives" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1347,23 +1347,99 @@ test "plan: comma joins connect tables from WHERE, preserve FROM column order, a
     };
     try t.expect(saw_join);
 
-    // 3-table out-of-order comma join preserves SELECT * FROM order (ja.*, jb.*, jc.*).
+    // 3-table out-of-order comma join stays in FROM order with no reordering projection so joins.ordered sees the chain.
     const b3 = try Extra.bindOne(a, parse, "SELECT * FROM ja, jb, jc WHERE ja.ax = jc.cx AND jc.cy = jb.by");
     const cols3 = b3.relations[b3.root.index()].schema;
     try t.expectEqual(@as(usize, 8), cols3.len);
     for (cols3, [_][]const u8{ "ax", "av", "bx", "by", "bv", "cx", "cy", "cz" }) |f, want| {
         try t.expectEqualStrings(want, f.name);
     }
+    var j3_count: usize = 0;
+    for (b3.relations) |rel| if (rel.does == .join) {
+        try t.expectEqual(c.Join.Kind.inner, rel.does.join.kind);
+        if (j3_count == 0) {
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 0), rel.does.join.right_keys.len);
+            try t.expectEqual(@as(?c.ProgramId, null), rel.does.join.residual);
+            // Second join consumes the first directly with no reordering projection in between.
+        } else {
+            try t.expectEqual(@as(usize, 2), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 2), rel.does.join.right_keys.len);
+            try t.expect(b3.relations[rel.inputs[0].index()].does == .join);
+        }
+        j3_count += 1;
+    };
+    try t.expectEqual(@as(usize, 2), j3_count);
 
-    // Mixed INNER JOIN + comma, LEFT JOIN over comma, and comma + EXISTS.
+    // Expression-side WHERE equality where each side reads one table becomes a join key.
+    const b_expr = try Extra.bindOne(a, parse, "SELECT ja.ax, jb.bx FROM ja, jb WHERE ja.ax + 1 = jb.bx * 2");
+    var saw_expr_key = false;
+    for (b_expr.relations) |rel| if (rel.does == .join) {
+        saw_expr_key = true;
+        try t.expectEqual(@as(usize, 1), rel.does.join.left_keys.len);
+    };
+    try t.expect(saw_expr_key);
+
+    // Equality whose side reads two tables stays as a filter above the last join.
+    const b_multi = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja, jb, jc WHERE ja.ax + jb.bx = jc.cx");
+    var saw_multi_filter = false;
+    var last_join_idx: usize = 0;
+    for (b_multi.relations, 0..) |rel, idx| {
+        if (rel.does == .join) {
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            last_join_idx = idx;
+        } else if (rel.does == .rows and rel.does.rows.filter != null and idx > last_join_idx) {
+            saw_multi_filter = true;
+        }
+    }
+    try t.expect(saw_multi_filter);
+
+    // Equality touching the nullable side of a LEFT JOIN stays as a filter above the join,
+    // while equality touching the preserved side becomes a join key.
+    const b_outer_opt = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja LEFT JOIN jb ON ja.ax = jb.bx, jc WHERE jb.by = jc.cy");
+    var outer_joins: usize = 0;
+    var outer_filter_after = false;
+    var outer_last_join: usize = 0;
+    for (b_outer_opt.relations, 0..) |rel, idx| {
+        if (rel.does == .join) {
+            outer_joins += 1;
+            if (outer_joins == 2) try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            outer_last_join = idx;
+        } else if (rel.does == .rows and rel.does.rows.filter != null and idx > outer_last_join) {
+            outer_filter_after = true;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), outer_joins);
+    try t.expect(outer_filter_after);
+
+    const b_outer_kept = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja LEFT JOIN jb ON ja.ax = jb.bx, jc WHERE ja.ax = jc.cx");
+    var kept_joins: usize = 0;
+    for (b_outer_kept.relations) |rel| if (rel.does == .join) {
+        kept_joins += 1;
+        if (kept_joins == 2) try t.expectEqual(@as(usize, 1), rel.does.join.left_keys.len);
+    };
+    try t.expectEqual(@as(usize, 2), kept_joins);
+
+    // Mixed INNER JOIN + comma and comma + EXISTS.
     _ = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja JOIN jb ON ja.ax = jb.bx, jc WHERE jb.by = jc.cy");
-    _ = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja, jb LEFT JOIN jc ON jb.by = jc.cy WHERE ja.ax = jb.bx AND jc.cz = 1");
     _ = try Extra.bindOne(a, parse, "SELECT ja.ax FROM ja, jb WHERE ja.ax = jb.bx AND EXISTS (SELECT 1 FROM jc WHERE jc.cx = ja.ax)");
 
-    // Unconnected comma join is refused as UnsupportedQuery.
-    var p_err: Programs = .{ .arena = a, .parse = parse };
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM ja, jb WHERE ja.ax = 1", .{}));
-    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM ja, jb", .{}));
+    // Unconnected comma joins leave bind as empty-key inner joins; joins.ordered refuses them afterwards.
+    for ([_][]const u8{
+        "SELECT * FROM ja, jb WHERE ja.ax = 1",
+        "SELECT * FROM ja, jb",
+    }) |sql| {
+        const bu = try Extra.bindOne(a, parse, sql);
+        var saw_empty = false;
+        for (bu.relations) |rel| if (rel.does == .join) {
+            saw_empty = true;
+            try t.expectEqual(c.Join.Kind.inner, rel.does.join.kind);
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 0), rel.does.join.right_keys.len);
+            try t.expectEqual(@as(?c.ProgramId, null), rel.does.join.residual);
+        };
+        try t.expect(saw_empty);
+    }
 }
 
 test "plan: INTERVAL is refused as a GROUP BY, DISTINCT, or JOIN key" {

@@ -20,6 +20,8 @@ const Memory = tree.Memory;
 pub const FlagQuery = struct {
     inputs: []const []const u8,
     columns: ?[]const u8 = null,
+    /// The same as a list, for whoever has no commas to look for: a name may have one in it.
+    names: ?[]const []const u8 = null,
     select: ?[]const u8 = null,
     filter: ?[]const u8 = null,
     group_by: ?[]const u8 = null,
@@ -35,8 +37,9 @@ pub const Built = struct {
 };
 
 pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) !Built {
-    if (q.columns != null and q.select != null) return error.AggregateMutexWithSelect;
-    if ((q.aggregate != null or q.group_by != null) and (q.select != null or q.columns != null)) {
+    const columns = q.names orelse if (q.columns) |csv| try splitCsv(arena, csv) else null;
+    if (columns != null and q.select != null) return error.AggregateMutexWithSelect;
+    if ((q.aggregate != null or q.group_by != null) and (q.select != null or columns != null)) {
         return error.AggregateMutexWithSelect;
     }
     if (q.column_order != null and q.group_by == null) return error.BadArgs;
@@ -78,8 +81,7 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
             dst.* = try makeResultCol(arena, mem, try fromExpr(arena, mem, item.expr), item.alias);
         }
         sel.u.select.result_columns = try makeList(arena, items);
-    } else if (q.columns) |csv| {
-        const cols = try splitCsv(arena, csv);
+    } else if (columns) |cols| {
         if (cols.len == 0) return error.EmptyColumnList;
         column_set = cols;
         const star = try allocNode(mem, lp.LP_EXPR_STAR);

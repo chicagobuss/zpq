@@ -42,6 +42,8 @@ pub const Transport = struct {
     /// still at that version before any of it is used. Who has it frees it after the last query.
     known: ?*MetaCache = null,
     lock: std.Io.Mutex = .init,
+    /// The connections of somebody who runs many queries and keeps them open. Without any, it opens its own.
+    lent: ?*Pool = null,
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
     /// What a store answered instead of an object, or why no answer came: the last of each name. The files are asked
@@ -50,7 +52,7 @@ pub const Transport = struct {
 
     const Refusal = struct { err: anyerror, failure: S3Failure };
 
-    const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
+    pub const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
 
     pub fn deinit(t: *Transport) void {
         if (t.arena) |*arena| arena.deinit();
@@ -143,6 +145,7 @@ pub const Transport = struct {
 
     /// Connections are kept by host, so one pool serves every store and account.
     pub fn connections(t: *Transport) !io_s3.AnyPool {
+        if (t.lent) |pool| return .of(pool);
         t.lock.lockUncancelable(t.io);
         defer t.lock.unlock(t.io);
         if (t.pool == null) {

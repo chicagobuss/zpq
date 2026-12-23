@@ -55,9 +55,9 @@ STUDY = [
 CB_IDS = list(range(18)) + [19, 27]
 
 
-def cli(sql, j):
+def cli(sql, j, *more):
     p = subprocess.run([CLI, "query", "--query", sql, "-j", str(j), "--max-memory", "1GB",
-                        "--summary=json"], capture_output=True, timeout=120)
+                        "--summary=json", *more], capture_output=True, timeout=120)
     return p
 
 
@@ -120,6 +120,35 @@ def main():
                 return got
             for sql in errors:
                 check_error(sql)
+            # Whatever is refused, the library gives it the name and the words of the command line. Programs built with
+            # -Dengine-switch do this once for each engine, others twice for the one they have.
+            refused = [f"SELECT id FROM '{path}' INTERSECT SELECT k FROM '{path}'",
+                       f"SELECT a.id FROM '{path}' a FULL JOIN '{path}' b ON a.id = b.k",
+                       f"SELECT a.id FROM '{path}' a RIGHT JOIN '{path}' b USING (id)",
+                       f"SELECT sum(v) OVER (ORDER BY id ROWS 2 PRECEDING) AS s FROM '{path}'",
+                       f"SELECT no_such_function(id) AS x FROM '{path}'",
+                       f"WITH c AS (SELECT id FROM '{path}' EXCEPT SELECT k FROM '{path}') SELECT count(*) AS n FROM c"]
+            def same_refusal(sql, flags=(), fields=None):
+                p = cli(sql, 1, *flags)
+                got = z.run({"sql": sql, "parallelism": 1, **(fields or {})}, check=False)
+                if p.returncode == 0:
+                    assert "error" not in got, (sql, got)
+                    return 0
+                want = json.loads(p.stderr.splitlines()[-1])
+                assert (got.get("reason"), got.get("message")) == (want["code"], want["message"]), (sql, got, want)
+                return 1
+            saved_engine = os.environ.get("ZPQ_ENGINE")
+            try:
+                for engine in ("today", "spine"):
+                    os.environ["ZPQ_ENGINE"] = engine
+                    n = sum(same_refusal(sql) for sql in errors + refused)
+                    n += same_refusal(queries[0][1], ("--trust-stats",), {"trust_stats": True})
+                    print(f"SQL refusals, {engine}: {n} with the same name and words", flush=True)
+            finally:
+                if saved_engine is None:
+                    os.environ.pop("ZPQ_ENGINE", None)
+                else:
+                    os.environ["ZPQ_ENGINE"] = saved_engine
             mixed = queries[:len(STUDY)]
             # Warm every shape before sampling; compare to saved CLI bytes on all 1,000 calls.
             for label, sql in mixed:

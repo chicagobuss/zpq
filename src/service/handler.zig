@@ -5,6 +5,7 @@ const std = @import("std");
 const zpq = @import("zpq");
 const nowMonoNs = zpq.clock.monoNs;
 const request = @import("request.zig");
+const JsonQuoting = @import("quoting.zig").JsonQuoting;
 const Diag = zpq.core.diag.Diag;
 const engine = zpq.engine;
 const schema = zpq.core.schema;
@@ -74,16 +75,18 @@ pub const PersistentPool = struct {
     ) !*Inner {
         _ = creds;
         _ = bucket;
-        _ = std.c.pthread_mutex_lock(&self.lock);
-        defer _ = std.c.pthread_mutex_unlock(&self.lock);
-        return self.ensureLocked(gpa);
+        return self.ensure(gpa);
     }
 
     /// Set the pool up now rather than at the first S3 request, so queries that start together all see it ready.
     pub fn warm(self: *PersistentPool, gpa: std.mem.Allocator) !void {
+        _ = try self.ensure(gpa);
+    }
+
+    fn ensure(self: *PersistentPool, gpa: std.mem.Allocator) !*Inner {
         _ = std.c.pthread_mutex_lock(&self.lock);
         defer _ = std.c.pthread_mutex_unlock(&self.lock);
-        _ = try self.ensureLocked(gpa);
+        return self.ensureLocked(gpa);
     }
 
     fn ensureLocked(self: *PersistentPool, gpa: std.mem.Allocator) !*Inner {
@@ -213,7 +216,13 @@ pub fn handleStaged(
     return handleWithColumns(io, allocator, env, body, pool, legacy, staged, null);
 }
 
-pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, legacy: ?Legacy, staged: ?*zpq.output_publication.OutputPublication, columns: ?engine.ColumnarSink) ![]u8 {
+/// Who takes an answer in columns as they come, from whichever engine runs the request.
+pub const Columns = struct {
+    today: engine.ColumnarSink,
+    spine: if (@hasDecl(zpq.spine, "arrow")) zpq.spine.arrow.Out else void,
+};
+
+pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.process.Environ, body: []const u8, pool: *PersistentPool, legacy: ?Legacy, staged: ?*zpq.output_publication.OutputPublication, columns: ?Columns) ![]u8 {
     if (body.len == 0) {
         return std.fmt.allocPrint(allocator, "{{\"error\":\"empty_body\"}}", .{});
     }
@@ -308,6 +317,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         // engine, so options like `scan_all` flow without touching them.
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
         const prof_opts = zpq.profile.Options.forBudget(budget);
+        const runs_on = switch (try engineFor(allocator, env, pool, &req, budget, columns != null)) {
+            .engine => |chosen| chosen,
+            .refused => |response| return response,
+        };
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
         const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null or
             req.plan != null;
@@ -407,7 +420,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .column_types = settled_types,
         };
         qa.profiler = profiler;
-        qa.columnar_sink = columns;
+        qa.columnar_sink = if (columns) |taker| taker.today else null;
         if (columns != null and qa.output != null) return rejectResponse(allocator, "bad_request", "ArrowOutputUrlConflict", "field", "output_url");
 
         // An answer returned inline is built whole, beside the query. On Lambda it can be no larger than the 6 MB a
@@ -468,6 +481,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             const prof = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, prof, req.profile_url, budget, response);
         }
+        if (runs_on == .spine) return runSpine(io, allocator, env, pool, qa, &req, result_cap, columns);
         if (req.sql) |sql| {
             const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
             const p = profiler orelse return response;
@@ -546,16 +560,8 @@ fn runSql(
     if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
         return rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", "SQL is not compiled in");
     } else {
-        const parser = zpq.core.expr.sql_parser;
-        const old_parser = parser.diagnostic_fn;
-        const old_frontend = zpq.frontend.diagnostic_fn;
-        parser.diagnostic_fn = captureSqlMessage;
-        zpq.frontend.diagnostic_fn = captureSqlMessage;
-        defer {
-            parser.diagnostic_fn = old_parser;
-            zpq.frontend.diagnostic_fn = old_frontend;
-        }
-        sql_message_len = 0;
+        const captured: Captured = .begin();
+        defer captured.end();
         var diag: Diag = .{};
         var parse_arena = std.heap.ArenaAllocator.init(allocator);
         defer parse_arena.deinit();
@@ -564,25 +570,156 @@ fn runSql(
         const sql_arena = parse_arena.allocator();
         var scratch: ScratchCharge = .{ .limit = options.max_memory };
         var top: SqlStages = .{ .io = io, .gpa = allocator, .result_memory = result_memory, .arena = sql_arena, .env = env, .pool = pool, .options = options, .diag = &diag, .scratch = &scratch };
-        const answer = top.runText(sql, .{});
+        return result_cap.admit(allocator, top.runText(sql, .{}) catch |err| {
+            if (capped.hit) return resultTooLarge(allocator, result_cap);
+            if (err == error.OutOfMemory) return err;
+            return explained(allocator, err, &diag);
+        });
+    }
+}
+
+/// Whether this program has the new engine: `route.zig` never picks it where there is no SQL parser.
+const has_spine = @hasDecl(zpq.spine, "Query");
+
+/// The new engine's answer to a request, or what it says about an error.
+fn runSpine(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    env: std.process.Environ,
+    pool: *PersistentPool,
+    options: engine.QueryArgs,
+    req: *const request.Request,
+    result_cap: ResultCap,
+    columns: ?Columns,
+) ![]u8 {
+    if (comptime !has_spine) unreachable else {
+        const answers = @import("answer.zig");
+        const captured: Captured = .begin();
+        defer captured.end();
+        var diag: Diag = .{};
+        var capped: Capped = .{ .parent = allocator, .cap = result_cap.memory() };
+        const setting: answers.Setting = .{
+            .gpa = allocator,
+            .io = io,
+            .env = env,
+            .connections = try pool.ensure(allocator),
+            .memory = options.max_memory,
+            .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
+            .scan_all = options.scan_all,
+            .admit = spineAdmission(pool, env, options.max_memory),
+            .diag = &diag,
+        };
+        const answer = if (columns) |taker|
+            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req) }, taker.spine)
+        else
+            answers.sql(setting, capped.allocator(), req.sql.?);
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
-            zpq.frontend.queryError(err, &diag);
-            const base = try engineError(allocator, err, &diag);
-            defer allocator.free(base);
-            var out: std.Io.Writer.Allocating = .init(allocator);
-            defer out.deinit();
-            try out.writer.writeAll(base[0 .. base.len - 1]);
-            try out.writer.writeAll(",\"message\":");
-            // A diagnostic ends with the newline the CLI prints it with; a JSON string has no use for it.
-            const said = std.mem.trimEnd(u8, sql_message[0..sql_message_len], "\n");
-            const message = if (said.len > 0) said else @errorName(err);
-            try engine.writeRedactedJsonQuoted(&out.writer, message);
-            try out.writer.writeByte('}');
-            return out.toOwnedSlice();
+            return explained(allocator, err, &diag);
         });
     }
+}
+
+/// A request without SQL, in the words of the command line's flags.
+fn flagsOf(req: *const request.Request) zpq.spine.FlagQuery {
+    return .{
+        .inputs = req.inputs,
+        .names = req.columns,
+        .select = req.select,
+        .filter = req.filter,
+        .group_by = req.group_by,
+        .aggregate = req.aggregate,
+        .column_order = req.column_order,
+    };
+}
+
+/// While it lasts, what this thread would print about a query goes into `sql_message`.
+const Captured = struct {
+    parser: @TypeOf(zpq.core.expr.sql_parser.diagnostic_fn),
+    frontend: @TypeOf(zpq.frontend.diagnostic_fn),
+
+    fn begin() Captured {
+        const before: Captured = .{
+            .parser = zpq.core.expr.sql_parser.diagnostic_fn,
+            .frontend = zpq.frontend.diagnostic_fn,
+        };
+        zpq.core.expr.sql_parser.diagnostic_fn = captureSqlMessage;
+        zpq.frontend.diagnostic_fn = captureSqlMessage;
+        sql_message_len = 0;
+        return before;
+    }
+
+    fn end(before: Captured) void {
+        zpq.core.expr.sql_parser.diagnostic_fn = before.parser;
+        zpq.frontend.diagnostic_fn = before.frontend;
+    }
+};
+
+/// `engineError` with a `"message"`: what the command line says about the same error. Only while a `Captured` lasts.
+fn explained(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) ![]u8 {
+    zpq.frontend.queryError(err, diag);
+    const base = try engineError(allocator, err, diag);
+    defer allocator.free(base);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try out.writer.writeAll(base[0 .. base.len - 1]);
+    try out.writer.writeAll(",\"message\":");
+    // A diagnostic ends with the newline the CLI prints it with; a JSON string has no use for it.
+    const said = std.mem.trimEnd(u8, sql_message[0..sql_message_len], "\n");
+    const message = if (said.len > 0) said else @errorName(err);
+    try engine.writeRedactedJsonQuoted(&out.writer, message);
+    try out.writer.writeByte('}');
+    return out.toOwnedSlice();
+}
+
+/// The engine for a request, or the response that says by name why none takes it.
+fn engineFor(
+    allocator: std.mem.Allocator,
+    env: std.process.Environ,
+    pool: *const PersistentPool,
+    req: *const request.Request,
+    budget: usize,
+    in_columns: bool,
+) !union(enum) { engine: zpq.route.Engine, refused: []u8 } {
+    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
+        return .{ .engine = .today };
+    } else {
+        const captured: Captured = .begin();
+        defer captured.end();
+        var diag: Diag = .{};
+        const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &diag) };
+        const statement: zpq.route.Statement = .{
+            .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req) },
+            .admit = spineAdmission(pool, env, budget),
+        };
+        const choice = zpq.route.choose(allocator, asked, gapsOf(req, in_columns), statement, &diag) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .refused = try explained(allocator, err, &diag) };
+        };
+        return .{ .engine = choice.engine };
+    }
+}
+
+/// What a request asks for beside its query that not every engine can do.
+fn gapsOf(req: *const request.Request, in_columns: bool) zpq.route.Gaps {
+    const default: engine.RowGroupTarget = .{};
+    const fan_out = req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial();
+    return .init(.{
+        .fan_out = fan_out,
+        // Its response says what was read and how long that took. One in columns doesn't.
+        .request_without_sql = req.sql == null and !fan_out and !in_columns,
+        .remote_output = if (req.output_url) |url| zpq.core.remote_url.isRemoteUrl(url) else false,
+        .parquet_version = if (req.parquet_version) |v| !std.mem.eql(u8, v, "v2") else false,
+        .compress_priority = if (req.compress_priority) |p| !std.mem.eql(u8, p, "size") else false,
+        .row_group_size = if (req.row_group_size) |n| n != default.rows else false,
+        .row_group_bytes = req.row_group_bytes != null,
+        .no_bloom_filters = !req.bloom_filters_enabled,
+        .bloom_filter = req.bloom_filters.len > 0,
+        .trust_stats = req.trust_stats,
+        .row_groups = req.row_groups != null,
+        .profile = req.profile,
+    });
 }
 
 /// How one SQL text of a request runs, beyond the request's own options.
@@ -911,6 +1048,13 @@ fn sqlAdmission(
     };
 }
 
+/// The same for the new engine, which is told where the parser's words go. Only while a `Captured` lasts.
+fn spineAdmission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
+    var admit = sqlAdmission(pool, env, .{ .inputs = &.{}, .max_memory = memory });
+    admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
+    return admit;
+}
+
 fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     const ctx = query.ctx;
     const allocator = ctx.gpa;
@@ -976,73 +1120,6 @@ fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     try out.writer.writeAll("}");
     return out.toOwnedSlice();
 }
-
-/// A writer that writes what it is given into `inner` as the body of a JSON string (`engine.writeJsonString`). A
-/// UTF-8 sequence split between two writes is held until it is whole, so it is not read as two invalid ones.
-const JsonQuoting = struct {
-    inner: *std.Io.Writer,
-    carry: [4]u8 = undefined,
-    carry_len: usize = 0,
-    writer: std.Io.Writer,
-
-    fn init(inner: *std.Io.Writer, buffer: []u8) JsonQuoting {
-        return .{ .inner = inner, .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain } } };
-    }
-
-    /// Flush, and write a sequence the input ended inside of as the invalid bytes it is.
-    fn finish(self: *JsonQuoting) std.Io.Writer.Error!void {
-        try self.writer.flush();
-        try engine.writeJsonString(self.inner, self.carry[0..self.carry_len]);
-        self.carry_len = 0;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *JsonQuoting = @fieldParentPtr("writer", w);
-        try self.escape(w.buffered());
-        w.end = 0;
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try self.escape(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try self.escape(last);
-        return n + last.len * splat;
-    }
-
-    fn escape(self: *JsonQuoting, bytes: []const u8) std.Io.Writer.Error!void {
-        var s = bytes;
-        if (self.carry_len > 0) {
-            const want = sequenceLen(self.carry[0]) - self.carry_len;
-            const take = @min(want, s.len);
-            @memcpy(self.carry[self.carry_len..][0..take], s[0..take]);
-            self.carry_len += take;
-            s = s[take..];
-            if (take < want) return;
-            try engine.writeJsonString(self.inner, self.carry[0..self.carry_len]);
-            self.carry_len = 0;
-        }
-        const whole = wholePrefix(s);
-        try engine.writeJsonString(self.inner, s[0..whole]);
-        @memcpy(self.carry[0 .. s.len - whole], s[whole..]);
-        self.carry_len = s.len - whole;
-    }
-
-    fn sequenceLen(lead: u8) usize {
-        return std.unicode.utf8ByteSequenceLength(lead) catch 1;
-    }
-
-    /// `s` up to a sequence its last bytes begin and do not finish.
-    fn wholePrefix(s: []const u8) usize {
-        for (1..4) |k| {
-            if (k > s.len) break;
-            const b = s[s.len - k];
-            if (b & 0xc0 == 0x80) continue;
-            return if (sequenceLen(b) > k) s.len - k else s.len;
-        }
-        return s.len;
-    }
-};
 
 /// Bytes of the request echoed into a profile's metadata.
 const MAX_PROFILE_QUERY: usize = 4096;

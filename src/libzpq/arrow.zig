@@ -2,6 +2,7 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const Col = zpq.core.expr.agg.OutputCol;
+const Batch = zpq.spine.arrow.Batch;
 const gpa = std.heap.c_allocator;
 const c = std.c;
 
@@ -143,7 +144,8 @@ pub fn formatOf(alloc: std.mem.Allocator, column: anytype) ![:0]const u8 {
     return if (@TypeOf(column) == Col) format(alloc, column) else zpq.spine.arrow.format(alloc, column.meaning);
 }
 
-pub fn makeSchema(cols: []const Col) !Schema {
+/// `cols`: the columns of an answer, from either engine.
+pub fn makeSchema(cols: anytype) !Schema {
     const own = try Storage.create();
     var out: Schema = .{ .format = "+s", .release = releaseSchema, .private_data = own };
     errdefer releaseSchema(&out);
@@ -156,7 +158,7 @@ pub fn makeSchema(cols: []const Col) !Schema {
         child.* = .{ .release = releaseSchema, .private_data = co, .flags = if (col.nullable) 2 else 0 };
         children[@intCast(out.n_children)] = child;
         out.n_children += 1;
-        child.format = (try format(co.arena.allocator(), col)).ptr;
+        child.format = (try formatOf(co.arena.allocator(), col)).ptr;
         child.name = (try dupeZ(co.arena.allocator(), col.name)).ptr;
     }
     return out;
@@ -272,24 +274,65 @@ fn presentBits(rows: []const u32, k: usize, max_def: u32) u64 {
     return bits;
 }
 
-pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge, diag: ?*zpq.core.diag.Diag) !Array {
+/// An array of `rows` rows with room for `cols` columns, and none of them there yet.
+fn structOf(rows: usize, cols: usize) !Array {
     const own = try Storage.create();
-    var out: Array = .{ .length = @intCast(hi - lo), .n_buffers = 1, .release = releaseArray, .private_data = own };
-    errdefer releaseArray(&out);
+    errdefer own.destroy();
     const a = own.arena.allocator();
-    const root_buffers = try a.alloc(?*const anyopaque, 1);
-    root_buffers[0] = null;
-    out.buffers = root_buffers.ptr;
-    const children = try a.alloc(*Array, cols.len);
-    out.children = children.ptr;
+    const buffers = try a.alloc(?*const anyopaque, 1);
+    buffers[0] = null;
+    return .{
+        .length = @intCast(rows),
+        .n_buffers = 1,
+        .buffers = buffers.ptr,
+        .children = (try a.alloc(*Array, cols)).ptr,
+        .release = releaseArray,
+        .private_data = own,
+    };
+}
+
+/// The next column, which owns what comes from the allocator.
+fn addColumn(out: *Array) !struct { *Array, std.mem.Allocator } {
+    const own: *Storage = @ptrCast(@alignCast(out.private_data.?));
+    const child = try own.arena.allocator().create(Array);
+    const co = try Storage.create();
+    child.* = .{ .length = out.length, .release = releaseArray, .private_data = co };
+    out.children.?[@intCast(out.n_children)] = child;
+    out.n_children += 1;
+    return .{ child, co.arena.allocator() };
+}
+
+/// A batch of the new engine with storage of its own: that one is only lent.
+pub fn copyOf(batch: Batch, charge: *Charge) !Array {
+    var out = try structOf(batch.rows, batch.columns.len);
+    errdefer releaseArray(&out);
+    for (batch.columns) |part| {
+        const child, const a = try addColumn(&out);
+        const buffers = try a.alloc(?*const anyopaque, part.count);
+        for (buffers, part.buffers[0..part.count], 0..) |*to, span, i| {
+            // Without its first buffer a column has a value in every row. The others are there even if they are empty.
+            if (i == 0 and span.len == 0) {
+                to.* = null;
+                continue;
+            }
+            try charge.add(span.len);
+            const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), span.len);
+            @memcpy(bytes, span.of(batch.body));
+            to.* = bytes.ptr;
+        }
+        child.null_count = @intCast(part.nulls);
+        child.n_buffers = @intCast(part.count);
+        child.buffers = buffers.ptr;
+    }
+    return out;
+}
+
+pub fn makeArray(cols: []const Col, lo: usize, hi: usize, charge: *Charge, diag: ?*zpq.core.diag.Diag) !Array {
     const n = hi - lo;
+    var out = try structOf(n, cols.len);
+    errdefer releaseArray(&out);
     for (cols) |col| {
-        const child = try a.create(Array);
-        const co = try Storage.create();
-        child.* = .{ .length = @intCast(n), .release = releaseArray, .private_data = co };
-        children[@intCast(out.n_children)] = child;
-        out.n_children += 1;
-        const ca = co.arena.allocator();
+        const child, const ca = try addColumn(&out);
         const f = try format(ca, col);
         const strings = f[0] == 'z' or f[0] == 'u';
         const buffers = try ca.alloc(?*const anyopaque, if (strings) 3 else 2);
@@ -376,12 +419,21 @@ pub const State = struct {
     pub fn sink(self: *State) zpq.engine.ColumnarSink {
         return .{ .ctx = self, .schema_fn = schemaFn, .batch_fn = batchFn };
     }
+    /// The same for the new engine.
+    pub fn batches(self: *State) zpq.spine.arrow.Out {
+        return .{ .ctx = self, .schema = fieldsFn, .batch = lentFn };
+    }
     pub fn stream(self: *State) Stream {
         return .{ .get_schema = getSchema, .get_next = getNext, .get_last_error = lastError, .release = release, .private_data = self };
     }
     fn schemaFn(ptr: *anyopaque, cols: []const Col) !void {
-        const self: *State = @ptrCast(@alignCast(ptr));
-        var schema = try makeSchema(cols);
+        return announce(@ptrCast(@alignCast(ptr)), try makeSchema(cols));
+    }
+    fn fieldsFn(ptr: *anyopaque, fields: zpq.spine.contract.Schema) !void {
+        return announce(@ptrCast(@alignCast(ptr)), try makeSchema(fields));
+    }
+    fn announce(self: *State, made: Schema) !void {
+        var schema = made;
         _ = c.pthread_mutex_lock(&self.lock);
         defer _ = c.pthread_mutex_unlock(&self.lock);
         if (self.cancelled) {
@@ -396,22 +448,33 @@ pub const State = struct {
         var at = lo;
         while (at < hi) {
             const end = @min(hi, at + batch_rows);
-            _ = c.pthread_mutex_lock(&self.lock);
-            while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
-            const cancelled = self.cancelled;
-            _ = c.pthread_mutex_unlock(&self.lock);
-            if (cancelled) return error.Cancelled;
-            var array = try makeArray(cols, at, end, &self.charge, null);
-            _ = c.pthread_mutex_lock(&self.lock);
-            defer _ = c.pthread_mutex_unlock(&self.lock);
-            if (self.cancelled) {
-                releaseArray(&array);
-                return error.Cancelled;
-            }
-            self.pending = array;
-            _ = c.pthread_cond_broadcast(&self.cond);
+            try self.awaitRoom();
+            try self.offer(try makeArray(cols, at, end, &self.charge, null));
             at = end;
         }
+    }
+    fn lentFn(ptr: *anyopaque, batch: Batch) !void {
+        const self: *State = @ptrCast(@alignCast(ptr));
+        try self.awaitRoom();
+        try self.offer(try copyOf(batch, &self.charge));
+    }
+    /// Until the reader has taken the batch before: only then is the next one made.
+    fn awaitRoom(self: *State) !void {
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        while (self.pending != null and !self.cancelled) _ = c.pthread_cond_wait(&self.cond, &self.lock);
+        if (self.cancelled) return error.Cancelled;
+    }
+    fn offer(self: *State, made: Array) !void {
+        var array = made;
+        _ = c.pthread_mutex_lock(&self.lock);
+        defer _ = c.pthread_mutex_unlock(&self.lock);
+        if (self.cancelled) {
+            releaseArray(&array);
+            return error.Cancelled;
+        }
+        self.pending = array;
+        _ = c.pthread_cond_broadcast(&self.cond);
     }
     pub fn finish(self: *State, message: ?[]const u8, oom: bool) void {
         _ = c.pthread_mutex_lock(&self.lock);

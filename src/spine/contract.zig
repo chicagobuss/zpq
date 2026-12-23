@@ -5,7 +5,12 @@ pub const Id = u32;
 pub const Type = enum { boolean, int, double, text };
 pub const Field = struct { name: []const u8, ty: Type, nullable: bool = false };
 pub const Schema = []const Field;
-pub const Source = struct { name: []const u8, schema: Schema, replayable: bool = false };
+pub const Source = struct {
+    name: []const u8,
+    paths: []const []const u8 = &.{}, // empty means the single path in name
+    schema: Schema,
+    replayable: bool = false,
+};
 
 /// Expression and result IDs refer to the binder's immutable programs. Each use
 /// of a relation has its own ID, even when the underlying source is shared.
@@ -23,6 +28,7 @@ pub const Plan = struct {
 };
 pub const Attempt = struct {
     steps: []const Step, // dependency order, IDs are indices
+    phases: []const Phase,
     root: Id,
     workers: usize,
     budget: Budget,
@@ -39,6 +45,11 @@ pub const Budget = struct {
 /// No worker may acquire more capacity by racing another worker.
 pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
 pub const Run = struct { plan: *const Plan, attempt: Id = 0, published: bool = false };
+
+/// Arms concatenate in plan order. The driver numbers their segments in that
+/// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.
+pub const Phase = struct { arms: []const Arm, into: Id };
+pub const Arm = struct { read: Id, steps: []const Id };
 
 pub const Input = struct { producer: Id, mode: enum { pipe, sealed } };
 pub const Step = struct {
@@ -76,6 +87,8 @@ pub const ProbePlan = struct {
 pub const ReadPlan = struct {
     source: Id,
     columns: []const Id,
+    key: ?Id = null, // source column to which feedback applies
+    mode: enum { decoded, codes, raw } = .decoded,
     start: union(enum) { eager, after_seal: Id } = .eager,
     window: Window = .{},
     pressure: enum { fixed, serial_once } = .fixed,
@@ -90,7 +103,14 @@ pub const Window = struct {
 };
 
 pub const Text = []const u8;
-pub const Dictionary = struct { values: []const Text, codes: []const u32 };
+pub const Plain = union(enum) {
+    boolean: []const bool,
+    int: []const i64,
+    double: []const f64,
+    text: []const Text,
+};
+/// Codes are local to these values. Equal keys can have different codes.
+pub const Dictionary = struct { values: Plain, codes: []const u32 };
 pub const Column = struct {
     /// Set bits are present. Empty means all present. Never read an absent lane.
     valid: []const u64 = &.{},
@@ -103,70 +123,124 @@ pub const Column = struct {
     },
 };
 /// Logical order is independent of completion. Pairs follow build input order.
-pub const Position = struct { row: u64, match: u64 = 0 };
+pub const Position = struct { segment: u64, row: u64 };
 pub const Tile = struct {
     columns: []const Column,
     len: usize,
-    first: u64 = 0,
-    positions: []const Position = &.{}, // empty means contiguous from first
+    first: u64 = 0, // stream offset within this segment, including gaps
     keep: []const u64 = &.{}, // empty means all kept
 };
 pub const Frame = struct { bytes: []const u8, ordinal: u64, rows: u64 };
 pub const Offer = union(enum) { tile: Tile, frame: Frame };
-pub const Loan = struct { token: usize, offer: Offer };
-pub const Membership = struct {
-    ctx: *const anyopaque,
-    contains: *const fn (*const anyopaque, i64) bool,
+/// Frozen membership, shared through the last pump. A range denotes a
+/// proven gapless set. The sorted form has unique keys in ascending order.
+pub const Membership = union(enum) {
+    range: struct { lo: i64, hi: i64 },
+    sorted: []const i64,
+    dense: struct { base: i64, bits: []const u64 },
+
+    pub fn contains(m: Membership, key: i64) bool {
+        return m.mayContain(key, key);
+    }
+    pub fn mayContain(m: Membership, lo: i64, hi: i64) bool {
+        if (hi < lo) return false;
+        switch (m) {
+            .range => |r| return lo <= r.hi and hi >= r.lo,
+            .sorted => |keys| {
+                var l: usize = 0;
+                var h = keys.len;
+                while (l < h) {
+                    const mid = l + (h - l) / 2;
+                    if (keys[mid] < lo) l = mid + 1 else h = mid;
+                }
+                return l < keys.len and keys[l] <= hi;
+            },
+            .dense => |d| {
+                if (hi < d.base or d.bits.len == 0) return false;
+                const first: u64 = @bitCast(@max(lo, d.base) -% d.base);
+                const last: u64 = @bitCast(hi -% d.base);
+                if (first / 64 >= d.bits.len) return false;
+                const stop = @min(d.bits.len - 1, last / 64);
+                var i: usize = @intCast(first / 64);
+                while (i <= stop) : (i += 1) {
+                    var word = d.bits[i];
+                    const full = std.math.maxInt(u64);
+                    if (i == first / 64) word &= @as(u64, full) << @truncate(first);
+                    if (i == last / 64) word &= @as(u64, full) >> @truncate(~last);
+                    if (word != 0) return true;
+                }
+                return false;
+            },
+        }
+    }
 };
-/// Read-only for the duration of nextTile. Copy retained masks. The driver
-/// pins a sealed membership table until all readers and their pumps join.
+/// Immutable on each call. Only discard proven misses on a drop-safe edge.
+/// LEFT and ANTI can bypass lookup on a miss but must preserve the probe.
 pub const Feedback = struct {
     stop: bool = false,
+    /// One-way pause. Release this worker's tile and return null. Stop speculative
+    /// admission, then resume by segment from each saved cursor in order.
+    serial: bool = false,
     lower: ?i64 = null,
     upper: ?i64 = null,
     membership: ?Membership = null,
-    keep: []const u64 = &.{},
-    fetch: []const Id = &.{}, // extra columns on the current, still borrowed range
 };
-/// At a tile boundary preserve the next unconsumed pair and any earlier ON
-/// success. A re-decoded prefix must neither fold twice nor add a LEFT pad.
-pub const Cursor = struct {
-    segment: u64 = 0,
-    row: u64 = 0,
-    match: u64 = 0,
-    matched_any: bool = false,
-};
+/// Commit whole source tiles, including every match and LEFT pad. Source
+/// tiles keep gaps masked so first + len always names the next physical row.
+/// Preserve worker state and its output ordinal when resuming serially.
+pub const Cursor = struct { segment: usize, row: u64 };
+/// The caller's transport context is borrowed until deinit. It never enters Bound.
+pub const Open = *const fn (?*anyopaque, Lease, Source, ReadPlan, usize) anyerror!Reader;
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
     pub const VTable = struct {
-        nextTile: *const fn (*anyopaque, Feedback) anyerror!?Loan,
-        release: *const fn (*anyopaque, Loan) void,
+        segment: *const fn (*anyopaque, usize, usize, u64) anyerror!bool,
+        nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Offer,
         pump: ?*const fn (*anyopaque) anyerror!void = null,
         close: *const fn (*anyopaque) void,
+        deinit: *const fn (*anyopaque) void,
     };
-    pub fn nextTile(r: Reader, feedback: Feedback) !?Loan {
-        return r.vtable.nextTile(r.ctx, feedback);
+    /// Assign consecutive segments from zero, keeping the head active.
+    /// False means past EOF. A skipped segment succeeds with zero tiles.
+    /// Start at zero unless resuming a paused segment under the same
+    /// object validator and size. A changed object ends the query.
+    pub fn segment(r: Reader, worker: usize, n: usize, from_row: u64) !bool {
+        return r.vtable.segment(r.ctx, worker, n, from_row);
     }
-    pub fn release(r: Reader, loan: Loan) void {
-        r.vtable.release(r.ctx, loan);
+    /// Consume through null or close. An offer expires on this worker's next
+    /// call. Copy anything retained. Other workers cannot expire this tile.
+    pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Offer {
+        return r.vtable.nextTile(r.ctx, worker, feedback);
     }
     /// One synchronous range at a time per caller. Refill on completion until
     /// EOF, failure or close. New bounds suppress unissued ranges. READ owns
-    /// each credit until I/O completes and the last loan is released.
+    /// each credit until I/O completes and the last borrow ends. The head
+    /// worker can claim unclaimed work under the same credits if pumps fail
+    /// to start. Reserve head progress independently of lookahead.
     pub fn pump(r: Reader) !void {
         const f = r.vtable.pump orelse return error.NoPump;
         try f(r.ctx);
     }
-    /// Signal cancellation and wake waiters. Driver joins pumps before deinit.
+    /// Idempotent cancellation wakes waiters without invalidating borrowed data.
     pub fn close(r: Reader) void {
         r.vtable.close(r.ctx);
+    }
+    /// Always close, then join pumps and workers, then deinit.
+    pub fn deinit(r: Reader) void {
+        r.vtable.deinit(r.ctx);
     }
 };
 
 /// The driver owns the backing lease through the last consuming step.
 pub const StoredRows = struct { tiles: []const Tile };
-pub const GroupTable = struct { rows: StoredRows };
+/// A sealed table can lend selected groups in requested order without
+/// materializing every row. Scratch comes from the consumer's lease.
+pub const GroupTable = struct {
+    ctx: *const anyopaque,
+    len: usize,
+    gather: *const fn (*const anyopaque, []const usize, Lease) anyerror!Tile,
+};
 pub const JoinTable = struct {
     rows: StoredRows,
     index: *const anyopaque, // private to build/probe
@@ -178,6 +252,9 @@ pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason 
 /// Consume output synchronously before acting on flow. On more the input
 /// remains borrowed across resume calls. A data error is terminal.
 pub const Reply = struct {
+    /// Sticky through all downstream resumes. Finish this source tile from
+    /// reserved progress space before pausing. Never replay a committed pair.
+    tight: bool = false,
     output: ?Offer = null,
     flow: union(enum) { next: Feedback, more, not_proven: Reason } = .{ .next = .{} },
 };

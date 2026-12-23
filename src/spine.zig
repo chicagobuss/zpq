@@ -21,3 +21,20 @@ test "spine contracts and checked tile dispatch" {
     try std.testing.expect(reply.flow == .next);
     try std.testing.expectEqual(3, counter.n);
 }
+
+test "membership prunes ranges including signed endpoints and word boundaries" {
+    const M = contract.Membership;
+    const min = std.math.minInt(i64);
+    const max = std.math.maxInt(i64);
+    const sparse: M = .{ .sorted = &.{ min, -1, 1 } };
+    const dense: M = .{ .dense = .{ .base = -64, .bits = &.{ @as(u64, 1) << 63, 2 } } };
+    for ([_]M{ sparse, dense }) |keys| {
+        try std.testing.expect(keys.contains(-1));
+        try std.testing.expect(keys.contains(1));
+        try std.testing.expect(!keys.contains(0));
+        try std.testing.expect(!keys.mayContain(2, max));
+        try std.testing.expect(keys.mayContain(min, max));
+    }
+    try std.testing.expect(sparse.contains(min));
+    try std.testing.expect(!dense.contains(min));
+}

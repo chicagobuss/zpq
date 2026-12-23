@@ -1515,7 +1515,7 @@ test "plan: a form of SQL that says something in another way means the same" {
             ,
             \\SELECT "x""""y" FROM (SELECT a AS "x""""y" FROM t) AS s
         },
-        .{ "SELECT a, 'COLUMNS(*)' AS b FROM t", "SELECT a, 'COLUMNS(*)' AS b FROM (SELECT a FROM t)" },
+        .{ "SELECT COLUMNS('^a$'), 'COLUMNS(*)' AS b FROM t", "SELECT a, 'COLUMNS(*)' AS b FROM t" },
         // One SELECT in parentheses keeps what belongs to it.
         .{ "(SELECT a FROM t) UNION ALL (SELECT k FROM dim)", "SELECT a FROM t UNION ALL SELECT k FROM dim" },
         .{ "(SELECT a FROM t) ORDER BY a LIMIT 1", "SELECT * FROM (SELECT a FROM t) ORDER BY a LIMIT 1" },

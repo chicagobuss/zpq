@@ -941,7 +941,9 @@ test "spine kept: the same rows take the same memory however long the tiles are,
         while (from < n) : (from += each) {
             const some = lanes[0..@min(each, n - from)];
             for (some, from..) |*lane, i| lane.* = @intCast(i);
-            try parts[from / each % workers].append(.{ .len = n, .columns = &columns }, &columns, .of(some), null);
+            // A segment has the rows of one worker.
+            const segment = if (workers == 1) 0 else from / each;
+            try parts[from / each % workers].append(.{ .segment = segment, .len = n, .columns = &columns }, &columns, .of(some), null);
         }
         const before = counted.allocated_bytes - counted.freed_bytes;
         if (workers == 1) try t.expectEqual(open orelse before, before);

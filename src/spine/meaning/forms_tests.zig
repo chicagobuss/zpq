@@ -76,10 +76,14 @@ test "a statement with an exception goes there with all that is in it" {
 }
 
 test "a text that is no statement ends here" {
-    for ([_][]const u8{ "SELEC median(x)", "SELECT median(x) FROM 't'; SELECT 1", "" }) |sql|
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELEC median(x)", error.SqlParseError },
+        .{ "SELECT median(x) FROM 't'; SELECT 1", error.MultipleStatements },
+        .{ "", error.SqlParseError },
+    }) |case|
         try t.expectError(
-            error.SqlParseError,
-            forms.first(t.allocator, .{ .query = .{ .sql = sql }, .admit = .{ .report = quiet } }, &.{median}, null),
+            case[1],
+            forms.first(t.allocator, .{ .query = .{ .sql = case[0] }, .admit = .{ .report = quiet } }, &.{median}, null),
         );
 }
 
@@ -112,7 +116,7 @@ test "an input is CSV if one of them is called so, or if whoever asks says so" {
 }
 
 test "an exception is a function that the new engine lacks, or a form that is no function" {
-    for ([_][]const u8{ "median", "MEDIAN", "arg_max", "rollup" }) |name| try t.expect((Form{ .function = name }).missing());
+    for ([_][]const u8{ "median", "MEDIAN", "string_agg", "rollup" }) |name| try t.expect((Form{ .function = name }).missing());
     for ([_][]const u8{ "sum", "count", "no_such_function" }) |name| try t.expect(!(Form{ .function = name }).missing());
     try t.expect((@as(Form, .update)).missing());
 }

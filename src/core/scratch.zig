@@ -2,8 +2,10 @@
 //! page or a column of values, are taken by themselves: with each block an arena takes half of all it has once more,
 //! which can be what a memory limit has no room for.
 //!
-//! The next tile mostly needs large blocks of about the same sizes. So they are kept for it, unless that is more than
-//! the holder may keep. Taken from the system each time, every page of them would be a fault again.
+//! The next tile mostly needs as many large blocks, though not of the same sizes: the last one of a row group is short,
+//! and texts vary. So the blocks are kept for it, unless that is more than the holder may keep. Taken from the system
+//! each time, every page of them would be a fault again. A block is only replaced by a larger one, so after a few tiles
+//! there is nothing left to ask for.
 const std = @import("std");
 const Alignment = std.mem.Alignment;
 const A = std.mem.Allocator;
@@ -63,16 +65,23 @@ pub const Scratch = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret: usize) ?[*]u8 {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         if (len < least) return s.small.allocator().rawAlloc(len, alignment, ret);
-        if (s.nearest(len)) |n| {
-            const b = &s.large.items[n];
-            // One that is much larger would be missing where it is needed.
-            if (b.bytes.len >= len and b.bytes.len - len <= len / 4 and alignment.check(@intFromPtr(b.bytes.ptr))) {
+        if (s.idle > 0) {
+            var fits: ?usize = null;
+            var smallest: ?usize = null;
+            for (s.large.items, 0..) |b, n| if (!b.lent) {
+                const size = b.bytes.len;
+                if (smallest == null or size < s.large.items[smallest.?].bytes.len) smallest = n;
+                if (size < len or !alignment.check(@intFromPtr(b.bytes.ptr))) continue;
+                if (fits == null or size < s.large.items[fits.?].bytes.len) fits = n;
+            };
+            if (fits) |n| {
+                const b = &s.large.items[n];
                 b.lent = true;
                 s.idle -= 1;
                 return b.bytes.ptr;
             }
             // The new one takes its place, so there are never more than some tile needed.
-            s.drop(n);
+            s.drop(smallest.?);
         }
         s.large.ensureUnusedCapacity(s.a, 1) catch return null;
         const p = s.a.rawAlloc(len, alignment, ret) orelse again: {
@@ -84,19 +93,6 @@ pub const Scratch = struct {
         s.held += len;
         return p;
     }
-    /// The block nobody has whose size is closest to `len`.
-    fn nearest(s: *const Scratch, len: usize) ?usize {
-        var best: ?usize = null;
-        var off: usize = std.math.maxInt(usize);
-        if (s.idle > 0) for (s.large.items, 0..) |b, n| if (!b.lent) {
-            const by = @max(b.bytes.len, len) - @min(b.bytes.len, len);
-            if (by < off) {
-                best = n;
-                off = by;
-            }
-        };
-        return best;
-    }
     /// The large block that `memory` is; null if it is a small one.
     fn find(s: *Scratch, memory: []u8) ?usize {
         var n = s.large.items.len; // most often it is one of the last
@@ -106,10 +102,15 @@ pub const Scratch = struct {
         }
         return null;
     }
+    /// The block may be larger than what was asked for. It stays as it is for the next tile, unless there is too much.
+    fn keeps(s: *const Scratch, b: *const Block, len: usize) bool {
+        return len <= b.bytes.len and s.held <= s.most;
+    }
     fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, len: usize, ret: usize) bool {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         const n = s.find(memory) orelse return s.small.allocator().rawResize(memory, alignment, len, ret);
         const b = &s.large.items[n];
+        if (s.keeps(b, len)) return true;
         if (!s.a.rawResize(b.bytes, b.alignment, len, ret)) return false;
         s.held = s.held - b.bytes.len + len;
         b.bytes.len = len;
@@ -119,6 +120,7 @@ pub const Scratch = struct {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         const n = s.find(memory) orelse return s.small.allocator().rawRemap(memory, alignment, len, ret);
         const b = &s.large.items[n];
+        if (s.keeps(b, len)) return b.bytes.ptr;
         const p = s.a.rawRemap(b.bytes, b.alignment, len, ret) orelse return null;
         s.held = s.held - b.bytes.len + len;
         b.bytes = p[0..len];
@@ -168,9 +170,9 @@ test "scratch memory lends a block again for the next tile, and to only one at a
     const first = try a.alloc(u8, 100 << 10);
     const second = try a.alloc(u8, 200 << 10);
     s.clear();
-    // Close to the size of the one or the other.
+    // The smallest that is large enough.
     const third = try a.alloc(u8, 190 << 10);
-    const fourth = try a.alloc(u8, 99 << 10);
+    const fourth = try a.alloc(u8, 50 << 10);
     try t.expectEqual(second.ptr, third.ptr);
     try t.expectEqual(first.ptr, fourth.ptr);
     const fifth = try a.alloc(u8, 99 << 10);
@@ -182,7 +184,7 @@ test "scratch memory lends a block again for the next tile, and to only one at a
     @memset(fifth, 3);
     for (grown) |byte| try t.expectEqual(1, byte);
     s.clear();
-    // One more is made in place of the closest.
+    // One more is made in place of the smallest.
     _ = try a.alloc(u8, 500 << 10);
     try t.expectEqual(3, s.large.items.len);
     s.clear();
@@ -190,4 +192,33 @@ test "scratch memory lends a block again for the next tile, and to only one at a
     _ = try a.alloc(u8, 900 << 10);
     s.clear();
     try t.expectEqual(0, s.large.items.len);
+}
+
+test "scratch memory asks for nothing more once it has had the largest tile" {
+    const t = std.testing;
+    var under: t.FailingAllocator = .init(t.allocator, .{});
+    var s: Scratch = .init(under.allocator(), 1 << 30);
+    defer s.deinit();
+    const a = s.allocator();
+    var asked: usize = 0;
+    for (0..20) |round| {
+        // Full tiles and a short one, and texts of any length.
+        for ([_]usize{ 16 << 10, 16 << 10, 1700 }, 0..) |rows, n| {
+            const codes = try a.alloc(u32, rows);
+            const texts = try a.alloc(u8, rows * (20 - (round + n) % 7));
+            const values = try a.alloc(u64, rows);
+            var list: std.ArrayList(u64) = .empty;
+            for (0..rows / 2) |i| try list.append(a, i);
+            @memset(codes, 1);
+            @memset(texts, 2);
+            @memset(values, 3);
+            for (list.items, 0..) |v, i| try t.expectEqual(i, v);
+            a.free(try list.toOwnedSlice(a));
+            for (codes) |v| try t.expectEqual(1, v);
+            for (texts) |v| try t.expectEqual(2, v);
+            s.clear();
+        }
+        if (round == 9) asked = under.alloc_index;
+    }
+    try t.expectEqual(asked, under.alloc_index);
 }

@@ -630,3 +630,42 @@ test "spine read: a worker holds a page and a tile, not the row group" {
     scratch.release();
     try t.expectEqual(0, budget.used.load(.monotonic));
 }
+
+// Counted below the memory for a tile and the one for a row group. Text pages' levels don't go through them: a reader
+// gives those back at its end.
+test "spine read: once the first row groups are through, tiles ask for no more memory" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "topn_descending.parquet", "topn_gather_a.parquet", texts }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const f: File = try .open(a, name);
+        for ([_]@FieldType(C.ReadPlan, "mode"){ .decoded, .codes }) |mode| {
+            errdefer std.debug.print("{t}\n", .{mode});
+            const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = mode };
+            var asked: [2]usize = undefined;
+            for (&asked, [_]usize{ 16, 64 }) |*count, segments| {
+                // Whether a block can grow where it is depends on its address, so none can here.
+                var under: std.testing.FailingAllocator = .init(t.allocator, .{ .resize_fail_index = 0 });
+                var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 1 << 30, .rows = 16 << 10 }, 1);
+                defer x.deinit();
+                x.group = .of(under.allocator(), 1 << 30, 1);
+                var scratch: Scratch = .of(under.allocator(), 1 << 30, 1);
+                defer scratch.deinit();
+                for (0..segments) |n| {
+                    var g = try f.group(a, plan, n % f.meta.row_groups.items.len);
+                    g.segment.n = n;
+                    var row: usize = 0;
+                    while (row < g.segment.rows) {
+                        scratch.clear();
+                        row += (try x.offer(&scratch, g, f.parts(), plan, row, &.{})).tile.len;
+                    }
+                    scratch.clear();
+                    x.close();
+                }
+                count.* = under.alloc_index;
+            }
+            try t.expectEqual(asked[0], asked[1]);
+        }
+    }
+}

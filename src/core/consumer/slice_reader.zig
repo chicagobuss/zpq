@@ -101,8 +101,9 @@ pub const SliceReader = struct {
     fused: ?*Fused = null,
     /// Rows of this reader's sequence delivered so far.
     taken: usize = 0,
-    /// When set, the values of a slice's last page borrow that page's buffer. Only those of the pages before it, which
-    /// are gone by then, are copied (`copyBytes`).
+    /// When set, the values of a slice's last page borrow that page's buffer, and values from the dictionary borrow
+    /// the dictionary, which lives as long as the reader. Only plain ones of the pages before the last, which are gone by
+    /// then, are copied (`copyBytes`).
     borrow_page: bool = false,
 
     /// The LIKE leaf itself (ILIKE's fold included), matched as the filter matches it.
@@ -740,7 +741,7 @@ pub const SliceReader = struct {
 
     /// Byte arrays a page at a time: each page's values are copied onto `a` before the next page is read, and a
     /// drained page's bytes are freed, so the reader holds one page however many the slice spans. With `borrow_page`
-    /// the values of the last page are not copied: it stays until the next slice.
+    /// neither the values of the last page are copied, which stays until the next slice, nor those in the dictionary.
     fn decodeBytes(
         self: *SliceReader,
         r: *column_mod.ColumnChunkReader([]const u8),
@@ -770,7 +771,7 @@ pub const SliceReader = struct {
                 };
             } else if (self.fused) |f| {
                 try self.copyWanted(a, f, dst, if (def) |d| d[got..][0..want] else null, f.row0 + got);
-            } else if (!self.borrow_page or got + want != values.len) {
+            } else if (!self.borrow_page or got + want != values.len and r.active != .rle_dict) {
                 _ = try copyBytes(a, dst);
             }
             got += k;

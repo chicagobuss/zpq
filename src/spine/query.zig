@@ -73,7 +73,8 @@ pub const Query = struct {
         return q.initSource(allocator, .{ .sql = sql }, null, settings, transport, diag);
     }
 
-    /// Bind and plan a SQL query over caller-owned in-memory files (no local filesystem or network I/O).
+    /// Bind and plan a SQL query over caller-owned in-memory files (no local filesystem or network I/O). Their bytes
+    /// must stay as they are until `deinit`.
     pub fn initMemory(
         q: *Query,
         allocator: std.mem.Allocator,

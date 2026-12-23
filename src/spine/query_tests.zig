@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const query = @import("query.zig");
+const parquet = @import("output/parquet.zig");
 const fs = @import("../local_fs.zig");
 const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
 const t = std.testing;
@@ -111,6 +112,33 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
             }
             break;
         } else return error.OneAttemptWasAlwaysEnough;
+    }
+}
+
+test "spine query: files in the caller's memory are read from there, whatever their names look like" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const made = try parquet.ParquetSink.init(a, &.{.{ .name = "k", .meaning = .{ .int = .{} } }}, null);
+    defer made.deinit();
+    const into = made.sink();
+    try into.write(into.ctx, .{ .tile = .{ .len = 3, .columns = &.{.{ .data = .{ .int = &.{ 5, 7, 9 } } }} } });
+    try into.commit(into.ctx);
+    const files = [_]query.MemoryFile{
+        .{ .name = "t.parquet", .bytes = made.committed },
+        .{ .name = "s3://b/t.parquet", .bytes = made.committed },
+        .{ .name = "https://example.com/t.csv", .bytes = "k\n5\n7\n9\n" },
+    };
+    for (files) |file| {
+        errdefer std.debug.print("in {s}\n", .{file.name});
+        const sql = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' WHERE k > 5", .{file.name});
+        var q: query.Query = undefined;
+        try q.initMemory(t.allocator, sql, &files, .{}, null);
+        defer q.deinit();
+        var said: std.Io.Writer.Allocating = .init(a);
+        var lines = query.jsonl.Sink.init(q.schema(), &said.writer, null);
+        _ = try q.run(t.allocator, lines.sink());
+        try t.expectEqualStrings("{\"k\":7}\n{\"k\":9}\n", said.written());
     }
 }
 

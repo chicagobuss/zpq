@@ -23,6 +23,7 @@ pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
 }
 
 pub const MemoryFile = struct {
+    /// What a query calls it. It may look like a path or an address, but it's never opened.
     name: []const u8,
     bytes: []const u8,
 };

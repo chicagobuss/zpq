@@ -1,6 +1,7 @@
 //! Compile the boundaries without linking the CLI.
 const std = @import("std");
 pub const contract = @import("spine/contract.zig");
+pub const stage = @import("spine/stage.zig");
 pub const drive = @import("spine/drive.zig");
 pub const work = struct {
     pub const rows = @import("spine/work/rows.zig");

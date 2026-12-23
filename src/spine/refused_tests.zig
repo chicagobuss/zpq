@@ -1,7 +1,8 @@
 //! Steps that say what they may not. None of them compiles: build.zig builds each one alone and checks the message.
 
-const c = @import("contract.zig");
-const stage = @import("stage.zig");
+const spine = @import("spine");
+const c = spine.contract;
+const stage = spine.stage;
 
 /// It sees the rows of one worker, so it can't know that those before them are complete.
 pub const stops_the_phase_from_its_middle = struct {

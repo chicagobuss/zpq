@@ -1011,9 +1011,14 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
     const cases = [_]struct { name: []const u8, says: []const u8 }{
         .{ .name = "stops_the_phase_from_its_middle", .says = "expected type '?noreturn', found 'u64'" },
         .{ .name = "has_more_but_no_way_to_ask", .says = "cannot initialize union field with uninstantiable type 'noreturn'" },
-        .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'contract.Drained'" },
+        .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'spine.contract.Drained'" },
         .{ .name = "drains_in_the_middle_of_a_phase", .says = "only a keeper drains" },
     };
+    const spine_mod = b.createModule(.{
+        .root_source_file = srcFile(b, "spine.zig"),
+        .target = target,
+        .optimize = .Debug,
+    });
     for (cases) |case| {
         const options = b.addOptions();
         options.addOption([]const u8, "name", case.name);
@@ -1021,7 +1026,10 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
             .root_source_file = srcFile(b, "spine/refused_tests.zig"),
             .target = target,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "case", .module = options.createModule() }},
+            .imports = &.{
+                .{ .name = "case", .module = options.createModule() },
+                .{ .name = "spine", .module = spine_mod },
+            },
         }) });
         object.expect_errors = .{ .contains = case.says };
         tests.dependOn(&object.step);

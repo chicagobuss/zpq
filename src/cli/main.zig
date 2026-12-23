@@ -2440,7 +2440,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
 
-        // Unknown column in a SQL query naming the signed address against a real Azure blob.
+        // Queries that name the signed address and fail once the blob is open.
         if (comptime !zpq.test_skip.lacks(.posix)) {
             const schema_mod = zpq.core.schema;
             const thrift = zpq.core.thrift;
@@ -2498,20 +2498,37 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             const env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
             const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
 
-            diagnostic_len = 0;
-            const bad_col_sql = try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{sas_url});
-            const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, bad_col_sql);
-            var diag: Diag = .{};
-            const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
-            const err = if (engine.runPrintTo(ctx, .{
-                .inputs = &.{sas_url},
-                .plan_source = engine.meaning_plan.source(&parsed.meaning),
-                .diag = &diag,
-            }, .jsonl, null, -1, 0)) |_| return error.TestUnexpectedResult else |e| e;
-            zpq.frontend.queryError(err, &diag);
-            const captured = diagnostic_buffer[0..diagnostic_len];
-            try std.testing.expect(std.mem.indexOf(u8, captured, "no_such_col") != null);
-            try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+            const damaged = try a.dupe(u8, pq.items);
+            @memset(damaged[4..12], 0xff);
+            try fake.putBlob("ctr", "damaged.parquet", damaged, null);
+
+            // The message for an unknown column names no input today; the one for a damaged page does.
+            const directory = "https://exampleaccount.blob.core.windows.net/ctr/";
+            const failures = [_]struct { column: []const u8, input: []const u8, says: []const u8 }{
+                .{ .column = "no_such_col", .input = sas_url, .says = "unknown column" },
+                .{
+                    .column = "id",
+                    .input = directory ++ "damaged.parquet?" ++ sas,
+                    .says = "cannot decode input file " ++ directory ++ "damaged.parquet\n",
+                },
+            };
+            for (failures) |failure| {
+                diagnostic_len = 0;
+                const sql_text = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}'", .{ failure.column, failure.input });
+                const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text);
+                var diag: Diag = .{};
+                const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
+                const err = if (engine.runPrintTo(ctx, .{
+                    .inputs = &.{failure.input},
+                    .select = parsed.select_str,
+                    .select_cols = parsed.select_cols,
+                    .diag = &diag,
+                }, .jsonl, null, -1, 0)) |_| return error.TestUnexpectedResult else |e| e;
+                zpq.frontend.queryError(err, &diag);
+                const captured = diagnostic_buffer[0..diagnostic_len];
+                try std.testing.expect(std.mem.indexOf(u8, captured, failure.says) != null);
+                try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+            }
         }
     }
 }

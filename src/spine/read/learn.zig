@@ -67,7 +67,7 @@ pub fn footerOf(
     }
     if (snapshot.file(source, i)) |seen| if (seen.whole) |bytes| {
         return readMapped(a, brief, described, bytes, columns);
-    };
+    } else if (seen.ending) |bytes| return .read(a, brief, described, bytes, seen.len, columns);
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const path = source.paths[i];

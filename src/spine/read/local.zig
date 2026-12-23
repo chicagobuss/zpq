@@ -9,6 +9,7 @@ const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
 const tiles = @import("tiles.zig");
 const snapshot = @import("snapshot.zig");
+const counts = @import("counts.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
 const Arena = std.heap.ArenaAllocator;
@@ -21,6 +22,7 @@ pub fn version(s: fs.Stamp) [40]u8 {
 
 /// Map a file. If it was seen before, it has to be the same one.
 pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
+    counts.add(.files_opened);
     const m = fs.mapFile(path) catch |err| {
         // Not every platform has all of these errors.
         if (seen != null) switch (@as(anyerror, err)) {

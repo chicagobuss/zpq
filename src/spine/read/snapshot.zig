@@ -21,7 +21,8 @@ pub const CsvConfig = struct {
 pub const Snapshot = struct { files: []const File };
 /// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What a
 /// query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV files
-/// only. `whole` is all of a small remote file, which came with its footer.
+/// only. `whole` is all of a small remote file, which came with its footer, and `ending` a small footer of a local file, so
+/// that nobody has to open that once more to look at it.
 pub const File = struct {
     meta: ?*const schema.FileMetaData = null,
     footer: ?Footer = null,
@@ -30,6 +31,7 @@ pub const File = struct {
     /// The footer's bytes, without the trailer.
     footer_len: usize = 0,
     whole: ?[]const u8 = null,
+    ending: ?[]const u8 = null,
     /// Remote open address (may carry SAS or snapshot/version query); stays private to `src/spine/read/`.
     address: ?Address = null,
 };

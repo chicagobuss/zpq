@@ -2,7 +2,6 @@
 //! which columns a query reads (learn.zig).
 const std = @import("std");
 const C = @import("../contract.zig");
-const fs = @import("host.zig").Fs;
 const schema = @import("../../core/schema.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
@@ -112,7 +111,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
     var footers = true;
-    // Small remote files are kept whole, up to this much in all.
+    // Small remote files are kept whole, and small footers of local ones, up to this much in all.
     var keep: usize = 1 << 20;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
@@ -127,7 +126,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
             if (obj.whole) |all| keep -= all.len else try t.keepFooter(addr, obj.version, bytes);
             continue;
         }
-        const file = try fs.mapFile(path);
+        const file = try @import("local.zig").map(path, null);
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
         kept.* = .{ .len = file.bytes.len };
@@ -139,6 +138,11 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
             meta.* = try footer.schemaOf(arena, bytes, like);
             kept.meta = meta;
             kept.footer_len = bytes.len;
+            // Opening the file again costs more than a copy, but not than one of any size.
+            if (bytes.len <= @min(keep, 64 << 10)) {
+                kept.ending = try arena.dupe(u8, bytes);
+                keep -= bytes.len;
+            }
         }
         file.intact(path) catch return error.SourceChanged;
     }

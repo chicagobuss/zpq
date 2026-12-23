@@ -7,6 +7,8 @@ pub const What = enum {
     footer_entries,
     /// Row groups that no tile was made of, because a dictionary has none of the wanted values.
     ruled_out_by_dictionary,
+    /// How often a local file was opened.
+    files_opened,
     /// Columns that the planner wanted to know more about than their size.
     columns_asked_about,
     /// Tiles whose rows were looked up in the other side of a join.

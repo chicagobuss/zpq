@@ -236,7 +236,28 @@ test "spine read: a footer that can't be trusted is refused before the query is 
     try t.expectEqual(2, src.schema.len);
     for ([_][]const C.ColumnId{ &.{}, &.{.of(0)}, &.{.of(1)} }) |columns|
         try t.expectError(error.BadColumnChunkRange, read.learn(null, a, t.allocator, src, columns));
-    // The one it was described from is no longer there.
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "0.parquet", .data = good[0 .. good.len - 1] });
-    try t.expectError(error.SourceChanged, read.learn(null, a, t.allocator, src, &.{}));
+}
+
+test "spine read: a small footer is read once, and for a large one the file has to be the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "0.parquet" });
+    for ([_]usize{ 2, 2000 }) |count| {
+        const groups = try a.alloc(Most, count);
+        @memset(groups, 1);
+        try write(a, tmp.dir, "0.parquet", .signed, groups);
+        const src = try read.describe(null, a, t.allocator, path);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "0.parquet", .data = "PAR1" });
+        const known = read.learn(null, a, t.allocator, src, &.{.of(0)});
+        if (count == 2) {
+            try t.expectEqual(20, (try known).facts.?.rows.?);
+        } else try t.expectError(error.SourceChanged, known);
+        // To read any rows it is opened, and then it has to be the same in any case.
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)} };
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = std.math.maxInt(usize) };
+        try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, &.{}, undefined, .{}));
+    }
 }

@@ -58,3 +58,33 @@ test "facts: how many values fit between the bounds of a key decides the order, 
     const name = q.bound.sources[q.bound.relations[id.index()].does.source.id.index()].name;
     try t.expect(std.mem.endsWith(u8, name, "few.parquet"));
 }
+
+test "facts: a query opens a file with a small footer to describe it and to read it, and no third time" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try @import("../local_fs.zig").readFile(a, "ci/fixtures/parquet/dictionary_fallback.parquet");
+    const files = 20;
+    for (0..files) |i| {
+        var name: [16]u8 = undefined;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.bufPrint(&name, "{d}.parquet", .{i}), .data = bytes });
+    }
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_][]const u8{ "SELECT count(*) AS n", "SELECT id, k", "SELECT k, count(*) AS n" }) |list| {
+        const sql = try std.fmt.allocPrint(a, "{s} FROM '{s}/*.parquet'{s}", .{
+            list, folder, if (std.mem.startsWith(u8, list, "SELECT k")) " GROUP BY k" else "",
+        });
+        errdefer std.debug.print("{s}\n", .{sql});
+        _ = counts.take(.files_opened);
+        var q: query.Query = undefined;
+        try plan(&q, sql, null);
+        defer q.deinit();
+        try t.expectEqual(files, counts.take(.files_opened));
+        var out: std.Io.Writer.Discarding = .init(&.{});
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqual(files, counts.take(.files_opened));
+    }
+}

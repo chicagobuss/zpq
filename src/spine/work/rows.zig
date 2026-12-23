@@ -281,21 +281,7 @@ pub const NullBits = struct {
 };
 
 pub fn columnType(col: C.Column) C.Lane {
-    return switch (col.data) {
-        .boolean => .boolean,
-        .int => .int,
-        .wide => .wide,
-        .double => .double,
-        .bytes => .bytes,
-        .dictionary => |d| switch (d.values) {
-            .boolean => .boolean,
-            .int => .int,
-            .wide => .wide,
-            .double => .double,
-            .bytes => .bytes,
-        },
-        .omitted => unreachable, // only the filter that is settled reads it
-    };
+    return col.lane();
 }
 
 /// Read lane `row` across plain and dictionary columns. Checks validity first

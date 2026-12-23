@@ -749,6 +749,14 @@ pub const Programs = struct {
 
 fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
     const p: *const Programs = @ptrCast(@alignCast(ctx));
+    const column = try workOut(ctx, id, tile, scratch);
+    // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
+    std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
+    return column;
+}
+
+fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
+    const p: *const Programs = @ptrCast(@alignCast(ctx));
     const program = p.of(id);
     if (program.does == .column) return tile.columns[program.does.column];
     const a = scratch.allocator;

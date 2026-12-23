@@ -440,6 +440,15 @@ pub const Column = struct {
         /// A slot used only by Tile.passed_filter, in a reader's tile. Never a SQL NULL.
         omitted,
     },
+
+    /// How its values are stored, be they in codes or not. Not for a slot that is omitted, which has none.
+    pub fn lane(column: Column) Lane {
+        return switch (column.data) {
+            .dictionary => |dictionary| dictionary.values,
+            .omitted => unreachable,
+            inline else => |_, tag| @field(Lane, @tagName(tag)),
+        };
+    }
 };
 /// Logical order is independent of completion. Pairs follow build input order.
 pub const Position = struct {
@@ -710,6 +719,8 @@ pub const Drained = union(enum) { done, again, not_proven: Reason };
 /// The binder owns immutable programs for the query lifetime. Workers may
 /// call concurrently. Evaluate only kept lanes, preserving input indices.
 /// A result borrows the tile and the caller's scratch until either expires.
+/// All results of one program have the same lane, whatever is in the tile. So a
+/// step may make room for all of them, on every worker, by the first it gets.
 pub const Evaluator = struct {
     ctx: *const anyopaque,
     evaluate: *const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!Column,

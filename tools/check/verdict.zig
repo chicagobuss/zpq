@@ -191,7 +191,6 @@ pub fn run(in_raw: Inputs, spec: Spec) !Reason {
         .{ "ordered", modeOrdered },
         .{ "usame", modeUsame },
         .{ "dense", modeDense },
-        .{ "values", modeValues },
         .{ "except", modeExcept },
         .{ "parquet", modeParquet },
         .{ "product", modeProduct },
@@ -594,20 +593,6 @@ fn modeDense(in: Inputs, spec: Spec) !Reason {
         got[i] = vals;
     }
     return exactMultiset(in, got, t.rows, std.mem.eql(u8, spec.compare, "exact_ordered"));
-}
-
-fn modeValues(in: Inputs, spec: Spec) !Reason {
-    const sql = try oracleSql(in, spec);
-    const wrapped = try std.fmt.allocPrint(in.arena,
-        \\SELECT c::VARCHAR AS c, CASE WHEN s IS NULL THEN 'NULL' ELSE s::VARCHAR END AS s FROM ({s}) q(c, s)
-    , .{sql});
-    const ans = try in.oracle.ask(in.arena, wrapped);
-    if (ans.refused != null) return fail(in, "zpq answered {s}; duckdb refuses", .{in.text});
-    if (ans.rows.len != 1) return fail(in, "duck rows {d}", .{ans.rows.len});
-    const want =
-        try std.fmt.allocPrint(in.arena, "{s},{s}", .{ ans.rows[0].get("c").?.string, ans.rows[0].get("s").?.string });
-    if (!std.mem.eql(u8, in.text, want)) return fail(in, "zpq {s} duck {s}", .{ in.text, want });
-    return null;
 }
 
 fn modeExcept(in: Inputs, spec: Spec) !Reason {

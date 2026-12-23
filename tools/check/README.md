@@ -1,7 +1,7 @@
 # zpq-check
 
-`zig build check -Doptimize=ReleaseSafe` installs `zig-out/bin/zpq-check`, the correctness runner. zpq runs
-in-process; the DuckDB 2.0 CLI is the oracle; PyArrow is the strict reader of every file zpq writes
+`zig build check -Doptimize=ReleaseSafe` installs `zig-out/bin/zpq-check`, the correctness runner. Every case runs
+the program `zpq`, so it tests what its users get; the DuckDB 2.0 CLI is the oracle; PyArrow is the strict reader of every file zpq writes
 (`readback.py`, which prints what it read and holds no comparison policy). `compare.zig` is the one comparison
 policy: NULLs, exact integers and DECIMALs, declared DOUBLE sums, NaN and infinity tokens, booleans, temporals, and
 decimal means rounded half away from zero.
@@ -49,10 +49,10 @@ corpus, `prepare_csv.py`).
 
 A case names a fixture (`main` by default, or a file path as `input`) and a query: `sql` (with `{path}` and
 `{fixture:NAME}`), `query` (`aggregate`, `filter`, `group_by`, `column_order`, `columns`, `select`, `codec`), or
-`cli`, the zpq CLI's arguments, one process per point (`{out}` and `{out.SUFFIX}` name the file it writes; `force`
-reaches it as environment). `same_as` gives a second command whose outcome must be byte-identical. `emit` says what zpq produces:
-`answer` (the CLI's JSON, the default), `answer_parquet`, `rows` (JSONL), `rows_parquet`, `copy` (a re-encoded
-file), `values` (integer aggregates as `c,s`) or `mixed_orders`. `jobs`, `max_memory`, `trust_stats`, `scan_all`
+`cli`, the zpq CLI's arguments (`{out}` and `{out.SUFFIX}` name the file it writes). Each point is one process, and
+`force` reaches it as environment. `same_as` gives a second command whose outcome must be byte-identical. For `sql` and
+`query`, `emit` says what zpq produces: `answer` (JSON, the default), `rows` (JSONL), or a Parquet file with
+`answer_parquet`, `rows_parquet` or `copy`. `jobs`, `max_memory`, `trust_stats`, `scan_all`
 and `force` (environment overrides) apply at every point.
 
 `axes` is a list of points (`jobs`, `max_memory` with `""` for none, `force`), or the name of a file preset; with

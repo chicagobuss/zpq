@@ -176,7 +176,7 @@
           "filter": {"sql": "SELECT count(*) FILTER (WHERE ${pred}) AS c, sum(${col}) FILTER (WHERE ${pred}) AS s FROM '{path}'"}
         }
       },
-      "case": {"id": "sql_pred:${g}:${form}:${n}", "fixture": "${fixture}", "sql": "${sql}", "emit": "values", "axes": [{"jobs": 1}], "oracle": {"compare": "values", "sql": "${sql}"}}
+      "case": {"id": "sql_pred:${g}:${form}:${n}", "fixture": "${fixture}", "sql": "${sql}", "emit": "answer_parquet", "axes": [{"jobs": 1}], "oracle": {"compare": "answer", "sql": "${sql}", "accept": [{"column": "s", "duck": "HUGEINT", "written": "BIGINT", "why": "DuckDB's integer sum is HUGEINT and zpq writes BIGINT"}]}}
     },
     {
       "vars": {
@@ -188,7 +188,7 @@
           "ne": {"pred": "x <> 2"}
         }
       },
-      "case": {"id": "nan-filter:${p}", "fixture": "nan", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "emit": "values", "oracle": {"compare": "values", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}"}}
+      "case": {"id": "nan-filter:${p}", "fixture": "nan", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "emit": "answer_parquet", "oracle": {"compare": "answer", "sql": "SELECT count(*) AS c, sum(id) AS s FROM '{path}' WHERE ${pred}", "accept": [{"column": "s", "duck": "HUGEINT", "written": "BIGINT", "why": "DuckDB's integer sum is HUGEINT and zpq writes BIGINT"}]}}
     }
   ]
 }

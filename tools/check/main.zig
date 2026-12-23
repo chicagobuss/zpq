@@ -1,5 +1,5 @@
-//! zpq-check: the correctness runner. zpq runs in-process; DuckDB 2.0 is the oracle (tools/check/oracle.zig);
-//! PyArrow is the strict reader of files zpq writes (tools/check/readback.py).
+//! zpq-check: the correctness runner. Every case runs the program `zpq`, as its users do; DuckDB 2.0 is the oracle
+//! (tools/check/oracle.zig); PyArrow is the strict reader of files zpq writes (tools/check/readback.py).
 //!
 //!   zpq-check --cases tools/check/cases/agg.json [--cases ...] [--duckdb PATH] [--python PATH] [--work DIR]
 //!             [--cache DIR | --no-cache] [--only ID] [--limit N]
@@ -52,7 +52,7 @@ const Query = struct {
     codec: ?[]const u8 = null,
 };
 
-const Emit = enum { answer, answer_parquet, rows, rows_parquet, copy, values, mixed_orders };
+const Emit = enum { answer, answer_parquet, rows, rows_parquet, copy };
 
 const Point = struct {
     jobs: ?usize = null,
@@ -150,8 +150,9 @@ const Case = struct {
     fixture: []const u8 = "main",
     /// A file path used instead of a named fixture.
     input: ?[]const u8 = null,
-    /// Run the zpq CLI with these arguments (`{path}` is the input) instead of the engine in-process: one process
-    /// per point, bounded by `timeout_s`, so a crash or hang on hostile input fails this case alone.
+    /// The arguments of `zpq` (`{path}` is the input). A case without them says its SQL or its flags, and what of the
+    /// answer is judged (`emit`); `commandOf` makes the arguments of that. One process per point, bounded by
+    /// `timeout_s`, so a crash or hang on hostile input fails this case alone.
     cli: ?[]const []const u8 = null,
     timeout_s: u32 = 60,
     sql: ?[]const u8 = null,
@@ -924,11 +925,6 @@ fn diagText() []const u8 {
     return std.mem.trim(u8, diag_buf[0..diag_len], " \t\r\n");
 }
 
-fn lastDiagLine() []const u8 {
-    const t = diagText();
-    return if (std.mem.lastIndexOfScalar(u8, t, '\n')) |at| std.mem.trim(u8, t[at + 1 ..], " \t\r\n") else t;
-}
-
 const Outcome = union(enum) {
     /// Output bytes (text, or the written file's contents).
     ok: []const u8,
@@ -1081,7 +1077,7 @@ fn checkCase(
     };
     const writes = writesOut(c);
     const extension = if (writes) "parquet" else switch (c.emit) {
-        .answer, .values => "json",
+        .answer => "json",
         .rows => "jsonl",
         else => "parquet",
     };
@@ -1254,8 +1250,8 @@ fn checkCase(
     // Each answer point was judged against the query before the next point overwrote the file.
     if (!answering) {
     const file_out = writes or switch (c.emit) {
-        .answer_parquet, .rows_parquet, .copy, .mixed_orders => true,
-        else => false,
+        .answer_parquet, .rows_parquet, .copy => true,
+        .answer, .rows => false,
     };
     // The first point's output is the one judged; re-run it if a later point overwrote the file.
     if (file_out and points.len > 1) _ = try executeAt(run, arena, fixture, c, points[0], out_path);
@@ -1471,36 +1467,57 @@ fn executeAt(
 ) !Outcome {
     try requireRowRoute(point);
     if (point.row_route != null and c.cli == null) return error.RowRouteRequiresCli;
-    var bound: std.ArrayList(forcing.Binding) = .empty;
-    defer while (bound.pop()) |binding| {
-        var b = binding;
-        b.deinit();
-    };
-    for ([_]?std.json.ArrayHashMap([]const u8){ c.force, point.force }) |maybe| if (maybe) |env| {
-        var it = env.map.iterator();
-        while (it.next()) |e| {
-            const name = try arena.dupeSentinel(u8, e.key_ptr.*, 0);
-            if (forcing.isForced(name)) continue;
-            try bound.append(arena, try forcing.bind(run.gpa, run.ctx, name, e.value_ptr.*));
-        }
-    };
     if (point.page_cache) |want| try placeInPageCache(fixture, want);
     var at = c;
     if (point.jobs) |j| at.jobs = j;
     if (point.max_memory) |m| at.max_memory = if (m.len == 0) null else m;
     if (point.scan_all) |v| at.scan_all = v;
     if (c.cli) |args| return runCli(run, arena, fixture, at, point, args, out_path);
-    diag_len = 0;
-    var diag: zpq.core.diag.Diag = .{};
-    const result = execute(run, arena, fixture, at, out_path, &diag);
-    if (result) |bytes| return .{ .ok = bytes } else |err| {
-        if (diag_len == 0) zpq.frontend.queryError(err, &diag);
-        return .{ .refused = .{
-            .kind = @errorName(err),
-            .line = try arena.dupe(u8, lastDiagLine()),
-            .diag = try arena.dupe(u8, diagText()),
-        } };
+    // Here only the answer counts, or the file, and of a refusal its name and what it says.
+    switch (try runCli(run, arena, fixture, at, point, try commandOf(arena, at), out_path)) {
+        .ok_cli => |x| return .{ .ok = x.bytes },
+        .ok => unreachable,
+        .refused => |x| {
+            var said = x;
+            said.stdout = "";
+            if (jsonField(arena, x.line, "message")) |message| {
+                said.diag = message;
+                said.line = lastLine(message);
+            }
+            return .{ .refused = said };
+        },
     }
+}
+
+/// The arguments of a case that only says its SQL or its flags.
+fn commandOf(arena: std.mem.Allocator, c: Case) ![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.append(arena, "query");
+    if (c.sql) |sql| {
+        try args.appendSlice(arena, &.{ "--query", sql });
+    } else {
+        try args.append(arena, "{path}");
+        const q = c.query;
+        for ([_]struct { []const u8, ?[]const u8 }{
+            .{ "--aggregate", q.aggregate },
+            .{ "--group-by", q.group_by },
+            .{ "--column-order", q.column_order },
+            .{ "--filter", q.filter },
+            .{ "--select", q.select },
+            .{ "--columns", if (q.columns) |names| try std.mem.join(arena, ",", names) else null },
+            .{ "--codec", q.codec },
+        }) |flag| if (flag[1]) |value| try args.appendSlice(arena, &.{ flag[0], value });
+    }
+    if (c.trust_stats) try args.append(arena, "--trust-stats");
+    if (c.scan_all) try args.append(arena, "--scan-all");
+    try args.appendSlice(arena, switch (c.emit) {
+        .answer => &.{ "--format", "json" },
+        .rows => &.{ "--format", "jsonl" },
+        .answer_parquet, .rows_parquet, .copy => &.{ "-o", "{out}" },
+    });
+    // It names the error, which the words for people don't always do.
+    try args.append(arena, "--summary=json");
+    return args.items;
 }
 
 /// The CLI's outcome: stdout on exit 0, else a refusal whose kind is the `(ErrorName)` its message ends with.
@@ -1572,7 +1589,7 @@ fn runCli(
         "signal"
     else if (out.code == oracle_mod.timed_out_code)
         "timeout"
-    else if (jsonCode(arena, diag)) |code| code else named: {
+    else if (jsonField(arena, diag, "code")) |code| code else named: {
         const fallback = try std.fmt.allocPrint(arena, "exit {d}", .{out.code});
         const open = std.mem.lastIndexOfScalar(u8, diag, '(') orelse break :named fallback;
         const close = std.mem.indexOfScalarPos(u8, diag, open, ')') orelse break :named fallback;
@@ -1630,14 +1647,19 @@ test moreThanOneError {
     try std.testing.expect(!moreThanOneError("zpq query: division by zero"));
 }
 
-/// The `code` of a `--summary=json` error record on stderr, when there is one.
-fn jsonCode(arena: std.mem.Allocator, diag: []const u8) ?[]const u8 {
-    const line = if (std.mem.lastIndexOfScalar(u8, diag, '\n')) |at| diag[at + 1 ..] else diag;
+/// A text field of the `--summary=json` record that is the last line on stderr, when there is one.
+fn jsonField(arena: std.mem.Allocator, diag: []const u8, name: []const u8) ?[]const u8 {
+    const line = lastLine(diag);
     if (line.len == 0 or line[0] != '{') return null;
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch return null;
     if (v != .object) return null;
-    const code = v.object.get("code") orelse return null;
-    return if (code == .string) code.string else null;
+    const field = v.object.get(name) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+fn lastLine(text: []const u8) []const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    return if (std.mem.lastIndexOfScalar(u8, t, '\n')) |at| std.mem.trim(u8, t[at + 1 ..], " \t\r\n") else t;
 }
 
 fn memoryOf(c: Case) !?usize {
@@ -1645,6 +1667,7 @@ fn memoryOf(c: Case) !?usize {
     return try zpq.core.system.parseSizeString(text);
 }
 
+/// The case on today's engine in this process, for `--parity-case` alone: it also wants to know what the engine did.
 fn execute(
     run: *Run,
     arena: std.mem.Allocator,
@@ -1661,7 +1684,6 @@ fn execute(
     if (c.sql) |sql| {
         // A diagnostic can borrow the plan's input name until executeAt renders it in the same case arena.
         const pq = try parseCaseSql(arena, sql, run.max_expression_depth);
-        if (c.emit == .values) return valuesOf(gpa, arena, ctx, pq, jobs, diag);
         const inputs = try expandInputs(arena, ctx, pq.table_name);
         var args: engine.QueryArgs = .{
             .inputs = inputs,
@@ -1750,21 +1772,6 @@ fn execute(
             _ = try forcing.runPrintTo(ctx, args, .jsonl, null, fd, 0);
             return readOut(run, arena, out_path);
         },
-        .mixed_orders => {
-            // A file declaring no column order, re-encoded beside one that does: the output must declare it.
-            const norm = try std.fmt.allocPrint(arena, "{s}.norm.parquet", .{out_path});
-            var first: engine.QueryArgs = args;
-            first.filter = "i > -1";
-            first.output = norm;
-            var r1 = try forcing.runQuery(ctx, first);
-            r1.deinit(gpa);
-            var both = args;
-            both.inputs = try arena.dupe([]const u8, &.{ fixture, norm });
-            both.output = out_path;
-            var r2 = try forcing.runQuery(ctx, both);
-            r2.deinit(gpa);
-            return readOut(run, arena, out_path);
-        },
         else => return error.BadEmit,
     }
 }
@@ -1807,42 +1814,6 @@ fn aggregateText(
     var text: std.Io.Writer.Allocating = .init(arena);
     try engine.writeAggregateText(&text.writer, answer.output, answer.text_kinds, answer.answer_types, n, .json);
     return text.written();
-}
-
-/// `count, sum`-style integer answers as "c,s" text, NULL as the word.
-fn valuesOf(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    ctx: engine.Context,
-    pq: anytype,
-    jobs: usize,
-    diag: *zpq.core.diag.Diag,
-) ![]const u8 {
-    var result = try forcing.runQuery(ctx, .{
-        .inputs = &.{pq.table_name},
-        .plan_source = try engine.meaning_plan.sqlSource(arena, pq.syntax.?, pq.result_order),
-        .filter = pq.filter_str,
-        .select = pq.select_str,
-        .select_cols = pq.select_cols,
-        .row_order = .of(pq.result_order),
-        .parallelism = jobs,
-        .diag = diag,
-    });
-    defer result.deinit(gpa);
-    const aggs = switch (result) {
-        .aggregate => |*answer| answer.output.aggs,
-        .write => return error.NotAggregate,
-    };
-    var buf: std.ArrayList(u8) = .empty;
-    for (aggs, 0..) |item, i| {
-        if (i != 0) try buf.append(arena, ',');
-        switch (item.value) {
-            .i => |n| try buf.print(arena, "{d}", .{n}),
-            .null_val => try buf.appendSlice(arena, "NULL"),
-            else => return error.UnexpectedAgg,
-        }
-    }
-    return buf.items;
 }
 
 fn expandInputs(arena: std.mem.Allocator, ctx: engine.Context, pattern: []const u8) ![]const []const u8 {
@@ -2097,9 +2068,6 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         "{\"id\": \"ordered\", \"sql\": \"SELECT id FROM '{path}' WHERE id > 0 ORDER BY id\", \"emit\": \"rows\", " ++
             "\"oracle\": {\"compare\": \"ordered\", \"sql\": \"SELECT id FROM '{path}' WHERE id > 0 ORDER BY id " ++
             "DESC\"}}",
-        "{\"id\": \"values\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", \"emit\": " ++
-            "\"values\", \"oracle\": {\"compare\": \"values\", \"sql\": \"SELECT count(*), sum(id) - 1 FROM " ++
-            "'{path}'\"}}",
     };
     for (wrong) |c| expect((try selfCase(run, arena, "", c)).failed == 1, "a wrong value must fail", &problems);
     // A refusal passes only as declared, with its exact kind.
@@ -2108,7 +2076,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     const declared =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"axes\": [{{\"jobs\": 1}}, " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"axes\": [{{\"jobs\": 1}}, " ++
                 "{{\"jobs\": 4}}], \"refuse\": {{\"error\": \"BadValue\"}}}}",
             .{sql},
         );
@@ -2117,7 +2085,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     const undeclared =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"oracle\": {{\"compare\": \"values\", " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"oracle\": {{\"compare\": \"agg\", " ++
                 "\"sql\": \"{s}\"}}}}",
             .{ sql, sql },
         );
@@ -2125,7 +2093,7 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
     const other =
         try std.fmt.allocPrint(
             arena,
-            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"emit\": \"values\", \"refuse\": {{\"error\": " ++
+            "{{\"id\": \"refuse\", \"sql\": \"{s}\", \"refuse\": {{\"error\": " ++
                 "\"BadOperator\"}}}}",
             .{sql},
         );
@@ -2134,8 +2102,8 @@ fn selfTest(run: *Run, arena: std.mem.Allocator) !void {
         run,
         arena,
         "",
-        "{\"id\": \"answered\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", \"emit\": " ++
-            "\"values\", \"refuse\": {\"error\": \"BadValue\"}}",
+        "{\"id\": \"answered\", \"sql\": \"SELECT count(*) AS c, sum(id) AS s FROM '{path}'\", " ++
+            "\"refuse\": {\"error\": \"BadValue\"}}",
     )).failed == 1, "an answer where a refusal is declared fails", &problems);
     // Points that disagree fail, whichever of them is right.
     expect((try selfCase(

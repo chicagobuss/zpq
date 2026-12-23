@@ -12,6 +12,7 @@ const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
@@ -41,6 +42,7 @@ const Waiting = struct {
     }
 
     fn keptRows(aa: Allocator, input: C.Tile, kept: usize) !C.Tile {
+        mark(if (kept == input.len) .limit_waits_whole else .limit_waits_kept);
         const which: rows.Indices = if (kept == input.len) .{ .range = .{ .start = 0, .len = kept } } else lanes: {
             const lanes = try aa.alloc(u32, kept);
             var n: usize = 0;
@@ -226,6 +228,7 @@ pub const LimitStore = struct {
         }
         if (skip.* == 0 and kept <= left.*) {
             left.* -= kept;
+            mark(.limit_passes_on);
             return input;
         }
 
@@ -233,6 +236,7 @@ pub const LimitStore = struct {
         const take = @min(kept - drop, left.*);
         w.mask.clear();
         const aa = w.mask.allocator();
+        mark(if (input.keep.len == 0) .limit_cuts_lanes else .limit_cuts_kept);
 
         if (input.keep.len == 0) {
             const end_lane = drop + take;

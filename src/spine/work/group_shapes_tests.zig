@@ -230,6 +230,11 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
             .group_by_code, .group_counted, .group_shared_by_code, .group_shared_by_code_apart => said.data == .codes,
+            .limit_passes_on,
+            .limit_cuts_lanes,
+            .limit_cuts_kept,
+            .limit_waits_whole,
+            .limit_waits_kept,
             .eval_tile_vec,
             .eval_tile_dict_subtree,
             .eval_tile_dict_single_code,

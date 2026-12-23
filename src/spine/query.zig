@@ -1,0 +1,51 @@
+//! The way in: SQL to an answer. Bind it, choose a plan, print the plan or run it.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const lp = @import("liteparser_c");
+const bind = @import("meaning/bind.zig");
+const Programs = @import("meaning/programs.zig").Programs;
+const choose = @import("choose.zig");
+const drive = @import("drive.zig");
+const read = @import("read.zig");
+const work = @import("work.zig");
+
+pub const Explain = @import("explain.zig").Explain;
+
+/// A query that is bound and planned, and can run as often as you like.
+pub const Query = struct {
+    arena: std.heap.ArenaAllocator,
+    parse: *lp.arena_t,
+    programs: Programs,
+    bound: c.Bound,
+    plan: c.Plan,
+    transport: ?*read.Transport,
+
+    /// `transport`: how to reach files that are not on this machine.
+    pub fn init(q: *Query, allocator: std.mem.Allocator, sql: []const u8, settings: choose.Settings, transport: ?*read.Transport) !void {
+        q.arena = .init(allocator);
+        errdefer q.arena.deinit();
+        const arena = q.arena.allocator();
+        q.parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        errdefer lp.arena_destroy(q.parse);
+        q.programs = .{ .arena = arena, .parse = q.parse };
+        q.transport = transport;
+        q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql);
+        q.plan = try choose.choose(arena, &q.bound, settings);
+    }
+
+    pub fn deinit(q: *Query) void {
+        lp.arena_destroy(q.parse);
+        q.arena.deinit();
+    }
+
+    /// The names and types of the answer's columns.
+    pub fn schema(q: *const Query) c.Schema {
+        return q.bound.relations[q.bound.root].schema;
+    }
+
+    pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !void {
+        var state: c.Run = .{ .plan = &q.plan };
+        return drive.run(.{ .allocator = allocator, .open = read.open, .transport = q.transport, .start = work.start }, &state, sink);
+    }
+};

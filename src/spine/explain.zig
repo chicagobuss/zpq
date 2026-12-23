@@ -1,0 +1,165 @@
+//! A query as text: what it means, and how it will run.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const Programs = @import("meaning/programs.zig").Programs;
+
+pub const Explain = struct {
+    out: *std.Io.Writer,
+    programs: *const Programs,
+
+    pub fn meaning(e: Explain, b: c.Bound) !void {
+        for (b.relations, 0..) |relation, id| {
+            try e.out.print("{d}: ", .{id});
+            for (relation.inputs, 0..) |input, i| try e.out.print("{s}{d}", .{ if (i > 0) ", " else "", input });
+            if (relation.inputs.len > 0) try e.out.writeAll(" -> ");
+            switch (relation.does) {
+                .source => |source| {
+                    try e.out.print("{s} (", .{b.sources[source.id].name});
+                    for (relation.schema, 0..) |field, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", field.name });
+                    try e.out.writeAll(")");
+                },
+                .rows => |plan| try e.rows(plan),
+                .group => |plan| try e.group(plan.keys, plan.calls),
+                .join => |plan| try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual),
+                .window => |plan| try e.window(plan),
+                .sort => |plan| try e.sort(plan),
+                .union_all => try e.out.writeAll("union all"),
+            }
+            try e.out.writeAll("\n");
+        }
+    }
+
+    pub fn planned(e: Explain, p: c.Plan) !void {
+        for (p.attempts, 0..) |attempt, n| {
+            try e.out.print("attempt {d}: {d} worker{s}, ", .{ n, attempt.workers, if (attempt.workers == 1) "" else "s" });
+            if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
+            for (attempt.edges) |edge| try e.out.print(", then attempt {d} if {s}", .{ edge.target, switch (edge.reason) {
+                .capacity => "memory runs out",
+                .proof => "the quick way turns out not to be allowed",
+                .duplicate_build_key => "a key that should be unique is not",
+                .unsorted => "the input is not in the order it promised",
+            } });
+            try e.out.writeAll("\n");
+            for (attempt.phases, 0..) |phase, i| {
+                try e.out.print("  phase {d}\n", .{i});
+                for (phase.arms) |arm| {
+                    try e.step(p, attempt, arm.read, true);
+                    for (arm.steps) |id| try e.step(p, attempt, id, false);
+                }
+                if (phase.arms.len == 0) try e.out.writeAll("    nothing to read\n");
+                try e.out.writeAll("    =>");
+                try e.step(p, attempt, phase.into, false);
+            }
+        }
+    }
+
+    fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.Id, from: bool) !void {
+        const one = attempt.steps[id];
+        try e.out.print("{s}[{d}] ", .{ if (from) "    from " else "    ", id });
+        switch (one.op) {
+            .read => |read| {
+                const source = p.bound.sources[read.source];
+                try e.out.print("{s} (", .{source.name});
+                for (read.columns, 0..) |column, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", source.schema[column].name });
+                try e.out.writeAll(")");
+                if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
+                if (read.key) |key| switch (read.bounds) {
+                    .none => {},
+                    .constant => |range| {
+                        try e.out.print(", {s} from ", .{source.schema[key].name});
+                        if (range.lower) |lower| try e.out.print("{d}", .{lower}) else try e.out.writeAll("the lowest");
+                        try e.out.writeAll(" to ");
+                        if (range.upper) |upper| try e.out.print("{d}", .{upper}) else try e.out.writeAll("the highest");
+                    },
+                    .after_seal => |sealed| try e.out.print(", {s} only as found in [{d}]", .{ source.schema[key].name, sealed }),
+                };
+            },
+            else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {
+                .read => unreachable,
+                .rows => |rows_plan| try e.rows(rows_plan),
+                .group => |g| {
+                    try e.group(g.keys, g.calls);
+                    try e.out.print(", {s} loop", .{@tagName(g.loop)});
+                },
+                .build => |build| {
+                    try e.out.writeAll("table of ");
+                    try e.list(build.keys);
+                    if (build.unique) try e.out.writeAll(", unique");
+                },
+                .probe => |probe| {
+                    try e.out.print("{s} join with [{d}] on ", .{ @tagName(probe.kind), probe.build });
+                    try e.list(probe.keys);
+                    if (probe.residual) |residual| try e.out.print(" and {s}", .{e.text(residual)});
+                },
+                .window => |window_plan| try e.window(window_plan),
+                .sort => |sort_plan| try e.sort(sort_plan),
+                .store_rows => try e.out.writeAll("keep every row"),
+                .copy => try e.out.writeAll("copy"),
+            },
+        }
+        try e.out.writeAll("\n");
+    }
+
+    fn rows(e: Explain, p: c.RowsPlan) !void {
+        if (p.filter) |filter| try e.out.print("where {s}", .{e.text(filter)});
+        if (p.project.len == 0) return;
+        if (p.filter != null) try e.out.writeAll(" ");
+        try e.out.writeAll("select ");
+        try e.list(p.project);
+    }
+
+    fn group(e: Explain, by: []const c.Id, calls: []const c.Call) !void {
+        try e.out.writeAll("group");
+        if (by.len > 0) try e.out.writeAll(" by ");
+        try e.list(by);
+        for (calls, 0..) |call, i| {
+            try e.out.print("{s}{s}({s})", .{ if (i > 0) ", " else ": ", @tagName(call.kind), if (call.arg) |arg| e.text(arg) else "*" });
+        }
+    }
+
+    fn join(e: Explain, kind: c.Join.Kind, left: []const c.Id, right: []const c.Id, residual: ?c.Id) !void {
+        try e.out.print("{s} join on ", .{@tagName(kind)});
+        for (left, right, 0..) |l, r, i| try e.out.print("{s}{s} = {s}", .{ if (i > 0) " and " else "", e.text(l), e.text(r) });
+        if (residual) |rest| try e.out.print("{s}{s}", .{ if (left.len > 0) " and " else "", e.text(rest) });
+    }
+
+    fn window(e: Explain, p: c.WindowPlan) !void {
+        for (p.calls, 0..) |call, i| {
+            if (i > 0) try e.out.writeAll(", ");
+            switch (call) {
+                .rank => try e.out.writeAll("rank"),
+                .partition_sum => |arg| try e.out.print("sum({s})", .{e.text(arg)}),
+            }
+        }
+        try e.out.writeAll(" over");
+        if (p.partition.len > 0) try e.out.writeAll(" partition by ");
+        try e.list(p.partition);
+        if (p.order.len > 0) try e.out.writeAll(" order by ");
+        try e.keys(p.order);
+    }
+
+    fn sort(e: Explain, p: c.SortPlan) !void {
+        if (p.keys.len > 0) try e.out.writeAll("order by ") else try e.out.writeAll("in input order");
+        try e.keys(p.keys);
+        if (p.limit) |limit| try e.out.print(", limit {d}", .{limit});
+        if (p.offset > 0) try e.out.print(", offset {d}", .{p.offset});
+    }
+
+    fn keys(e: Explain, all: []const c.SortKey) !void {
+        for (all, 0..) |key, i| try e.out.print("{s}{s} {s} nulls {s}", .{
+            if (i > 0) ", " else "",
+            e.text(key.expr),
+            @tagName(key.direction),
+            @tagName(key.nulls),
+        });
+    }
+
+    fn list(e: Explain, ids: []const c.Id) !void {
+        for (ids, 0..) |id, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", e.text(id) });
+    }
+
+    fn text(e: Explain, id: c.Id) []const u8 {
+        return e.programs.of(id).field.name;
+    }
+};

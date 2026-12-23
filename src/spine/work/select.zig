@@ -1,0 +1,69 @@
+//! The rows step: WHERE or HAVING, then the SELECT list. It holds nothing, so what comes out is still in input order.
+
+const std = @import("std");
+const c = @import("../contract.zig");
+const rows = @import("rows.zig");
+const stage = @import("../stage.zig");
+
+pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+    const a = lease.allocator;
+    const s = try a.create(Select);
+    errdefer a.destroy(s);
+    s.* = .{ .plan = step.op.rows, .evaluator = evaluator, .lease = lease, .workers = try a.alloc(Select.Worker, workers) };
+    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .init(a) };
+    return stage.store(Select, s);
+}
+
+const Select = struct {
+    plan: c.RowsPlan,
+    evaluator: c.Evaluator,
+    lease: c.Lease,
+    workers: []Worker,
+
+    pub const Worker = struct {
+        shared: *Select,
+        /// What the last tile's result is made of. The next tile takes its place.
+        scratch: std.heap.ArenaAllocator,
+
+        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+            const s = w.shared;
+            _ = w.scratch.reset(.retain_capacity);
+            const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = s.lease.bytes };
+            var out = input;
+            if (s.plan.filter) |filter| {
+                const passes = try s.evaluator.eval(filter, input, lease);
+                const keep = try lease.allocator.alloc(u64, rows.wordCount(input.len));
+                @memset(keep, 0);
+                var any = false;
+                for (0..input.len) |row| if (rows.isKept(input.keep, row) and try rows.boolAt(passes, row)) {
+                    rows.setBit(keep, row);
+                    any = true;
+                };
+                if (!any) return .{};
+                out.keep = keep;
+            }
+            if (s.plan.project.len > 0) {
+                const columns = try lease.allocator.alloc(c.Column, s.plan.project.len);
+                for (columns, s.plan.project) |*column, program| column.* = try s.evaluator.eval(program, out, lease);
+                out.columns = columns;
+            }
+            return .{ .output = .{ .tile = out } };
+        }
+
+        /// The reader has proven that all of an undecoded row group passes.
+        pub fn frame(_: *Worker, input: c.Frame) !c.Reply {
+            return .{ .output = .{ .frame = input } };
+        }
+    };
+
+    pub fn seal(_: *Select) !c.Outcome {
+        return .streamed;
+    }
+
+    pub fn deinit(s: *Select) void {
+        const a = s.lease.allocator;
+        for (s.workers) |*w| w.scratch.deinit();
+        a.free(s.workers);
+        a.destroy(s);
+    }
+};

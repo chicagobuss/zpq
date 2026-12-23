@@ -1,0 +1,785 @@
+//! SQL to `Bound`: what the query means, and nothing about how it will run.
+//!
+//! One parse, one tree, one pass. Every name is looked up once, where it stands in the tree, with its table and its
+//! quotes still there, and is replaced by the slot it means in the relation it reads. After that no name is needed
+//! again. In the same way an aggregate call, a grouping key and a window call are replaced by the slot that holds
+//! their result, so whatever is left of an expression reads one relation only, or names a column it may not.
+
+const std = @import("std");
+const c = @import("../contract.zig");
+const lp = @import("liteparser_c");
+const sql_names = @import("../../core/expr/sql_names.zig");
+const Programs = @import("programs.zig").Programs;
+const tree = @import("tree.zig");
+
+const Node = tree.Node;
+const Nodes = tree.Nodes;
+const Walk = tree.Walk;
+const walk = tree.walk;
+const slotOf = tree.slotOf;
+const list = tree.list;
+const unquoted = tree.unquoted;
+
+/// Where the binder learns what a table name stands for.
+pub const Catalog = struct {
+    ctx: ?*anyopaque = null,
+    describe: *const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror!c.Source,
+};
+
+pub const Error = error{
+    AmbiguousColumn,
+    ColumnNotInGroupBy,
+    DuplicateTable,
+    SqlParseError,
+    UnknownColumn,
+    UnsupportedQuery,
+};
+
+/// Everything in the result lives in `arena`, and the expressions in `programs`.
+///
+/// The query is bound twice. The first time every table has all its columns, and the names the query looks up show
+/// which of them it reads. The second time a table has only those, so no step ever carries a column for nothing.
+pub fn bind(arena: std.mem.Allocator, programs: *Programs, catalog: Catalog, sql: []const u8) !c.Bound {
+    var first: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog };
+    _ = try first.query(try parse(arena, programs.parse, sql));
+    programs.list.clearRetainingCapacity();
+
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .known = first.sources.items };
+    const table = try b.query(try parse(arena, programs.parse, sql));
+    const sources = try arena.alloc(c.Source, b.sources.items.len);
+    for (sources, b.sources.items) |*source, read| source.* = read.source;
+    const relations = try needed(arena, b.relations.items, table.relation);
+    return .{
+        .sources = sources,
+        .relations = relations,
+        .evaluator = programs.evaluator(),
+        .root = @intCast(relations.len - 1),
+    };
+}
+
+/// What `root` is made of, inputs first and `root` last. A filter that moved below a join left the old join behind.
+fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.Id) ![]const c.Bound.Relation {
+    const wanted = try arena.alloc(bool, root + 1);
+    @memset(wanted, false);
+    wanted[root] = true;
+    var id = wanted.len;
+    while (id > 0) {
+        id -= 1;
+        if (wanted[id]) for (all[id].inputs) |input| {
+            wanted[input] = true;
+        };
+    }
+    const place = try arena.alloc(c.Id, wanted.len);
+    var kept: std.ArrayList(c.Bound.Relation) = .empty;
+    for (all[0..wanted.len], wanted, place) |relation, is_wanted, *new| if (is_wanted) {
+        new.* = @intCast(kept.items.len);
+        const inputs = try arena.alloc(c.Id, relation.inputs.len);
+        for (inputs, relation.inputs) |*input, old| input.* = place[old];
+        try kept.append(arena, .{ .inputs = inputs, .schema = relation.schema, .does = relation.does });
+    };
+    return kept.items;
+}
+
+fn parse(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8) !*Node {
+    var message: [*c]const u8 = null;
+    const statements = lp.lp_parse_all(try arena.dupeSentinel(u8, sql, 0), memory, &message);
+    if (statements == null or statements.*.count != 1) return error.SqlParseError;
+    return statements.*.items[0].?;
+}
+
+/// A source, and which of its columns the query has named so far.
+const Read = struct { source: c.Source, named: []bool };
+
+/// A relation, and the names its columns can be called by.
+const Table = struct {
+    relation: c.Id,
+    columns: []const Name,
+
+    /// `named`: where to note that a source's column was looked up.
+    const Name = struct { table: []const u8 = "", column: []const u8, named: ?*bool = null };
+};
+
+const Does = @FieldType(c.Bound.Relation, "does");
+
+const With = struct { name: []const u8, table: Table, before: ?*const With };
+
+const Binder = struct {
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    catalog: Catalog,
+    /// The sources as the first time round left them, in the same order.
+    known: ?[]const Read = null,
+    sources: std.ArrayList(Read) = .empty,
+    relations: std.ArrayList(c.Bound.Relation) = .empty,
+    with: ?*const With = null,
+
+    // ---- queries ----
+
+    fn query(b: *Binder, node: *Node) anyerror!Table {
+        return switch (node.kind) {
+            lp.LP_STMT_SELECT => b.select(node),
+            lp.LP_COMPOUND_SELECT => b.unionAll(node),
+            else => error.UnsupportedQuery,
+        };
+    }
+
+    fn unionAll(b: *Binder, node: *Node) !Table {
+        const both = node.u.compound;
+        if (both.op != lp.LP_COMPOUND_UNION_ALL) return error.UnsupportedQuery;
+        const left = try b.query(both.left);
+        const right = try b.query(both.right);
+        const l = b.schemaOf(left.relation);
+        const r = b.schemaOf(right.relation);
+        if (l.len != r.len) return error.UnsupportedQuery;
+        const schema = try b.arena.dupe(c.Field, l);
+        for (schema, r) |*field, other| {
+            if (field.ty != other.ty) return error.UnsupportedQuery;
+            field.nullable = field.nullable or other.nullable;
+        }
+        return .{ .relation = try b.add(&.{ left.relation, right.relation }, schema, .union_all), .columns = left.columns };
+    }
+
+    fn select(b: *Binder, node: *Node) !Table {
+        const s = &node.u.select;
+        const outer = b.with;
+        defer b.with = outer;
+        if (s.with != null) for (list(s.with.*.u.with.ctes)) |cte| {
+            const named = try b.arena.create(With);
+            named.* = .{ .name = std.mem.span(cte.u.cte.name), .table = try b.query(cte.u.cte.select), .before = b.with };
+            b.with = named;
+        };
+        if (s.distinct != 0 or s.window_defs.count != 0) return error.UnsupportedQuery;
+
+        var input = try b.from(s.from orelse return error.UnsupportedQuery);
+        if (s.where != null) input.relation = try b.where(input, s.where);
+
+        const items = try b.selectList(input, s.result_columns);
+        const keys = list(s.group_by);
+        const order = list(s.order_by);
+        for (items) |item| try b.resolve(item.node, input.columns, &.{});
+        for (keys) |key| {
+            _ = try b.pickItem(key, items);
+            try b.resolve(key, input.columns, items);
+        }
+        if (s.having != null) try b.resolve(s.having, input.columns, items);
+        for (order) |term| {
+            const expr: *Node = term.u.order_term.expr;
+            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, &.{});
+        }
+
+        // From here on `after` are the expressions still to be computed, in terms of whatever relation comes last.
+        var after: Nodes = .empty;
+        for (items) |item| try after.append(b.arena, item.node);
+        for (order) |term| try after.append(b.arena, term.u.order_term.expr);
+        if (s.having != null) try after.append(b.arena, s.having);
+
+        var relation = input.relation;
+        if (try b.group(relation, keys, after.items)) |grouped| relation = grouped;
+        const having: ?c.Id = if (s.having != null) try b.condition(relation, s.having) else null;
+        _ = if (s.having != null) after.pop();
+        if (having) |filter| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = filter } });
+        relation = try b.windows(relation, after.items);
+
+        return b.result(relation, items, order, s.limit);
+    }
+
+    /// The SELECT list, then ORDER BY and LIMIT over it. A term ORDER BY needs and the list lacks travels as one more
+    /// column and is dropped at the end.
+    fn result(b: *Binder, input: c.Id, items: []const Item, order: []const *Node, limit: ?*Node) !Table {
+        var project: std.ArrayList(c.Id) = .empty;
+        var fields: std.ArrayList(c.Field) = .empty;
+        const names = try b.arena.alloc(Table.Name, items.len);
+        for (items, names) |item, *name| {
+            const program = try b.value(input, item.node);
+            var field = b.programs.of(program).field;
+            field.name = item.name;
+            name.* = .{ .column = item.name };
+            try project.append(b.arena, program);
+            try fields.append(b.arena, field);
+        }
+        const places = try b.arena.alloc(usize, order.len);
+        for (order, places) |term, *slot| slot.* = for (items, 0..) |item, i| {
+            if (try b.same(item.node, term.u.order_term.expr)) break i;
+        } else hidden: {
+            const program = try b.value(input, term.u.order_term.expr);
+            try project.append(b.arena, program);
+            try fields.append(b.arena, b.programs.of(program).field);
+            break :hidden fields.items.len - 1;
+        };
+        const all: []const c.Field = fields.items;
+        var relation = try b.add(&.{input}, all, .{ .rows = .{ .project = project.items } });
+        if (order.len == 0 and limit == null) return .{ .relation = relation, .columns = names };
+
+        const sort_keys = try b.arena.alloc(c.SortKey, order.len);
+        for (order, sort_keys, places) |term, *key, slot| key.* = .{
+            .expr = try b.programs.column(all, slot),
+            .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
+            // The parser writes NULLS FIRST as ascending. Unless a query says so, NULLs come last in either direction.
+            .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
+        };
+        relation = try b.add(&.{relation}, all, .{ .sort = .{
+            .keys = sort_keys,
+            .limit = if (limit) |l| try count(l.u.limit.count) else null,
+            .offset = if (limit) |l| if (l.u.limit.offset != null) try count(l.u.limit.offset) else 0 else 0,
+        } });
+        if (all.len > items.len) {
+            const shown = try b.arena.alloc(c.Id, items.len);
+            for (shown, 0..) |*program, slot| program.* = try b.programs.column(all, slot);
+            relation = try b.add(&.{relation}, all[0..items.len], .{ .rows = .{ .project = shown } });
+        }
+        return .{ .relation = relation, .columns = names };
+    }
+
+    // ---- tables and joins ----
+
+    fn from(b: *Binder, node: *Node) !Table {
+        switch (node.kind) {
+            lp.LP_FROM_TABLE => {
+                const table = node.u.from_table;
+                const name = unquoted(table.name);
+                const called = if (table.alias) |alias| unquoted(alias) else std.fs.path.stem(name);
+                var with = b.with;
+                while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) return b.rename(w.table, called);
+                return b.source(name, called);
+            },
+            lp.LP_FROM_SUBQUERY => {
+                const inner = node.u.from_subquery;
+                return b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else "");
+            },
+            lp.LP_JOIN_CLAUSE => {
+                const j = node.u.join;
+                if (j.using_columns.count != 0 or j.on_expr == null) return error.UnsupportedQuery;
+                const kind: c.Join.Kind = switch (j.join_type) {
+                    lp.LP_JOIN_INNER => .inner,
+                    lp.LP_JOIN_LEFT, lp.LP_JOIN_LEFT | lp.LP_JOIN_OUTER => .left,
+                    else => return error.UnsupportedQuery,
+                };
+                const left = try b.from(j.left);
+                const right = try b.from(j.right);
+                var on: Nodes = .empty;
+                try b.conjuncts(j.on_expr, &on);
+                return b.join(kind, left, right, on.items);
+            },
+            else => return error.UnsupportedQuery,
+        }
+    }
+
+    /// A table read from outside: the first time with all its columns, the second time with those that were named.
+    fn source(b: *Binder, name: []const u8, called: []const u8) !Table {
+        const id = b.sources.items.len;
+        const read: Read = if (b.known) |known| known[id] else all: {
+            const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
+            const named = try b.arena.alloc(bool, described.schema.len);
+            @memset(named, false);
+            break :all .{ .source = described, .named = named };
+        };
+        try b.sources.append(b.arena, read);
+
+        var columns: std.ArrayList(c.Id) = .empty;
+        var fields: std.ArrayList(c.Field) = .empty;
+        var names: std.ArrayList(Table.Name) = .empty;
+        for (read.source.schema, read.named, 0..) |field, *named, i| if (b.known == null or named.*) {
+            try columns.append(b.arena, @intCast(i));
+            try fields.append(b.arena, field);
+            try names.append(b.arena, .{ .table = called, .column = field.name, .named = named });
+        };
+        const does: Does = .{ .source = .{ .id = @intCast(id), .columns = columns.items } };
+        return .{ .relation = try b.add(&.{}, fields.items, does), .columns = names.items };
+    }
+
+    fn rename(b: *Binder, table: Table, called: []const u8) !Table {
+        const columns = try b.arena.dupe(Table.Name, table.columns);
+        for (columns) |*column| column.table = called;
+        return .{ .relation = table.relation, .columns = columns };
+    }
+
+    /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone
+    /// filters that side first, unless it is the side whose rows stay without a match. The rest is asked of each pair.
+    fn join(b: *Binder, kind: c.Join.Kind, left: Table, right_: Table, on: []const *Node) !Table {
+        var l = left.relation;
+        var r = right_.relation;
+        const width = left.columns.len;
+        const pair = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(l), b.schemaOf(r) });
+        var left_keys: std.ArrayList(c.Id) = .empty;
+        var right_keys: std.ArrayList(c.Id) = .empty;
+        var residual: ?*Node = null;
+        for (on) |node| {
+            // A subquery's own columns hide the ones of the query around it.
+            if (kind == .inner or kind == .left) try b.resolve(node, pair, &.{}) else try b.resolveInner(node, pair, width);
+            switch (try b.sideOf(node, width)) {
+                .left => if (kind == .left or kind == .anti) {
+                    residual = try tree.both(b.programs.parse, residual, node);
+                } else {
+                    l = try b.filtered(l, node);
+                },
+                .right => r = try b.filtered(r, try b.shifted(node, width)),
+                .both => if (try b.equality(node, width)) |sides| {
+                    try left_keys.append(b.arena, try b.value(l, sides[0]));
+                    try right_keys.append(b.arena, try b.value(r, try b.shifted(sides[1], width)));
+                } else {
+                    residual = try tree.both(b.programs.parse, residual, node);
+                },
+            }
+        }
+        const rest: ?c.Id = if (residual) |node| try b.programs.condition(fields, node, try b.slots(node)) else null;
+        if (kind == .left) for (fields[width..]) |*field| {
+            field.nullable = true;
+        };
+        const keeps_right = kind == .inner or kind == .left;
+        return .{
+            .relation = try b.add(&.{ l, r }, if (keeps_right) fields else fields[0..width], .{ .join = .{
+                .kind = kind,
+                .left_keys = left_keys.items,
+                .right_keys = right_keys.items,
+                .residual = rest,
+            } }),
+            .columns = if (keeps_right) pair else left.columns,
+        };
+    }
+
+    /// `a = b` where one reads the left side only and the other the right side only, in that order.
+    fn equality(b: *Binder, node: *Node, width: usize) !?[2]*Node {
+        if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return null;
+        const x: *Node = node.u.binary.left;
+        const y: *Node = node.u.binary.right;
+        const xs = try b.sideOf(x, width);
+        const ys = try b.sideOf(y, width);
+        if (xs == .left and ys == .right) return .{ x, y };
+        if (xs == .right and ys == .left) return .{ y, x };
+        return null;
+    }
+
+    // ---- conditions ----
+
+    fn where(b: *Binder, table: Table, node: *Node) !c.Id {
+        var all: Nodes = .empty;
+        try b.conjuncts(node, &all);
+        var now = table;
+        for (all.items) |one| now.relation = try b.asked(now, one);
+        return now.relation;
+    }
+
+    /// One condition of a WHERE. A subquery in it is a join that keeps or drops rows and adds no column.
+    fn asked(b: *Binder, table: Table, node: *Node) !c.Id {
+        const negated = node.kind == lp.LP_EXPR_UNARY_OP and node.u.unary.op == lp.LP_UOP_NOT;
+        const inner: *Node = if (negated) node.u.unary.operand else node;
+        if (inner.kind == lp.LP_EXPR_EXISTS) {
+            const sub: *Node = inner.u.exists.select;
+            if (sub.kind != lp.LP_STMT_SELECT or sub.u.select.group_by.count != 0 or sub.u.select.limit != null) return error.UnsupportedQuery;
+            const right = try b.from(sub.u.select.from orelse return error.UnsupportedQuery);
+            var on: Nodes = .empty;
+            if (sub.u.select.where != null) try b.conjuncts(sub.u.select.where, &on);
+            return (try b.join(if (negated) .anti else .semi, table, right, on.items)).relation;
+        }
+        if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
+            const right = try b.query(inner.u.in.select);
+            if (right.columns.len != 1) return error.UnsupportedQuery;
+            try b.resolve(inner.u.in.expr, table.columns, &.{});
+            const kind: c.Join.Kind = if (negated != (inner.u.in.is_not != 0)) .not_in else .semi;
+            return b.add(&.{ table.relation, right.relation }, b.schemaOf(table.relation), .{ .join = .{
+                .kind = kind,
+                .left_keys = try b.arena.dupe(c.Id, &.{try b.value(table.relation, inner.u.in.expr)}),
+                .right_keys = try b.arena.dupe(c.Id, &.{try b.programs.column(b.schemaOf(right.relation), 0)}),
+            } });
+        }
+        try b.resolve(node, table.columns, &.{});
+        return b.filtered(table.relation, node);
+    }
+
+    /// `relation` where `node` holds. It is asked as early as its columns are there: below a join when they all come
+    /// from one side, unless that side is the one a LEFT JOIN fills with NULLs.
+    fn filtered(b: *Binder, relation: c.Id, node: *Node) !c.Id {
+        const r = b.relations.items[relation];
+        if (r.does == .join) {
+            const width = b.schemaOf(r.inputs[0]).len;
+            const inputs = try b.arena.dupe(c.Id, r.inputs);
+            switch (try b.sideOf(node, width)) {
+                .left => inputs[0] = try b.filtered(inputs[0], node),
+                .right => if (r.does.join.kind == .inner) {
+                    inputs[1] = try b.filtered(inputs[1], try b.shifted(node, width));
+                } else return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } }),
+                .both => return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } }),
+            }
+            return b.add(inputs, r.schema, r.does);
+        }
+        return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } });
+    }
+
+    // ---- groups and windows ----
+
+    /// The grouped relation, or null when the query has neither keys nor aggregates. In `after`, every key and every
+    /// aggregate call becomes the slot that holds it. A column that is left over has no one value in a group.
+    fn group(b: *Binder, input: c.Id, keys: []const *Node, after: []const *Node) !?c.Id {
+        const fields = b.schemaOf(input);
+        var out: std.ArrayList(c.Field) = .empty;
+        const key_ids = try b.arena.alloc(c.Id, keys.len);
+        const texts = try b.arena.alloc([]const u8, keys.len);
+        for (keys, key_ids, texts) |key, *id, *text| {
+            text.* = try b.textOf(key);
+            id.* = try b.value(input, key);
+            try out.append(b.arena, b.programs.of(id.*).field);
+        }
+        var calls: std.ArrayList(c.Call) = .empty;
+        var call_texts: std.ArrayList([]const u8) = .empty;
+        const Replace = struct {
+            b: *Binder,
+            input: c.Id,
+            fields: c.Schema,
+            texts: []const []const u8,
+            out: *std.ArrayList(c.Field),
+            calls: *std.ArrayList(c.Call),
+            call_texts: *std.ArrayList([]const u8),
+
+            pub fn enter(r: *@This(), node: *Node) !Walk {
+                if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children; // OVER and its parts
+                const text = try r.b.textOf(node);
+                for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
+                const call = try aggregate(node) orelse
+                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnNotInGroupBy else .children;
+                for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
+                    return r.b.becomes(node, grouped_slot + r.texts.len + i);
+                const arg: ?c.Id = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
+                if (call.kind == .sum) switch (r.b.programs.of(arg.?).field.ty) {
+                    .int, .double => {},
+                    else => return error.UnsupportedType,
+                };
+                const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields);
+                try r.out.append(r.b.arena, switch (call.kind) {
+                    .count => .{ .name = called, .ty = .int },
+                    .sum => .{ .name = called, .ty = r.b.programs.of(arg.?).field.ty, .nullable = true },
+                });
+                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg });
+                try r.call_texts.append(r.b.arena, text);
+                return r.b.becomes(node, grouped_slot + r.texts.len + r.calls.items.len - 1);
+            }
+        };
+        if (keys.len == 0 and !try b.anyAggregate(after)) return null;
+        var replace: Replace = .{
+            .b = b,
+            .input = input,
+            .fields = fields,
+            .texts = texts,
+            .out = &out,
+            .calls = &calls,
+            .call_texts = &call_texts,
+        };
+        for (after) |node| try walk(node, &replace);
+        for (after) |node| try b.renumber(node, grouped_slot);
+        return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids, .calls = calls.items } });
+    }
+
+    fn anyAggregate(b: *Binder, nodes: []const *Node) !bool {
+        _ = b;
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), node: *Node) !Walk {
+                if (try aggregate(node) != null) f.found = true;
+                return if (f.found) .stop else .children;
+            }
+        };
+        var find: Find = .{};
+        for (nodes) |node| try walk(node, &find);
+        return find.found;
+    }
+
+    /// Each window call in `after` becomes a column behind the ones that are there. Calls over the same partition
+    /// and order are one step.
+    fn windows(b: *Binder, input: c.Id, after: []const *Node) !c.Id {
+        const Found = struct { node: *Node, spec: *Node };
+        const Find = struct {
+            b: *Binder,
+            found: std.ArrayList(Found) = .empty,
+            pub fn enter(f: *@This(), node: *Node) !Walk {
+                if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over == null) return .children;
+                try f.found.append(f.b.arena, .{ .node = node, .spec = node.u.function.over });
+                return .skip;
+            }
+        };
+        var find: Find = .{ .b = b };
+        for (after) |node| try walk(node, &find);
+        var relation = input;
+        // The longest order first, so that a sum over the whole partition can join a rank's step.
+        while (find.found.items.len > 0) {
+            var lead: usize = 0;
+            for (find.found.items, 0..) |f, i| if (f.spec.u.window_def.order_by.count >
+                find.found.items[lead].spec.u.window_def.order_by.count)
+            {
+                lead = i;
+            };
+            const spec = find.found.items[lead].spec;
+            if (spec.kind != lp.LP_WINDOW_DEF or spec.u.window_def.frame != null) return error.UnsupportedQuery;
+            const partition = try b.listText(spec.u.window_def.partition_by);
+            const ordered = try b.listText(spec.u.window_def.order_by);
+            var fields: std.ArrayList(c.Field) = .empty;
+            try fields.appendSlice(b.arena, b.schemaOf(relation));
+            var calls: std.ArrayList(c.WindowCall) = .empty;
+            var i: usize = 0;
+            while (i < find.found.items.len) {
+                const f = find.found.items[i];
+                const own_order = try b.listText(f.spec.u.window_def.order_by);
+                const name = std.mem.span(f.node.u.function.name);
+                const sums = std.ascii.eqlIgnoreCase(name, "sum");
+                const fits = std.mem.eql(u8, partition, try b.listText(f.spec.u.window_def.partition_by)) and
+                    if (sums) own_order.len == 0 else std.mem.eql(u8, own_order, ordered);
+                if (sums and own_order.len > 0) return error.UnsupportedQuery;
+                if (!fits) {
+                    i += 1;
+                    continue;
+                }
+                if (sums) {
+                    const arg = try b.value(relation, f.node.u.function.args.items[0]);
+                    const ty = b.programs.of(arg).field.ty;
+                    if (ty != .int and ty != .double) return error.UnsupportedType;
+                    try calls.append(b.arena, .{ .partition_sum = arg });
+                    try fields.append(b.arena, .{ .name = "", .ty = ty, .nullable = true });
+                } else if (std.ascii.eqlIgnoreCase(name, "rank")) {
+                    try calls.append(b.arena, .rank);
+                    try fields.append(b.arena, .{ .name = "", .ty = .int });
+                } else return error.UnsupportedQuery;
+                _ = try b.becomes(f.node, fields.items.len - 1);
+                _ = find.found.orderedRemove(i);
+            }
+            const by = list(spec.u.window_def.partition_by);
+            const partition_ids = try b.arena.alloc(c.Id, by.len);
+            for (by, partition_ids) |expr, *id| id.* = try b.value(relation, expr);
+            const terms = list(spec.u.window_def.order_by);
+            const keys = try b.arena.alloc(c.SortKey, terms.len);
+            for (terms, keys) |term, *key| key.* = .{
+                .expr = try b.value(relation, term.u.order_term.expr),
+                .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
+                .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
+            };
+            relation = try b.add(&.{relation}, fields.items, .{ .window = .{
+                .partition = partition_ids,
+                .order = keys,
+                .calls = calls.items,
+            } });
+        }
+        return relation;
+    }
+
+    // ---- names ----
+
+    const Item = struct { node: *Node, name: []const u8 };
+
+    /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced.
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
+        var items: std.ArrayList(Item) = .empty;
+        for (list(columns)) |column| {
+            const node: *Node = column.u.result_column.expr;
+            if (node.kind == lp.LP_EXPR_STAR) {
+                const only: ?[]const u8 = if (node.u.star.table) |table| unquoted(table) else null;
+                for (input.columns, 0..) |name, slot| {
+                    if (only) |table| if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
+                    const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+                    _ = try b.becomes(one, slot);
+                    if (name.named) |named| named.* = true;
+                    try items.append(b.arena, .{ .node = one, .name = name.column });
+                }
+                continue;
+            }
+            const name = if (column.u.result_column.alias) |alias|
+                unquoted(alias)
+            else if (node.kind == lp.LP_EXPR_COLUMN_REF)
+                unquoted(node.u.column_ref.column)
+            else
+                try sql_names.of(b.arena, node);
+            try items.append(b.arena, .{ .node = node, .name = name });
+        }
+        return items.items;
+    }
+
+    /// Replace every name under `node` by the slot it means. `items`: aliases that stand for their expression where no
+    /// column has that name.
+    fn resolve(b: *Binder, node: *Node, names: []const Table.Name, items: []const Item) !void {
+        var lookup: Lookup = .{ .b = b, .names = names, .items = items };
+        try walk(node, &lookup);
+    }
+
+    /// The same with two scopes: a name is one of the columns from `width` on if any of them has it.
+    fn resolveInner(b: *Binder, node: *Node, names: []const Table.Name, width: usize) !void {
+        var lookup: Lookup = .{ .b = b, .names = names, .items = &.{}, .inner = width };
+        try walk(node, &lookup);
+    }
+
+    const Lookup = struct {
+        b: *Binder,
+        names: []const Table.Name,
+        items: []const Item,
+        inner: usize = 0,
+
+        pub fn enter(l: *Lookup, node: *Node) !Walk {
+            switch (node.kind) {
+                lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => return error.UnsupportedQuery,
+                lp.LP_EXPR_COLUMN_REF => {},
+                else => return .children,
+            }
+            const ref = node.u.column_ref;
+            if (slotOf(node) != null) return .skip;
+            const slot = try find(l.names[l.inner..], ref) orelse {
+                if (l.inner > 0) if (try find(l.names[0..l.inner], ref)) |outer| return l.b.becomes(node, outer);
+                if (try l.b.pickName(node, l.items)) return .skip;
+                return error.UnknownColumn;
+            };
+            return l.b.becomes(node, l.inner + slot);
+        }
+
+        fn find(names: []const Table.Name, ref: anytype) !?usize {
+            const column = unquoted(ref.column);
+            var found: ?usize = null;
+            for (names, 0..) |name, slot| {
+                if (!std.ascii.eqlIgnoreCase(name.column, column)) continue;
+                if (ref.table) |table| if (!std.ascii.eqlIgnoreCase(name.table, unquoted(table))) continue;
+                if (found != null) return error.AmbiguousColumn;
+                found = slot;
+            }
+            if (found) |slot| if (names[slot].named) |named| {
+                named.* = true;
+            };
+            return found;
+        }
+    };
+
+    /// `ORDER BY 2`, `GROUP BY 1`: the item itself.
+    fn pickItem(b: *Binder, node: *Node, items: []const Item) !bool {
+        if (node.kind != lp.LP_EXPR_LITERAL_INT) return false;
+        const n = std.fmt.parseInt(usize, std.mem.span(node.u.literal.value), 10) catch return false;
+        if (n == 0 or n > items.len) return false;
+        try b.standsFor(node, items[n - 1].node);
+        return true;
+    }
+
+    /// An item by its alias.
+    fn pickName(b: *Binder, node: *Node, items: []const Item) !bool {
+        if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
+        const name = unquoted(node.u.column_ref.column);
+        var found: ?*Node = null;
+        for (items) |item| if (std.ascii.eqlIgnoreCase(item.name, name)) {
+            if (found != null) return error.AmbiguousColumn;
+            found = item.node;
+        };
+        try b.standsFor(node, found orelse return false);
+        return true;
+    }
+
+    /// A copy, because each place is rewritten on its own later.
+    fn standsFor(b: *Binder, node: *Node, item: *Node) !void {
+        const copy = try tree.clone(b.programs.parse, item);
+        node.kind = copy.kind;
+        node.u = copy.u;
+    }
+
+    // ---- small things ----
+
+    fn add(b: *Binder, inputs: []const c.Id, schema: c.Schema, does: Does) !c.Id {
+        try b.relations.append(b.arena, .{ .inputs = try b.arena.dupe(c.Id, inputs), .schema = schema, .does = does });
+        return @intCast(b.relations.items.len - 1);
+    }
+
+    fn schemaOf(b: *const Binder, relation: c.Id) c.Schema {
+        return b.relations.items[relation].schema;
+    }
+
+    fn value(b: *Binder, relation: c.Id, node: *Node) !c.Id {
+        return b.programs.value(b.schemaOf(relation), node, try b.slots(node));
+    }
+
+    fn condition(b: *Binder, relation: c.Id, node: *Node) !c.Id {
+        return b.programs.condition(b.schemaOf(relation), node, try b.slots(node));
+    }
+
+    /// The slots `node` reads, in ascending order.
+    fn slots(b: *Binder, node: *Node) ![]const usize {
+        const Collect = struct {
+            b: *Binder,
+            slots: std.ArrayList(usize) = .empty,
+            pub fn enter(s: *@This(), n: *Node) !Walk {
+                const slot = slotOf(n) orelse return .children;
+                if (std.mem.indexOfScalar(usize, s.slots.items, slot) == null) try s.slots.append(s.b.arena, slot);
+                return .skip;
+            }
+        };
+        var collect: Collect = .{ .b = b };
+        try walk(node, &collect);
+        std.mem.sort(usize, collect.slots.items, {}, std.sort.asc(usize));
+        return collect.slots.items;
+    }
+
+    fn sideOf(b: *Binder, node: *Node, width: usize) !enum { left, right, both } {
+        const read = try b.slots(node);
+        if (read.len == 0) return .both;
+        if (read[read.len - 1] < width) return .left;
+        return if (read[0] >= width) .right else .both;
+    }
+
+    /// `node` with its slots counted from `by`.
+    fn shifted(b: *Binder, node: *Node, by: usize) !*Node {
+        const copy = try tree.clone(b.programs.parse, node);
+        try b.renumber(copy, by);
+        return copy;
+    }
+
+    fn renumber(b: *Binder, node: *Node, by: usize) !void {
+        const Shift = struct {
+            b: *Binder,
+            by: usize,
+            pub fn enter(s: *@This(), n: *Node) !Walk {
+                const slot = slotOf(n) orelse return .children;
+                return s.b.becomes(n, slot - s.by);
+            }
+        };
+        var shift: Shift = .{ .b = b, .by = by };
+        try walk(node, &shift);
+    }
+
+    fn becomes(b: *Binder, node: *Node, slot: usize) !Walk {
+        try tree.setSlot(b.arena, node, slot);
+        return .skip;
+    }
+
+    fn textOf(b: *Binder, node: *Node) ![]const u8 {
+        return tree.text(b.programs.parse, node);
+    }
+
+    fn listText(b: *Binder, nodes: lp.LpNodeList) ![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        for (list(nodes)) |node| try text.print(b.arena, "{s}\n", .{try b.textOf(node)});
+        return text.items;
+    }
+
+    fn same(b: *Binder, x: *Node, y: *Node) !bool {
+        return std.mem.eql(u8, try b.textOf(x), try b.textOf(y));
+    }
+
+    fn conjuncts(b: *Binder, node: *Node, out: *Nodes) !void {
+        if (node.kind == lp.LP_EXPR_BINARY_OP and node.u.binary.op == lp.LP_OP_AND) {
+            try b.conjuncts(node.u.binary.left, out);
+            return b.conjuncts(node.u.binary.right, out);
+        }
+        try out.append(b.arena, node);
+    }
+};
+
+/// While a group's expressions are rewritten, its slots are told apart from its input's by this offset.
+const grouped_slot = 1 << 20;
+
+const Aggregate = struct { kind: @FieldType(c.Call, "kind"), arg: ?*Node };
+
+fn aggregate(node: *const Node) !?Aggregate {
+    if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over != null) return null;
+    const f = node.u.function;
+    const name = std.mem.span(f.name);
+    const kind: @FieldType(c.Call, "kind") = if (std.ascii.eqlIgnoreCase(name, "count"))
+        .count
+    else if (std.ascii.eqlIgnoreCase(name, "sum")) .sum else return null;
+    if (f.distinct != 0 or f.filter != null or f.order_by.count != 0 or f.args.count > 1) return error.UnsupportedQuery;
+    const arg: ?*Node = if (f.args.count == 0) null else f.args.items[0];
+    if (arg == null or arg.?.kind == lp.LP_EXPR_STAR) return if (kind == .count) .{ .kind = .count, .arg = null } else error.UnsupportedQuery;
+    return .{ .kind = kind, .arg = arg };
+}
+
+fn count(node: *const Node) !usize {
+    if (node.kind != lp.LP_EXPR_LITERAL_INT) return error.UnsupportedQuery;
+    return std.fmt.parseInt(usize, std.mem.span(node.u.literal.value), 10) catch error.UnsupportedQuery;
+}

@@ -414,10 +414,16 @@ pub const RowSet = struct {
     }
 
     fn appendRowUnchecked(self: *RowSet, columns: []const C.Column, row: usize, pos: C.Position) !void {
+        try self.appendFrom(.{ .columns = columns }, row);
+        try self.positions.append(self.allocator, pos);
+    }
+
+    /// Append row `row` of `src`, which has these columns. For a set whose rows need no `Position`.
+    pub fn appendFrom(self: *RowSet, src: Source, row: usize) !void {
         const alloc = self.allocator;
         const dst_row = self.len;
-        for (self.cols, columns) |*dst, src| {
-            const val = rows.valueAt(src, row) orelse {
+        for (self.cols, 0..) |*dst, i| {
+            const val = src.valueAt(i, row) orelse {
                 try dst.markNull(alloc, dst_row);
                 switch (dst.data) {
                     .boolean => |*l| try l.append(alloc, false),
@@ -435,7 +441,6 @@ pub const RowSet = struct {
                 .text => |s| try self.pushText(&dst.data.text, s),
             }
         }
-        try self.positions.append(alloc, pos);
         self.len += 1;
     }
 
@@ -626,116 +631,58 @@ fn gatherColumnImpl(
     indices: anytype,
     copy_text: bool,
 ) !C.Column {
-    const ty = src.colType(col_idx);
-    const n = indices.len;
-    if (n == 0) {
-        return .{
-            .valid = &.{},
-            .data = switch (ty) {
-                .boolean => .{ .boolean = &.{} },
-                .int => .{ .int = &.{} },
-                .double => .{ .double = &.{} },
-                .text => .{ .text = &.{} },
-            },
-        };
-    }
+    const Gathered = struct {
+        src: Source,
+        col_idx: usize,
+        indices: @TypeOf(indices),
 
+        fn at(g: @This(), i: usize) ?Value {
+            return g.src.valueAt(g.col_idx, indexAt(g.indices, i) orelse return null);
+        }
+    };
+    return columnFrom(alloc, src.colType(col_idx), indices.len, Gathered{ .src = src, .col_idx = col_idx, .indices = indices }, copy_text);
+}
+
+/// Build a column of `n` values, where `from.at(i)` gives value `i`, null for NULL.
+pub fn columnFrom(alloc: Allocator, ty: C.Type, n: usize, from: anytype, copy_text: bool) !C.Column {
     var any_null = false;
-    var total_text: usize = 0;
+    var text_len: usize = 0;
     for (0..n) |i| {
-        const row = indexAt(indices, i) orelse {
+        const v = from.at(i) orelse {
             any_null = true;
             continue;
         };
-        const v = src.valueAt(col_idx, row) orelse {
-            any_null = true;
-            continue;
-        };
-        if (ty == .text and copy_text) total_text += v.text.len;
+        if (ty == .text and copy_text) text_len += v.text.len;
     }
-
     const valid: []u64 = if (any_null) try alloc.alloc(u64, wordCount(n)) else &.{};
-    errdefer if (valid.len > 0) alloc.free(valid);
-    if (any_null) @memset(valid, 0);
+    errdefer alloc.free(valid);
+    @memset(valid, 0);
+    const text = try alloc.alloc(u8, text_len);
+    errdefer alloc.free(text);
+    var used: usize = 0;
 
     switch (ty) {
-        .boolean => {
-            const out = try alloc.alloc(bool, n);
-            errdefer alloc.free(out);
-            for (0..n) |i| {
-                const row = indexAt(indices, i) orelse {
-                    out[i] = false;
+        inline else => |tag| {
+            const T = @FieldType(Value, @tagName(tag));
+            const out = try alloc.alloc(T, n);
+            for (out, 0..) |*cell, i| {
+                const v = from.at(i) orelse {
+                    cell.* = switch (T) {
+                        bool => false,
+                        C.Text => "",
+                        else => 0,
+                    };
                     continue;
                 };
-                if (src.valueAt(col_idx, row)) |v| {
-                    out[i] = v.boolean;
-                    if (any_null) setBit(valid, i);
-                } else {
-                    out[i] = false;
+                if (any_null) setBit(valid, i);
+                cell.* = @field(v, @tagName(tag));
+                if (T == C.Text and copy_text) {
+                    @memcpy(text[used..][0..cell.len], cell.*);
+                    cell.* = text[used..][0..cell.len];
+                    used += cell.len;
                 }
             }
-            return .{ .valid = valid, .data = .{ .boolean = out } };
-        },
-        .int => {
-            const out = try alloc.alloc(i64, n);
-            errdefer alloc.free(out);
-            for (0..n) |i| {
-                const row = indexAt(indices, i) orelse {
-                    out[i] = 0;
-                    continue;
-                };
-                if (src.valueAt(col_idx, row)) |v| {
-                    out[i] = v.int;
-                    if (any_null) setBit(valid, i);
-                } else {
-                    out[i] = 0;
-                }
-            }
-            return .{ .valid = valid, .data = .{ .int = out } };
-        },
-        .double => {
-            const out = try alloc.alloc(f64, n);
-            errdefer alloc.free(out);
-            for (0..n) |i| {
-                const row = indexAt(indices, i) orelse {
-                    out[i] = 0;
-                    continue;
-                };
-                if (src.valueAt(col_idx, row)) |v| {
-                    out[i] = v.double;
-                    if (any_null) setBit(valid, i);
-                } else {
-                    out[i] = 0;
-                }
-            }
-            return .{ .valid = valid, .data = .{ .double = out } };
-        },
-        .text => {
-            const out = try alloc.alloc(C.Text, n);
-            errdefer alloc.free(out);
-            const blob: []u8 = if (copy_text and total_text > 0) try alloc.alloc(u8, total_text) else &.{};
-            errdefer if (blob.len > 0) alloc.free(blob);
-            var pos: usize = 0;
-            for (0..n) |i| {
-                const row = indexAt(indices, i) orelse {
-                    out[i] = "";
-                    continue;
-                };
-                if (src.valueAt(col_idx, row)) |v| {
-                    if (copy_text and v.text.len > 0) {
-                        const dst = blob[pos..][0..v.text.len];
-                        @memcpy(dst, v.text);
-                        pos += v.text.len;
-                        out[i] = dst;
-                    } else {
-                        out[i] = v.text;
-                    }
-                    if (any_null) setBit(valid, i);
-                } else {
-                    out[i] = "";
-                }
-            }
-            return .{ .valid = valid, .data = .{ .text = out } };
+            return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), out) };
         },
     }
 }

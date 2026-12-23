@@ -1,0 +1,19 @@
+//! Which file does which kind of step. A new kind of step is one line here.
+
+const c = @import("contract.zig");
+
+pub const start: c.Start = dispatch;
+
+fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+    const begin: c.Start = switch (step.op) {
+        .rows => @import("work/select.zig").start,
+        .group => @import("work/group.zig").start,
+        .build => @import("work/join.zig").startBuild,
+        .probe => @import("work/join.zig").startProbe,
+        .sort => @import("work/sort.zig").start,
+        .window => @import("work/window.zig").start,
+        .copy => @import("work/copy.zig").start,
+        .read, .store_rows => return error.UnsupportedStep,
+    };
+    return begin(step, products, lease, workers, evaluator);
+}

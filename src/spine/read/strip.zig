@@ -127,6 +127,7 @@ pub const Strip = struct {
         return .{ .tile = .{
             .columns = cols,
             .len = end - from,
+            .segment = s.group.segment.n,
             .first = from,
             .keep = keep,
             .passed_filter = s.group.passed,

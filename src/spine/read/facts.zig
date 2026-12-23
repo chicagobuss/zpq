@@ -42,16 +42,16 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
         const size = (chunkRange(&cm, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets).len;
         bytes = try std.math.add(u64, bytes, size);
         if (rg.num_rows == 0) continue;
-        const st = stats.chunkStats(rg, id, m, .corroborated);
-        // A column that can't be NULL needs no count.
-        const missing: ?i64 = if (field.nullable) st.null_count else 0;
-        nulls = if (nulls != null and missing != null) nulls.? + @as(u64, @intCast(missing.?)) else null;
+        const one = chunk(m, rg, id, field).?;
+        const missing = one.nulls;
+        nulls = if (nulls != null and missing != null) nulls.? + missing.? else null;
         // A chunk of nothing but NULLs has no bounds and no NaN, and takes nothing away from the others'.
-        if (missing == rg.num_rows) continue;
-        bounds.widen(range(field.meaning, rg, id, m, st));
+        if (missing == @as(u64, @intCast(rg.num_rows))) continue;
+        bounds.widen(one.bounds);
         if (field.lane() == .double and nan != .yes) {
-            const count: ?i64 = if (rg.columns.items[id].nan_free) 0 else if (cm.statistics) |s| s.nan_count else null;
-            if (count == null or count.? < 0) nan = .unknown else if (count.? > 0) nan = .yes;
+            if (one.nans) |count| {
+                if (count > 0) nan = .yes;
+            } else nan = .unknown;
         }
     };
     const out: ?C.Range = switch (bounds) {
@@ -72,6 +72,23 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
             .unknown => null,
             .yes => true,
         },
+    };
+}
+
+/// What a footer says about one column of one row group. Null for what it leaves open.
+pub const Chunk = struct { nulls: ?u64, nans: ?u64, bounds: ?C.Range };
+
+pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) ?Chunk {
+    if (id >= rg.columns.items.len) return null;
+    const cm = rg.columns.items[id].meta_data orelse return null;
+    const st = stats.chunkStats(rg, id, m, .corroborated);
+    // A column that can't be NULL needs no count.
+    const nulls: ?i64 = if (field.nullable) st.null_count else 0;
+    const nans: ?i64 = if (rg.columns.items[id].nan_free) 0 else if (cm.statistics) |s| s.nan_count else null;
+    return .{
+        .nulls = if (nulls) |n| std.math.cast(u64, n) else null,
+        .nans = if (nans) |n| std.math.cast(u64, n) else null,
+        .bounds = range(field.meaning, rg, id, m, st),
     };
 }
 

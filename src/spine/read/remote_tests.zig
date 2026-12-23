@@ -202,6 +202,40 @@ test "spine read: S3 fetches only the row groups that every cut leaves" {
     }
     try t.expectEqual(4, f.server.gets - before);
 }
+
+test "spine read: S3 goes best first, and last where the cuts leave nothing" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    // Group g holds 2g to 7984 + 2g, and the cut leaves 0 to 5.
+    const cuts = [_]C.Cut{within(null, 11)};
+    var p = plan(1);
+    p.window.jobs = 1; // else a row group comes in two parts
+    p.best_first = .{ .column = .of(0), .direction = .desc, .nulls = .last };
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts);
+    defer r.deinit();
+    defer r.close();
+    const before = f.server.gets;
+    for (0..8) |n| {
+        try t.expect(try r.segment(0, n, 0));
+        const offer = try r.nextTile(0, .{});
+        try t.expectEqual(n < 6, offer != null);
+        if (offer) |o| {
+            try t.expectEqual(5 - n, o.tile.segment);
+            try t.expectEqual(@as(i64, @intCast(2 * (5 - n))), o.tile.columns[0].data.int[0]);
+            try t.expect(try r.nextTile(0, .{}) == null);
+            // One segment at a time: nobody has asked for those the sort may not need.
+            try t.expectEqual(n + 1, f.server.gets - before);
+        }
+        const best = r.vtable.rest.?(r.ctx, n).best;
+        const left: ?i64 = if (n < 5) @intCast(7984 + 2 * (4 - n)) else null;
+        try t.expectEqual(left, if (best) |one| one.data.int[0] else null);
+    }
+    try t.expect(!try r.segment(0, 8, 0));
+}
 fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };

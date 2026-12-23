@@ -1,8 +1,9 @@
 //! Row groups from any store: fetched ahead under one window, paused and taken up again. What a store is, object.zig
 //! says.
 //!
-//! Requests go out in the order of the file and come back in any order. Pumps send them ahead of the workers. A worker
-//! whose row group is next in line sends its requests itself, so it never depends on a pump having started.
+//! Requests go out in the order of the pieces, which is the file's unless the best row groups go first, and come back in
+//! any order. Pumps send them ahead of the workers. A worker whose row group is next in line sends its requests itself,
+//! so it never depends on a pump having started.
 //!
 //! A piece is one row group on its way through the reader:
 //!
@@ -20,6 +21,8 @@ const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
 const Scratch = @import("scratch.zig").Scratch;
+const Segment = @import("cuts.zig").Segment;
+const best = @import("best.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
 const Strip = @import("strip.zig").Strip;
@@ -65,6 +68,8 @@ const Remote = struct {
     pieces: []Piece = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// If it goes best first.
+    visits: ?best.Visits = null,
     /// The memory that was free when it opened.
     free: usize,
     lock: std.Io.Mutex = .init,
@@ -393,6 +398,9 @@ const Remote = struct {
         w.n = null;
         return null;
     }
+    fn rest(ctx: *anyopaque, n: usize) C.Rest {
+        return get(ctx).visits.?.rest(n);
+    }
     fn need(ctx: *anyopaque, id: usize) usize {
         return get(ctx).workers[id].need;
     }
@@ -408,6 +416,20 @@ const Remote = struct {
             } else r.change.waitUncancelable(io, &r.lock);
         }
     }
+    const vtable: C.Reader.VTable = .{
+        .segment = segment,
+        .nextTile = next,
+        .pump = pump,
+        .pause = pause,
+        .close = close,
+        .deinit = deinit,
+        .need = need,
+    };
+    const best_first: C.Reader.VTable = blk: {
+        var v = vtable;
+        v.rest = rest;
+        break :blk v;
+    };
 };
 
 fn decode(p: *Piece, a: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
@@ -509,17 +531,18 @@ pub fn open(
         }
     }
     r.pieces = pieces.items;
+    if (plan.best_first) |by| {
+        const segments = try a.alloc(Segment, r.pieces.len);
+        for (segments, r.pieces) |*s, p| s.* = p.group.segment;
+        if (try best.visits(a, by, src.schema, segments, cuts)) |visits| {
+            r.pieces = try a.alloc(Piece, segments.len);
+            for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
+            r.visits = visits;
+        }
+    }
     try join(r);
     r.workers = try a.alloc(Worker, workers);
     const kept = lease.bytes / 16 / @max(1, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, kept) };
-    return .{ .ctx = r, .vtable = &.{
-        .segment = Remote.segment,
-        .nextTile = Remote.next,
-        .pump = Remote.pump,
-        .pause = Remote.pause,
-        .close = Remote.close,
-        .deinit = Remote.deinit,
-        .need = Remote.need,
-    } };
+    return .{ .ctx = r, .vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first };
 }

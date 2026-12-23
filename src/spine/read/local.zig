@@ -9,6 +9,7 @@ const Segment = @import("cuts.zig").Segment;
 const Strip = @import("strip.zig").Strip;
 const snapshot = @import("snapshot.zig");
 const Scratch = @import("scratch.zig").Scratch;
+const best = @import("best.zig");
 const Arena = std.heap.ArenaAllocator;
 
 // Capture the identity of the mapping itself. Encoding fields as words avoids
@@ -51,6 +52,8 @@ const Local = struct {
     workers: []Worker = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// If it goes best first.
+    visits: ?best.Visits = null,
     /// What a worker may expect to have for its tile.
     share: usize,
     paused: std.atomic.Value(bool) = .init(false),
@@ -128,6 +131,9 @@ const Local = struct {
     fn strips(r: *Local, p: *const Piece, room: usize) !*Strip {
         return .init(r.arena.child_allocator, .{ .mapped = p.file.map.bytes }, p.group, r.plan, room);
     }
+    fn rest(ctx: *anyopaque, n: usize) C.Rest {
+        return get(ctx).visits.?.rest(n);
+    }
     fn need(ctx: *anyopaque, id: usize) usize {
         return get(ctx).workers[id].need;
     }
@@ -143,6 +149,19 @@ const Local = struct {
     fn close(ctx: *anyopaque) void {
         get(ctx).closed.store(true, .release);
     }
+    const vtable: C.Reader.VTable = .{
+        .segment = segment,
+        .nextTile = next,
+        .pause = pause,
+        .close = close,
+        .deinit = deinit,
+        .need = need,
+    };
+    const best_first: C.Reader.VTable = blk: {
+        var v = vtable;
+        v.rest = rest;
+        break :blk v;
+    };
     fn deinit(ctx: *anyopaque) void {
         const r = get(ctx);
         const a = r.arena.child_allocator;
@@ -222,14 +241,18 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
             i += 1;
         }
     }
+    // CSV has no footers to go by.
+    if (plan.best_first) |by| if (total > 0 and source.schema.len > 0) {
+        const segments = try a.alloc(Segment, total);
+        for (segments, r.pieces) |*s, p| s.* = p.segment;
+        if (try best.visits(a, by, source.schema, segments, cuts)) |visits| {
+            const pieces = try a.alloc(Piece, total);
+            for (pieces, visits.order) |*p, n| p.* = r.pieces[n];
+            r.pieces = pieces;
+            r.visits = visits;
+        }
+    };
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, r.share / 8) };
-    return .{ .ctx = r, .vtable = &.{
-        .segment = Local.segment,
-        .nextTile = Local.next,
-        .pause = Local.pause,
-        .close = Local.close,
-        .deinit = Local.deinit,
-        .need = Local.need,
-    } };
+    return .{ .ctx = r, .vtable = if (r.visits == null) &Local.vtable else &Local.best_first };
 }

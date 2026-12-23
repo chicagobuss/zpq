@@ -151,6 +151,7 @@ pub const RowGroup = struct {
         return .{ .tile = .{
             .columns = cols,
             .len = n - from,
+            .segment = g.segment.n,
             .first = from,
             .keep = keep,
             .passed_filter = g.passed,

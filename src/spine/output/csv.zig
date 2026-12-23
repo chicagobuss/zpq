@@ -27,7 +27,7 @@ pub const Sink = struct {
     pub fn sink(self: *Sink) C.Sink {
         return .{
             .ctx = self,
-            .staged = false,
+            .mode = .resumable,
             .write = writeFn,
             .commit = commitFn,
             .abort = abortFn,

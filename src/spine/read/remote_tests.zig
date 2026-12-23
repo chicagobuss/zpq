@@ -115,7 +115,7 @@ test "spine read: driver pauses S3 with one segment of credit, joins pumps and r
         const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
         var run: C.Run = .{ .plan = &spec };
         var total: i64 = 0;
-        try drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .staged = true });
+        try drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged });
         try t.expectEqual(4000, total);
     }
 }
@@ -143,7 +143,7 @@ test "spine read: S3 workers without room to decode side by side take turns and 
             var run: C.Run = .{ .plan = &spec };
             var total: i64 = 0;
             const before = f.server.gets;
-            if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .staged = true })) {
+            if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged })) {
                 try t.expectEqual(4000, total);
                 // The footer in two requests, and each row group in one. With less room, what was fetched ahead of
                 // time may have to go and be fetched again.

@@ -34,10 +34,9 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
         const spec = &r.plan.attempts[r.attempt];
         r.short = null;
         if (attempt(host, r, spec, sink)) |_| {
-            return sink.commit(sink.ctx);
+            return;
         } else |err| {
-            sink.abort(sink.ctx);
-            if (sink.staged) r.written = 0;
+            if (sink.mode == .staged) r.written = 0;
             if (r.torn) return err;
             r.attempt = next(r, spec, err) orelse return err;
         }
@@ -89,7 +88,15 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
         .arena = arena.allocator(),
         .skip = r.written,
     };
+    var committed = false;
+    defer if (!committed) sink.abort(sink.ctx);
+    const copy_end = spec.phases.len > 0 and spec.steps[spec.phases[spec.phases.len - 1].into.index()].op == .copy;
+    if (sink.begin) |begin| begin(sink.ctx, a.lease(), copy_end) catch |err| return charged.refusal(err);
     a.run() catch |err| return charged.refusal(err);
+    if (sink.mode != .staged) r.torn = true;
+    sink.commit(sink.ctx) catch |err| return charged.refusal(err);
+    if (sink.mode == .resumable) r.torn = false;
+    committed = true;
 }
 
 const RunningAttempt = struct {
@@ -116,7 +123,9 @@ const RunningAttempt = struct {
 
         for (a.spec.phases, 1..) |spec, done| {
             const keeper = try a.start(spec.into);
-            var phase: RunningPhase = .{ .output = if (done == a.spec.phases.len) a else null };
+            const is_last = done == a.spec.phases.len;
+            const copy_end = is_last and a.spec.steps[spec.into.index()].op == .copy;
+            var phase: RunningPhase = .{ .output = if (is_last) a else null, .copy_end = copy_end };
             for (spec.arms) |one| try a.arm(one, keeper, &phase);
             try a.drain(keeper);
             switch (try keeper.seal(keeper.ctx)) {
@@ -229,7 +238,13 @@ const RunningAttempt = struct {
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {
         const new = try a.unwritten(offer) orelse return;
-        a.query.torn = !a.sink.staged;
+        if (a.sink.mode == .irreversible) {
+            a.query.torn = true;
+            try a.sink.write(a.sink.ctx, new);
+            a.query.written += kept(new);
+            return;
+        }
+        a.query.torn = a.sink.mode != .staged;
         try a.sink.write(a.sink.ctx, new);
         a.query.torn = false;
         a.query.written += kept(new);
@@ -307,6 +322,8 @@ const RunningPhase = struct {
     failed: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Where the last phase's keeper sends its rows. No other keeper has an output.
     output: ?*RunningAttempt,
+    /// Whether this phase ends in a final `.copy` keeper that notifies the sink on segment end.
+    copy_end: bool = false,
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
     /// so this error doesn't go by segment: it always counts.
     unwritten: ?anyerror = null,
@@ -320,6 +337,19 @@ const RunningPhase = struct {
         defer p.writing.unlock(blocking.io);
         if (p.unwritten) |err| return err; // what comes later must not follow a gap
         a.write(offer) catch |err| {
+            p.unwritten = err;
+            return err;
+        };
+    }
+
+    fn endSegment(p: *RunningPhase, ordinal: u64) !void {
+        const a = p.output orelse return;
+        const cb = a.sink.endSegment orelse return;
+        p.writing.lockUncancelable(blocking.io);
+        defer p.writing.unlock(blocking.io);
+        if (p.unwritten) |err| return err;
+        if (a.sink.mode == .irreversible) a.query.torn = true;
+        cb(a.sink.ctx, ordinal) catch |err| {
             p.unwritten = err;
             return err;
         };
@@ -439,6 +469,7 @@ const Worker = struct {
             if (arm.tight.load(.monotonic)) return;
             const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
             for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
+            if (arm.phase.copy_end) try arm.phase.endSegment(n);
             w.at = null;
             arm.leave(w);
         }

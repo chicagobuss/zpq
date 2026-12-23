@@ -741,14 +741,27 @@ pub const StepWorker = struct {
     /// another worker inside drain, since calls may run serially.
     drain: *const fn (*anyopaque) anyerror!Reply,
 };
-/// Staged output can abort: it takes back all it was given. Otherwise abort
-/// keeps every row written, and what the next attempt writes follows them.
+/// How a sink handles retries after an attempt fails.
+/// - `staged`: can abort and restart from 0 (e.g. a seekable temp file truncated at next `begin`, or memory buffer).
+/// - `resumable`: row-resumable text stream (JSONL/JSON/CSV); a retry skips `Run.written` rows if the plan guarantees
+///   the same rows and sources are pinned. Any mid-write or commit failure is terminal.
+/// - `irreversible`: non-seekable binary stream (e.g. Parquet to stdout); retry closes at the first possible external
+///   byte (including the header on 0 rows), and frames are never replayed.
 pub const Sink = struct {
     ctx: *anyopaque,
-    staged: bool,
+    mode: Mode = .resumable,
+    /// Optional per-attempt setup receiving the attempt's charged `Lease` and whether offers arrive per-segment
+    /// out-of-order with `endSegment` (`true` for a final `.copy` keeper, `false` for ordered tiles).
+    /// Must write no external bytes; a staged file sink performs checked truncate+rewind here.
+    begin: ?*const fn (*anyopaque, Lease, bool) anyerror!void = null,
     write: *const fn (*anyopaque, Offer) anyerror!void,
+    /// Called only for a final `.copy` keeper after all `endSegment` replies/`more` are consumed,
+    /// once per segment (including pruned segments), never on pause.
+    endSegment: ?*const fn (*anyopaque, u64) anyerror!void = null,
     commit: *const fn (*anyopaque) anyerror!void,
     abort: *const fn (*anyopaque) void,
+
+    pub const Mode = enum { staged, resumable, irreversible };
 };
 
 test "a step can evaluate a bound projection without knowing its representation" {

@@ -17,7 +17,7 @@ const Out = struct {
     full: std.atomic.Value(bool) = .init(false),
 
     fn sink(out: *Out) c.Sink {
-        return .{ .ctx = out, .staged = false, .write = write, .commit = commit, .abort = abort };
+        return .{ .ctx = out, .mode = .resumable, .write = write, .commit = commit, .abort = abort };
     }
     fn write(ctx: *anyopaque, offer: c.Offer) !void {
         const out: *Out = @ptrCast(@alignCast(ctx));

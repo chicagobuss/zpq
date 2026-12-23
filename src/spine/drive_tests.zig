@@ -347,7 +347,7 @@ const Out = struct {
     commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
-        return .{ .ctx = out, .staged = out.staged, .write = write, .commit = commit, .abort = abort };
+        return .{ .ctx = out, .mode = if (out.staged) .staged else .resumable, .write = write, .commit = commit, .abort = abort };
     }
     fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
@@ -842,5 +842,226 @@ test "a plan that would lose its answer is refused, not committed" {
         try std.testing.expectError(error.OutputBeforeLastPhase, bench.run(&.{attemptOf(streams_twice, workers, &.{})}));
         try std.testing.expectEqual(0, bench.out.commits);
         bench.out.rows.deinit(std.testing.allocator);
+    }
+}
+
+test "sink lifecycle: begin lease cleanup, copy endSegment with pruned & pause, staged commit OOM retry, irreversible closes retry" {
+    const t = std.testing;
+
+    // 1. Copy keeper calls Sink.endSegment once per segment (including pruned empty segment), never on pause.
+    {
+        const CopyPass = struct {
+            alloc: std.mem.Allocator,
+            workers: []Worker,
+            pub const Worker = struct {
+                pub fn tile(_: *Worker, input: c.Tile) !c.Reply {
+                    return .{ .output = .{ .tile = input } };
+                }
+            };
+            fn start(_: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, _: c.Evaluator) !c.RunningStep {
+                const s = try lease.allocator.create(@This());
+                s.* = .{ .alloc = lease.allocator, .workers = try lease.allocator.alloc(Worker, workers) };
+                return stage.running(@This(), s);
+            }
+            pub fn seal(_: *@This()) !c.Outcome {
+                return .streamed;
+            }
+            pub fn deinit(s: *@This()) void {
+                s.alloc.free(s.workers);
+                s.alloc.destroy(s);
+            }
+        };
+
+        const ProbeSink = struct {
+            lease_alloc: ?std.mem.Allocator = null,
+            buf: []u8 = &.{},
+            ended: [4]usize = .{ 0, 0, 0, 0 },
+            copy_flag: bool = false,
+            rows: usize = 0,
+            begins: usize = 0,
+            commits: usize = 0,
+            aborts: usize = 0,
+
+            fn begin(ctx: *anyopaque, lease: c.Lease, copy_segments: bool) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.begins += 1;
+                self.lease_alloc = lease.allocator;
+                self.copy_flag = copy_segments;
+                self.buf = try lease.allocator.alloc(u8, 128);
+            }
+            fn write(ctx: *anyopaque, offer: c.Offer) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.rows += offer.tile.len;
+            }
+            fn endSegment(ctx: *anyopaque, ord: u64) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.ended[@intCast(ord)] += 1;
+            }
+            fn commit(ctx: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.commits += 1;
+                if (self.lease_alloc) |a| {
+                    if (self.buf.len > 0) a.free(self.buf);
+                    self.buf = &.{};
+                }
+            }
+            fn abort(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.aborts += 1;
+                if (self.lease_alloc) |a| {
+                    if (self.buf.len > 0) a.free(self.buf);
+                    self.buf = &.{};
+                }
+            }
+        };
+
+        // Segment 0 is pruned (empty tile list), segments 1 and 2 have rows; `.room = 1` triggers a
+        // real pause mid-arm so workers drop to serial and finish without duplicating `endSegment`.
+        const file_with_pruned: File = &.{
+            &.{},
+            &.{ rowsOf(&.{ 1, 2 }), rowsOf(&.{ 3, 4 }) },
+            &.{ rowsOf(&.{ 5, 6 }), rowsOf(&.{ 7, 8 }) },
+        };
+        var disk: Disk = .{ .files = &.{file_with_pruned}, .room = 1 };
+        const copy_steps = [_]c.Step{
+            .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 1, .jobs = 1 } } } },
+            .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .copy },
+        };
+        const phases = [_]c.Phase{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }};
+        const attempts = [_]c.Attempt{.{ .steps = &copy_steps, .phases = &phases, .workers = 3, .budget = .{ .peak = 1 << 20 } }};
+        const plan: c.Plan = .{ .bound = &bound, .attempts = &attempts };
+        var run_state: c.Run = .{ .plan = &plan };
+        var ps: ProbeSink = .{};
+        try drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &disk, .start = CopyPass.start }, &run_state, .{
+            .ctx = &ps,
+            .mode = .staged,
+            .begin = ProbeSink.begin,
+            .write = ProbeSink.write,
+            .endSegment = ProbeSink.endSegment,
+            .commit = ProbeSink.commit,
+            .abort = ProbeSink.abort,
+        });
+        try t.expect(ps.copy_flag);
+        try t.expectEqual(@as(usize, 8), ps.rows);
+        try t.expectEqualSlices(usize, &.{ 1, 1, 1, 0 }, &ps.ended);
+        try t.expectEqual(@as(usize, 1), ps.commits);
+        try t.expectEqual(@as(usize, 0), ps.aborts);
+    }
+
+    // 2. Partial failure in Sink.begin invokes abort and frees charged memory before budget assert.
+    // 3. Staged commit OOM retries on attempt 1; irreversible write/commit failure closes retry (1 header max).
+    {
+        const CommitSink = struct {
+            mode: c.Sink.Mode,
+            fail_begin_once: bool = false,
+            fail_commit_once: bool = false,
+            fail_after_header: bool = false,
+            lease_alloc: ?std.mem.Allocator = null,
+            held: []u8 = &.{},
+            headers: usize = 0,
+            begins: usize = 0,
+            aborts: usize = 0,
+            commits: usize = 0,
+
+            fn begin(ctx: *anyopaque, lease: c.Lease, _: bool) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.begins += 1;
+                self.lease_alloc = lease.allocator;
+                self.held = try lease.allocator.alloc(u8, 64);
+                if (self.fail_begin_once) {
+                    self.fail_begin_once = false;
+                    return error.OutOfMemory;
+                }
+            }
+            fn write(ctx: *anyopaque, _: c.Offer) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.headers == 0) self.headers += 1;
+                if (self.fail_after_header) return error.OutOfMemory;
+            }
+            fn commit(ctx: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.headers == 0) self.headers += 1;
+                if (self.fail_commit_once) {
+                    self.fail_commit_once = false;
+                    return error.OutOfMemory;
+                }
+                self.commits += 1;
+                if (self.lease_alloc) |a| {
+                    if (self.held.len > 0) a.free(self.held);
+                    self.held = &.{};
+                }
+            }
+            fn abort(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.aborts += 1;
+                if (self.lease_alloc) |a| {
+                    if (self.held.len > 0) a.free(self.held);
+                    self.held = &.{};
+                }
+            }
+            fn sink(self: *@This()) c.Sink {
+                return .{
+                    .ctx = self,
+                    .mode = self.mode,
+                    .begin = begin,
+                    .write = write,
+                    .commit = commit,
+                    .abort = abort,
+                };
+            }
+        };
+
+        const edges = [_]c.Edge{.{ .reason = .capacity, .target = 1, .same_rows = true }};
+        const attempts = [_]c.Attempt{ attemptOf(in_order, 2, &edges), attemptOf(in_order, 1, &.{}) };
+        const plan: c.Plan = .{ .bound = &bound, .attempts = &attempts };
+
+        // 2a: begin partial OOM cleans up charged memory and retries cleanly.
+        {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+            Bench.current = &bench;
+            var s: CommitSink = .{ .mode = .staged, .fail_begin_once = true };
+            var run_state: c.Run = .{ .plan = &plan };
+            try drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start }, &run_state, s.sink());
+            try t.expectEqual(@as(usize, 2), s.begins);
+            try t.expectEqual(@as(usize, 1), s.aborts);
+            try t.expectEqual(@as(usize, 1), s.commits);
+        }
+
+        // 2b: staged commit OOM retries cleanly.
+        {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+            Bench.current = &bench;
+            var s: CommitSink = .{ .mode = .staged, .fail_commit_once = true };
+            var run_state: c.Run = .{ .plan = &plan };
+            try drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start }, &run_state, s.sink());
+            try t.expectEqual(@as(usize, 2), s.begins);
+            try t.expectEqual(@as(usize, 1), s.aborts);
+            try t.expectEqual(@as(usize, 1), s.commits);
+        }
+
+        // 2c: irreversible failure right after header closes retry (only 1 attempt, 1 header).
+        {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+            Bench.current = &bench;
+            var s: CommitSink = .{ .mode = .irreversible, .fail_after_header = true };
+            var run_state: c.Run = .{ .plan = &plan };
+            try t.expectError(error.OutOfMemory, drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start }, &run_state, s.sink()));
+            try t.expectEqual(@as(usize, 1), s.begins);
+            try t.expectEqual(@as(usize, 1), s.headers);
+            try t.expectEqual(@as(usize, 1), s.aborts);
+        }
+
+        // 2d: irreversible empty-result commit failure is terminal (no retry, 1 header).
+        {
+            const empty_file: File = &.{};
+            var bench: Bench = .{ .disk = .{ .files = &.{empty_file} } };
+            Bench.current = &bench;
+            var s: CommitSink = .{ .mode = .irreversible, .fail_commit_once = true };
+            var run_state: c.Run = .{ .plan = &plan };
+            try t.expectError(error.OutOfMemory, drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start }, &run_state, s.sink()));
+            try t.expectEqual(@as(usize, 1), s.begins);
+            try t.expectEqual(@as(usize, 1), s.headers);
+            try t.expectEqual(@as(usize, 1), s.aborts);
+        }
     }
 }

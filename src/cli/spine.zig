@@ -127,6 +127,29 @@ fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format
     };
 }
 
+const FdTarget = struct {
+    fd: zpq.local_fs.fd_t,
+    seekable: bool,
+
+    fn target(self: *FdTarget) spine.parquet.Target {
+        return .{
+            .ctx = self,
+            .write = write,
+            .reset = if (self.seekable) reset else null,
+        };
+    }
+
+    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *FdTarget = @ptrCast(@alignCast(ctx));
+        try zpq.local_fs.writeAll(self.fd, bytes);
+    }
+
+    fn reset(ctx: *anyopaque) anyerror!void {
+        const self: *FdTarget = @ptrCast(@alignCast(ctx));
+        try zpq.local_fs.truncateToStart(self.fd);
+    }
+};
+
 fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag: *zpq.core.diag.Diag) !usize {
     switch (format) {
         .jsonl => {
@@ -142,11 +165,10 @@ fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag:
             return q.run(gpa, out.open(q.schema(), diag));
         },
         .parquet => {
-            const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
+            var dst: FdTarget = .{ .fd = std.Io.File.stdout().handle, .seekable = false };
+            var file = spine.parquet.ParquetSink.initTarget(q.schema(), dst.target());
             defer file.deinit();
-            const attempt = try q.run(gpa, file.sink());
-            try zpq.local_fs.writeAll(std.Io.File.stdout().handle, file.committed);
-            return attempt;
+            return q.run(gpa, file.sink());
         },
     }
 }
@@ -188,11 +210,10 @@ fn toFile(
     };
     const fd = publication.fd orelse return error.BadOutputUrl;
     const attempt = if (format == .parquet) blk: {
-        const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
+        var dst: FdTarget = .{ .fd = fd, .seekable = true };
+        var file = spine.parquet.ParquetSink.initTarget(q.schema(), dst.target());
         defer file.deinit();
-        const att = try q.run(gpa, file.sink());
-        try zpq.local_fs.writeAll(fd, file.committed);
-        break :blk att;
+        break :blk try q.run(gpa, file.sink());
     } else blk: {
         var buf: [4096]u8 = undefined;
         var fw = FdWriter.init(fd, &buf);

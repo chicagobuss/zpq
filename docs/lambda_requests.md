@@ -33,8 +33,8 @@ the CLI flags of the same name.
 A `columns` entry is one name, commas included; entries are trimmed, and empty entries or an empty array mean no
 projection. Every field may be `null`, which means absent. Unknown fields are ignored; the parser skips them
 without building them, so they cost no memory. With `aggregate` or `group_by` the response is the aggregate JSON;
-otherwise with `output_url` it is the write summary. A request with neither gets the older single-file diagnostic
-answer for its first input.
+otherwise with `output_url` it is the write summary. The two together are refused: an aggregate's answer goes into the
+response only. A request with neither gets the older single-file diagnostic answer for its first input.
 
 ### Splitting a file across workers
 
@@ -82,6 +82,10 @@ parsing. The answer is the aggregate response plus:
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
+Every field below is always there, but not all of them are measured. Those that aren't are 0 (`false` for the two
+`_stopped`): all of `wall_ms`, for which `total_ms` stands in, `cols_stat_pruned`, and in `membership` everything but
+`bloom_pruned` and `dict_pruned`.
+
 **Aggregate** (`aggregate` or `group_by` set):
 
 | Field | Meaning |
@@ -93,7 +97,7 @@ Every response is one JSON object. Durations are whole milliseconds; `pool`, `wa
 | `agg` | The answer: an object of alias → value, or with `group_by` an array of such objects, one per group. |
 | `total_ms` | Time inside the handler. |
 | `wall_ms` | Wall-clock phases in ms: `open`, `parse`, `scan`, `footer`. |
-| `worker_ms` | Each scan step summed over the workers, in ms: `decode`, `filter`, `fold`, `encode` (0), `sink`. With N workers a step can reach N times `wall_ms.scan`. |
+| `worker_ms` | Each scan step summed over the workers, in ms: `decode`, `filter`, `fold`, `encode` (0), `sink`. With N workers a step can reach N times `total_ms`. |
 | `membership` | Bloom filter and dictionary pruning, below. |
 | `pool` | Connection pool counters, below. |
 

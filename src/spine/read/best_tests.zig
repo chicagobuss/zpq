@@ -50,6 +50,8 @@ test "spine read: best first, no later segment holds more than the reader said" 
     var seen: Seen = .{};
     while (try files.next(t.io)) |file| {
         if (!std.mem.endsWith(u8, file.name, ".parquet")) continue;
+        // Damaged on purpose, and its footer isn't true of the timestamps either.
+        if (std.mem.eql(u8, file.name, "uint8_out_of_range.parquet")) continue;
         const name = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{file.name});
         const src = read.describe(null, a, name) catch continue;
         const facts = src.facts orelse continue;

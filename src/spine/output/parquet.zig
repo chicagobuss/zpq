@@ -271,28 +271,66 @@ pub const ParquetSink = struct {
         try self.flushTiles();
         const fa = self.footerAllocator();
 
-        // Validate all chunk offsets, clone metadata, and reserve row_groups BEFORE emitting external bytes.
+        // Pass 1: validate every column chunk's pages and prepare footer metadata BEFORE emitting any bytes.
         const src_cols = g.rg.columns.items;
+        for (src_cols) |*src_col| {
+            _, const bytes = try chunkOf(f, g, src_col);
+            try validateChunkPages(bytes);
+        }
         try self.row_groups.ensureUnusedCapacity(self.alloc(), 1);
         const rg_clone = try frame.cloneRowGroup(fa, g.rg);
         for (src_cols, rg_clone.columns.items, self.out_schema) |*src_col, *dst_col, field| {
-            _ = try chunkOf(f, g, src_col);
-            if (fastpath.writerPolicy(src_col, g.meta) != .trust) {
-                if (dst_col.meta_data) |*dm| dm.statistics = null;
-            }
+            const policy = fastpath.writerPolicy(src_col, g.meta);
             if (dst_col.meta_data) |*dm| {
+                if (policy != .trust) {
+                    if (dm.statistics) |st| {
+                        const pair = if (st.min_value != null and st.max_value != null)
+                            [2]?[]const u8{ st.min_value, st.max_value }
+                        else
+                            [2]?[]const u8{ st.min, st.max };
+                        if (!policy.accepts(pair[0], pair[1])) dm.statistics = null;
+                    }
+                }
                 const path = try fa.alloc([]const u8, 1);
                 path[0] = try fa.dupe(u8, field.name);
                 dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
             }
         }
 
+        // Pass 2: stream every chunk directly to the output target without buffering the row group in memory.
         try self.ensureHeader();
+        var sink_out: SinkOut = .{ .sink = self };
         for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| {
             const from, const bytes = try chunkOf(f, g, src_col);
-            const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
-            try self.emitBytes(bytes);
-            dst_col.* = fastpath.shiftChunk(dst_col, delta);
+            const policy = fastpath.writerPolicy(src_col, g.meta);
+            if (policy == .trust) {
+                const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
+                try self.emitBytes(bytes);
+                dst_col.* = fastpath.shiftChunk(dst_col, delta);
+            } else {
+                var rel_src = fastpath.shiftChunk(src_col, -@as(i64, @intCast(g.byte_origin)));
+                rel_src.meta_data.?.writer_stats = policy;
+                const rewritten = try fastpath.copyPolicyChunk(fa, &sink_out, f.bytes, &rel_src, false);
+                dst_col.file_offset = rewritten.file_offset;
+                if (dst_col.meta_data) |*dm| {
+                    const rm = rewritten.meta_data.?;
+                    dm.data_page_offset = rm.data_page_offset;
+                    dm.dictionary_page_offset = rm.dictionary_page_offset;
+                    dm.index_page_offset = rm.index_page_offset;
+                    dm.total_compressed_size = rm.total_compressed_size;
+                    dm.total_uncompressed_size = rm.total_uncompressed_size;
+                    dm.bloom_filter_offset = null;
+                    dm.bloom_filter_length = null;
+                }
+                dst_col.absent = &.{};
+                dst_col.bloom_out = &.{};
+                dst_col.column_index_out = &.{};
+                dst_col.offset_index_out = &.{};
+                dst_col.offset_index_offset = null;
+                dst_col.offset_index_length = null;
+                dst_col.column_index_offset = null;
+                dst_col.column_index_length = null;
+            }
         }
 
         self.row_groups.appendAssumeCapacity(.{
@@ -562,6 +600,45 @@ fn chunkOf(f: C.Frame, g: *const frame.RawRowGroup, col: *const schema.ColumnChu
     if (at.start < g.byte_origin) return error.InvalidColumnOffsets;
     return .{ at.start, f.bytes[at.start - g.byte_origin ..][0..at.len] };
 }
+
+fn validateChunkPages(bytes: []const u8) !void {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        var reader = thrift.Reader.init(bytes[pos..]);
+        const h = try schema.PageHeader.read(&reader);
+        if (h.compressed_page_size < 0 or h.uncompressed_page_size < 0) return error.BadPageHeader;
+        const body_size: usize = @intCast(h.compressed_page_size);
+        if (body_size > bytes.len - pos - reader.pos) return error.TruncatedPage;
+        pos += reader.pos + body_size;
+    }
+}
+
+const SinkOut = struct {
+    sink: *ParquetSink,
+
+    pub fn pos(self: *const SinkOut) usize {
+        return self.sink.bytes_written;
+    }
+
+    pub fn write(self: *SinkOut, data: []const u8) !void {
+        try self.sink.emitBytes(data);
+    }
+
+    pub fn pad(self: *SinkOut, n: usize) !void {
+        const zeros: [4096]u8 = @splat(0);
+        var left = n;
+        while (left > 0) {
+            const chunk = @min(left, zeros.len);
+            try self.sink.emitBytes(zeros[0..chunk]);
+            left -= chunk;
+        }
+    }
+
+    pub fn copyRange(self: *SinkOut, _: ?std.posix.fd_t, _: u64, data: []const u8) !usize {
+        try self.sink.emitBytes(data);
+        return 0;
+    }
+};
 
 fn estimatedRowSetBytes(tiles: *const rows.RowSet, out_schema: C.Schema) usize {
     var row_width: usize = 8; // Position
@@ -1500,5 +1577,281 @@ test "parquet output: where row groups end depends on the rows alone, and with m
         try t.expect(large.ends.len < small.ends.len);
         try t.expect(large.peak > small.peak);
         for (large.ends) |end| try t.expect(std.mem.indexOfScalar(usize, small.ends, end) != null);
+    }
+}
+
+test "parquet output: raw copy rejects truncated pages and strips untrusted page-header statistics" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{.{ .name = "s", .meaning = .text, .nullable = false }};
+
+    const makeFile = struct {
+        fn go(alloc: Allocator, created_by: []const u8, claimed_compressed: i32, payload: []const u8, with_stats: bool) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+
+            var hdr_w = thrift.Writer.init(aa);
+            hdr_w.writeStructBegin();
+            try hdr_w.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+            try hdr_w.writeFieldI32(2, @intCast(payload.len));
+            try hdr_w.writeFieldI32(3, claimed_compressed);
+            try hdr_w.writeFieldBegin(.Struct, 5);
+            hdr_w.writeStructBegin();
+            try hdr_w.writeFieldI32(1, 1);
+            try hdr_w.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+            try hdr_w.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+            try hdr_w.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+            if (with_stats) {
+                try hdr_w.writeFieldBegin(.Struct, 5);
+                hdr_w.writeStructBegin();
+                try hdr_w.writeFieldString(1, "z");
+                try hdr_w.writeFieldString(2, "a");
+                try hdr_w.writeStructEnd();
+            }
+            try hdr_w.writeStructEnd();
+            try hdr_w.writeStructEnd();
+
+            const chunk = try std.mem.concat(aa, u8, &.{ hdr_w.bytes(), payload });
+            const elems = try buildSchemaElements(aa, &out_schema);
+            const path = try aa.alloc([]const u8, 1);
+            path[0] = "s";
+            var encs = std.ArrayList(schema.Encoding).empty;
+            try encs.append(aa, .PLAIN);
+            const chunks = try aa.alloc(schema.ColumnChunk, 1);
+            chunks[0] = .{
+                .file_path = null,
+                .file_offset = magic.len,
+                .meta_data = .{
+                    .type = .BYTE_ARRAY,
+                    .encodings = encs,
+                    .path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path),
+                    .codec = .UNCOMPRESSED,
+                    .num_values = 1,
+                    .total_uncompressed_size = @intCast(chunk.len),
+                    .total_compressed_size = @intCast(chunk.len),
+                    .data_page_offset = magic.len,
+                    .dictionary_page_offset = null,
+                    .index_page_offset = null,
+                    .statistics = if (with_stats) .{ .min = "a", .max = "z" } else null,
+                    .encoding_stats = null,
+                },
+            };
+            var rgs = std.ArrayList(schema.RowGroup).empty;
+            try rgs.append(aa, .{
+                .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(chunks),
+                .total_byte_size = @intCast(chunk.len),
+                .num_rows = 1,
+            });
+            const fmd: schema.FileMetaData = .{
+                .version = 2,
+                .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(elems),
+                .num_rows = 1,
+                .created_by = created_by,
+                .row_groups = rgs,
+            };
+            var tw = thrift.Writer.init(aa);
+            try fmd.write(&tw);
+            var len_le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_le, @intCast(tw.bytes().len), .little);
+            return std.mem.concat(alloc, u8, &.{ &magic, chunk, tw.bytes(), &len_le, &magic });
+        }
+    }.go;
+
+    const payload = "\x02\x00\x00\x00hi";
+
+    // 1. Truncated page under both trusted and untrusted writers refuses with TruncatedPage and emits zero bytes.
+    for ([_][]const u8{ schema.ZPQ_CREATED_BY, "parquet-mr version 1.6.0" }) |writer_name| {
+        const bad = try makeFile(a, writer_name, @intCast(payload.len + 10), payload, false);
+        defer a.free(bad);
+        var meta = try metadata.open(a, bad);
+        defer meta.deinit(a);
+        const f = try makeFrameForRg(bad, &meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        try t.expectError(error.TruncatedPage, ps.sink().write(ps.sink().ctx, offer));
+        try t.expectEqual(@as(usize, 0), ps.bytes_written);
+        try t.expect(!ps.dirty);
+        try t.expectEqual(@as(usize, 0), ps.mem_buf.items.len);
+    }
+
+    // 2. Valid parquet-mr BYTE_ARRAY chunk strips untrusted page-header and footer statistics while remaining readable.
+    {
+        const good = try makeFile(a, "parquet-mr version 1.6.0", @intCast(payload.len), payload, true);
+        defer a.free(good);
+        var meta = try metadata.open(a, good);
+        defer meta.deinit(a);
+        const f = try makeFrameForRg(good, &meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        try ps.sink().write(ps.sink().ctx, offer);
+        try ps.sink().commit(ps.sink().ctx);
+
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        const cm = dm.row_groups.items[0].columns.items[0].meta_data.?;
+        try t.expect(cm.statistics == null);
+        const rng = fastpath.chunkRange(&cm, ps.committed.len).?;
+        const out_chunk = ps.committed[rng.start .. rng.start + rng.len];
+        var hdr_r = thrift.Reader.init(out_chunk);
+        const out_hdr = try schema.PageHeader.read(&hdr_r);
+        try t.expectEqual(@as(i32, @intCast(payload.len)), out_hdr.compressed_page_size);
+        try t.expectEqualSlices(u8, payload, out_chunk[hdr_r.pos..][0..payload.len]);
+        // Confirm page-header statistics were stripped (header is strictly shorter than source header).
+        const src_cm = meta.row_groups.items[0].columns.items[0].meta_data.?;
+        const src_rng = fastpath.chunkRange(&src_cm, good.len).?;
+        var src_r = thrift.Reader.init(good[src_rng.start .. src_rng.start + src_rng.len]);
+        _ = try schema.PageHeader.read(&src_r);
+        try t.expect(hdr_r.pos < src_r.pos);
+    }
+}
+
+test "parquet output: untrusted multi-RG raw copy streams without buffering row groups" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+    const out_schema = [_]C.Field{.{ .name = "s", .meaning = .text, .nullable = false }};
+    const num_rgs = 4;
+    const rows_per_rg = 8192;
+    const val = "0123456789abcdef"; // 16 bytes -> 20 bytes/row -> ~160 KiB payload per RG
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var payload: std.ArrayList(u8) = .empty;
+    for (0..rows_per_rg) |_| {
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(val.len), .little);
+        try payload.appendSlice(aa, &len_le);
+        try payload.appendSlice(aa, val);
+    }
+
+    var hdr_w = thrift.Writer.init(aa);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+    try hdr_w.writeFieldI32(2, @intCast(payload.items.len));
+    try hdr_w.writeFieldI32(3, @intCast(payload.items.len));
+    try hdr_w.writeFieldBegin(.Struct, 5);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldI32(1, rows_per_rg);
+    try hdr_w.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+    try hdr_w.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+    try hdr_w.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+    try hdr_w.writeFieldBegin(.Struct, 5);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldString(1, "zzz");
+    try hdr_w.writeFieldString(2, "aaa");
+    try hdr_w.writeStructEnd();
+    try hdr_w.writeStructEnd();
+    try hdr_w.writeStructEnd();
+    const chunk = try std.mem.concat(aa, u8, &.{ hdr_w.bytes(), payload.items });
+
+    var file_buf: std.ArrayList(u8) = .empty;
+    defer file_buf.deinit(a);
+    try file_buf.appendSlice(a, &magic);
+
+    const elems = try buildSchemaElements(aa, &out_schema);
+    var rgs = std.ArrayList(schema.RowGroup).empty;
+    for (0..num_rgs) |_| {
+        const pos: i64 = @intCast(file_buf.items.len);
+        try file_buf.appendSlice(a, chunk);
+        const path = try aa.alloc([]const u8, 1);
+        path[0] = "s";
+        var encs = std.ArrayList(schema.Encoding).empty;
+        try encs.append(aa, .PLAIN);
+        const chunks = try aa.alloc(schema.ColumnChunk, 1);
+        chunks[0] = .{
+            .file_path = null,
+            .file_offset = pos,
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = encs,
+                .path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path),
+                .codec = .UNCOMPRESSED,
+                .num_values = rows_per_rg,
+                .total_uncompressed_size = @intCast(chunk.len),
+                .total_compressed_size = @intCast(chunk.len),
+                .data_page_offset = pos,
+                .dictionary_page_offset = null,
+                .index_page_offset = null,
+                .statistics = .{ .min = "aaa", .max = "zzz" },
+                .encoding_stats = null,
+            },
+        };
+        try rgs.append(aa, .{
+            .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(chunks),
+            .total_byte_size = @intCast(chunk.len),
+            .num_rows = rows_per_rg,
+        });
+    }
+    const fmd: schema.FileMetaData = .{
+        .version = 2,
+        .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(elems),
+        .num_rows = num_rgs * rows_per_rg,
+        .created_by = "parquet-mr version 1.6.0",
+        .row_groups = rgs,
+    };
+    var tw = thrift.Writer.init(aa);
+    try fmd.write(&tw);
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, @intCast(tw.bytes().len), .little);
+    try file_buf.appendSlice(a, tw.bytes());
+    try file_buf.appendSlice(a, &len_le);
+    try file_buf.appendSlice(a, &magic);
+
+    var src_meta = try metadata.open(a, file_buf.items);
+    defer src_meta.deinit(a);
+
+    const Memory = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+    var target: Memory = .{};
+    defer target.bytes.deinit(a);
+
+    var budget: ledger.SharedBudget = .{ .limit = 64 * 1024 };
+    var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+    var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
+    defer ps.deinit();
+    const s = ps.sink();
+    try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+
+    for (0..num_rgs) |rg_i| {
+        const f = try makeFrameForRg(file_buf.items, &src_meta, rg_i);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+        try s.write(s.ctx, offer);
+    }
+    try s.commit(s.ctx);
+
+    try t.expectEqual(@as(usize, num_rgs), ps.raw_rgs_copied);
+    try t.expectEqual(@as(usize, 0), ps.tile_rgs_encoded);
+    try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    try t.expect(budget.peak.load(.monotonic) < 32 * 1024);
+
+    var dm = try metadata.open(a, target.bytes.items);
+    defer dm.deinit(a);
+    try t.expectEqual(@as(usize, num_rgs), dm.row_groups.items.len);
+    try t.expectEqual(@as(i64, num_rgs * rows_per_rg), dm.num_rows);
+    for (0..num_rgs) |rg_i| {
+        const cm = dm.row_groups.items[rg_i].columns.items[0].meta_data.?;
+        try t.expect(cm.statistics == null);
+        const rng = fastpath.chunkRange(&cm, target.bytes.items.len).?;
+        const out_chunk = target.bytes.items[rng.start .. rng.start + rng.len];
+        var hdr_r = thrift.Reader.init(out_chunk);
+        const out_hdr = try schema.PageHeader.read(&hdr_r);
+        try t.expectEqual(@as(i32, @intCast(payload.items.len)), out_hdr.compressed_page_size);
+        try t.expectEqualSlices(u8, payload.items, out_chunk[hdr_r.pos..][0..payload.items.len]);
+        try t.expect(hdr_r.pos < hdr_w.bytes().len);
     }
 }

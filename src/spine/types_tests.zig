@@ -2798,3 +2798,156 @@ test "spine types: Parquet layout fixes names, annotations, and storage before f
         try t.expectEqualStrings("{\"i\":1,\"d\":12.34}\n{\"i\":2,\"d\":-0.01}\n", got);
     }
 }
+
+test "spine types: untrusted multi-RG raw copy succeeds slightly above one row group budget" {
+    const t = std.testing;
+    const a = t.allocator;
+    const thrift = @import("../core/thrift.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const num_rgs = 4;
+    const rows_per_rg = 25_000;
+    const val = "0123456789abcdef"; // 16 bytes -> 20 bytes/row -> ~500 KiB payload per RG
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var payload: std.ArrayList(u8) = .empty;
+    for (0..rows_per_rg) |_| {
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(val.len), .little);
+        try payload.appendSlice(aa, &len_le);
+        try payload.appendSlice(aa, val);
+    }
+
+    var hdr_w = thrift.Writer.init(aa);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+    try hdr_w.writeFieldI32(2, @intCast(payload.items.len));
+    try hdr_w.writeFieldI32(3, @intCast(payload.items.len));
+    try hdr_w.writeFieldBegin(.Struct, 5);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldI32(1, rows_per_rg);
+    try hdr_w.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+    try hdr_w.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+    try hdr_w.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+    try hdr_w.writeFieldBegin(.Struct, 5);
+    hdr_w.writeStructBegin();
+    try hdr_w.writeFieldString(1, "zzz");
+    try hdr_w.writeFieldString(2, "aaa");
+    try hdr_w.writeStructEnd();
+    try hdr_w.writeStructEnd();
+    try hdr_w.writeStructEnd();
+    const chunk = try std.mem.concat(aa, u8, &.{ hdr_w.bytes(), payload.items });
+
+    const magic = [_]u8{ 'P', 'A', 'R', '1' };
+    var file_buf: std.ArrayList(u8) = .empty;
+    defer file_buf.deinit(a);
+    try file_buf.appendSlice(a, &magic);
+
+    const elems = try aa.alloc(schema.SchemaElement, 2);
+    elems[0] = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null };
+    elems[1] = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .converted_type = .UTF8, .logical_type = .{ .STRING = .{} }, .scale = null, .precision = null, .field_id = null };
+
+    var rgs = std.ArrayList(schema.RowGroup).empty;
+    for (0..num_rgs) |_| {
+        const pos: i64 = @intCast(file_buf.items.len);
+        try file_buf.appendSlice(a, chunk);
+        const path = try aa.alloc([]const u8, 1);
+        path[0] = "s";
+        var encs = std.ArrayList(schema.Encoding).empty;
+        try encs.append(aa, .PLAIN);
+        const chunks = try aa.alloc(schema.ColumnChunk, 1);
+        chunks[0] = .{
+            .file_path = null,
+            .file_offset = pos,
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = encs,
+                .path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path),
+                .codec = .UNCOMPRESSED,
+                .num_values = rows_per_rg,
+                .total_uncompressed_size = @intCast(chunk.len),
+                .total_compressed_size = @intCast(chunk.len),
+                .data_page_offset = pos,
+                .dictionary_page_offset = null,
+                .index_page_offset = null,
+                .statistics = .{ .min = "aaa", .max = "zzz" },
+                .encoding_stats = null,
+            },
+        };
+        try rgs.append(aa, .{
+            .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(chunks),
+            .total_byte_size = @intCast(chunk.len),
+            .num_rows = rows_per_rg,
+        });
+    }
+    const fmd: schema.FileMetaData = .{
+        .version = 2,
+        .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(elems),
+        .num_rows = num_rgs * rows_per_rg,
+        .created_by = "parquet-mr version 1.6.0",
+        .row_groups = rgs,
+    };
+    var tw = thrift.Writer.init(aa);
+    try fmd.write(&tw);
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, @intCast(tw.bytes().len), .little);
+    try file_buf.appendSlice(a, tw.bytes());
+    try file_buf.appendSlice(a, &len_le);
+    try file_buf.appendSlice(a, &magic);
+
+    try tmp.dir.writeFile(futex_io, .{ .sub_path = "untrusted_4rg.parquet", .data = file_buf.items });
+    const in_path = try tmp.dir.realPathFileAlloc(futex_io, "untrusted_4rg.parquet", a);
+    defer a.free(in_path);
+    const sql = try std.fmt.allocPrint(a, "SELECT s FROM '{s}'", .{in_path});
+    defer a.free(sql);
+
+    const Memory = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+    var target: Memory = .{};
+    defer target.bytes.deinit(a);
+
+    // Budget slightly above 1 row group (~500 KiB) and strictly below 2 row groups (~1 MiB).
+    const limit = chunk.len + 256 * 1024;
+    try t.expect(limit < 2 * chunk.len);
+    var q: Query = undefined;
+    try q.init(a, sql, .{ .workers = 1, .all_workers = true, .copies = true, .memory = limit }, null, null);
+    defer q.deinit();
+    var ps = parquet_out.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &target, .write = Memory.write });
+    defer ps.deinit();
+    _ = try q.run(a, ps.sink());
+
+    try t.expectEqual(@as(usize, num_rgs), ps.raw_rgs_copied);
+    try t.expectEqual(@as(usize, 0), ps.tile_rgs_encoded);
+
+    var dm = try metadata.open(a, target.bytes.items);
+    defer dm.deinit(a);
+    try t.expectEqual(@as(usize, num_rgs), dm.row_groups.items.len);
+    try t.expectEqual(@as(i64, num_rgs * rows_per_rg), dm.num_rows);
+    for (0..num_rgs) |rg_i| {
+        const cm = dm.row_groups.items[rg_i].columns.items[0].meta_data.?;
+        try t.expect(cm.statistics == null);
+        const rng = fastpath.chunkRange(&cm, target.bytes.items.len).?;
+        const out_chunk = target.bytes.items[rng.start .. rng.start + rng.len];
+        var hdr_r = thrift.Reader.init(out_chunk);
+        _ = try schema.PageHeader.read(&hdr_r);
+        try t.expect(hdr_r.pos < hdr_w.bytes().len);
+    }
+
+    try tmp.dir.writeFile(futex_io, .{ .sub_path = "untrusted_4rg_out.parquet", .data = target.bytes.items });
+    const out_path = try tmp.dir.realPathFileAlloc(futex_io, "untrusted_4rg_out.parquet", a);
+    defer a.free(out_path);
+    const count_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{out_path});
+    defer a.free(count_sql);
+    const got = try runJsonl(a, count_sql, 1);
+    defer a.free(got);
+    try t.expectEqualStrings("{\"n\":100000}\n", got);
+}

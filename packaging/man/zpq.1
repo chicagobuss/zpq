@@ -250,6 +250,8 @@ usage:
            \-g \-\-group\-by, \-s \-\-select, \-j \-\-threads, \-q \-\-query.
   Global: \-\-help / \-h, \-\-version / \-V.
   Inputs: quote basename * globs; directory wildcards are unsupported.
-  schema takes one local path or s3:// URL; query/inspect accept globs.
+  Remote URLs: s3://bucket/key, az://container/blob, abfs[s]://c@acct.dfs...,
+  or https://<acct>.blob.core.windows.net/<container>/<blob>[?<sas>].
+  schema takes one local path or remote URL; query/inspect accept globs.
   inspect \-\-detail reads bounded page/index/Bloom metadata (8 MiB).
 .fi

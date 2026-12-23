@@ -95,6 +95,10 @@ test "semi join: an EXISTS under NOT and OR is asked in its turn" {
     // The division fails where `l.k` is 2, and `missing` is true there.
     try files.expect(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT (" ++ missing ++ " OR 6 // (l.k - 2) > 9)", "{\"v\":1}\n");
     try files.expectFailure(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT (6 // (l.k - 2) > 9 OR " ++ missing ++ ")", error.DivisionByZero);
+    // `l.k = 2` can't fail, so it is asked first wherever it stands. Then the division isn't asked of that row.
+    const found = "EXISTS (SELECT 1 FROM $o WHERE o.k = l.k AND o.v = 1)";
+    try files.expect(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT (" ++ found ++ " OR 6 // (l.k - 2) > 9 OR l.k = 2)", "{\"v\":3}\n");
+    try files.expect(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT " ++ found ++ " AND NOT 6 // (l.k - 2) > 9 AND NOT l.k = 2", "{\"v\":3}\n");
 }
 
 test "semi join: the order of the rows goes by the files, wherever it is asked" {

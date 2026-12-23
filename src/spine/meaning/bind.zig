@@ -1546,8 +1546,11 @@ const Binder = struct {
     /// The parts of a condition in a WHERE, if one of them asks another table. `NOT (EXISTS (...) OR x)` is two conditions.
     /// Everything else stays whole. By itself a part of it could be asked of more rows, and fail on one of them.
     fn apart(b: *Binder, node: *Node) ![]const *Node {
-        const split = try tree.conditions(b.arena, b.programs.parse, node);
-        for (split) |part| if (asksTable(part)) return split;
+        // The parts of an AND are conditions by themselves already.
+        if (tree.negatedBy(node) != null) {
+            const split = try tree.conditions(b.arena, b.programs.parse, node);
+            for (split) |part| if (asksTable(part)) return split;
+        }
         return b.arena.dupe(*Node, &.{node});
     }
 

@@ -114,8 +114,8 @@ pub const Detail = union(enum) {
     unsupported_type: Text,
     /// The query asks for something that can't be run yet: a clause or a function, by its name in SQL.
     unsupported: Text,
-    /// The query may use so many bytes, and no less than `needed` is enough. More may still not be.
-    memory: struct { needed: usize, limit: usize },
+    /// The query's memory limit refused a request that the query could not go on without.
+    memory: MemoryStop,
     /// A TIME column holds a value outside 00:00:00..24:00:00 in its unit.
     invalid_time: struct { value: i128 },
     /// Where this thread last decoded when the query failed: input `input`, row group `row_group` (0 the first), leaf
@@ -155,6 +155,74 @@ pub const LocalIoFailure = struct {
     errno: u16,
     offset: u64,
 };
+
+/// Where a query ran out of the memory it may use. It says how far the query came, not how much it needs, which nobody
+/// knows.
+pub const MemoryStop = struct {
+    limit: usize,
+    /// What the query held then, and what was asked for on top of it.
+    held: usize,
+    requested: usize,
+    /// What it was doing, such as "grouping" (static, may be empty).
+    doing: []const u8 = "",
+    /// How many row groups were done, of those it had to go through. Null if that isn't known.
+    row_groups: ?struct { done: u64, of: u64 } = null,
+
+    /// Two lines, the second one indented as a frontend indents the first.
+    pub fn format(self: MemoryStop, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("This attempt hit the {f} limit", .{Size{ .bytes = self.limit }});
+        if (self.doing.len > 0) try w.print(" while {s}", .{self.doing});
+        if (self.row_groups) |groups| if (groups.of > 1) {
+            if (groups.done == 0) {
+                try w.print(", in the first of {d} row groups", .{groups.of});
+            } else try w.print(", after {d} of {d} row groups", .{ groups.done, groups.of });
+        };
+        try w.print(".\n  It held {f} and requested another {f}.", .{ Size{ .bytes = self.held }, Size{ .bytes = self.requested } });
+    }
+
+    /// Rounded down, so that what was held never looks like more than the limit.
+    const Size = struct {
+        bytes: usize,
+
+        pub fn format(self: Size, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB" };
+            if (self.bytes < 1024) return w.print("{d} byte{s}", .{ self.bytes, if (self.bytes == 1) "" else "s" });
+            var unit: usize = 0;
+            var one: usize = 1024;
+            while (unit + 1 < units.len and self.bytes / one >= 1024) : (unit += 1) one *= 1024;
+            try w.print("{d}", .{self.bytes / one});
+            const tenths = self.bytes % one / (one / 1024) * 10 / 1024;
+            if (tenths > 0) try w.print(".{d}", .{tenths});
+            try w.print(" {s}", .{units[unit]});
+        }
+    };
+};
+
+test "the message of a memory limit says what is known and leaves out the rest" {
+    const mb = 1 << 20;
+    const cases = [_]struct { MemoryStop, []const u8 }{
+        .{
+            .{ .limit = 64 * mb, .held = 60 * mb, .requested = 8 * mb, .doing = "grouping", .row_groups = .{ .done = 31, .of = 64 } },
+            "This attempt hit the 64 MiB limit while grouping, after 31 of 64 row groups.\n  It held 60 MiB and requested another 8 MiB.",
+        },
+        .{
+            .{ .limit = 1536 * mb, .held = 1536 * mb - 1, .requested = 4097, .doing = "sorting", .row_groups = .{ .done = 0, .of = 2 } },
+            "This attempt hit the 1.5 GiB limit while sorting, in the first of 2 row groups.\n  It held 1.4 GiB and requested another 4 KiB.",
+        },
+        .{
+            .{ .limit = 1024, .held = 1, .requested = 1023, .doing = "reading", .row_groups = .{ .done = 0, .of = 1 } },
+            "This attempt hit the 1 KiB limit while reading.\n  It held 1 byte and requested another 1023 bytes.",
+        },
+        .{
+            .{ .limit = 10 * mb + 111 * 1024, .held = 0, .requested = std.math.maxInt(usize) },
+            "This attempt hit the 10.1 MiB limit.\n  It held 0 bytes and requested another 16777215.9 TiB.",
+        },
+    };
+    for (cases) |case| {
+        var buf: [300]u8 = undefined;
+        try std.testing.expectEqualStrings(case[1], try std.fmt.bufPrint(&buf, "{f}", .{case[0]}));
+    }
+}
 
 /// A failed S3 request, as reported to the user: the operation, the bucket and key, the phase it failed in, and the
 /// error or the status and S3 error code and message it was answered with.

@@ -9,6 +9,7 @@ const jsonl = @import("output/jsonl.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const read = @import("read.zig");
+const Diag = @import("../core/diag.zig").Diag;
 const Scratch = @import("../core/scratch.zig").Scratch;
 const work = @import("work.zig");
 const t = std.testing;
@@ -79,14 +80,14 @@ const queries = [_][]const u8{
 const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC LIMIT 1";
 
 /// How a plan ends.
-const Ran = struct { peak: usize, text: anyerror![]const u8 };
+const Ran = struct { peak: usize, text: anyerror![]const u8, stopped: ?c.Stopped };
 
 fn whole(a: std.mem.Allocator, q: *const query.Query, plan: *const c.Plan) Ran {
     var state: c.Run = .{ .plan = plan };
     var text: std.Io.Writer.Allocating = .init(a);
     var sink: jsonl.Sink = .init(q.schema(), &text.writer, null);
     const ran = drive.run(.{ .allocator = t.allocator, .open = Crowd.open, .start = work.start }, &state, sink.sink());
-    return .{ .peak = state.peak, .text = if (ran) |_| text.written() else |err| err };
+    return .{ .peak = state.peak, .text = if (ran) |_| text.written() else |err| err, .stopped = state.stopped };
 }
 
 /// The same if one of its attempts is all there is.
@@ -205,11 +206,47 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
                 }
                 const short = alone(a, &q, n, all.peak - 1);
                 try t.expectError(error.ExceededMemoryBudget, short.text);
+                const at = short.stopped.?;
+                try t.expect(at.held < all.peak and at.held + at.requested >= all.peak);
             }
         }
         // Without the quick way's own fixed attempt a limit between the two would be enough only by luck.
         if (form.ptr == hot.ptr) try t.expect(needs[0].? < needs[1].?);
     }
+}
+
+test "spine limits: a refusal says what the query was doing, and after how many row groups" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const all = try prepare(a, &tmp);
+    for ([_]struct { usize, []const u8 }{ .{ 5, "grouping" }, .{ 8, "sorting" } }) |case| for ([_]usize{ 1, 8 }) |workers| {
+        const which, const doing = case;
+        errdefer std.debug.print("{d} workers, {s}\n", .{ workers, queries[which] });
+        var settings: Settings = .{ .workers = workers, .memory = 1 << 30, .all_workers = true };
+        const limit = limit: {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, all[which], settings, null, null);
+            defer q.deinit();
+            break :limit alone(a, &q, q.plan.attempts.len - 1, none).peak * 3 / 4;
+        };
+        settings.memory = limit;
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        try q.init(t.allocator, all[which], settings, null, &diag);
+        defer q.deinit();
+        var text: std.Io.Writer.Allocating = .init(a);
+        var sink: jsonl.Sink = .init(q.schema(), &text.writer, null);
+        try t.expectError(error.ExceededMemoryBudget, q.run(t.allocator, sink.sink()));
+        const said = diag.detail.memory;
+        try t.expectEqual(limit, said.limit);
+        try t.expect(said.held <= limit and said.held + said.requested > limit);
+        try t.expectEqualStrings(doing, said.doing);
+        try t.expectEqual(rows_in_all / rows_per_group, said.row_groups.?.of);
+        try t.expect(said.row_groups.?.done > 0);
+    };
 }
 
 test "spine limits: a query succeeds from one limit on, the same for any number of workers" {

@@ -4,6 +4,20 @@ const std = @import("std");
 const c = @import("contract.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
+/// What a step does, to go on from "while".
+pub fn doing(op: c.Step.Op) []const u8 {
+    return switch (op) {
+        .read => "reading",
+        .rows => "working out expressions",
+        .group => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
+        .build => "making the table of a join",
+        .probe => "joining",
+        .sort => "sorting",
+        .window => "computing window functions",
+        .limit => "putting the rows in order",
+    };
+}
+
 pub const Explain = struct {
     out: *std.Io.Writer,
     programs: *const Programs,

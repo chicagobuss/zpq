@@ -14,11 +14,12 @@ const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
 const work = @import("work.zig");
+const explain = @import("explain.zig");
 
 pub const contract = c;
 pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
-pub const Explain = @import("explain.zig").Explain;
+pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
 pub const jsonl = @import("output/jsonl.zig");
 pub const json = @import("output/json.zig");
@@ -141,9 +142,12 @@ pub const Query = struct {
         };
         drive.run(host, &state, sink) catch |err| {
             const last = &q.plan.attempts[state.attempt];
-            if (err == error.ExceededMemoryBudget and last.budget.fixed) Diag.set(q.programs.diag, "", .{ .memory = .{
-                .needed = state.short,
+            if (state.stopped) |at| Diag.set(q.programs.diag, "", .{ .memory = .{
                 .limit = last.budget.peak,
+                .held = at.held,
+                .requested = at.requested,
+                .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
+                .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
             } });
             return err;
         };

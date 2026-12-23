@@ -277,6 +277,8 @@ pub const Bench = struct {
     last_steps: usize = 0,
     /// How many workers the group step had, and the last one.
     workers_of: [2]usize = .{ 0, 0 },
+    /// Where the last attempt ran out of memory, if it did.
+    stopped: ?c.Stopped = null,
     /// What the group step was lent, by attempt.
     lent: [2]c.Lease = undefined,
     out: Out = .{},
@@ -327,6 +329,7 @@ pub const Bench = struct {
             .start = start,
         };
         defer std.testing.expectEqual(0, bench.live.load(.monotonic)) catch unreachable;
+        defer bench.stopped = r.stopped;
         try drive.run(host, &r, bench.sink orelse bench.out.sink());
     }
 };
@@ -762,6 +765,66 @@ test "an attempt that proves nothing or runs out of memory is followed by the on
         try often(&bench, &attempts, error.DamagedPage);
         try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
     }
+}
+
+test "an attempt that runs out of memory says who asked for how much, and how far it had come" {
+    const file: File = &.{ &.{}, &.{rowsOf(&.{1})}, &.{rowsOf(&.{2})} };
+    const edges: []const c.Edge = &.{ .{ .reason = .proof, .target = 1 }, .{ .reason = .capacity, .target = 1 } };
+    var known = sources;
+    known[0].facts = .{ .segments = file.len };
+    for (each_worker_count) |workers| {
+        const attempts = [_]c.Attempt{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
+        const limit = attempts[1].budget.peak;
+        var bench: Bench = .{ .disk = .{ .files = &.{file} }, .sources = &known, .failing = 2, .failure = .out_of_memory };
+        try std.testing.expectError(error.ExceededMemoryBudget, bench.run(&attempts));
+        const at = bench.stopped.?;
+        try std.testing.expectEqual(c.StepId.of(6), at.step);
+        try std.testing.expectEqual(2 << 20, at.requested);
+        try std.testing.expect(at.held > 0 and at.held <= limit and at.held + at.requested > limit);
+        try std.testing.expectEqual(c.Stopped.Through{ .segments = 1, .of = file.len }, at.through);
+
+        // The files don't say how many segments they have.
+        bench.sources = &sources;
+        try std.testing.expectError(error.ExceededMemoryBudget, bench.run(&attempts));
+        try std.testing.expectEqual(null, bench.stopped.?.through);
+        // Several workers have no one place they came to.
+        bench.sources = &known;
+        try std.testing.expectError(error.ExceededMemoryBudget, bench.run(&.{attemptOf(summed, workers, &.{})}));
+        try std.testing.expectEqual(workers == 1, bench.stopped.?.through != null);
+
+        // The next attempt came through, or ended for another reason.
+        bench.failing = 1;
+        try bench.run(&attempts);
+        try std.testing.expectEqual(null, bench.stopped);
+        bench.failing = 2;
+        bench.failure = .not_proven;
+        try std.testing.expectError(error.NotProven, bench.run(&attempts));
+        try std.testing.expectEqual(null, bench.stopped);
+        bench.out.rows.deinit(std.testing.allocator);
+    }
+}
+
+test "what the budget has nothing to do with isn't said to be its refusal" {
+    const nothing = struct {
+        fn begin(_: *anyopaque, _: c.Lease) !void {
+            return error.OutOfMemory;
+        }
+        fn greedy(_: *anyopaque, lease: c.Lease) !void {
+            lease.allocator.free(try lease.allocator.alloc(u8, 2 << 20));
+        }
+    };
+    var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+    var sink = bench.out.sink();
+    bench.sink = sink;
+    bench.sink.?.begin = nothing.begin;
+    try std.testing.expectError(error.OutOfMemory, bench.run(&.{attemptOf(summed, 1, &.{})}));
+    try std.testing.expectEqual(null, bench.stopped);
+    // A sink's request is nobody's step.
+    sink.begin = nothing.greedy;
+    bench.sink = sink;
+    try std.testing.expectError(error.ExceededMemoryBudget, bench.run(&.{attemptOf(summed, 1, &.{})}));
+    try std.testing.expectEqual(null, bench.stopped.?.step);
+    try std.testing.expectEqual(2 << 20, bench.stopped.?.requested);
 }
 
 test "rows that are out stay out, and the next attempt writes only what comes after them" {

@@ -577,10 +577,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         error.WindowTooManyRows => diagnosticPrint("zpq query: a window over more than 4294967294 rows is not supported\n", .{}),
         error.WindowArgumentType => diagnosticPrint("zpq query: this window function does not take that type (SUM and AVG take signed integers, DECIMAL, FLOAT and DOUBLE; TIMESTAMP, including INT96, is unsupported)\n", .{}),
         error.ForcedRowSortUnsupported => diagnosticPrint("zpq query: forced row sort cannot serve this query\n", .{}),
-        error.ExceededMemoryBudget => diagnosticPrint(
-            "zpq query: the query needs more memory than --max-memory allows\n",
-            .{},
-        ),
+        error.ExceededMemoryBudget => {
+            diagnosticPrint("zpq query: the query needs more memory than --max-memory allows\n", .{});
+            if (diag.detail == .memory) diagnosticPrint("  {f}\n", .{diag.detail.memory});
+        },
         error.DecodeExceededBudget => diagnosticPrint("zpq query: column decode exceeded --max-memory budget\n", .{}),
         error.NullableNotSupported => diagnosticPrint(
             "zpq query: nullable values are not supported in this expression\n",
@@ -1096,13 +1096,9 @@ fn printDetail(diag: *const Diag) void {
             .{name},
         ),
         .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
-        .memory => |m| diagnosticPrint(
-            "the query takes at least {d} bytes of memory, and --max-memory is {d}\n",
-            .{ m.needed, m.limit },
-        ),
         .unsupported => |what| diagnosticPrint("{s} can't be run here yet\n", .{what.get()}),
         // Printed with the error itself.
-        .nested_selected, .type_mismatch, .invalid_time => {},
+        .nested_selected, .type_mismatch, .invalid_time, .memory => {},
         .bare_non_boolean => |b| diagnosticPrint(
             "filter: `{s}` alone is a predicate only if it is BOOLEAN (it is {s}); compare it, e.g. `{s} != 0`\n",
             .{ name, b.type_name, name },

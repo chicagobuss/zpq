@@ -88,31 +88,30 @@ fn setback(reason: c.Reason) anyerror {
 
 /// One attempt on a ledger of its own. All it borrowed is back before the next one starts.
 fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
+    r.stopped = null;
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
-    var charged: ledger.Charged = .{ .child = host.allocator, .budget = &budget };
+    var refusal: ledger.Refusal = .{};
+    var own: ledger.Charged = .{ .child = host.allocator, .budget = &budget, .refusal_note = &refusal };
     defer std.debug.assert(budget.used.load(.monotonic) == 0);
     defer r.peak = budget.peak.load(.monotonic);
-    defer r.short = charged.wanted.load(.monotonic);
-    var arena: std.heap.ArenaAllocator = .init(charged.allocator());
+    var arena: std.heap.ArenaAllocator = .init(own.allocator());
     defer arena.deinit();
     var a: RunningAttempt = .{
         .host = host,
         .query = r,
         .spec = spec,
         .sink = sink,
-        .budget = &budget,
-        .memory = charged.allocator(),
+        .own = &own,
         .arena = arena.allocator(),
         .skip = r.written,
     };
-    var committed = false;
-    defer if (!committed) sink.abort(sink.ctx);
-    if (sink.begin) |begin| begin(sink.ctx, a.lease()) catch |err| return charged.refusal(err);
-    a.run() catch |err| return charged.refusal(err);
-    if (sink.mode != .staged) r.torn = true;
-    sink.commit(sink.ctx) catch |err| return charged.refusal(err);
-    if (sink.mode == .resumable) r.torn = false;
-    committed = true;
+    a.answer() catch |err| {
+        const refused = refusal.last;
+        sink.abort(sink.ctx);
+        if (err != error.OutOfMemory and err != error.ExceededMemoryBudget) return err;
+        r.stopped = a.stopped(refused orelse return err); // or it wasn't the budget that had no more
+        return error.ExceededMemoryBudget;
+    };
 }
 
 const RunningAttempt = struct {
@@ -120,9 +119,11 @@ const RunningAttempt = struct {
     query: *c.Run,
     spec: *const c.Attempt,
     sink: c.Sink,
-    budget: *ledger.SharedBudget,
-    /// What readers and steps allocate from. The driver's own lists are in `arena`.
-    memory: std.mem.Allocator,
+    /// What the driver and the sink allocate from, and by step what each reader and step does. All of it is one budget.
+    /// They are apart only to tell who asked for what was refused.
+    own: *ledger.Charged,
+    borrowed: []ledger.Charged = &.{},
+    /// The driver's own lists.
     arena: std.mem.Allocator,
     /// Both by step: what has been started, and what it sealed.
     running: []?c.RunningStep = &.{},
@@ -134,13 +135,37 @@ const RunningAttempt = struct {
     mask: []u64 = &.{},
     /// In the phase at hand.
     workers: usize = 1,
+    /// How far the arm came that ended the attempt.
+    through: ?c.Stopped.Through = null,
+
+    fn answer(a: *RunningAttempt) !void {
+        const sink = a.sink;
+        if (sink.begin) |begin| try begin(sink.ctx, a.lease(null));
+        try a.run();
+        if (sink.mode != .staged) a.query.torn = true;
+        try sink.commit(sink.ctx);
+        if (sink.mode == .resumable) a.query.torn = false;
+    }
+
+    fn stopped(a: *const RunningAttempt, last: ledger.Refusal.Request) c.Stopped {
+        return .{
+            .step = for (a.borrowed, 0..) |*charged, n| {
+                if (charged == last.who) break .of(n);
+            } else null,
+            .held = last.held,
+            .requested = last.requested,
+            .through = a.through,
+        };
+    }
 
     fn run(a: *RunningAttempt) !void {
+        a.borrowed = try a.arena.alloc(ledger.Charged, a.spec.steps.len);
+        @memset(a.borrowed, .{ .child = a.host.allocator, .budget = a.own.budget, .refusal_note = a.own.refusal_note });
         a.running = try a.arena.alloc(?c.RunningStep, a.spec.steps.len);
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);
         @memset(a.products, null);
-        a.mask = try a.arena.alloc(u64, a.lease().rows / 64);
+        a.mask = try a.arena.alloc(u64, a.lease(null).rows / 64);
         defer a.release(a.spec.phases.len);
 
         for (a.spec.phases, 1..) |spec, done| {
@@ -185,7 +210,7 @@ const RunningAttempt = struct {
         };
         if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
         if (a.workers == 1) return null;
-        return try encode(a.sink.ctx, a.lease(), a.workers);
+        return try encode(a.sink.ctx, a.lease(null), a.workers);
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
@@ -219,6 +244,9 @@ const RunningAttempt = struct {
         for (tasks[0..workers.len], workers) |*task, *w| task.* = .{ .work = w };
         @memset(tasks[workers.len..], .{ .pump = reader });
 
+        errdefer if (workers.len == 1) if (workers[0].at) |at| {
+            a.through = a.segmentsOf(spec.read, at);
+        };
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
 
@@ -228,6 +256,17 @@ const RunningAttempt = struct {
             for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) return err;
         }
         phase.before +|= shared.count.load(.monotonic);
+    }
+
+    /// So many segments of those that a read's files say they have. Null if that isn't known.
+    fn segmentsOf(a: *const RunningAttempt, id: c.StepId, done: usize) ?c.Stopped.Through {
+        const plan = switch (a.spec.steps[id.index()].op) {
+            .read => |plan| plan,
+            else => return null,
+        };
+        const facts = a.query.plan.bound.sources[plan.source.index()].facts orelse return null;
+        const all = facts.segments orelse return null;
+        return if (done < all) .{ .segments = done, .of = all } else null;
     }
 
     /// Whether another attempt can go on if memory runs out while rows go out. If none can, the last phase only hands
@@ -259,7 +298,7 @@ const RunningAttempt = struct {
         const products = try a.arena.alloc(c.Product, step.inputs.len);
         for (products, step.inputs) |*product, input| product.* = a.products[input.index()].?;
         const evaluator = a.query.plan.bound.evaluator;
-        const started = try a.host.start(step, products, a.lease(), a.workers, evaluator);
+        const started = try a.host.start(step, products, a.lease(id), a.workers, evaluator);
         a.running[id.index()] = started;
         return started;
     }
@@ -268,7 +307,7 @@ const RunningAttempt = struct {
     fn open(a: *RunningAttempt, id: c.StepId) !c.Reader {
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
-            else => return stored.open(a.products[id.index()].?, a.lease(), a.workers),
+            else => return stored.open(a.products[id.index()].?, a.lease(id), a.workers),
         };
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
         for (cuts, plan.cuts) |*cut, planned| if (planned == .keys_of) {
@@ -282,7 +321,7 @@ const RunningAttempt = struct {
             } };
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        return a.host.open(a.host.transport, a.lease(), source, plan, a.workers, cuts);
+        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts);
     }
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {
@@ -328,11 +367,13 @@ const RunningAttempt = struct {
         };
     }
 
-    /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have.
-    fn lease(a: *const RunningAttempt) c.Lease {
-        const least: c.Lease = .{ .allocator = a.memory, .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows };
+    /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have. `by`: null for the
+    /// driver and the sink.
+    fn lease(a: *const RunningAttempt, by: ?c.StepId) c.Lease {
+        const charged = if (by) |id| &a.borrowed[id.index()] else a.own;
+        const least: c.Lease = .{ .allocator = charged.allocator(), .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows };
         if (a.spec.budget.fixed) return least;
-        return .{ .allocator = a.memory, .bytes = @max(least.bytes, a.budget.available()) };
+        return .{ .allocator = least.allocator, .bytes = @max(least.bytes, charged.budget.available()) };
     }
 
     /// Free every step that no phase from `at` on reads or takes as an input.

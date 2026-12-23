@@ -153,7 +153,7 @@ pub const Budget = struct {
     fixed: bool = false,
 };
 /// What a reader or a step works with. The driver charges the allocator to one
-/// query budget.
+/// query budget, in the borrower's name.
 pub const Lease = struct {
     allocator: std.mem.Allocator,
     /// What a borrower takes the sizes of its buffers from. It promises
@@ -181,9 +181,24 @@ pub const Run = struct {
     torn: bool = false,
     /// The most memory this attempt has held at once, known when it ends.
     peak: usize = 0,
-    /// What it would have had to hold for the last memory it was refused, or 0.
-    /// If it was a fixed attempt that ended for that, no less is enough.
-    short: usize = 0,
+    /// Set if this attempt ended because its budget refused somebody memory.
+    stopped: ?Stopped = null,
+};
+/// Where an attempt ran out of memory. It says how far the attempt came, for
+/// the message, and not how much the query needs: nobody knows what the next
+/// request would have been.
+pub const Stopped = struct {
+    /// Whose request was refused. Null if it was the driver's or the sink's.
+    step: ?StepId,
+    /// What the attempt held in all at that moment, and what was asked for on
+    /// top of it.
+    held: usize,
+    requested: usize,
+    /// How many of its segments the arm at hand was through with, if that was
+    /// one worker's reading of files that say how many there are.
+    through: ?Through = null,
+
+    pub const Through = struct { segments: u64, of: u64 };
 };
 
 /// Arms concatenate in plan order. The driver numbers their segments in that

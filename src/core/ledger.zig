@@ -163,6 +163,25 @@ pub const SharedBudget = struct {
     }
 };
 
+/// The last request that was refused among all who share this. It is for a message, and nothing is decided by it.
+pub const Refusal = struct {
+    lock: std.Io.Mutex = .init,
+    last: ?Request = null,
+
+    pub const Request = struct {
+        who: *const Charged,
+        /// What the budget held then, and what was asked for on top.
+        held: usize,
+        requested: usize,
+    };
+
+    fn set(self: *Refusal, who: *const Charged, requested: usize) void {
+        self.lock.lockUncancelable(blocking.io);
+        defer self.lock.unlock(blocking.io);
+        self.last = .{ .who = who, .held = who.budget.used.load(.monotonic), .requested = requested };
+    }
+};
+
 /// An allocator that draws every byte it hands out from `budget` before asking `child`, and gives it back when the
 /// memory is freed: for memory whose size is only known as it is allocated (a merge's maps and lists, a sliced row
 /// group's pages). A refusal fails the allocation (`OutOfMemory`) and sets `refused`, which its owner turns into
@@ -174,8 +193,8 @@ pub const Charged = struct {
     child: std.mem.Allocator,
     budget: *SharedBudget,
     refused: std.atomic.Value(bool) = .init(false),
-    /// What the budget would have had to hold for the last request it refused.
-    wanted: std.atomic.Value(usize) = .init(0),
+    /// Where to note a refusal, for an owner who tells what memory ran out for. Several can share it.
+    refusal_note: ?*Refusal = null,
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
     /// Default false so arenas and ArrayLists draw the same peak bytes regardless of child allocator heap
@@ -199,7 +218,7 @@ pub const Charged = struct {
             if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
             return true;
         }
-        self.wanted.store(self.budget.used.load(.monotonic) +| n, .monotonic);
+        if (self.refusal_note) |note| note.set(self, n);
         self.refused.store(true, .monotonic);
         return false;
     }
@@ -261,13 +280,17 @@ pub const Charged = struct {
 
 test "Charged draws what it hands out, gives it back on free, and refuses past the budget" {
     var budget: SharedBudget = .{ .limit = 2000 };
-    var c: Charged = .{ .child = std.testing.allocator, .budget = &budget };
+    var note: Refusal = .{};
+    var c: Charged = .{ .child = std.testing.allocator, .budget = &budget, .refusal_note = &note };
     const a = c.allocator();
     const x = try a.alloc(u8, 600);
+    try std.testing.expectEqual(null, note.last);
     try std.testing.expectEqual(@as(usize, 600), budget.used.load(.monotonic));
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1500));
     try std.testing.expect(c.refused.load(.monotonic));
-    try std.testing.expectEqual(2100, c.wanted.load(.monotonic));
+    try std.testing.expectEqual(&c, note.last.?.who);
+    try std.testing.expectEqual(600, note.last.?.held);
+    try std.testing.expectEqual(1500, note.last.?.requested);
     try std.testing.expectEqual(error.ExceededMemoryBudget, c.refusal(error.OutOfMemory));
     try std.testing.expectEqual(error.Overflow, c.refusal(error.Overflow));
     try std.testing.expectEqual(@as(usize, 600), budget.used.load(.monotonic));

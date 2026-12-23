@@ -369,6 +369,11 @@ pub const BestFirst = struct {
     column: ColumnId,
     direction: @FieldType(SortKey, "direction"),
     nulls: @FieldType(SortKey, "nulls"),
+    /// LIMIT + OFFSET when every source row reaches this sort exactly once,
+    /// otherwise null. The reader may defer speculative work beyond a
+    /// promising prefix. Keep those visits in Rest and available in the same
+    /// order until the keeper reports enough.
+    wanted: ?usize = null,
 };
 pub const Window = struct {
     bytes: usize = 0,
@@ -438,7 +443,11 @@ pub const Tile = struct {
     /// Offset within this segment, including masked lanes. Fanout assigns
     /// consecutive output ordinals across tiles, resumes and padded rows.
     first: u64 = 0,
-    keep: []const u64 = &.{}, // empty means all kept
+    /// Empty means all lanes are kept. Excluded lanes must contain initialized values of their Zig storage type. Flat
+    /// text slices must remain readable for the tile's lifetime (use ""). Regardless of valid, an excluded lane may
+    /// hold an out-of-range dictionary code or a number outside its SQL type. Check keep before indexing by a code or
+    /// doing anything that could fail on that lane. Excluded lanes must never affect the result or cause an error.
+    keep: []const u64 = &.{},
     /// The matching rows step skips this predicate and clears the proof on use.
     passed_filter: ?ProgramId = null,
 
@@ -578,6 +587,13 @@ pub const Open = *const fn (
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
+    /// So many visits, the first ones, look sufficient for BestFirst.wanted by
+    /// their footers. It is positive, counts in this arm's visiting order, and
+    /// is a hint, not a promise about the answer: a footer can be incorrect.
+    /// Until all of them are through, the driver starts none after them, and
+    /// the reader fetches none of their data ahead of time. Then the others
+    /// follow as usual if the keeper still needs them. Null is no hint.
+    promising: ?usize = null,
     pub const VTable = struct {
         segment: *const fn (*anyopaque, usize, usize, u64) anyerror!bool,
         nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Offer,

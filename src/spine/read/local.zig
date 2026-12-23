@@ -254,5 +254,6 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
     };
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, r.share / 8) };
-    return .{ .ctx = r, .vtable = if (r.visits == null) &Local.vtable else &Local.best_first };
+    const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
+    return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };
 }

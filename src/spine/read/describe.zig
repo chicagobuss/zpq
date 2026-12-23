@@ -142,7 +142,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     return out;
 }
 
-fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
+pub fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
     if (e.isNullType()) return .null_only;
     if (schema.isFloat16(e.*)) return C.Meaning.float16;
     if (decimal.kindFromSchema(e)) |k| {

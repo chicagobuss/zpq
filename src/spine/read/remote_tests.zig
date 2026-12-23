@@ -237,6 +237,45 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
     }
     try t.expect(!try r.segment(0, 8, 0));
 }
+
+test "spine read: S3 fetches nothing ahead of time that may not be needed, and all of it once it is" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    var claims: [8][2]i64 = undefined;
+    for (&claims, 0..) |*one, g| one.* = @splat(@intCast(10 * g));
+    @import("best_tests.zig").claim(src, 0, &claims);
+    for ([_]struct { usize, ?usize }{ .{ 1, 1 }, .{ 500, 1 }, .{ 501, 2 }, .{ 1500, 3 }, .{ 3501, null } }) |case| {
+        const wanted, const promising = case;
+        var p = plan(8);
+        p.window.jobs = 1;
+        p.best_first = .{ .column = .of(0), .direction = .asc, .nulls = .last, .wanted = wanted };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{});
+        defer r.deinit();
+        try t.expectEqual(promising, r.promising);
+        const before = f.server.gets;
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        errdefer {
+            r.close();
+            pump.join();
+        }
+        for (0..8) |n| {
+            try t.expect(try r.segment(0, n, 0));
+            try t.expectEqual(n, (try r.nextTile(0, .{})).?.tile.segment);
+            try t.expect(try r.nextTile(0, .{}) == null);
+            if (n + 1 == promising) {
+                std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+                try t.expectEqual(n + 1, f.server.gets - before);
+            }
+        }
+        pump.join(); // it has asked for all there is, so it has woken up
+        try t.expectEqual(8, f.server.gets - before);
+        r.close();
+    }
+}
 fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
@@ -453,6 +492,38 @@ test "spine read: a row group too large to hold comes in strips with every value
         };
     }
     for (strip_tiles) |n| try t.expect(n > whole_tiles / 2);
+}
+
+test "spine read: DECIMAL and INT96 columns come in strips too" {
+    const parquet = @import("parquet.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each of the nine columns has a page of 1024 rows and one of 476 in each row group.
+    const path = "ci/fixtures/parquet/decimal_int96_page_index.parquet";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, a, .limited(1 << 20));
+    const src = try read.describe(null, a, path);
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const columns = try a.alloc(C.ColumnId, src.schema.len);
+    for (columns, 0..) |*id, i| id.* = .of(i);
+    for ([_]bool{ false, true }) |codes| {
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .mode = if (codes) .codes else .decoded };
+        const want: Dump = try .all(a, null, src, p, false);
+        var got: Dump = .{};
+        for (meta.row_groups.items, 0..) |*rg, n| {
+            const group: parquet.RowGroup = try .init(a, meta, n, rg, bytes.len, p);
+            const s = try @import("strip.zig").Strip.init(t.allocator, .{ .mapped = bytes }, group, p, 1);
+            defer s.deinit();
+            _ = try s.offer(a, p, 0, &.{});
+            try t.expect(s.shrink(0)); // to a page of each
+            for ([_]usize{ 0, 1024 }, [_]usize{ 1024, 476 }) |from, len| {
+                const x = (try s.offer(a, p, from, &.{})).tile;
+                try t.expectEqual(len, x.len);
+                try got.add(a, x, from);
+            }
+        }
+        try t.expectEqualStrings(want.text.items, got.text.items);
+    }
 }
 
 test "spine read: a strip that ran out of memory at any point is asked for again from the same row" {

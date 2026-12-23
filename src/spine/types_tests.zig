@@ -3,6 +3,9 @@
 const std = @import("std");
 const C = @import("contract.zig");
 const Query = @import("query.zig").Query;
+const lp = @import("liteparser_c");
+const bind = @import("meaning/bind.zig");
+const Programs = @import("meaning/programs.zig").Programs;
 const jsonl = @import("output/jsonl.zig");
 const parquet_out = @import("output/parquet.zig");
 const metadata = @import("../core/parquet/metadata.zig");
@@ -1205,4 +1208,110 @@ test "spine types: unused conflicting column, post-agg intdiv/overflow, and comp
             }
         }
     }
+}
+test "spine types: a column of nothing but NULL beside a file with any other type" {
+    const t = std.testing;
+    const a = t.allocator;
+    const null_file: C.Schema = &.{
+        .{ .name = "h", .meaning = .null_only, .nullable = true },
+        .{ .name = "g", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const nulls: C.Tile = .{ .len = 2, .columns = &.{
+        .{ .valid = &.{0}, .data = .{ .boolean = &.{ false, false } } },
+        .{ .data = .{ .int = &.{ -2, -1 } } },
+    } };
+    const int96 = try std.Io.Dir.cwd().readFileAlloc(futex_io, "ci/fixtures/parquet/mixed_int96.parquet", a, .limited(1 << 20));
+    defer a.free(int96);
+    const utc: C.Meaning.Clock = .{ .unit = .micros };
+    for ([_]C.Meaning{
+        .null_only,                                       .boolean,                            C.Meaning.int8,                                  C.Meaning.int16,
+        C.Meaning.int32,                                  C.Meaning.int64,                     C.Meaning.uint8,                                 C.Meaning.uint16,
+        C.Meaning.uint32,                                 C.Meaning.uint64,                    C.Meaning.float16,                               C.Meaning.float32,
+        C.Meaning.float64,                                .date,                               .{ .time = utc },                                .{ .timestamp = utc },
+        .int96,                                           .text,                               .{ .binary = .{} },                              .uuid,
+        .interval,                                        .{ .binary = .{ .fixed_len = 16 } }, .{ .decimal = .{ .precision = 9, .scale = 2 } }, .{ .decimal = .{ .precision = 18, .scale = 2 } },
+        .{ .decimal = .{ .precision = 38, .scale = 2 } },
+    }) |meaning| for (0..2) |first| {
+        errdefer std.debug.print("{t}, the file of NULLs is number {}\n", .{ meaning, first });
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const names = [_][]const u8{ "0.parquet", "1.parquet" };
+        try writeParquetFile(a, tmp.dir, names[first], null_file, nulls);
+        if (meaning == .int96) {
+            try tmp.dir.writeFile(futex_io, .{ .sub_path = names[1 - first], .data = int96 });
+        } else try writeParquetFile(a, tmp.dir, names[1 - first], &.{
+            .{ .name = "h", .meaning = meaning, .nullable = true },
+            null_file[1],
+        }, .{ .len = 1, .columns = &.{
+            switch (meaning.lane()) {
+                .boolean => .{ .valid = &.{@intFromBool(meaning != .null_only)}, .data = .{ .boolean = &.{true} } },
+                .int => .{ .data = .{ .int = &.{7} } },
+                .wide => .{ .data = .{ .wide = &.{7} } },
+                .double => .{ .data = .{ .double = &.{7} } },
+                .bytes => .{ .data = .{ .bytes = &.{if (meaning == .interval) "0123456789ab" else "0123456789abcdef"} } },
+            },
+            .{ .data = .{ .int = &.{1} } },
+        } });
+        const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+        defer a.free(dir);
+        const rows = try std.fmt.allocPrint(a, "SELECT h, g FROM '{s}/*.parquet' ORDER BY g", .{dir});
+        defer a.free(rows);
+        const got = try runJsonl(a, rows, 2);
+        defer a.free(got);
+        try t.expect(std.mem.startsWith(u8, got, "{\"h\":null,\"g\":-2}\n{\"h\":null,\"g\":-1}\n{\"h\":"));
+        const groups = try std.fmt.allocPrint(a, "SELECT h, count(*) AS n FROM '{s}/*.parquet' WHERE g < 0 GROUP BY h", .{dir});
+        defer a.free(groups);
+        const grouped = try runJsonl(a, groups, 2);
+        defer a.free(grouped);
+        try t.expectEqualStrings("{\"h\":null,\"n\":2}\n", grouped);
+    };
+}
+
+test "spine types: no program reads a lane that the tile leaves out" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "i32", .meaning = .{ .int = .{ .bits = 32 } } },
+                .{ .name = "u32", .meaning = .{ .int = .{ .bits = 32, .signed = false } } },
+                .{ .name = "u64", .meaning = .{ .int = .{ .bits = 64, .signed = false } } },
+                .{ .name = "day", .meaning = .date },
+                .{ .name = "big", .meaning = .{ .int = .{} } },
+                .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 18, .scale = 2 } } },
+                .{ .name = "x", .meaning = .{ .float = .f64 } },
+                .{ .name = "word", .meaning = .text, .nullable = true },
+            } };
+        }
+    };
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const bound = try bind.bind(a, &programs, .{ .describe = opened.describe },
+        \\SELECT i32 + 1, u32 + 1, big + 1, big * i32 + big, big % 2 + 1, UPPER(word), LENGTH(word), d * d, x / big FROM t
+        \\WHERE i32 = 1 AND u32 = 1 AND u64 = 1 AND day = '1970-01-02' AND word LIKE 'x%'
+        \\  AND big + 1 = 2 AND big * i32 + big = 2 AND i32 + 1 = 2 AND d + d > 0 AND UPPER(word) = 'XY' AND x / big > 0
+    , .{});
+    // The second lane is no value of its column's type, and its code is in no dictionary.
+    const far = std.math.maxInt(u32);
+    const tile: C.Tile = .{ .len = 2, .keep = &.{0b01}, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, std.math.maxInt(i64) } } },
+        .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{1} }, .codes = &.{ 0, far } } } },
+        .{ .data = .{ .wide = &.{ 1, -1 } } },
+        .{ .data = .{ .int = &.{ 1, std.math.minInt(i64) } } },
+        .{ .data = .{ .int = &.{ 1, std.math.maxInt(i64) } } },
+        .{ .data = .{ .int = &.{ 100, std.math.maxInt(i64) } } },
+        .{ .data = .{ .double = &.{ 1, std.math.nan(f64) } } },
+        .{ .valid = &.{0b11}, .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"xy"} }, .codes = &.{ 0, far } } } },
+    } };
+    const scratch: C.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+    const eval = programs.evaluator();
+    const passes = try eval.eval(bound.relations[1].does.rows.filter.?, tile, scratch);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, passes.data.boolean);
+    const projected = bound.relations[2].does.rows.project.?;
+    for (projected[0..5]) |program| try std.testing.expectEqual(2, (try eval.eval(program, tile, scratch)).data.int[0]);
+    try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], tile, scratch)).data.bytes[0]);
+    try std.testing.expectEqual(2, (try eval.eval(projected[6], tile, scratch)).data.int[0]);
+    for (projected[7..]) |program| _ = try eval.eval(program, tile, scratch);
 }

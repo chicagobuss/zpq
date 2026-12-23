@@ -802,7 +802,7 @@ fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lea
     const lookup = try a.alloc(?usize, tile.columns.len);
     @memset(lookup, null);
     for (program.reads, program.read_meanings) |slot, meaning| {
-        columns[slot] = try batchColumn(a, tile.columns[slot], meaning, tile.len);
+        columns[slot] = try batchColumn(a, tile.columns[slot], meaning, tile.len, tile.keep);
         lookup[slot] = slot;
     }
     var kept = try Selection.init(a, tile.len);
@@ -948,19 +948,31 @@ fn readIntOrWide(p: c.Plain, i: usize) ?i128 {
     };
 }
 
-/// A batch says which rows are present with one level per row, and has no dictionaries of its own here.
-fn batchColumn(a: std.mem.Allocator, column: c.Column, meaning: c.Meaning, n: usize) !filter_eval.Batch.Column {
+/// A batch says which rows are present with one level per row, and has no dictionaries of its own here. A lane that
+/// `keep` leaves out can hold anything, a code beyond the dictionary too, so its value is no more read than a NULL's.
+fn batchColumn(
+    a: std.mem.Allocator,
+    column: c.Column,
+    meaning: c.Meaning,
+    n: usize,
+    keep: []const u64,
+) !filter_eval.Batch.Column {
+    const readable = if (keep.len == 0) column.valid else if (column.valid.len == 0) keep else blk: {
+        const both = try a.alloc(u64, keep.len);
+        for (both, keep, column.valid[0..keep.len]) |*word, kept, valid| word.* = kept & valid;
+        break :blk both;
+    };
     const levels: ?[]u32 = if (column.valid.len == 0) null else try a.alloc(u32, n);
     if (levels) |all| for (all, 0..) |*level, i| {
         level.* = @intFromBool(c.isSet(column.valid, i));
     };
     return switch (column.data) {
         .dictionary => |dictionary| switch (dictionary.values) {
-            inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, try spread(a, values, dictionary.codes, column.valid), column.valid, levels),
+            inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, try spread(a, values, dictionary.codes, readable), readable, levels),
         },
         // The reader left it out because no one but a filter it has settled reads it.
         .omitted => error.ColumnNotRead,
-        inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, values, column.valid, levels),
+        inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, values, readable, levels),
     };
 }
 
@@ -969,7 +981,7 @@ fn view(
     comptime lane: c.Lane,
     meaning: c.Meaning,
     values: anytype,
-    valid: []const u64,
+    readable: []const u64,
     levels: ?[]const u32,
 ) !filter_eval.Batch.Column {
     const max_def: u32 = if (levels == null) 0 else 1;
@@ -987,7 +999,7 @@ fn view(
         }
         if (lane == .int) {
             const out = try a.alloc(i128, values.len);
-            for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) v else 0;
+            for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(readable, i)) v else 0;
             return .{ .i128 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
         }
         return error.UnsupportedType;
@@ -995,14 +1007,14 @@ fn view(
     if ((meaning == .date or (meaning == .time and meaning.time.unit == .millis)) and lane == .int) {
         const out = try a.alloc(i32, values.len);
         for (out, values, 0..) |*dst, v, i| {
-            dst.* = if (c.isSet(valid, i)) std.math.cast(i32, v) orelse return error.Overflow else 0;
+            dst.* = if (c.isSet(readable, i)) std.math.cast(i32, v) orelse return error.Overflow else 0;
         }
         return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
     }
     if (meaning == .int and meaning.int.bits <= 32 and lane == .int) {
         const out = try a.alloc(i32, values.len);
         for (out, values, 0..) |*dst, v, i| {
-            if (!c.isSet(valid, i)) {
+            if (!c.isSet(readable, i)) {
                 dst.* = 0;
             } else if (meaning.int.signed) {
                 dst.* = std.math.cast(i32, v) orelse return error.Overflow;
@@ -1016,7 +1028,7 @@ fn view(
     if (meaning == .int and meaning.int.bits > 64 and lane == .wide) {
         const out = try a.alloc(i64, values.len);
         for (out, values, 0..) |*dst, v, i| {
-            dst.* = if (c.isSet(valid, i))
+            dst.* = if (c.isSet(readable, i))
                 std.math.cast(i64, v) orelse return error.AggIntTooWide
             else
                 0;
@@ -1026,7 +1038,7 @@ fn view(
     if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and lane == .wide) {
         const out = try a.alloc(i64, values.len);
         for (out, values, 0..) |*dst, v, i| {
-            if (!c.isSet(valid, i)) {
+            if (!c.isSet(readable, i)) {
                 dst.* = 0;
             } else {
                 const u = std.math.cast(u64, v) orelse return error.Overflow;
@@ -1037,7 +1049,7 @@ fn view(
     }
     if (meaning == .float and meaning.float == .f32 and lane == .double) {
         const out = try a.alloc(f32, values.len);
-        for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) @floatCast(v) else 0;
+        for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(readable, i)) @floatCast(v) else 0;
         return .{ .f32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
     }
     const flat: filter_eval.ColumnT(@typeInfo(@TypeOf(values)).pointer.child) = .{
@@ -1055,10 +1067,10 @@ fn view(
     };
 }
 
-fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, valid: []const u64) !@TypeOf(values) {
+fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, readable: []const u64) !@TypeOf(values) {
     const T = @typeInfo(@TypeOf(values)).pointer.child;
     const rows = try a.alloc(T, codes.len);
-    for (rows, codes, 0..) |*row, code, i| row.* = if (c.isSet(valid, i)) values[code] else switch (T) {
+    for (rows, codes, 0..) |*row, code, i| row.* = if (c.isSet(readable, i)) values[code] else switch (T) {
         c.Text => "",
         bool => false,
         else => 0,

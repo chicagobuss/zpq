@@ -406,7 +406,8 @@ const RunningArm = struct {
     }
 
     /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
-    /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker.
+    /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker. And
+    /// nobody begins what the reader thinks won't be needed before all it thinks will be is through.
     fn take(arm: *RunningArm, w: *Worker) ?usize {
         arm.lock.lockUncancelable(blocking.io);
         defer arm.lock.unlock(blocking.io);
@@ -416,7 +417,8 @@ const RunningArm = struct {
             for (arm.workers) |other| if (other.taken) |segment| {
                 oldest = @min(oldest, segment);
             };
-            if (arm.next - oldest < 2 * arm.workers.len) break;
+            const early = if (arm.reader.promising) |mark| oldest < mark and mark <= arm.next else false;
+            if (!early and arm.next - oldest < 2 * arm.workers.len) break;
             arm.moved.waitUncancelable(blocking.io, &arm.lock);
         }
         w.taken = arm.next;

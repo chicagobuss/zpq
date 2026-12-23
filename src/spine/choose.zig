@@ -405,10 +405,16 @@ const Planner = struct {
         const target = p.stepAt(from[0].read);
         if (target.op != .read or target.relation != place.relation) return;
         for (from[0].steps.items) |one| if (p.canFail(p.stepAt(one).op)) return;
-        target.op.read.best_first = .{
+        const plan = &target.op.read;
+        const all = plan.cuts.len == 0 and plan.filter == null and for (from[0].steps.items) |one| {
+            const op = p.stepAt(one).op;
+            if (op != .rows or op.rows.filter != null) break false;
+        } else true;
+        plan.best_first = .{
             .column = place.column,
             .direction = sort.keys[0].direction,
             .nulls = sort.keys[0].nulls,
+            .wanted = if (all) limit +| sort.offset else null,
         };
     }
 

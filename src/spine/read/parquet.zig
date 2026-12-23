@@ -162,7 +162,8 @@ pub const RowGroup = struct {
         return g.passed != null and forFilterOnly(plan, id);
     }
 
-    /// Rows `from` to `from + n` of one column.
+    /// Rows `from` to `from + n` of one column, counted from where the bytes begin. That can be inside the segment
+    /// (strip.zig), and then `rg` says how many rows they hold.
     pub fn column(
         g: RowGroup,
         a: A,
@@ -173,6 +174,21 @@ pub const RowGroup = struct {
         n: usize,
     ) !C.Column {
         if (g.omits(plan, id)) return .{ .data = .omitted };
+        const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+        const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+        const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
+        return as(meaning, try g.decodeColumn(a, plan, parts, id, from, n));
+    }
+
+    fn decodeColumn(
+        g: RowGroup,
+        a: A,
+        plan: C.ReadPlan,
+        parts: []const []const u8,
+        id: C.ColumnId,
+        from: usize,
+        n: usize,
+    ) !C.Column {
         const codes = plan.mode == .codes;
         const options: DecodeOptions = .{ .encoded = codes, .any_dictionary = codes };
         const want = try g.chunk(plan, id, std.math.maxInt(usize)) orelse return error.BadColumn;
@@ -182,6 +198,21 @@ pub const RowGroup = struct {
         } else return error.BadRange;
         const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
         const settled_elem = g.meta.settledSchema(cm.path_in_schema.items);
+        // Its type says nothing about the values, since there are none: they are NULLs of the type all files agree on.
+        if (g.meta.storedSchema(cm.path_in_schema.items)) |own| if (own.element.isNullType()) {
+            const settled = settled_elem orelse return error.BadMetadata;
+            const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
+            const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
+            switch (try all.sliceRows(from, n)) {
+                inline else => |col| {
+                    if (col.max_rep != 0) return error.UnsupportedColumn;
+                    const levels = col.def_levels orelse return error.UnexpectedPage;
+                    if (levels.len != n) return error.BadColumn;
+                    for (levels) |level| if (level >= col.max_def) return error.UnexpectedPage;
+                },
+            }
+            return nulls(a, meaning.lane(), n);
+        };
         if (cm.type == .INT96) {
             const chunk_opts = column_mod.chunkOptions(options, g.meta, cm);
             const buf_off = want.start - @as(usize, @intCast(src.byte_origin));
@@ -190,7 +221,7 @@ pub const RowGroup = struct {
             const n_leaves: usize = std.math.cast(usize, cm.num_values) orelse return error.BadMetadata;
             var col = try int96.decodeColumnAsI128Nanos(a, src.bytes[buf_off..][0..want.len], cm.codec, levels, n_leaves, chunk_opts.page_bytes_limit);
             if (g.meta.widened(cm.path_in_schema.items)) |w| col = try decode.liftLevels(a, col, w.lift);
-            if (col.max_rep != 0 or col.values.len != g.segment.rows) return error.UnsupportedColumn;
+            if (col.max_rep != 0 or col.values.len != g.rg.num_rows) return error.UnsupportedColumn;
             const sliced_col = try (filter_eval.Batch.Column{ .i128 = col }).sliceRows(from, n);
             const c128 = sliced_col.i128;
             const valid = try validity(a, c128.def_levels, c128.max_def, n);
@@ -224,7 +255,7 @@ pub const RowGroup = struct {
                 const exact_rows = switch (exact_col) {
                     inline else => |c| c.rowCount(),
                 };
-                if (exact_rows != g.segment.rows) return error.ColumnRowCountMismatch;
+                if (exact_rows != g.rg.num_rows) return error.ColumnRowCountMismatch;
                 const exact_sliced = try exact_col.sliceRows(from, n);
                 return switch (exact_sliced) {
                     inline .i32, .i64, .i128 => |col, tag| blk: {
@@ -249,21 +280,6 @@ pub const RowGroup = struct {
         };
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
         const sliced = try all.sliceRows(from, n);
-        if (settled_elem) |se| if (se.isNullType()) {
-            const levels, const max_def, const max_rep = switch (sliced) {
-                inline else => |col| .{ col.def_levels, col.max_def, col.max_rep },
-            };
-            if (max_rep != 0) return error.UnsupportedColumn;
-            if (n == 0) return .{ .valid = &.{}, .data = .{ .boolean = &.{} } };
-            const def = levels orelse return error.UnexpectedPage;
-            if (def.len != n) return error.BadColumn;
-            for (def) |d| if (d >= max_def) return error.UnexpectedPage;
-            const valid = try a.alloc(u64, (n + 63) / 64);
-            @memset(valid, 0);
-            const vals = try a.alloc(bool, n);
-            @memset(vals, false);
-            return .{ .valid = valid, .data = .{ .boolean = vals } };
-        };
         if (settled_elem) |se| if (decimal.kindFromSchema(&se)) |k| {
             const col = switch (sliced) {
                 .f64 => |c| c,
@@ -302,6 +318,33 @@ pub const RowGroup = struct {
         }
     }
 };
+
+/// The steps go by the lane that a column's meaning has, and read no other. So none leaves the reader in another one.
+fn as(meaning: C.Meaning, col: C.Column) !C.Column {
+    const lane: C.Lane = switch (col.data) {
+        .dictionary => |d| std.meta.activeTag(d.values),
+        .omitted => return error.BadColumn,
+        inline else => |_, tag| @field(C.Lane, @tagName(tag)),
+    };
+    return if (lane == meaning.lane()) col else error.BadColumn;
+}
+
+/// `n` rows that are all NULL.
+fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
+    const valid = try a.alloc(u64, (n + 63) / 64);
+    @memset(valid, 0);
+    switch (lane) {
+        inline else => |tag| {
+            const values = try a.alloc(@typeInfo(@FieldType(C.Plain, @tagName(tag))).pointer.child, n);
+            @memset(values, switch (tag) {
+                .boolean => false,
+                .bytes => "",
+                else => 0,
+            });
+            return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), values) };
+        },
+    }
+}
 
 /// The levels of most columns that may be NULL say that no row is. Then nobody needs bits.
 fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
@@ -404,4 +447,15 @@ test "spine read: a column gets bits only if one of its rows is NULL" {
         }
     }
     try t.expectError(error.BadColumn, validity(arena.allocator(), &levels, 2, 129));
+}
+
+test "spine read: a column leaves the reader only in the lane of its type" {
+    const t = std.testing;
+    const int: C.Column = .{ .data = .{ .int = &.{1} } };
+    const codes: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{1} }, .codes = &.{0} } } };
+    for ([_]C.Column{ int, codes }) |col| {
+        try t.expectEqual(col, try as(.date, col));
+        try t.expectError(error.BadColumn, as(.int96, col));
+        try t.expectError(error.BadColumn, as(.text, col));
+    }
 }

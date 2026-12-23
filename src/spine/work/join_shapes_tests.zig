@@ -5,6 +5,7 @@ const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const join = @import("join.zig");
 const rows = @import("rows.zig");
+const JoinIndex = @import("join_table.zig").JoinIndex;
 const A = std.mem.Allocator;
 const t = std.testing;
 
@@ -32,10 +33,11 @@ fn evaluate(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease
     const out = try scratch.allocator.alloc(bool, tile.len);
     const bits = try scratch.allocator.alloc(u64, (tile.len + 63) / 64);
     @memset(bits, 0);
+    @memset(out, true); // also a NULL's value says yes
     for (out, 0..) |*yes, i| {
-        const less = isLess(rows.value(tile.columns[v], i), rows.value(tile.columns[schema.len + v], i));
-        yes.* = less orelse true; // a NULL whose value says yes
-        if (less != null) bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        if (!c.isSet(tile.keep, i)) continue; // no row, so nothing to look at
+        yes.* = isLess(rows.value(tile.columns[v], i), rows.value(tile.columns[schema.len + v], i)) orelse continue;
+        bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     }
     return .{ .valid = bits, .data = .{ .boolean = out } };
 }
@@ -59,9 +61,9 @@ const plans = plans: {
     break :plans out;
 };
 
-const Example = enum { all_there, some_null, all_null, empty };
+const Example = enum { all_there, some_null, all_null, empty, one_each };
 
-/// Few rows have one key, and some none on the other side.
+/// Few rows have one key, and some none on the other side. With `one_each` no two have the same.
 fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     const len: usize = if (which == .empty) 0 else most;
     const names = try a.alloc(c.Text, len);
@@ -73,15 +75,15 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     var random: std.Random.DefaultPrng = .init(seed);
     const r = random.random();
     for (names, sizes, 0..) |*text, *double, i| {
-        const one = r.uintLessThan(u32, 90);
+        const one = if (which == .one_each) i else r.uintLessThan(u32, 90);
         text.* = try std.fmt.allocPrint(a, "{s}{d}", .{ if (one % 2 == 0) "" else "a longer name ", one });
         double.* = special[r.uintLessThan(usize, special.len)];
-        for (bits) |*word| if (which == .some_null and r.uintLessThan(u8, 12) > 0) {
+        for (bits) |*word| if ((which == .some_null or which == .one_each) and r.uintLessThan(u8, 12) > 0) {
             word[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         };
     }
     for (numbers, 0..) |*its, i| {
-        const one: i64 = r.uintLessThan(u32, 90);
+        const one: i64 = if (which == .one_each) @intCast(i) else r.uintLessThan(u32, 90);
         its.* = .{ one - 5, (one - 5) * 1_000_000_007, r.intRangeAtMost(i64, -9, 9), @intCast(i) };
     }
     const columns = try a.alloc(c.Column, schema.len);
@@ -92,7 +94,7 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
         for (own, numbers) |*to, its| to.* = its[which_number];
         column.* = .{ .data = .{ .int = own } };
     }
-    if (which == .some_null or which == .all_null) for (columns[0..bits.len], bits) |*column, *own| {
+    if (which != .all_there and which != .empty) for (columns[0..bits.len], bits) |*column, *own| {
         column.valid = own;
     };
     return .{ .len = len, .columns = columns };
@@ -193,26 +195,30 @@ const Probe = struct {
 
     fn compare(p: *Probe, got: c.Tile) !void {
         try shapes.check(got, null);
-        try t.expect(p.done + got.len <= p.want.len);
         // All columns are gathered alike, so with most plans it is enough to know which rows they come from.
         const every = p.plan.keys.len == 1 and p.plan.keys[0] == name;
-        for (p.want[p.done..][0..got.len], 0..) |pair, i| for (got.columns, 0..) |column, at| {
-            const its = at % schema.len;
-            if (!every and its != number) continue;
-            const want = if (at < schema.len)
-                rows.value(p.probe.columns[its], pair.row)
-            else if (pair.with) |with|
-                rows.value(p.build.columns[its], with)
-            else
-                null;
-            const value = rows.value(column, i);
-            const same = if (want) |x| if (value) |y| x.equal(y) else false else value == null;
-            if (!same) {
-                std.debug.print("row {d}, column {d}: want {any}, got {any}\n", .{ p.done + i, at, want, value });
-                return error.TestExpectedEqual;
+        for (0..got.len) |i| {
+            if (!c.isSet(got.keep, i)) continue;
+            try t.expect(p.done < p.want.len);
+            const pair = p.want[p.done];
+            for (got.columns, 0..) |column, at| {
+                const its = at % schema.len;
+                if (!every and its != number) continue;
+                const want = if (at < schema.len)
+                    rows.value(p.probe.columns[its], pair.row)
+                else if (pair.with) |with|
+                    rows.value(p.build.columns[its], with)
+                else
+                    null;
+                const value = rows.value(column, i);
+                const same = if (want) |x| if (value) |y| x.equal(y) else false else value == null;
+                if (!same) {
+                    std.debug.print("row {d}, column {d}: want {any}, got {any}\n", .{ p.done, at, want, value });
+                    return error.TestExpectedEqual;
+                }
             }
-        };
-        p.done += got.len;
+            p.done += 1;
+        }
     }
 };
 
@@ -226,11 +232,11 @@ fn tableOf(tables: [key_sets.len]c.JoinTable, keys: []const usize) c.JoinTable {
 
 /// For which forms of its first key a way to look rows up has run with which `keep`.
 const Seen = [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool;
-const paths = [_]shapes.Path{ .join_by_number, .join_by_code, .join_by_hash };
+const paths = [_]shapes.Path{ .join_by_number, .join_by_code, .join_by_hash, .join_passes_on, .join_pairs };
 
 test "spine join: the same rows find each other in whatever way tiles say either side" {
     var seen: [paths.len]Seen = @splat(@splat(@splat(false)));
-    for (std.enums.values(Example)) |which| for ([_]Example{ .some_null, .all_there, .empty }) |other| {
+    for (std.enums.values(Example)) |which| for ([_]Example{ .some_null, .all_there, .empty, .one_each }) |other| {
         // Not every pair of them: what the one side has of the other is only how many NULLs it has, or no rows.
         if (which != .some_null and other != .some_null) continue;
         errdefer std.debug.print("probe {t}, build {t}\n", .{ which, other });
@@ -248,6 +254,8 @@ test "spine join: the same rows find each other in whatever way tiles say either
             const worker = step.worker(step.ctx, 0);
             if (build.len > 0) _ = try worker.tile(worker.ctx, build);
             table.* = try seal(step.*);
+            // A row that can find only one other goes on in its tile, and any other in a tile of pairs.
+            try t.expectEqual(other == .one_each or other == .empty, JoinIndex.fromTable(table.*).alone());
         }
         defer for (steps) |step| step.deinit(step.ctx);
 

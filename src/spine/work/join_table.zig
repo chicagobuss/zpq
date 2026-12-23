@@ -358,6 +358,11 @@ pub const JoinIndex = struct {
         }
     }
 
+    /// Whether no two rows have the same key, so that nobody finds more than one.
+    pub fn alone(self: *const JoinIndex) bool {
+        return self.distinct_keys == self.non_null_key_rows;
+    }
+
     pub fn isSingleIntKey(self: *const JoinIndex) bool {
         return self.key_count == 1 and self.key_types.len == 1 and self.key_types[0] == .int;
     }

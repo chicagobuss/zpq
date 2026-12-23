@@ -2,8 +2,11 @@
 //!
 //! INNER, LEFT, SEMI, ANTI and SQL's NOT IN, each with the rest of its ON condition where there is one. That
 //! rest is evaluated for each pair of rows before a LEFT JOIN decides that a row found no partner. A row's
-//! partners come out in the order the other side was read in, whatever the number of workers. Many partners
-//! come out a tile at a time: the step answers `more` and is called again.
+//! partners come out in the order the other side was read in, whatever the number of workers.
+//!
+//! Where no row can find two, the tile itself goes on: `keep` leaves out the rows that aren't wanted, and what the
+//! others found stands beside them. Nothing of the tile is copied, and codes stay codes. Otherwise the pairs come out
+//! in tiles of their own, and while there are more of them the step answers `more` and is called again.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -11,6 +14,7 @@ const R = @import("rows.zig");
 const JT = @import("join_table.zig");
 const Finder = @import("join_find.zig").Finder;
 const Found = @import("join_find.zig").Found;
+const mark = @import("../shapes.zig").mark;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
@@ -803,6 +807,70 @@ pub fn startBuild(
 // Probe step
 // ---------------------------------------------------------------------------
 
+/// One for every lane of a tile.
+const Bits = struct {
+    words: []u64,
+
+    fn init(a: Allocator, len: usize) !Bits {
+        const words = try a.alloc(u64, (len + 63) / 64);
+        @memset(words, 0);
+        return .{ .words = words };
+    }
+
+    inline fn set(bits: Bits, lane: usize) void {
+        bits.words[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+    }
+
+    fn none(bits: Bits) bool {
+        return std.mem.allEqual(u64, bits.words, 0);
+    }
+
+    /// The tile's other rows.
+    fn others(bits: Bits, tile: C.Tile) void {
+        for (bits.words, 0..) |*word, at| {
+            const there = if (tile.keep.len > 0) tile.keep[at] else lanesOf(tile.len, at);
+            word.* = there & ~word.*;
+        }
+    }
+
+    /// What a tile of `len` lanes says as `keep`, or null if none is left.
+    fn keep(bits: Bits, len: usize) ?[]const u64 {
+        if (bits.none()) return null;
+        return for (bits.words, 0..) |word, at| {
+            if (word != lanesOf(len, at)) break bits.words;
+        } else &.{};
+    }
+
+    fn lanesOf(len: usize, word: usize) u64 {
+        const n = len - word * 64;
+        return if (n < 64) (@as(u64, 1) << @intCast(n)) - 1 else std.math.maxInt(u64);
+    }
+};
+
+/// The columns of the other side, each value in the lane of the row that found it. Lanes that found nothing are NULL if
+/// `pads`, and otherwise nobody looks at them.
+fn fetchBeside(a: Allocator, from: []const C.Column, found: Bits, partner: []const u32, pads: bool, out: []C.Column) !void {
+    for (from, out) |column, *to| switch (column.data) {
+        .dictionary, .omitted => unreachable, // what is held is plain
+        inline else => |values, lane| {
+            const T = std.meta.Elem(@TypeOf(values));
+            const own = try a.alloc(T, partner.len);
+            @memset(own, if (T == C.Text) "" else std.mem.zeroes(T));
+            const valid: []u64 = if (pads or column.valid.len > 0) try a.dupe(u64, found.words) else &.{};
+            for (found.words, 0..) |word, at| {
+                var left = word;
+                while (left != 0) : (left &= left - 1) {
+                    const to_lane = at * 64 + @ctz(left);
+                    const row = partner[to_lane];
+                    own[to_lane] = values[row];
+                    if (!R.valid(column.valid, row)) valid[at] &= ~(@as(u64, 1) << @truncate(to_lane));
+                }
+            }
+            to.* = .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), own) };
+        },
+    };
+}
+
 const ProbeStore = struct {
     const Reply = stage.Reply(@This());
     alloc: Allocator,
@@ -814,6 +882,8 @@ const ProbeStore = struct {
     out_schema: C.Schema,
     probe_col_count: usize,
     out_cap: usize,
+    /// Whether no row can go out twice. Then the tile itself goes on, and none of its columns is copied.
+    once: bool,
     workers: []Worker,
 
     pub const Worker = struct {
@@ -928,6 +998,7 @@ const ProbeStore = struct {
 
             w.probe_key_cols = pkeys;
             try w.finder.start(pkeys, t);
+            if (store.once) return w.passOn(t);
             w.borrowed = t;
             w.next_lane = 0;
             w.lanes = &.{};
@@ -1049,17 +1120,17 @@ const ProbeStore = struct {
                     try gatherOpt(a, store.index.payload_tile.columns, w.out_build[0..out_len], w.out_cols[p_len..]);
                 }
             }
-            const first = w.out_ordinal;
+            var out: C.Tile = .{ .columns = w.out_cols, .len = out_len, .segment = t.segment, .first = w.out_ordinal };
             w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
-            return .{
-                .output = .{ .tile = .{
-                    .columns = w.out_cols,
-                    .len = out_len,
-                    .segment = t.segment,
-                    .first = first,
-                } },
-                .flow = if (has_more) .more else .next,
+            mark(.join_pairs, out_len);
+            const reply: Reply = .{ .flow = if (has_more) .more else .next };
+            if (store.plan.kind == .inner) if (store.plan.residual) |condition| {
+                const fits: Bits = try .init(a, out_len);
+                fits.others(out);
+                try w.onlyTrue(condition, out, fits);
+                out.keep = fits.keep(out_len) orelse return reply;
             };
+            return .{ .output = .{ .tile = out }, .flow = reply.flow };
         }
 
         fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !Reply {
@@ -1068,6 +1139,74 @@ const ProbeStore = struct {
             w.key_memory.clear();
             w.eval_memory.clear();
             return w.emit(t, out_len, false);
+        }
+
+        /// The tile without the rows that aren't wanted. What the others found stands beside it.
+        fn passOn(w: *Worker, t: C.Tile) !Reply {
+            const store = w.store;
+            const kind = store.plan.kind;
+            const alone = store.index.alone();
+            w.out_memory.clear();
+            const a = w.out_memory.allocator();
+            var fits: Bits = try .init(a, t.len);
+            // By lane, for those that found one.
+            const partner = try a.alloc(u32, if (alone) t.len else 0);
+
+            var from: usize = 0;
+            while (R.nextBlock(t, &from, &w.lane_room)) |lanes| {
+                mark(.join_passes_on, lanes.each.len);
+                const found = w.found[0..lanes.each.len];
+                w.finder.find(lanes, found);
+                if (kind == .not_in) {
+                    for (lanes.each, found) |lane, its| if (try w.notInEliminated(t, lane, its)) fits.set(lane);
+                } else if (alone) {
+                    for (lanes.each, found) |lane, its| if (its.len > 0) {
+                        fits.set(lane);
+                        partner[lane] = its[0];
+                    };
+                } else for (lanes.each, found) |lane, its| {
+                    if (try w.hasPassingMatch(t, lane, its)) fits.set(lane);
+                }
+            }
+
+            const own = store.probe_col_count;
+            const held = store.index.payload_tile.columns;
+            var out = t;
+            out.passed_filter = null;
+            const columns = try a.alloc(C.Column, own + held.len);
+            @memcpy(columns[0..own], t.columns);
+            const rest = if (alone and kind != .not_in) store.plan.residual else null;
+            if (rest != null or store.out_schema.len > own)
+                try fetchBeside(a, held, fits, partner, kind == .left, columns[own..]);
+            if (rest) |condition| {
+                out.columns = columns;
+                out.keep = fits.words;
+                try w.onlyTrue(condition, out, fits);
+                if (kind == .left) for (columns[own..]) |*column| {
+                    for (@constCast(column.valid[0..fits.words.len]), fits.words) |*valid, word| valid.* &= word;
+                };
+            }
+            w.probe_key_cols = &.{};
+            w.key_memory.clear();
+            out.columns = columns[0..store.out_schema.len];
+            if (kind == .anti or kind == .not_in) fits.others(t);
+            out.keep = if (kind == .left) t.keep else fits.keep(t.len) orelse return .{};
+            return .{ .output = .{ .tile = out } };
+        }
+
+        /// Which rows of a tile of pairs the rest of the condition is true for. Only those keep their bit.
+        fn onlyTrue(w: *Worker, condition: C.ProgramId, pairs: C.Tile, fits: Bits) !void {
+            if (fits.none()) return;
+            w.eval_memory.clear();
+            const scratch: C.Lease = .{ .allocator = w.eval_memory.allocator(), .bytes = w.store.lease_bytes };
+            const column = try w.store.evaluator.eval(condition, pairs, scratch);
+            for (fits.words, 0..) |*word, at| {
+                var left = word.*;
+                while (left != 0) : (left &= left - 1) {
+                    const bit = @ctz(left);
+                    if (!try residualTrue(column, at * 64 + bit)) word.* &= ~(@as(u64, 1) << @intCast(bit));
+                }
+            }
         }
 
         fn nextRow(w: *Worker) void {
@@ -1091,29 +1230,14 @@ const ProbeStore = struct {
                     w.matched_any = false;
                 }
                 switch (store.plan.kind) {
-                    .inner => if (store.plan.residual == null) {
-                        if (!w.pairAll(&out_len)) return w.emit(t, out_len, true);
-                    } else while (w.at < w.lanes.len) : (w.nextRow()) {
-                        if (!try w.pairSome(t, &out_len)) return w.emit(t, out_len, true);
-                    },
+                    .inner => if (!w.pairAll(&out_len)) return w.emit(t, out_len, true),
                     .left => while (w.at < w.lanes.len) : (w.nextRow()) {
                         if (!try w.pairSome(t, &out_len)) return w.emit(t, out_len, true);
                         if (w.matched_any) continue;
                         if (out_len == cap) return w.emit(t, out_len, true);
                         w.pair(&out_len, w.lanes[w.at], null);
                     },
-                    inline .semi, .anti, .not_in => |kind| while (w.at < w.lanes.len) : (w.nextRow()) {
-                        if (out_len == cap) return w.emit(t, out_len, true);
-                        const row = w.lanes[w.at];
-                        const found = w.found[w.at];
-                        const goes_out = switch (kind) {
-                            .semi => try w.hasPassingMatch(t, row, found),
-                            .anti => !try w.hasPassingMatch(t, row, found),
-                            .not_in => !try w.notInEliminated(t, row, found),
-                            else => comptime unreachable,
-                        };
-                        if (goes_out) w.pair(&out_len, row, null);
-                    },
+                    .semi, .anti, .not_in => unreachable, // these go on
                 }
             }
         }
@@ -1238,6 +1362,10 @@ pub fn startProbeWith(
         .out_schema = step.schema,
         .probe_col_count = probe_col_count,
         .out_cap = out_cap,
+        .once = switch (plan.kind) {
+            .inner, .left => index.alone(),
+            .semi, .anti, .not_in => true,
+        },
         .workers = &.{},
     };
     store.workers = try alloc.alloc(ProbeStore.Worker, workers);

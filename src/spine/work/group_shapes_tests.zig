@@ -254,6 +254,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .join_by_number,
             .join_by_code,
             .join_by_hash,
+            .join_passes_on,
+            .join_pairs,
             => false,
         };
         // The rows of a share follow one another in small tiles only, and not every `keep` comes with those.

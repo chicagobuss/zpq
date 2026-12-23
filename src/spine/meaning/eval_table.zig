@@ -344,7 +344,10 @@ fn runScalarBin(comptime Out: type, ctx: anytype, comptime kernel: anytype, lhs:
 // Compile-time rule constructor (reads lanes off `kernel_fn`)
 // ============================================================
 
+pub const FamilyTag = enum { int, double, wide, decimal };
+
 pub fn binRule(
+    comptime family_val: FamilyTag,
     comptime op_val: ast.Op,
     comptime bind_fn: anytype,
     comptime kernel_fn: anytype,
@@ -367,6 +370,7 @@ pub fn binRule(
     const OutT = if (is_fallible) @typeInfo(ret_type).error_union.payload else ret_type;
 
     return struct {
+        pub const family: FamilyTag = family_val;
         pub const op: ast.Op = op_val;
         pub const Ctx = k_info.param_types[0].?;
         pub const L = k_info.param_types[1].?;
@@ -385,6 +389,54 @@ pub fn binRule(
             return if (fallible) kernel_fn(ctx, a, b) else kernel_fn(ctx, a, b);
         }
     };
+}
+
+const Sig = struct { type, type, type };
+
+/// Spread one `(ops, sigs, Family, mode)` declaration into typed `binRule` entries at comptime.
+fn family(
+    comptime ops: []const ast.Op,
+    comptime sigs: []const Sig,
+    comptime Family: type,
+    comptime mode: ExecMode,
+) [ops.len * sigs.len]type {
+    var out: [ops.len * sigs.len]type = undefined;
+    var k: usize = 0;
+    for (ops) |op| {
+        for (sigs) |sig| {
+            const L = sig[0];
+            const R = sig[1];
+            const Out = sig[2];
+            out[k] = binRule(
+                Family.tag,
+                op,
+                Family.bind(op, L, R, Out),
+                Family.kernel(op, L, R, Out),
+                mode,
+                if (mode == .vector) Family.vec(op, L, R, Out) else null,
+            );
+            k += 1;
+        }
+    }
+    return out;
+}
+
+fn countRules(comptime groups: anytype) usize {
+    var n: usize = 0;
+    for (groups) |g| n += g.len;
+    return n;
+}
+
+fn concatRules(comptime groups: anytype) [countRules(groups)]type {
+    var out: [countRules(groups)]type = undefined;
+    var k: usize = 0;
+    for (groups) |g| {
+        for (g) |R| {
+            out[k] = R;
+            k += 1;
+        }
+    }
+    return out;
 }
 
 // ============================================================
@@ -631,79 +683,122 @@ fn decAdd(comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx,
     }.f;
 }
 
-/// The single compile-time operator table. Every entry owns its `(op, bind, kernel, mode)` together.
-pub const bin_rules = .{
-    // Integer (`.int, .int -> .int`)
-    binRule(.add, bindInt, intKernel(.add), .{ .vector = vec_width }, vecIntChecked(.add)),
-    binRule(.sub, bindInt, intKernel(.sub), .{ .vector = vec_width }, vecIntChecked(.sub)),
-    binRule(.mul, bindInt, intKernel(.mul), .{ .scalar_only = .no_vec_mul64 }, null),
-    binRule(.intdiv, bindInt, intKernel(.intdiv), .{ .scalar_only = .division }, null),
-    binRule(.mod, bindInt, intKernel(.mod), .{ .scalar_only = .division }, null),
-
-    // Double pure vectorized (`+ - * /` over f64 and i64)
-    binRule(.add, bindDouble(.add), doublePureKernel(.add, f64, f64), .{ .vector = vec_width }, vecDouble(.add, f64, f64)),
-    binRule(.add, bindDouble(.add), doublePureKernel(.add, i64, f64), .{ .vector = vec_width }, vecDouble(.add, i64, f64)),
-    binRule(.add, bindDouble(.add), doublePureKernel(.add, f64, i64), .{ .vector = vec_width }, vecDouble(.add, f64, i64)),
-    binRule(.sub, bindDouble(.sub), doublePureKernel(.sub, f64, f64), .{ .vector = vec_width }, vecDouble(.sub, f64, f64)),
-    binRule(.sub, bindDouble(.sub), doublePureKernel(.sub, i64, f64), .{ .vector = vec_width }, vecDouble(.sub, i64, f64)),
-    binRule(.sub, bindDouble(.sub), doublePureKernel(.sub, f64, i64), .{ .vector = vec_width }, vecDouble(.sub, f64, i64)),
-    binRule(.mul, bindDouble(.mul), doublePureKernel(.mul, f64, f64), .{ .vector = vec_width }, vecDouble(.mul, f64, f64)),
-    binRule(.mul, bindDouble(.mul), doublePureKernel(.mul, i64, f64), .{ .vector = vec_width }, vecDouble(.mul, i64, f64)),
-    binRule(.mul, bindDouble(.mul), doublePureKernel(.mul, f64, i64), .{ .vector = vec_width }, vecDouble(.mul, f64, i64)),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, f64, f64), .{ .vector = vec_width }, vecDouble(.div, f64, f64)),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i64, f64), .{ .vector = vec_width }, vecDouble(.div, i64, f64)),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, f64, i64), .{ .vector = vec_width }, vecDouble(.div, f64, i64)),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i64, i64), .{ .vector = vec_width }, vecDouble(.div, i64, i64)),
-
-    // Double division/remainder (`// %`) over f64 and i64
-    binRule(.intdiv, bindDouble(.intdiv), doubleFallibleKernel(.intdiv, f64, f64), .{ .scalar_only = .division }, null),
-    binRule(.intdiv, bindDouble(.intdiv), doubleFallibleKernel(.intdiv, i64, f64), .{ .scalar_only = .division }, null),
-    binRule(.intdiv, bindDouble(.intdiv), doubleFallibleKernel(.intdiv, f64, i64), .{ .scalar_only = .division }, null),
-    binRule(.mod, bindDouble(.mod), doubleFallibleKernel(.mod, f64, f64), .{ .scalar_only = .division }, null),
-    binRule(.mod, bindDouble(.mod), doubleFallibleKernel(.mod, i64, f64), .{ .scalar_only = .division }, null),
-    binRule(.mod, bindDouble(.mod), doubleFallibleKernel(.mod, f64, i64), .{ .scalar_only = .division }, null),
-
-    // Double involving i128 (scalar `.wide_128`)
-    binRule(.add, bindDouble(.add), doublePureKernel(.add, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindDouble(.add), doublePureKernel(.add, f64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.sub, bindDouble(.sub), doublePureKernel(.sub, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.sub, bindDouble(.sub), doublePureKernel(.sub, f64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mul, bindDouble(.mul), doublePureKernel(.mul, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mul, bindDouble(.mul), doublePureKernel(.mul, f64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, f64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.div, bindDouble(.div), doublePureKernel(.div, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.intdiv, bindDouble(.intdiv), doubleFallibleKernel(.intdiv, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.intdiv, bindDouble(.intdiv), doubleFallibleKernel(.intdiv, f64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mod, bindDouble(.mod), doubleFallibleKernel(.mod, i128, f64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mod, bindDouble(.mod), doubleFallibleKernel(.mod, f64, i128), .{ .scalar_only = .wide_128 }, null),
-
-    // Wide i128 (`+ - * // %`, scalar `.wide_128`)
-    binRule(.add, bindWide, wideKernel(.add, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindWide, wideKernel(.add, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindWide, wideKernel(.add, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.sub, bindWide, wideKernel(.sub, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.sub, bindWide, wideKernel(.sub, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.sub, bindWide, wideKernel(.sub, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mul, bindWide, wideKernel(.mul, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mul, bindWide, wideKernel(.mul, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mul, bindWide, wideKernel(.mul, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.intdiv, bindWide, wideKernel(.intdiv, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.intdiv, bindWide, wideKernel(.intdiv, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.intdiv, bindWide, wideKernel(.intdiv, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mod, bindWide, wideKernel(.mod, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mod, bindWide, wideKernel(.mod, i128, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.mod, bindWide, wideKernel(.mod, i64, i128), .{ .scalar_only = .wide_128 }, null),
-
-    // DECIMAL `+` across all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` (`DECIMAL(18,2) + BIGINT`)
-    binRule(.add, bindDecAdd(i64), decAdd(i64, i64, i64), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindDecAdd(i128), decAdd(i64, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindDecAdd(i128), decAdd(i128, i64, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindDecAdd(i128), decAdd(i64, i128, i128), .{ .scalar_only = .wide_128 }, null),
-    binRule(.add, bindDecAdd(i128), decAdd(i128, i128, i128), .{ .scalar_only = .wide_128 }, null),
+const IntFamily = struct {
+    pub const tag: FamilyTag = .int;
+    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(NarrowKind) {
+        return bindInt;
+    }
+    pub fn kernel(comptime op: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (NarrowKind, i64, i64) anyerror!i64 {
+        return intKernel(op);
+    }
+    pub fn vec(comptime op: ast.Op, comptime _: type, comptime _: type, comptime _: type) type {
+        return vecIntChecked(op);
+    }
 };
+
+const DoubleFamily = struct {
+    pub const tag: FamilyTag = .double;
+    pub fn bind(comptime op: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(void) {
+        return bindDouble(op);
+    }
+    pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime _: type) if (op == .intdiv or op == .mod) fn (void, L, R) anyerror!f64 else fn (void, L, R) f64 {
+        return if (op == .intdiv or op == .mod) doubleFallibleKernel(op, L, R) else doublePureKernel(op, L, R);
+    }
+    pub fn vec(comptime op: ast.Op, comptime L: type, comptime R: type, comptime _: type) type {
+        return vecDouble(op, L, R);
+    }
+};
+
+const WideFamily = struct {
+    pub const tag: FamilyTag = .wide;
+    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(void) {
+        return bindWide;
+    }
+    pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime _: type) fn (void, L, R) anyerror!i128 {
+        return wideKernel(op, L, R);
+    }
+};
+
+const DecAddFamily = struct {
+    pub const tag: FamilyTag = .decimal;
+    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
+        return bindDecAdd(Out);
+    }
+    pub fn kernel(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+        return decAdd(L, R, Out);
+    }
+};
+
+const double_vec_sigs = [_]Sig{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
+const double_wide_sigs = [_]Sig{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
+const wide_div_sigs = [_]Sig{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
+const wide_sigs = [_]Sig{ .{ i128, i128, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 } };
+const dec_sigs = [_]Sig{ .{ i64, i64, i64 }, .{ i64, i64, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 }, .{ i128, i128, i128 } };
+
+/// The single compile-time operator table: each family names its operators and lane signatures once.
+pub const bin_rules = concatRules(.{
+    // Integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
+    family(&.{ .add, .sub }, &.{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
+    family(&.{.mul}, &.{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .no_vec_mul64 }),
+    family(&.{ .intdiv, .mod }, &.{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .division }),
+
+    // Double (`f64`, with in-register `i64 -> f64` widening): SIMD for `+ - * /`, scalar for `// %` and `i128`
+    family(&.{ .add, .sub, .mul, .div }, &double_vec_sigs, DoubleFamily, .{ .vector = vec_width }),
+    family(&.{.div}, &.{.{ i64, i64, f64 }}, DoubleFamily, .{ .vector = vec_width }),
+    family(&.{ .intdiv, .mod }, &double_vec_sigs, DoubleFamily, .{ .scalar_only = .division }),
+    family(&.{ .add, .sub, .mul, .div, .intdiv, .mod }, &double_wide_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+    family(&.{.div}, &wide_div_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+
+    // Wide `i128` (`+ - * // %`)
+    family(&.{ .add, .sub, .mul, .intdiv, .mod }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
+
+    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) + BIGINT`)
+    family(&.{.add}, &dec_sigs, DecAddFamily, .{ .scalar_only = .wide_128 }),
+});
+
+pub const RefusedOp = struct { op: ast.Op, reason: []const u8 };
+
+/// Every `ast.Op` must either appear in `bin_rules` or be explicitly refused here by name.
+pub const refused_bin_ops = [_]RefusedOp{
+    .{ .op = .neg, .reason = "unary operator handled directly in eval_arith" },
+    .{ .op = .concat, .reason = "string concatenation (bytes family not yet in table)" },
+};
+
+/// Every `ast.Op` must either be covered by `.decimal` rules in `bin_rules` or be explicitly refused here by name.
+pub const dec_refused_ops = [_]RefusedOp{
+    .{ .op = .sub, .reason = "pending next commit" },
+    .{ .op = .mul, .reason = "pending next commit" },
+    .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (decimalToDouble not yet in table)" },
+    .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (decimalToDouble not yet in table)" },
+    .{ .op = .mod, .reason = "DECIMAL % not yet in table" },
+    .{ .op = .concat, .reason = "string-only operator" },
+    .{ .op = .neg, .reason = "unary operator (parser lowers -d to 0 - d)" },
+};
+
+comptime {
+    for (@typeInfo(ast.Op).@"enum".field_names) |name| {
+        const op = @field(ast.Op, name);
+        const in_table = for (bin_rules) |R| {
+            if (R.op == op) break true;
+        } else false;
+        const in_refused = for (refused_bin_ops) |r| {
+            if (r.op == op) break true;
+        } else false;
+        if (in_table == in_refused) {
+            @compileError("ast.Op." ++ name ++ " must appear in bin_rules XOR refused_bin_ops");
+        }
+
+        const in_dec = for (bin_rules) |R| {
+            if (R.family == .decimal and R.op == op) break true;
+        } else false;
+        const in_dec_refused = for (dec_refused_ops) |r| {
+            if (r.op == op) break true;
+        } else false;
+        if (in_dec == in_dec_refused) {
+            @compileError("ast.Op." ++ name ++ " must appear in decimal bin_rules XOR dec_refused_ops");
+        }
+    }
+}
 
 const max_ctx_size: usize = blk: {
     var m: usize = 1;

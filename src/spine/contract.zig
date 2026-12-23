@@ -419,7 +419,9 @@ pub fn isSet(bits: []const u64, lane: usize) bool {
     return bits.len == 0 or bits[lane / 64] >> @intCast(lane % 64) & 1 != 0;
 }
 pub const Column = struct {
-    /// Set bits are present. Empty means all present. Never read an absent lane.
+    /// Set bits are present. Empty means all present. There may be more words than the tile has lanes for, and the bits
+    /// after its last lane mean nothing: a tile can lend the first lanes of a longer one. Never go by the value of an
+    /// absent lane, nor by its code. The value is initialized all the same, so that a loop may load it with others.
     valid: []const u64 = &.{},
     data: union(enum) {
         boolean: []const bool,
@@ -428,7 +430,7 @@ pub const Column = struct {
         double: []const f64,
         bytes: []const Text,
         dictionary: Dictionary,
-        /// A slot used only by Tile.passed_filter. Never a SQL NULL.
+        /// A slot used only by Tile.passed_filter, in a reader's tile. Never a SQL NULL.
         omitted,
     },
 };
@@ -442,8 +444,12 @@ pub const Position = struct {
         return if (a.segment == b.segment) a.row < b.row else a.segment < b.segment;
     }
 };
+/// Rows on their way from a reader to a step, or from one step to the next.
+/// `shapes.zig` makes every kind of tile for tests, and the driver checks with it in Debug what it is offered.
 pub const Tile = struct {
+    /// Each has a value or a code for every lane, and may have more.
     columns: []const Column,
+    /// Never 0 in an offer. All lanes may be excluded, and there may be no columns. A step's tile may be of any length.
     len: usize,
     /// Driver stamps the phase-wide segment before the first take, including
     /// the arm offset. Only a reader that has Reader.VTable.rest says itself
@@ -453,7 +459,8 @@ pub const Tile = struct {
     /// Offset within this segment, including masked lanes. Fanout assigns
     /// consecutive output ordinals across tiles and padded rows.
     first: u64 = 0,
-    /// Empty means all lanes are kept. Excluded lanes must contain initialized values of their Zig storage type. Flat
+    /// Empty means all lanes are kept. Otherwise one word for every 64 lanes or part of them, with no bit set after the
+    /// last lane. Excluded lanes must contain initialized values of their Zig storage type. Flat
     /// text slices must remain readable for the tile's lifetime (use ""). Regardless of valid, an excluded lane may
     /// hold an out-of-range dictionary code or a number outside its SQL type. Check keep before indexing by a code or
     /// doing anything that could fail on that lane. Excluded lanes must never affect the result or cause an error.

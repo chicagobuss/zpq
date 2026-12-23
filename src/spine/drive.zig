@@ -57,10 +57,10 @@ fn pinned(sources: []const c.Source) bool {
 /// The attempt that takes over if this one fails, which is harder to find once rows are out that nobody can take back.
 fn next(r: *const c.Run, spec: *const c.Attempt, reason: c.Reason, rows_out: bool) ?usize {
     for (spec.edges) |edge| if (edge.reason == reason) {
-        if (rows_out and !(edge.same_rows and pinned(r.plan.bound.sources))) return null;
+        if (rows_out and !(edge.same_rows and pinned(r.plan.bound.sources))) continue;
         // A page too large for one attempt's limit is too large for another that reads it the same way.
-        const hopeless = edge.same_reads and r.beyond(&r.plan.attempts[edge.target]) != null;
-        return if (hopeless) null else edge.target;
+        if (edge.same_reads and r.beyond(&r.plan.attempts[edge.target]) != null) continue;
+        return edge.target;
     };
     return null;
 }
@@ -77,6 +77,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     var charged: ledger.Charged = .{ .child = host.allocator, .budget = &budget };
     defer std.debug.assert(budget.used.load(.monotonic) == 0);
+    defer r.peak = budget.peak.load(.monotonic);
     var arena: std.heap.ArenaAllocator = .init(charged.allocator());
     defer arena.deinit();
     var a: RunningAttempt = .{
@@ -183,6 +184,7 @@ const RunningAttempt = struct {
             .reader = reader,
             .phase = phase,
             .budget = a.budget,
+            .fixed = a.spec.budget.fixed,
             .workers = workers,
             .busy = .init(workers.len),
         };
@@ -313,10 +315,11 @@ const RunningAttempt = struct {
         };
     }
 
-    /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have. `bytes` promises
-    /// nothing: it is all that is free at this moment.
+    /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have.
     fn lease(a: *const RunningAttempt) c.Lease {
-        return .{ .allocator = a.memory, .bytes = a.budget.available() };
+        const least: c.Lease = .{ .allocator = a.memory, .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows };
+        if (a.spec.budget.fixed) return least;
+        return .{ .allocator = a.memory, .bytes = @max(least.bytes, a.budget.available()) };
     }
 
     /// Free every step that no phase from `at` on reads or takes as an input.
@@ -380,6 +383,8 @@ const RunningArm = struct {
     reader: c.Reader,
     phase: *RunningPhase,
     budget: *const ledger.SharedBudget,
+    /// A lack of memory ends the attempt.
+    fixed: bool,
     workers: []Worker,
     /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
     lock: std.Io.Mutex = .init,
@@ -482,7 +487,7 @@ const Worker = struct {
             while (try w.next()) |offer| {
                 try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
                 w.at.?.row = end(offer);
-                if (arm.budget.tight()) arm.pause();
+                if (!arm.fixed and arm.budget.tight()) arm.pause();
                 w.stop = w.hasEnough() or !arm.needs(segment);
             }
             if (w.stop) return;
@@ -500,7 +505,7 @@ const Worker = struct {
     fn next(w: *Worker) !?c.Offer {
         const arm = w.arm;
         while (true) return arm.reader.nextTile(w.n, .{ .stop = w.stop }) catch |err| {
-            if (err != error.OutOfMemory or arm.mode != .parallel) {
+            if (err != error.OutOfMemory or arm.mode != .parallel or arm.fixed) {
                 w.starved = err == error.OutOfMemory;
                 return err;
             }

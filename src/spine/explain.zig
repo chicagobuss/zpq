@@ -32,16 +32,25 @@ pub const Explain = struct {
 
     pub fn planned(e: Explain, p: c.Plan) !void {
         for (p.attempts, 0..) |attempt, n| {
-            try e.out.print("attempt {d}: {d} worker{s}, ", .{ n, attempt.workers, if (attempt.workers == 1) "" else "s" });
+            const like = repeats(p, n);
+            try e.out.print("attempt {d}: ", .{n});
+            if (like) |other| try e.out.print("as attempt {d} with the smallest sizes, ", .{other});
+            try e.out.print("{d} worker{s}, ", .{ attempt.workers, if (attempt.workers == 1) "" else "s" });
             if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
-            for (attempt.edges) |edge| try e.out.print(", then attempt {d} if {s}", .{ edge.target, switch (edge.reason) {
-                .capacity => if (edge.same_reads)
-                    "memory runs out for another reason than a page's size"
-                else
-                    "memory runs out",
-                .proof => "the quick way turns out not to be allowed",
-            } });
+            for (attempt.edges, 0..) |edge, i| {
+                const second = i > 0 and attempt.edges[i - 1].reason == edge.reason;
+                try e.out.print(", {s} attempt {d} if {s}", .{ if (second) "or" else "then", edge.target, switch (edge.reason) {
+                    .capacity => if (second)
+                        "rows are out by then"
+                    else if (edge.same_reads)
+                        "memory runs out for another reason than a page's size"
+                    else
+                        "memory runs out",
+                    .proof => "the quick way turns out not to be allowed",
+                } });
+            }
             try e.out.writeAll("\n");
+            if (like != null) continue;
             for (attempt.phases, 0..) |phase, i| {
                 try e.out.print("  phase {d}", .{i});
                 if (phase.workers < attempt.workers) {
@@ -61,6 +70,13 @@ pub const Explain = struct {
                 try e.step(p, attempt, phase.into, false);
             }
         }
+    }
+
+    /// The attempt that has the same steps as this one with fixed sizes.
+    fn repeats(p: c.Plan, n: usize) ?usize {
+        if (!p.attempts[n].budget.fixed) return null;
+        for (p.attempts[0..n], 0..) |earlier, i| for (earlier.edges) |edge| if (edge.same_reads and edge.target == n) return i;
+        return null;
     }
 
     fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.StepId, from: bool) !void {

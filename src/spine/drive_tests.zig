@@ -308,6 +308,8 @@ pub const Bench = struct {
     last_steps: usize = 0,
     /// How many workers the group step had, and the last one.
     workers_of: [2]usize = .{ 0, 0 },
+    /// What the group step was lent, by attempt.
+    lent: [2]c.Lease = undefined,
     out: Out = .{},
     /// Where the rows go instead of `out`.
     sink: ?c.Sink = null,
@@ -329,6 +331,7 @@ pub const Bench = struct {
             },
             .group, .build => made: {
                 bench.workers_of[0] = workers;
+                bench.lent[@min(1, bench.attempts.load(.monotonic))] = lease;
                 break :made try Sum.create(lease.allocator, workers, bench, plan.op == .build);
             },
             else => return error.Unsupported,
@@ -807,6 +810,31 @@ test "a page that is too large for the limit isn't read again the same way" {
         .failure = .out_of_memory,
     };
     try often(&bench, &.{ attemptOf(summed, 3, edges), attemptOf(summed, 1, &.{}) }, &.{78});
+}
+
+test "a fixed attempt lends the same at every limit, no other lends less, and it doesn't pause" {
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    for (each_worker_count) |workers| for ([_]usize{ 20 << 10, 100 << 10, 1 << 20 }) |limit| {
+        var attempts = [_]c.Attempt{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
+        for (&attempts) |*one| one.budget.peak = limit;
+        attempts[1].budget.fixed = true;
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .failing = 1, .failure = .out_of_memory };
+        try often(&bench, &attempts, &.{78});
+        try std.testing.expect(bench.lent[0].bytes >= c.Lease.least_bytes);
+        try std.testing.expect(bench.lent[0].bytes <= @max(c.Lease.least_bytes, limit));
+        try std.testing.expectEqual(c.Lease.most_rows, bench.lent[0].rows);
+        try std.testing.expectEqual(c.Lease.least_bytes, bench.lent[1].bytes);
+        try std.testing.expectEqual(c.Lease.least_rows, bench.lent[1].rows);
+    };
+    // Neither a step that takes most of the memory nor a reader that has none for its next tile changes how it goes on.
+    var attempts = [_]c.Attempt{attemptOf(summed, 1, &.{})};
+    attempts[0].budget.fixed = true;
+    var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .tight_after = 0 };
+    try often(&bench, &attempts, &.{78});
+    try std.testing.expectEqual(0, bench.disk.pauses);
+    bench = .{ .disk = .{ .files = &.{numbers}, .room = 0 } };
+    try often(&bench, &attempts, error.OutOfMemory);
+    try std.testing.expectEqual(0, bench.disk.pauses);
 }
 
 test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {

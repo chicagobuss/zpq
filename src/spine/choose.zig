@@ -27,6 +27,8 @@ pub const Settings = struct {
 /// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
 const requests = 8;
 const ahead_bytes = 64 << 20;
+/// The same for an attempt whose sizes are fixed. Much less would mean very many requests.
+const least_ahead_bytes = 1 << 20;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
 
@@ -46,30 +48,34 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     for (bound.relations) |relation| for (relation.inputs) |input| {
         p.readers[input.index()] += 1;
     };
-    // From the quickest to the one that needs the least. Each names the later one that takes over if it fails.
+    // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
+    // enough memory depends on nothing but the query and its files. All of these can be reached from any of the
+    // others, so a query that can be answered at some limit can be at every higher one.
+    const both = [_]?Top{ if (p.scan_all) null else p.topCounts(), null };
+    const ways = if (both[0] == null) both[1..] else both[0..];
     var attempts: std.ArrayList(c.Attempt) = .empty;
-    if (!p.scan_all) if (p.topCounts()) |top| {
-        p.top = top;
-        try attempts.append(arena, try p.attempt());
-        p.top = null;
-    };
-    const usual = attempts.items.len;
-    try attempts.append(arena, try p.attempt());
-    // One worker holds one worker's share of everything, so it can still succeed where many ran out of memory.
-    if (p.workers > 1) {
-        p.workers = 1;
-        try attempts.append(arena, try p.attempt());
+    for ([_]bool{ false, true }) |fixed| {
+        if (fixed and p.workers == 1 and settings.memory == null) break;
+        if (fixed) p.workers = 1;
+        p.fixed = fixed;
+        for (ways) |top| {
+            p.top = top;
+            try attempts.append(arena, try p.attempt());
+        }
     }
+    const len = attempts.items.len;
     for (attempts.items, 0..) |*one, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
-        if (i < usual) try edges.append(arena, .{ .reason = .proof, .target = usual });
-        if (i + 1 < attempts.items.len) try edges.append(arena, .{
+        const quick = i % ways.len + 1 < ways.len;
+        if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
+        const same = i + ways.len;
+        if (i + 1 < @min(len, same)) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
+        if (same < len) try edges.append(arena, .{
             .reason = .capacity,
-            .target = attempts.items.len - 1,
-            // The one before it reads with a cut more, so a page or, where a footer is wrong, a row can be missing.
-            .same_reads = i == usual,
+            .target = same,
+            .same_reads = true,
             // Where a best-first read stops depends on how far its workers are, and with a wrong footer so do the rows.
-            .same_rows = i == usual and for (one.steps) |step| {
+            .same_rows = for (one.steps) |step| {
                 if (step.op == .read and step.op.read.best_first != null) break false;
             } else true,
         });
@@ -95,6 +101,7 @@ const Planner = struct {
     workers: usize,
     all_workers: bool,
     peak: usize,
+    fixed: bool = false,
     top: ?Top = null,
     /// By relation: how many others read it, and the step that holds it in full, once there is one.
     readers: []usize,
@@ -125,7 +132,7 @@ const Planner = struct {
             .steps = p.steps.items,
             .phases = p.phases.items,
             .workers = p.workers,
-            .budget = .{ .peak = p.peak },
+            .budget = .{ .peak = p.peak, .fixed = p.fixed },
         };
     }
 
@@ -226,7 +233,7 @@ const Planner = struct {
             .window = if (p.sourceAt(source.id).remote) .{
                 .jobs = requests,
                 .segments = p.workers + requests,
-                .bytes = @min(ahead_bytes, p.peak / 2),
+                .bytes = if (p.fixed) least_ahead_bytes else std.math.clamp(p.peak / 2, least_ahead_bytes, ahead_bytes),
             } else .{},
         } });
     }

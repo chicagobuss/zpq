@@ -202,20 +202,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\    from [6] what it holds
         \\    [7] select name, sum(a)
         \\    =>    [8] in input order
-        \\attempt 1: 1 worker, 1MiB in all
-        \\  phase 0
-        \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
-        \\    [1] where rate > 1.0
-        \\    =>    [2] table of k
-        \\  phase 1
-        \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
-        \\    [4] where d < 3.0
-        \\    [5] inner join with [2] on a
-        \\    =>    [6] group by name: sum(a), general loop
-        \\  phase 2
-        \\    from [6] what it holds
-        \\    [7] select name, sum(a)
-        \\    =>    [8] in input order
+        \\attempt 1: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all
         \\
         ,
     );
@@ -286,7 +273,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\2: 1 -> group by b: count(*)
         \\3: 2 -> select b, count(*)
         \\4: 3 -> order by n desc nulls last, b asc nulls last, limit 5, offset 2
-        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 2 if memory runs out
+        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 1 if memory runs out, or attempt 2 if rows are out by then
         \\  phase 0
         \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
         \\    [3] where a > 1
@@ -302,7 +289,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 3, 1 worker or more, as what it reads is worth
         \\    from [7] what it holds
         \\    =>    [8] in input order
-        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out for another reason than a page's size
+        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out, or attempt 3 if rows are out by then
         \\  phase 0
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1
@@ -314,18 +301,8 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [4] what it holds
         \\    =>    [5] in input order
-        \\attempt 2: 1 worker, no memory limit
-        \\  phase 0
-        \\    from [0] t (a, b), a > 1; the filter asks no more than this
-        \\    [1] where a > 1
-        \\    =>    [2] group by b: count(*), general loop
-        \\  phase 1
-        \\    from [2] what it holds
-        \\    [3] select b, count(*)
-        \\    =>    [4] order by n desc nulls last, b asc nulls last, limit 5, offset 2
-        \\  phase 2
-        \\    from [4] what it holds
-        \\    =>    [5] in input order
+        \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, no memory limit, then attempt 3 if the quick way turns out not to be allowed, then attempt 3 if memory runs out
+        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, no memory limit
         \\
         ,
     );
@@ -714,27 +691,52 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     }
 }
 
-test "plan: only the same reads can go on after rows that are out" {
-    // For each attempt: whether the one after it reads the same, and gives the same rows whatever the footers say.
-    for ([_]struct { []const u8, []const [2]bool }{
-        .{ "SELECT a FROM t WHERE b = 'x'", &.{.{ true, true }} },
-        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", &.{.{ true, true }} },
-        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", &.{ .{ false, false }, .{ true, true } } },
-        .{ "SELECT a FROM t ORDER BY a LIMIT 5", &.{.{ true, false }} },
-    }) |case| {
+test "plan: every attempt leads to those with fixed sizes, and only the same reads can go on after rows that are out" {
+    const E = c.Edge;
+    const usual: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_reads = true, .same_rows = true }}, &.{} };
+    // Where a best-first read stops is not certain enough.
+    const best_first: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_reads = true }}, &.{} };
+    const quick: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 2, .same_reads = true, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 3, .same_reads = true, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
+        &.{},
+    };
+    for ([_]struct { []const u8, []const []const E }{
+        .{ "SELECT a FROM t WHERE b = 'x'", usual },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", quick },
+        .{ "SELECT a FROM t ORDER BY a LIMIT 5", best_first },
+    }) |case| for ([_]choose.Settings{
+        .{ .workers = 3, .memory = 1 << 20 },
+        .{ .workers = 1, .memory = 1 << 20 },
+        .{ .workers = 3 },
+        .{ .workers = 1 },
+    }) |settings| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
         const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
-        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = 1 << 20 });
-        try t.expectEqual(case[1].len + 1, plan.attempts.len);
-        for (plan.attempts[0..case[1].len], case[1]) |attempt, want| {
-            for (attempt.edges) |edge| try t.expectEqual(want, .{ edge.same_reads, edge.same_rows });
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+        // With one worker and no limit there is nothing that could go better another time.
+        const once = settings.workers == 1 and settings.memory == null;
+        try t.expectEqual(if (once) case[1].len / 2 else case[1].len, plan.attempts.len);
+        for (plan.attempts, 0..) |attempt, i| {
+            const fixed = i >= case[1].len / 2;
+            try t.expectEqual(fixed, attempt.budget.fixed);
+            try t.expectEqual(if (fixed) 1 else settings.workers, attempt.workers);
+            if (!once) try t.expectEqualDeep(case[1][i], attempt.edges);
         }
-        try t.expectEqual(0, plan.attempts[case[1].len].edges.len);
-    }
+    };
 }
 
 test "plan: a phase gets no more workers than its files are worth" {

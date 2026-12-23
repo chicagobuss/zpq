@@ -211,9 +211,10 @@ pub const Attempt = struct {
     edges: []const Edge = &.{},
 };
 pub const Reason = enum { proof, capacity };
-/// target indexes Plan.attempts. same_reads promises that the target reads what
-/// this attempt reads, with the same cuts, and differs only in its workers. A
-/// page too large for its limit then ends the query. same_rows promises more:
+/// target indexes Plan.attempts. Of the edges for a reason the first that can
+/// be used counts. same_reads promises that the target reads what this attempt
+/// reads, with the same cuts, and differs only in its workers and sizes. A page
+/// too large for its limit then rules it out. same_rows promises more:
 /// whatever this attempt has handed out when it fails, the target hands out the
 /// same rows first and in the same order, even if a file says something false
 /// about itself. Only then can it go on after rows that nobody can take back.
@@ -222,10 +223,30 @@ pub const Edge = struct { reason: Reason, target: usize, same_reads: bool = fals
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,
+    /// One worker, the least lease for everybody, and no way around a lack of
+    /// memory. So what the attempt needs depends on the query and its files,
+    /// and it succeeds at every limit from there on.
+    fixed: bool = false,
 };
-/// The driver charges the allocator to one query budget. bytes promises
-/// nothing: it is all that is free at the moment the borrower starts.
-pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
+/// What a reader or a step works with. The driver charges the allocator to one
+/// query budget.
+pub const Lease = struct {
+    allocator: std.mem.Allocator,
+    /// What a borrower takes the sizes of its buffers from. It promises
+    /// nothing. Nobody may take a size from anything else that depends on the
+    /// limit, or answer a lack of memory with a smaller one: what the last
+    /// attempts need has to be the same at every limit.
+    bytes: usize,
+    /// The most rows in a tile. It is settled before anything is decoded, for
+    /// the reader and all steps after it.
+    rows: usize = most_rows,
+
+    pub const most_rows = 16 << 10;
+    /// What a fixed attempt lends. No other lends less, or it could succeed at
+    /// a limit where the fixed one fails, and fail at a higher one.
+    pub const least_bytes = 64 << 10;
+    pub const least_rows = 1 << 10;
+};
 pub const Run = struct {
     plan: *const Plan,
     attempt: usize = 0,
@@ -234,6 +255,8 @@ pub const Run = struct {
     written: u64 = 0,
     /// The sink failed inside a row or between two, so nothing can follow.
     torn: bool = false,
+    /// The most memory this attempt has held at once, known when it ends.
+    peak: usize = 0,
     /// The bytes a reader needs at least, if this attempt ended because it had
     /// no room for its next tile and it could tell.
     short: ?usize = null,

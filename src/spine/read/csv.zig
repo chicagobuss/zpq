@@ -14,6 +14,15 @@ fn isNullValue(quoted: bool, bytes: []const u8, nulls: []const []const u8) bool 
     return false;
 }
 
+/// The scanner's refusal under the name that a query reports.
+fn named(err: anytype) (error{CsvMalformed} || @TypeOf(err)) {
+    return if (err == error.MalformedCsv) error.CsvMalformed else err;
+}
+
+fn nextField(s: *scan.Scanner) !?scan.Field {
+    return s.next() catch |err| return named(err);
+}
+
 pub const Batch = struct {
     bytes: []const u8,
     rows: usize,
@@ -33,10 +42,10 @@ pub const Batch = struct {
         var rows: usize = 0;
         var col: usize = 0;
         var header = cfg.header;
-        while (try s.next()) |f| {
+        while (try nextField(&s)) |f| {
             col += 1;
             if (!f.last) continue;
-            if (col != schema.len) return error.CsvWidth;
+            if (col != schema.len) return error.CsvFieldCount;
             col = 0;
             if (header) {
                 start = s.position();
@@ -78,9 +87,9 @@ pub const Batch = struct {
         var scratch: std.ArrayList(u8) = .empty;
         var row: usize = 0;
         var ci: usize = 0;
-        while (try s.next()) |f| {
-            if (row >= b.rows or ci >= b.schema.len) return error.CsvWidth;
-            const v = try scan.decodeField(b.bytes[f.start..f.end], b.dialect.quote, &scratch, a);
+        while (try nextField(&s)) |f| {
+            if (row >= b.rows or ci >= b.schema.len) return error.CsvFieldCount;
+            const v = scan.decodeField(b.bytes[f.start..f.end], b.dialect.quote, &scratch, a) catch |err| return named(err);
             if (!isNullValue(v.quoted, v.bytes, b.nulls)) {
                 const i = row;
                 // These slices belong to this tile and are immutable once offered.
@@ -101,7 +110,7 @@ pub const Batch = struct {
                 ci = 0;
             }
         }
-        if (row != b.rows) return error.CsvWidth;
+        if (row != b.rows) return error.CsvFieldCount;
         const keep = try lanesKept(a, plan, cols, n, cuts);
         return .{ .tile = .{ .columns = cols, .len = n, .keep = keep } };
     }

@@ -54,6 +54,7 @@ test "spine read: CSV custom delimiter, no header, and null tokens" {
     try t.expectEqualStrings("NA", tile.columns[1].data.bytes[1]);
     try t.expectEqualStrings("ok", tile.columns[1].data.bytes[2]);
 }
+
 test "spine read: a CSV lane without a value has one that can be loaded, whatever its type" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -73,4 +74,18 @@ test "spine read: a CSV lane without a value has one that can be loaded, whateve
     try t.expectEqualSlices(bool, &.{ false, true }, tile.columns[2].data.boolean);
     try t.expectEqualStrings("", tile.columns[3].data.bytes[0]);
     try t.expectEqualStrings("x", tile.columns[3].data.bytes[1]);
+}
+
+test "spine read: a CSV record that is not whole is refused under the name that today's engine gives it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields: C.Schema = &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "t", .meaning = .text } };
+    for ([_][]const u8{ "k,t\n1\n", "k,t\n1,a,b\n" }) |bytes|
+        try t.expectError(error.CsvFieldCount, csv.Batch.split(a, bytes, fields));
+    try t.expectError(error.CsvMalformed, csv.Batch.split(a, "k,t\n1,\"a", fields));
+    // Where the record ends is clear here, so only the values show it.
+    const batches = try csv.Batch.split(a, "k,t\n1,\"a\"b\n", fields);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(1)} };
+    try t.expectError(error.CsvMalformed, batches[0].offer(a, plan, &.{}));
 }

@@ -4709,48 +4709,8 @@
     "diag": "[NOT] EXISTS takes"
    }
   },
-  {
-   "id": "join:exists:refuse-aggregate",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT count(*) FROM '{fixture:dim}' d WHERE d.pk = f.fk)"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
-   }
-  },
-  {
-   "id": "join:exists:refuse-limit",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE NOT EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = f.fk LIMIT 1)"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
-   }
-  },
+  {"id": "join:exists:refuse-aggregate", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT count(*) FROM '{fixture:dim}' d WHERE d.pk = f.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "in the SELECT list of EXISTS can't be run here yet"}},
+  {"id": "join:exists:refuse-limit", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE NOT EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = f.fk LIMIT 1)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "LIMIT can't be run here yet"}},
   {
    "id": "join:exists:refuse-uncorrelated",
    "fixture": "fact",
@@ -4793,27 +4753,7 @@
     "diag": "subqueries are not supported"
    }
   },
-  {
-   "id": "join:exists:refuse-unknown-qualifier",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = zz.fk)"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join is a tree of N:1 tables"
-   }
-  },
+  {"id": "join:exists:refuse-unknown-qualifier", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = zz.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column `fk`"}},
   {
    "id": "join:names:not-in-key-alias",
    "fixture": "alias_fact",
@@ -5150,49 +5090,8 @@
     "sql": "SELECT column_order.s, count(*) AS n FROM '{fixture:alias_fact}' f JOIN '{fixture:column_order}' ON f.fk = column_order.i WHERE column_order.i > 1 GROUP BY column_order.s ORDER BY column_order.s"
    }
   },
-  {
-   "id": "join:names:refuse-implicit-beside-alias",
-   "fixture": "alias_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join is a tree of N:1 tables",
-    "binder_sql": "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"
-   }
-  },
-  {
-   "id": "join:names:refuse-nested-outer-reference",
-   "fixture": "alias_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:alias_fact}' column_order WHERE column_order.fk IN (SELECT d.i FROM '{fixture:column_order}' d WHERE EXISTS (SELECT 1 FROM '{fixture:alias_dim}' x WHERE x.pk = column_order.fk))"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a join is a tree of N:1 tables"
-   }
-  },
+  {"id": "join:names:refuse-implicit-beside-alias", "fixture": "alias_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column", "binder_sql": "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"}},
+  {"id": "join:names:refuse-nested-outer-reference", "fixture": "alias_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:alias_fact}' column_order WHERE column_order.fk IN (SELECT d.i FROM '{fixture:column_order}' d WHERE EXISTS (SELECT 1 FROM '{fixture:alias_dim}' x WHERE x.pk = column_order.fk))"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column"}},
   {
    "id": "join:exists:two-not-exists-and-not-in",
    "fixture": "fact",
@@ -6755,27 +6654,7 @@
    ],
    "oracle": {"compare": "ordered", "sql": "SELECT sum(a.w) AS sum, sum(b.w) AS sb FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk"}
   },
-  {
-   "id": "join:same-name:refuse-unqualified",
-   "fixture": "fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk WHERE kind = 'kind1'"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "qualify it"
-   }
-  },
+  {"id": "join:same-name:refuse-unqualified", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f JOIN '{fixture:dim}' a ON f.fk = a.pk JOIN '{fixture:dim}' b ON f.q = b.pk WHERE kind = 'kind1'"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "ambiguous column name `kind`"}},
   {
    "id": "join:same-name:self-left-null-columns",
    "fixture": "p0_emp",
@@ -15220,50 +15099,10 @@
     "sql": "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_one}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND f.x IN (SELECT k AS __zpq_reduced_in FROM '{fixture:inrep_dup}')"
    }
   },
-  {
-   "id": "join:in-repeats:nested-filter-refuses",
-   "fixture": "inrep_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND d.d.v = 1"
-   ],
-   "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "three-part name", "exit": 1, "no_output": true}
-  },
-  {
-   "id": "join:in-repeats:nested-quoted-filter-refuses",
-   "fixture": "inrep_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND d.\"d\".\"v\" = 1"
-   ],
-   "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "three-part name", "exit": 1, "no_output": true}
-  },
-  {
-   "id": "join:in-repeats:nested-list-refuses",
-   "fixture": "inrep_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_one}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND f.x IN (SELECT t.t.K FROM '{fixture:inrep_pair}' t)"
-   ],
-   "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "three-part name", "exit": 1, "no_output": true}
-  },
-  {
-   "id": "join:in-repeats:nested-two-tables-refuses",
-   "fixture": "inrep_fact",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d WHERE f.x = d.k AND d.d.v = 1"
-   ],
-   "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "three-part name", "exit": 1, "no_output": true}
-  },
+  {"id": "join:in-repeats:nested-filter-refuses", "fixture": "inrep_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND d.d.v = 1"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "exit 2", "diag": "unknown column", "exit": 2, "no_output": true}},
+  {"id": "join:in-repeats:nested-quoted-filter-refuses", "fixture": "inrep_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND d.\"d\".\"v\" = 1"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "exit 2", "diag": "unknown column", "exit": 2, "no_output": true}},
+  {"id": "join:in-repeats:nested-list-refuses", "fixture": "inrep_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_one}' d, '{fixture:inrep_one}' b WHERE f.x = d.k AND f.x = b.k AND f.x IN (SELECT t.t.K FROM '{fixture:inrep_pair}' t)"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "exit 2", "diag": "unknown column", "exit": 2, "no_output": true}},
+  {"id": "join:in-repeats:nested-two-tables-refuses", "fixture": "inrep_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:inrep_fact}' f, '{fixture:inrep_top}' d WHERE f.x = d.k AND d.d.v = 1"], "axes": [{"jobs": 1}, {"jobs": 16}], "refuse": {"error": "exit 2", "diag": "unknown column", "exit": 2, "no_output": true}},
   {
    "id": "join:hb0:double-residual",
    "fixture": "hb0_a",

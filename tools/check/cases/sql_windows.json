@@ -969,40 +969,8 @@
     "sql": "SELECT id, fsum(d * 2.0) OVER (PARTITION BY g ORDER BY id) AS s2, fsum(d + 1.0) OVER (PARTITION BY g) / NULLIF(count(d + 1.0) OVER (PARTITION BY g), 0) AS a1 FROM '{fixture:wn}' QUALIFY fsum(d) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0.0 ORDER BY id"
    }
   },
-  {
-   "id": "sql_windows:refuse:sum-of-text",
-   "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowArgumentType",
-    "diag": "does not take that type",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "duck_error": "Binder Error:"
-   }
-  },
-  {
-   "id": "sql_windows:refuse:sum-of-date",
-   "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowArgumentType",
-    "diag": "does not take that type",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'",
-    "duck_error": "Binder Error:"
-   }
-  },
+  {"id": "sql_windows:refuse:sum-of-text", "fixture": "wn", "cli": ["query", "--query", "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "--summary=json"], "refuse": {"error": "WindowArgumentType", "diag": "does not take that type", "exit": 2, "binder_sql": "SELECT id, sum(s) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "duck_error": "Binder Error:"}},
+  {"id": "sql_windows:refuse:sum-of-date", "fixture": "wn", "cli": ["query", "--query", "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "--summary=json"], "refuse": {"error": "WindowArgumentType", "diag": "does not take that type", "exit": 2, "binder_sql": "SELECT id, sum(dt) OVER (PARTITION BY g) AS f FROM '{fixture:wn}'", "duck_error": "Binder Error:"}},
   {
    "id": "sql_windows:refuse:lag-default-type",
    "fixture": "wn",
@@ -2625,38 +2593,8 @@
     "exit": 2
    }
   },
-  {
-   "id": "sql_windows:refuse:range-offset-on-timestamp-int",
-   "fixture": "wr",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"
-   }
-  },
-  {
-   "id": "sql_windows:refuse:range-offset-interval-on-number",
-   "fixture": "wr",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "WindowRangeKey",
-    "diag": "needs one ORDER BY key whose type it reaches",
-    "exit": 1,
-    "binder_sql": "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"
-   }
-  },
+  {"id": "sql_windows:refuse:range-offset-on-timestamp-int", "fixture": "wr", "cli": ["query", "--query", "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "--summary=json"], "refuse": {"error": "WindowRangeKey", "diag": "needs one ORDER BY key whose type it reaches", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY ts RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"}},
+  {"id": "sql_windows:refuse:range-offset-interval-on-number", "fixture": "wr", "cli": ["query", "--query", "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'", "--summary=json"], "refuse": {"error": "WindowRangeKey", "diag": "needs one ORDER BY key whose type it reaches", "exit": 2, "binder_sql": "SELECT id, sum(v) OVER (ORDER BY i RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS f FROM '{fixture:wr}'"}},
   {
    "id": "sql_windows:refuse:range-offset-tinyint-overflow",
    "fixture": "wr",

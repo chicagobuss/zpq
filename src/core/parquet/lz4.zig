@@ -85,25 +85,30 @@ pub fn uncompressAt(src: []const u8, dest: []u8, d_start: usize) Error!usize {
         }
         match_len += 4; // minmatch
 
-        // Copy match. Overlap is permitted (RLE) so we go byte-by-byte
-        // when offset < match_len. Otherwise @memcpy is fine.
         if (d_idx + match_len > dest.len) return error.OutputTooSmall;
-        const start = d_idx - offset;
-        if (offset >= match_len) {
-            @memcpy(dest[d_idx..][0..match_len], dest[start..][0..match_len]);
-        } else {
-            // Byte-by-byte: each iteration's dest may be the source of a
-            // later iteration.
-            var i: usize = 0;
-            while (i < match_len) : (i += 1) {
-                dest[d_idx + i] = dest[start + i];
-            }
-        }
+        repeat(dest[d_idx - offset ..][0 .. offset + match_len], offset);
         d_idx += match_len;
     }
 
     return d_idx;
 }
+
+/// Fill `bytes` with its first `period` bytes, over and over. A match that reaches into its own output means this, and
+/// a column of equal values is one such match a page long. Everything written so far is copied at once, so each copy
+/// is twice as long as the one before. A match that ends before its own output takes one copy.
+fn repeat(bytes: []u8, period: usize) void {
+    var done = period;
+    // Several copies this short cost more than the bytes one by one.
+    if (bytes.len - done > period and bytes.len - done <= short_match) {
+        while (done < bytes.len) : (done += 1) bytes[done] = bytes[done - period];
+    }
+    while (done < bytes.len) {
+        const n = @min(done, bytes.len - done);
+        @memcpy(bytes[done..][0..n], bytes[0..n]);
+        done += n;
+    }
+}
+const short_match = 16;
 
 // ============================================================
 // Legacy codec 5 containers
@@ -308,6 +313,44 @@ test "uncompress with match (overlapping copy)" {
     const n = try uncompress(&src, &out);
     try testing.expectEqual(@as(usize, 7), n);
     try testing.expectEqualStrings("ababab" ++ "X", out[0..n]);
+}
+
+test "uncompress matches that reach into their own output, up to the last byte of the buffer" {
+    var block: [64]u8 = undefined;
+    var want: [2100]u8 = undefined;
+    var got: [2101]u8 = undefined;
+    for (1..17) |offset| for (2..12) |log| for (0..3) |off| {
+        const match_len = (@as(usize, 1) << @intCast(log)) - 1 + off;
+        if (match_len < 4) continue;
+        const len = offset + match_len;
+        for (want[0..len], 0..) |*b, i| b.* = @intCast(1 + i % offset);
+
+        // One sequence: `offset` literals, and the match.
+        var w: std.Io.Writer = .fixed(&block);
+        const literals: u8 = @min(offset, 15);
+        const more: u8 = @min(match_len - 4, 15);
+        try w.writeByte(literals << 4 | more);
+        if (offset >= 15) try w.writeByte(@intCast(offset - 15));
+        try w.writeAll(want[0..offset]);
+        try w.writeInt(u16, @intCast(offset), .little);
+        if (match_len - 4 >= 15) {
+            var rest = match_len - 4 - 15;
+            while (rest >= 255) : (rest -= 255) try w.writeByte(255);
+            try w.writeByte(@intCast(rest));
+        }
+
+        @memset(&got, 0xEE);
+        try std.testing.expectEqual(len, try uncompress(w.buffered(), got[0..len]));
+        try std.testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+        try std.testing.expectEqual(0xEE, got[len]);
+        // A byte too little, and an offset to before the start, are still refused.
+        try std.testing.expectError(error.OutputTooSmall, uncompress(w.buffered(), got[0 .. len - 1]));
+        const at = if (offset >= 15) 2 + offset else 1 + offset;
+        for ([_]u16{ 0, @intCast(offset + 1) }) |bad| {
+            std.mem.writeInt(u16, block[at..][0..2], bad, .little);
+            try std.testing.expectError(error.CorruptInput, uncompress(w.buffered(), got[0..len]));
+        }
+    };
 }
 
 test "uncompress extended literal length" {

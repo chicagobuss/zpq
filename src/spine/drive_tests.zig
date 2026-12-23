@@ -30,10 +30,10 @@ const steps = [_]c.Step{
     step(.{ .sort = .{} }, &.{}), //                               4
     step(.{ .sort = .{ .limit = 5 } }, &.{}), //                   5
     step(.{ .group = .{ .keys = &.{}, .calls = &.{} } }, &.{}), // 6
-    step(.{ .sort = .{} }, &.{.{ .producer = 6, .mode = .sealed }}), // 7
+    step(.{ .sort = .{} }, &.{6}), // 7
 };
 
-fn step(op: c.Step.Op, inputs: []const c.Input) c.Step {
+fn step(op: c.Step.Op, inputs: []const c.Id) c.Step {
     return .{ .relation = 0, .inputs = inputs, .schema = schema, .op = op };
 }
 

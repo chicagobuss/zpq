@@ -251,7 +251,7 @@ pub fn materializeRange(arena: Allocator, tbl: *const RowTable, start_row: usize
     const n_words = (take + 63) / 64;
     for (tbl.cols, cols, 0..) |src, *dst, ci| {
         var any_null = false;
-        for (start_row .. start_row + take) |r| if (!src.valid.items[r]) {
+        for (start_row..start_row + take) |r| if (!src.valid.items[r]) {
             any_null = true;
             break;
         };

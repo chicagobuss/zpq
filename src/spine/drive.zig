@@ -174,10 +174,10 @@ const Attempt = struct {
 
     fn start(a: *Attempt, id: c.Id) !c.Store {
         const step = a.spec.steps[id];
-        var products: std.ArrayList(c.Product) = .empty;
-        for (step.inputs) |input| if (input.mode == .sealed) try products.append(a.arena, a.products[input.producer].?);
+        const products = try a.arena.alloc(c.Product, step.inputs.len);
+        for (products, step.inputs) |*product, input| product.* = a.products[input].?;
         const evaluator = a.query.plan.bound.evaluator;
-        const store = try a.host.start(step, products.items, a.lease(0), a.spec.workers, evaluator);
+        const store = try a.host.start(step, products, a.lease(0), a.spec.workers, evaluator);
         a.stores[id] = store;
         return store;
     }
@@ -188,8 +188,9 @@ const Attempt = struct {
             .read => |plan| plan,
             else => return stored.open(a.products[id].?, a.lease(0), a.spec.workers),
         };
-        const bounds: c.Feedback = switch (plan.start) {
-            .eager => .{},
+        const bounds: c.Feedback = switch (plan.bounds) {
+            .none => .{},
+            .constant => |range| .{ .lower = range.lower, .upper = range.upper },
             .after_seal => |sealed| try stored.bounds(a.products[sealed].?, .{ .allocator = a.arena, .bytes = a.budget.available() }),
         };
         const source = a.query.plan.bound.sources[plan.source];
@@ -232,8 +233,7 @@ const Attempt = struct {
     }
 
     fn takes(a: *const Attempt, step: c.Id, id: c.Id) bool {
-        for (a.spec.steps[step].inputs) |input| if (input.producer == id) return true;
-        return false;
+        return std.mem.indexOfScalar(c.Id, a.spec.steps[step].inputs, id) != null;
     }
 };
 

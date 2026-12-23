@@ -159,7 +159,7 @@ pub fn hashUpdate(h: *std.hash.Wyhash, val: ?Value) void {
         h.update(&.{0});
         return;
     };
-    const tag: u8 = @as(u8, @intFromEnum(@as(C.Type, v))) + 1;
+    const tag: u8 = @as(u8, @backingInt(@as(C.Type, v))) + 1;
     h.update(&.{tag});
     switch (v) {
         .boolean => |b| h.update(&.{@intFromBool(b)}),

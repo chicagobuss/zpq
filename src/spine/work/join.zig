@@ -998,19 +998,12 @@ const ProbeStore = struct {
 };
 
 fn findBuildProduct(step: C.Step, products: []const C.Product, build_id: C.Id) error{ BuildProductMissing, ExpectedLookupProduct }!C.JoinTable {
-    var sealed_idx: usize = 0;
-    for (step.inputs) |inp| {
-        if (inp.mode != .sealed) continue;
-        if (inp.producer == build_id) {
-            if (sealed_idx >= products.len) return error.BuildProductMissing;
-            return switch (products[sealed_idx]) {
-                .lookup => |jt| jt,
-                else => error.ExpectedLookupProduct,
-            };
-        }
-        sealed_idx += 1;
-    }
-    return error.BuildProductMissing;
+    const i = std.mem.indexOfScalar(C.Id, step.inputs, build_id) orelse return error.BuildProductMissing;
+    if (i >= products.len) return error.BuildProductMissing;
+    return switch (products[i]) {
+        .lookup => |table| table,
+        else => error.ExpectedLookupProduct,
+    };
 }
 
 pub fn startProbe(
@@ -1441,7 +1434,7 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
     };
     const probe_step: C.Step = .{
         .relation = 1,
-        .inputs = &.{ .{ .producer = 99, .mode = .pipe }, .{ .producer = 0, .mode = .sealed } },
+        .inputs = &.{0},
         .schema = out_schema,
         .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
     };
@@ -1612,7 +1605,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
     {
         const pstep: C.Step = .{
             .relation = 1,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
         };
@@ -1651,7 +1644,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
     {
         const pstep: C.Step = .{
             .relation = 2,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 200 } },
         };
@@ -1677,7 +1670,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
     {
         const pstep: C.Step = .{
             .relation = 3,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 203 } },
         };
@@ -1701,7 +1694,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         const ejt = (try eb.seal(eb.ctx)).sealed.lookup;
         const pstep: C.Step = .{
             .relation = 4,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
         };
@@ -1761,7 +1754,7 @@ test "query 6: shared UNION ALL build probed by two independent probes and self-
     // Probe 1: self-join probing the sealed JoinTable's own rows.
     const p1_step: C.Step = .{
         .relation = 1,
-        .inputs = &.{ .{ .producer = 0, .mode = .sealed }, .{ .producer = 10, .mode = .pipe } },
+        .inputs = &.{0},
         .schema = out_s,
         .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
     };
@@ -1777,7 +1770,7 @@ test "query 6: shared UNION ALL build probed by two independent probes and self-
     // Probe 2: independent probe touching only "beta" keeps independent MatchMarks.
     const p2_step: C.Step = .{
         .relation = 2,
-        .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+        .inputs = &.{0},
         .schema = out_s,
         .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
     };
@@ -1831,7 +1824,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         }) |tc| {
             const ps = try startProbe(.{
                 .relation = 1,
-                .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+                .inputs = &.{0},
                 .schema = s,
                 .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = tc.kind } },
             }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
@@ -1847,7 +1840,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         // Residual that always returns false leaves every probe row surviving NOT IN.
         const ps_res = try startProbe(.{
             .relation = 2,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = s,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
@@ -1876,7 +1869,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         const ps = try startProbe(.{
             .relation = 1,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = s,
             .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1 }, .kind = .not_in } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
@@ -1917,7 +1910,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         const out_s: C.Schema = &.{ s[0], s[1], s[2], s[0], s[1], s[2] };
         const ps = try startProbe(.{
             .relation = 1,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = out_s,
             .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1, 2 }, .kind = .inner } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
@@ -1954,7 +1947,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         try t.expectEqual(@as(usize, 2), jt.rows.tiles[0].len);
         const ps = try startProbe(.{
             .relation = 1,
-            .inputs = &.{.{ .producer = 0, .mode = .sealed }},
+            .inputs = &.{0},
             .schema = s,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .semi } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);

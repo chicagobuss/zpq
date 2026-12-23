@@ -1950,6 +1950,48 @@ test "plan: long flat AND and UNION ALL chains stay iterative through bind and c
     var p2: Programs = .{ .arena = a, .parse = parse };
     const b2 = try bind.bind(a, &p2, .{ .describe = describe }, union_sql.items, .{});
     _ = try choose.choose(a, &b2, &p2, .{});
+
+    // Outer filter pushed into a 2,500-branch UNION ALL chain must also stay iterative on a small stack.
+    var pushed_sql: std.ArrayList(u8) = .empty;
+    try pushed_sql.appendSlice(a, "SELECT * FROM (SELECT a FROM t");
+    for (0..2500) |_| try pushed_sql.appendSlice(a, " UNION ALL SELECT a FROM t");
+    try pushed_sql.appendSlice(a, ") u WHERE a = 7");
+    const SmallStack = struct {
+        sql: []const u8,
+        err: ?anyerror = null,
+        pushed_sources: usize = 0,
+        fn run(self: *@This()) void {
+            var local_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer local_arena.deinit();
+            const la = local_arena.allocator();
+            const lp_a = lp.arena_create(16 * 1024 * 1024) orelse {
+                self.err = error.OutOfMemory;
+                return;
+            };
+            defer lp.arena_destroy(lp_a);
+            var p3: Programs = .{ .arena = la, .parse = lp_a };
+            const b3 = bind.bind(la, &p3, .{ .describe = describe }, self.sql, .{}) catch |e| {
+                self.err = e;
+                return;
+            };
+            _ = choose.choose(la, &b3, &p3, .{}) catch |e| {
+                self.err = e;
+                return;
+            };
+            for (b3.relations) |rel| {
+                if (rel.does == .rows and rel.does.rows.filter != null and
+                    b3.relations[rel.inputs[0].index()].does == .source)
+                {
+                    self.pushed_sources += 1;
+                }
+            }
+        }
+    };
+    var small: SmallStack = .{ .sql = pushed_sql.items };
+    const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, SmallStack.run, .{&small});
+    th.join();
+    if (small.err) |e| return e;
+    try t.expectEqual(@as(usize, 2501), small.pushed_sources);
 }
 
 test "plan: what is wrong with one condition is said before that all of them together are too deep" {
@@ -4985,5 +5027,115 @@ test "plan: variance and stddev bind, share one total, coerce ints and decimals,
     }) |case| {
         diag = .{};
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+}
+
+test "plan: predicate pushdown moves infallible key filters below GROUP BY, DISTINCT, HAVING, window, UNION ALL, and stops at barriers" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "k", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "v", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "f", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+        fn hasFilterOverSource(bound: c.Bound) usize {
+            var n: usize = 0;
+            for (bound.relations) |rel| {
+                if (rel.does == .rows and rel.does.rows.filter != null and
+                    bound.relations[rel.inputs[0].index()].does == .source)
+                {
+                    n += 1;
+                }
+            }
+            return n;
+        }
+        fn hasFilterAbove(bound: c.Bound, tag: std.meta.Tag(@FieldType(c.Bound.Relation, "does"))) bool {
+            for (bound.relations) |rel| {
+                if (rel.does == .rows and rel.does.rows.filter != null) {
+                    var cur = rel.inputs[0];
+                    while (true) {
+                        const child = bound.relations[cur.index()];
+                        if (std.meta.activeTag(child.does) == tag) return true;
+                        if (child.does == .rows and child.inputs.len == 1) {
+                            cur = child.inputs[0];
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+    };
+
+    // 1. Pushed onto source: derived GROUP BY, HAVING key-only conjunct, DISTINCT, window PARTITION BY, unbounded ORDER BY.
+    for ([_][]const u8{
+        "SELECT * FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k) sub WHERE k = 7",
+        "SELECT k, sum(v) AS sv FROM t GROUP BY k HAVING k = 7 AND sum(v) > 10",
+        "SELECT * FROM (SELECT DISTINCT k, v FROM t) sub WHERE k = 7",
+        "SELECT * FROM (SELECT k, v, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t) sub WHERE k = 7",
+        "SELECT * FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k ORDER BY sv DESC) sub WHERE k = 7",
+    }) |sql| {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = Tbl.desc }, sql, .{});
+        try t.expectEqual(@as(usize, 1), Tbl.hasFilterOverSource(bound));
+    }
+
+    // 2. UNION ALL pushes filter into BOTH branches' sources.
+    {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(
+            aa,
+            &programs,
+            .{ .describe = Tbl.desc },
+            "SELECT * FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM t) u WHERE k = 7",
+            .{},
+        );
+        try t.expectEqual(@as(usize, 2), Tbl.hasFilterOverSource(bound));
+    }
+
+    // 3. Barriers where filters must NOT push onto source:
+    //    - LIMIT in between
+    //    - zero-key aggregate (`HAVING false`)
+    //    - floating-point group key / PARTITION BY key (`0.0` vs `-0.0` collapse)
+    //    - aggregate-only predicate (`sv > 10`)
+    //    - non-partition window column (`v = 7` over `PARTITION BY k`)
+    //    - failing predicate (`1 // k = 1`)
+    //    - shared CTE read twice with different filters
+    //    - ROLLUP / CUBE / GROUPING SETS (HAVING and outer WHERE)
+    for ([_][]const u8{
+        "SELECT * FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k ORDER BY k LIMIT 5) sub WHERE k = 7",
+        "SELECT count(*) AS n FROM t HAVING false",
+        "SELECT * FROM (SELECT f, count(*) AS n FROM t GROUP BY f) sub WHERE f = 0.0",
+        "SELECT * FROM (SELECT f, v, rank() OVER (PARTITION BY f ORDER BY v) AS rk FROM t) sub WHERE f = 0.0",
+        "SELECT * FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k) sub WHERE sv > 10",
+        "SELECT * FROM (SELECT k, v, rank() OVER (PARTITION BY k ORDER BY v) AS rk FROM t) sub WHERE v = 7",
+        "SELECT * FROM (SELECT k, sum(v) AS sv FROM t GROUP BY k) sub WHERE 1 // k = 1",
+        "WITH c AS (SELECT k, sum(v) AS sv FROM t GROUP BY k) SELECT k, sv FROM c WHERE k = 1 UNION ALL SELECT k, sv FROM c WHERE k = 2",
+        "SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k) HAVING k IS NULL",
+        "SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k) HAVING k = 7",
+        "SELECT k, n FROM (SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k)) sub WHERE k IS NULL",
+        "SELECT k, n FROM (SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k)) sub WHERE k = 7",
+    }) |sql| {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = Tbl.desc }, sql, .{});
+        try t.expectEqual(@as(usize, 0), Tbl.hasFilterOverSource(bound));
+    }
+
+    // HAVING split: key conjunct pushes below group, aggregate conjunct stays above group.
+    {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = Tbl.desc }, "SELECT k, sum(v) AS sv FROM t GROUP BY k HAVING k = 7 AND sum(v) > 10", .{});
+        try t.expectEqual(@as(usize, 1), Tbl.hasFilterOverSource(bound));
+        try t.expect(Tbl.hasFilterAbove(bound, .group));
     }
 }

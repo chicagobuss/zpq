@@ -545,7 +545,8 @@ const With = struct { name: []const u8, table: Table, before: ?*const With };
 const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = null };
 
 /// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
-const Filter = struct { all: *Node, bound: bool };
+/// `can_fail` is cumulative across every merged term so an earlier fallible filter stays a barrier before `bindFilters`.
+const Filter = struct { all: *Node, bound: bool, can_fail: bool };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -556,6 +557,9 @@ const Binder = struct {
     scalars: std.ArrayList(c.Bound.Scalar) = .empty,
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, Filter) = .empty,
+    /// Relations below this index belong to an outer `filters` map while a scalar subquery has detached `b.filters`;
+    /// `pushBelow`, `attachFilter`, and `again` must not clone or rewrite them.
+    filter_floor: usize = 0,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     with: ?*const With = null,
@@ -788,25 +792,30 @@ const Binder = struct {
             return b.refusedWindow("a window function in GROUP BY is not supported", .{});
         const outer = b.with;
         defer b.with = outer;
-        if (s.with != null) for (list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes)) |one| {
-            // MATERIALIZED asks for a way to run it and doesn't change the answer.
-            const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
-            const name = try b.unquoted(cte.name);
-            var earlier = b.with;
-            while (earlier != outer) : (earlier = earlier.?.before) {
-                if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
+        if (s.with != null) {
+            const ctes = list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes);
+            for (ctes, 0..) |one, ci| {
+                // MATERIALIZED asks for a way to run it and doesn't change the answer.
+                const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
+                const name = try b.unquoted(cte.name);
+                var earlier = b.with;
+                while (earlier != outer) : (earlier = earlier.?.before) {
+                    if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
+                }
+                const named = try b.arena.create(With);
+                const saved_unnamed = b.unnamed_select;
+                b.unnamed_select = false;
+                defer b.unnamed_select = saved_unnamed;
+                const saved_root = b.is_root;
+                b.is_root = false;
+                defer b.is_root = saved_root;
+                named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
+                if (try b.countCteRefs(name, ctes[ci + 1 ..], node) >= 2) {
+                    try b.shared.put(b.arena, named.table.relation, {});
+                }
+                b.with = named;
             }
-            const named = try b.arena.create(With);
-            const saved_unnamed = b.unnamed_select;
-            b.unnamed_select = false;
-            defer b.unnamed_select = saved_unnamed;
-            const saved_root = b.is_root;
-            b.is_root = false;
-            defer b.is_root = saved_root;
-            named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
-            try b.shared.put(b.arena, named.table.relation, {});
-            b.with = named;
-        };
+        }
 
         var where_conj: Nodes = .empty;
         if (s.where != null) try b.conjuncts(s.where, &where_conj);
@@ -901,10 +910,18 @@ const Binder = struct {
 
         const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
         var relation = input.relation;
-        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items)) |grouped| relation = grouped;
-        const having: ?c.ProgramId = if (s.having != null) try b.condition(relation, s.having) else null;
+        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items)) |grouped| {
+            // ROLLUP / CUBE / GROUPING SETS synthesize NULL keys in subtotal/grand-total rows, so neither
+            // HAVING nor outer WHERE filters may push below a grouping-sets union.
+            if (several != null) try b.shared.put(b.arena, grouped, {});
+            relation = grouped;
+        }
         _ = if (s.having != null) after.pop();
-        if (having) |program| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = program } });
+        if (s.having) |having_node| {
+            var h_conds: Nodes = .empty;
+            try b.conjuncts(having_node, &h_conds);
+            for (h_conds.items) |one| relation = try b.filter(relation, one);
+        }
         const unwindowed = relation;
         relation = try b.windows(relation, after.items);
         if (s.qualify != null) {
@@ -1743,25 +1760,28 @@ const Binder = struct {
         return b.filter(table.relation, node);
     }
 
-    /// `relation` where `node` holds. Infallible conditions push below joins as far down as their columns allow
-    /// (past joins and intermediate filters, stopping at LEFT JOIN null-padded sides and shared CTEs). Conditions
-    /// that can fail never cross a join, and conditions that land on the same relation merge in written order.
+    /// `relation` where `node` holds. Infallible conditions push as far down as their columns allow
+    /// (past joins, projections, GROUP BY/DISTINCT keys, window PARTITION BY keys, UNION ALL branches,
+    /// unbounded ORDER BY, and intermediate filters; stopping at LEFT JOIN null-padded sides, LIMIT/OFFSET,
+    /// floating-point group/partition keys, zero-key aggregates, and shared CTEs). Conditions that can fail
+    /// stay above, and conditions that land on the same relation merge in written order.
     fn filter(b: *Binder, relation: c.RelationId, node: *Node) !c.RelationId {
         const cond = try b.condition(relation, node);
         if (!b.programs.canFail(cond)) {
-            if (try b.pushBelow(relation, node)) |pushed| return pushed;
+            if (try b.pushBelow(relation, node, false, false, 0)) |pushed| return pushed;
         }
         return b.attachFilter(relation, node, cond);
     }
 
     fn attachFilter(b: *Binder, relation: c.RelationId, node: *Node, cond_opt: ?c.ProgramId) !c.RelationId {
         const r = b.relations.items[relation.index()];
-        const earlier = if (!b.shared.contains(relation)) b.filters.get(relation) else null;
+        const earlier = if (relation.index() >= b.filter_floor and !b.shared.contains(relation)) b.filters.get(relation) else null;
         const input = if (earlier == null) relation else r.inputs[0];
         const all = try tree.both(b.programs.parse, if (earlier) |some| some.all else null, node);
         const cond = cond_opt orelse try b.condition(input, node);
+        const can_fail = (if (earlier) |some| some.can_fail else false) or b.programs.canFail(cond);
         const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
-        try b.filters.put(b.arena, made, .{ .all = all, .bound = earlier == null });
+        try b.filters.put(b.arena, made, .{ .all = all, .bound = earlier == null, .can_fail = can_fail });
         return made;
     }
 
@@ -1779,31 +1799,167 @@ const Binder = struct {
         }
     }
 
-    fn pushBelow(b: *Binder, relation: c.RelationId, node: *Node) anyerror!?c.RelationId {
-        if (b.shared.contains(relation)) return null;
+    /// Clone `node`, remapping every non-scalar column slot through `progs` when every referenced slot is a plain
+    /// `.column` pass-through (and, when `forbid_float` is set, not a floating-point key where `0.0` and `-0.0` collapse).
+    fn remapThroughPrograms(b: *Binder, node: *Node, read: []const usize, progs: []const c.ProgramId, forbid_float: bool) !?*Node {
+        for (read) |slot| {
+            if (slot >= progs.len) return null;
+            const prog = b.programs.of(progs[slot]);
+            if (prog.does != .column) return null;
+            if (forbid_float and prog.field.meaning == .float) return null;
+        }
+        const copy = try tree.clone(b.programs.parse, node);
+        const Remap = struct {
+            b: *Binder,
+            progs: []const c.ProgramId,
+            pub fn enter(s: *@This(), n: *Node) !Walk {
+                const slot = slotOf(n) orelse return .children;
+                if (slot >= scalar_slot) return .skip;
+                return s.b.becomes(n, s.b.programs.of(s.progs[slot]).does.column);
+            }
+        };
+        var remap: Remap = .{ .b = b, .progs = progs };
+        try walk(copy, &remap);
+        return copy;
+    }
+
+    fn countCteRefs(b: *Binder, name: []const u8, later_ctes: []const *Node, select_node: *Node) !usize {
+        var counter: struct {
+            b: *Binder,
+            name: []const u8,
+            count: usize = 0,
+
+            pub fn enter(self: *@This(), n: *Node) !tree.Walk {
+                if (n.kind == lp.LP_FROM_TABLE) {
+                    if (n.u.from_table.name != null and std.ascii.eqlIgnoreCase(try self.b.unquoted(n.u.from_table.name), self.name)) {
+                        self.count += 1;
+                    }
+                    return .skip;
+                }
+                return .children;
+            }
+        } = .{ .b = b, .name = name };
+        for (later_ctes) |lc| {
+            if (lc.u.cte.select != null) try tree.walk(lc.u.cte.select, &counter);
+        }
+        const s = select_node.u.select;
+        if (s.from != null) try tree.walk(s.from, &counter);
+        if (s.where != null) try tree.walk(s.where, &counter);
+        if (s.having != null) try tree.walk(s.having, &counter);
+        for (list(s.result_columns)) |item| try tree.walk(item, &counter);
+        for (list(s.group_by)) |item| try tree.walk(item, &counter);
+        for (list(s.order_by)) |item| try tree.walk(item, &counter);
+        return counter.count;
+    }
+
+    const max_push_depth: u32 = 64;
+
+    fn pushBelow(b: *Binder, relation: c.RelationId, node: *Node, crossed_fallible: bool, below_scope: bool, depth: u32) anyerror!?c.RelationId {
+        if (depth >= max_push_depth or relation.index() < b.filter_floor or b.shared.contains(relation)) return null;
         const r = b.relations.items[relation.index()];
         switch (r.does) {
             .join => |j| {
+                if (crossed_fallible and below_scope) return null;
                 const width = b.schemaOf(r.inputs[0]).len;
                 const inputs = try b.arena.dupe(c.RelationId, r.inputs);
                 const side = try b.sideOf(node, width);
                 if (side == .left) {
-                    inputs[0] = try b.pushBelow(inputs[0], node) orelse try b.attachFilter(inputs[0], node, null);
+                    inputs[0] = try b.pushBelow(inputs[0], node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[0], node, null);
                     return try b.add(inputs, r.schema, r.does);
                 }
                 if (side == .right and j.kind == .inner) {
                     const shifted_node = try b.shifted(node, width);
-                    inputs[1] = try b.pushBelow(inputs[1], shifted_node) orelse try b.attachFilter(inputs[1], shifted_node, null);
+                    inputs[1] = try b.pushBelow(inputs[1], shifted_node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[1], shifted_node, null);
                     return try b.add(inputs, r.schema, r.does);
                 }
                 return null;
             },
             .rows => |rp| {
-                if (rp.project != null or rp.filter == null) return null;
-                const below = try b.pushBelow(r.inputs[0], node) orelse return null;
+                if (rp.project) |project| {
+                    if (crossed_fallible) return null;
+                    const read = try b.slots(node);
+                    const remapped = try b.remapThroughPrograms(node, read, project, false) orelse return null;
+                    const below = if (try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1)) |pushed|
+                        pushed
+                    else blk: {
+                        const child = b.relations.items[r.inputs[0].index()];
+                        const any_expr = for (project) |pid| {
+                            if (b.programs.of(pid).does != .column) break true;
+                        } else false;
+                        const attach = child.does == .source or
+                            (child.does == .rows and child.does.rows.project == null) or
+                            any_expr;
+                        if (!attach) return null;
+                        break :blk try b.attachFilter(r.inputs[0], remapped, null);
+                    };
+                    const made = try b.add(&.{below}, r.schema, r.does);
+                    if (b.filters.get(relation)) |earlier| try b.filters.put(b.arena, made, earlier);
+                    return made;
+                }
+                if (rp.filter == null) return null;
+                const fallible = if (b.filters.get(relation)) |f| f.can_fail else b.programs.canFail(rp.filter.?);
+                if (fallible and below_scope) return null;
+                const below = try b.pushBelow(r.inputs[0], node, crossed_fallible or fallible, below_scope, depth + 1) orelse return null;
                 const made = try b.add(&.{below}, r.schema, r.does);
                 if (b.filters.get(relation)) |earlier| try b.filters.put(b.arena, made, earlier);
                 return made;
+            },
+            .group => |g| {
+                // Zero-key aggregates (e.g. `SELECT count(*) HAVING false`) always emit 1 row on empty input,
+                // so never push predicates below a keyless group.
+                if (crossed_fallible or g.keys.len == 0) return null;
+                const read = try b.slots(node);
+                if (read.len == 0) return null;
+                const remapped = try b.remapThroughPrograms(node, read, g.keys, true) orelse return null;
+                const below = try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], remapped, null);
+                return try b.add(&.{below}, r.schema, r.does);
+            },
+            .window => |w| {
+                if (crossed_fallible or w.partition.len == 0) return null;
+                const read = try b.slots(node);
+                if (read.len == 0) return null;
+                const in_width = b.schemaOf(r.inputs[0]).len;
+                for (read) |slot| {
+                    if (slot >= in_width) return null;
+                    if (r.schema[slot].meaning == .float) return null;
+                    const in_part = for (w.partition) |pid| {
+                        const prog = b.programs.of(pid);
+                        if (prog.does == .column and prog.does.column == slot) break true;
+                    } else false;
+                    if (!in_part) return null;
+                }
+                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null);
+                return try b.add(&.{below}, r.schema, r.does);
+            },
+            .union_all => {
+                if (crossed_fallible) return null;
+                // Walk left-deep UNION ALL chains iteratively so long chains use O(1) stack.
+                const Link = struct { right: c.RelationId, schema: c.Schema };
+                var links: std.ArrayList(Link) = .empty;
+                var cur = relation;
+                while (cur.index() >= b.filter_floor and !b.shared.contains(cur)) {
+                    const cr = b.relations.items[cur.index()];
+                    if (cr.does != .union_all or cr.inputs.len != 2) break;
+                    try links.append(b.arena, .{ .right = cr.inputs[1], .schema = cr.schema });
+                    cur = cr.inputs[0];
+                }
+                if (links.items.len == 0) return null;
+                const leaf_copy = try tree.clone(b.programs.parse, node);
+                var rebuilt = try b.pushBelow(cur, leaf_copy, false, true, depth + 1) orelse try b.attachFilter(cur, leaf_copy, null);
+                var i = links.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const link = links.items[i];
+                    const right_copy = try tree.clone(b.programs.parse, node);
+                    const right_rel = try b.pushBelow(link.right, right_copy, false, true, depth + 1) orelse try b.attachFilter(link.right, right_copy, null);
+                    rebuilt = try b.add(&.{ rebuilt, right_rel }, link.schema, .union_all);
+                }
+                return rebuilt;
+            },
+            .sort => |s| {
+                if (crossed_fallible or s.limit != null or s.offset != 0) return null;
+                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null);
+                return try b.add(&.{below}, r.schema, r.does);
             },
             else => return null,
         }
@@ -2118,7 +2274,7 @@ const Binder = struct {
     /// The same rows, to be read once more and not kept. What is worked out as a whole is there only once, and so is
     /// what `toReadAgain` keeps. A WITH table is neither.
     fn again(b: *Binder, relation: c.RelationId) !c.RelationId {
-        if (!b.staysTheSame(relation)) return relation;
+        if (relation.index() < b.filter_floor or !b.staysTheSame(relation)) return relation;
         const one = b.relations.items[relation.index()];
         switch (one.does) {
             .source, .rows, .join, .union_all => {},
@@ -3169,6 +3325,9 @@ const Binder = struct {
         const saved_filters = b.filters;
         b.filters = .{};
         defer b.filters = saved_filters;
+        const saved_filter_floor = b.filter_floor;
+        b.filter_floor = saved_relations_len;
+        defer b.filter_floor = saved_filter_floor;
         const saved_outer = b.outer_scope;
         const scope: OuterScope = .{ .names = outer_names, .parent = saved_outer };
         b.outer_scope = &scope;

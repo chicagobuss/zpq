@@ -6486,3 +6486,373 @@ test "spine types: Step E native text & regex parity, dictionary memoization, re
         }
     }
 }
+
+test "spine types: predicate pushdown avoids errors in dropped groups, preserves CTEs, float keys, keyless HAVING, LIMIT, and join row order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "f", .meaning = C.Meaning.float64, .nullable = true },
+    };
+    const ks = [_]i64{ 0, 7, 7, 2 };
+    const vs = [_]i64{ 0, 2, 5, 1 };
+    const ss = [_]C.Text{ "not_a_number", "10", "20", "30" };
+    const fs = [_]f64{ 0.0, -0.0, 0.0, 1.5 };
+    try writeParquetFile(a, tmp.dir, "t.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .int = &ks } },
+            .{ .data = .{ .int = &vs } },
+            .{ .data = .{ .bytes = &ss } },
+            .{ .data = .{ .double = &fs } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "t.parquet", a);
+    defer a.free(path);
+
+    const dim_fields = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+    };
+    const dks = [_]i64{ 7, 2 };
+    const tags = [_]C.Text{ "seven", "two" };
+    try writeParquetFile(a, tmp.dir, "d.parquet", &dim_fields, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &dks } },
+            .{ .data = .{ .bytes = &tags } },
+        },
+    });
+    const dpath = try tmp.dir.realPathFileAlloc(futex_io, "d.parquet", a);
+    defer a.free(dpath);
+
+    // 1. Two error cases: division by zero and failing CAST in group k=0 must NOT fault when outer WHERE or HAVING keeps k=7.
+    inline for ([_][]const u8{
+        "SELECT * FROM (SELECT k, sum(10 // v) AS q FROM '{s}' GROUP BY k) sub WHERE k = 7",
+        "SELECT k, sum(10 // v) AS q FROM '{s}' GROUP BY k HAVING k = 7",
+    }) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":7,\"q\":7}\n", got);
+    }
+    inline for ([_][]const u8{
+        "SELECT * FROM (SELECT k, sum(CAST(s AS INTEGER)) AS total FROM '{s}' GROUP BY k) sub WHERE k = 7",
+        "SELECT k, sum(CAST(s AS INTEGER)) AS total FROM '{s}' GROUP BY k HAVING k = 7",
+    }) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":7,\"total\":30}\n", got);
+    }
+
+    // 2. Shared CTE read twice with different filters: each consumer sees its own rows without cross-contamination.
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "WITH c AS (SELECT k, sum(v) AS sv FROM '{s}' GROUP BY k) " ++
+                "SELECT k, sv FROM c WHERE k = 7 UNION ALL SELECT k, sv FROM c WHERE k = 2 ORDER BY k",
+            .{path},
+        );
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":2,\"sv\":1}\n{\"k\":7,\"sv\":7}\n", got);
+    }
+
+    // 3. Floating-point group key: 0.0 and -0.0 merge into ONE group (count = 3); predicate on f must stay above GROUP BY.
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT * FROM (SELECT f, count(*) AS n FROM '{s}' GROUP BY f) sub WHERE f = 0.0",
+            .{path},
+        );
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"f\":0,\"n\":3}\n", got);
+    }
+
+    // 4. Keyless aggregate with HAVING false returns 0 rows (never pushed below aggregate).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' HAVING false", .{path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings("", got);
+    }
+
+    // 5. LIMIT barrier: k = 7 must stay above LIMIT 1 (first row ordered by k is k = 0, so result is empty).
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT * FROM (SELECT k, sum(v) AS sv FROM '{s}' GROUP BY k ORDER BY k LIMIT 1) sub WHERE k = 7",
+            .{path},
+        );
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings("", got);
+    }
+
+    // 6. Window PARTITION BY pushdown and UNION ALL pushdown give exact results (and skip k=0 error in window).
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT * FROM (SELECT k, sum(v) OVER (PARTITION BY k) AS ps FROM '{s}') sub WHERE k = 7",
+            .{path},
+        );
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":7,\"ps\":7}\n{\"k\":7,\"ps\":7}\n", got);
+    }
+    {
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT * FROM (SELECT k, 10 // v AS q FROM '{s}' UNION ALL SELECT k, 10 // v AS q FROM '{s}') u WHERE k = 7 ORDER BY q",
+            .{ path, path },
+        );
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":7,\"q\":2}\n{\"k\":7,\"q\":2}\n{\"k\":7,\"q\":5}\n{\"k\":7,\"q\":5}\n", got);
+    }
+
+    // 7. Join row order (`Size.of`) with LIMIT 1 over a filtered UNION ALL and a filtered grouping.
+    {
+        const sql_u = try std.fmt.allocPrint(
+            a,
+            "SELECT u.k, d.tag FROM (SELECT k FROM '{s}' UNION ALL SELECT k FROM '{s}') u JOIN '{s}' d ON u.k = d.k WHERE u.k = 7 LIMIT 1",
+            .{ path, path, dpath },
+        );
+        defer a.free(sql_u);
+        const got_u = try runJsonl(a, sql_u, 1);
+        defer a.free(got_u);
+        try t.expectEqualStrings("{\"k\":7,\"tag\":\"seven\"}\n", got_u);
+
+        const sql_g = try std.fmt.allocPrint(
+            a,
+            "SELECT g.k, g.sv, d.tag FROM (SELECT k, sum(v) AS sv FROM '{s}' GROUP BY k) g JOIN '{s}' d ON g.k = d.k WHERE g.k = 7 LIMIT 1",
+            .{ path, dpath },
+        );
+        defer a.free(sql_g);
+        const got_g = try runJsonl(a, sql_g, 1);
+        defer a.free(got_g);
+        try t.expectEqualStrings("{\"k\":7,\"sv\":7,\"tag\":\"seven\"}\n", got_g);
+    }
+
+    // 8. Earlier fallible filter stays a barrier against later LIKE/key pushdown on projections and HAVING
+    //    (including cumulative can_fail across a middle non-pushable true term).
+    {
+        const f1 = [_]C.Field{
+            .{ .name = "x", .meaning = C.Meaning.int64, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+        };
+        const xs = [_]i64{1};
+        const s1 = [_]C.Text{"abc"};
+        try writeParquetFile(a, tmp.dir, "ord.parquet", &f1, .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &xs } },
+                .{ .data = .{ .bytes = &s1 } },
+            },
+        });
+        const opath = try tmp.dir.realPathFileAlloc(futex_io, "ord.parquet", a);
+        defer a.free(opath);
+
+        // Derived projection: div-by-zero first must fault; LIKE first returns empty.
+        const sql_p_err = try std.fmt.allocPrint(a, "SELECT x FROM (SELECT x, s FROM '{s}') q WHERE x // 0 > 0 AND s LIKE '%zzz%'", .{opath});
+        defer a.free(sql_p_err);
+        try t.expectError(error.DivisionByZero, runJsonl(a, sql_p_err, 1));
+
+        const sql_p_ok = try std.fmt.allocPrint(a, "SELECT x FROM (SELECT x, s FROM '{s}') q WHERE s LIKE '%zzz%' AND x // 0 > 0", .{opath});
+        defer a.free(sql_p_ok);
+        const got_p = try runJsonl(a, sql_p_ok, 1);
+        defer a.free(got_p);
+        try t.expectEqualStrings("", got_p);
+
+        // HAVING: div-by-zero first must fault (both directly and across a middle non-pushable true term); LIKE first returns empty.
+        const sql_h_err = try std.fmt.allocPrint(a, "SELECT s, x FROM '{s}' GROUP BY s, x HAVING x // 0 > 0 AND s LIKE '%zzz%'", .{opath});
+        defer a.free(sql_h_err);
+        try t.expectError(error.DivisionByZero, runJsonl(a, sql_h_err, 1));
+
+        const sql_h_mid = try std.fmt.allocPrint(a, "SELECT s, x, sum(x) AS sx FROM '{s}' GROUP BY s, x HAVING x // 0 > 0 AND sum(x) > 0 AND s LIKE '%zzz%'", .{opath});
+        defer a.free(sql_h_mid);
+        try t.expectError(error.DivisionByZero, runJsonl(a, sql_h_mid, 1));
+
+        const sql_h_ok = try std.fmt.allocPrint(a, "SELECT s, x FROM '{s}' GROUP BY s, x HAVING s LIKE '%zzz%' AND x // 0 > 0", .{opath});
+        defer a.free(sql_h_ok);
+        const got_h = try runJsonl(a, sql_h_ok, 1);
+        defer a.free(got_h);
+        try t.expectEqualStrings("", got_h);
+
+        // Derived INNER JOIN with inner fallible WHERE: outer LIKE must not jump past inner `a.x // 0 > 0`
+        // onto either side of the join; reverse order (inner LIKE, outer `x // 0 > 0`) returns empty.
+        const sql_jl_err = try std.fmt.allocPrint(
+            a,
+            "SELECT s FROM (SELECT a.s FROM '{s}' a JOIN '{s}' b ON a.x = b.x WHERE a.x // 0 > 0) q WHERE s LIKE '%zzz%'",
+            .{ opath, opath },
+        );
+        defer a.free(sql_jl_err);
+        try t.expectError(error.DivisionByZero, runJsonl(a, sql_jl_err, 1));
+
+        const sql_jr_err = try std.fmt.allocPrint(
+            a,
+            "SELECT s FROM (SELECT b.s FROM '{s}' a JOIN '{s}' b ON a.x = b.x WHERE a.x // 0 > 0) q WHERE s LIKE '%zzz%'",
+            .{ opath, opath },
+        );
+        defer a.free(sql_jr_err);
+        try t.expectError(error.DivisionByZero, runJsonl(a, sql_jr_err, 1));
+
+        const sql_jl_ok = try std.fmt.allocPrint(
+            a,
+            "SELECT x FROM (SELECT a.x FROM '{s}' a JOIN '{s}' b ON a.x = b.x WHERE a.s LIKE '%zzz%') q WHERE x // 0 > 0",
+            .{ opath, opath },
+        );
+        defer a.free(sql_jl_ok);
+        const got_jl = try runJsonl(a, sql_jl_ok, 1);
+        defer a.free(got_jl);
+        try t.expectEqualStrings("", got_jl);
+
+        const sql_jr_ok = try std.fmt.allocPrint(
+            a,
+            "SELECT x FROM (SELECT a.x FROM '{s}' a JOIN '{s}' b ON a.x = b.x WHERE b.s LIKE '%zzz%') q WHERE x // 0 > 0",
+            .{ opath, opath },
+        );
+        defer a.free(sql_jr_ok);
+        const got_jr = try runJsonl(a, sql_jr_ok, 1);
+        defer a.free(got_jr);
+        try t.expectEqualStrings("", got_jr);
+    }
+
+    // 9. Single-use CTE, derived GROUP BY, HAVING, and UNION ALL key pushdown skip faulting expressions in
+    //    eliminated groups (matching shipping engine and DuckDB).
+    {
+        const fg = [_]C.Field{
+            .{ .name = "tenant_shard", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "row_seq", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "zero_denom", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "bad_text", .meaning = .text, .nullable = false },
+        };
+        const n_g: usize = 120;
+        var ts: [n_g]i64 = undefined;
+        var rs: [n_g]i64 = undefined;
+        var zd: [n_g]i64 = undefined;
+        var bt: [n_g]C.Text = undefined;
+        for (0..n_g) |i| {
+            ts[i] = @intCast(i % 12);
+            rs[i] = @intCast(i);
+            zd[i] = if (i % 25 == 0) 0 else 5;
+            bt[i] = if (i == 10) "notint" else "123";
+        }
+        try writeParquetFile(a, tmp.dir, "gate.parquet", &fg, .{
+            .len = n_g,
+            .columns = &.{
+                .{ .data = .{ .int = &ts } },
+                .{ .data = .{ .int = &rs } },
+                .{ .data = .{ .int = &zd } },
+                .{ .data = .{ .bytes = &bt } },
+            },
+        });
+        const gpath = try tmp.dir.realPathFileAlloc(futex_io, "gate.parquet", a);
+        defer a.free(gpath);
+
+        const q_group = try std.fmt.allocPrint(a, "SELECT k, m FROM (SELECT tenant_shard AS k, avg(1000 // zero_denom) AS m FROM '{s}' GROUP BY tenant_shard) s WHERE k = 7 ORDER BY k", .{gpath});
+        defer a.free(q_group);
+        const r_group = try runJsonl(a, q_group, 1);
+        defer a.free(r_group);
+        try t.expectEqualStrings("{\"k\":7,\"m\":200}\n", r_group);
+
+        const q_cte = try std.fmt.allocPrint(a, "WITH s AS (SELECT tenant_shard AS k, max(CAST(bad_text AS BIGINT)) AS m FROM '{s}' GROUP BY tenant_shard) SELECT k, m FROM s WHERE k = 7 ORDER BY k", .{gpath});
+        defer a.free(q_cte);
+        const r_cte = try runJsonl(a, q_cte, 1);
+        defer a.free(r_cte);
+        try t.expectEqualStrings("{\"k\":7,\"m\":123}\n", r_cte);
+
+        const q_hav = try std.fmt.allocPrint(a, "SELECT k, c FROM (SELECT tenant_shard AS k, count(*) AS c, avg(1000 // zero_denom) AS m FROM '{s}' GROUP BY tenant_shard HAVING count(*) > 0) s WHERE k = 7 ORDER BY k", .{gpath});
+        defer a.free(q_hav);
+        const r_hav = try runJsonl(a, q_hav, 1);
+        defer a.free(r_hav);
+        try t.expectEqualStrings("{\"k\":7,\"c\":10}\n", r_hav);
+
+        const q_uni = try std.fmt.allocPrint(a, "SELECT k, count(*) AS n FROM (SELECT tenant_shard AS k, 1000 // zero_denom AS q FROM '{s}' UNION ALL SELECT tenant_shard AS k, CAST(bad_text AS BIGINT) AS q FROM '{s}') u WHERE k = 7 GROUP BY k ORDER BY k", .{ gpath, gpath });
+        defer a.free(q_uni);
+        const r_uni = try runJsonl(a, q_uni, 1);
+        defer a.free(r_uni);
+        try t.expectEqualStrings("{\"k\":7,\"n\":20}\n", r_uni);
+
+        const q_win = try std.fmt.allocPrint(a, "SELECT seq_key, org_bucket, q_val, rn FROM (SELECT tenant_shard AS org_bucket, row_seq AS seq_key, 1000 // zero_denom AS q_val, row_number() OVER (PARTITION BY tenant_shard ORDER BY row_seq) AS rn FROM '{s}') AS s WHERE org_bucket = 7 ORDER BY seq_key LIMIT 2", .{gpath});
+        defer a.free(q_win);
+        const r_win = try runJsonl(a, q_win, 1);
+        defer a.free(r_win);
+        try t.expectEqualStrings("{\"seq_key\":7,\"org_bucket\":7,\"q_val\":200,\"rn\":1}\n{\"seq_key\":19,\"org_bucket\":7,\"q_val\":200,\"rn\":2}\n", r_win);
+
+        // 10. ROLLUP must NOT push HAVING or outer WHERE below grouping sets (grand total must stay over all 120 rows).
+        const q_rh_null = try std.fmt.allocPrint(a, "SELECT tenant_shard AS k, count(*) AS c FROM '{s}' GROUP BY ROLLUP (tenant_shard) HAVING tenant_shard IS NULL", .{gpath});
+        defer a.free(q_rh_null);
+        const r_rh_null = try runJsonl(a, q_rh_null, 1);
+        defer a.free(r_rh_null);
+        try t.expectEqualStrings("{\"k\":null,\"c\":120}\n", r_rh_null);
+
+        const q_rh_eq = try std.fmt.allocPrint(a, "SELECT tenant_shard AS k, count(*) AS c FROM '{s}' GROUP BY ROLLUP (tenant_shard) HAVING tenant_shard = 7", .{gpath});
+        defer a.free(q_rh_eq);
+        const r_rh_eq = try runJsonl(a, q_rh_eq, 1);
+        defer a.free(r_rh_eq);
+        try t.expectEqualStrings("{\"k\":7,\"c\":10}\n", r_rh_eq);
+
+        const q_rw_null = try std.fmt.allocPrint(a, "SELECT k, c FROM (SELECT tenant_shard AS k, count(*) AS c FROM '{s}' GROUP BY ROLLUP (tenant_shard)) sub WHERE k IS NULL", .{gpath});
+        defer a.free(q_rw_null);
+        const r_rw_null = try runJsonl(a, q_rw_null, 1);
+        defer a.free(r_rw_null);
+        try t.expectEqualStrings("{\"k\":null,\"c\":120}\n", r_rw_null);
+
+        const q_rw_eq = try std.fmt.allocPrint(a, "SELECT k, c FROM (SELECT tenant_shard AS k, count(*) AS c FROM '{s}' GROUP BY ROLLUP (tenant_shard)) sub WHERE k = 7", .{gpath});
+        defer a.free(q_rw_eq);
+        const r_rw_eq = try runJsonl(a, q_rw_eq, 1);
+        defer a.free(r_rw_eq);
+        try t.expectEqualStrings("{\"k\":7,\"c\":10}\n", r_rw_eq);
+    }
+
+    // 11. Scalar subquery reading an outer single-use CTE with pending merged HAVING/WHERE must not clone pre-floor
+    // relations while b.filters is detached (both term orders, fallible first term, and UNION ALL CTE).
+    {
+        const s_fields = [_]C.Field{.{ .name = "k", .meaning = C.Meaning.int64, .nullable = false }};
+        const sks = [_]i64{7};
+        try writeParquetFile(a, tmp.dir, "one.parquet", &s_fields, .{
+            .len = 1,
+            .columns = &.{.{ .data = .{ .int = &sks } }},
+        });
+        const spath = try tmp.dir.realPathFileAlloc(futex_io, "one.parquet", a);
+        defer a.free(spath);
+
+        inline for ([_][]const u8{
+            "WITH c AS (SELECT k, count(*) AS n FROM '{s}' GROUP BY k HAVING count(*) > 1 AND count(*) < 10) SELECT (SELECT count(*) FROM c WHERE k = 7) AS got FROM '{s}' LIMIT 1",
+            "WITH c AS (SELECT k, count(*) AS n FROM '{s}' GROUP BY k HAVING count(*) < 10 AND count(*) > 1) SELECT (SELECT count(*) FROM c WHERE k = 7) AS got FROM '{s}' LIMIT 1",
+            "WITH c AS (SELECT k FROM '{s}' WHERE k > 10 AND k < 20 UNION ALL SELECT k FROM '{s}' WHERE k > 10 AND k < 20) SELECT (SELECT count(*) FROM c WHERE k = 7) AS got FROM '{s}' LIMIT 1",
+        }) |tmpl| {
+            const sql = try std.mem.replaceOwned(u8, a, tmpl, "{s}", spath);
+            defer a.free(sql);
+            const got = try runJsonl(a, sql, 1);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"got\":0}\n", got);
+        }
+
+        const q_fall = try std.mem.replaceOwned(
+            u8,
+            a,
+            "WITH c AS (SELECT k, count(*) AS n FROM '{s}' GROUP BY k HAVING k // 0 > 0 AND count(*) < 10) SELECT (SELECT count(*) FROM c WHERE k = 7) AS got FROM '{s}' LIMIT 1",
+            "{s}",
+            spath,
+        );
+        defer a.free(q_fall);
+        try t.expectError(error.DivisionByZero, runJsonl(a, q_fall, 1));
+    }
+}

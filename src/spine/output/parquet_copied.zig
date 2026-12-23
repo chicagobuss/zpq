@@ -450,6 +450,7 @@ pub const Group = struct {
 
     arena: std.heap.ArenaAllocator,
     emit_arena: std.heap.ArenaAllocator,
+    plan_arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
     total_rows: usize = 0,
     total_bytes: u64 = 0,
@@ -492,11 +493,13 @@ pub const Group = struct {
             .chunks_recompressed = chunks_recompressed,
             .arena = std.heap.ArenaAllocator.init(a),
             .emit_arena = std.heap.ArenaAllocator.init(a),
+            .plan_arena = std.heap.ArenaAllocator.init(a),
         };
     }
 
     pub fn deinit(g: *Group) void {
         g.entries.deinit(g.allocator);
+        g.plan_arena.deinit();
         g.emit_arena.deinit();
         g.arena.deinit();
     }
@@ -523,10 +526,11 @@ pub const Group = struct {
         const f_rows: usize = std.math.cast(usize, f.rows) orelse return error.TooLarge;
         const f_bytes = try frameUncompressedBytes(raw, g.leaves.len);
 
-        // Validate page framing up front and check whether `coalesce.Plan` could ever accept this frame.
-        // Filtered copies, `--row-group-size 1`, untrusted, repeated, FLOAT16, or codec-changing frames never buffer.
+        // Validate page framing up front and check whether `coalesce.Plan` could ever accept this frame,
+        // and whether it matches the codec/physical types of any frames already staged in this group.
         var eligible_for_coalesce = g.coalesce and g.cuts.rows > 1 and
             f_rows < g.cuts.rows and f_bytes < g.cuts.bytes;
+        var fits_current_run = true;
         for (0..g.leaves.len) |i| {
             const sc = try resolveSourceChunk(f, raw, i);
             try validateChunkPages(sc.bytes);
@@ -538,17 +542,25 @@ pub const Group = struct {
             };
             const elem = g.elements[g.leaves[i].element];
             const levels = raw.meta.storedLevels(sm.path_in_schema.items);
-            if (sc.col.encrypted or sc.col.file_path != null or levels.max_rep != 0 or
+            if (sc.bytes.len == 0 or sc.col.encrypted or sc.col.file_path != null or levels.max_rep != 0 or
                 sm.num_values != raw.rg.num_rows or !codec_ok or
                 fastpath.writerPolicy(sc.col, raw.meta) != .trust or schema.isFloat16(elem))
             {
                 eligible_for_coalesce = false;
+                continue;
+            }
+            if (g.entries.items.len > 0 and fits_current_run) {
+                const first_sc = try resolveSourceChunk(g.entries.items[0].frame, g.entries.items[0].raw, i);
+                const first_sm = first_sc.col.meta_data orelse return error.InvalidColumnOffsets;
+                if (sm.codec != first_sm.codec or sm.type != first_sm.type) {
+                    fits_current_run = false;
+                }
             }
         }
         const cannot_coalesce = !eligible_for_coalesce;
 
         if (g.entries.items.len > 0) {
-            if (g.full or cannot_coalesce or
+            if (g.full or cannot_coalesce or !fits_current_run or
                 g.total_rows +| f_rows > g.cuts.rows or
                 g.total_bytes +| f_bytes > g.cuts.bytes)
             {
@@ -605,6 +617,7 @@ pub const Group = struct {
     /// Yield the next emitted row group when draining a closed `Group`, returning `null` once all entries
     /// are emitted (and resetting the group for reuse). Out of memory propagates directly, never altering layout.
     pub fn next(g: *Group) !?Emit {
+        _ = g.plan_arena.reset(.free_all);
         _ = g.emit_arena.reset(.free_all);
         if (g.cursor >= g.entries.items.len) {
             g.reset();
@@ -628,6 +641,7 @@ pub const Group = struct {
         g.total_bytes = 0;
         g.full = false;
         g.cursor = 0;
+        _ = g.plan_arena.reset(.free_all);
         _ = g.emit_arena.reset(.free_all);
         _ = g.arena.reset(.free_all);
     }
@@ -716,8 +730,10 @@ pub const Group = struct {
 
         var used = rem.len;
         while (used > 1) : (used -= 1) {
+            // Free every failed trial's working memory before attempting a shorter prefix.
+            _ = g.plan_arena.reset(.free_all);
             // Propagate OutOfMemory directly so available memory never changes row-group boundaries.
-            if (try fastpath.coalesce.Plan.init(ea, sources[0..used], kept_indices, .{})) |plan| {
+            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{})) |plan| {
                 const run = try ea.create(CoalesceRun);
                 run.* = .{ .plan = plan };
                 const out_chunks = try ea.alloc(Chunk, n_cols);
@@ -1548,5 +1564,240 @@ test "copied: INT96 (year 0001) and LIST columns pass through untouched as copie
         defer dm.deinit(a);
         try t.expectEqual(meta.num_rows, dm.num_rows);
         try t.expectEqual(meta.schema.items.len, dm.schema.items.len);
+    }
+}
+
+test "copied: coalescing two small groups with index-only bounds propagates OutOfMemory" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{.{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false }};
+
+    // Build two 1-RG Parquet files whose DATA_PAGE headers carry no statistics (bounds live only in ColumnIndex).
+    const makeIndexOnlyFile = struct {
+        fn go(alloc: Allocator, schema_fields: C.Schema, vals: []const i64) ![]u8 {
+            const ps = try parquet_sink.ParquetSink.init(alloc, schema_fields, null);
+            defer ps.deinit();
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            try s.write(s.ctx, .{ .tile = .{
+                .columns = &.{.{ .data = .{ .int = vals } }},
+                .len = vals.len,
+            } });
+            try s.commit(s.ctx);
+            return try alloc.dupe(u8, ps.committed);
+        }
+    }.go;
+
+    const b0 = try makeIndexOnlyFile(a, &out_schema, &.{ 10, 20 });
+    defer a.free(b0);
+    const b1 = try makeIndexOnlyFile(a, &out_schema, &.{ 30, 40 });
+    defer a.free(b1);
+
+    var m0 = try metadata_mod.open(a, b0);
+    defer m0.deinit(a);
+    var m1 = try metadata_mod.open(a, b1);
+    defer m1.deinit(a);
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    var f0_built = try buildChunksFrame(sa, b0, &m0, 0, null, null, 0, 0, null);
+    var f1_built = try buildChunksFrame(sa, b1, &m1, 0, null, null, 0, 1, null);
+    // Confirm the input groups carry ColumnIndex bounds and no page-header statistics.
+    try t.expect(f0_built.desc.chunks[0].column_index != null);
+    try t.expect(f1_built.desc.chunks[0].column_index != null);
+    var fr0 = f0_built.frame;
+    fr0.metadata = &f0_built.desc;
+    var fr1 = f1_built.frame;
+    fr1.metadata = &f1_built.desc;
+
+    // 1. Baseline unbounded run: coalesces into 1 RG whose ColumnIndex retains both pages' bounds.
+    var baseline: []u8 = &.{};
+    defer a.free(baseline);
+    {
+        const ps = try parquet_sink.ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = fr0 });
+        try s.write(s.ctx, .{ .frame = fr1 });
+        try s.commit(s.ctx);
+        baseline = try a.dupe(u8, ps.committed);
+
+        var dm = try metadata_mod.open(a, baseline);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(usize, 1), dm.row_groups.items.len);
+        const col0 = dm.row_groups.items[0].columns.items[0];
+        try t.expect(col0.column_index_offset != null);
+        try t.expect(col0.offset_index_offset != null);
+        const ci_bytes = fastpath.sliceInBounds(baseline, col0.column_index_offset.?, col0.column_index_length.?).?;
+        var r = thrift.Reader.init(ci_bytes);
+        var ci = try schema.ColumnIndex.read(a, &r);
+        defer {
+            ci.null_pages.deinit(a);
+            ci.min_values.deinit(a);
+            ci.max_values.deinit(a);
+            if (ci.null_counts) |*nc| nc.deinit(a);
+            if (ci.nan_counts) |*nc| nc.deinit(a);
+        }
+        try t.expectEqual(@as(usize, 2), ci.min_values.items.len);
+        try t.expectEqual(@as(i64, 10), std.mem.readInt(i64, ci.min_values.items[0][0..8], .little));
+        try t.expectEqual(@as(i64, 20), std.mem.readInt(i64, ci.max_values.items[0][0..8], .little));
+        try t.expectEqual(@as(i64, 30), std.mem.readInt(i64, ci.min_values.items[1][0..8], .little));
+        try t.expectEqual(@as(i64, 40), std.mem.readInt(i64, ci.max_values.items[1][0..8], .little));
+    }
+
+    // 2. Fail once at every allocation step inside ParquetSink: every run must return OutOfMemory or identical bytes.
+    var fail_idx: usize = 0;
+    var oom_hits: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var fail = t.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        const Memory = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            fn write(ctx: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.bytes.appendSlice(t.allocator, bytes);
+            }
+            fn reset(ctx: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.bytes.clearRetainingCapacity();
+            }
+        };
+        var target: Memory = .{};
+        defer target.bytes.deinit(a);
+
+        var ps = parquet_sink.ParquetSink.initTarget(&out_schema, null, .{
+            .ctx = &target,
+            .write = Memory.write,
+            .reset = Memory.reset,
+        });
+        defer ps.deinit();
+        const s = ps.sink();
+
+        const run_res: ?anyerror = blk: {
+            s.begin.?(s.ctx, .{ .allocator = fail.allocator(), .bytes = 16 << 20 }) catch |e| break :blk e;
+            s.write(s.ctx, .{ .frame = fr0 }) catch |e| {
+                s.abort(s.ctx);
+                break :blk e;
+            };
+            s.write(s.ctx, .{ .frame = fr1 }) catch |e| {
+                s.abort(s.ctx);
+                break :blk e;
+            };
+            s.commit(s.ctx) catch |e| {
+                s.abort(s.ctx);
+                break :blk e;
+            };
+            break :blk null;
+        };
+        if (run_res) |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            oom_hits += 1;
+        } else {
+            try t.expectEqualSlices(u8, baseline, target.bytes.items);
+            break;
+        }
+    }
+    try t.expect(oom_hits > 0);
+}
+
+test "copied: 2400 tiny mixed-codec groups (SNAPPY then GZIP) split at codec change and fit under 40 MiB" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+    const out_schema = [_]C.Field{.{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false }};
+
+    // Build one tiny SNAPPY group and one tiny GZIP group, then stream 1 SNAPPY + 2399 GZIP groups.
+    const makeSingleRg = struct {
+        fn go(alloc: Allocator, schema_fields: C.Schema, codec: schema.CompressionCodec, val: i64) ![]u8 {
+            const ps = try parquet_sink.ParquetSink.init(alloc, schema_fields, null);
+            defer ps.deinit();
+            ps.options.codec = codec;
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            try s.write(s.ctx, .{ .tile = .{
+                .columns = &.{.{ .data = .{ .int = &.{val} } }},
+                .len = 1,
+            } });
+            try s.commit(s.ctx);
+            return try alloc.dupe(u8, ps.committed);
+        }
+    }.go;
+
+    const snappy_bytes = try makeSingleRg(a, &out_schema, .SNAPPY, 1);
+    defer a.free(snappy_bytes);
+    const gzip_bytes = try makeSingleRg(a, &out_schema, .GZIP, 2);
+    defer a.free(gzip_bytes);
+
+    var snappy_meta = try metadata_mod.open(a, snappy_bytes);
+    defer snappy_meta.deinit(a);
+    var gzip_meta = try metadata_mod.open(a, gzip_bytes);
+    defer gzip_meta.deinit(a);
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+    var snappy_built = try buildChunksFrame(sa, snappy_bytes, &snappy_meta, 0, null, null, 0, 0, null);
+    var snappy_fr = snappy_built.frame;
+    snappy_fr.metadata = &snappy_built.desc;
+    var gzip_built = try buildChunksFrame(sa, gzip_bytes, &gzip_meta, 0, null, null, 0, 1, null);
+    var gzip_fr = gzip_built.frame;
+    gzip_fr.metadata = &gzip_built.desc;
+
+    const total_groups: usize = 2400;
+
+    // 1. Unbounded run.
+    var unbounded: []u8 = &.{};
+    defer a.free(unbounded);
+    {
+        const ps = try parquet_sink.ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = std.math.maxInt(usize) });
+        try s.write(s.ctx, .{ .frame = snappy_fr });
+        for (1..total_groups) |_| try s.write(s.ctx, .{ .frame = gzip_fr });
+        try s.commit(s.ctx);
+        unbounded = try a.dupe(u8, ps.committed);
+
+        var dm = try metadata_mod.open(a, unbounded);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(i64, total_groups), dm.num_rows);
+        // RG 0 stays SNAPPY alone; RG 1..2399 coalesce into a single GZIP row group.
+        try t.expectEqual(@as(usize, 2), dm.row_groups.items.len);
+        try t.expectEqual(schema.CompressionCodec.SNAPPY, dm.row_groups.items[0].columns.items[0].meta_data.?.codec);
+        try t.expectEqual(schema.CompressionCodec.GZIP, dm.row_groups.items[1].columns.items[0].meta_data.?.codec);
+        try t.expectEqual(@as(i64, 1), dm.row_groups.items[0].num_rows);
+        try t.expectEqual(@as(i64, total_groups - 1), dm.row_groups.items[1].num_rows);
+    }
+
+    // 2. Bounded at 40 MiB: must succeed with exact same bytes and stay well below the budget.
+    {
+        const Memory = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            fn write(ctx: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.bytes.appendSlice(t.allocator, bytes);
+            }
+        };
+        var target: Memory = .{};
+        defer target.bytes.deinit(a);
+
+        var budget: ledger.SharedBudget = .{ .limit = 40 << 20 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        var ps = parquet_sink.ParquetSink.initTarget(&out_schema, null, .{
+            .ctx = &target,
+            .write = Memory.write,
+        });
+        defer ps.deinit();
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, .{ .frame = snappy_fr });
+        for (1..total_groups) |_| try s.write(s.ctx, .{ .frame = gzip_fr });
+        try s.commit(s.ctx);
+
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        try t.expect(budget.peak.load(.monotonic) < (40 << 20));
+        try t.expectEqualSlices(u8, unbounded, target.bytes.items);
     }
 }

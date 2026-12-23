@@ -166,7 +166,10 @@ pub const Plan = struct {
                 const raw_ix = if (chunk.column_index_out.len > 0) chunk.column_index_out else indexed(s.bytes, chunk.column_index_offset, chunk.column_index_length) orelse &.{};
                 if (raw_ix.len > 0) {
                     var ir = thrift.Reader.init(raw_ix);
-                    ix = schema.ColumnIndex.read(a, &ir) catch null;
+                    ix = schema.ColumnIndex.read(a, &ir) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
                 }
                 const range = fast.chunkRange(&cm, s.bytes.len) orelse return error.InvalidColumnOffsets;
                 var pos = range.start;
@@ -917,4 +920,97 @@ test "review: NaN chunk bounds are discarded without comparison" {
     }
     const plan = (try Plan.init(a, &sources, null, .{})).?;
     try std.testing.expect(plan.columns[0].statistics.?.min_value == null);
+}
+
+test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping bounds" {
+    const streaming = @import("streaming.zig");
+    const a = std.testing.allocator;
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    const makeIndex = struct {
+        fn go(alloc: std.mem.Allocator, min_v: i32, max_v: i32) ![]const u8 {
+            var lo: [4]u8 = undefined;
+            var hi: [4]u8 = undefined;
+            std.mem.writeInt(i32, &lo, min_v, .little);
+            std.mem.writeInt(i32, &hi, max_v, .little);
+            var null_pages = [_]bool{false};
+            var mins = [_][]const u8{&lo};
+            var maxs = [_][]const u8{&hi};
+            var null_counts = [_]i64{0};
+            const ci: schema.ColumnIndex = .{
+                .null_pages = std.ArrayList(bool).fromOwnedSlice(&null_pages),
+                .min_values = std.ArrayList([]const u8).fromOwnedSlice(&mins),
+                .max_values = std.ArrayList([]const u8).fromOwnedSlice(&maxs),
+                .boundary_order = .ASCENDING,
+                .null_counts = std.ArrayList(i64).fromOwnedSlice(&null_counts),
+            };
+            var w = thrift.Writer.init(alloc);
+            try ci.write(&w);
+            return try alloc.dupe(u8, w.bytes());
+        }
+    }.go;
+
+    const s0 = try testSource(sa, null, &.{ 10, 20 }, false, false);
+    const s1 = try testSource(sa, null, &.{ 30, 40 }, false, false);
+    s0.rg.columns.items[0].column_index_out = try makeIndex(sa, 10, 20);
+    s1.rg.columns.items[0].column_index_out = try makeIndex(sa, 30, 40);
+    const sources = [_]Source{ s0, s1 };
+
+    const runOnce = struct {
+        fn go(alloc: std.mem.Allocator, srcs: []const Source) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const plan = (try Plan.init(aa, srcs, null, .{})).?;
+            var sink: streaming.MemorySink = .{ .arena = aa };
+            var out: streaming.SinkOut = .{ .sink = sink.sink() };
+            const rg = try plan.write(aa, &out);
+            const ci = rg.columns.items[0].column_index_out;
+            // Combine data bytes and ColumnIndex bytes so any dropped index changes the byte slice.
+            return std.mem.concat(alloc, u8, &.{ sink.buffer.items, ci });
+        }
+    }.go;
+
+    const baseline = try runOnce(a, &sources);
+    defer a.free(baseline);
+    // Baseline must carry both pages' index bounds.
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const plan = (try Plan.init(arena.allocator(), &sources, null, .{})).?;
+        try std.testing.expectEqual(@as(usize, 2), plan.columns[0].pages.items.len);
+        try std.testing.expect(plan.columns[0].pages.items[0].stats != null);
+        try std.testing.expect(plan.columns[0].pages.items[1].stats != null);
+    }
+
+    // Failing once at every allocation step must yield either OutOfMemory or the exact same bytes.
+    var fail_idx: usize = 0;
+    var oom_hits: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        if (runOnce(fail.allocator(), &sources)) |got| {
+            defer fail.allocator().free(got);
+            try std.testing.expectEqualSlices(u8, baseline, got);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            oom_hits += 1;
+        }
+    }
+    try std.testing.expect(oom_hits > 0);
+
+    // Corrupt ColumnIndex still degrades to null rather than failing.
+    var bad0 = s0;
+    const bad_rg = try sa.create(schema.RowGroup);
+    bad_rg.* = s0.rg.*;
+    bad_rg.columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(try sa.dupe(schema.ColumnChunk, s0.rg.columns.items));
+    bad_rg.columns.items[0].column_index_out = "\xff\xff\xff";
+    bad0.rg = bad_rg;
+    var bad_arena = std.heap.ArenaAllocator.init(a);
+    defer bad_arena.deinit();
+    const bad_plan = (try Plan.init(bad_arena.allocator(), &.{ bad0, s1 }, null, .{})).?;
+    try std.testing.expect(bad_plan.columns[0].pages.items[0].stats == null);
+    try std.testing.expect(bad_plan.columns[0].pages.items[1].stats != null);
 }

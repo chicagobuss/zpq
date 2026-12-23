@@ -185,6 +185,17 @@ const FdTarget = struct {
         expected_stamp: ?spine.parquet.RawRowGroup.Stamp,
     ) anyerror!usize {
         const self: *FdTarget = @ptrCast(@alignCast(ctx));
+        return self.copyRangeWith(in_fd, offset, len, expected_stamp, zpq.local_fs.copyFileRange);
+    }
+
+    fn copyRangeWith(
+        self: *FdTarget,
+        in_fd: std.posix.fd_t,
+        offset: u64,
+        len: usize,
+        expected_stamp: ?spine.parquet.RawRowGroup.Stamp,
+        copier: anytype,
+    ) anyerror!usize {
         if (expected_stamp) |want| {
             const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
             if (!sameStamp(cur, want)) return error.InputChanged;
@@ -197,7 +208,7 @@ const FdTarget = struct {
         for ([_]u64{ first, last, end }) |stop| {
             while (offset + done < stop) {
                 const want_bytes: usize = @intCast(stop - offset - done);
-                const n = zpq.local_fs.copyFileRange(in_fd, offset + done, self.fd, want_bytes) catch |e| switch (e) {
+                const n = copier(in_fd, offset + done, self.fd, want_bytes) catch |e| switch (e) {
                     error.Unsupported => break,
                     else => return e,
                 };
@@ -206,10 +217,12 @@ const FdTarget = struct {
             }
             if (offset + done < stop) break;
         }
-        if (done > 0) if (expected_stamp) |want| {
+        // Always re-check the source stamp even after a zero-byte transfer: if the source was truncated
+        // between the pre-check and `copy_file_range`, a 0 return must not fall through to mapped bytes.
+        if (expected_stamp) |want| {
             const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
             if (!sameStamp(cur, want)) return error.InputChanged;
-        };
+        }
         return done;
     }
 
@@ -2186,6 +2199,70 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
             try t.expect(dm.row_groups.items[0].columns.items[0].offset_index_offset != null);
         }
     }
+}
+
+test "spine cli: zero-byte range transfer with changed source returns InputChanged" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "in.bin" });
+    defer a.free(in_path);
+    const out_path = try std.fs.path.join(a, &.{ dir_path, "out.bin" });
+    defer a.free(out_path);
+
+    const payload: [8192]u8 = @splat(0x5a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.bin", .data = &payload });
+    const in_fd = try zpq.local_fs.openRead(in_path);
+    defer zpq.local_fs.close(in_fd);
+    const out_fd = try zpq.local_fs.createFile(out_path);
+    defer zpq.local_fs.close(out_fd);
+
+    const st = try zpq.local_fs.fdStamp(in_fd);
+    const want: spine.parquet.RawRowGroup.Stamp = .{
+        .dev = st.dev,
+        .ino = st.ino,
+        .size = st.size,
+        .mtime_sec = st.mtime_sec,
+        .mtime_nsec = @intCast(st.mtime_nsec),
+    };
+
+    // Simulate the race: the pre-check sees the original stamp, then the source is truncated before
+    // `copy_file_range` executes, so the transfer returns 0 (or Unsupported). Both must fail with InputChanged.
+    const Race = struct {
+        var dir: std.Io.Dir = undefined;
+        var io_handle: std.Io = undefined;
+        fn zeroAfterTruncate(_: zpq.local_fs.fd_t, _: u64, _: zpq.local_fs.fd_t, _: usize) zpq.local_fs.CopyRangeError!usize {
+            dir.writeFile(io_handle, .{ .sub_path = "in.bin", .data = "" }) catch {};
+            return 0;
+        }
+        fn unsupportedAfterTruncate(_: zpq.local_fs.fd_t, _: u64, _: zpq.local_fs.fd_t, _: usize) zpq.local_fs.CopyRangeError!usize {
+            dir.writeFile(io_handle, .{ .sub_path = "in.bin", .data = "" }) catch {};
+            return error.Unsupported;
+        }
+    };
+    Race.dir = tmp.dir;
+    Race.io_handle = io;
+
+    var fd_target: FdTarget = .{ .fd = out_fd, .seekable = true, .share = true };
+    try t.expectError(error.InputChanged, fd_target.copyRangeWith(in_fd, 0, payload.len, want, Race.zeroAfterTruncate));
+
+    // Restore original size + capture fresh stamp and check the Unsupported 0-byte fallback too.
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.bin", .data = &payload });
+    const st2 = try zpq.local_fs.fdStamp(in_fd);
+    const want2: spine.parquet.RawRowGroup.Stamp = .{
+        .dev = st2.dev,
+        .ino = st2.ino,
+        .size = st2.size,
+        .mtime_sec = st2.mtime_sec,
+        .mtime_nsec = @intCast(st2.mtime_nsec),
+    };
+    try t.expectError(error.InputChanged, fd_target.copyRangeWith(in_fd, 0, payload.len, want2, Race.unsupportedAfterTruncate));
 }
 
 test "spine cli: approx_count_distinct matches today's engine across types, INT32 vs BIGINT -1, workers, flags, and refusals" {

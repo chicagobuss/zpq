@@ -22,6 +22,8 @@ pub const SharedBudget = struct {
     funded: usize = 0,
     /// Blocking, not spun on: every draw and release of a child with a parent takes it.
     funding_lock: std.Io.Mutex = .init,
+    /// What is taken back, piece by piece, before anybody is refused. A child with a parent has none of its own.
+    spare: ?Spare = null,
 
     fn lockFunding(self: *SharedBudget) void {
         self.funding_lock.lockUncancelable(blocking.io);
@@ -93,12 +95,24 @@ pub const SharedBudget = struct {
             defer mutable.unlockFunding();
             return (self.funded -| self.used.load(.monotonic)) + parent.available();
         }
-        return self.limit -| self.used.load(.monotonic);
+        const back = if (self.spare) |spare| spare.bytes(spare.ctx) else 0;
+        return self.limit -| (self.used.load(.monotonic) -| back);
     }
 
     /// `draw` of exactly `need`, never a block: for holders too many to each strand a block's slack, such as the
     /// per-partition lists of every worker.
     pub fn drawExact(self: *SharedBudget, need: usize) ?usize {
+        const spare = self.spare orelse return self.drawFree(need);
+        if (need > self.limit) return null;
+        while (true) {
+            if (self.drawFree(need)) |n| return n;
+            // Somebody else may just have got the last of it back.
+            if (spare.give(spare.ctx) == 0) return self.drawFree(need);
+        }
+    }
+
+    /// `drawExact` from what is free now. Nobody has to give anything back for it.
+    pub fn drawFree(self: *SharedBudget, need: usize) ?usize {
         if (self.parent) |parent| {
             self.lockFunding();
             defer self.unlockFunding();
@@ -145,7 +159,7 @@ pub const SharedBudget = struct {
                 return want;
             }
         }
-        return null;
+        return if (self.spare == null) null else self.drawExact(need);
     }
 
     pub fn release(self: *SharedBudget, bytes: usize) void {
@@ -160,6 +174,64 @@ pub const SharedBudget = struct {
             return;
         }
         _ = self.used.fetchSub(bytes, .monotonic);
+    }
+};
+
+/// Memory that only saves work, such as bytes that could be fetched again. A budget that knows of it refuses nobody
+/// before all of it is gone, so what fits doesn't depend on it.
+pub const Spare = struct {
+    ctx: *anyopaque,
+    /// Free some and return how much. Zero means that there is nothing left, and that all that others freed is back in
+    /// the budget.
+    give: *const fn (ctx: *anyopaque) usize,
+    /// How much there is now.
+    bytes: *const fn (ctx: *anyopaque) usize,
+};
+
+/// Spare memory that belongs to one budget and has to count in another one too while that is in use.
+pub const Loan = struct {
+    spare: Spare,
+    budget: *SharedBudget,
+    lock: std.Io.Mutex = .init,
+    counted: usize = 0,
+
+    /// Count it in `budget`, less what doesn't fit.
+    pub fn begin(l: *Loan) void {
+        while (true) {
+            const n = l.spare.bytes(l.spare.ctx);
+            if (n == 0) return;
+            if (l.budget.drawFree(n) != null) {
+                l.counted = n;
+                break;
+            }
+            _ = l.spare.give(l.spare.ctx);
+        }
+        l.budget.spare = .{ .ctx = l, .give = give, .bytes = bytes };
+    }
+
+    pub fn end(l: *Loan) void {
+        l.budget.spare = null;
+        l.budget.release(l.counted);
+        l.counted = 0;
+    }
+
+    fn give(ctx: *anyopaque) usize {
+        const l: *Loan = @ptrCast(@alignCast(ctx));
+        l.lock.lockUncancelable(blocking.io);
+        defer l.lock.unlock(blocking.io);
+        const freed = l.spare.give(l.spare.ctx);
+        // If it's all gone, so is what somebody else made it free.
+        const n = if (freed == 0) l.counted else @min(freed, l.counted);
+        l.counted -= n;
+        l.budget.release(n);
+        return n;
+    }
+
+    fn bytes(ctx: *anyopaque) usize {
+        const l: *Loan = @ptrCast(@alignCast(ctx));
+        l.lock.lockUncancelable(blocking.io);
+        defer l.lock.unlock(blocking.io);
+        return l.counted;
     }
 };
 
@@ -204,6 +276,8 @@ pub const Charged = struct {
     /// moving its pages, so the old one and the new one are never there together, and only the difference is drawn.
     /// Set it before the first allocation. Without `mremap` it changes nothing.
     maps_large: bool = false,
+    /// Whether what it holds is spare. Then nobody gives anything back for it, and it's refused instead.
+    is_spare: bool = false,
 
     /// Heaps map blocks of this size anyway, but none says which ones, or whether growing one made a copy.
     const large = 1 << 20;
@@ -222,8 +296,12 @@ pub const Charged = struct {
         return if (err == error.OutOfMemory and self.refused.load(.monotonic)) error.ExceededMemoryBudget else err;
     }
 
+    fn draw(self: *Charged, n: usize) bool {
+        return (if (self.is_spare) self.budget.drawFree(n) else self.budget.drawExact(n)) != null;
+    }
+
     fn take(self: *Charged, n: usize) bool {
-        if (self.budget.drawExact(n) != null) {
+        if (self.draw(n)) {
             if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
             return true;
         }
@@ -275,7 +353,7 @@ pub const Charged = struct {
         if (self.isMapped(new_len) != mapped) return null;
         const more = if (new_len <= memory.len) 0 else if (mapped) new_len - memory.len else new_len;
         // Whoever is refused here asks for a new block next, which isn't smaller. That one is noted.
-        if (more > 0 and self.budget.drawExact(more) == null) return null;
+        if (more > 0 and !self.draw(more)) return null;
         const p = self.home(new_len).rawRemap(memory, alignment.max(start), new_len, ret) orelse {
             self.budget.release(more);
             return null;
@@ -536,4 +614,65 @@ test "a child drops table slack when its parent is tight" {
     try std.testing.expect(!child.tight());
     child.releaseFloor();
     try std.testing.expectEqual(@as(usize, 0), parent.used.load(.monotonic));
+}
+
+test "a budget takes spare memory back before it refuses, and only then" {
+    const t = std.testing;
+    const Pile = struct {
+        budget: *SharedBudget,
+        left: usize,
+        fn give(ctx: *anyopaque) usize {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(10, p.left);
+            p.left -= n;
+            p.budget.release(n);
+            return n;
+        }
+        fn bytes(ctx: *anyopaque) usize {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).left;
+        }
+    };
+    var budget: SharedBudget = .{ .limit = 100 };
+    var pile: Pile = .{ .budget = &budget, .left = 40 };
+    const spare: Spare = .{ .ctx = &pile, .give = Pile.give, .bytes = Pile.bytes };
+    budget.force(40);
+    budget.spare = spare;
+    try t.expectEqual(100, budget.available());
+    try t.expectEqual(null, budget.drawFree(61));
+    try t.expectEqual(60, budget.drawExact(60));
+    try t.expectEqual(40, pile.left);
+    try t.expectEqual(5, budget.drawExact(5));
+    try t.expectEqual(30, pile.left);
+    // More than there can ever be costs nobody anything.
+    try t.expectEqual(null, budget.drawExact(101));
+    try t.expectEqual(30, pile.left);
+
+    // Counted in a second budget, it's freed in both. What another loan freed is noticed too.
+    var second: SharedBudget = .{ .limit = 50 };
+    var third: SharedBudget = .{ .limit = 50 };
+    var loan: Loan = .{ .spare = spare, .budget = &second };
+    var other: Loan = .{ .spare = spare, .budget = &third };
+    loan.begin();
+    other.begin();
+    try t.expectEqual(50, second.available());
+    try t.expectEqual(50, second.drawExact(50));
+    try t.expectEqual(0, pile.left);
+    try t.expectEqual(50, third.drawExact(50));
+    try t.expectEqual(null, third.drawExact(1));
+    for ([_]*Loan{ &loan, &other }) |one| {
+        one.budget.release(50);
+        one.end();
+        try t.expectEqual(0, one.budget.used.load(.monotonic));
+    }
+    try t.expectEqual(null, budget.drawExact(36));
+    try t.expectEqual(35, budget.drawExact(35));
+
+    // One with too much of it already starts without.
+    pile.left = 40;
+    budget.used.store(40, .monotonic);
+    var small: SharedBudget = .{ .limit = 25 };
+    loan = .{ .spare = spare, .budget = &small };
+    loan.begin();
+    try t.expectEqual(20, small.used.load(.monotonic));
+    loan.end();
 }

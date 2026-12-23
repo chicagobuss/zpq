@@ -143,7 +143,7 @@ pub const Programs = struct {
             .and_filter, .or_filter => |all| for (all.children) |one| {
                 if (computes(one)) break true;
             } else false,
-            .int32, .int64, .float, .double, .decimal, .string, .boolean, .null_check, .like => false,
+            .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => false,
             else => true,
         };
     }
@@ -191,6 +191,13 @@ pub const Programs = struct {
             .float => |leaf| one: {
                 const widened: filter_ast.Leaf(f64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try compared(a, widened);
+                if (set == .all) all.exact = false;
+                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
+            },
+            .uint64 => |leaf| one: {
+                const lane = if (slotMeaning(reads, meanings, leaf.col_idx)) |m| m.lane() else .wide;
+                const widened: filter_ast.Leaf(i128) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
+                const set = try comparedDecimal(a, widened, lane);
                 if (set == .all) all.exact = false;
                 break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
             },
@@ -266,6 +273,30 @@ pub const Programs = struct {
                     key.* = child.float.value;
                 }
                 return dedupKeys(f64, first.col_idx, keys);
+            },
+            .uint64 => |first| {
+                const lane = if (slotMeaning(reads, meanings, first.col_idx)) |m| m.lane() else .wide;
+                if (lane == .wide) {
+                    const keys = try a.alloc(i128, any.children.len);
+                    for (keys, any.children) |*key, child| {
+                        if (child != .uint64) return null;
+                        if (child.uint64.op != .Eq or child.uint64.col_idx != first.col_idx) return null;
+                        key.* = child.uint64.value;
+                    }
+                    return dedupKeys(i128, first.col_idx, keys);
+                }
+                const keys = try a.alloc(i64, any.children.len);
+                var n: usize = 0;
+                for (any.children) |child| {
+                    if (child != .uint64) return null;
+                    if (child.uint64.op != .Eq or child.uint64.col_idx != first.col_idx) return null;
+                    if (std.math.cast(i64, child.uint64.value)) |v| {
+                        keys[n] = v;
+                        n += 1;
+                    }
+                }
+                if (n == 0) return .{ .slot = first.col_idx, .set = .none, .keep_null = false };
+                return dedupKeys(i64, first.col_idx, keys[0..n]);
             },
             .decimal => |first| {
                 const lane = if (slotMeaning(reads, meanings, first.col_idx)) |m| m.lane() else .wide;
@@ -753,6 +784,12 @@ fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, meaning: c
                 for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) v != 0 else false;
                 break :result .{ .valid = valid, .data = .{ .boolean = out } };
             }
+            // Unsigned 64-bit values live in `.wide` (`i128`); `core/expr` stores raw u64 bits in `.i64`.
+            if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and tag == .i64) {
+                const out = try a.alloc(i128, n);
+                for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) @as(u64, @bitCast(v)) else 0;
+                break :result .{ .valid = valid, .data = .{ .wide = out } };
+            }
             // Narrow DECIMAL (precision <= 18) lives in the `.int` lane; `core/expr` computes it in `.i128`.
             if (meaning.lane() == .int and tag == .i128) {
                 const out = try a.alloc(i64, n);
@@ -765,7 +802,16 @@ fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, meaning: c
             break :result .{ .valid = valid, .data = switch (tag) {
                 .i32 => blk: {
                     const out = try a.alloc(i64, n);
-                    for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) v else 0;
+                    const unsigned = meaning == .int and !meaning.int.signed;
+                    for (out, values, 0..) |*dst, v, i| {
+                        if (!c.isSet(valid, i)) {
+                            dst.* = 0;
+                        } else if (unsigned) {
+                            dst.* = @as(u32, @bitCast(v));
+                        } else {
+                            dst.* = v;
+                        }
+                    }
                     break :blk .{ .int = out };
                 },
                 .i64 => .{ .int = values },

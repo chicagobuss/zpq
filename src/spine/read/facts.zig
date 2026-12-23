@@ -179,7 +179,6 @@ fn range(
     m: *const schema.FileMetaData,
     st: stats.ChunkStats,
 ) ?C.Range {
-    const b = st.bounds orelse return null;
     const cm = rg.columns.items[id].meta_data.?;
     switch (meaning.lane()) {
         .boolean => return null,
@@ -194,12 +193,14 @@ fn range(
             return .{ .wide = .{ .lower = r[0], .upper = r[1] } };
         },
         .double => {
+            const b = st.bounds orelse return null;
             const lo = number(cm.type, b.min) orelse return null;
             const hi = number(cm.type, b.max) orelse return null;
             if (std.math.isNan(lo) or std.math.isNan(hi)) return null;
             return .{ .double = .{ .lower = lo, .upper = hi } };
         },
         .bytes => {
+            const b = st.bounds orelse return null;
             if (m.widened(cm.path_in_schema.items) != null) return null;
             return .{ .bytes = .{ .lower = b.min, .upper = b.max } };
         },

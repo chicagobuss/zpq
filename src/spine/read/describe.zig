@@ -141,10 +141,14 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
     }
     if (e.effectiveLogicalType()) |lt| return switch (lt) {
         .STRING => if (e.type == .BYTE_ARRAY) .text else null,
-        .INTEGER => |i| if (i.isSigned and (e.type == .INT32 or e.type == .INT64))
-            .{ .int = .{ .bits = if (e.type == .INT64) 64 else @intCast(i.bitWidth), .signed = true } }
-        else
-            null,
+        .INTEGER => |i| switch (e.type orelse return null) {
+            .INT32 => if (i.bitWidth == 8 or i.bitWidth == 16 or i.bitWidth == 32)
+                .{ .int = .{ .bits = @intCast(i.bitWidth), .signed = i.isSigned } }
+            else
+                null,
+            .INT64 => .{ .int = .{ .bits = 64, .signed = i.isSigned } },
+            else => null,
+        },
         else => null,
     };
     if (e.converted_type != null) return null; // INTERVAL has no logical type

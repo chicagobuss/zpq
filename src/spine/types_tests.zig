@@ -442,3 +442,147 @@ test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and C
     // In DuckDB & zpq core/filter, comparing FLOAT against BIGINT promotes BIGINT to FLOAT (f32), so 16777217 == 16777216.0f!
     try t.expectEqualStrings("{\"i\":16777217}\n", got_cmp);
 }
+
+test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, Parquet round-trip, and drift" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "u8", .meaning = C.Meaning.uint8, .nullable = true },
+        .{ .name = "u16", .meaning = C.Meaning.uint16 },
+        .{ .name = "u32", .meaning = C.Meaning.uint32 },
+        .{ .name = "u64", .meaning = C.Meaning.uint64, .nullable = true },
+    };
+    const u8s = [_]i64{ 0, 200, 255, 0 };
+    const u8v = [_]u64{0b0111}; // row 3 NULL
+    const u16s = [_]i64{ 0, 40_000, 65_535, 1 };
+    const u32s = [_]i64{ 0, 100, std.math.maxInt(u32), 42 };
+    const hi63: i128 = @as(i128, 1) << 63; // 9223372036854775808 (would be negative as signed i64!)
+    const u64_max: i128 = std.math.maxInt(u64); // 18446744073709551615
+    const u64s = [_]i128{ hi63, 0, u64_max, 0 };
+    const u64v = [_]u64{0b0111}; // row 3 NULL
+    try writeParquetFile(a, tmp.dir, "uints.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{
+            .{ .valid = &u8v, .data = .{ .int = &u8s } },
+            .{ .data = .{ .int = &u16s } },
+            .{ .data = .{ .int = &u32s } },
+            .{ .valid = &u64v, .data = .{ .wide = &u64s } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "uints.parquet", a);
+    defer a.free(path);
+
+    // 1. ORDER BY u64 LIMIT 1 with {2^63, 0, 2^64-1, NULL}: ASC gives 0 (NOT 2^63!), DESC gives 2^64-1!
+    const sql_asc = try std.fmt.allocPrint(a, "SELECT u64 FROM '{s}' ORDER BY u64 ASC NULLS LAST LIMIT 1", .{path});
+    defer a.free(sql_asc);
+    const got_asc = try runJsonl(a, sql_asc, 2);
+    defer a.free(got_asc);
+    try t.expectEqualStrings("{\"u64\":0}\n", got_asc);
+
+    const sql_desc = try std.fmt.allocPrint(a, "SELECT u64 FROM '{s}' ORDER BY u64 DESC NULLS LAST LIMIT 1", .{path});
+    defer a.free(sql_desc);
+    const got_desc = try runJsonl(a, sql_desc, 2);
+    defer a.free(got_desc);
+    try t.expectEqualStrings("{\"u64\":18446744073709551615}\n", got_desc);
+
+    // 2. WHERE u32 = 4294967295 and WHERE u64 >= 9223372036854775808 (filter cuts + evaluation).
+    const sql_u32 = try std.fmt.allocPrint(a, "SELECT u8, u16, u32, u64 FROM '{s}' WHERE u32 = 4294967295", .{path});
+    defer a.free(sql_u32);
+    const got_u32 = try runJsonl(a, sql_u32, 2);
+    defer a.free(got_u32);
+    try t.expectEqualStrings("{\"u8\":255,\"u16\":65535,\"u32\":4294967295,\"u64\":18446744073709551615}\n", got_u32);
+
+    const sql_u64 = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(u64) AS s FROM '{s}' WHERE u64 >= 9223372036854775808", .{path});
+    defer a.free(sql_u64);
+    const got_u64 = try runJsonl(a, sql_u64, 2);
+    defer a.free(got_u64);
+    try t.expectEqualStrings("{\"n\":2,\"s\":27670116110564327423}\n", got_u64);
+
+    // 3. GROUP BY u64 (wide lane) with COUNT(*) and SUM(u32).
+    const sql_grp = try std.fmt.allocPrint(a, "SELECT u64, count(*) AS n, sum(u32) AS s FROM '{s}' GROUP BY u64 ORDER BY u64 ASC NULLS LAST", .{path});
+    defer a.free(sql_grp);
+    const got_grp = try runJsonl(a, sql_grp, 2);
+    defer a.free(got_grp);
+    try t.expectEqualStrings(
+        "{\"u64\":0,\"n\":1,\"s\":100}\n" ++
+            "{\"u64\":9223372036854775808,\"n\":1,\"s\":0}\n" ++
+            "{\"u64\":18446744073709551615,\"n\":1,\"s\":4294967295}\n" ++
+            "{\"u64\":null,\"n\":1,\"s\":42}\n",
+        got_grp,
+    );
+
+    // 4. Cross-width JOIN (u32 = u64) and UNION ALL (u32 + u64) via binder coercion (zero bind.zig edits!).
+    const sql_join = try std.fmt.allocPrint(
+        a,
+        "SELECT a.u32, b.u64 FROM '{s}' a JOIN '{s}' b ON a.u32 = b.u64",
+        .{ path, path },
+    );
+    defer a.free(sql_join);
+    const got_join = try runJsonl(a, sql_join, 2);
+    defer a.free(got_join);
+    try t.expectEqualStrings("{\"u32\":0,\"u64\":0}\n", got_join);
+
+    const sql_union = try std.fmt.allocPrint(
+        a,
+        "SELECT u32 AS v FROM '{s}' WHERE u32 = 4294967295 UNION ALL SELECT u64 AS v FROM '{s}' WHERE u64 = 18446744073709551615",
+        .{ path, path },
+    );
+    defer a.free(sql_union);
+    const got_union = try runJsonl(a, sql_union, 2);
+    defer a.free(got_union);
+    try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":18446744073709551615}\n", got_union);
+
+    // 5. Parquet output preserves exact unsigned logical types (UINT8/16/32/64).
+    const sql_pq = try std.fmt.allocPrint(a, "SELECT u8, u16, u32, u64 FROM '{s}'", .{path});
+    defer a.free(sql_pq);
+    const pq = try runParquet(a, sql_pq, false, 2);
+    defer a.free(pq.bytes);
+    {
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        try t.expect(schema.isUnsignedIntTo32(meta.schema.items[1]));
+        try t.expect(schema.isUnsignedIntTo32(meta.schema.items[2]));
+        try t.expect(schema.isUnsignedIntTo32(meta.schema.items[3]));
+        try t.expect(schema.isUnsignedInt64(meta.schema.items[4]));
+    }
+
+    // 6. Drifted glob: UINT32 + UINT64 settles to UINT64; UINT64 (holding 2^63) + INT64 refuses IntegerNotBigint.
+    {
+        try tmp.dir.createDir(futex_io, "u32_u64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "u32_u64", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint32 }};
+        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint64 }};
+        const v0 = [_]i64{std.math.maxInt(u32)};
+        const v1 = [_]i128{u64_max};
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &v0 } }} });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .wide = &v1 } }} });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "u32_u64", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet' ORDER BY v", .{dir_path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"v\":4294967295}\n{\"v\":18446744073709551615}\n", got);
+    }
+    {
+        try tmp.dir.createDir(futex_io, "u64_i64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "u64_i64", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.uint64 }};
+        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int64 }};
+        const v0 = [_]i128{hi63};
+        const v1 = [_]i64{-5};
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .wide = &v0 } }} });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &v1 } }} });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "u64_i64", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql);
+        // column_types.settle refuses settling UINT64 (with stats >= 2^63) beside INT64 -> SchemaMismatch!
+        try t.expectError(error.SchemaMismatch, runJsonl(a, sql, 1));
+    }
+}

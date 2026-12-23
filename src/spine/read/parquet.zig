@@ -78,10 +78,12 @@ pub const RowGroup = struct {
         for (plan.columns) |id| {
             if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
             const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
+            const se = g.meta.settledSchema(cm.path_in_schema.items);
             const value: usize = switch (cm.type) {
                 .BOOLEAN => 1,
                 .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
-                .INT64, .DOUBLE => 8,
+                .INT64 => if (se != null and schema.isUnsignedInt64(se.?)) 8 + @sizeOf(i128) else 8,
+                .DOUBLE => 8,
                 .FIXED_LEN_BYTE_ARRAY => @sizeOf(i128),
                 else => @sizeOf(C.Text),
             };
@@ -182,13 +184,15 @@ pub const RowGroup = struct {
                 else => unreachable,
             } };
         };
+        const unsigned_32 = if (settled_elem) |se| schema.isUnsignedIntTo32(se) else false;
+        const unsigned_64 = if (settled_elem) |se| schema.isUnsignedInt64(se) else false;
         switch (sliced) {
             inline else => |col, tag| {
                 if (col.max_rep != 0) return error.UnsupportedColumn;
                 const valid = try validity(a, col.def_levels, col.max_def, n);
                 const data: @FieldType(C.Column, "data") = if (col.codes) |list|
-                    .{ .dictionary = .{ .values = try plain(a, tag, col.dict, &.{}), .codes = list } }
-                else switch (try plain(a, tag, col.values, valid)) {
+                    .{ .dictionary = .{ .values = try plain(a, tag, col.dict, &.{}, unsigned_32, unsigned_64), .codes = list } }
+                else switch (try plain(a, tag, col.values, valid, unsigned_32, unsigned_64)) {
                     inline else => |values, t| @unionInit(@FieldType(C.Column, "data"), @tagName(t), values),
                 };
                 return .{ .valid = valid, .data = data };
@@ -246,21 +250,34 @@ fn decimalPlain(a: A, narrow: bool, exact: filter_eval.Exact, valid: []const u64
     };
 }
 
-fn plain(a: A, comptime tag: anytype, values: anytype, valid: []const u64) !C.Plain {
+fn plain(a: A, comptime tag: anytype, values: anytype, valid: []const u64, unsigned_32: bool, unsigned_64: bool) !C.Plain {
     return switch (tag) {
-        .i64 => .{ .int = values },
+        .i64 => if (unsigned_64) blk: {
+            const wide = try a.alloc(i128, values.len);
+            for (wide, values, 0..) |*dst, v, i| dst.* = if (C.isSet(valid, i)) @as(u64, @bitCast(v)) else 0;
+            break :blk .{ .wide = wide };
+        } else .{ .int = values },
         .i128 => .{ .wide = values },
         .f64 => .{ .double = values },
         .string => .{ .bytes = values },
         .boolean => .{ .boolean = values },
-        .i32, .f32 => blk: {
-            const wide = try a.alloc(if (tag == .i32) i64 else f64, values.len);
-            for (wide, 0..) |*v, i| if (C.isSet(valid, i)) {
-                v.* = values[i];
-            } else {
-                v.* = 0;
-            };
-            break :blk if (tag == .i32) .{ .int = wide } else .{ .double = wide };
+        .i32 => blk: {
+            const wide = try a.alloc(i64, values.len);
+            for (wide, values, 0..) |*dst, v, i| {
+                if (!C.isSet(valid, i)) {
+                    dst.* = 0;
+                } else if (unsigned_32) {
+                    dst.* = @as(u32, @bitCast(v));
+                } else {
+                    dst.* = v;
+                }
+            }
+            break :blk .{ .int = wide };
+        },
+        .f32 => blk: {
+            const wide = try a.alloc(f64, values.len);
+            for (wide, values, 0..) |*dst, v, i| dst.* = if (C.isSet(valid, i)) v else 0;
+            break :blk .{ .double = wide };
         },
     };
 }

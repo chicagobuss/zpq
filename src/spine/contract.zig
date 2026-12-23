@@ -89,16 +89,6 @@ pub const Meaning = union(enum) {
     pub fn eql(a: Meaning, b: Meaning) bool {
         return std.meta.eql(a, b);
     }
-
-    pub fn ofLane(l: Lane) Meaning {
-        return switch (l) {
-            .boolean => .boolean,
-            .int => int64,
-            .wide => .{ .decimal = .{ .precision = 38, .scale = 0 } },
-            .double => float64,
-            .bytes => .text,
-        };
-    }
 };
 
 pub const Field = struct {

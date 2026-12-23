@@ -115,6 +115,45 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
     }
 }
 
+test "spine query: a frame that goes as far as an INTERVAL holds where a time is less than minus infinity" {
+    // Nothing that is added moves an infinite time. All others move, also the one before the first of them.
+    const least = std.math.minInt(i64);
+    for ([_]c.Meaning.TimeUnit{ .micros, .nanos }, [_]i64{ 1_000_000, 1_000_000_000 }) |unit, second| {
+        const later = least + second + @divExact(second, 2);
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const made = try parquet.ParquetSink.init(a, &.{
+            .{ .name = "k", .meaning = .{ .int = .{} } },
+            .{ .name = "at", .meaning = .{ .timestamp = .{ .unit = unit, .utc = false } } },
+        }, null);
+        defer made.deinit();
+        const into = made.sink();
+        try into.write(into.ctx, .{ .tile = .{ .len = 5, .columns = &.{
+            .{ .data = .{ .int = &.{ 100, 10_000, 1, 10, 1_000 } } },
+            .{ .data = .{ .int = &.{ least + 2, std.math.maxInt(i64), least, least + 1, later } } },
+        } } });
+        try into.commit(into.ctx);
+        const files = [_]query.MemoryFile{.{ .name = "t.parquet", .bytes = made.committed }};
+        for ([_][]const u8{
+            "at RANGE BETWEEN CURRENT ROW AND INTERVAL 1 SECOND FOLLOWING",
+            "at DESC RANGE BETWEEN INTERVAL 1 SECOND PRECEDING AND CURRENT ROW",
+        }) |over| {
+            errdefer std.debug.print("{t}, {s}\n", .{ unit, over });
+            const form = "SELECT sum(k) OVER (ORDER BY {s}) AS s FROM 't.parquet' ORDER BY k";
+            const sql = try std.fmt.allocPrint(a, form, .{over});
+            var q: query.Query = undefined;
+            try q.initMemory(t.allocator, sql, &files, .{}, null);
+            defer q.deinit();
+            var said: std.Io.Writer.Allocating = .init(a);
+            var lines = query.jsonl.Sink.init(q.schema(), &said.writer, null);
+            _ = try q.run(t.allocator, lines.sink());
+            const want = "{\"s\":111}\n{\"s\":10}\n{\"s\":100}\n{\"s\":1000}\n{\"s\":10000}\n";
+            try t.expectEqualStrings(want, said.written());
+        }
+    }
+}
+
 test "spine query: files in the caller's memory are read from there, whatever their names look like" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

@@ -2969,26 +2969,38 @@ const Binder = struct {
     /// doesn't fit that is an error. The two are compared as what both can be.
     fn frameEnd(b: *Binder, relation: c.RelationId, order: c.SortKey, distance: windows_.Distance, term: *Node) !c.WindowFrame.End {
         const own = b.programs.of(order.expr).field.meaning;
-        if (distance.by.kind == lp.LP_EXPR_INTERVAL)
-            return if (own == .date or own == .timestamp) b.unsupported("RANGE with an INTERVAL") else error.WindowRangeKey;
+        const by_time = distance.by.kind == lp.LP_EXPR_INTERVAL;
+        if (by_time and own != .date and own != .timestamp) return error.WindowRangeKey;
         var key: *Node = term.u.order_term.expr;
-        if (own.eql(.uint64)) {
-            // Expressions don't add to one of these yet, and every one of them is a DECIMAL.
-            const cast = try b.arena.create(Node);
-            cast.* = std.mem.zeroes(Node);
-            cast.kind = lp.LP_EXPR_CAST;
-            const type_name = try b.arena.dupeSentinel(u8, "DECIMAL(20,0)", 0);
-            cast.u = .{ .cast = .{ .expr = key, .type_name = type_name, .is_try = 0 } };
-            key = cast;
-        }
+        // Expressions don't add to one of these yet, and every one of them is a DECIMAL.
+        if (own.eql(.uint64)) key = try b.castOf(key, "DECIMAL(20,0)");
         const sum = try b.arena.create(Node);
         sum.* = std.mem.zeroes(Node);
         sum.kind = lp.LP_EXPR_BINARY_OP;
         // What comes before in the order is less, or more if it goes down.
         const less = distance.before == (order.direction == .asc);
         sum.u = .{ .binary = .{ .op = if (less) lp.LP_OP_SUB else lp.LP_OP_ADD, .left = key, .right = distance.by, .escape = null } };
-        const bound = b.value(relation, sum) catch |err| return if (err == error.TypeMismatch) error.WindowRangeKey else err;
+        const bound = b.value(relation, sum) catch |err| return switch (err) {
+            error.TypeMismatch => error.WindowRangeKey,
+            error.IntervalNotSupported => if (by_time) error.WindowRangeKey else err,
+            else => err,
+        };
         const moved = b.programs.of(bound).field.meaning;
+        if (by_time) {
+            const does = b.programs.of(bound).does;
+            const by = (if (does == .value) does.value.interval() else null) orelse return error.WindowRangeKey;
+            if (by.months < 0 or by.days < 0 or by.micros < 0) {
+                Diag.refuse(b.programs.diag, "a RANGE frame's INTERVAL offset cannot be negative", .{});
+                return error.BadInterval;
+            }
+            // A day less an hour is a time, so the day is one too.
+            const at = if (own.eql(moved)) order.expr else try b.value(relation, try b.castOf(key, "TIMESTAMP"));
+            if (!b.programs.of(at).field.meaning.eql(moved)) return error.WindowRangeKey;
+            // Of two times in the last days of a month, the later one can be the earlier one a month before. And minus
+            // infinity stays where it is, but the one value that is less doesn't: with something added it is more.
+            // Something less, it is no time at all, and as a DATE it never is one, which is an error.
+            return .{ .to = .{ .key = at, .bound = bound, .rises = own == .date or by.months == 0 and less } };
+        }
         // A DATE and a number make a number of days, and that has to be a DATE again.
         const back = own == .date and moved == .int or own.eql(.uint64) and moved == .decimal and moved.decimal.scale == 0;
         const as: c.Meaning = if (back)
@@ -3001,6 +3013,14 @@ const Binder = struct {
         else
             return error.WindowRangeKey;
         return .{ .to = .{ .key = try b.programs.coerce(order.expr, as), .bound = try b.programs.coerce(bound, as) } };
+    }
+
+    fn castOf(b: *Binder, node: *Node, type_name: []const u8) !*Node {
+        const cast = try b.arena.create(Node);
+        cast.* = std.mem.zeroes(Node);
+        cast.kind = lp.LP_EXPR_CAST;
+        cast.u = .{ .cast = .{ .expr = node, .type_name = try b.arena.dupeSentinel(u8, type_name, 0), .is_try = 0 } };
+        return cast;
     }
 
     /// What `lag` and `lead` answer where there is no such row: a value of the argument's type, written in the query.

@@ -3,7 +3,8 @@
 //! A partition is a line of rows in the window's order, and a row is known by its place in it. Nobody compares values
 //! of the order any more: a line knows where rows begin that are equal in it, which are each other's peers. Every
 //! function follows from a row's place, from where its frame begins and ends, and from how long the line is. From one
-//! row to the next, neither end of a frame ever goes back. So a total takes each row in once and lets go of it once.
+//! row to the next, neither end of a frame goes back, so a total takes each row in once and lets go of it once. Only at
+//! the end of a month and at minus infinity it can, see `C.WindowFrame.End.to`, and then some rows are taken in again.
 //!
 //! A line can lie in several parts, and each is answered by one worker. It reads the others' rows where a frame reaches
 //! into them. Where a frame has all rows of a part, it takes what these come to, which was worked out before.
@@ -28,8 +29,8 @@ pub const Call = struct {
     /// Where the frame begins and ends, if it goes by a bound.
     to: [2]?To = .{ null, null },
 
-    /// Which columns have the key and the bound, and how the key is ordered.
-    pub const To = struct { key: usize, bound: usize, desc: bool, nulls_first: bool };
+    /// Which columns have the key and the bound, whether the bounds rise with the keys, and how the key is ordered.
+    pub const To = struct { key: usize, bound: usize, rises: bool, desc: bool, nulls_first: bool };
 
     /// Whether the answers depend on the order.
     pub fn ordered(call: Call) bool {
@@ -185,6 +186,7 @@ pub const Span = struct {
         var span: Span = .{ .lo = .{ part.peers_from, last }, .hi = .{ part.before + 1, part.peers_to } };
         for ([_]*[2]u64{ &span.lo, &span.hi }, call.to, 0..) |ends, to, i| if (to) |by| {
             for (ends, [_]usize{ 0, part.order.len - 1 }) |*end, row| end.* = Reach.search(line, at, by, i == 1, row) orelse end.*;
+            if (!by.rises) Reach.widen(line, at, by, i == 1, ends);
         };
         return span;
     }
@@ -201,10 +203,14 @@ pub fn reads(call: *const Call, line: *const Line, at: usize, span: Span) [4]?[2
     return .{
         values[0],
         values[1],
-        // The key is read up to the first row that is too far.
-        if (call.to[0] != null) within(line, @intCast(lo[0]), @intCast(lo[1])) else null,
-        if (call.to[1] != null) within(line, @intCast(hi[0]), @intCast(hi[1])) else null,
+        if (call.to[0]) |by| keysRead(line, by, lo) else null,
+        if (call.to[1]) |by| keysRead(line, by, hi) else null,
     };
+}
+
+/// The key is read up to the first row that is too far, on either side if a bound can go back.
+fn keysRead(line: *const Line, by: Call.To, ends: [2]u64) ?[2]usize {
+    return within(line, @as(i64, @intCast(ends[0])) - @intFromBool(!by.rises), @intCast(ends[1]));
 }
 
 fn valuesRead(call: *const Call, line: *const Line, part: *const Part, span: Span) [2]?[2]usize {
@@ -228,8 +234,8 @@ fn valuesRead(call: *const Call, line: *const Line, part: *const Part, span: Spa
     };
 }
 
-/// How far a frame goes, by a bound that each row has its own of. Bounds come in the order of the keys they were made
-/// of. So no row's frame begins or ends before that of the row before it.
+/// How far a frame goes, by a bound that each row has its own of. Mostly bounds come in the order of the keys they were
+/// made of. Then no row's frame begins or ends before that of the row before it.
 const Reach = struct {
     by: Call.To,
     /// Whether it is the end. Then rows that are equal to the bound are in the frame, and the first one after them is
@@ -263,8 +269,23 @@ const Reach = struct {
             inline else => |*typed, lane| {
                 const bound = valueOf(lane, typed.bounds, row) orelse return null;
                 while (own.at < own.line.len and own.before(lane, typed.keys.value(own.at), bound)) own.at += 1;
+                if (!own.by.rises) {
+                    const from = own.at;
+                    while (own.at > 0 and !own.before(lane, typed.keys.value(own.at - 1), bound)) own.at -= 1;
+                    if (own.at < from) shapes.mark(.window_gone_back, @intCast(from - own.at));
+                }
                 return own.at;
             },
+        }
+    }
+
+    /// `ends` are the places of the first and of the last row. Make them the least and the greatest of all rows.
+    fn widen(line: *const Line, at: usize, by: Call.To, is_end: bool, ends: *[2]u64) void {
+        var own: ?Reach = null;
+        for (line.parts[at].order, 0..) |row, i| {
+            if (own == null) own = .of(line, at, by, is_end, search(line, at, by, is_end, i) orelse continue);
+            const place = own.?.next(row) orelse continue;
+            ends.* = .{ @min(ends[0], place), @max(ends[1], place) };
         }
     }
 
@@ -523,12 +544,22 @@ fn add(
     var coming: Cursor(lane) = .of(line, call.arg.?, at);
     var going: Cursor(lane) = .of(line, call.arg.?, at);
     while (frames.next(by_rows)) |one| {
-        if (one.lo >= hi) {
+        if (one.lo >= hi or !by_rows and one.hi <= lo) {
             // Nothing that was added is in this frame.
             total.deinit(a);
             total = .{};
             lo = one.lo;
             hi = one.lo;
+        }
+        if (!by_rows) {
+            while (lo > one.lo) {
+                lo -= 1;
+                if (going.value(lo)) |x| try total.add(a, argOf(keep, x));
+            }
+            while (hi > one.hi) {
+                hi -= 1;
+                if (coming.value(hi)) |x| try total.takeBack(a, argOf(keep, x));
+            }
         }
         while (hi < one.hi) : (hi += 1) if (coming.value(hi)) |x| try total.add(a, argOf(keep, x));
         if (lo < one.lo) shapes.mark(.window_taken_back, @intCast(one.lo - lo));
@@ -608,7 +639,8 @@ fn Extreme(comptime keep: totals.Keep) type {
 
 /// Least and greatest values. An extreme can't let go of a value. But frames that follow one another have a place in
 /// common, so each is made of two: the rows before that place, found from there back, and the ones after it. Once a
-/// frame begins behind it, there is a new one. So here too a row is looked at twice.
+/// frame begins behind it, or goes back, there is a new one. So here too a row is looked at twice, and once more for
+/// each time that a frame which has it goes back.
 fn find(
     comptime E: type,
     comptime by_rows: bool,
@@ -634,9 +666,11 @@ fn find(
         const middle = first.hi;
         list[0].lo = first.lo;
         var n: usize = 1;
+        var last = first;
         while (ahead.next(by_rows)) |one| : (n += 1) {
-            if (one.lo > middle) break;
+            if (one.lo > middle or !by_rows and (one.lo < last.lo or one.hi < last.hi)) break;
             list[n].lo = one.lo;
+            last = one;
         }
         var lo = list[n - 1].lo;
         var best = E.between(line, column, which, lo, middle);

@@ -406,7 +406,7 @@ pub const Programs = struct {
         if (end != .to) return if (mode == .map) end;
         const key = try cb.call(end.to.key, .{ .input = .first });
         const bound = try cb.call(end.to.bound, .{ .input = .first });
-        if (mode == .map) return .{ .to = .{ .key = key, .bound = bound } };
+        if (mode == .map) return .{ .to = .{ .key = key, .bound = bound, .rises = end.to.rises } };
     }
 
     /// Return a `ProgramId` reading the remapped slots in `map`. One of which only the presence is left is a BOOLEAN from

@@ -111,6 +111,14 @@ pub const BoundExpr = union(enum) {
         return m;
     }
 
+    /// What a sum with an INTERVAL adds or takes off.
+    pub fn interval(self: BoundExpr) ?calendar.Interval {
+        if (self != .call) return null;
+        return for (self.call.args) |arg| {
+            if (arg.* == .literal) if (arg.literal.interval_lit) |by| break by;
+        } else null;
+    }
+
     pub fn operand(self: BoundExpr) Operand {
         return .{
             .meaning = self.meaning(),

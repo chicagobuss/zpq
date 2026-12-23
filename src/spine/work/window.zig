@@ -181,6 +181,7 @@ const Sends = struct {
                     to.* = .{
                         .key = try own.add(end.to.key),
                         .bound = try own.add(end.to.bound),
+                        .rises = end.to.rises,
                         .desc = key.direction == .desc,
                         .nulls_first = key.nulls == .first,
                     };
@@ -205,6 +206,8 @@ const Sends = struct {
             error.IntegerOverflowSub,
             error.DecimalOverflow,
             error.DateOutOfRange,
+            error.TimestampOutOfRange,
+            error.ConversionOutOfRange,
             error.Unsigned64OutOfRange,
             => {},
             else => return err,

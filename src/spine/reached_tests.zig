@@ -31,6 +31,7 @@ pub const Reached = union(enum) {
 
 const F = "'ci/fixtures/parquet/";
 const T = "'src/engine/rebuild/testdata/seven/";
+const a_month = "(ORDER BY due RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW)";
 
 pub fn reached(path: shapes.Path) Reached {
     const no_codes = "only GROUP BY gets its keys as codes";
@@ -418,6 +419,20 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"s":5996730,"m":621246}
             ,
             .rows = if (path == .window_taken_back) 190_000 else 10_000,
+            .workers = 8,
+        } },
+        // In the last days of a month a later time can be an earlier one a month before.
+        .window_gone_back => .{ .by = .{
+            .sql = "SELECT sum(n) AS n, sum(s) AS s, sum(m) AS m FROM (SELECT count(*) OVER " ++ a_month ++ " AS n, " ++
+                "sum(v) OVER " ++ a_month ++ " AS s, min(v) OVER " ++ a_month ++ " AS m FROM (SELECT v, " ++
+                "CASE WHEN v % 2 = 0 " ++
+                "THEN CAST(DATE '2024-01-01' + CAST(k % 100 AS INTEGER) AS TIMESTAMP) + INTERVAL 5 HOUR " ++
+                "ELSE CAST(DATE '2024-01-01' + CAST(k % 100 AS INTEGER) AS TIMESTAMP) END AS due FROM " ++ F ++
+                "duckdb_v1_dictionary.parquet'))",
+            .answer =
+            \\{"n":10414415000,"s":31285970000,"m":800}
+            ,
+            .rows = 1000,
             .workers = 8,
         } },
         .join_by_number, .join_passes_on => .{ .by = .{

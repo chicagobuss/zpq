@@ -302,6 +302,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .window_part_taken,
             .window_taken_back,
             .window_new_middle,
+            .window_gone_back,
             .hash_each_value,
             .hash_through_codes,
             .join_by_number,

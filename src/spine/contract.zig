@@ -502,8 +502,10 @@ pub const WindowFrame = struct {
         by: i64,
         /// As far as the values go that don't come after `bound` in the order, or from where they don't come before it.
         /// `bound` is worked out for each row, and `key`, the only one of the order, is brought to the same type. A row
-        /// where they are NULL has its peers.
-        to: struct { key: ProgramId, bound: ProgramId },
+        /// where they are NULL has its peers. `rises` says that no row's bound comes before that of the row before it.
+        /// At the end of a month it can: both March 30, 23:00, and March 31, 1:00, less a month are in the last day of
+        /// February. So it can at minus infinity, which stays there, if there is something less.
+        to: struct { key: ProgramId, bound: ProgramId, rises: bool = true },
     };
     pub const whole: WindowFrame = .{ .end = .edge };
 };

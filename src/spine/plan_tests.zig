@@ -1187,6 +1187,12 @@ test "plan: every window function and frame is read as it is written" {
         "SELECT count(*) OVER (ORDER BY o_orderdate RANGE 30 PRECEDING) AS n FROM orders",
         "count(*) of values from o_orderdate - 30 to here over order by o_orderdate asc nulls last\n",
     );
+    try expectWindows(
+        "SELECT count(*) OVER (ORDER BY o_orderdate RANGE BETWEEN INTERVAL 1 MONTH PRECEDING " ++
+            "AND INTERVAL '12' HOUR FOLLOWING) AS n FROM orders",
+        "count(*) of values from o_orderdate - INTERVAL 1 MONTH to o_orderdate + INTERVAL '12' HOUR " ++
+            "over order by o_orderdate asc nulls last\n",
+    );
     // What a call is over: a sum over all rows doesn't care about the order, and one up to the row does.
     try expectWindows(
         "SELECT sum(a) OVER (PARTITION BY b) AS x, sum(a) OVER (PARTITION BY b ORDER BY d) AS y, rank() OVER (PARTITION BY b ORDER BY d, a) AS z FROM t",
@@ -1302,6 +1308,11 @@ test "plan: what a window can't be asked for says so" {
         errdefer std.debug.print("{s}\n", .{sql});
         const diag = try refusal(sql, case[1]);
         if (case[2].len > 0) try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), case[2]) != null);
+    }
+    inline for (.{ "'-1' DAY", "'1 month -3 days'" }) |by| {
+        const over = "(ORDER BY o_orderdate RANGE INTERVAL " ++ by ++ " PRECEDING)";
+        const diag = try refusal("SELECT count(*) OVER " ++ over ++ " AS n FROM orders", error.BadInterval);
+        try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), "cannot be negative") != null);
     }
     for ([_][2][]const u8{
         .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "a WINDOW clause is not supported" },

@@ -15,10 +15,13 @@ const t = std.testing;
 fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, lease: c.Lease) anyerror!c.Column {
     if (id.index() < fixed) return tile.columns[id.index()];
     if (id.index() >= moved) {
-        const from = tile.columns[(id.index() - moved) / 1000];
-        const more = @as(i32, @intCast((id.index() - moved) % 1000)) - 500;
+        const by_month = id.index() >= clamped;
+        const change = if (by_month) &monthBefore else &plus;
+        const first: usize = if (by_month) clamped else moved;
+        const from = tile.columns[(id.index() - first) / 1000];
+        const more = @as(i32, @intCast((id.index() - first) % 1000)) - 500;
         if (from.data == .dictionary) return .{ .valid = from.valid, .data = .{ .dictionary = .{
-            .values = try plus(lease.allocator, from.data.dictionary.values, more),
+            .values = try change(lease.allocator, from.data.dictionary.values, more),
             .codes = from.data.dictionary.codes,
             .id = from.data.dictionary.id,
         } } };
@@ -26,7 +29,7 @@ fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, lease: c.Lease) an
             inline .int, .wide, .double => |values, lane| @unionInit(
                 @FieldType(c.Column, "data"),
                 @tagName(lane),
-                @field(try plus(lease.allocator, @unionInit(c.Plain, @tagName(lane), values), more), @tagName(lane)),
+                @field(try change(lease.allocator, @unionInit(c.Plain, @tagName(lane), values), more), @tagName(lane)),
             ),
             else => unreachable,
         } };
@@ -37,7 +40,17 @@ fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, lease: c.Lease) an
         else => unreachable,
     };
 }
-fn plus(a: A, from: c.Plain, more: i32) !c.Plain {
+/// Months of 40, days of 10: whatever is in the last three days of one comes to the second day, and keeps its time.
+fn monthBefore(a: A, from: c.Plain, more: i32) error{OutOfMemory}!c.Plain {
+    const out = try a.alloc(i64, from.int.len);
+    for (out, from.int) |*x, value| {
+        const day = @min(@divFloor(@mod(value, 40), 10), 1);
+        // A row that isn't there can have any value.
+        x.* = @divFloor(value, 40) *% 40 +% day * 10 +% @mod(value, 10) +% more;
+    }
+    return .{ .int = out };
+}
+fn plus(a: A, from: c.Plain, more: i32) error{OutOfMemory}!c.Plain {
     switch (from) {
         inline .int, .wide, .double => |values, lane| {
             const out = try a.alloc(std.meta.Child(@TypeOf(values)), values.len);
@@ -52,6 +65,7 @@ fn plus(a: A, from: c.Plain, more: i32) !c.Plain {
 }
 const fixed = 100;
 const moved = 1000;
+const clamped = 100_000;
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = column };
 
 fn asc(program: usize) c.SortKey {
@@ -476,6 +490,12 @@ fn to(slot: usize, more: i32) c.WindowFrame.End {
     return .{ .to = .{ .key = .of(slot), .bound = .of(@intCast(@as(i64, moved) + @as(i64, @intCast(slot)) * 1000 + more + 500)) } };
 }
 
+/// The same with a bound that a later row can have before an earlier one.
+fn back(slot: usize, more: i32) c.WindowFrame.End {
+    const rising = to(slot, more).to;
+    return .{ .to = .{ .key = rising.key, .bound = .of(clamped - moved + rising.bound.index()), .rises = false } };
+}
+
 /// Frames that count rows: narrower than a piece, as wide as several, and all to one side.
 const counting_rows: Asked = .{
     .partition = &.{},
@@ -511,6 +531,21 @@ const by_distance: Asked = .{ .partition = &.{}, .order = &.{asc(many)}, .calls 
     over(.sum, many, .{ .start = to(many, 9), .end = to(many, 2) }),
     nth(text, 1, false, .{ .start = to(many, -10), .end = to(many, 10) }),
     nth(size, 2, true, .{ .start = to(many, -10), .end = to(many, -1) }),
+} };
+
+/// Frames whose ends go back at the end of a month, by a little and over several pieces.
+const by_months: Asked = .{ .partition = &.{}, .order = &.{asc(many)}, .calls = &.{
+    over(.sum, many, .{ .start = back(many, -40), .end = .here }),
+    over(.sum, size, .{ .start = back(many, -3), .end = back(many, 200) }),
+    over(.min, wide, .{ .start = back(many, -200), .end = back(many, -40) }),
+    over(.max, text, .{ .start = back(many, -40), .end = .here }),
+    over(.max, size, .{ .end = back(many, 0) }),
+    over(.count, null, .{ .start = back(many, 0), .end = back(many, 3) }),
+    over(.count, text, .{ .start = to(many, -60), .end = back(many, -40) }),
+    over(.avg, wide, .{ .start = back(many, 40), .end = .edge }),
+    over(.sum, many, .{ .start = back(many, 9), .end = to(many, 2) }),
+    nth(text, 1, false, .{ .start = back(many, -40), .end = back(many, 40) }),
+    nth(size, 2, true, .{ .start = back(many, -100), .end = back(many, -1) }),
 } };
 
 const windows = [_]Asked{
@@ -574,6 +609,16 @@ const windows = [_]Asked{
         .{ .what = .cume_dist }, over(.avg, size, .{}),       over(.min, size, .{}),
     } },
     by_distance,
+    by_months,
+    .{ .partition = &.{.of(few)}, .order = &.{desc(many)}, .calls = &.{
+        over(.sum, size, .{ .start = back(many, 20), .end = back(many, -20) }),
+        over(.min, text, .{ .start = back(many, 0), .end = .edge }),
+        over(.count, many, .{ .start = back(many, -5), .end = back(many, 5) }),
+    } },
+    .{ .partition = &.{}, .order = &.{.{ .expr = .of(many), .direction = .desc, .nulls = .last }}, .calls = &.{
+        over(.sum, many, .{ .end = back(many, 0) }),
+        over(.max, many, .{ .start = back(many, 60), .end = to(many, -5) }),
+    } },
     .{ .partition = &.{.of(few)}, .order = &.{desc(size)}, .calls = &.{
         over(.count, null, .{ .start = to(size, 1), .end = to(size, -1) }),
         over(.sum, many, .{ .start = to(size, 0), .end = to(size, 0) }),
@@ -624,7 +669,7 @@ test "spine window: what is added is the same in whatever way tiles say the rows
     for ([_]Example{ .some_null, .all_there }) |which| {
         const plain = try example(a, which, 300);
         // How tiles say their rows only matters for what comes in.
-        const some = [_]Asked{ windows[1], windows[2], counting_rows };
+        const some = [_]Asked{ windows[1], windows[2], counting_rows, by_months };
         var all: [some.len]Window = undefined;
         var want: [some.len][]const []const ?rows.Value = undefined;
         for (some, &all, &want) |asked, *one, *values| {
@@ -651,7 +696,8 @@ test "spine window: what is added is the same in whatever way tiles say the rows
             for ([_]shapes.Path{
                 .window_cut,             .window_cut_by_value, .window_one_partition,
                 .window_many_partitions, .window_other_part,   .window_part_taken,
-                .window_taken_back,      .window_new_middle,   .heads_compared,
+                .window_taken_back,      .window_new_middle,   .window_gone_back,
+                .heads_compared,
             }) |path| {
                 errdefer std.debug.print("{t} didn't run\n", .{path});
                 try t.expect(shapes.rowsBy(path) > 0);

@@ -69,10 +69,13 @@ fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u
         for ([_]bool{ row.name != null, row.size != null, row.v != null, row.kept }, 0..) |set, k|
             if (set) setBit(valid[k * words ..][0..words], i);
     }
+    // Tiles of a segment have the same one, so it can have a name. Every segment uses the same name.
+    const id: ?u64 = if (segment % 3 == 0) null else 5;
+    const texts: c.Dictionary = .{ .values = .{ .bytes = values }, .codes = codes, .id = id };
     const columns = try scratch.dupe(c.Column, &.{
-        .{ .valid = valid[0..words], .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = codes } } },
+        .{ .valid = valid[0..words], .data = .{ .dictionary = texts } },
         .{ .valid = valid[words..][0..words], .data = if (segment % 2 == 0)
-            .{ .dictionary = .{ .values = .{ .double = &sizes_of }, .codes = size_codes } }
+            .{ .dictionary = .{ .values = .{ .double = &sizes_of }, .codes = size_codes, .id = id } }
         else
             .{ .double = sizes } },
         .{ .valid = valid[2 * words ..][0..words], .data = .{ .int = v } },
@@ -241,6 +244,7 @@ test "keys go by their codes only if all have some, and never where the places w
     const plain: c.Column = .{ .data = .{ .int = &.{ 1, 2 } } };
     const values = try a.alloc(i64, 2000);
     const more: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes } } };
+    const named: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes, .id = 0 } } };
     for ([_]struct { []const c.Column, usize, usize, bool }{
         .{ &.{few}, 2, all, true },
         .{ &.{ few, few }, 2, all, true },
@@ -249,15 +253,17 @@ test "keys go by their codes only if all have some, and never where the places w
         .{ &.{more}, 5000, all, true },
         .{ &.{more}, 2, all, false }, // 2,001 codes to clear for two rows
         .{ &.{ few, more }, 2, all, false },
+        .{ &.{ few, named }, 2, all, true }, // the next tile can have the same dictionary
+        .{ &.{ few, named }, 2, 8 * 2000 * @sizeOf(u32), false },
         .{ &.{few}, 2, 8 * 3 * @sizeOf(u32), true }, // two values and NULL
         .{ &.{few}, 2, 8 * 3 * @sizeOf(u32) - 1, false }, // memory for one less
     }) |case| {
         const keys, const len, const memory, const want = case;
         var by_code: Codes = try .init(a, schema[0..keys.len], 1, memory);
-        const known = try by_code.start(a, keys, len);
-        try t.expectEqual(want, known != null);
-        if (known) |some| for (keys, some[0..keys.len]) |key, places| switch (key.data.dictionary.values) {
-            inline else => |of_key| try t.expectEqual(1 + of_key.len, places.len),
+        const goes = try by_code.start(keys, .{ .columns = &.{}, .len = len });
+        try t.expectEqual(want, goes);
+        if (goes) for (keys, by_code.known[0..keys.len]) |key, known| switch (key.data.dictionary.values) {
+            inline else => |of_key| try t.expectEqual(1 + of_key.len, known.by_code.len),
         };
     }
     // All workers' places together take an eighth of the memory at most.
@@ -265,8 +271,9 @@ test "keys go by their codes only if all have some, and never where the places w
     try t.expect((try Codes.init(a, schema[0..1], 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
 }
 
-/// `n` rows with every pair of two keys, each of them with `side` values, in tiles whose codes differ.
-fn pairs(side: u32, memory: usize) !void {
+/// `n` rows with every pair of two keys, each of them with `side` values, in segments whose codes differ. All of a
+/// segment's tiles have the same dictionary, and `id` is its name in every segment.
+fn pairs(side: u32, memory: usize, tile: usize, id: ?u64) !void {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -290,10 +297,17 @@ fn pairs(side: u32, memory: usize) !void {
             other.* = @intCast((i + side - segment) % side);
         }
         const columns = [_]c.Column{
-            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = x } } },
-            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = y } } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = x, .id = id } } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = y, .id = id } } },
         };
-        _ = try worker.tile(worker.ctx, .{ .columns = &columns, .len = n, .segment = segment });
+        var from: usize = 0;
+        while (from < n) : (from += tile) {
+            var some = columns;
+            const len = @min(tile, n - from);
+            for (&some) |*key| key.data.dictionary.codes = key.data.dictionary.codes[from..][0..len];
+            _ = try worker.tile(worker.ctx, .{ .columns = &some, .len = len, .segment = segment, .first = from });
+        }
+        _ = try worker.endSegment(worker.ctx, segment, null);
     }
     try drain(store, 1);
     const table = (try store.seal(store.ctx)).sealed.groups;
@@ -311,9 +325,55 @@ fn pairs(side: u32, memory: usize) !void {
 }
 
 test "pairs of codes find their groups in every tile, with a grid, with one that grows, and without" {
-    try pairs(3, std.math.maxInt(usize));
-    try pairs(70, std.math.maxInt(usize)); // the first block has 15 of the first key's values, the last one all
-    try pairs(70, 8 * 71 * @sizeOf(u32)); // room for the codes of each key, but not for the grid
+    for ([_]?u64{ null, 7 }) |id| for ([_]usize{ 2, 100, 4900 }) |tile| {
+        try pairs(3, std.math.maxInt(usize), tile, id);
+        // The first block has 15 of the first key's values, the last one all.
+        try pairs(70, std.math.maxInt(usize), tile, id);
+        try pairs(70, 8 * 71 * @sizeOf(u32), tile, id); // room for the codes of each key, but not for the grid
+    };
+}
+
+test "a dictionary that goes on in the next tile keeps its groups, but no other does" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Tile = struct { segment: u64, id: ?u64, values: []const c.Text, codes: []const u32 };
+    const tiles = [_]Tile{
+        .{ .segment = 0, .id = 0, .values = &.{ "a", "b", "c" }, .codes = &.{ 0, 1 } },
+        .{ .segment = 0, .id = 0, .values = &.{ "a", "b", "c" }, .codes = &.{ 1, 2 } },
+        .{ .segment = 0, .id = 1, .values = &.{ "c", "a" }, .codes = &.{ 0, 1 } },
+        .{ .segment = 0, .id = null, .values = &.{ "b", "c" }, .codes = &.{ 0, 1 } },
+        .{ .segment = 0, .id = null, .values = &.{ "d", "b" }, .codes = &.{ 0, 1 } },
+        .{ .segment = 0, .id = 1, .values = &.{ "c", "a" }, .codes = &.{ 1, 1 } },
+        // Another file may use the name again.
+        .{ .segment = 1, .id = 1, .values = &.{ "e", "f", "a" }, .codes = &.{ 0, 1, 2 } },
+    };
+    const store = try group.start(by(1, .coded), &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 1, evaluator);
+    defer store.deinit(store.ctx);
+    const worker = store.worker(store.ctx, 0);
+    var first: u64 = 0;
+    for (tiles) |tile| {
+        const key: c.Dictionary = .{ .values = .{ .bytes = tile.values }, .codes = tile.codes, .id = tile.id };
+        const ones = try a.alloc(i64, tile.codes.len);
+        @memset(ones, 1);
+        const doubles = try a.alloc(f64, tile.codes.len);
+        @memset(doubles, 1);
+        const n = tile.codes.len;
+        const columns: []const c.Column = &.{
+            .{ .data = .{ .dictionary = key } }, .{ .data = .{ .int = ones } },
+            .{ .data = .{ .int = ones } },       .{ .data = .{ .double = doubles } },
+        };
+        _ = try worker.tile(worker.ctx, .{ .columns = columns, .len = n, .segment = tile.segment, .first = first });
+        first += n;
+    }
+    try drain(store, 1);
+    const table = (try store.seal(store.ctx)).sealed.groups;
+    try t.expectEqual(6, table.len);
+    const got = try table.gather(table.ctx, &.{ 0, 1, 2, 3, 4, 5 }, .{ .allocator = a, .bytes = 0 });
+    for ([_]c.Text{ "a", "b", "c", "d", "e", "f" }, [_]i64{ 5, 4, 3, 1, 1, 1 }, 0..) |text, count, i| {
+        try expectValue(.{ .bytes = text }, got.columns[0], i);
+        try expectValue(.{ .int = count }, got.columns[1], i);
+    }
 }
 
 test "without keys there is one group, over no rows too" {

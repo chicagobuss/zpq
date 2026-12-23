@@ -184,7 +184,7 @@ const Group = struct {
 
             if (w.lends) return w.lend(keys, args, filter_keeps, input, 0);
 
-            const known = if (w.codes) |*codes| try codes.start(a, keys, input.len) else null;
+            const by_code = if (w.codes) |*codes| try codes.start(keys, input) else false;
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             while (nextBlock(input, &from, &buffer)) |lanes| {
@@ -200,10 +200,10 @@ const Group = struct {
                 }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.len];
-                try w.find(if (known) |*by_code| by_code else null, keys, input, lanes, groups);
+                try w.find(by_code, keys, input, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
-                if (known == null and s.locks.len > 0 and w.own.size() > most) {
+                if (!by_code and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
                     return w.lend(keys, args, filter_keeps, input, from);
                 }
@@ -303,14 +303,14 @@ const Group = struct {
 
         fn find(
             w: *Worker,
-            known: ?*const Codes.Known,
+            by_code: bool,
             keys: []const c.Column,
             input: c.Tile,
             lanes: []const u32,
             groups: []u32,
         ) !void {
-            if (w.codes) |*codes| if (known) |by_code| {
-                if (try codes.findAll(by_code, &w.own, keys, input, lanes, groups)) return;
+            if (by_code) if (w.codes) |*codes| {
+                if (try codes.findAll(&w.own, keys, input, lanes, groups)) return;
                 codes.deinit();
                 w.codes = null;
             };

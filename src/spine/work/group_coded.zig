@@ -1,9 +1,10 @@
 //! GROUP BY over keys that come as codes: which group each row belongs to, without looking up every row's key.
 //!
-//! A code means something only in its own tile, so there each is looked up once, at the first row that has it. With one
-//! key that gives the group. With more, it gives a number that this value of this key has in every tile, and the keys'
-//! numbers together are a place in a grid that knows the group. So a pair of keys is looked up once, not once in every
-//! row group, where it may stand in only a row or two.
+//! A code means something only in its own dictionary, so for each of those it is looked up once, at the first row that
+//! has it. Tiles with the same dictionary share what is known. With one key that gives the group. With more, it gives a
+//! number that this value of this key has in every dictionary, and the keys' numbers together are a place in a grid
+//! that knows the group. So a pair of keys is looked up once, not once in every row group, where it may stand in only a
+//! row or two.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -18,12 +19,23 @@ pub const most_keys = 4;
 /// One worker's.
 pub const Codes = struct {
     a: Allocator,
-    /// How many places a grid or a tile's codes may take.
+    /// How many places a grid or a dictionary's codes may take.
     most: usize,
+    /// By key: what is known of the codes in the dictionary it has now.
+    known: [most_keys]Known = @splat(.{}),
     /// With more than one key, the values of each.
     numbers: []Number = &.{},
     /// By the keys' numbers: the group plus one, or zero if none is known yet.
     grid: []u32 = &.{},
+
+    const Known = struct {
+        /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
+        by_code: []u32 = &.{},
+        /// Room for more codes than this dictionary may have.
+        room: []u32 = &.{},
+        /// Which dictionary that is. A name holds only within a segment: the next arm of a UNION ALL can use it again.
+        dictionary: ?struct { segment: u64, id: u64 } = null,
+    };
 
     const Number = struct {
         layout: groups_of.Layout,
@@ -51,34 +63,41 @@ pub const Codes = struct {
             number.values.deinit();
             number.layout.deinit(codes.a);
         }
+        for (codes.known) |known| codes.a.free(known.room);
         codes.a.free(codes.numbers);
         codes.a.free(codes.grid);
         codes.* = .{ .a = codes.a, .most = 0 };
     }
 
-    /// What is known of a tile's codes: for each key, by code and with NULL as the last one, the number plus one.
-    pub const Known = [most_keys][]u32;
-
-    /// Null if a key doesn't come as codes, or if it has so many that a look at each is more work than the tile.
-    pub fn start(codes: *const Codes, scratch: Allocator, keys: []const c.Column, len: usize) !?Known {
-        var known: Known = undefined;
-        for (keys, known[0..keys.len]) |key, *by_code| {
-            if (key.data != .dictionary) return null;
-            const n = 1 + switch (key.data.dictionary.values) {
+    /// Get ready for a tile. False if a key doesn't come as codes, or if it has so many that forgetting what each was
+    /// is more work than the tile. Only a dictionary that has a name goes on in the next tile, and is worth more.
+    pub fn start(codes: *Codes, keys: []const c.Column, input: c.Tile) !bool {
+        for (keys, codes.known[0..keys.len]) |key, *known| {
+            if (key.data != .dictionary) return false;
+            const dictionary = key.data.dictionary;
+            if (known.dictionary) |last| if (last.segment == input.segment and last.id == dictionary.id) continue;
+            const n = 1 + switch (dictionary.values) {
                 inline else => |values| values.len,
             };
-            if (n > @min(codes.most, @max(len, rows.block))) return null;
-            by_code.* = try scratch.alloc(u32, n);
-            @memset(by_code.*, 0);
+            const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
+            if (n > @min(codes.most, worth)) return false;
+            known.dictionary = null;
+            if (n > known.room.len) {
+                codes.a.free(known.room);
+                known.room = &.{};
+                known.room = try codes.a.alloc(u32, n);
+            }
+            known.by_code = known.room[0..n];
+            @memset(known.by_code, 0);
+            if (dictionary.id) |id| known.dictionary = .{ .segment = input.segment, .id = id };
         }
-        return known;
+        return true;
     }
 
     /// The groups of some rows, as `Part.findAll` has them. False if the grid would become too large: then whoever
     /// asks has to look the rows up, and those of all later tiles.
     pub fn findAll(
         codes: *Codes,
-        known: *const Known,
         part: *Part,
         keys: []const c.Column,
         input: c.Tile,
@@ -87,14 +106,15 @@ pub const Codes = struct {
     ) !bool {
         var buffer: [rows.block]u32 = undefined;
         if (keys.len == 1) {
-            try lookUp(known[0], placesOf(keys[0], known[0], input, lanes, &buffer), part, keys, input, lanes, groups);
+            const by_code = codes.known[0].by_code;
+            try lookUp(by_code, placesOf(keys[0], by_code, input, lanes, &buffer), part, keys, input, lanes, groups);
             return true;
         }
         var numbers: [most_keys][rows.block]u32 = undefined;
         var fits = true;
-        for (keys, codes.numbers, known[0..keys.len], numbers[0..keys.len], 0..) |key, *number, by_code, *into, i| {
-            const places = placesOf(key, by_code, input, lanes, &buffer);
-            try lookUp(by_code, places, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.len]);
+        for (keys, codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |key, *number, known, *into, i| {
+            const places = placesOf(key, known.by_code, input, lanes, &buffer);
+            try lookUp(known.by_code, places, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.len]);
             fits = fits and number.values.len() <= number.side;
         }
         if (!fits and !try codes.widen(input.len)) return false;

@@ -170,7 +170,7 @@ fn settle(
         const known = try learn.footerOf(transport, brief, brief_arena.child_allocator, source, i, m, ids.items);
         m.* = known.meta.*;
         const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
-        for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n);
+        for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n, known.kept.columns);
         m.row_groups = .fromOwnedSlice(groups);
     };
     for (try column_types.settle(arena, own), metas) |*settled, *m| {

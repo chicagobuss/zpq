@@ -32,6 +32,9 @@ pub const Look = struct {
     best: Best,
     sure: ?Sure,
 
+    /// Its footer and the cuts leave no row.
+    pub const nothing: Look = .{ .best = .nothing, .sure = null };
+
     pub fn at(a: A, by: C.BestFirst, schema: C.Schema, s: Segment, cuts: []const C.Cut) !Look {
         const field = schema[by.column.index()];
         return .{

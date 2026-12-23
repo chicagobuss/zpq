@@ -32,7 +32,7 @@ pub fn restate(ctx: ?*anyopaque, a: A, src: C.Source, id: usize, how: anytype) !
     const footer = &file.footer.?;
     const groups = try a.dupe(@TypeOf(footer.kept.groups[0]), footer.kept.groups);
     for (groups, 0..) |*group, n| {
-        const rg = try footer.kept.group(a, footer.meta, n);
+        const rg = try footer.kept.group(a, footer.meta, n, footer.kept.columns);
         if (rg.columns.items[id].meta_data) |*cm| if (cm.statistics) |*st| how.change(n, st);
         var out: thrift.Writer = .init(a);
         for (footer.kept.columns) |one| try rg.columns.items[one].write(&out);

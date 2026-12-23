@@ -517,21 +517,21 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);
             const n = pieces.items.len;
-            const g = try f.footer.group(brief, at, n, f.object.len, plan);
-            const none = g.segment.rows == 0 or g.segment.judge(cuts) == .none;
+            const left = try f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts);
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
                 .at = at,
                 .n = n,
-                .rows = g.segment.rows,
-                .spans = try a.dupe(parquet.Span, g.spans),
-                .size = g.size(),
+                .rows = try f.footer.kept.groups[at].count(),
+                .spans = if (left) |g| try a.dupe(parquet.Span, g.spans) else &.{},
+                .size = if (left) |g| g.size() else 0,
                 // Copying a row group whole decodes nothing.
-                .decoded = if (plan.mode == .raw) 0 else g.held(plan, lease.rows),
-                .state = if (none) .gone else .waiting,
+                .decoded = if (left) |g| if (plan.mode == .raw) 0 else g.held(plan, lease.rows) else 0,
+                .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,
             });
-            if (plan.best_first) |by| try looks.append(a, try .at(a, by, src.schema, g.segment, cuts));
+            if (plan.best_first) |by|
+                try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
         }
     }
     r.pieces = pieces.items;

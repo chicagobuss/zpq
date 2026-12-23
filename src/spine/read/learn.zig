@@ -32,7 +32,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             if (sum == null) break;
             // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
             _ = group_arena.reset(.free_all);
-            const rg = try footer.kept.group(group_arena.allocator(), footer.meta, n);
+            const rg = try footer.kept.group(group_arena.allocator(), footer.meta, n, footer.kept.columns);
             sum.?.add(footer.meta, &rg) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // A footer can be too damaged for facts and still good for the columns a query reads.

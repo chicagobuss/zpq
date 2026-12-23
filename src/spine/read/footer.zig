@@ -11,6 +11,8 @@ const thrift = @import("../../core/thrift.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 const writers = @import("../../core/parquet/writer_statistics.zig");
+const Segment = @import("cuts.zig").Segment;
+const counts = @import("counts.zig");
 const A = std.mem.Allocator;
 
 /// The schema at the front of a footer, checked, with its index: no row groups, and nothing that follows them. The
@@ -102,8 +104,33 @@ pub const Footer = struct {
     /// Row group `at` of the file, which has `len` bytes, as segment `n` of the source. All of it lives in `a`.
     pub fn group(f: *const Footer, a: A, at: usize, n: usize, len: usize, plan: C.ReadPlan) !P.RowGroup {
         const rg = try a.create(schema.RowGroup);
-        rg.* = try f.kept.group(a, f.meta, at);
+        rg.* = try f.kept.group(a, f.meta, at, f.kept.columns);
         return .init(a, f.meta, n, rg, len, plan);
+    }
+
+    /// The same, or null if the footer says that the cuts leave none of its rows. That takes only the entries of the
+    /// columns that have cuts, and the others aren't looked at.
+    pub fn groupLeft(
+        f: *const Footer,
+        a: A,
+        at: usize,
+        n: usize,
+        len: usize,
+        plan: C.ReadPlan,
+        cuts: []const C.Cut,
+    ) !?P.RowGroup {
+        var on: std.ArrayList(u32) = .empty;
+        for (f.kept.columns) |id| for (cuts) |cut| if (cut == .column and cut.column.id.index() == id) {
+            try on.append(a, id);
+            break;
+        };
+        if (on.items.len < f.kept.columns.len and cuts.len > 0) {
+            const rg = try f.kept.group(a, f.meta, at, on.items);
+            const segment: Segment = .{ .n = n, .rows = try f.kept.groups[at].count(), .footer = .{ .meta = f.meta, .rg = &rg } };
+            if (segment.judge(cuts) == .none) return null;
+        }
+        const g = try f.group(a, at, n, len, plan);
+        return if (g.segment.judge(cuts) == .none) null else g;
     }
 };
 
@@ -152,6 +179,10 @@ pub const Group = struct {
     bytes: i64,
     /// One after another, by column.
     entries: []const u8,
+
+    pub fn count(g: Group) error{BadMetadata}!usize {
+        return std.math.cast(usize, g.rows) orelse error.BadMetadata;
+    }
 };
 
 /// The row groups of one file, and what else is needed to read their entries.
@@ -200,17 +231,25 @@ pub const Kept = struct {
         };
     }
 
-    /// Row group `n` as a footer parsed whole has it, but for the columns that weren't kept: those have no
-    /// `meta_data`. `meta` is the file's schema with its index, settled or not. All of it comes from `a`, or borrows
-    /// from what is kept.
-    pub fn group(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize) !schema.RowGroup {
+    /// Row group `n` as a footer parsed whole has it, but only with `columns`, some of those that were kept, ascending.
+    /// The others have no `meta_data`. `meta` is the file's schema with its index, settled or not. All of it comes from
+    /// `a`, or borrows from what is kept.
+    pub fn group(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize, columns: []const u32) !schema.RowGroup {
         const kept = k.groups[n];
         const own = meta.asStored();
         const leaves = own.leaf_index.?.leaves.items;
         const all = try a.alloc(schema.ColumnChunk, leaves.len);
         @memset(all, .{ .file_path = null, .file_offset = 0, .meta_data = null });
         var reader: thrift.Reader = .init(kept.entries);
+        var left = columns;
         for (k.columns) |id| {
+            if (left.len == 0) break;
+            if (left[0] != id) {
+                reader.skip(.Struct) catch |err| return damaged(err);
+                continue;
+            }
+            left = left[1..];
+            counts.add(.footer_entries);
             const chunk = &all[id];
             schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
             const cm = if (chunk.meta_data) |*cm| cm else continue;
@@ -304,7 +343,7 @@ fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     try t.expectEqualDeep(whole.created_by, kept.created_by);
     try t.expectEqualDeep(if (whole.column_orders) |o| @as(?[]const i16, o.items) else null, kept.column_orders);
     for (whole.row_groups.items, 0..) |want, n| {
-        const got = try kept.group(a, &whole, n);
+        const got = try kept.group(a, &whole, n, ids.items);
         try t.expectEqual(want.num_rows, got.num_rows);
         try t.expectEqual(want.total_byte_size, got.total_byte_size);
         try t.expectEqual(want.columns.items.len, got.columns.items.len);

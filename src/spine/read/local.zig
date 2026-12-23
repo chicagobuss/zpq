@@ -45,7 +45,14 @@ const File = struct {
     batches: ?[]const Batch = null,
 };
 /// Segment `n` of the source: row group `at` of its file, or a part of a CSV file.
-const Piece = struct { file: *const File, n: usize, at: usize, csv: ?Batch = null };
+const Piece = struct {
+    file: *const File,
+    n: usize,
+    at: usize,
+    csv: ?Batch = null,
+    /// The cuts leave no row, as far as its footer says.
+    nothing: bool = false,
+};
 const Worker = struct {
     scratch: Scratch,
     piece: *const Piece = undefined,
@@ -96,7 +103,9 @@ const Local = struct {
         }
         const p = &r.pieces[n];
         w.piece = p;
-        if (p.csv) |b| {
+        if (p.nothing) {
+            w.segment = .{ .n = p.n, .rows = 0 };
+        } else if (p.csv) |b| {
             w.segment = .{ .n = p.n, .rows = b.rows };
         } else {
             _ = w.group_arena.reset(.free_all);
@@ -117,7 +126,7 @@ const Local = struct {
         w.len = 0;
         const file = w.piece.file;
         const over = fb.stop or r.closed.load(.acquire) or w.from == w.segment.rows;
-        if (over or w.segment.judge(r.cuts) == .none) {
+        if (over) {
             w.letGo();
             return null;
         }
@@ -222,19 +231,20 @@ pub fn open(
     for (files) |*f| {
         if (f.batches) |bs| {
             for (bs, 0..) |b, at| {
-                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = b };
                 // CSV has no footers to go by.
-                if (by) |one| looks[i] = try .at(a, one, source.schema, .{ .n = i, .rows = b.rows }, cuts);
+                const segment: Segment = .{ .n = i, .rows = b.rows };
+                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = b, .nothing = segment.judge(cuts) == .none };
+                if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
                 i += 1;
             }
             continue;
         }
         for (0..f.footer.kept.groups.len) |at| {
-            // Whoever reads it parses it again. What is wrong with any of them is said before the first row.
+            // Whoever reads it parses it again. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const g = try f.footer.group(group_arena.allocator(), at, i, f.map.bytes.len, plan);
-            r.pieces[i] = .{ .file = f, .n = i, .at = at };
-            if (by) |one| looks[i] = try .at(a, one, source.schema, g.segment, cuts);
+            const g = try f.footer.groupLeft(group_arena.allocator(), at, i, f.map.bytes.len, plan, cuts);
+            r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = g == null };
+            if (by) |one| looks[i] = if (g) |left| try .at(a, one, source.schema, left.segment, cuts) else .nothing;
             i += 1;
         }
     }

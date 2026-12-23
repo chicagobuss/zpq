@@ -1,0 +1,20 @@
+//! What a read did without, for tests to see: the answer is the same either way. Nothing is counted outside of them.
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const What = enum {
+    /// Entries of a footer that were parsed, one for each column and row group.
+    footer_entries,
+};
+
+var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));
+
+pub inline fn add(what: What) void {
+    if (builtin.is_test) _ = counts[@backingInt(what)].fetchAdd(1, .monotonic);
+}
+
+/// How many since this was last asked.
+pub fn take(what: What) usize {
+    comptime std.debug.assert(builtin.is_test);
+    return counts[@backingInt(what)].swap(0, .monotonic);
+}

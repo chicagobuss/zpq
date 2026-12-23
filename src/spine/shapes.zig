@@ -367,6 +367,14 @@ pub const Path = enum {
     group_shared_by_key,
     group_shared_by_code,
     group_shared_by_code_apart,
+    eval_tile_vec,
+    eval_tile_dict_subtree,
+    eval_tile_dict_single_code,
+    eval_tile_dict_sparse,
+    eval_arith_checked_vec,
+    eval_arith_pure_vec,
+    eval_arith_dict_lazy,
+    eval_arith_gathered,
 };
 
 /// Those that ran since a test last cleared this.

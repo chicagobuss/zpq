@@ -14,6 +14,7 @@
 //!     ops memoize lazily in **row order** on first use by a kept, valid row so unused/masked/NULL codes never fault.
 const std = @import("std");
 const c = @import("../contract.zig");
+const shapes = @import("../shapes.zig");
 const ast = @import("../../core/expr/ast.zig");
 const expr_eval = @import("../../core/expr/eval.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
@@ -250,6 +251,7 @@ fn applyWideScalar(op: ast.Op, a: i128, b: i128) anyerror!i128 {
 
 /// 1. Checked vectorized integer loop (1K-chunked when unmasked, `@select`-masked on partial words, scalar tail).
 fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []i64) anyerror!void {
+    shapes.mark(.eval_arith_checked_vec);
     const V = @Vector(vec_width, i64);
     const Ov = @Vector(vec_width, Rule.OvElem);
     const B = @Vector(vec_width, bool);
@@ -324,6 +326,7 @@ fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]con
 
 /// 2. Infallible vectorized `f64` loop (`+ - * / neg` across plain+plain, plain+const, const+plain, and dict values).
 fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) void {
+    shapes.mark(.eval_arith_pure_vec);
     comptime std.debug.assert(arithMode(.double, op) == .vector);
     const V = @Vector(vec_width, f64);
     var i: usize = 0;
@@ -805,6 +808,7 @@ fn evalIntDictConst(
         return .{ .valid = col.valid, .data = .{ .int = out } };
     }
 
+    shapes.mark(.eval_arith_dict_lazy);
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
     @memset(seen, false);
@@ -830,6 +834,7 @@ fn evalIntDictConst(
 }
 
 fn runIntGathered(op: ast.Op, kind: NarrowKind, lc: c.Column, rc: c.Column, active: ?[]const u64, out: []i64) anyerror!void {
+    shapes.mark(.eval_arith_gathered);
     var lbuf: [gather_chunk]i64 = undefined;
     var rbuf: [gather_chunk]i64 = undefined;
     var start: usize = 0;

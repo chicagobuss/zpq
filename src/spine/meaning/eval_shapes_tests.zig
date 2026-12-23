@@ -1,0 +1,269 @@
+//! SHAPES test suite for `eval_tile` and `eval_arith`: runs filters and arithmetic kernels over
+//! every tile shape (`shapes.Ways`, 78 ways × 4 null/empty distributions) and checks both lane-exact
+//! results, output tile legality (`shapes.check`), and that every fast path ran (`shapes.mark`).
+const std = @import("std");
+const c = @import("../contract.zig");
+const shapes = @import("../shapes.zig");
+const rows = @import("../work/rows.zig");
+const ast = @import("../../core/expr/ast.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
+const eval_tile = @import("eval_tile.zig");
+const eval_arith = @import("eval_arith.zig");
+
+const A = std.mem.Allocator;
+const t = std.testing;
+
+const Example = enum { all_there, some_null, all_null, empty };
+
+/// Build one plain tile with all 5 lanes (`int` x, `int` y, `wide` w, `double` d, `bytes` s, `boolean` b).
+/// Values are chosen so arithmetic never overflows and divisors on kept+valid rows are non-zero,
+/// letting `shapes.Ways` inject poisoned out-of-range/NaN/zero values onto dropped and NULL lanes.
+fn buildPlain(a: A, which: Example, len: usize) !c.Tile {
+    const words = (len + 63) / 64;
+    const xs = try a.alloc(i64, len);
+    const ys = try a.alloc(i64, len);
+    const ws = try a.alloc(i128, len);
+    const ds = try a.alloc(f64, len);
+    const ss = try a.alloc(c.Text, len);
+    const bs = try a.alloc(bool, len);
+    const v_x = try a.alloc(u64, words);
+    const v_y = try a.alloc(u64, words);
+    const v_w = try a.alloc(u64, words);
+    const v_d = try a.alloc(u64, words);
+    const v_s = try a.alloc(u64, words);
+    const v_b = try a.alloc(u64, words);
+    for ([_][]u64{ v_x, v_y, v_w, v_d, v_s, v_b }) |v| @memset(v, 0);
+
+    const f_pool = [_]f64{ -2.5, -0.0, 0.0, 1.5, 4.25, std.math.nan(f64), -std.math.inf(f64), std.math.inf(f64) };
+    const s_pool = [_]c.Text{ "", "a", "alpha", "beta", "long_alpha_string", "gamma" };
+
+    for (0..len) |i| {
+        // Low cardinality for `x` (0..25) so dict.len <= kept hits unified dict subtree + single-code SIMD,
+        // and higher cardinality for `y` (1..300) so small tiles hit sparse dict fallback (`dict.len > kept`).
+        xs[i] = @intCast(i % 26);
+        ys[i] = @intCast((i % 300) + 1); // always non-zero for division/mod
+        ws[i] = @as(i128, @intCast(i % 40)) - 20;
+        ds[i] = f_pool[i % f_pool.len];
+        ss[i] = s_pool[i % s_pool.len];
+        bs[i] = i % 2 == 0;
+        if (which == .some_null) {
+            if (i % 7 != 0) v_x[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (i % 5 != 1) v_y[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (i % 11 != 2) v_w[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (i % 9 != 3) v_d[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (i % 6 != 4) v_s[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (i % 8 != 5) v_b[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        }
+    }
+    const use_bits = which != .all_there and which != .empty;
+    return .{
+        .len = len,
+        .columns = try a.dupe(c.Column, &.{
+            .{ .valid = if (use_bits) v_x else &.{}, .data = .{ .int = xs } },
+            .{ .valid = if (use_bits) v_y else &.{}, .data = .{ .int = ys } },
+            .{ .valid = if (use_bits) v_w else &.{}, .data = .{ .wide = ws } },
+            .{ .valid = if (use_bits) v_d else &.{}, .data = .{ .double = ds } },
+            .{ .valid = if (use_bits) v_s else &.{}, .data = .{ .bytes = ss } },
+            .{ .valid = if (use_bits) v_b else &.{}, .data = .{ .boolean = bs } },
+        }),
+    };
+}
+
+fn sameValue(a_val: ?rows.Value, b_val: ?rows.Value) bool {
+    if (a_val == null and b_val == null) return true;
+    if (a_val == null or b_val == null) return false;
+    const x = a_val.?;
+    const y = b_val.?;
+    if (x == .double and y == .double) {
+        if (std.math.isNan(x.double) and std.math.isNan(y.double)) return true;
+        return @as(u64, @bitCast(x.double)) == @as(u64, @bitCast(y.double));
+    }
+    return x.equal(y);
+}
+
+fn scalarFilterHit(which_f: usize, plain: c.Tile, row: usize) bool {
+    const xv = rows.value(plain.columns[0], row);
+    const yv = rows.value(plain.columns[1], row);
+    const dv = rows.value(plain.columns[3], row);
+    const sv = rows.value(plain.columns[4], row);
+    const bv = rows.value(plain.columns[5], row);
+    return switch (which_f) {
+        // 0: x = 2 (single code SIMD on dict, 64-wide vec on plain)
+        0 => if (xv) |v| v.int == 2 else false,
+        // 1: x >= 5 AND x < 15 (single-column dictionary subtree)
+        1 => if (xv) |v| v.int >= 5 and v.int < 15 else false,
+        // 2: y = 7 (high-cardinality dict -> sparse dict fallback on small cuts)
+        2 => if (yv) |v| v.int == 7 else false,
+        // 3: x IS NULL OR x = 2 (NULL boundary outside dict subtree)
+        3 => xv == null or xv.?.int == 2,
+        // 4: d < 1.5 (NaN / -0.0 / ±inf total order)
+        4 => if (dv) |v| filter_ast.floatOp(.Lt, f64, v.double, 1.5) else false,
+        // 5: s LIKE '%alpha%' AND b = true (multi-column AND + bytes LIKE + bool)
+        5 => (if (sv) |v| std.mem.indexOf(u8, v.bytes, "alpha") != null else false) and
+            (if (bv) |v| v.boolean else false),
+        // 6: x + 1 > 10 (tile-native .expr comparison)
+        6 => if (xv) |v| v.int + 1 > 10 else false,
+        // 7: (x + y) IS NOT NULL
+        7 => xv != null and yv != null,
+        else => unreachable,
+    };
+}
+
+fn scalarArithVal(which_e: usize, plain: c.Tile, row: usize) ?rows.Value {
+    const xv = rows.value(plain.columns[0], row);
+    const yv = rows.value(plain.columns[1], row);
+    const wv = rows.value(plain.columns[2], row);
+    const dv = rows.value(plain.columns[3], row);
+    return switch (which_e) {
+        // 0: x + 10 (checked vec on plain, lazy dict on dict)
+        0 => if (xv) |x| .{ .int = x.int + 10 } else null,
+        // 1: x + y (checked vec on plain+plain, gathered on dict+plain/dict+dict)
+        1 => if (xv != null and yv != null) .{ .int = xv.?.int + yv.?.int } else null,
+        // 2: x - 3 (narrow i32 checked vec + lazy dict)
+        2 => if (xv) |x| .{ .int = x.int - 3 } else null,
+        // 3: 100 // y (scalar division; y is non-zero on valid rows, poisoned on dropped/NULL)
+        3 => if (yv) |y| .{ .int = @divTrunc(@as(i64, 100), y.int) } else null,
+        // 4: d * 2.0 (infallible f64 pure vec + dict-values vec)
+        4 => if (dv) |d| .{ .double = d.double * 2.0 } else null,
+        // 5: x + d (int + f64 -> f64 pure vec)
+        5 => if (xv != null and dv != null) .{ .double = @as(f64, @floatFromInt(xv.?.int)) + dv.?.double } else null,
+        // 6: -d (unary f64 neg)
+        6 => if (dv) |d| .{ .double = -d.double } else null,
+        // 7: w + x (wide i128 scalar)
+        7 => if (wv != null and xv != null) .{ .wide = wv.?.wide + xv.?.int } else null,
+        else => unreachable,
+    };
+}
+
+test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit every fast path" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Clear fast-path trackers before the sweep.
+    for (&shapes.ran) |*flag| flag.store(false, .monotonic);
+
+    const reads = [_]usize{ 0, 1, 2, 3, 4, 5 };
+    const meanings = [_]c.Meaning{
+        c.Meaning.int32,
+        c.Meaning.int64,
+        c.Meaning.int128,
+        c.Meaning.float64,
+        .text,
+        .boolean,
+    };
+
+    // Build filter ASTs.
+    const f_x_ge5: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 5 } };
+    const f_x_lt15: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .Lt, .value = 15 } };
+    const f_x_null: filter_ast.Filter = .{ .null_check = .{ .col_idx = 0, .is_not = false } };
+    const f_x_eq2: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } };
+    const f_s_like: filter_ast.Filter = .{ .like = .{
+        .col_idx = 4,
+        .kind = .contains,
+        .operand = "alpha",
+        .negate = false,
+    } };
+    const f_b_true: filter_ast.Filter = .{ .boolean = .{ .col_idx = 5, .op = .Eq, .value = true } };
+
+    var x_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .int_type = .i32 } };
+    var y_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
+    var w_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .dec, .int_type = .i128 } };
+    var d_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .DOUBLE, .expr_type = .f64 } };
+    var lit1: ast.Expr = .{ .literal = .{ .i64 = 1 } };
+    var lit3: ast.Expr = .{ .literal = .{ .i64 = 3 } };
+    var lit10: ast.Expr = .{ .literal = .{ .i64 = 10 } };
+    var lit100: ast.Expr = .{ .literal = .{ .i64 = 100 } };
+    var lit2f: ast.Expr = .{ .literal = .{ .f64 = 2.0 } };
+    var lit0f: ast.Expr = .{ .literal = .{ .f64 = 0.0 } };
+
+    var e_x_plus_1: ast.Expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &lit1, .result_type = .i64, .depth = 2, .int = .i32 } };
+    var e_x_plus_y: ast.Expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &y_ref, .result_type = .i64, .depth = 2, .int = .i64 } };
+
+    const and_range = [_]filter_ast.Filter{ f_x_ge5, f_x_lt15 };
+    const or_null_eq = [_]filter_ast.Filter{ f_x_null, f_x_eq2 };
+    const and_like_bool = [_]filter_ast.Filter{ f_s_like, f_b_true };
+
+    const filters = [_]filter_ast.Filter{
+        f_x_eq2,
+        .{ .and_filter = .{ .children = &and_range } },
+        .{ .int64 = .{ .col_idx = 1, .op = .Eq, .value = 7 } },
+        .{ .or_filter = .{ .children = &or_null_eq } },
+        .{ .double = .{ .col_idx = 3, .op = .Lt, .value = 1.5 } },
+        .{ .and_filter = .{ .children = &and_like_bool } },
+        .{ .expr = .{ .op = .Gt, .left = &e_x_plus_1, .right = &lit10 } },
+        .{ .expr_null_check = .{ .expr = &e_x_plus_y, .is_not = true } },
+    };
+
+    const ExprCase = struct { expr: ast.Expr, meaning: c.Meaning };
+    const exprs = [_]ExprCase{
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &lit10, .result_type = .i64, .depth = 2, .int = .i32 } }, .meaning = c.Meaning.int32 },
+        .{ .expr = e_x_plus_y, .meaning = c.Meaning.int64 },
+        .{ .expr = .{ .binop = .{ .op = .sub, .left = &x_ref, .right = &lit3, .result_type = .i64, .depth = 2, .int = .i32 } }, .meaning = c.Meaning.int32 },
+        .{ .expr = .{ .binop = .{ .op = .intdiv, .left = &lit100, .right = &y_ref, .result_type = .i64, .depth = 2, .int = .i64 } }, .meaning = c.Meaning.int64 },
+        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d_ref, .right = &lit2f, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &d_ref, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
+        .{ .expr = .{ .binop = .{ .op = .neg, .left = &lit0f, .right = &d_ref, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &w_ref, .right = &x_ref, .result_type = .dec, .depth = 2, .int = .i128 } }, .meaning = c.Meaning.int128 },
+    };
+
+    var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer eval_arena.deinit();
+
+    for (std.enums.values(Example)) |which| {
+        const len: usize = if (which == .empty) 0 else 1100;
+        const plain = try buildPlain(a, which, len);
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+
+        while (ways.next()) |way| {
+            errdefer way.print();
+            while (try way.next()) |tile| {
+                try shapes.check(tile, null);
+                _ = eval_arena.reset(.retain_capacity);
+                const ea = eval_arena.allocator();
+
+                // 1. Verify all 8 filters on this tile shape.
+                for (filters, 0..) |flt, fi| {
+                    const out_col = (try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile)).?;
+                    try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                    for (0..tile.len) |lane| {
+                        const row = way.row(lane) orelse continue;
+                        try t.expectEqual(scalarFilterHit(fi, plain, row), out_col.data.boolean[lane]);
+                    }
+                }
+
+                // 2. Verify all 8 arithmetic expressions + firstExprFailure on this tile shape.
+                for (exprs, 0..) |ec, ei| {
+                    const out_col = (try eval_arith.evaluateExpr(ea, ec.expr, ec.meaning, &reads, &meanings, tile)).?;
+                    try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstExprFailure(ec.expr, &reads, &meanings, tile));
+                    for (0..tile.len) |lane| {
+                        const row = way.row(lane) orelse continue;
+                        const want = scalarArithVal(ei, plain, row);
+                        const got = rows.value(out_col, lane);
+                        try t.expect(sameValue(want, got));
+                    }
+                }
+            }
+        }
+    }
+
+    // Prove every fast path actually executed during the SHAPES sweep.
+    const required = [_]shapes.Path{
+        .eval_tile_vec,
+        .eval_tile_dict_subtree,
+        .eval_tile_dict_single_code,
+        .eval_tile_dict_sparse,
+        .eval_arith_checked_vec,
+        .eval_arith_pure_vec,
+        .eval_arith_dict_lazy,
+        .eval_arith_gathered,
+    };
+    for (required) |p| {
+        if (!shapes.ran[@backingInt(p)].load(.monotonic)) {
+            std.debug.print("SHAPES fast path never ran: {t}\n", .{p});
+            return error.TestExpectedEqual;
+        }
+    }
+}

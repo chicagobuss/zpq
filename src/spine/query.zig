@@ -30,6 +30,7 @@ test {
     _ = csv;
     _ = @import("meaning/eval_tile.zig");
     _ = @import("meaning/eval_arith.zig");
+    _ = @import("meaning/eval_shapes_tests.zig");
 }
 
 /// A query that is bound and planned, and can run as often as you like.

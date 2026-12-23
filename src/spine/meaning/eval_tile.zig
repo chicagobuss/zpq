@@ -16,6 +16,7 @@
 //! codes, so no generated loop ever dereferences a text slice or indexes a dictionary from an inactive or NULL lane.
 const std = @import("std");
 const c = @import("../contract.zig");
+const shapes = @import("../shapes.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const in_set = @import("../../core/filter/in_set.zig");
 const eval_arith = @import("eval_arith.zig");
@@ -170,6 +171,7 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
 
     const Gen = struct {
         fn evalDictSparse(values: c.Plain, codes: []const u32, rhs_s: Scalar, mask: []u64, len: usize) void {
+            shapes.mark(.eval_tile_dict_sparse);
             const vals = plainSlice(lane, values);
             const rhs = scalarValue(lane, rhs_s);
             const words = wordCount(len);
@@ -192,6 +194,7 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
             const rhs = scalarValue(lane, rhs_s);
             switch (comptime mode) {
                 .vector => |N| {
+                    shapes.mark(.eval_tile_vec);
                     comptime std.debug.assert(N == 64);
                     const V = @Vector(N, T);
                     const nv: V = @splat(rhs);
@@ -479,6 +482,7 @@ fn unpackMaskToBytes(bits: []const u64, out: []u8, len: usize) void {
 /// SIMD 64-row code equality/inequality pass (`codes[r] == code` or `!= code`). Safe on nullable/masked tiles because
 /// every code slot is readable memory and `mask[w] &= bits` preserves every inactive or NULL zero bit.
 fn applySingleCode(comptime eq: bool, codes: []const u32, code: u32, mask: []u64, len: usize) void {
+    shapes.mark(.eval_tile_dict_single_code);
     const V = @Vector(64, u32);
     const target: V = @splat(code);
     const full_words = len / 64;
@@ -626,6 +630,7 @@ fn tryEvalDictSubtree(
     const kept = countSet(mask);
     if (kept == 0) return true;
     if (n_dict > kept) return false;
+    shapes.mark(.eval_tile_dict_subtree);
 
     const dict_words = wordCount(n_dict);
     var stack_bits: [stack_dict_words]u64 = undefined;

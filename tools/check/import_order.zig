@@ -10,9 +10,12 @@ const std = @import("std");
 const Rule = struct { []const []const u8, []const []const u8 };
 
 const contract = "spine/contract.zig";
+/// Tiles for tests, and the check of them that only Debug makes.
+const shapes = "spine/shapes.zig";
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
     .{ &.{ "spine/stage.zig", "spine/stored.zig" }, &.{contract} },
+    .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
     // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
     .{
         &.{"spine/meaning/"},
@@ -27,7 +30,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/dec_sum.zig", "core/scratch.zig" },
+        &.{ contract, shapes, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/dec_sum.zig", "core/scratch.zig" },
     },
     .{
         &.{"spine/output/"},
@@ -35,7 +38,7 @@ const rules = [_]Rule{
     },
     .{
         &.{"spine/drive.zig"},
-        &.{ contract, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/spawn.zig" },
+        &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/spawn.zig" },
     },
     .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig" } },
 };

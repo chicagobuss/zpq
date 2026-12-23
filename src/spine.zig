@@ -3,6 +3,7 @@ const std = @import("std");
 pub const contract = @import("spine/contract.zig");
 pub const stage = @import("spine/stage.zig");
 pub const drive = @import("spine/drive.zig");
+pub const shapes = @import("spine/shapes.zig");
 pub const work = struct {
     pub const rows = @import("spine/work/rows.zig");
     pub const select = @import("spine/work/select.zig");
@@ -20,6 +21,7 @@ pub const work = struct {
 test {
     std.testing.refAllDecls(work);
     _ = drive;
+    _ = shapes;
 }
 
 test "spine contracts" {

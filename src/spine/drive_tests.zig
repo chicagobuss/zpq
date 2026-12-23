@@ -482,7 +482,8 @@ const InOrder = struct {
                 s.room -= given.len;
                 const a = s.arena.allocator();
                 w.column = .{.{ .data = .{ .int = try std.mem.concat(a, i64, &.{ &.{-1}, given }) } }};
-                const keep = try a.dupe(u64, &.{~@as(u64, 1)});
+                // Every lane but the first, and no bit after the last one.
+                const keep = try a.dupe(u64, &.{((@as(u64, 2) << @intCast(given.len)) - 1) & ~@as(u64, 1)});
                 const out: c.Offer = .{ .tile = .{ .columns = &w.column, .len = 1 + given.len, .keep = keep } };
                 if (s.left == 0) return .{ .output = out, .enough = s.head };
                 w.emitting = true;

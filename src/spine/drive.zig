@@ -10,8 +10,10 @@
 //!         RunningAttempt.arm  the threads: workers and pumps over one reader
 //!           Worker            the segments, the tiles, the steps
 
+const builtin = @import("builtin");
 const std = @import("std");
 const c = @import("contract.zig");
+const shapes = @import("shapes.zig");
 const spawn = @import("../core/spawn.zig");
 const ledger = @import("../core/ledger.zig");
 const blocking = @import("../core/blocking.zig");
@@ -199,6 +201,10 @@ const RunningAttempt = struct {
         const workers = try a.arena.alloc(Worker, a.workers);
         var shared: RunningArm = .{
             .reader = reader,
+            .read = switch (a.spec.steps[spec.read.index()].op) {
+                .read => |plan| .{ .schema = a.query.plan.bound.sources[plan.source.index()].schema, .plan = plan },
+                else => null,
+            },
             .phase = phase,
             .workers = workers,
             .busy = .init(workers.len),
@@ -388,6 +394,8 @@ const RunningPhase = struct {
 /// What one arm's workers share.
 const RunningArm = struct {
     reader: c.Reader,
+    /// What the reader's tiles are checked against in Debug. Null if it lends what a step has sealed.
+    read: ?shapes.Read,
     phase: *RunningPhase,
     workers: []Worker,
     /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
@@ -484,6 +492,10 @@ const Worker = struct {
     /// Give a step one offer, and the next step whatever comes out, until this one has no more to give. A probe with
     /// many matches waits here, on the stack, while the steps after it use what it has found so far.
     fn push(w: *Worker, i: usize, offer: c.Offer) anyerror!void {
+        if (builtin.mode == .debug and offer == .tile) {
+            shapes.check(offer.tile, if (i == 0) w.arm.read else null) catch |err|
+                std.debug.panic("{t} in a tile that step {d} of an arm is given", .{ err, i });
+        }
         if (i == w.states.len) return w.arm.phase.publish(offer);
         const state = w.states[i];
         try w.follow(i, try switch (offer) {

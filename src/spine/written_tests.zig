@@ -173,11 +173,14 @@ test "written files: a copy has the rows that the filter leaves and no others" {
         // The footer proves for two groups that all their rows pass, and the third isn't read or has its rows looked at.
         .{ "SELECT * FROM {a} WHERE id >= 2", 2, 0 },
         .{ "SELECT * FROM {a} WHERE id > 0", 2, 0 },
-        .{ "SELECT id AS i, k, s, d AS e FROM {a} WHERE id >= 2 AND d < 0.6", 1, 0 },
+        .{ "SELECT id AS i, k, s, d AS e FROM {a} WHERE id >= 2 AND k IS NOT NULL", 1, 0 },
+        .{ "SELECT * FROM {a} WHERE id > 1 AND id < 5", 1, 0 },
         .{ "SELECT * FROM {a} WHERE k IS NOT NULL", 2, 0 },
         .{ "SELECT * FROM {a} WHERE id < 0", 0, 0 },
         .{ "SELECT * FROM {a} WHERE id >= 0", 3, 0 },
-        .{ "SELECT * FROM {a} WHERE id > 0 AND d > 0.5", 1, 0 },
+        // The bounds of a floating point column don't say whether it has a NaN, so they prove nothing.
+        .{ "SELECT id AS i, k, s, d AS e FROM {a} WHERE id >= 2 AND d < 0.6", 0, 0 },
+        .{ "SELECT * FROM {a} WHERE id > 0 AND d > 0.5", 0, 0 },
         .{ "SELECT id, d FROM {a} WHERE id > 0", 0, 0 },
         .{ "SELECT id FROM {a} WHERE id > 100", 0, 0 },
         .{ "SELECT * FROM {a}", 3, 3 },

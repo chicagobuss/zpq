@@ -241,9 +241,9 @@ test "keys that follow from others: a long way costs no more than its length" {
     // Every table needs two columns of the one before, so there are 2^joins ways to the last one's.
     const joins = 40;
     var sql: std.Io.Writer.Allocating = .init(a);
-    try sql.writer.writeAll("SELECT t0.a, t0.b, t40.c, count(*) AS n FROM {ring} t0");
+    try sql.writer.writeAll("SELECT t0.c, t0.d, t40.c AS last, count(*) AS n FROM {ring} t0");
     for (1..joins + 1) |i| try sql.writer.print(" JOIN {{ring}} t{d} ON t{d}.c = t{d}.a AND t{d}.d = t{d}.b", .{ i, i - 1, i, i - 1, i });
-    try sql.writer.writeAll(" GROUP BY t0.a, t0.b, t40.c");
+    try sql.writer.writeAll(" GROUP BY t0.c, t0.d, t40.c");
     const all = try files.sql(sql.written());
     const want = try run(a, all, 1, null, true);
     const got = try run(a, all, 1, null, false);

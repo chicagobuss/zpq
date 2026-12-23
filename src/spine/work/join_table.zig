@@ -7,7 +7,6 @@ const C = @import("../contract.zig");
 const R = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
-const NONE: u32 = std.math.maxInt(u32);
 const dense_span_max: u64 = 1 << 24;
 const bits_span_max: u64 = 1 << 24;
 
@@ -18,7 +17,7 @@ pub const Bucket = struct {
 };
 
 const Slot = struct {
-    head: u32 = NONE,
+    head: u32 = 0,
     count: u32 = 0,
 };
 
@@ -51,6 +50,8 @@ pub const JoinIndex = struct {
     payload_tile: C.Tile,
     key_tile: C.Tile,
     tile_storage: [1]C.Tile,
+    /// The rows of a key, in a ring. While they are collected a key knows only its last row, and that one leads to the
+    /// first: neither has to be searched for, however many rows a key has.
     next: []u32,
     order: []u32,
     dense: ?Dense = null,
@@ -102,7 +103,6 @@ pub const JoinIndex = struct {
         for (key_tile.columns, idx.key_types) |kc, *dst| dst.* = R.columnType(kc);
 
         idx.next = try a.alloc(u32, row_count);
-        @memset(idx.next, NONE);
 
         if (idx.wantDense()) {
             try idx.allocDense();
@@ -190,15 +190,7 @@ pub const JoinIndex = struct {
             if (off < begin or off >= end) continue;
             const slot = &d.slots[@intCast(off)];
             d.bits[@intCast(off >> 6)] |= @as(u64, 1) << @truncate(off);
-            if (slot.count == 0) {
-                slot.head = @intCast(r);
-                slot.count = 1;
-            } else {
-                var cur = slot.head;
-                while (self.next[cur] != NONE) cur = self.next[cur];
-                self.next[cur] = @intCast(r);
-                slot.count += 1;
-            }
+            self.follow(&slot.head, &slot.count, @intCast(r));
         }
     }
 
@@ -217,20 +209,34 @@ pub const JoinIndex = struct {
             var slot: usize = @intCast(h & mask);
             while (true) {
                 const b = &part.buckets[slot];
-                if (b.count == 0) {
-                    b.* = .{ .hash = h, .first_pos = @intCast(r), .count = 1 };
-                    break;
-                }
-                if (b.hash == h and match.equal(r, b.first_pos)) {
-                    var cur = b.first_pos;
-                    while (self.next[cur] != NONE) cur = self.next[cur];
-                    self.next[cur] = @intCast(r);
-                    b.count += 1;
+                if (b.count == 0 or b.hash == h and match.equal(r, b.first_pos)) {
+                    b.hash = h;
+                    self.follow(&b.first_pos, &b.count, @intCast(r));
                     break;
                 }
                 slot = (slot + 1) & mask;
             }
         }
+    }
+
+    /// Row `r` comes after the other rows of its key, of which `last` was the last one.
+    inline fn follow(self: *JoinIndex, last: *u32, count: *u32, r: u32) void {
+        self.next[r] = if (count.* == 0) r else self.next[last.*];
+        if (count.* > 0) self.next[last.*] = r;
+        last.* = r;
+        count.* += 1;
+    }
+
+    /// Write down a key's rows from `cursor` on, and say where they begin.
+    fn inOrder(self: *JoinIndex, last: u32, count: u32, cursor: *u32) u32 {
+        const first = cursor.*;
+        var row = last;
+        for (self.order[first..][0..count]) |*to| {
+            row = self.next[row];
+            to.* = row;
+        }
+        cursor.* += count;
+        return first;
     }
 
     pub fn finish(self: *JoinIndex) !void {
@@ -252,14 +258,7 @@ pub const JoinIndex = struct {
                     self.order = try a.alloc(u32, self.non_null_key_rows);
                     var cursor: u32 = 0;
                     for (d.slots) |*slot| {
-                        if (slot.count == 0) continue;
-                        const first = cursor;
-                        var cur = slot.head;
-                        while (cur != NONE) : (cur = self.next[cur]) {
-                            self.order[cursor] = cur;
-                            cursor += 1;
-                        }
-                        slot.head = first;
+                        if (slot.count > 0) slot.head = self.inOrder(slot.head, slot.count, &cursor);
                     }
                 }
             } else {
@@ -270,13 +269,7 @@ pub const JoinIndex = struct {
                     for (part.buckets) |*b| {
                         if (b.count == 0) continue;
                         distinct += 1;
-                        const first = cursor;
-                        var cur = b.first_pos;
-                        while (cur != NONE) : (cur = self.next[cur]) {
-                            self.order[cursor] = cur;
-                            cursor += 1;
-                        }
-                        b.first_pos = first;
+                        b.first_pos = self.inOrder(b.first_pos, b.count, &cursor);
                     }
                 }
                 self.distinct_keys = distinct;
@@ -457,4 +450,43 @@ fn keyBounds(col: C.Column, n: usize) ?Bounds {
     const span_i = @as(i128, hi) - @as(i128, lo) + 1;
     if (span_i <= 0 or span_i > std.math.maxInt(u64)) return null;
     return .{ .lo = lo, .span = @intCast(span_i), .non_null = non_null, .has_null = has_null };
+}
+
+test "join index: a key's rows come in order, also when it has very many" {
+    const t = std.testing;
+    // A step for each earlier row of the key would be 20 billion of them.
+    const n = 200_000;
+    const ints = try t.allocator.alloc(i64, n);
+    defer t.allocator.free(ints);
+    const texts = try t.allocator.alloc(C.Text, n);
+    defer t.allocator.free(texts);
+    for (ints, texts, 0..) |*int, *text, i| {
+        const rare = i % 1000 == 7;
+        int.* = if (rare) 5 else 3;
+        text.* = if (rare) "rare" else "common";
+    }
+    const schema: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} } }};
+    for ([_]C.Column{ .{ .data = .{ .int = ints } }, .{ .data = .{ .bytes = texts } } }) |key| {
+        for ([_]usize{ 1, 3 }) |workers| {
+            const tile: C.Tile = .{ .columns = &.{key}, .len = n };
+            const index = try JoinIndex.create(t.allocator, schema, 1, tile, tile, workers);
+            defer index.deinit();
+            try t.expectEqual(key.data == .int, index.dense != null);
+            for (0..workers) |w| index.fill(w, workers);
+            try index.finish();
+            try t.expectEqual(2, index.distinct_keys);
+            const keys: R.Source = .{ .columns = &.{key} };
+            const match = R.Source.Matcher.init(keys, keys, .distinct);
+            var hashes: R.Hashes = .{ .source = keys, .len = n };
+            var seen: usize = 0;
+            for ([_]usize{ 0, 7 }) |row| {
+                const found = index.findMatches(&match, hashes.at(row), row);
+                try t.expectEqual(row, found[0]);
+                for (found[0 .. found.len - 1], found[1..]) |one, next| try t.expect(one < next);
+                for (found) |one| try t.expectEqual(ints[row], ints[one]);
+                seen += found.len;
+            }
+            try t.expectEqual(n, seen);
+        }
+    }
 }

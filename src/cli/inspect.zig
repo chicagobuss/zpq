@@ -548,7 +548,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         group.* = .{ .ordinal = i, .rows = rg.num_rows, .uncompressed_bytes = rg.total_byte_size, .columns = cols };
     }
     return .{
-        .path = path,
+        .path = zpq.core.remote_url.stripQuery(path),
         .parquet_version = meta.version,
         .created_by = meta.created_by,
         .rows = meta.num_rows,

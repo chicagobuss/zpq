@@ -719,7 +719,18 @@ pub const Profiler = struct {
     }
 
     pub fn setFiles(self: *Profiler, names: []const []const u8) void {
-        self.files = self.dupeNames(names) catch &.{};
+        const a = self.arena.allocator();
+        const out = a.alloc([]const u8, names.len) catch {
+            self.files = &.{};
+            return;
+        };
+        for (names, out) |n, *o| {
+            o.* = a.dupe(u8, @import("core/remote_url.zig").stripQuery(n)) catch {
+                self.files = &.{};
+                return;
+            };
+        }
+        self.files = out;
     }
 
     /// Display names for leaf column indexes. Owner thread only, before workers start.
@@ -751,7 +762,7 @@ pub const Profiler = struct {
     }
 
     pub fn fileName(self: *const Profiler, i: u64) []const u8 {
-        return if (i < self.files.len) self.files[@intCast(i)] else "?";
+        return if (i < self.files.len) @import("core/remote_url.zig").stripQuery(self.files[@intCast(i)]) else "?";
     }
 
     pub fn columnName(self: *const Profiler, i: u64) []const u8 {

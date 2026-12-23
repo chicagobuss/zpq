@@ -129,7 +129,7 @@ pub const JoinSchemas = struct {
         var first: ?*const zpq.core.schema.FileMetaData = null;
         for (files) |file| {
             const m = zpq.engine.join.LocalSchemas.footer(&self.local, file) catch |err| {
-                if (self.diag) |d| d.input = file;
+                if (self.diag) |d| d.input = zpq.core.remote_url.stripQuery(file);
                 // A CSV is no table of a join: name that, not the Parquet reader's complaint about its bytes.
                 if ((err == error.NotParquet or err == error.BadMagic or err == error.TooSmall) and
                     (zpq.engine.csv_write.inputFormat(file, .auto) catch .parquet) == .csv) return error.CsvJoinNotSupported;
@@ -310,7 +310,7 @@ pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub fn noSqlMatches(table_name: []const u8) void {
-    diagnosticPrint("zpq query: no files matched FROM table: {s}\n", .{table_name});
+    diagnosticPrint("zpq query: no files matched FROM table: {s}\n", .{zpq.core.remote_url.stripQuery(table_name)});
 }
 
 pub fn queryError(err: anyerror, diag: *const Diag) void {
@@ -898,15 +898,15 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
             .{},
         ),
         error.OpenFailed => if (diag.input) |in|
-            diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) })
+            diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ zpq.core.remote_url.stripQuery(in), causeName(diag) })
         else
             diagnosticPrint("zpq query: failed to open input file\n", .{}),
         error.EmptyFile => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file {s} is empty\n", .{in})
+            diagnosticPrint("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
         else
             diagnosticPrint("zpq query: input file is empty\n", .{}),
         error.PathTooLong => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file path {s} too long\n", .{in})
+            diagnosticPrint("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
         else
             diagnosticPrint("zpq query: input file path too long\n", .{}),
         else => return false,
@@ -1223,11 +1223,11 @@ fn expandS3Glob(
     // sits before the wildcard.
     const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
     const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
-        diagnosticPrint("zpq query: remote glob needs a prefix path: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: remote glob needs a prefix path: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     };
     if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
-        diagnosticPrint("zpq query: remote glob in directory portion not supported: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: remote glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
     const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
@@ -1235,7 +1235,7 @@ fn expandS3Glob(
 
     const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
     const url = s3.Url.parse(url_for_prefix) catch |err| {
-        diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ pattern, @errorName(err) });
+        diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
         return err;
     };
     const list_prefix = url.key[0 .. url.key.len - "placeholder".len];

@@ -128,6 +128,8 @@ pub const MultipartSink = struct {
     // Multipart state
     upload_id: ?[]const u8 = null,
     next_part_number: u32 = 1,
+    /// Per-sink random prefix embedded in Azure Block IDs so concurrent writers to one blob never collide.
+    azure_block_prefix: [10]u8 = @splat(0),
 
     // Producer-side accumulator
     buffer: std.ArrayList(u8) = .empty,
@@ -171,6 +173,8 @@ pub const MultipartSink = struct {
         criteria: s3.PoolCriteria,
         options: Options,
     ) MultipartSink {
+        var prefix: [10]u8 = @splat(0);
+        if (creds.isAzure()) io.random(&prefix);
         return .{
             .creds = creds,
             .url = url,
@@ -180,6 +184,7 @@ pub const MultipartSink = struct {
             .arena = arena,
             .io = io,
             .options = options,
+            .azure_block_prefix = prefix,
         };
     }
 
@@ -549,9 +554,11 @@ fn doUploadPart(ctx: *PartTaskCtx, arena: std.mem.Allocator, conn: *tls.Connecti
     const path = try s3.pathFor(arena, creds, url.bucket, url.key);
 
     if (creds.azure) |az| {
-        // Fixed 15-byte raw ID (multiple of 3 -> 20-byte unpadded Base64, uniform length across all blocks).
+        // Fixed 15-byte raw ID: 10 random per-sink bytes + 5-digit part number (up to 50,000 blocks).
+        // Multiple of 3 -> 20-byte unpadded Base64 of uniform length; concurrent writers never overwrite each other's blocks.
         var raw_id: [15]u8 = undefined;
-        _ = std.fmt.bufPrint(&raw_id, "zpq-{d:0>11}", .{ctx.part_number}) catch unreachable;
+        @memcpy(raw_id[0..10], &ctx.sink.azure_block_prefix);
+        _ = std.fmt.bufPrint(raw_id[10..15], "{d:0>5}", .{ctx.part_number}) catch unreachable;
         const b64 = std.base64.standard.Encoder.encode(ctx.etag_slot.buf[0..20], &raw_id);
         ctx.etag_slot.len = b64.len;
         const query = try std.fmt.allocPrint(arena, "blockid={s}&comp=block", .{try uriEncodeQueryValue(arena, b64)});

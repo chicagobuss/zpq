@@ -330,7 +330,7 @@ test "Azure Blob: inline HTTPS SAS URL glob and read, plus Put Blob and Put Bloc
     try fake.putBlob("ctr", "in/a.parquet", pq, null);
 
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
-    const lines = [_:null]?[*:0]const u8{ep};
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
     const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
     const ctx: types.Context = .{ .gpa = gpa, .env = env, .io = testing.io };
 
@@ -441,4 +441,126 @@ test "Azure Blob: retries 503 ServerBusy, maps BlobNotFound, and redacts Azure s
     try testing.expectEqual(error.AccessDenied, r.err);
     try testing.expect(std.mem.indexOf(u8, r.failure.message.get(), "super-secret-azure-token-999") == null);
     try testing.expect(std.mem.indexOf(u8, r.failure.message.get(), "mysecret") == null);
+}
+
+test "Azure Blob: concurrent writers to one blob never mix blocks (P0-2)" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var fake: fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .bearer;
+    fake.expected_bearer = "tok";
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{
+        ep,
+        "AZURE_STORAGE_ACCOUNT=testacct",
+        "AZURE_STORAGE_ACCESS_TOKEN=tok",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const url = try s3.Url.parse("az://ctr/out/raced.bin");
+    const creds = try s3.Credentials.fromEnvForUrl(a, env, url);
+    const criteria = try s3.poolCriteria(a, creds, url.bucket);
+
+    var pool: s3.Pool(8) = undefined;
+    try pool.init(gpa);
+    defer pool.deinit();
+
+    var sink_a = multipart_sink.MultipartSink.init(testing.io, gpa, a, creds, url, &pool, criteria, .{
+        .target_part_size = 1024,
+        .max_bytes_in_flight = 4096,
+    });
+    defer sink_a.deinit();
+    var sink_b = multipart_sink.MultipartSink.init(testing.io, gpa, a, creds, url, &pool, criteria, .{
+        .target_part_size = 1024,
+        .max_bytes_in_flight = 4096,
+    });
+    defer sink_b.deinit();
+
+    const body_a = try a.alloc(u8, 2048);
+    @memset(body_a, 'A');
+    const body_b = try a.alloc(u8, 2048);
+    @memset(body_b, 'B');
+
+    // A stages both blocks, B stages its first block to the same blob before A commits.
+    try sink_a.push(body_a);
+    try sink_b.push(body_b[0..1024]);
+    while (true) {
+        fake.lock();
+        const staged_blocks = fake.put_blocks;
+        fake.unlock();
+        if (staged_blocks >= 3) break;
+        std.atomic.spinLoopHint();
+    }
+    try sink_a.close();
+
+    // A's committed blob must contain only A's bytes (never B's first block mixed with A's second).
+    const stored = (try fake.getBlobCopy(gpa, "ctr", "out/raced.bin")).?;
+    defer gpa.free(stored);
+    try testing.expectEqualSlices(u8, body_a, stored);
+
+    // B's earlier uncommitted block was discarded by A's commit, so B fails visibly instead of committing a mix.
+    try sink_b.push(body_b[1024..]);
+    try testing.expectError(error.CompleteMultipartFailed, sink_b.close());
+}
+
+test "Azure Blob: inline SAS stripped from Diag, Profiler trace, and mismatched per-file SAS refused (P1-1)" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const sas_url = "https://testacct.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&sig=LEAK_CHECK_SAS_SECRET";
+    const clean_url = "https://testacct.blob.core.windows.net/ctr/f.parquet";
+
+    // Diag.setInput strips the SAS query string.
+    var diag: diag_mod.Diag = .{};
+    diag_mod.Diag.setInput(&diag, sas_url, error.OpenFailed);
+    try testing.expectEqualStrings(clean_url, diag.input.?);
+
+    // Profiler.setFiles + Chrome trace JSON omit the SAS query string.
+    const profile_mod = @import("../profile.zig");
+    if (profile_mod.enabled) {
+        const prof = try profile_mod.Profiler.create(gpa, .{ .sample_interval_ns = 0, .max_events = 64 }, .{});
+        defer prof.destroy();
+        prof.setFiles(&.{sas_url});
+        try testing.expectEqualStrings(clean_url, prof.fileName(0));
+        const t = prof.thread(.main).?;
+        profile_mod.record(t, .open_file, 1, 2, profile_mod.args(.{ @as(u64, 0), @as(u64, 128) }));
+        prof.finish();
+        var trace_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer trace_aw.deinit();
+        _ = try prof.writeTraceCapped(gpa, &trace_aw.writer, 1 << 20);
+        const trace = trace_aw.written();
+        try testing.expect(std.mem.indexOf(u8, trace, clean_url) != null);
+        try testing.expect(std.mem.indexOf(u8, trace, "LEAK_CHECK_SAS_SECRET") == null);
+    }
+
+    // Two inputs with different per-file SAS tokens must be refused rather than silently reusing the first SAS.
+    const pq = try makeTestParquet(a, 1, 10, 1);
+    var fake: fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    try fake.putBlob("ctr", "a.parquet", pq, null);
+    try fake.putBlob("ctr", "b.parquet", pq, null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const ctx: types.Context = .{ .gpa = gpa, .env = env, .io = testing.io };
+
+    const args = try test_query.queryArgs(a, .{
+        .inputs = &.{
+            "https://testacct.blob.core.windows.net/ctr/a.parquet?sv=2023-11-03&sig=SAS_ONE",
+            "https://testacct.blob.core.windows.net/ctr/b.parquet?sv=2023-11-03&sig=SAS_TWO",
+        },
+        .aggregate = "count(*) AS n",
+    });
+    try testing.expectError(error.CrossBucketNotSupported, engine.runQuery(ctx, args));
 }

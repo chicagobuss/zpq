@@ -509,12 +509,13 @@ pub const Url = struct {
         return std.fmt.bufPrint(buf, "az:{s}/{s}", .{ scope, self.bucket }) catch self.bucket;
     }
 
-    /// Whether two URLs share one provider, storage account/host, and bucket/container.
+    /// Whether two URLs share one provider, storage account/host, bucket/container, and inline SAS token.
     pub fn sameTarget(self: Url, other: Url) bool {
         return self.provider == other.provider and
             std.mem.eql(u8, self.bucket, other.bucket) and
             std.mem.eql(u8, self.account, other.account) and
-            std.mem.eql(u8, self.host, other.host);
+            std.mem.eql(u8, self.host, other.host) and
+            std.mem.eql(u8, self.sas, other.sas);
     }
 };
 

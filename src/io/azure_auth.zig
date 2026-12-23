@@ -76,12 +76,11 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
 
     if (std.mem.indexOfScalar(u8, authority, '@')) |at| {
         const container = authority[0..at];
-        const host = authority[at + 1 ..];
+        const raw_host = authority[at + 1 ..];
         try validateContainer(container);
-        try validateHost(host);
+        const host = try validateAzureHostAuthority(raw_host);
         try validateBlob(after_auth);
         const dot = std.mem.indexOfScalar(u8, host, '.') orelse return error.BadAzureUrl;
-        if (dot == 0) return error.BadAzureUrl;
         return .{
             .container = container,
             .blob = after_auth,
@@ -92,20 +91,19 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
 
     // Azure container names cannot contain dots; a dotted authority in `az://` is `<host>/<container>/<blob>`.
     if (!abfs and std.mem.indexOfScalar(u8, authority, '.') != null) {
-        try validateHost(authority);
+        const host = try validateAzureHostAuthority(authority);
         const slash2 = std.mem.indexOfScalar(u8, after_auth, '/') orelse return error.BadAzureUrl;
         if (slash2 == 0 or slash2 + 1 >= after_auth.len) return error.BadAzureUrl;
         const container = after_auth[0..slash2];
         const blob = after_auth[slash2 + 1 ..];
         try validateContainer(container);
         try validateBlob(blob);
-        const dot = std.mem.indexOfScalar(u8, authority, '.').?;
-        if (dot == 0) return error.BadAzureUrl;
+        const dot = std.mem.indexOfScalar(u8, host, '.') orelse return error.BadAzureUrl;
         return .{
             .container = container,
             .blob = blob,
-            .account = authority[0..dot],
-            .host = authority,
+            .account = host[0..dot],
+            .host = host,
         };
     }
 
@@ -124,10 +122,7 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
 
     const slash1 = std.mem.indexOfScalar(u8, path_part, '/') orelse return error.BadAzureUrl;
     if (slash1 == 0 or slash1 + 1 >= path_part.len) return error.BadAzureUrl;
-    const authority = path_part[0..slash1];
-    const host_no_port = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |c| authority[0..c] else authority;
-    if (!remote_url.isAzureBlobHost(host_no_port)) return error.BadAzureUrl;
-    try validateHost(authority);
+    const host = try validateAzureHostAuthority(path_part[0..slash1]);
 
     const after_host = path_part[slash1 + 1 ..];
     const slash2 = std.mem.indexOfScalar(u8, after_host, '/') orelse return error.BadAzureUrl;
@@ -137,13 +132,12 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
     try validateContainer(container);
     try validateBlob(blob);
 
-    const dot = std.mem.indexOfScalar(u8, host_no_port, '.') orelse return error.BadAzureUrl;
-    if (dot == 0) return error.BadAzureUrl;
+    const dot = std.mem.indexOfScalar(u8, host, '.') orelse return error.BadAzureUrl;
     return .{
         .container = container,
         .blob = blob,
-        .account = host_no_port[0..dot],
-        .host = authority,
+        .account = host[0..dot],
+        .host = host,
         .sas = sas,
     };
 }
@@ -157,12 +151,30 @@ fn validateContainer(container: []const u8) ParseError!void {
     }
 }
 
-fn validateHost(host: []const u8) ParseError!void {
+/// Require URL-embedded hosts to be genuine Azure Blob/ADLS hostnames on port 443 (or default) so query-supplied
+/// URLs cannot redirect credentials or managed identity tokens to arbitrary or internal endpoints.
+/// Azurite and custom domains remain supported via operator-configured `AZURE_STORAGE_ENDPOINT`.
+fn validateAzureHostAuthority(authority: []const u8) ParseError![]const u8 {
+    if (authority.len == 0) return error.BadAzureUrl;
+    var host = authority;
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        if (std.mem.indexOfScalarPos(u8, authority, colon + 1, ':') != null) return error.BadAzureUrl;
+        const port_str = authority[colon + 1 ..];
+        if (!std.mem.eql(u8, port_str, "443")) return error.BadAzureUrl;
+        host = authority[0..colon];
+    }
     if (host.len == 0) return error.BadAzureUrl;
     for (host) |ch| {
-        const ok = std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == ':';
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-';
         if (!ok) return error.BadAzureUrl;
     }
+    if (!remote_url.isAzureBlobHost(host)) return error.BadAzureUrl;
+    const dot = std.mem.indexOfScalar(u8, host, '.') orelse return error.BadAzureUrl;
+    if (dot == 0) return error.BadAzureUrl;
+    for (host[0..dot]) |ch| {
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch))) return error.BadAzureUrl;
+    }
+    return host;
 }
 
 fn validateBlob(blob: []const u8) ParseError!void {
@@ -312,7 +324,15 @@ pub const Config = struct {
             conn.account_name;
 
         const ep_parts: ?EndpointParts = if (ep_raw) |ep| parseEndpoint(ep) orelse return error.BadAzureUrl else null;
-        const ep_account: ?[]const u8 = if (ep_parts) |p| blk: {
+        const ep_host_account: ?[]const u8 = if (ep_parts) |p| blk: {
+            if (remote_url.isAzureBlobHost(p.host)) {
+                if (std.mem.indexOfScalar(u8, p.host, '.')) |dot| {
+                    if (dot > 0) break :blk p.host[0..dot];
+                }
+            }
+            break :blk null;
+        } else null;
+        const ep_path_account: ?[]const u8 = if (ep_parts) |p| blk: {
             if (p.path_prefix.len > 1 and p.path_prefix[0] == '/') {
                 const trimmed = p.path_prefix[1..];
                 const slash = std.mem.indexOfScalar(u8, trimmed, '/') orelse trimmed.len;
@@ -320,6 +340,17 @@ pub const Config = struct {
             }
             break :blk null;
         } else null;
+        const ep_account = ep_host_account orelse ep_path_account;
+
+        // When both a URL host and a configured endpoint are present, refuse unless they name the same account so a
+        // dev endpoint override can never silently redirect a URL targeting a different storage account.
+        if (ep_parts != null and url_host.len > 0) {
+            const configured = ep_account orelse env_account orelse return error.BadAzureUrl;
+            if (!std.ascii.eqlIgnoreCase(configured, url_account)) return error.BadAzureUrl;
+        }
+        if (ep_host_account) |eha| if (env_account) |ea| {
+            if (!std.ascii.eqlIgnoreCase(eha, ea)) return error.BadAzureUrl;
+        };
 
         const account = if (url_account.len > 0)
             url_account
@@ -346,8 +377,9 @@ pub const Config = struct {
             port = parts.port;
             use_tls = true;
         } else {
-            const suffix = conn.endpoint_suffix orelse "windows.net";
-            const built = try std.fmt.allocPrint(arena, "{s}.blob.core.{s}", .{ account, suffix });
+            // Portal connection strings specify `EndpointSuffix=core.windows.net` (already including `core.`).
+            const suffix = conn.endpoint_suffix orelse "core.windows.net";
+            const built = try std.fmt.allocPrint(arena, "{s}.blob.{s}", .{ account, suffix });
             host = built;
             connect_host = built;
             if (conn.protocol) |proto| use_tls = !std.ascii.eqlIgnoreCase(proto, "http");
@@ -407,9 +439,24 @@ pub const Config = struct {
         } else {
             cfg.auth = .imds;
         }
+        // Refuse sending OAuth Bearer tokens over unencrypted HTTP except to loopback test endpoints.
+        if (!cfg.use_tls and isBearerAuth(cfg.auth) and !isLoopbackHost(cfg.connect_host)) {
+            return error.BadAzureUrl;
+        }
         return cfg;
     }
 };
+
+fn isBearerAuth(auth: AuthKind) bool {
+    return auth == .bearer or auth == .imds or auth == .service_principal;
+}
+
+pub fn isLoopbackHost(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.mem.eql(u8, host, "::1")) return true;
+    if (parseIpv4Literal(host)) |ip| return ip[0] == 127;
+    return false;
+}
 
 fn envGet(env: std.process.Environ, name: []const u8) ?[]const u8 {
     const v = winEnvValue(env, name) orelse return null;
@@ -500,6 +547,7 @@ pub fn authorizeRequest(
             secret = cfg.sas_token;
         },
         .bearer => {
+            if (!cfg.use_tls and !isLoopbackHost(cfg.connect_host)) return error.SignFailed;
             try hdrs.append(arena, .{
                 .name = "Authorization",
                 .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{cfg.bearer_token}),
@@ -507,6 +555,7 @@ pub fn authorizeRequest(
             secret = cfg.bearer_token;
         },
         .imds, .service_principal => {
+            if (!cfg.use_tls and !isLoopbackHost(cfg.connect_host)) return error.SignFailed;
             const token = try fetchCachedToken(io, arena, cfg);
             try hdrs.append(arena, .{
                 .name = "Authorization",
@@ -1063,6 +1112,17 @@ test "parseUrl handles all supported Azure Blob URL forms" {
     try testing.expectError(error.BadAzureUrl, parseUrl("az:///blob"));
     try testing.expectError(error.BadAzureUrl, parseUrl("az://BadUpper/blob"));
     try testing.expectError(error.BadAzureUrl, parseUrl("az://c/a\nb"));
+
+    // P0-1: non-Azure hosts and non-443 ports in URLs must be refused so tokens cannot be exfiltrated.
+    try testing.expectError(error.BadAzureUrl, parseUrl("az://c@evil.example/x.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("az://evil.example/c/x.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("abfss://c@evil.example:8443/x.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("az://c@acct.blob.core.windows.net.evil.example/x"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("az://c@10.0.0.5:9200/x"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("az://c@exampleaccount.blob.core.windows.net:8443/x.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net:8443/c/x.parquet"));
+    const p443 = try parseUrl("az://c@exampleaccount.blob.core.windows.net:443/x.parquet");
+    try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", p443.host);
 }
 
 test "fmtRfc1123 formats known epoch timestamps" {
@@ -1174,4 +1234,94 @@ test "parseOAuthTokenJson parses IMDS string and Entra integer expiry" {
     );
     try testing.expectEqualStrings("tok-sp", sp.access_token);
     try testing.expectEqual(@as(i64, 4599), sp.expires_on);
+}
+
+test "Azure Config: portal connection string builds account.blob.core.windows.net (P1-3)" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const portal_lines = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=exampleaccount;AccountKey=dGVzdGtleQ==;EndpointSuffix=core.windows.net",
+    };
+    const portal_env: std.process.Environ = .{ .block = .{ .slice = &portal_lines } };
+    const cfg = try Config.fromEnvForUrl(a, portal_env, "", "", "");
+    try testing.expectEqualStrings("exampleaccount", cfg.account);
+    try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", cfg.host);
+    try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", cfg.connect_host);
+    try testing.expect(cfg.use_tls);
+    try testing.expectEqual(@as(u16, 443), cfg.port);
+
+    // Without EndpointSuffix, default suffix also produces `<account>.blob.core.windows.net`.
+    const plain_lines = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ACCOUNT=exampleaccount",
+        "AZURE_STORAGE_KEY=dGVzdGtleQ==",
+    };
+    const plain_env: std.process.Environ = .{ .block = .{ .slice = &plain_lines } };
+    const plain_cfg = try Config.fromEnvForUrl(a, plain_env, "", "", "");
+    try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", plain_cfg.host);
+}
+
+test "Azure Config: refuses endpoint/URL account mismatch (P1-2) and non-loopback HTTP Bearer" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // P1-2: dev endpoint must not silently serve a prod URL.
+    const dev_ep_lines = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=https://devacct.blob.core.windows.net",
+        "AZURE_STORAGE_ACCESS_TOKEN=tok",
+    };
+    const dev_ep_env: std.process.Environ = .{ .block = .{ .slice = &dev_ep_lines } };
+    try testing.expectError(
+        error.BadAzureUrl,
+        Config.fromEnvForUrl(a, dev_ep_env, "prodacct", "prodacct.blob.core.windows.net", ""),
+    );
+
+    // P1-2: local endpoint with no matching AZURE_STORAGE_ACCOUNT also refuses a host-bearing URL.
+    const local_no_acct = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:10000",
+        "AZURE_STORAGE_ACCESS_TOKEN=tok",
+    };
+    try testing.expectError(
+        error.BadAzureUrl,
+        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &local_no_acct } }, "prodacct", "prodacct.blob.core.windows.net", ""),
+    );
+
+    // P1-2: local endpoint with matching AZURE_STORAGE_ACCOUNT is accepted.
+    const local_same_acct = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:10000",
+        "AZURE_STORAGE_ACCOUNT=testacct",
+        "AZURE_STORAGE_ACCESS_TOKEN=tok",
+    };
+    const ok_cfg = try Config.fromEnvForUrl(a, .{ .block = .{ .slice = &local_same_acct } }, "testacct", "testacct.blob.core.windows.net", "");
+    try testing.expectEqualStrings("127.0.0.1:10000", ok_cfg.host);
+
+    // Plain HTTP with Bearer/IMDS/SP must be refused for non-loopback hosts, allowed for loopback.
+    const non_loopback_bearer = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=http://10.0.0.5:10000",
+        "AZURE_STORAGE_ACCOUNT=testacct",
+        "AZURE_STORAGE_ACCESS_TOKEN=secret-bearer",
+    };
+    try testing.expectError(
+        error.BadAzureUrl,
+        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &non_loopback_bearer } }, "", "", ""),
+    );
+    const non_loopback_imds = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=http://storage.internal:10000",
+        "AZURE_STORAGE_ACCOUNT=testacct",
+    };
+    try testing.expectError(
+        error.BadAzureUrl,
+        Config.fromEnvForUrl(a, .{ .block = .{ .slice = &non_loopback_imds } }, "", "", ""),
+    );
+    const loopback_bearer = [_:null]?[*:0]const u8{
+        "AZURE_STORAGE_ENDPOINT=http://localhost:10000",
+        "AZURE_STORAGE_ACCOUNT=testacct",
+        "AZURE_STORAGE_ACCESS_TOKEN=secret-bearer",
+    };
+    const lb_cfg = try Config.fromEnvForUrl(a, .{ .block = .{ .slice = &loopback_bearer } }, "", "", "");
+    try testing.expectEqual(AuthKind.bearer, lb_cfg.auth);
 }

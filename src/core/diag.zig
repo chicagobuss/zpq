@@ -26,7 +26,7 @@ pub const Diag = struct {
 
     pub fn setInput(diag: ?*Diag, name: []const u8, cause: ?anyerror) void {
         const d = diag orelse return;
-        d.input = name;
+        d.input = remote_url.stripQuery(name);
         d.cause = cause;
     }
 

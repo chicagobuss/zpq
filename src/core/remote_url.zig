@@ -69,6 +69,13 @@ pub fn isRemoteUrl(path: []const u8) bool {
     return providerOf(path) != null;
 }
 
+/// Strip any query string from an Azure Blob URL so inline SAS credentials are never printed in diagnostics,
+/// service responses, traces, or explain output. Non-Azure paths are returned unchanged.
+pub fn stripQuery(path: []const u8) []const u8 {
+    if (!isAzureUrl(path)) return path;
+    return if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+}
+
 const testing = std.testing;
 
 test "remote URL classification covers S3 and Azure Blob schemes" {
@@ -85,4 +92,16 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
     try testing.expect(isRemoteUrl("s3://b/k"));
     try testing.expect(isRemoteUrl("az://c/k"));
     try testing.expect(!isRemoteUrl("local.parquet"));
+
+    try testing.expectEqualStrings(
+        "https://exampleaccount.blob.core.windows.net/c/a.parquet",
+        stripQuery("https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&sig=SECRET"),
+    );
+    try testing.expectEqualStrings(
+        "https://exampleaccount.blob.core.windows.net/c/a.parquet",
+        stripQuery("https://exampleaccount.blob.core.windows.net/c/a.parquet"),
+    );
+    try testing.expectEqualStrings("az://c/a.parquet", stripQuery("az://c/a.parquet?sv=1&sig=SECRET"));
+    try testing.expectEqualStrings("s3://b/k?v=1", stripQuery("s3://b/k?v=1"));
+    try testing.expectEqualStrings("local?name.parquet", stripQuery("local?name.parquet"));
 }

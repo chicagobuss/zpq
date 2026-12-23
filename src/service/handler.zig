@@ -1643,7 +1643,7 @@ fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) !
     }
     if (diag.input) |input| {
         try w.writeAll(",\"input\":");
-        try engine.writeJsonQuoted(w, input);
+        try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
         if (diag.cause) |cause| try w.print(",\"cause\":\"{s}\"", .{@errorName(cause)});
     }
     if (diag.detail == .s3_request) try writeS3Failure(w, diag.detail.s3_request);
@@ -1887,6 +1887,7 @@ fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, poo
     if (pinned) try w.writeAll(",\"source_snapshots_checked\":true");
     if (typed) try w.writeAll(",\"column_types_settled\":true");
     if (observed) |sources| {
+        // Leave `source_snapshots` keys verbatim for now because the fan-out coordinator matches on exact input keys.
         try w.writeAll(",\"source_snapshots\":");
         try std.json.Stringify.value(sources.snapshots, .{}, w);
     }
@@ -1971,7 +1972,7 @@ fn writeResponse(
     defer aw.deinit();
     const w = &aw.writer;
     try w.writeAll("{\"ok\":true,\"output\":");
-    try engine.writeJsonQuoted(w, output);
+    try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(output));
     try w.print(
         ",\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"row_groups_in\":{d},\"row_groups_kept\":{d},\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d},\"mp_await\":{d},\"mp_complete\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":0,\"encode\":{d},\"sink\":{d}}},\"meta_cache\":{{\"hits\":{d},\"misses\":{d},\"revalidations\":{d},\"invalidations\":{d},\"inserts\":{d},\"evictions\":{d}}},",
         .{

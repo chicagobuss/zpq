@@ -1016,7 +1016,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         // Glob patterns (`data/*.parquet`) expand sorted within each pattern; literal paths pass through.
         const matches = try expandGlob(arena, io, pat, env, diag);
         if (matches.len == 0) {
-            diagnosticPrint("zpq query: no files matched: {s}\n", .{pat});
+            diagnosticPrint("zpq query: no files matched: {s}\n", .{zpq.core.remote_url.stripQuery(pat)});
             return error.NoMatches;
         }
         for (matches) |m| try inputs_list.append(arena, m);
@@ -1970,6 +1970,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     var file_bytes: ?[]u8 = null;
     defer if (file_bytes) |fb| gpa.free(fb);
 
+    const display_path = zpq.core.remote_url.stripQuery(path);
     var meta: schema.FileMetaData = undefined;
     if (zpq.core.remote_url.isRemoteUrl(path)) {
         meta = engine.fetchS3Schema(.{
@@ -1977,18 +1978,18 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
             .env = init.minimal.environ,
             .io = init.io,
         }, path, arena) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
     } else {
         const bytes = local_fs.readFile(gpa, path) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
         file_bytes = bytes;
 
         meta = metadata.open(arena, bytes) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
     }
@@ -2006,7 +2007,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     try ws.print("rows: {d}, row_groups: {d}, codec: {s}\n", .{ meta.num_rows, meta.row_groups.items.len, codec_name });
 
     const tree = schema_tree.SchemaTree.build(arena, meta.schema.items) catch |err| {
-        diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+        diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
         exitWith(1);
     };
 
@@ -2049,7 +2050,7 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         } else {
             const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null);
             if (expanded.len == 0) {
-                diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{arg});
+                diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{zpq.core.remote_url.stripQuery(arg)});
                 return error.BadArgs;
             }
             try paths.appendSlice(arena, expanded);
@@ -2063,24 +2064,25 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         if (json and i != 0) try ws.writeByte(',');
         var file_arena = std.heap.ArenaAllocator.init(zpq.core.memory.processAllocator(init.gpa));
         defer file_arena.deinit();
+        const display_path = zpq.core.remote_url.stripQuery(path);
         const report = @import("inspect.zig").inspect(file_arena.allocator(), init.minimal.environ, path, detail) catch |err| {
             failures += 1;
-            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             if (json) {
                 try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), .{
-                    .path = path,
+                    .path = display_path,
                     .status = "error",
                     .cause = @errorName(err),
                     .message = zpq.frontend.failureMessage(err),
                 }, .{}));
-            } else try ws.print("{s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            } else try ws.print("{s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             continue;
         };
         if (json) {
             try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), report, .{}));
         } else {
             try ws.print("{s}: Parquet v{d}, {d} rows, {d} bytes, {d} row groups\n", .{
-                path, report.parquet_version, report.rows, report.bytes, report.row_groups.len,
+                display_path, report.parquet_version, report.rows, report.bytes, report.row_groups.len,
             });
             try ws.print("  created_by: {s}; sorting_columns: unsupported\n", .{report.created_by orelse "unknown"});
             for (report.row_groups) |group| {

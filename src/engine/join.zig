@@ -154,7 +154,7 @@ pub const Explained = struct {
             return .{
                 .kind = j.kind,
                 .fk = try a.dupe(u8, l.fk),
-                .input = try a.dupe(u8, j.build_name),
+                .input = try a.dupe(u8, @import("../core/remote_url.zig").stripQuery(j.build_name)),
                 .key = try a.dupe(u8, j.key_name),
                 .structure = if (j.cols.len > 1) "composite" else if (j.cols.len == 1) "strings" else @tagName(j.keys),
                 .keys = j.n,

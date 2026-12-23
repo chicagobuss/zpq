@@ -577,6 +577,20 @@ pub const FakeAzure = struct {
             self.unlock();
             return false;
         };
+        // Committing a block list discards all uncommitted blocks staged for this blob (real Azure behavior).
+        var keep: usize = 0;
+        for (self.staged.items) |s| {
+            if (std.mem.eql(u8, s.container, container) and std.mem.eql(u8, s.name, name)) {
+                self.allocator.free(s.container);
+                self.allocator.free(s.name);
+                self.allocator.free(s.id);
+                self.allocator.free(s.data);
+            } else {
+                self.staged.items[keep] = s;
+                keep += 1;
+            }
+        }
+        self.staged.items.len = keep;
         const etag = a.dupe(u8, self.findBlobLocked(container, name).?.etag) catch {
             self.unlock();
             return false;

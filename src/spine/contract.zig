@@ -165,12 +165,30 @@ pub const Column = struct {
     },
 };
 /// Logical order is independent of completion. Pairs follow build input order.
-pub const Position = struct { segment: u64, row: u64 };
+pub const Position = struct {
+    segment: u64,
+    row: u64,
+
+    /// Break ties for stable output only. SQL rank peers ignore this order.
+    pub fn before(a: Position, b: Position) bool {
+        return if (a.segment == b.segment) a.row < b.row else a.segment < b.segment;
+    }
+};
 pub const Tile = struct {
     columns: []const Column,
     len: usize,
-    first: u64 = 0, // stream offset within this segment, including gaps
+    /// Driver stamps the phase-wide segment before the first take, including
+    /// the arm offset. Streaming steps preserve it. A tile never spans segments.
+    segment: u64 = 0,
+    /// Offset within this segment, including masked lanes. Fanout assigns
+    /// consecutive output ordinals across tiles, resumes and padded rows.
+    first: u64 = 0,
     keep: []const u64 = &.{}, // empty means all kept
+
+    pub fn position(t: Tile, lane: usize) !Position {
+        std.debug.assert(lane < t.len);
+        return .{ .segment = t.segment, .row = try std.math.add(u64, t.first, lane) };
+    }
 };
 /// A compatible writer borrows the reader's descriptor to relocate chunks.
 /// WORK forwards it untouched. Validate format before interpreting metadata.
@@ -394,4 +412,18 @@ test "a step can evaluate a bound projection without knowing its representation"
     const column = try evaluator.eval(rows.project[0], tile, scratch);
     try std.testing.expectEqual(19, column.data.int[0]);
     try std.testing.expectError(error.UnknownExpression, evaluator.eval(0, tile, scratch));
+}
+
+test "equal sort keys keep segment order across reversed arrivals and fanout" {
+    const later: Tile = .{ .columns = &.{}, .len = 1, .segment = 1 };
+    var earlier: Tile = .{ .columns = &.{}, .len = 2, .segment = 0 };
+    const start = try earlier.position(0);
+    const tail = try earlier.position(1);
+    try std.testing.expect(start.before(try later.position(0)));
+    earlier.first = 2;
+    const resumed = try earlier.position(0);
+    try std.testing.expect(tail.before(resumed));
+    try std.testing.expect(resumed.before(try later.position(0)));
+    earlier.first = std.math.maxInt(u64);
+    try std.testing.expectError(error.Overflow, earlier.position(1));
 }

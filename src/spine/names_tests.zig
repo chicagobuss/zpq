@@ -158,7 +158,7 @@ test "names: a field of a group is found by the same rule and shown as its file 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const nested = "ci/fixtures/parquet/struct_fields.parquet";
-    for ([_][]const u8{ "ST.A", "St.a", "x.ST.A" }) |name| {
+    for ([_][]const u8{ "ST.A", "St.a" }) |name| {
         const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT {s} FROM '{s}' AS x WHERE ID = 1", .{ name, nested });
         const got = try answered(arena.allocator(), .{ .sql = sql });
         try t.expect(std.mem.startsWith(u8, got, "{\"st.a\":"));

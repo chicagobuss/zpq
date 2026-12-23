@@ -14,6 +14,7 @@ pub const Options = struct {
     /// A destination path, or `null` / `"-"` for standard output.
     output: ?[]const u8,
     format: Format = .jsonl,
+    codec: ?zpq.core.schema.CompressionCodec = null,
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
     workers: usize,
@@ -76,9 +77,9 @@ pub fn run(
         return out.interface.flush();
     }
     const attempt = if (to_stdout)
-        try toStdout(gpa, &q, options.format, diag)
+        try toStdout(gpa, &q, options.format, options.codec, diag)
     else
-        try toFile(gpa, io, &q, options.output.?, options.format, options.fsync, diag);
+        try toFile(gpa, io, &q, options.output.?, options.format, options.codec, options.fsync, diag);
     if (options.summary) zpq.core.remote_url.stderrPrint("{{\"attempt\":{d}}}\n", .{attempt});
 }
 
@@ -171,13 +172,20 @@ const FdTarget = struct {
     }
 };
 
-fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag: *zpq.core.diag.Diag) !usize {
+fn toStdout(
+    gpa: std.mem.Allocator,
+    q: *const spine.Query,
+    format: Format,
+    codec: ?zpq.core.schema.CompressionCodec,
+    diag: *zpq.core.diag.Diag,
+) !usize {
     const fd = std.Io.File.stdout().handle;
     if (format != .parquet) return textTo(gpa, q, format, fd, diag);
     // An empty file can be begun again when memory runs out, a pipe can't. Without that only the slowest attempt is sure.
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
     var dst: FdTarget = .{ .fd = fd, .seekable = empty };
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+    file.options.codec = codec;
     defer file.deinit();
     return q.run(gpa, file.sink());
 }
@@ -209,6 +217,7 @@ fn toFile(
     q: *const spine.Query,
     path: []const u8,
     format: Format,
+    codec: ?zpq.core.schema.CompressionCodec,
     fsync: bool,
     diag: *zpq.core.diag.Diag,
 ) !usize {
@@ -221,6 +230,7 @@ fn toFile(
     const attempt = if (format == .parquet) blk: {
         var dst: FdTarget = .{ .fd = fd, .seekable = true };
         var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+        file.options.codec = codec;
         defer file.deinit();
         break :blk try q.run(gpa, file.sink());
     } else try textTo(gpa, q, format, fd, diag);
@@ -1310,4 +1320,186 @@ test "spine cli: 100,000 coded text groups across 8 workers with no filter prese
     try std.testing.expect(!checker.bad);
     try std.testing.expectEqual(total_groups, checker.groups);
     try std.testing.expectEqual(total_rows, checker.sum_counts);
+}
+
+test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed inputs, and ignores codec on text" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "in.parquet" });
+    defer a.free(in_path);
+    const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "packaging/fixtures/tiny.parquet", a, .limited(16 << 20));
+    defer a.free(src_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
+
+    var src_meta = try zpq.core.parquet.metadata.open(a, src_bytes);
+    defer src_meta.deinit(a);
+    const src_codec = src_meta.row_groups.items[0].columns.items[0].meta_data.?.codec;
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    // Baseline raw copy without --codec.
+    const default_out = try std.fs.path.join(a, &.{ dir_path, "default.parquet" });
+    defer a.free(default_out);
+    const sql_all = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
+    defer a.free(sql_all);
+    try run(a, io, .{
+        .sql = sql_all,
+        .output = default_out,
+        .format = .parquet,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag);
+    const default_bytes = try tmp.dir.readFileAlloc(io, "default.parquet", a, .limited(16 << 20));
+    defer a.free(default_bytes);
+
+    // Capture expected JSONL rows of tiny.parquet.
+    const want_jsonl = try std.fs.path.join(a, &.{ dir_path, "want.jsonl" });
+    defer a.free(want_jsonl);
+    try run(a, io, .{
+        .sql = sql_all,
+        .output = want_jsonl,
+        .format = .jsonl,
+        .codec = .ZSTD, // ignored for text formats, matching today's CLI
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag);
+    const expected_rows = try tmp.dir.readFileAlloc(io, "want.jsonl", a, .limited(16 << 20));
+    defer a.free(expected_rows);
+
+    const codecs = [_]zpq.core.schema.CompressionCodec{ .SNAPPY, .ZSTD, .GZIP, .LZ4_RAW, .UNCOMPRESSED };
+    for (codecs) |codec| {
+        // 1. Raw copy / page recompression path.
+        const name = try std.fmt.allocPrint(a, "copy_{s}.parquet", .{@tagName(codec)});
+        defer a.free(name);
+        const out_path = try std.fs.path.join(a, &.{ dir_path, name });
+        defer a.free(out_path);
+        try run(a, io, .{
+            .sql = sql_all,
+            .output = out_path,
+            .format = .parquet,
+            .codec = codec,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        const got_bytes = try tmp.dir.readFileAlloc(io, name, a, .limited(16 << 20));
+        defer a.free(got_bytes);
+        if (codec == src_codec) try std.testing.expectEqualSlices(u8, default_bytes, got_bytes);
+        var dm = try zpq.core.parquet.metadata.open(a, got_bytes);
+        defer dm.deinit(a);
+        for (dm.row_groups.items) |rg| for (rg.columns.items) |col| {
+            try std.testing.expectEqual(codec, col.meta_data.?.codec);
+        };
+
+        // Read back through spine to verify identical rows.
+        const rb_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_path});
+        defer a.free(rb_sql);
+        const rb_path = try std.fs.path.join(a, &.{ dir_path, "rb.jsonl" });
+        defer a.free(rb_path);
+        try run(a, io, .{
+            .sql = rb_sql,
+            .output = rb_path,
+            .format = .jsonl,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        const got_rows = try tmp.dir.readFileAlloc(io, "rb.jsonl", a, .limited(16 << 20));
+        defer a.free(got_rows);
+        try std.testing.expectEqualStrings(expected_rows, got_rows);
+
+        // 2. Re-encode path (computed column forces tile encoding).
+        const enc_name = try std.fmt.allocPrint(a, "enc_{s}.parquet", .{@tagName(codec)});
+        defer a.free(enc_name);
+        const enc_path = try std.fs.path.join(a, &.{ dir_path, enc_name });
+        defer a.free(enc_path);
+        const sql_enc = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{in_path});
+        defer a.free(sql_enc);
+        try run(a, io, .{
+            .sql = sql_enc,
+            .output = enc_path,
+            .format = .parquet,
+            .codec = codec,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        const enc_bytes = try tmp.dir.readFileAlloc(io, enc_name, a, .limited(16 << 20));
+        defer a.free(enc_bytes);
+        var em = try zpq.core.parquet.metadata.open(a, enc_bytes);
+        defer em.deinit(a);
+        for (em.row_groups.items) |rg| for (rg.columns.items) |col| {
+            try std.testing.expectEqual(codec, col.meta_data.?.codec);
+        };
+    }
+
+    // 3. Mixed-codec inputs unified by --codec gzip.
+    const zstd_path = try std.fs.path.join(a, &.{ dir_path, "copy_ZSTD.parquet" });
+    defer a.free(zstd_path);
+    const snappy_path = try std.fs.path.join(a, &.{ dir_path, "copy_SNAPPY.parquet" });
+    defer a.free(snappy_path);
+    const mixed_out = try std.fs.path.join(a, &.{ dir_path, "unmixed.parquet" });
+    defer a.free(mixed_out);
+    const inputs = [_][]const u8{ snappy_path, zstd_path };
+    try run(a, io, .{
+        .flags = .{ .inputs = &inputs },
+        .output = mixed_out,
+        .format = .parquet,
+        .codec = .GZIP,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag);
+    const unmixed_bytes = try tmp.dir.readFileAlloc(io, "unmixed.parquet", a, .limited(16 << 20));
+    defer a.free(unmixed_bytes);
+    var um = try zpq.core.parquet.metadata.open(a, unmixed_bytes);
+    defer um.deinit(a);
+    try std.testing.expectEqual(src_meta.row_groups.items.len * 2, um.row_groups.items.len);
+    for (um.row_groups.items) |rg| for (rg.columns.items) |col| {
+        try std.testing.expectEqual(zpq.core.schema.CompressionCodec.GZIP, col.meta_data.?.codec);
+    };
+
+    // 4. Overwriting a preexisting output file with --codec zstd replaces it cleanly.
+    const existing_path = try std.fs.path.join(a, &.{ dir_path, "existing.parquet" });
+    defer a.free(existing_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.parquet", .data = "preexisting-sentinel-bytes" });
+    try run(a, io, .{
+        .sql = sql_all,
+        .output = existing_path,
+        .format = .parquet,
+        .codec = .ZSTD,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag);
+    const replaced_bytes = try tmp.dir.readFileAlloc(io, "existing.parquet", a, .limited(16 << 20));
+    defer a.free(replaced_bytes);
+    var rm = try zpq.core.parquet.metadata.open(a, replaced_bytes);
+    defer rm.deinit(a);
+    for (rm.row_groups.items) |rg| for (rg.columns.items) |col| {
+        try std.testing.expectEqual(zpq.core.schema.CompressionCodec.ZSTD, col.meta_data.?.codec);
+    };
 }

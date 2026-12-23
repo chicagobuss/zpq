@@ -21,6 +21,8 @@ const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
 const encoder = @import("../../core/writer/encoder.zig");
+const recompress = @import("../../core/writer/recompress.zig");
+const compression = @import("../../core/parquet/compression.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_mod = @import("../../core/parquet/column.zig");
@@ -77,12 +79,20 @@ pub const Target = struct {
     reset: ?*const fn (*anyopaque) anyerror!void = null,
 };
 
+pub const Options = struct {
+    /// Requested output codec. Null keeps each raw-copied chunk's source codec and encodes tiles with SNAPPY.
+    codec: ?schema.CompressionCodec = null,
+    zstd: compression.ZstdPlan = .{},
+};
+
 pub const ParquetSink = struct {
     /// Non-null only for `ParquetSink.init(a, ...)` heap/memory-backed test instances.
     fallback_alloc: ?Allocator = null,
     out_schema: C.Schema,
     /// Fixed Parquet schema settled before the first row (immutable across attempts).
     layout: ?Layout = null,
+    /// Writer options (`--codec`, etc.).
+    options: Options = .{},
     /// External byte target when constructed via `initTarget`; null means use internal `mem_buf`.
     ext_target: ?Target = null,
     write_lock: std.Io.Mutex = .init,
@@ -117,6 +127,8 @@ pub const ParquetSink = struct {
     committed: []const u8 = &.{},
     /// Count of raw row groups copied without decoding (for tests/diagnostics).
     raw_rgs_copied: usize = 0,
+    /// Count of raw-copied column chunks whose pages were recompressed to `options.codec`.
+    chunks_recompressed: usize = 0,
     /// Count of tile row groups encoded.
     tile_rgs_encoded: usize = 0,
 
@@ -243,6 +255,7 @@ pub const ParquetSink = struct {
         self.total_rows = 0;
         self.header_written = false;
         self.raw_rgs_copied = 0;
+        self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
         self.committed = &.{};
         self.effective_rg_bytes = if (lease.bytes > 0 and lease.bytes < std.math.maxInt(usize))
@@ -310,6 +323,12 @@ pub const ParquetSink = struct {
         for (src_cols) |*src_col| {
             _, const bytes = try chunkOf(f, g, src_col);
             try validateChunkPages(bytes);
+            if (self.options.codec) |to| {
+                const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
+                if (sm.codec != to and bytes.len > 0 and !recompress.canDecompress(sm.codec)) {
+                    return recompress.reportError(error.UnsupportedCodec, sm, to);
+                }
+            }
         }
         try self.row_groups.ensureUnusedCapacity(self.alloc(), 1);
         const rg_clone = try frame.cloneRowGroup(fa, g.rg);
@@ -336,7 +355,53 @@ pub const ParquetSink = struct {
         var sink_out: SinkOut = .{ .sink = self };
         for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| {
             const from, const bytes = try chunkOf(f, g, src_col);
+            const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
             const policy = fastpath.writerPolicy(src_col, g.meta);
+            if (self.options.codec) |to| if (sm.codec != to) {
+                const new_start: i64 = @intCast(self.bytes_written);
+                var re_arena = std.heap.ArenaAllocator.init(self.alloc());
+                defer re_arena.deinit();
+                const limit = column_mod.inflateLimit(sm);
+                const re = recompress.recompressChunkTo(
+                    re_arena.allocator(),
+                    self.alloc(),
+                    bytes,
+                    sm.codec,
+                    to,
+                    self.options.zstd,
+                    &sink_out,
+                    limit,
+                    policy,
+                ) catch |err| return recompress.reportError(err, sm, to);
+                const written: usize = @intCast(@as(i64, @intCast(self.bytes_written)) - new_start);
+                const src_base: i64 = @intCast(from);
+                if (dst_col.meta_data) |*dm| {
+                    dm.codec = to;
+                    dm.total_compressed_size = @intCast(written);
+                    dm.total_uncompressed_size += re.header_delta;
+                    dm.data_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, sm.data_page_offset - src_base)));
+                    if (sm.dictionary_page_offset) |d| {
+                        dm.dictionary_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, d - src_base)));
+                    }
+                    dm.index_page_offset = if (sm.index_page_offset) |ip| blk: {
+                        const rel = std.math.sub(i64, ip, src_base) catch break :blk null;
+                        break :blk if (recompress.movedPage(re.pages, rel)) |p| new_start + @as(i64, @intCast(p.dst_off)) else null;
+                    } else null;
+                    dm.bloom_filter_offset = null;
+                    dm.bloom_filter_length = null;
+                    dst_col.file_offset = dm.data_page_offset;
+                }
+                dst_col.absent = &.{};
+                dst_col.bloom_out = &.{};
+                dst_col.column_index_out = &.{};
+                dst_col.offset_index_out = &.{};
+                dst_col.offset_index_offset = null;
+                dst_col.offset_index_length = null;
+                dst_col.column_index_offset = null;
+                dst_col.column_index_length = null;
+                self.chunks_recompressed += 1;
+                continue;
+            };
             if (policy == .trust) {
                 const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
                 try self.emitBytes(bytes);
@@ -510,6 +575,8 @@ pub const ParquetSink = struct {
                 .schema_elem = elem,
                 .path_in_schema = leaf.path,
                 .in_optional_group = leaf.around.len > 0,
+                .codec = self.options.codec orelse .SNAPPY,
+                .zstd = self.options.zstd,
                 .dictionary_bloom = false,
             });
         }
@@ -557,6 +624,7 @@ pub const ParquetSink = struct {
         self.total_rows = 0;
         self.header_written = false;
         self.raw_rgs_copied = 0;
+        self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
         self.committed = &.{};
         if (had_output) self.needs_reset = true;
@@ -1953,5 +2021,289 @@ test "parquet output: untrusted multi-RG raw copy streams without buffering row 
         try t.expectEqual(@as(i32, @intCast(payload.items.len)), out_hdr.compressed_page_size);
         try t.expectEqualSlices(u8, payload.items, out_chunk[hdr_r.pos..][0..payload.items.len]);
         try t.expect(hdr_r.pos < hdr_w.bytes().len);
+    }
+}
+
+test "parquet output: --codec encodes tiles and recompresses raw row groups for every codec" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+    const out_schema = [_]C.Field{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+    };
+
+    const all_codecs = [_]schema.CompressionCodec{ .SNAPPY, .ZSTD, .GZIP, .LZ4_RAW, .UNCOMPRESSED };
+    const n = 256;
+    var ks: [n]i64 = undefined;
+    var tags: [n][]const u8 = undefined;
+    var tag_valid: [(n + 63) / 64]u64 = @splat(0);
+    const pool = [_][]const u8{ "alpha", "beta", "gamma", "delta" };
+    for (0..n) |i| {
+        ks[i] = @as(i64, @intCast(i)) * 7 - 50;
+        if (i % 5 != 0) {
+            tags[i] = pool[i % pool.len];
+            tag_valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        } else {
+            tags[i] = "";
+        }
+    }
+    const cols = [_]C.Column{
+        .{ .valid = &.{}, .data = .{ .int = &ks } },
+        .{ .valid = &tag_valid, .data = .{ .bytes = &tags } },
+    };
+    const tile: C.Tile = .{ .len = n, .columns = &cols };
+
+    // 1. Tile encoding for every codec + readback verification + zero leaked lease bytes.
+    var snappy_file: []u8 = &.{};
+    defer a.free(snappy_file);
+    var zstd_file: []u8 = &.{};
+    defer a.free(zstd_file);
+
+    for (all_codecs) |codec| {
+        var budget: ledger.SharedBudget = .{ .limit = 8 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        ps.options.codec = codec;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, .{ .tile = tile });
+        try s.commit(s.ctx);
+
+        try t.expectEqual(@as(usize, 1), ps.tile_rgs_encoded);
+        try t.expectEqual(@as(usize, 0), ps.raw_rgs_copied);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(usize, 1), dm.row_groups.items.len);
+        for (dm.row_groups.items[0].columns.items) |col| {
+            try t.expectEqual(codec, col.meta_data.?.codec);
+        }
+        const got_k = try readInt64Chunk(a, ps.committed, &dm, 0, 0);
+        defer a.free(got_k);
+        try t.expectEqualSlices(i64, &ks, got_k);
+
+        // Decode dictionary/nullable text column too.
+        var dec_arena = std.heap.ArenaAllocator.init(a);
+        defer dec_arena.deinit();
+        const tag_cm = dm.row_groups.items[0].columns.items[1].meta_data.?;
+        const tag_rng = fastpath.chunkRange(&tag_cm, ps.committed.len).?;
+        var rdr = column_mod.ColumnChunkReader([]const u8).init(
+            ps.committed[tag_rng.start .. tag_rng.start + tag_rng.len],
+            tag_cm.codec,
+            .{ .max_def = 1, .max_rep = 0 },
+            dec_arena.allocator(),
+        );
+        const got_tags = try dec_arena.allocator().alloc([]const u8, n);
+        const got_defs = try dec_arena.allocator().alloc(u32, n);
+        try t.expectEqual(@as(usize, n), try rdr.decodeWithLevels(got_tags, got_defs));
+        for (0..n) |i| {
+            const want_present = (i % 5 != 0);
+            try t.expectEqual(@as(u32, @intFromBool(want_present)), got_defs[i]);
+            if (want_present) try t.expectEqualStrings(tags[i], got_tags[i]);
+        }
+
+        if (codec == .SNAPPY) snappy_file = try a.dupe(u8, ps.committed);
+        if (codec == .ZSTD) zstd_file = try a.dupe(u8, ps.committed);
+    }
+
+    // 2. Raw row-group copy: same codec is byte-identical copy; other codecs stream-recompress.
+    var snappy_meta = try metadata.open(a, snappy_file);
+    defer snappy_meta.deinit(a);
+    var zstd_meta = try metadata.open(a, zstd_file);
+    defer zstd_meta.deinit(a);
+
+    var verbatim_copy: []u8 = &.{};
+    defer a.free(verbatim_copy);
+    {
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 8 * 1024 * 1024 });
+        const f = try makeFrameForRg(snappy_file, &snappy_meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+        try s.write(s.ctx, offer);
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 1), ps.raw_rgs_copied);
+        try t.expectEqual(@as(usize, 0), ps.chunks_recompressed);
+        verbatim_copy = try a.dupe(u8, ps.committed);
+    }
+
+    for (all_codecs) |to| {
+        var budget: ledger.SharedBudget = .{ .limit = 8 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        ps.options.codec = to;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        const f = try makeFrameForRg(snappy_file, &snappy_meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+        try s.write(s.ctx, offer);
+        try s.commit(s.ctx);
+
+        try t.expectEqual(@as(usize, 1), ps.raw_rgs_copied);
+        try t.expectEqual(@as(usize, 0), ps.tile_rgs_encoded);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        if (to == .SNAPPY) {
+            try t.expectEqual(@as(usize, 0), ps.chunks_recompressed);
+            try t.expectEqualSlices(u8, verbatim_copy, ps.committed);
+        } else {
+            try t.expectEqual(@as(usize, 2), ps.chunks_recompressed);
+        }
+
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        for (dm.row_groups.items[0].columns.items) |col| {
+            try t.expectEqual(to, col.meta_data.?.codec);
+        }
+        const got_k = try readInt64Chunk(a, ps.committed, &dm, 0, 0);
+        defer a.free(got_k);
+        try t.expectEqualSlices(i64, &ks, got_k);
+    }
+
+    // 3. Mixed-codec input (RG 0 SNAPPY + RG 1 ZSTD): null keeps both, SNAPPY recompresses only RG 1, GZIP recompresses both.
+    for ([_]?schema.CompressionCodec{ null, .SNAPPY, .GZIP }) |target_codec| {
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        ps.options.codec = target_codec;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 8 * 1024 * 1024 });
+        const f0 = try makeFrameForRg(snappy_file, &snappy_meta, 0);
+        var offer0 = f0.offer;
+        offer0.frame.metadata = &f0.desc;
+        try s.write(s.ctx, offer0);
+        const f1 = try makeFrameForRg(zstd_file, &zstd_meta, 0);
+        var offer1 = f1.offer;
+        offer1.frame.metadata = &f1.desc;
+        try s.write(s.ctx, offer1);
+        try s.commit(s.ctx);
+
+        const expected_recompressed: usize = if (target_codec == null) 0 else if (target_codec.? == .SNAPPY) 2 else 4;
+        try t.expectEqual(expected_recompressed, ps.chunks_recompressed);
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(usize, 2), dm.row_groups.items.len);
+        const want0 = target_codec orelse .SNAPPY;
+        const want1 = target_codec orelse .ZSTD;
+        for (dm.row_groups.items[0].columns.items) |col| try t.expectEqual(want0, col.meta_data.?.codec);
+        for (dm.row_groups.items[1].columns.items) |col| try t.expectEqual(want1, col.meta_data.?.codec);
+        for (0..2) |rg_i| {
+            const got_k = try readInt64Chunk(a, ps.committed, &dm, rg_i, 0);
+            defer a.free(got_k);
+            try t.expectEqualSlices(i64, &ks, got_k);
+        }
+    }
+}
+
+test "parquet output: --codec refuses unsupported source codec before writing and cleans up on corrupt page" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+    const out_schema = [_]C.Field{
+        .{ .name = "rg_id", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+    };
+
+    const base = try makeTestParquet3Rgs(a, &out_schema);
+    defer a.free(base);
+    var src_meta = try metadata.open(a, base);
+    defer src_meta.deinit(a);
+
+    // 1. Unsupported source codec (BROTLI on column 1) must fail BEFORE writing any bytes to an irreversible target.
+    const Memory = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+    {
+        var brotli_meta = try metadata.open(a, base);
+        defer brotli_meta.deinit(a);
+        brotli_meta.row_groups.items[0].columns.items[1].meta_data.?.codec = .BROTLI;
+
+        var target: Memory = .{};
+        defer target.bytes.deinit(a);
+        var budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        const f = try makeFrameForRg(base, &brotli_meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+        try t.expectError(error.UnsupportedCodec, s.write(s.ctx, offer));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), target.bytes.items.len);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    }
+
+    // 2. Corrupt compressed page body fails decompression and releases all lease memory on abort.
+    {
+        const corrupt = try a.dupe(u8, base);
+        defer a.free(corrupt);
+        const cm = src_meta.row_groups.items[0].columns.items[0].meta_data.?;
+        const rng = fastpath.chunkRange(&cm, corrupt.len).?;
+        var r = thrift.Reader.init(corrupt[rng.start .. rng.start + rng.len]);
+        _ = try schema.PageHeader.read(&r);
+        // Flip every byte of the compressed Snappy body after the PageHeader.
+        for (corrupt[rng.start + r.pos .. rng.start + rng.len]) |*b| b.* ^= 0xFF;
+
+        var budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        const f = try makeFrameForRg(corrupt, &src_meta, 0);
+        var offer = f.offer;
+        offer.frame.metadata = &f.desc;
+        try t.expectError(error.DecompressionFailed, s.write(s.ctx, offer));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    }
+
+    // 3. Staged retry (abort -> begin) preserves options.codec across attempts on both raw and tile writes.
+    {
+        var budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        const ps = try ParquetSink.init(a, &out_schema, null);
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+
+        // Attempt 0 writes a row group then aborts.
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        const f0 = try makeFrameForRg(base, &src_meta, 0);
+        var offer0 = f0.offer;
+        offer0.frame.metadata = &f0.desc;
+        try s.write(s.ctx, offer0);
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+
+        // Attempt 1 restarts from byte 0 and must still recompress to ZSTD.
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, offer0);
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 2), ps.chunks_recompressed);
+
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(usize, 1), dm.row_groups.items.len);
+        for (dm.row_groups.items[0].columns.items) |col| {
+            try t.expectEqual(schema.CompressionCodec.ZSTD, col.meta_data.?.codec);
+        }
+        const got = try readInt64Chunk(a, ps.committed, &dm, 0, 0);
+        defer a.free(got);
+        try t.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, got);
     }
 }

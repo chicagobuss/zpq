@@ -906,7 +906,7 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
     }
 
     const refused: ?[]const u8 =
-        if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
+        if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
     if (refused) |flag| {
         diagnosticPrint("zpq query --spine: {s} is not supported yet\n", .{flag});
         return error.UnsupportedQuery;
@@ -957,6 +957,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
             .parquet => .parquet,
             .arrow => unreachable,
         },
+        .codec = options.codec,
         .fsync = options.fsync,
         .scan_all = options.scan_all,
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
@@ -2389,12 +2390,14 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
         try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
     }
 
-    // Every still-unimplemented option refused with UnsupportedQuery (or BadArgs for --bloom-filter without -o)
-    {
+    // --codec is supported for all output codecs (and accepted/ignored on text formats, matching today's CLI)
+    for ([_]schema.CompressionCodec{ .SNAPPY, .ZSTD, .GZIP, .LZ4_RAW, .UNCOMPRESSED }) |c| {
         var o = base;
-        o.codec = .ZSTD;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
+        o.codec = c;
+        try rejectUnsupportedSpineOptions(&o);
     }
+
+    // Every still-unimplemented option refused with UnsupportedQuery (or BadArgs for --bloom-filter without -o)
     {
         var o = base;
         o.parquet_version = .v1;

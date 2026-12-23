@@ -28,6 +28,10 @@ const Allocator = std.mem.Allocator;
 
 pub const parquet_rg_format = frame.format;
 pub const RawRowGroup = frame.RawRowGroup;
+pub const Element = schema.SchemaElement;
+/// Fixed Parquet output schema elements (`[0]` is root `"schema"`, `[1..]` match `out_schema` 1-to-1),
+/// settled before the first row from the plan's names/types/nullability and pass-through source storage.
+pub const Layout = []const schema.SchemaElement;
 pub const default_rg_rows: usize = 122_880;
 pub const default_rg_bytes: usize = 64 * 1024 * 1024;
 const min_rg_bytes: usize = 64 * 1024;
@@ -50,6 +54,8 @@ pub const ParquetSink = struct {
     /// Non-null only for `ParquetSink.init(a, ...)` heap/memory-backed test instances.
     fallback_alloc: ?Allocator = null,
     out_schema: C.Schema,
+    /// Fixed Parquet schema settled before the first row (immutable across attempts).
+    layout: ?Layout = null,
     /// External byte target when constructed via `initTarget`; null means use internal `mem_buf`.
     ext_target: ?Target = null,
     write_lock: std.Io.Mutex = .init,
@@ -63,7 +69,7 @@ pub const ParquetSink = struct {
 
     /// Attempt-scoped allocations (all backed by `self.alloc()`, freed on BOTH `commit` and `abort`).
     footer_arena: ?std.heap.ArenaAllocator = null,
-    source_schema: ?[]schema.SchemaElement = null,
+    out_elems: ?[]schema.SchemaElement = null,
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
     cur_tiles: ?rows.RowSet = null,
     ends: Ends = .{},
@@ -76,7 +82,7 @@ pub const ParquetSink = struct {
     dirty: bool = false,
     needs_reset: bool = false,
 
-    /// Backing buffer for `ParquetSink.init(a, out_schema)` (allocated on `fallback_alloc`, external to `Lease`).
+    /// Backing buffer for `ParquetSink.init(a, out_schema, layout)` (allocated on `fallback_alloc`, external to `Lease`).
     mem_buf: std.ArrayList(u8) = .empty,
     /// Final committed Parquet bytes (slice into `mem_buf` for `init()`, empty for `initTarget()`).
     committed: []const u8 = &.{},
@@ -86,19 +92,21 @@ pub const ParquetSink = struct {
     tile_rgs_encoded: usize = 0,
 
     /// Streaming sink writing directly to `target` (stack-allocatable; zero heap allocation for the struct).
-    pub fn initTarget(out_schema: C.Schema, target: Target) ParquetSink {
+    pub fn initTarget(out_schema: C.Schema, layout: ?Layout, target: Target) ParquetSink {
         return .{
             .out_schema = out_schema,
+            .layout = layout,
             .ext_target = target,
         };
     }
 
     /// Convenience heap-allocated memory-backed sink for tests (`committed` holds the final Parquet bytes).
-    pub fn init(a: Allocator, out_schema: C.Schema) !*ParquetSink {
+    pub fn init(a: Allocator, out_schema: C.Schema, layout: ?Layout) !*ParquetSink {
         const self = try a.create(ParquetSink);
         self.* = .{
             .fallback_alloc = a,
             .out_schema = out_schema,
+            .layout = layout,
         };
         return self;
     }
@@ -176,8 +184,19 @@ pub const ParquetSink = struct {
         }
         if (self.footer_arena) |*fa| fa.deinit();
         self.footer_arena = null;
-        self.source_schema = null;
+        self.out_elems = null;
         self.lease = null;
+    }
+
+    fn resolvedSchema(self: *ParquetSink) ![]schema.SchemaElement {
+        if (self.out_elems) |elems| return elems;
+        const fa = self.footerAllocator();
+        const elems = if (self.layout) |lay|
+            try frame.cloneSchema(fa, lay)
+        else
+            try buildSchemaElements(fa, self.out_schema);
+        self.out_elems = elems;
+        return elems;
     }
 
     fn beginFn(ctx: *anyopaque, lease: C.Lease) anyerror!void {
@@ -246,21 +265,25 @@ pub const ParquetSink = struct {
     }
 
     fn writeRowGroup(self: *ParquetSink, f: C.Frame, g: *const frame.RawRowGroup) !void {
-        // Reject raw frames whose physical+logical+repetition schema disagrees with the settled output
-        // schema or with an earlier frame/tile RG (e.g. drifted glob files).
-        try checkFrameSchema(g.meta.schema.items, self.out_schema, self.source_schema);
+        const out_elems = try self.resolvedSchema();
+        // Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
+        try checkFrameSchema(g.meta.schema.items, self.out_schema, out_elems);
         try self.flushTiles();
         const fa = self.footerAllocator();
-        if (self.source_schema == null) self.source_schema = try frame.cloneSchema(fa, g.meta.schema.items);
 
         // Validate all chunk offsets, clone metadata, and reserve row_groups BEFORE emitting external bytes.
         const src_cols = g.rg.columns.items;
         try self.row_groups.ensureUnusedCapacity(self.alloc(), 1);
         const rg_clone = try frame.cloneRowGroup(fa, g.rg);
-        for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| {
+        for (src_cols, rg_clone.columns.items, self.out_schema) |*src_col, *dst_col, field| {
             _ = try chunkOf(f, g, src_col);
             if (fastpath.writerPolicy(src_col, g.meta) != .trust) {
                 if (dst_col.meta_data) |*dm| dm.statistics = null;
+            }
+            if (dst_col.meta_data) |*dm| {
+                const path = try fa.alloc([]const u8, 1);
+                path[0] = try fa.dupe(u8, field.name);
+                dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
             }
         }
 
@@ -287,10 +310,7 @@ pub const ParquetSink = struct {
 
         const a = self.alloc();
         const fa = self.footerAllocator();
-        if (self.source_schema == null) {
-            self.source_schema = try buildSchemaElements(fa, self.out_schema);
-        }
-        const out_elems = self.source_schema.?;
+        const out_elems = try self.resolvedSchema();
 
         var encode_arena = std.heap.ArenaAllocator.init(a);
         defer encode_arena.deinit();
@@ -306,6 +326,7 @@ pub const ParquetSink = struct {
                 any_null = true;
                 break;
             };
+            if (any_null and !nullable) return error.SchemaMismatch;
             const defs: ?[]const u32 = if (nullable and any_null) blk: {
                 const d = try aa.alloc(u32, n);
                 for (d, 0..) |*o, r| o.* = @intFromBool(tiles.value(ci, r) != null);
@@ -481,8 +502,7 @@ pub const ParquetSink = struct {
         try self.flushTiles();
         try self.ensureHeader();
 
-        const fa = self.footerAllocator();
-        const out_elems = if (self.source_schema) |ss| ss else try buildSchemaElements(fa, self.out_schema);
+        const out_elems = try self.resolvedSchema();
 
         var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
         defer footer_buf_arena.deinit();
@@ -595,6 +615,10 @@ fn samePhysicalAndLogical(a: *const schema.SchemaElement, b: *const schema.Schem
 fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
     const nullable = e.repetition_type != .REQUIRED;
     if (nullable != f.nullable) return false;
+    return storageMatchesField(e, f);
+}
+
+fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
     return switch (f.meaning) {
         .boolean => e.type == .BOOLEAN,
         .int => |i| blk: {
@@ -663,6 +687,65 @@ fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
     };
 }
 
+fn canEncodeAs(e: *const schema.SchemaElement, f: C.Field) bool {
+    return switch (f.meaning) {
+        .int96 => false,
+        .decimal => e.type == .INT32 or e.type == .INT64 or
+            (e.type == .FIXED_LEN_BYTE_ARRAY and (e.type_length orelse 0) >= 1 and (e.type_length orelse 0) <= 16),
+        .null_only => e.type == .INT32,
+        .boolean => e.type == .BOOLEAN,
+        .int => e.type == .INT32 or e.type == .INT64,
+        .float => |fl| switch (fl) {
+            .f16 => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 2,
+            .f32 => e.type == .FLOAT,
+            .f64 => e.type == .DOUBLE,
+        },
+        .date => e.type == .INT32,
+        .time => |cl| if (cl.unit == .millis) e.type == .INT32 else e.type == .INT64,
+        .timestamp => e.type == .INT64,
+        .text => e.type == .BYTE_ARRAY,
+        .binary => |b| if (b.fixed_len) |len|
+            e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == @as(i32, @intCast(len))
+        else
+            e.type == .BYTE_ARRAY,
+        .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16,
+        .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12,
+    };
+}
+
+/// Settle the Parquet output schema once before the first row: names, types, and nullability come from `out_schema`,
+/// while physical storage and annotations (e.g. FLBA decimals, GEOMETRY) come from matching pass-through sources.
+pub fn buildLayout(arena: Allocator, out_schema: C.Schema, sources: []const ?schema.SchemaElement) !Layout {
+    std.debug.assert(sources.len == out_schema.len);
+    const elems = try arena.alloc(schema.SchemaElement, out_schema.len + 1);
+    elems[0] = .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "schema",
+        .num_children = @intCast(out_schema.len),
+        .converted_type = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    for (out_schema, sources, elems[1..]) |field, src_opt, *dst| {
+        if (src_opt) |src| {
+            if (storageMatchesField(&src, field) and canEncodeAs(&src, field)) {
+                var e = src;
+                e.name = field.name;
+                e.repetition_type = if (field.nullable) .OPTIONAL else .REQUIRED;
+                e.num_children = null;
+                if (src.logical_type_raw.len > 0) e.logical_type_raw = try arena.dupe(u8, src.logical_type_raw);
+                dst.* = e;
+                continue;
+            }
+        }
+        dst.* = buildSchemaElement(field);
+    }
+    return elems;
+}
+
 fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElement {
     const elems = try aa.alloc(schema.SchemaElement, out_schema.len + 1);
     elems[0] = .{
@@ -676,114 +759,117 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
         .precision = null,
         .field_id = null,
     };
-    for (out_schema, elems[1..]) |f, *e| {
-        e.* = .{
-            .type = null,
-            .type_length = null,
-            .repetition_type = if (f.nullable) .OPTIONAL else .REQUIRED,
-            .name = f.name,
-            .num_children = null,
-            .converted_type = null,
-            .logical_type = null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        };
-        switch (f.meaning) {
-            .boolean => e.type = .BOOLEAN,
-            .int => |i| {
-                e.type = if (i.bits <= 32) .INT32 else .INT64;
-                if (i.bits < 32 or !i.signed) {
-                    e.logical_type = .{ .INTEGER = .{ .bitWidth = @intCast(i.bits), .isSigned = i.signed } };
-                    e.converted_type = switch (i.bits) {
-                        8 => if (i.signed) .INT_8 else .UINT_8,
-                        16 => if (i.signed) .INT_16 else .UINT_16,
-                        32 => .UINT_32,
-                        else => .UINT_64,
-                    };
-                }
+    for (out_schema, elems[1..]) |f, *e| e.* = buildSchemaElement(f);
+    return elems;
+}
+
+fn buildSchemaElement(f: C.Field) schema.SchemaElement {
+    var e: schema.SchemaElement = .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = if (f.nullable) .OPTIONAL else .REQUIRED,
+        .name = f.name,
+        .num_children = null,
+        .converted_type = null,
+        .logical_type = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    switch (f.meaning) {
+        .boolean => e.type = .BOOLEAN,
+        .int => |i| {
+            e.type = if (i.bits <= 32) .INT32 else .INT64;
+            if (i.bits < 32 or !i.signed) {
+                e.logical_type = .{ .INTEGER = .{ .bitWidth = @intCast(i.bits), .isSigned = i.signed } };
+                e.converted_type = switch (i.bits) {
+                    8 => if (i.signed) .INT_8 else .UINT_8,
+                    16 => if (i.signed) .INT_16 else .UINT_16,
+                    32 => .UINT_32,
+                    else => .UINT_64,
+                };
+            }
+        },
+        .float => |fl| switch (fl) {
+            .f16 => {
+                e.type = .FIXED_LEN_BYTE_ARRAY;
+                e.type_length = 2;
+                e.logical_type = .{ .FLOAT16 = .{} };
             },
-            .float => |fl| switch (fl) {
-                .f16 => {
-                    e.type = .FIXED_LEN_BYTE_ARRAY;
-                    e.type_length = 2;
-                    e.logical_type = .{ .FLOAT16 = .{} };
-                },
-                .f32 => e.type = .FLOAT,
-                .f64 => e.type = .DOUBLE,
-            },
-            .decimal => |d| {
-                if (d.precision <= 9) {
-                    e.type = .INT32;
-                } else if (d.precision <= 18) {
-                    e.type = .INT64;
-                } else {
-                    e.type = .FIXED_LEN_BYTE_ARRAY;
-                    e.type_length = 16;
-                }
-                e.precision = d.precision;
-                e.scale = d.scale;
-                e.converted_type = .DECIMAL;
-                e.logical_type = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } };
-            },
-            .text => {
-                e.type = .BYTE_ARRAY;
-                e.converted_type = .UTF8;
-                e.logical_type = .{ .STRING = .{} };
-            },
-            .binary => |b| {
-                if (b.fixed_len) |len| {
-                    e.type = .FIXED_LEN_BYTE_ARRAY;
-                    e.type_length = @intCast(len);
-                } else {
-                    e.type = .BYTE_ARRAY;
-                }
-                if (b.always_base64) e.logical_type = .{ .BSON = .{} };
-            },
-            .uuid => {
+            .f32 => e.type = .FLOAT,
+            .f64 => e.type = .DOUBLE,
+        },
+        .decimal => |d| {
+            if (d.precision <= 9) {
+                e.type = .INT32;
+            } else if (d.precision <= 18) {
+                e.type = .INT64;
+            } else {
                 e.type = .FIXED_LEN_BYTE_ARRAY;
                 e.type_length = 16;
-                e.logical_type = .{ .UUID = .{} };
-            },
-            .interval => {
+            }
+            e.precision = d.precision;
+            e.scale = d.scale;
+            e.converted_type = .DECIMAL;
+            e.logical_type = .{ .DECIMAL = .{ .scale = d.scale, .precision = d.precision } };
+        },
+        .text => {
+            e.type = .BYTE_ARRAY;
+            e.converted_type = .UTF8;
+            e.logical_type = .{ .STRING = .{} };
+        },
+        .binary => |b| {
+            if (b.fixed_len) |len| {
                 e.type = .FIXED_LEN_BYTE_ARRAY;
-                e.type_length = 12;
-                e.converted_type = .INTERVAL;
-            },
-            .date => {
-                e.type = .INT32;
-                e.converted_type = .DATE;
-                e.logical_type = .{ .DATE = .{} };
-            },
-            .time => |cl| {
-                e.type = if (cl.unit == .millis) .INT32 else .INT64;
-                e.logical_type = .{ .TIME = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-                if (cl.utc) e.converted_type = switch (cl.unit) {
-                    .millis => .TIME_MILLIS,
-                    .micros => .TIME_MICROS,
-                    .nanos => null,
-                };
-            },
-            .timestamp => |cl| {
-                e.type = .INT64;
-                e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-                if (cl.utc) e.converted_type = switch (cl.unit) {
-                    .millis => .TIMESTAMP_MILLIS,
-                    .micros => .TIMESTAMP_MICROS,
-                    .nanos => null,
-                };
-            },
-            .int96 => {
-                e.type = .INT64;
-                e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } };
-            },
-            .null_only => {
-                e.type = .INT32;
-                e.logical_type = .{ .UNKNOWN = .{} };
-            },
-        }
+                e.type_length = @intCast(len);
+            } else {
+                e.type = .BYTE_ARRAY;
+            }
+            if (b.always_base64) e.logical_type = .{ .BSON = .{} };
+        },
+        .uuid => {
+            e.type = .FIXED_LEN_BYTE_ARRAY;
+            e.type_length = 16;
+            e.logical_type = .{ .UUID = .{} };
+        },
+        .interval => {
+            e.type = .FIXED_LEN_BYTE_ARRAY;
+            e.type_length = 12;
+            e.converted_type = .INTERVAL;
+        },
+        .date => {
+            e.type = .INT32;
+            e.converted_type = .DATE;
+            e.logical_type = .{ .DATE = .{} };
+        },
+        .time => |cl| {
+            e.type = if (cl.unit == .millis) .INT32 else .INT64;
+            e.logical_type = .{ .TIME = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
+            if (cl.utc) e.converted_type = switch (cl.unit) {
+                .millis => .TIME_MILLIS,
+                .micros => .TIME_MICROS,
+                .nanos => null,
+            };
+        },
+        .timestamp => |cl| {
+            e.type = .INT64;
+            e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
+            if (cl.utc) e.converted_type = switch (cl.unit) {
+                .millis => .TIMESTAMP_MILLIS,
+                .micros => .TIMESTAMP_MICROS,
+                .nanos => null,
+            };
+        },
+        .int96 => {
+            e.type = .INT64;
+            e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } };
+        },
+        .null_only => {
+            e.type = .INT32;
+            e.logical_type = .{ .UNKNOWN = .{} };
+        },
     }
-    return elems;
+    return e;
 }
 
 fn timeUnit(u: C.Meaning.TimeUnit) schema.TimeUnit {
@@ -921,7 +1007,7 @@ fn runParquetCopySink(
     f2_desc: *const frame.RawRowGroup,
     f2_offer: C.Offer,
 ) !void {
-    const ps = try ParquetSink.init(a, out_schema);
+    const ps = try ParquetSink.init(a, out_schema, null);
     defer ps.deinit();
     const s = ps.sink();
 
@@ -958,7 +1044,7 @@ test "parquet output: raw whole-RG copy owns bytes/meta past reader deinit + OOM
 
     // 2. Lifetime proof: FREE src_meta AND src_bytes BEFORE commit()!
     // Also save expected compressed chunk bytes to verify zero-decode byte-for-byte identity.
-    const ps = try ParquetSink.init(a, &out_schema);
+    const ps = try ParquetSink.init(a, &out_schema, null);
     defer ps.deinit();
     const s = ps.sink();
 
@@ -1024,7 +1110,7 @@ test "parquet output: tiles between raw row groups, empty output, and abort" {
 
     // 1. The rows collected so far are written before a raw row group follows them
     {
-        const ps = try ParquetSink.init(a, &out_schema);
+        const ps = try ParquetSink.init(a, &out_schema, null);
         defer ps.deinit();
         const s = ps.sink();
 
@@ -1081,7 +1167,7 @@ test "parquet output: tiles between raw row groups, empty output, and abort" {
 
     // 2. Empty output -> valid 0-row Parquet
     {
-        const ps = try ParquetSink.init(a, &out_schema);
+        const ps = try ParquetSink.init(a, &out_schema, null);
         defer ps.deinit();
         try ps.sink().commit(ps.sink().ctx);
         var dm = try metadata.open(a, ps.committed);
@@ -1091,7 +1177,7 @@ test "parquet output: tiles between raw row groups, empty output, and abort" {
 
     // 3. Abort discards staged rows/frames and leaves the sink reusable for a retry attempt
     {
-        const ps = try ParquetSink.init(a, &out_schema);
+        const ps = try ParquetSink.init(a, &out_schema, null);
         defer ps.deinit();
         const s = ps.sink();
         const ids1 = [_]i64{ 1, 2 };
@@ -1114,7 +1200,7 @@ test "parquet output: refuses invalid frames and mismatched tiles with errors" {
         .{ .name = "rg_id", .meaning = .{ .int = .{} }, .nullable = false },
         .{ .name = "tag", .meaning = .text, .nullable = true },
     };
-    const ps = try ParquetSink.init(a, &out_schema);
+    const ps = try ParquetSink.init(a, &out_schema, null);
     defer ps.deinit();
     const s = ps.sink();
 
@@ -1145,6 +1231,24 @@ test "parquet output: refuses invalid frames and mismatched tiles with errors" {
         .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .int = &ids } } },
         .len = 1,
     } }));
+}
+
+test "parquet output: NULL in a REQUIRED column fails with SchemaMismatch" {
+    const a = std.testing.allocator;
+    const out_schema = [_]C.Field{
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const ps = try ParquetSink.init(a, &out_schema, null);
+    defer ps.deinit();
+    const s = ps.sink();
+    const vals = [_]i64{0};
+    try s.write(s.ctx, .{ .tile = .{
+        .columns = &.{.{ .valid = &.{0}, .data = .{ .int = &vals } }},
+        .len = 1,
+    } });
+    try std.testing.expectError(error.SchemaMismatch, s.commit(s.ctx));
+    try std.testing.expectEqual(@as(usize, 0), ps.bytes_written);
+    try std.testing.expect(!ps.dirty);
 }
 
 test "parquet output: a raw row group goes straight out, respects ledger, retries footer OOM with reset, and stops on irreversible PAR1 failure" {
@@ -1199,7 +1303,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         var dst: MemTarget = .{ .a = a };
         defer dst.deinit();
 
-        var ps = ParquetSink.initTarget(&out_schema, dst.target());
+        var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
         defer ps.deinit();
         const s = ps.sink();
 
@@ -1231,7 +1335,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         var dst: MemTarget = .{ .a = a };
         defer dst.deinit();
 
-        var ps = ParquetSink.initTarget(&out_schema, dst.target());
+        var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
         ps.rg_rows_limit = 2; // force flush every 2 rows
         defer ps.deinit();
         const s = ps.sink();
@@ -1266,7 +1370,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         var dst: MemTarget = .{ .a = a, .allow_reset = true };
         defer dst.deinit();
 
-        var ps = ParquetSink.initTarget(&out_schema, dst.target());
+        var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
         ps.rg_rows_limit = 2;
         defer ps.deinit();
         const s = ps.sink();
@@ -1315,7 +1419,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         var dst: MemTarget = .{ .a = a, .allow_reset = false, .fail_after_bytes = 4 };
         defer dst.deinit();
 
-        var ps = ParquetSink.initTarget(&out_schema, dst.target());
+        var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
         defer ps.deinit();
         const s = ps.sink();
         try t.expectEqual(C.Sink.Mode.irreversible, s.mode);
@@ -1348,7 +1452,7 @@ test "parquet output: where row groups end depends on the rows alone, and with m
             var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
             var target: Memory = .{};
             defer target.bytes.deinit(t.allocator);
-            var ps = ParquetSink.initTarget(&out_schema, .{ .ctx = &target, .write = Memory.write });
+            var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
             defer ps.deinit();
             const s = ps.sink();
             try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = lease });

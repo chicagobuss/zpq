@@ -55,6 +55,7 @@ pub const Query = struct {
     bound: c.Bound,
     plan: c.Plan,
     answer: c.Schema,
+    parquet_layout: parquet.Layout,
     transport: ?*Transport,
 
     /// `transport`: how to reach files that are not on this machine. `diag`: what an error was about.
@@ -127,6 +128,12 @@ pub const Query = struct {
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
+        const sources = try arena.alloc(?parquet.Element, q.answer.len);
+        for (sources, 0..) |*dst, slot| {
+            const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
+            dst.* = if (orig) |o| read.sourceElement(q.bound.sources[o.source.index()], o.column) else null;
+        }
+        q.parquet_layout = try parquet.buildLayout(arena, q.answer, sources);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
     }
@@ -183,6 +190,44 @@ pub const Query = struct {
     /// The names and types of the answer's columns.
     pub fn schema(q: *const Query) c.Schema {
         return q.answer;
+    }
+
+    /// Fixed Parquet schema settled before the first row from `q.schema()` and pass-through source storage.
+    pub fn parquetLayout(q: *const Query) parquet.Layout {
+        return q.parquet_layout;
+    }
+
+    /// Unlike `choose.Planner.origin`, which follows only the left side of a join because it uses the result to skip
+    /// rows, this follows both sides because it only looks up physical storage and annotations; nullability still comes
+    /// from the plan's schema.
+    fn originOf(
+        bound: *const c.Bound,
+        programs: *const Programs,
+        id: c.RelationId,
+        slot: usize,
+    ) ?struct { source: c.SourceId, column: c.ColumnId } {
+        const rel = bound.relations[id.index()];
+        return switch (rel.does) {
+            .source => |s| .{ .source = s.id, .column = s.columns[slot] },
+            .rows => |r| blk: {
+                const proj = r.project orelse break :blk originOf(bound, programs, rel.inputs[0], slot);
+                const prog = programs.of(proj[slot]);
+                break :blk if (prog.does == .column) originOf(bound, programs, rel.inputs[0], prog.does.column) else null;
+            },
+            .sort => originOf(bound, programs, rel.inputs[0], slot),
+            .join => blk: {
+                const lw = bound.relations[rel.inputs[0].index()].schema.len;
+                break :blk if (slot < lw)
+                    originOf(bound, programs, rel.inputs[0], slot)
+                else
+                    originOf(bound, programs, rel.inputs[1], slot - lw);
+            },
+            .window => if (slot < bound.relations[rel.inputs[0].index()].schema.len)
+                originOf(bound, programs, rel.inputs[0], slot)
+            else
+                null,
+            .group, .union_all => null,
+        };
     }
 
     /// Steps work with FLOAT16 as DOUBLE, and it is written as that too, unless whole row groups are copied.

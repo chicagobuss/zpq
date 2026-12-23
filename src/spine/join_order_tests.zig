@@ -21,7 +21,7 @@ fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
     for (table.k, 0..) |key, i| if (key != 0) {
         valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     };
-    const out = try parquet.ParquetSink.init(a, fields);
+    const out = try parquet.ParquetSink.init(a, fields, null);
     defer out.deinit();
     out.rg_rows_limit = 1000;
     const sink = out.sink();

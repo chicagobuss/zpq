@@ -40,7 +40,7 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
         x.* = @as(f64, @floatFromInt((i * 7919) % 1000)) / 8;
         if (i % 5 != 0) valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     }
-    const out = try parquet.ParquetSink.init(a, fields);
+    const out = try parquet.ParquetSink.init(a, fields, null);
     defer out.deinit();
     out.rg_rows_limit = rows_per_group;
     const sink = out.sink();

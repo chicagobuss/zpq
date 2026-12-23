@@ -55,3 +55,13 @@ pub fn address(src: C.Source, i: usize) store.Address {
     const path = if (src.paths.len == 0) src.name else src.paths[i];
     return .of(path);
 }
+
+/// Settled Parquet `SchemaElement` of source column `col` (file 0, already settled across all files by `describe`),
+/// or null for CSV or sources without a Parquet snapshot.
+pub fn sourceElement(src: C.Source, col: C.ColumnId) ?schema.SchemaElement {
+    const f = file(src, 0) orelse return null;
+    const meta = f.meta orelse return null;
+    var walk: schema.LeafIterator = undefined;
+    const leaf = meta.leafAt(col.index(), &walk) orelse return null;
+    return leaf.element.*;
+}

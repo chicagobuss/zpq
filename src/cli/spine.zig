@@ -187,7 +187,7 @@ fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag:
         },
         .parquet => {
             var dst: FdTarget = .{ .fd = std.Io.File.stdout().handle, .seekable = false };
-            var file = spine.parquet.ParquetSink.initTarget(q.schema(), dst.target());
+            var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
             defer file.deinit();
             return q.run(gpa, file.sink());
         },
@@ -232,7 +232,7 @@ fn toFile(
     const fd = publication.fd orelse return error.BadOutputUrl;
     const attempt = if (format == .parquet) blk: {
         var dst: FdTarget = .{ .fd = fd, .seekable = true };
-        var file = spine.parquet.ParquetSink.initTarget(q.schema(), dst.target());
+        var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
         defer file.deinit();
         break :blk try q.run(gpa, file.sink());
     } else blk: {
@@ -731,7 +731,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
 
     const writeTile = struct {
         fn go(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, schema: spine.contract.Schema, tile: spine.contract.Tile) !void {
-            const ps = try spine.parquet.ParquetSink.init(alloc, schema);
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
             const sink = ps.sink();
             try sink.write(sink.ctx, .{ .tile = tile });
@@ -1007,7 +1007,7 @@ test "spine cli: IN and NOT IN coerce mixed keys and preserve NULL semantics acr
 
     const writeOne = struct {
         fn go(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, schema: spine.contract.Schema, tile: ?spine.contract.Tile) !void {
-            const ps = try spine.parquet.ParquetSink.init(alloc, schema);
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
             defer ps.deinit();
             const sink = ps.sink();
             if (tile) |tl| try sink.write(sink.ctx, .{ .tile = tl });
@@ -1118,7 +1118,7 @@ test "spine cli: 100,000 coded text groups across 8 workers with no filter prese
         }
         std.debug.assert(row_i == rows_per_file);
 
-        const ps = try spine.parquet.ParquetSink.init(a, &schema);
+        const ps = try spine.parquet.ParquetSink.init(a, &schema, null);
         defer ps.deinit();
         const sink = ps.sink();
         try sink.write(sink.ctx, .{ .tile = .{

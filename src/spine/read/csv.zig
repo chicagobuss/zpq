@@ -64,7 +64,6 @@ pub const Batch = struct {
         return list.items;
     }
     pub fn offer(b: Batch, a: A, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
-        if (plan.mode == .raw) return error.UnsupportedFormat;
         const n = b.rows;
         // split already framed and counted every record, including quoted newlines.
         if (plan.columns.len == 0) {

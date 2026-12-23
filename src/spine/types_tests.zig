@@ -18,7 +18,7 @@ const frame = @import("../core/parquet/frame.zig");
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
-    const ps = try parquet_out.ParquetSink.init(a, fields);
+    const ps = try parquet_out.ParquetSink.init(a, fields, null);
     defer ps.deinit();
     const s = ps.sink();
     try s.write(s.ctx, .{ .tile = tile });
@@ -47,7 +47,7 @@ fn runParquet(a: std.mem.Allocator, sql: []const u8, copies: bool, workers: usiz
     var q: Query = undefined;
     try q.init(a, sql, .{ .workers = workers, .all_workers = true, .copies = copies }, null, null);
     defer q.deinit();
-    const ps = try parquet_out.ParquetSink.init(a, q.schema());
+    const ps = try parquet_out.ParquetSink.init(a, q.schema(), q.parquetLayout());
     defer ps.deinit();
     _ = try q.run(a, ps.sink());
     return .{
@@ -252,7 +252,7 @@ test "spine types: drifted DECIMAL glob (1.0 vs 1.00) in cuts, JOIN, and SELECT 
         const rg = &a_meta.row_groups.items[0];
         const span = (try fastpath.rowGroupByteRange(rg, a_bytes.len)).?;
         const desc: frame.RawRowGroup = .{ .meta = &a_meta, .rg = rg, .byte_origin = span.start };
-        const ps = try parquet_out.ParquetSink.init(a, &schema_b);
+        const ps = try parquet_out.ParquetSink.init(a, &schema_b, null);
         defer ps.deinit();
         const s = ps.sink();
         try t.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .frame = .{
@@ -312,7 +312,7 @@ test "spine types: whole row groups are copied between filtered ones, in order a
             continue;
         };
         defer q.deinit();
-        const ps = try parquet_out.ParquetSink.init(a, q.schema());
+        const ps = try parquet_out.ParquetSink.init(a, q.schema(), q.parquetLayout());
         defer ps.deinit();
         _ = q.run(a, ps.sink()) catch |err| {
             try t.expectEqual(error.ExceededMemoryBudget, err);
@@ -939,14 +939,17 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer a.free(got_grp);
         try t.expect(got_grp.len > 0);
 
-        // Raw copy preserves INT96 physical type; tile-encoded writes TIMESTAMP(NANOS).
+        // INT96 is never copied raw: both unfiltered and ordered outputs write INT64 TIMESTAMP(NANOS).
         const raw_pq = try runParquet(a, "SELECT * FROM 'ci/fixtures/parquet/mixed_int96.parquet'", true, 2);
         defer a.free(raw_pq.bytes);
-        try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+        try t.expectEqual(@as(usize, 0), raw_pq.raw_rgs);
+        try t.expectEqual(@as(usize, 1), raw_pq.tile_rgs);
         {
             var meta = try metadata.open(a, raw_pq.bytes);
             defer meta.deinit(a);
-            try t.expectEqual(schema.Type.INT96, meta.schema.items[1].type.?);
+            try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+            const lt = meta.schema.items[1].effectiveLogicalType().?.TIMESTAMP;
+            try t.expect(!lt.isAdjustedToUTC and lt.unit == .NANOS);
         }
         const enc_pq = try runParquet(a, "SELECT h, g FROM 'ci/fixtures/parquet/mixed_int96.parquet' ORDER BY g", false, 2);
         defer a.free(enc_pq.bytes);
@@ -2372,5 +2375,426 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
         const fail = (try p_mul_ov.firstFailure(mul_ov_proj[i], tile_mul_bad, scratch)).?;
         try t.expectEqual(@as(usize, 2), fail.row);
         try t.expectEqual(error.DecimalOverflow, fail.err);
+    }
+}
+
+fn writeCustomParquet(
+    a: std.mem.Allocator,
+    dir: std.Io.Dir,
+    name: []const u8,
+    elems: []const schema.SchemaElement,
+    num_rgs: usize,
+    rows_per_rg: usize,
+    buildChunk: anytype,
+) !void {
+    const thrift = @import("../core/thrift.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const magic = [_]u8{ 'P', 'A', 'R', '1' };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, &magic);
+
+    const n_cols = elems.len - 1;
+    var rgs: std.ArrayList(schema.RowGroup) = .empty;
+    var total_rows: i64 = 0;
+    for (0..num_rgs) |rg_i| {
+        const chunks = try aa.alloc(schema.ColumnChunk, n_cols);
+        for (0..n_cols) |ci| {
+            const enc = try buildChunk(aa, rg_i, rows_per_rg, ci, &elems[ci + 1]);
+            const pos: i64 = @intCast(out.items.len);
+            try out.appendSlice(a, enc.bytes);
+            var cm = enc.meta;
+            cm.data_page_offset += pos;
+            if (cm.dictionary_page_offset) |*d| d.* += pos;
+            chunks[ci] = .{ .file_path = null, .file_offset = pos, .meta_data = cm };
+        }
+        try rgs.append(aa, .{
+            .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(chunks),
+            .total_byte_size = fastpath.uncompressedBytes(chunks),
+            .num_rows = @intCast(rows_per_rg),
+        });
+        total_rows += @intCast(rows_per_rg);
+    }
+
+    const owned_elems = try aa.dupe(schema.SchemaElement, elems);
+    const fmd: schema.FileMetaData = .{
+        .version = 2,
+        .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(owned_elems),
+        .num_rows = total_rows,
+        .created_by = schema.ZPQ_CREATED_BY,
+        .row_groups = rgs,
+    };
+    var tw = thrift.Writer.init(aa);
+    defer tw.deinit();
+    try fmd.write(&tw);
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, @intCast(tw.bytes().len), .little);
+    try out.appendSlice(a, tw.bytes());
+    try out.appendSlice(a, &len_le);
+    try out.appendSlice(a, &magic);
+
+    var file = try dir.createFile(futex_io, name, .{ .truncate = true });
+    defer file.close(futex_io);
+    try file.writeStreamingAll(futex_io, out.items);
+}
+
+fn encodePlainPage(
+    aa: std.mem.Allocator,
+    elem: *const schema.SchemaElement,
+    num_values: usize,
+    payload: []const u8,
+) !@import("../core/writer/encoder.zig").EncodedColumn {
+    const thrift = @import("../core/thrift.zig");
+    var tw = thrift.Writer.init(aa);
+    defer tw.deinit();
+    const hdr: schema.PageHeader = .{
+        .type = .DATA_PAGE,
+        .uncompressed_page_size = @intCast(payload.len),
+        .compressed_page_size = @intCast(payload.len),
+        .crc = null,
+        .dictionary_page_header = null,
+        .data_page_header_v2 = null,
+        .data_page_header = .{
+            .num_values = @intCast(num_values),
+            .encoding = .PLAIN,
+            .definition_level_encoding = .RLE,
+            .repetition_level_encoding = .RLE,
+        },
+    };
+    try hdr.write(&tw);
+    const bytes = try std.mem.concat(aa, u8, &.{ tw.bytes(), payload });
+    const path = try aa.alloc([]const u8, 1);
+    path[0] = elem.name;
+    var encs = std.ArrayList(schema.Encoding).empty;
+    try encs.append(aa, .PLAIN);
+    return .{
+        .bytes = bytes,
+        .meta = .{
+            .type = elem.type.?,
+            .encodings = encs,
+            .path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path),
+            .codec = .UNCOMPRESSED,
+            .num_values = @intCast(num_values),
+            .total_uncompressed_size = @intCast(bytes.len),
+            .total_compressed_size = @intCast(bytes.len),
+            .data_page_offset = 0,
+            .dictionary_page_offset = null,
+            .index_page_offset = null,
+            .statistics = null,
+            .encoding_stats = null,
+        },
+        .bloom = &.{},
+        .pages = &.{},
+    };
+}
+
+test "spine types: Parquet layout fixes names, annotations, and storage before first row" {
+    const t = std.testing;
+    const a = t.allocator;
+    const encoder = @import("../core/writer/encoder.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Renamed raw copy across two files updates both footer schema names and row-group path_in_schema.
+    {
+        try tmp.dir.createDir(futex_io, "rename_two", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "rename_two", .{});
+        defer d.close(futex_io);
+        const s = [_]C.Field{
+            .{ .name = "t", .meaning = .text, .nullable = false },
+            .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+        };
+        try writeParquetFile(a, d, "a.parquet", &s, .{
+            .len = 2,
+            .columns = &.{ .{ .data = .{ .bytes = &.{ "one", "two" } } }, .{ .data = .{ .int = &.{ 1, 2 } } } },
+        });
+        try writeParquetFile(a, d, "b.parquet", &s, .{
+            .len = 2,
+            .columns = &.{ .{ .data = .{ .bytes = &.{ "three", "four" } } }, .{ .data = .{ .int = &.{ 3, 4 } } } },
+        });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "rename_two", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT t AS new_t, v AS new_v FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql);
+        const pq = try runParquet(a, sql, true, 2);
+        defer a.free(pq.bytes);
+        try t.expectEqual(@as(usize, 2), pq.raw_rgs);
+        try t.expectEqual(@as(usize, 0), pq.tile_rgs);
+
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        try t.expectEqualStrings("new_t", meta.schema.items[1].name);
+        try t.expectEqualStrings("new_v", meta.schema.items[2].name);
+        for (meta.row_groups.items) |rg| {
+            try t.expectEqualStrings("new_t", rg.columns.items[0].meta_data.?.path_in_schema.items[0]);
+            try t.expectEqualStrings("new_v", rg.columns.items[1].meta_data.?.path_in_schema.items[0]);
+        }
+
+        try d.writeFile(futex_io, .{ .sub_path = "out.parquet", .data = pq.bytes });
+        const out_path = try d.realPathFileAlloc(futex_io, "out.parquet", a);
+        defer a.free(out_path);
+        const rt_sql = try std.fmt.allocPrint(a, "SELECT new_t, new_v FROM '{s}' ORDER BY new_v", .{out_path});
+        defer a.free(rt_sql);
+        const got = try runJsonl(a, rt_sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings(
+            "{\"new_t\":\"one\",\"new_v\":1}\n{\"new_t\":\"two\",\"new_v\":2}\n{\"new_t\":\"three\",\"new_v\":3}\n{\"new_t\":\"four\",\"new_v\":4}\n",
+            got,
+        );
+    }
+
+    // 2. Copy vs non-copy parity across GEOMETRY, text, int64, FLBA(5) DECIMAL(9,2), and TIMESTAMP(MICROS), all renamed.
+    {
+        const geom_bytes = try std.Io.Dir.cwd().readFileAlloc(futex_io, "ci/fixtures/parquet/format_geometry.parquet", a, .limited(1 << 20));
+        defer a.free(geom_bytes);
+        var geom_meta = try metadata.open(a, geom_bytes);
+        defer geom_meta.deinit(a);
+        const geom_raw_lt = geom_meta.schema.items[1].logical_type_raw;
+        try t.expectEqual(schema.SchemaElement.RawLogicalType.GEOMETRY, geom_meta.schema.items[1].rawLogicalType().?);
+
+        const elems = [_]schema.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 5, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "geom", .num_children = null, .logical_type = .{ .UNKNOWN = .{} }, .logical_type_raw = geom_raw_lt, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "txt", .num_children = null, .converted_type = .UTF8, .logical_type = .{ .STRING = .{} }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "num", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 5, .repetition_type = .REQUIRED, .name = "dec", .num_children = null, .converted_type = .DECIMAL, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .scale = 2, .precision = 9, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "ts", .num_children = null, .converted_type = .TIMESTAMP_MICROS, .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .scale = null, .precision = null, .field_id = null },
+        };
+        const Builder = struct {
+            fn go(aa: std.mem.Allocator, _: usize, rows_n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+                const path = try aa.alloc([]const u8, 1);
+                path[0] = elem.name;
+                return switch (ci) {
+                    0, 1 => encoder.encodeColumn(aa, .{
+                        .values = .{ .string = .{ .values = &.{ "ab", "cd", "ef" } } },
+                        .schema_elem = elem,
+                        .path_in_schema = path,
+                        .dictionary_bloom = false,
+                    }),
+                    2 => encoder.encodeColumn(aa, .{
+                        .values = .{ .i64 = .{ .values = &.{ 1, 2, 3 } } },
+                        .schema_elem = elem,
+                        .path_in_schema = path,
+                        .dictionary_bloom = false,
+                    }),
+                    3 => blk: {
+                        const vals = try aa.alloc(i128, rows_n);
+                        vals[0] = 12345;
+                        vals[1] = -678;
+                        vals[2] = 0;
+                        break :blk encoder.encodeColumn(aa, .{
+                            .values = .{ .i128 = .{ .values = vals } },
+                            .schema_elem = elem,
+                            .path_in_schema = path,
+                            .dictionary_bloom = false,
+                        });
+                    },
+                    4 => encoder.encodeColumn(aa, .{
+                        .values = .{ .i64 = .{ .values = &.{ 1_700_000_000_000_000, 1_700_000_000_000_001, 1_700_000_000_000_002 } } },
+                        .schema_elem = elem,
+                        .path_in_schema = path,
+                        .dictionary_bloom = false,
+                    }),
+                    else => unreachable,
+                };
+            }
+        };
+        try writeCustomParquet(a, tmp.dir, "parity.parquet", &elems, 1, 3, Builder.go);
+        const path = try tmp.dir.realPathFileAlloc(futex_io, "parity.parquet", a);
+        defer a.free(path);
+
+        const sql_raw = try std.fmt.allocPrint(a, "SELECT geom AS g2, txt AS t2, num AS n2, dec AS d2, ts AS ts2 FROM '{s}'", .{path});
+        defer a.free(sql_raw);
+        const sql_enc = try std.fmt.allocPrint(a, "SELECT geom AS g2, txt AS t2, num AS n2, dec AS d2, ts AS ts2 FROM '{s}' WHERE num + 0 >= 0", .{path});
+        defer a.free(sql_enc);
+
+        const raw_pq = try runParquet(a, sql_raw, true, 2);
+        defer a.free(raw_pq.bytes);
+        const enc_pq = try runParquet(a, sql_enc, true, 2);
+        defer a.free(enc_pq.bytes);
+        try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+        try t.expectEqual(@as(usize, 0), raw_pq.tile_rgs);
+        try t.expectEqual(@as(usize, 0), enc_pq.raw_rgs);
+        try t.expectEqual(@as(usize, 1), enc_pq.tile_rgs);
+
+        var rm = try metadata.open(a, raw_pq.bytes);
+        defer rm.deinit(a);
+        var em = try metadata.open(a, enc_pq.bytes);
+        defer em.deinit(a);
+        try t.expectEqual(rm.schema.items.len, em.schema.items.len);
+        for (rm.schema.items[1..], em.schema.items[1..]) |re, ee| {
+            try t.expectEqualStrings(re.name, ee.name);
+            try t.expectEqual(re.type, ee.type);
+            try t.expectEqual(re.repetition_type, ee.repetition_type);
+            try t.expectEqual(re.type_length, ee.type_length);
+            try t.expectEqual(re.precision, ee.precision);
+            try t.expectEqual(re.scale, ee.scale);
+            try t.expectEqual(re.converted_type, ee.converted_type);
+            try t.expectEqualDeep(re.logical_type, ee.logical_type);
+            try t.expectEqualSlices(u8, re.logical_type_raw, ee.logical_type_raw);
+        }
+        try t.expectEqual(schema.SchemaElement.RawLogicalType.GEOMETRY, em.schema.items[1].rawLogicalType().?);
+
+        // Real fixture `format_geometry.parquet` renamed with and without LIMIT 2.
+        const g_raw = try runParquet(a, "SELECT v AS renamed FROM 'ci/fixtures/parquet/format_geometry.parquet'", true, 1);
+        defer a.free(g_raw.bytes);
+        const g_lim = try runParquet(a, "SELECT v AS renamed FROM 'ci/fixtures/parquet/format_geometry.parquet' LIMIT 2", true, 1);
+        defer a.free(g_lim.bytes);
+        try t.expectEqual(@as(usize, 1), g_raw.raw_rgs);
+        try t.expectEqual(@as(usize, 0), g_lim.raw_rgs);
+        var grm = try metadata.open(a, g_raw.bytes);
+        defer grm.deinit(a);
+        var glm = try metadata.open(a, g_lim.bytes);
+        defer glm.deinit(a);
+        try t.expectEqualStrings("renamed", grm.schema.items[1].name);
+        try t.expectEqualStrings("renamed", glm.schema.items[1].name);
+        try t.expectEqual(schema.SchemaElement.RawLogicalType.GEOMETRY, grm.schema.items[1].rawLogicalType().?);
+        try t.expectEqual(schema.SchemaElement.RawLogicalType.GEOMETRY, glm.schema.items[1].rawLogicalType().?);
+    }
+
+    // 3. Mixed cut + copied RGs for FLBA-backed DECIMAL(9,2), DECIMAL(18,2), and INT96 (all 4 filter shapes, 1 & 4 workers).
+    {
+        for ([_]struct { name: []const u8, prec: i32, width: i32 }{
+            .{ .name = "dec9_flba.parquet", .prec = 9, .width = 4 },
+            .{ .name = "dec18_flba.parquet", .prec = 18, .width = 8 },
+        }) |dc| {
+            const elems = [_]schema.SchemaElement{
+                .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+                .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "i", .num_children = null, .scale = null, .precision = null, .field_id = null },
+                .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = dc.width, .repetition_type = .REQUIRED, .name = "c", .num_children = null, .converted_type = .DECIMAL, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = dc.prec } }, .scale = 2, .precision = dc.prec, .field_id = null },
+            };
+            const Builder = struct {
+                fn go(aa: std.mem.Allocator, rg_i: usize, rows_n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+                    const path = try aa.alloc([]const u8, 1);
+                    path[0] = elem.name;
+                    if (ci == 0) {
+                        const vals = try aa.alloc(i64, rows_n);
+                        for (vals, 0..) |*v, r| v.* = @intCast(rg_i * rows_n + r);
+                        return encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = vals } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false });
+                    }
+                    const vals = try aa.alloc(i128, rows_n);
+                    for (vals, 0..) |*v, r| v.* = @intCast((rg_i * rows_n + r) * 25);
+                    return encoder.encodeColumn(aa, .{ .values = .{ .i128 = .{ .values = vals } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false });
+                }
+            };
+            try writeCustomParquet(a, tmp.dir, dc.name, &elems, 4, 10, Builder.go);
+            const path = try tmp.dir.realPathFileAlloc(futex_io, dc.name, a);
+            defer a.free(path);
+            for ([_]struct { where: []const u8, want_rows: i64 }{
+                .{ .where = "WHERE i >= 15", .want_rows = 25 },
+                .{ .where = "WHERE i < 25", .want_rows = 25 },
+                .{ .where = "WHERE i >= 0", .want_rows = 40 },
+                .{ .where = "WHERE i >= 1000", .want_rows = 0 },
+            }) |wc| {
+                const sql = try std.fmt.allocPrint(a, "SELECT i, c FROM '{s}' {s}", .{ path, wc.where });
+                defer a.free(sql);
+                for ([_]usize{ 1, 4 }) |workers| {
+                    const pq = try runParquet(a, sql, true, workers);
+                    defer a.free(pq.bytes);
+                    var meta = try metadata.open(a, pq.bytes);
+                    defer meta.deinit(a);
+                    try t.expectEqual(wc.want_rows, meta.num_rows);
+                    try t.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, meta.schema.items[2].type.?);
+                    try t.expectEqual(@as(?i32, dc.width), meta.schema.items[2].type_length);
+                }
+            }
+        }
+
+        // INT96: 4 row groups x 10 rows -> always INT64 TIMESTAMP(NANOS, utc=false) and raw_rgs == 0.
+        const int96_elems = [_]schema.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "i", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT96, .type_length = null, .repetition_type = .REQUIRED, .name = "c", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        };
+        const Int96Builder = struct {
+            fn go(aa: std.mem.Allocator, rg_i: usize, rows_n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+                if (ci == 0) {
+                    const buf = try aa.alloc(u8, rows_n * 8);
+                    for (0..rows_n) |r| {
+                        std.mem.writeInt(i64, buf[r * 8 ..][0..8], @intCast(rg_i * rows_n + r), .little);
+                    }
+                    return encodePlainPage(aa, elem, rows_n, buf);
+                }
+                const buf = try aa.alloc(u8, rows_n * 12);
+                for (0..rows_n) |r| {
+                    const row_id: i64 = @intCast(rg_i * rows_n + r);
+                    std.mem.writeInt(i64, buf[r * 12 ..][0..8], row_id * 1_000_000_000, .little);
+                    std.mem.writeInt(i32, buf[r * 12 + 8 ..][0..4], 2440588, .little);
+                }
+                return encodePlainPage(aa, elem, rows_n, buf);
+            }
+        };
+        try writeCustomParquet(a, tmp.dir, "int96_4rg.parquet", &int96_elems, 4, 10, Int96Builder.go);
+        const i96_path = try tmp.dir.realPathFileAlloc(futex_io, "int96_4rg.parquet", a);
+        defer a.free(i96_path);
+        for ([_]struct { where: []const u8, want_rows: i64 }{
+            .{ .where = "WHERE i >= 15", .want_rows = 25 },
+            .{ .where = "WHERE i < 25", .want_rows = 25 },
+            .{ .where = "WHERE i >= 0", .want_rows = 40 },
+            .{ .where = "WHERE i >= 1000", .want_rows = 0 },
+        }) |wc| {
+            const sql = try std.fmt.allocPrint(a, "SELECT i, c FROM '{s}' {s}", .{ i96_path, wc.where });
+            defer a.free(sql);
+            for ([_]usize{ 1, 4 }) |workers| {
+                const pq = try runParquet(a, sql, true, workers);
+                defer a.free(pq.bytes);
+                try t.expectEqual(@as(usize, 0), pq.raw_rgs);
+                var meta = try metadata.open(a, pq.bytes);
+                defer meta.deinit(a);
+                try t.expectEqual(wc.want_rows, meta.num_rows);
+                try t.expectEqual(schema.Type.INT64, meta.schema.items[2].type.?);
+                const lt = meta.schema.items[2].effectiveLogicalType().?.TIMESTAMP;
+                try t.expect(!lt.isAdjustedToUTC and lt.unit == .NANOS);
+            }
+        }
+    }
+
+    // 4. BYTE_ARRAY-backed DECIMAL(9,2) falls back to tile encoding (never refuses) and preserves exact values.
+    {
+        const ba_elems = [_]schema.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "i", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "d", .num_children = null, .converted_type = .DECIMAL, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .scale = 2, .precision = 9, .field_id = null },
+        };
+        const BaBuilder = struct {
+            fn go(aa: std.mem.Allocator, _: usize, rows_n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+                if (ci == 0) {
+                    const buf = try aa.alloc(u8, rows_n * 8);
+                    for (0..rows_n) |r| std.mem.writeInt(i64, buf[r * 8 ..][0..8], @intCast(r + 1), .little);
+                    return encodePlainPage(aa, elem, rows_n, buf);
+                }
+                var body: std.ArrayList(u8) = .empty;
+                // 12.34 (0x04d2) and -0.01 (0xff)
+                const raw0 = [_]u8{ 0x04, 0xd2 };
+                const raw1 = [_]u8{0xff};
+                for ([_][]const u8{ &raw0, &raw1 }) |bytes| {
+                    var len_le: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &len_le, @intCast(bytes.len), .little);
+                    try body.appendSlice(aa, &len_le);
+                    try body.appendSlice(aa, bytes);
+                }
+                return encodePlainPage(aa, elem, rows_n, body.items);
+            }
+        };
+        try writeCustomParquet(a, tmp.dir, "ba_dec.parquet", &ba_elems, 1, 2, BaBuilder.go);
+        const ba_path = try tmp.dir.realPathFileAlloc(futex_io, "ba_dec.parquet", a);
+        defer a.free(ba_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT i, d FROM '{s}'", .{ba_path});
+        defer a.free(sql);
+        const pq = try runParquet(a, sql, true, 2);
+        defer a.free(pq.bytes);
+        try t.expectEqual(@as(usize, 0), pq.raw_rgs);
+        try t.expectEqual(@as(usize, 1), pq.tile_rgs);
+        try tmp.dir.writeFile(futex_io, .{ .sub_path = "ba_dec_out.parquet", .data = pq.bytes });
+        const out_p = try tmp.dir.realPathFileAlloc(futex_io, "ba_dec_out.parquet", a);
+        defer a.free(out_p);
+        const rt_sql = try std.fmt.allocPrint(a, "SELECT i, d FROM '{s}' ORDER BY i", .{out_p});
+        defer a.free(rt_sql);
+        const got = try runJsonl(a, rt_sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"i\":1,\"d\":12.34}\n{\"i\":2,\"d\":-0.01}\n", got);
     }
 }

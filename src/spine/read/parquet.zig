@@ -120,9 +120,10 @@ pub const RowGroup = struct {
         return @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
     }
 
-    /// For a raw copy: the row group as it is in the file, if every row of it is wanted. `bytes` are those of its span.
+    /// For a raw copy: the row group as it is in the file, if every row of it is wanted and its storage can be copied
+    /// faithfully alongside encoded rows. `bytes` are those of its span.
     pub fn whole(g: RowGroup, a: A, bytes: []const u8, cuts: []const C.Cut) !?C.Offer {
-        if (g.segment.judge(cuts) != .every or column_types.converted(g.meta, null)) return null;
+        if (g.segment.judge(cuts) != .every or !canCopyMeta(g.meta)) return null;
         const raw = try a.create(frame.RawRowGroup);
         raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
         return .{ .frame = .{
@@ -139,6 +140,22 @@ pub const RowGroup = struct {
         return g.passed != null and forFilterOnly(plan, id);
     }
 };
+
+fn canCopyMeta(meta: *const schema.FileMetaData) bool {
+    if (column_types.converted(meta, null)) return false;
+    var leaves: schema.LeafIterator = .init(meta.schema.items);
+    while (leaves.next()) |leaf| {
+        const e = leaf.element;
+        if (e.type == .INT96) return false;
+        if (decimal.kindFromSchema(e) != null) {
+            if (e.type == .BYTE_ARRAY) return false;
+            if (e.type == .FIXED_LEN_BYTE_ARRAY and ((e.type_length orelse 0) < 1 or (e.type_length orelse 0) > 16))
+                return false;
+        }
+        if (e.isNullType() and e.type != .INT32) return false;
+    }
+    return true;
+}
 
 /// `n` rows that are all NULL.
 pub fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {

@@ -689,6 +689,8 @@ const Planner = struct {
             .source => |source| {
                 const s = p.sourceAt(source.id);
                 if (s.schema.len != width) return false;
+                // INT96 is always written as INT64 nanoseconds, never copied as pages.
+                for (s.schema) |field| if (field.meaning == .int96) return false;
                 // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
                 if (has_filter) {
                     for (s.schema) |field| if (field.meaning == .float and field.meaning.float == .f16) return false;

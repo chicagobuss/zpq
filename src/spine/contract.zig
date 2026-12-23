@@ -8,6 +8,7 @@
 //!     seal      then the keeper turns what it holds into a product that later phases read
 //!     cut       something a reader may leave out. SQL's LIMIT and OFFSET go by their own names
 const std = @import("std");
+const types = @import("../core/types.zig");
 
 /// A number into one of the query's lists. Each list has a type of its own, so a step's number can't be given where a
 /// relation's is asked for.
@@ -35,90 +36,10 @@ fn Id(comptime list: []const u8) type {
     };
 }
 
-/// Storage lane: all `work/` ever sees. Five physical layouts in tiles and row sets.
-pub const Lane = enum {
-    boolean,
-    int,
-    wide,
-    double,
-    bytes,
-
-    /// How many bytes a decoded value takes, not counting a text itself.
-    pub fn width(lane: Lane) usize {
-        return switch (lane) {
-            .boolean => @sizeOf(bool),
-            .int => @sizeOf(i64),
-            .wide => @sizeOf(i128),
-            .double => @sizeOf(f64),
-            .bytes => @sizeOf(Text),
-        };
-    }
-};
-
-/// Logical SQL/Parquet meaning of a column, carried on `Field` for `read/`, `meaning/`, and `output/`.
-pub const Meaning = union(enum) {
-    boolean,
-    int: Int,
-    float: Float,
-    decimal: Decimal,
-    date,
-    time: Clock,
-    timestamp: Clock,
-    int96,
-    text,
-    binary: Binary,
-    uuid,
-    interval,
-    null_only,
-
-    pub const Int = struct { bits: u8 = 64, signed: bool = true };
-    pub const Float = enum { f16, f32, f64 };
-    pub const Decimal = struct { precision: u8, scale: i8 };
-    pub const TimeUnit = enum { millis, micros, nanos };
-    pub const Clock = struct { unit: TimeUnit, utc: bool = true };
-    pub const Binary = struct { fixed_len: ?u32 = null, always_base64: bool = false };
-
-    pub const int8: Meaning = .{ .int = .{ .bits = 8, .signed = true } };
-    pub const int16: Meaning = .{ .int = .{ .bits = 16, .signed = true } };
-    pub const int32: Meaning = .{ .int = .{ .bits = 32, .signed = true } };
-    pub const int64: Meaning = .{ .int = .{ .bits = 64, .signed = true } };
-    pub const int128: Meaning = .{ .int = .{ .bits = 128, .signed = true } };
-    pub const uint8: Meaning = .{ .int = .{ .bits = 8, .signed = false } };
-    pub const uint16: Meaning = .{ .int = .{ .bits = 16, .signed = false } };
-    pub const uint32: Meaning = .{ .int = .{ .bits = 32, .signed = false } };
-    pub const uint64: Meaning = .{ .int = .{ .bits = 64, .signed = false } };
-    pub const float16: Meaning = .{ .float = .f16 };
-    pub const float32: Meaning = .{ .float = .f32 };
-    pub const float64: Meaning = .{ .float = .f64 };
-    pub const bytes: Meaning = .{ .binary = .{} };
-
-    pub fn lane(m: Meaning) Lane {
-        return switch (m) {
-            .boolean, .null_only => .boolean,
-            .int => |i| if (i.bits > 64 or (!i.signed and i.bits == 64)) .wide else .int,
-            .float => .double,
-            .decimal => |d| if (d.precision <= 18) .int else .wide,
-            .date, .time, .timestamp => .int,
-            .int96 => .wide,
-            .text, .binary, .uuid, .interval => .bytes,
-        };
-    }
-
-    pub fn eql(a: Meaning, b: Meaning) bool {
-        return std.meta.eql(a, b);
-    }
-};
-
-pub const Field = struct {
-    name: []const u8,
-    meaning: Meaning,
-    nullable: bool = false,
-
-    pub fn lane(f: Field) Lane {
-        return f.meaning.lane();
-    }
-};
-pub const Schema = []const Field;
+pub const Lane = types.Lane;
+pub const Meaning = types.Meaning;
+pub const Field = types.Field;
+pub const Schema = types.Schema;
 pub const Source = struct {
     name: []const u8,
     paths: []const []const u8 = &.{}, // empty means the single path in name

@@ -11,12 +11,12 @@ const Rule = struct { []const []const u8, []const []const u8 };
 
 const contract = "spine/contract.zig";
 const rules = [_]Rule{
-    .{ &.{contract}, &.{} },
+    .{ &.{contract}, &.{"core/types.zig"} },
     .{ &.{ "spine/stage.zig", "spine/stored.zig" }, &.{contract} },
-    // Expressions run on the evaluators of the older path, which describe a tile as a Parquet file: hence the schema.
+    // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
     .{
         &.{"spine/meaning/"},
-        &.{ contract, "spine/meaning/", "core/expr/", "core/filter/", "core/schema.zig", "core/diag.zig" },
+        &.{ contract, "spine/meaning/", "core/types.zig", "core/resolver.zig", "core/expr/", "core/filter/", "core/schema.zig", "core/diag.zig" },
     },
     .{ &.{ "spine/choose.zig", "spine/explain.zig" }, &.{ contract, "spine/meaning/programs.zig" } },
     // Globs and the types of a CSV file are still worked out inside the older path: hence the last two.

@@ -7,6 +7,7 @@
 //! keeps the signature in `Transport`, where its `open` finds it by the public name.
 const std = @import("std");
 const s3 = @import("s3.zig");
+const azure = @import("azure.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
@@ -29,10 +30,13 @@ pub const Transport = struct {
     tail: usize = 64 << 10,
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
+    arena: ?std.heap.ArenaAllocator = null,
+    secrets: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
 
     pub fn deinit(t: *Transport) void {
+        if (t.arena) |*arena| arena.deinit();
         const pool = t.pool orelse return;
         pool.deinit();
         t.gpa.destroy(pool);
@@ -40,6 +44,32 @@ pub const Transport = struct {
 
     pub fn of(ctx: ?*anyopaque) !*Transport {
         return @ptrCast(@alignCast(ctx orelse return error.NoTransport));
+    }
+
+    /// Allocator owned by this transport. Caller must hold `t.lock`.
+    pub fn storeAllocatorLocked(t: *Transport) A {
+        if (t.arena == null) t.arena = .init(t.gpa);
+        return t.arena.?.allocator();
+    }
+
+    /// Remember an address secret (such as a SAS query) under its secret-free `public_name`.
+    pub fn rememberSecret(t: *Transport, public_name: []const u8, secret: []const u8) !void {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (t.secrets.get(public_name)) |existing| {
+            if (std.mem.eql(u8, existing, secret)) return;
+        }
+        const a = t.storeAllocatorLocked();
+        const key = try a.dupe(u8, public_name);
+        const val = try a.dupe(u8, secret);
+        try t.secrets.put(a, key, val);
+    }
+
+    /// Look up the secret remembered for `public_name`, if any.
+    pub fn lookupSecret(t: *Transport, public_name: []const u8) ?[]const u8 {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        return t.secrets.get(public_name);
     }
 
     /// Connections are kept by host, so one pool serves every store and account.
@@ -59,6 +89,7 @@ pub const Transport = struct {
 /// One line for each store: its objects. The first store that owns a name gets it.
 const Store = union(enum) {
     s3: s3.Object,
+    azure: azure.Object,
 
     /// Settles the name and its credentials, and sends nothing.
     fn open(t: *Transport, path: []const u8) !Store {

@@ -1,0 +1,953 @@
+const std = @import("std");
+const t = std.testing;
+const C = @import("../contract.zig");
+const read = @import("../read.zig");
+const drive = @import("../drive.zig");
+const query = @import("../query.zig");
+const azure = @import("azure.zig");
+const FakeAzure = @import("../../io/fake_azure.zig").FakeAzure;
+const FakeS3 = @import("../../io/fake_s3.zig").FakeS3;
+const fs = @import("../../local_fs.zig");
+const test_skip = @import("../../test_skip.zig");
+const frontend = @import("../../frontend.zig");
+const Diag = @import("../../core/diag.zig").Diag;
+
+const az_url = "az://ctr/obj";
+
+const Fixture = struct {
+    server: FakeAzure,
+    bytes: []u8,
+    endpoint: [64]u8,
+    env: [3:null]?[*:0]const u8,
+    transport: read.Transport,
+
+    fn start(f: *Fixture) !void {
+        return f.serve("ci/fixtures/parquet/bloom_keys.parquet");
+    }
+
+    fn serve(f: *Fixture, path: []const u8) !void {
+        f.bytes = try fs.readFile(t.allocator, path);
+        errdefer t.allocator.free(f.bytes);
+        try f.server.start(t.allocator);
+        errdefer f.server.deinit();
+        f.server.account = "exampleaccount";
+        f.server.auth_mode = .shared_key;
+        f.server.expected_shared_key = "dGVzdC1zZWNyZXQta2V5LTAxMjM0NTY3ODlhYmNkZWY=";
+        try f.server.putBlob("ctr", "obj", f.bytes, null);
+        f.env = .{
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_KEY=dGVzdC1zZWNyZXQta2V5LTAxMjM0NTY3ODlhYmNkZWY=",
+            try std.fmt.bufPrintSentinel(&f.endpoint, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{f.server.port}, 0),
+        };
+        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &f.env } } };
+        f.transport.tail = 8; // most tests count what comes after the footers, matching remote_tests.zig
+    }
+
+    fn requests(f: *const Fixture) u32 {
+        return f.server.heads + f.server.gets;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.transport.deinit();
+        f.server.deinit();
+        t.allocator.free(f.bytes);
+    }
+};
+
+const fields: C.Schema = &.{.{ .name = "id", .meaning = .{ .int = .{} } }};
+const source = C.Source{ .name = az_url, .schema = fields, .replayable = true };
+fn plan(segments: usize) C.ReadPlan {
+    return .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 } };
+}
+
+fn within(lower: ?i64, upper: ?i64) C.Cut {
+    const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
+    return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
+}
+
+// Same verifier as remote_tests.zig: 8 row groups, row j in group g holds 16*j + 2*g.
+const Count = struct {
+    a: std.mem.Allocator,
+    workers: []Worker,
+    seen: std.atomic.Value(u32) = .init(0),
+    count: std.atomic.Value(i64) = .init(0),
+    result: [1]i64 = undefined,
+    columns: [1]C.Column = undefined,
+
+    pub const Worker = struct {
+        owner: *Count,
+
+        pub fn tile(w: *Worker, x: C.Tile) !C.Reply {
+            if (x.first != 0 or x.len != 500 or x.segment >= 8) return error.BadPosition;
+            const values = x.columns[0].data.int;
+            for (values, 0..) |v, j| if (v != 16 * j + 2 * x.segment) return error.WrongRow;
+            const bit = @as(u32, 1) << @intCast(x.segment);
+            const s = w.owner;
+            _ = s.count.fetchAdd(@intCast(x.len), .monotonic);
+            const seen = s.seen.fetchOr(bit, .acq_rel);
+            if (seen & bit != 0) return error.Replayed;
+            if (seen | bit != 255) return .{};
+            s.result[0] = s.count.load(.monotonic);
+            s.columns[0] = .{ .data = .{ .int = &s.result } };
+            return .{ .output = .{ .tile = .{ .len = 1, .columns = &s.columns } } };
+        }
+    };
+
+    fn start(_: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) !C.RunningStep {
+        const a = lease.allocator;
+        const s = try a.create(Count);
+        errdefer a.destroy(s);
+        s.* = .{ .a = a, .workers = try a.alloc(Worker, workers) };
+        for (s.workers) |*w| w.* = .{ .owner = s };
+        return @import("../stage.zig").running(Count, s);
+    }
+    pub fn seal(_: *Count) !C.Outcome {
+        return .streamed;
+    }
+    pub fn deinit(s: *Count) void {
+        s.a.free(s.workers);
+        s.a.destroy(s);
+    }
+    fn evaluate(_: *const anyopaque, _: C.ProgramId, _: C.Tile, _: C.Lease) !C.Column {
+        unreachable;
+    }
+    fn write(ctx: *anyopaque, x: C.Offer) !void {
+        const total: *i64 = @ptrCast(@alignCast(ctx));
+        total.* += x.tile.columns[0].data.int[0];
+    }
+    fn commit(_: *anyopaque) !void {}
+    fn abort(_: *anyopaque) void {}
+};
+
+const Dump = struct {
+    text: std.ArrayList(u8) = .empty,
+    tiles: usize = 0,
+
+    fn add(d: *Dump, a: std.mem.Allocator, x: C.Tile, from: usize) !void {
+        d.tiles += 1;
+        try t.expectEqual(from, x.first);
+        for (0..x.len) |i| {
+            for (x.columns) |col| {
+                if (col.valid.len != 0 and col.valid[i / 64] >> @intCast(i % 64) & 1 == 0) {
+                    try d.text.appendSlice(a, "NULL|");
+                    continue;
+                }
+                switch (col.data) {
+                    .bytes => |v| try d.text.print(a, "{x}|", .{v[i]}),
+                    .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[i]))}),
+                    .dictionary => |dict| switch (dict.values) {
+                        .bytes => |v| try d.text.print(a, "{x}|", .{v[dict.codes[i]]}),
+                        .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[dict.codes[i]]))}),
+                        inline else => |v| try d.text.print(a, "{}|", .{v[dict.codes[i]]}),
+                    },
+                    .omitted => return error.BadColumn,
+                    inline else => |v| try d.text.print(a, "{}|", .{v[i]}),
+                }
+            }
+            try d.text.append(a, '\n');
+        }
+    }
+
+    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
+        const room = if (p.window.bytes > 0) p.window.bytes else 64 << 20;
+        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = room }, src, p, 1, &.{});
+        defer r.deinit();
+        defer r.close();
+        var d: Dump = .{};
+        var n: usize = 0;
+        while (try r.segment(0, n, 0)) : (n += 1) {
+            var row: usize = 0;
+            while (try r.nextTile(0, .{})) |offer| {
+                try d.add(a, offer.tile, row);
+                row += offer.tile.len;
+                if (!again) continue;
+                r.pause(true);
+                try t.expectEqual(null, try r.nextTile(0, .{}));
+                r.pause(false);
+                try t.expect(try r.segment(0, n, row));
+            }
+        }
+        return d;
+    }
+};
+
+test "spine azure: driver pauses with 1 segment of credit, joins pumps and resumes at 1, 3 and 8 workers" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = .of(0), .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const steps = [_]C.Step{
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(1) } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .totals = &.{} } } },
+        };
+        const attempt: C.Attempt = .{
+            .steps = &steps,
+            .workers = workers,
+            .budget = .{ .peak = 4 << 20 },
+            .phases = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }},
+        };
+        const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
+        var run: C.Run = .{ .plan = &spec };
+        var total: i64 = 0;
+        try drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged });
+        try t.expectEqual(4000, total);
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+}
+
+test "spine azure: workers take turns under tight memory with S3 + 1 HEAD request count" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = .of(0), .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const steps = [_]C.Step{
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(8) } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .totals = &.{} } } },
+        };
+        var peak: usize = 256 << 10;
+        var least = peak;
+        while (peak > 0) : (peak -= 4 << 10) {
+            const attempt: C.Attempt = .{
+                .steps = &steps,
+                .workers = workers,
+                .budget = .{ .peak = peak },
+                .phases = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }},
+            };
+            const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
+            var run: C.Run = .{ .plan = &spec };
+            var total: i64 = 0;
+            const before_heads = f.server.heads;
+            const before_gets = f.server.gets;
+            if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged })) {
+                try t.expectEqual(4000, total);
+                // With tail = 8: 1 HEAD + 2 footer GETs + 8 row-group GETs (S3's 10 GETs + 1 HEAD).
+                if (peak >= 128 << 10) {
+                    try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
+                    try t.expectEqual(@as(u32, 10), f.server.gets - before_gets);
+                }
+                least = peak;
+            } else |err| {
+                try t.expectEqual(error.ExceededMemoryBudget, err);
+                try t.expectEqual(0, total);
+            }
+        }
+        try t.expect(least <= 128 << 10);
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+}
+
+test "spine azure: empty projection, cuts, best_first, coalescing, and filter-only omission match S3" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    const parquet = @import("parquet.zig");
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Empty projection: 1 HEAD + 2 GETs on open (tail = 8), 0 data GETs.
+    {
+        var p = plan(8);
+        p.columns = &.{};
+        const before_heads = f.server.heads;
+        const before_gets = f.server.gets;
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
+        try t.expectEqual(@as(u32, 2), f.server.gets - before_gets);
+        const after_open = f.requests();
+        r.pump();
+        var rows: usize = 0;
+        for (0..8) |i| {
+            try t.expect(try r.segment(0, i, 0));
+            const x = (try r.nextTile(0, .{})).?.tile;
+            try t.expectEqual(0, x.columns.len);
+            rows += x.len;
+            try t.expect(try r.nextTile(0, .{}) == null);
+        }
+        try t.expectEqual(4000, rows);
+        try t.expectEqual(after_open, f.requests());
+    }
+
+    // Cuts leave row groups 2..5: exactly 4 data GETs.
+    {
+        const all = [_]C.Cut{ within(7986, null), within(null, 11), within(7988, null) };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, plan(8), 1, &all);
+        defer r.deinit();
+        defer r.close();
+        const before = f.requests();
+        for (0..8) |i| {
+            try t.expect(try r.segment(0, i, 0));
+            const got = try r.nextTile(0, .{});
+            try t.expectEqual(i >= 2 and i <= 5, got != null);
+            if (got) |x| try t.expectEqual(@as(i64, @intCast(2 * i)), x.tile.columns[0].data.int[0]);
+            try t.expect(try r.nextTile(0, .{}) == null);
+        }
+        try t.expectEqual(@as(u32, 4), f.requests() - before);
+    }
+
+    // best_first reads one segment at a time in descending bound order, leaving pruned segments last.
+    const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(&f.transport, a, az_url);
+    {
+        const cuts = [_]C.Cut{within(null, 11)};
+        var p = plan(1);
+        p.window.jobs = 1;
+        p.best_first = .{ .column = .of(0), .direction = .desc, .nulls = .last };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts);
+        defer r.deinit();
+        defer r.close();
+        const before = f.requests();
+        for (0..8) |n| {
+            try t.expect(try r.segment(0, n, 0));
+            const offer = try r.nextTile(0, .{});
+            try t.expectEqual(n < 6, offer != null);
+            if (offer) |o| {
+                try t.expectEqual(5 - n, o.tile.segment);
+                try t.expectEqual(@as(i64, @intCast(2 * (5 - n))), o.tile.columns[0].data.int[0]);
+                try t.expect(try r.nextTile(0, .{}) == null);
+                try t.expectEqual(@as(u32, @intCast(n + 1)), f.requests() - before);
+            }
+            const best = r.vtable.rest.?(r.ctx, n).best;
+            const left: ?i64 = if (n < 5) @intCast(7984 + 2 * (4 - n)) else null;
+            try t.expectEqual(left, if (best) |one| one.data.int[0] else null);
+        }
+        try t.expect(!try r.segment(0, 8, 0));
+    }
+
+    // Coalescing and gap bridging match S3 GET counts and byte bounds.
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const Case = struct { columns: []const C.ColumnId, jobs: usize, gets: u32, gaps: bool = false };
+    for ([_]Case{
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
+        .{ .columns = &.{ .of(0), .of(1) }, .jobs = 16, .gets = 8 },
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1, .gets = 8, .gaps = true },
+        .{ .columns = &.{ .of(2), .of(0) }, .jobs = 1, .gets = 10, .gaps = true },
+    }) |case| {
+        const p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = case.columns,
+            .window = .{ .bytes = 1 << 20, .segments = 8, .jobs = case.jobs },
+        };
+        var wanted: usize = 0;
+        for (meta.row_groups.items, 0..) |*rg, i| {
+            wanted += (try parquet.RowGroup.init(a, meta, i, rg, f.bytes.len, p)).size();
+        }
+        const reqs = f.requests();
+        const bytes = f.server.get_bytes;
+        const want: Dump = try .all(a, null, near, p, false);
+        const got: Dump = try .all(a, &f.transport, src, p, false);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        try t.expectEqual(case.gets, f.requests() - reqs);
+        const read_bytes = f.server.get_bytes - bytes;
+        try t.expect(read_bytes <= 2 * wanted and read_bytes >= wanted);
+        try t.expectEqual(case.gaps, read_bytes > wanted);
+    }
+
+    // Filter-only column omitted when row group passes whole.
+    const cuts = [_]C.Cut{within(6, null)};
+    var pf = plan(8);
+    pf.columns = &.{ .of(1), .of(0) };
+    pf.cuts = &cuts;
+    pf.filter = .{ .program = .of(9), .only = &.{.of(0)} };
+    const rf = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, pf, 1, &cuts);
+    defer rf.deinit();
+    defer rf.close();
+    for (0..8) |g| {
+        const before = f.server.get_bytes;
+        try t.expect(try rf.segment(0, g, 0));
+        while (try rf.nextTile(0, .{})) |offer| {
+            try t.expectEqual(@as(?C.ProgramId, if (g >= 3) .of(9) else null), offer.tile.passed_filter);
+            try t.expectEqual(g >= 3, offer.tile.columns[1].data == .omitted);
+        }
+        try t.expectEqual(g >= 3, f.server.get_bytes - before < 3000);
+    }
+    try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+}
+
+test "spine azure: tail read, small object kept whole (< t.tail), and empty blob" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+
+    // 1. Mirror remote_tests.zig: footer takes 1 HEAD + 1 GET, short tail takes 1 HEAD + 2 GETs,
+    // and an object smaller than t.tail comes whole with 0 data GETs after open.
+    const Case = struct { tail: usize, open_heads: u32, open_gets: u32, all_gets: u32 };
+    for ([_]Case{
+        .{ .tail = 64 << 10, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 8 },
+        .{ .tail = 100, .open_heads = 1, .open_gets = 2, .all_gets = 2 + 8 },
+        .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 },
+    }) |case| {
+        var f: Fixture = undefined;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try f.start();
+        defer f.deinit();
+        f.transport.tail = case.tail;
+        const src = try read.describe(&f.transport, a, az_url);
+        try t.expectEqual(case.open_heads, f.server.heads);
+        try t.expectEqual(case.open_gets, f.server.gets);
+        var p = plan(8);
+        p.window.jobs = 1;
+        const file = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const near: Dump = try .all(a, null, file, p, false);
+        const far: Dump = try .all(a, &f.transport, src, p, false);
+        try t.expectEqualStrings(near.text.items, far.text.items);
+        try t.expectEqual(case.open_heads, f.server.heads);
+        try t.expectEqual(case.all_gets, f.server.gets);
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+
+    // 2. Object strictly smaller than default Transport.tail (64 KiB): dict_index_ok.parquet (217 bytes).
+    {
+        const small_path = "ci/fixtures/parquet/dict_index_ok.parquet";
+        var f: Fixture = undefined;
+        try f.serve(small_path);
+        defer f.deinit();
+        f.transport.tail = (read.Transport{ .gpa = t.allocator, .io = t.io, .env = .empty }).tail;
+        try t.expect(f.bytes.len < f.transport.tail);
+
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const near = try read.describe(null, a, small_path);
+        const far = try read.describe(&f.transport, a, az_url);
+        try t.expectEqual(@as(u32, 1), f.server.heads);
+        try t.expectEqual(@as(u32, 1), f.server.gets);
+        try t.expectEqual(@as(u64, f.bytes.len), f.server.get_bytes);
+        const snap = @import("snapshot.zig").file(far, 0).?;
+        try t.expect(snap.whole != null and snap.whole.?.len == f.bytes.len);
+
+        const cols = try a.alloc(C.ColumnId, near.schema.len);
+        for (cols, 0..) |*id, i| id.* = .of(i);
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = cols, .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 1 } };
+        const want: Dump = try .all(a, null, near, p, false);
+        const got: Dump = try .all(a, &f.transport, far, p, false);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        // Zero additional requests: served straight from obj.whole.
+        try t.expectEqual(@as(u32, 1), f.server.heads);
+        try t.expectEqual(@as(u32, 1), f.server.gets);
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+
+    // 3. Empty blob (0 bytes): no underflow, no doomed 416 GET, clean TooSmall on describe and SourceChanged when pinned.
+    {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        f.transport.tail = 64 << 10;
+        try f.server.putBlob("ctr", "empty.parquet", "", null);
+
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const before_heads = f.server.heads;
+        const before_gets = f.server.gets;
+        try t.expectError(error.TooSmall, read.describe(&f.transport, a, "az://ctr/empty.parquet"));
+        try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
+        try t.expectEqual(@as(u32, 0), f.server.gets - before_gets);
+
+        // Direct azure.Object.get(.last) on an empty blob returns an empty Part with total = 0, and .last = 0 is BadRange.
+        const obj = try azure.Object.open(&f.transport, "az://ctr/empty.parquet");
+        const part = try obj.get(a, .{ .last = 64 << 10 }, null, null);
+        try t.expectEqual(@as(usize, 0), part.total);
+        try t.expectEqual(@as(usize, 0), part.start);
+        try t.expectEqual(@as(usize, 0), part.bytes.len);
+        try t.expectError(error.BadRange, obj.get(a, .{ .last = 0 }, null, null));
+        try t.expectError(error.BadRange, obj.get(a, .{ .span = .{ .start = 0, .len = 0 } }, null, null));
+
+        // Replacing a described blob with an empty blob triggers SourceChanged on pinned reopen without footer snapshot.
+        var src = try read.describe(&f.transport, a, az_url);
+        src.opened = null;
+        try f.server.putBlob("ctr", "obj", "", null);
+        try t.expectError(error.SourceChanged, read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(2), 1, &.{}));
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+}
+
+test "spine azure: strips with pause/resume match local output across codecs and dictionaries" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    for ([_][]const u8{
+        "census_dictionary_review",
+        "count_certificate_dict",
+        "duckdb_v1_dictionary",
+        "duckdb_v2_dictionary",
+        "census_widefilter",
+        "topn_descending",
+    }) |name| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
+        var f: Fixture = undefined;
+        try f.serve(path);
+        defer f.deinit();
+        const near = try read.describe(null, a, path);
+        const far = try read.describe(&f.transport, a, az_url);
+        const columns = try a.alloc(C.ColumnId, near.schema.len);
+        for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
+        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns }, false);
+        for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
+            var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
+            if (codes) p.mode = .codes;
+            const strips = try Dump.all(a, &f.transport, far, p, bytes == 700);
+            try t.expectEqualStrings(whole.text.items, strips.text.items);
+        };
+        try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+    }
+}
+
+test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_if_match, and query attempts" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // With tail = 8: describe takes 1 HEAD + 2 GETs = 3 requests; open with snapshot takes 0.
+    var src = try read.describe(&f.transport, a, az_url);
+    try t.expect(src.remote and src.canReplayPinned());
+    try t.expectEqual(@as(u32, 1), f.server.heads);
+    try t.expectEqual(@as(u32, 2), f.server.gets);
+
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{});
+    defer r.deinit();
+    defer r.close();
+    try t.expectEqual(@as(u32, 3), f.requests());
+    try t.expect(try r.segment(0, 0, 0));
+    try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
+    try t.expectEqual(@as(u32, 4), f.requests());
+    try t.expect(try r.nextTile(0, .{}) == null);
+
+    // Replace blob mid-query: next range fails with SourceChanged (412 costs 0 payload bytes).
+    const before_bytes = f.server.get_bytes;
+    try f.server.putBlob("ctr", "obj", f.bytes[1..], null);
+    try t.expect(try r.segment(0, 1, 0));
+    try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+    try t.expectEqual(before_bytes, f.server.get_bytes);
+
+    // Open without cached footers sends described ETag on HEAD (0 payload bytes on 412).
+    src.opened = null;
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}));
+    try t.expectEqual(before_bytes, f.server.get_bytes);
+
+    // Server ignoring If-Match still fails with SourceChanged via ETag verification.
+    f.server.lock();
+    f.server.ignore_if_match = true;
+    f.server.unlock();
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}));
+    f.server.lock();
+    f.server.ignore_if_match = false;
+    f.server.unlock();
+
+    // Full spine.Query retry between two attempts (like query_tests.zig): unchanged succeeds on attempt 1,
+    // replaced between attempts fails with SourceChanged.
+    const Out = struct {
+        rows: std.ArrayList(i64) = .empty,
+        replace: bool,
+        server: *FakeAzure,
+        next_bytes: []const u8,
+        failed: bool = false,
+        full: std.atomic.Value(bool) = .init(false),
+
+        fn sink(out: *@This()) C.Sink {
+            return .{ .ctx = out, .mode = .resumable, .write = write, .commit = commit, .abort = abort };
+        }
+        fn write(ctx: *anyopaque, offer: C.Offer) !void {
+            const out: *@This() = @ptrCast(@alignCast(ctx));
+            for (offer.tile.columns[0].data.int, 0..) |row, lane| {
+                if (C.isSet(offer.tile.keep, lane)) try out.rows.append(t.allocator, row);
+            }
+            if (out.failed or out.full.load(.monotonic)) return;
+            if (out.replace) try out.server.putBlob("ctr", "obj", out.next_bytes, null);
+            out.full.store(true, .monotonic);
+        }
+        fn commit(_: *anyopaque) !void {}
+        fn abort(ctx: *anyopaque) void {
+            const out: *@This() = @ptrCast(@alignCast(ctx));
+            out.failed = true;
+            out.full.store(false, .monotonic);
+        }
+        fn allocator(out: *@This()) std.mem.Allocator {
+            return .{ .ptr = out, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn refuses(ctx: *anyopaque) bool {
+            const out: *@This() = @ptrCast(@alignCast(ctx));
+            return out.full.load(.monotonic);
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            return if (refuses(ctx)) null else t.allocator.rawAlloc(len, alignment, ret);
+        }
+        fn resize(ctx: *anyopaque, old: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+            return !(refuses(ctx) and len > old.len) and t.allocator.rawResize(old, alignment, len, ret);
+        }
+        fn remap(ctx: *anyopaque, old: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+            return if (refuses(ctx) and len > old.len) null else t.allocator.rawRemap(old, alignment, len, ret);
+        }
+        fn free(_: *anyopaque, old: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            t.allocator.rawFree(old, alignment, ret);
+        }
+    };
+
+    var want: [4000]i64 = undefined;
+    for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));
+
+    for ([_]bool{ false, true }) |replace| {
+        try f.server.putBlob("ctr", "obj", f.bytes, null);
+        for ([_]usize{ 2, 8 }) |workers| {
+            try f.server.putBlob("ctr", "obj", f.bytes, null);
+            var q: query.Query = undefined;
+            try q.init(t.allocator, "SELECT * FROM 'az://ctr/obj'", .{ .workers = workers, .memory = 64 << 20 }, &f.transport, null);
+            defer q.deinit();
+            var out: Out = .{ .replace = replace, .server = &f.server, .next_bytes = f.bytes[1..] };
+            defer out.rows.deinit(t.allocator);
+            const ran = q.run(out.allocator(), out.sink());
+            try t.expect(out.failed and out.rows.items.len > 0);
+            if (replace) {
+                try t.expectError(error.SourceChanged, ran);
+                try t.expect(out.rows.items.len < want.len);
+                try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
+            } else {
+                try t.expectEqual(@as(usize, 1), try ran);
+                try t.expectEqualSlices(i64, &want, out.rows.items);
+            }
+        }
+    }
+}
+
+test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connection, and zero SAS leaks (P1-1)" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    const bytes = try fs.readFile(t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+    defer t.allocator.free(bytes);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Lazy transport: local describe opens no pool; Azure without account/credentials refuses before opening a pool.
+    {
+        var empty_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+        defer empty_tr.deinit();
+        _ = try read.describe(&empty_tr, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        try t.expect(empty_tr.pool == null);
+        try t.expectError(error.BadS3Url, read.describe(&empty_tr, a, az_url));
+        try t.expect(empty_tr.pool == null);
+    }
+
+    // 2. SharedKey: az:// and abfss:// single + * glob share one connection and match S3 answers and GET counts
+    // (with +1 HEAD per opened file at default t.tail = 64 KiB).
+    {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        f.transport.tail = 64 << 10;
+        f.server.list_page_size = 2; // exercise <NextMarker> pagination
+        for ([_][]const u8{ "d/y b.parquet", "d/x.parquet", "d/x.csv", "d/below/x.parquet", "e/x.parquet" }) |key|
+            try f.server.putBlob("ctr", key, f.bytes, null);
+
+        const src_az = try read.describe(&f.transport, a, "az://ctr/d/*.parquet");
+        try t.expectEqual(@as(usize, 2), src_az.paths.len);
+        try t.expectEqualStrings("az://ctr/d/x.parquet", src_az.paths[0]);
+        try t.expectEqualStrings("az://ctr/d/y b.parquet", src_az.paths[1]);
+        try t.expectEqual(@as(u64, 8000), src_az.facts.?.rows.?);
+        try t.expectEqual(@as(usize, 1), f.server.conns);
+        try t.expectError(error.NoFiles, read.describe(&f.transport, a, "az://ctr/q/*.parquet"));
+
+        const src_abfs = try read.describe(&f.transport, a, "abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet");
+        try t.expectEqual(@as(usize, 2), src_abfs.paths.len);
+        try t.expectEqualStrings("abfss://ctr@exampleaccount.dfs.core.windows.net/d/x.parquet", src_abfs.paths[0]);
+        try t.expectEqualStrings("abfss://ctr@exampleaccount.dfs.core.windows.net/d/y b.parquet", src_abfs.paths[1]);
+        try t.expectEqual(@as(u64, 8000), src_abfs.facts.?.rows.?);
+
+        // Compare SQL query answers and request counts directly against FakeS3 on the same 2 files at 1, 3, 8 workers
+        // using default Transport.tail (64 KiB).
+        var s3_srv: FakeS3 = undefined;
+        try s3_srv.start(t.allocator);
+        defer s3_srv.deinit();
+        try s3_srv.serveBytes("d/x.parquet", bytes);
+        try s3_srv.serveBytes("d/y b.parquet", bytes);
+        var s3_ep: [64]u8 = undefined;
+        var s3_env = [4:null]?[*:0]const u8{
+            "AWS_ACCESS_KEY_ID=fake-access",
+            "AWS_SECRET_ACCESS_KEY=sk",
+            "AWS_REGION=us-east-1",
+            try std.fmt.bufPrintSentinel(&s3_ep, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{s3_srv.port}, 0),
+        };
+        var s3_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &s3_env } } };
+        defer s3_tr.deinit();
+
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const s3_before = s3_srv.gets;
+            const az_before_heads = f.server.heads;
+            const az_before_gets = f.server.gets;
+            var q_s3: query.Query = undefined;
+            try q_s3.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 's3://bkt/d/*.parquet' WHERE id < 200", .{ .workers = workers, .memory = 64 << 20 }, &s3_tr, null);
+            defer q_s3.deinit();
+            var s3_out: std.Io.Writer.Allocating = .init(t.allocator);
+            defer s3_out.deinit();
+            var s3_sink = query.jsonl.Sink.init(q_s3.schema(), &s3_out.writer);
+            _ = try q_s3.run(t.allocator, s3_sink.sink());
+
+            var q_az: query.Query = undefined;
+            try q_az.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 'abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet' WHERE id < 200", .{ .workers = workers, .memory = 64 << 20 }, &f.transport, null);
+            defer q_az.deinit();
+            var az_out: std.Io.Writer.Allocating = .init(t.allocator);
+            defer az_out.deinit();
+            var az_sink = query.jsonl.Sink.init(q_az.schema(), &az_out.writer);
+            _ = try q_az.run(t.allocator, az_sink.sink());
+
+            try t.expectEqualStrings(s3_out.written(), az_out.written());
+            // Exact same GET count as S3 (tail GETs + data GETs), plus 1 HEAD per opened file (2 files).
+            try t.expectEqual(s3_srv.gets - s3_before, f.server.gets - az_before_gets);
+            try t.expectEqual(@as(u32, 2), f.server.heads - az_before_heads);
+        }
+    }
+
+    // 3. Inline SAS over https:// (with spr=https,http before sig=): query, glob, explain, and errors never leak marker.
+    {
+        const marker = "SAS_MARKER_DO_NOT_PRINT";
+        const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=" ++ marker;
+        const base = "https://exampleaccount.blob.core.windows.net/ctr/";
+        const single_clean = base ++ "d/x.parquet";
+        const single_url = single_clean ++ "?" ++ sas;
+        const glob_clean = base ++ "d/*.parquet";
+        const glob_url = glob_clean ++ "?" ++ sas;
+
+        var fake: FakeAzure = undefined;
+        try fake.start(t.allocator);
+        defer fake.deinit();
+        fake.account = "exampleaccount";
+        fake.auth_mode = .sas;
+        fake.expected_sas = sas;
+        try fake.putBlob("ctr", "d/x.parquet", bytes, null);
+        try fake.putBlob("ctr", "d/y.parquet", bytes, null);
+
+        var ep: [64]u8 = undefined;
+        var env = [2:null]?[*:0]const u8{
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            try std.fmt.bufPrintSentinel(&ep, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0),
+        };
+        var tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+        defer tr.deinit();
+
+        // Source name and paths are secret-free for both single URL and * glob.
+        const src_glob = try read.describe(&tr, a, glob_url);
+        try t.expectEqualStrings(glob_clean, src_glob.name);
+        try t.expectEqual(@as(usize, 2), src_glob.paths.len);
+        try t.expectEqualStrings(base ++ "d/x.parquet", src_glob.paths[0]);
+        try t.expectEqualStrings(base ++ "d/y.parquet", src_glob.paths[1]);
+        try t.expect(std.mem.indexOf(u8, src_glob.name, marker) == null);
+        for (src_glob.paths) |p| try t.expect(std.mem.indexOf(u8, p, marker) == null);
+
+        // Full query + Explain + JSONL answer over https:// glob with SAS.
+        const sql_ok = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(id) AS s FROM '{s}' WHERE id < 100", .{glob_url});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql_ok, .{ .workers = 3, .memory = 64 << 20 }, &tr, null);
+        defer q.deinit();
+
+        var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);
+        defer exp_aw.deinit();
+        const explain: query.Explain = .{ .out = &exp_aw.writer, .programs = &q.programs };
+        try explain.meaning(q.bound);
+        try explain.planned(q.plan);
+        try t.expect(std.mem.indexOf(u8, exp_aw.written(), glob_clean) != null);
+        try t.expect(std.mem.indexOf(u8, exp_aw.written(), marker) == null);
+
+        var ans_aw: std.Io.Writer.Allocating = .init(t.allocator);
+        defer ans_aw.deinit();
+        var sink = query.jsonl.Sink.init(q.schema(), &ans_aw.writer);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqualStrings("{\"n\":100,\"s\":4900}\n", ans_aw.written());
+        try t.expect(std.mem.indexOf(u8, ans_aw.written(), marker) == null);
+
+        // Error cases with signed URL in SQL: syntax error right after URL, syntax error quoting URL, unknown column.
+        const Capture = struct {
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            fn write(msg: []const u8) void {
+                const n = @min(msg.len, buf.len - len);
+                @memcpy(buf[len..][0..n], msg[0..n]);
+                len += n;
+            }
+        };
+        const saved = frontend.diagnostic_fn;
+        frontend.diagnostic_fn = Capture.write;
+        defer frontend.diagnostic_fn = saved;
+
+        for ([_][]const u8{
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{single_url}),
+            try std.fmt.allocPrint(a, "SELECT * '{s}'", .{single_url}),
+            try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{single_url}),
+        }) |bad_sql| {
+            var diag: Diag = .{};
+            var bad_q: query.Query = undefined;
+            const err = if (bad_q.init(t.allocator, bad_sql, .{ .workers = 1 }, &tr, &diag)) |_|
+                return error.TestUnexpectedResult
+            else |e|
+                e;
+            Capture.len = 0;
+            frontend.queryError(err, &diag);
+            const msg = Capture.buf[0..Capture.len];
+            try t.expect(msg.len > 0);
+            try t.expect(std.mem.indexOf(u8, msg, marker) == null);
+        }
+    }
+}
+
+test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpressure match S3" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    const ledger = @import("../../core/ledger.zig");
+
+    // 1. Strip OOM at every allocation point resumes from the same row.
+    {
+        var f: Fixture = undefined;
+        try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
+        defer f.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try read.describe(&f.transport, a, az_url);
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 5000 } };
+        const want: Dump = try .all(a, &f.transport, src, p, false);
+        var failed: usize = 0;
+        var after: usize = 0;
+        while (true) : (after += 1) {
+            var short = std.testing.FailingAllocator.init(t.allocator, .{});
+            const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, &.{});
+            defer r.deinit();
+            defer r.close();
+            if (after % 2 == 1) {
+                r.pause(true);
+                r.pause(false);
+            }
+            short.fail_index = short.alloc_index + after / 2;
+            var got: Dump = .{};
+            var row: usize = 0;
+            try t.expect(try r.segment(0, 0, 0));
+            while (true) {
+                const offer = r.nextTile(0, .{}) catch |err| {
+                    try t.expectEqual(error.OutOfMemory, err);
+                    short.fail_index = std.math.maxInt(usize);
+                    r.pause(true);
+                    r.pause(false);
+                    try t.expect(try r.segment(0, 0, row));
+                    continue;
+                } orelse break;
+                try got.add(a, offer.tile, row);
+                row += offer.tile.len;
+            }
+            try t.expectEqual(@as(usize, 2048), row);
+            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+            if (!short.has_induced_failure) break;
+            failed += 1;
+        }
+        try t.expect(failed > 20);
+    }
+
+    // 2. Tight memory budget on topn_descending drops to strips and reports need().
+    {
+        var f: Fixture = undefined;
+        try f.serve("ci/fixtures/parquet/topn_descending.parquet");
+        defer f.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try read.describe(&f.transport, a, az_url);
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
+        const want: Dump = try .all(a, &f.transport, src, p, false);
+        var whole: usize = 0;
+        var strips: usize = 0;
+        var refused: usize = 0;
+        var enough: usize = 0;
+        var need: usize = 0;
+        var limit: usize = 4 << 20;
+        while (limit > 0) : (limit -= 128 << 10) {
+            var budget: ledger.SharedBudget = .{ .limit = limit };
+            var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+            const before = f.server.get_bytes;
+            defer std.debug.assert(budget.used.load(.monotonic) == 0);
+            const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
+            const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                refused += 1;
+                continue;
+            };
+            defer r.deinit();
+            defer r.close();
+            r.pause(true);
+            r.pause(false);
+            var got: Dump = .{};
+            var row: usize = 0;
+            try t.expect(try r.segment(0, 0, 0));
+            const full = while (r.nextTile(0, .{})) |offer| {
+                const x = (offer orelse break true).tile;
+                try got.add(a, x, row);
+                row += x.len;
+                if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
+            } else |err| blk: {
+                try t.expectEqual(error.OutOfMemory, err);
+                try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
+                r.close();
+                need = @max(need, r.need(0));
+                break :blk false;
+            };
+            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+            try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
+            if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
+            if (full) try t.expectEqual(@as(usize, 100_000), row);
+            if (full) enough = limit;
+        }
+        try t.expect(need <= enough and need >= 80_000);
+        try t.expect(whole > 0 and strips > 0 and refused > 0);
+    }
+
+    // 3. Tile lending backpressure between 2 workers.
+    {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const src = try read.describe(&f.transport, arena.allocator(), az_url);
+        const p = plan(8);
+        const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+        const rg = &meta.row_groups.items[0];
+        const g: @import("parquet.zig").RowGroup = try .init(arena.allocator(), meta, 0, rg, f.bytes.len, p);
+        const one = g.size() + g.decoded(p);
+        const Other = struct {
+            reader: C.Reader,
+            done: std.atomic.Value(bool) = .init(false),
+            got: anyerror!?C.Offer = null,
+
+            fn run(o: *@This()) void {
+                o.got = o.reader.nextTile(1, .{});
+                o.done.store(true, .release);
+            }
+        };
+        for ([_]usize{ one * 2, one * 100 }, [_]bool{ true, false }) |free, waits| {
+            const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{});
+            defer r.deinit();
+            defer r.close();
+            for (0..2) |w| try t.expect(try r.segment(w, w, 0));
+            try t.expect(try r.nextTile(0, .{}) != null);
+            var other: Other = .{ .reader = r };
+            const thread = try std.Thread.spawn(.{}, Other.run, .{&other});
+            if (waits) {
+                try std.Io.sleep(t.io, .fromMilliseconds(50), .awake);
+                try t.expect(!other.done.load(.acquire));
+                try t.expect(try r.nextTile(0, .{}) == null);
+            }
+            thread.join();
+            try t.expect(try other.got != null);
+        }
+    }
+}

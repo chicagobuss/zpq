@@ -72,6 +72,7 @@ pub const FakeAzure = struct {
     // Telemetry / fault injection
     heads: u32 = 0,
     gets: u32 = 0,
+    get_bytes: u64 = 0,
     puts: u32 = 0,
     put_blocks: u32 = 0,
     put_block_lists: u32 = 0,
@@ -79,6 +80,7 @@ pub const FakeAzure = struct {
     imds_calls: u32 = 0,
     not_modifieds: u32 = 0,
     suffix_rejections: u32 = 0,
+    ignore_if_match: bool = false,
     fail_next_status: u16 = 0,
     fail_next_code: []const u8 = "ServerBusy",
     fail_next_count: u32 = 0,
@@ -356,11 +358,12 @@ pub const FakeAzure = struct {
             return false;
         };
         const size = found.?.data.len;
+        const ignore_im = self.ignore_if_match;
         self.unlock();
 
-        if (req.header("If-Match")) |im| {
+        if (!ignore_im) if (req.header("If-Match")) |im| {
             if (!sameEtag(im, etag)) return sendHeadError(a, fd, 412, "ConditionNotMet");
-        }
+        };
         if (req.header("If-None-Match")) |inm| {
             if (sameEtag(inm, etag)) {
                 self.lock();
@@ -402,11 +405,12 @@ pub const FakeAzure = struct {
             self.unlock();
             return false;
         };
+        const ignore_im = self.ignore_if_match;
         self.unlock();
 
-        if (req.header("If-Match")) |im| {
+        if (!ignore_im) if (req.header("If-Match")) |im| {
             if (!sameEtag(im, etag)) return sendError(a, fd, 412, "ConditionNotMet", "The condition specified was not met.");
-        }
+        };
         if (req.header("If-None-Match")) |inm| {
             if (sameEtag(inm, etag)) {
                 self.lock();
@@ -429,6 +433,9 @@ pub const FakeAzure = struct {
             if (range_start >= data.len or end_inc < range_start) return sendError(a, fd, 416, "InvalidRange", "Range out of bounds");
             const clamped_end = @min(end_inc, data.len - 1);
             const slice = data[range_start .. clamped_end + 1];
+            self.lock();
+            self.get_bytes += slice.len;
+            self.unlock();
             const cr = std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ range_start, clamped_end, data.len }) catch return false;
             return sendResp(a, fd, 206, "Partial Content", &.{
                 .{ .name = "ETag", .value = etag },
@@ -436,6 +443,9 @@ pub const FakeAzure = struct {
             }, slice);
         }
 
+        self.lock();
+        self.get_bytes += data.len;
+        self.unlock();
         return sendResp(a, fd, 200, "OK", &.{.{ .name = "ETag", .value = etag }}, data);
     }
 

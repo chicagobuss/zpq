@@ -672,14 +672,24 @@ const Binder = struct {
 
     // ---- names ----
 
-    const Item = struct { node: *Node, name: []const u8 };
+    const Item = struct {
+        node: *Node,
+        name: []const u8,
+        /// What a column beside a `*` is called in its table.
+        column: ?[]const u8 = null,
+    };
 
-    /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced.
+    /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
+    /// a `*` nobody can say what a column is to be called, so there it takes a free name.
     fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
         var items: std.ArrayList(Item) = .empty;
+        const starred = for (list(columns)) |column| {
+            if (expression(column).kind == lp.LP_EXPR_STAR) break true;
+        } else false;
         for (list(columns)) |column| {
             const wrapped = column.kind == lp.LP_RESULT_COLUMN;
-            const node: *Node = if (wrapped) (try b.parts(column.u.result_column, &.{ "expr", "alias" })).expr else column;
+            if (wrapped) _ = try b.parts(column.u.result_column, &.{ "expr", "alias" });
+            const node = expression(column);
             if (node.kind == lp.LP_EXPR_STAR) {
                 const only: ?[]const u8 = if ((try b.parts(node.u.star, &.{"table"})).table) |table| unquoted(table) else null;
                 for (input.columns, 0..) |name, slot| {
@@ -687,20 +697,40 @@ const Binder = struct {
                     const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
                     _ = try b.becomes(one, slot);
                     try b.use(name);
-                    try items.append(b.arena, .{ .node = one, .name = name.column });
+                    const free = try b.freeName(items.items, name.column);
+                    try items.append(b.arena, .{ .node = one, .name = free, .column = name.column });
                 }
                 continue;
             }
             const alias = if (wrapped) column.u.result_column.alias else null;
-            const name = if (alias) |given|
-                unquoted(given)
-            else if (node.kind == lp.LP_EXPR_COLUMN_REF)
-                unquoted(node.u.column_ref.column)
-            else
-                try sql_names.of(b.arena, node);
-            try items.append(b.arena, .{ .node = node, .name = name });
+            var item: Item = .{ .node = node, .name = undefined };
+            if (alias) |given| {
+                item.name = unquoted(given);
+            } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
+                item.name = unquoted(node.u.column_ref.column);
+                if (starred) item.column = item.name;
+                if (starred) item.name = try b.freeName(items.items, item.name);
+            } else item.name = try sql_names.of(b.arena, node);
+            try items.append(b.arena, item);
         }
         return items.items;
+    }
+
+    fn expression(column: *Node) *Node {
+        return if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
+    }
+
+    /// `name`, or the first of `name_1`, `name_2` and so on that no item has, as DuckDB writes it to a file.
+    fn freeName(b: *Binder, items: []const Item, name: []const u8) ![]const u8 {
+        var free = name;
+        var n: usize = 0;
+        while (for (items) |item| {
+            if (std.ascii.eqlIgnoreCase(item.name, free)) break true;
+        } else false) {
+            n += 1;
+            free = try std.fmt.allocPrint(b.arena, "{s}_{d}", .{ name, n });
+        }
+        return free;
     }
 
     /// Replace every name under `node` by the slot it means. `items`: aliases that stand for their expression where no
@@ -776,16 +806,20 @@ const Binder = struct {
         return true;
     }
 
-    /// An item by its alias.
+    /// An item by its name. Two columns that are called the same in their tables stay two, whatever they are called here.
     fn pickName(b: *Binder, node: *Node, items: []const Item) !bool {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
         const name = unquoted(node.u.column_ref.column);
-        var found: ?*Node = null;
-        for (items) |item| if (std.ascii.eqlIgnoreCase(item.name, name)) {
-            if (found != null) return error.AmbiguousColumn;
-            found = item.node;
-        };
-        try b.standsFor(node, found orelse return false);
+        const found = for (items) |item| {
+            if (std.ascii.eqlIgnoreCase(item.name, name)) break item;
+        } else return false;
+        var alike: usize = 0;
+        for (items) |item| {
+            const other = if (found.column != null) item.column orelse item.name else item.name;
+            alike += @intFromBool(std.ascii.eqlIgnoreCase(other, name));
+        }
+        if (alike > 1) return error.AmbiguousColumn;
+        try b.standsFor(node, found.node);
         return true;
     }
 

@@ -671,6 +671,29 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     }
 }
 
+test "plan: beside a star, a column whose name is taken gets one of its own" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k", "k name rate k_1 name_1 rate_1" },
+        .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k_1, x.k", "k name rate k_1 name_1 rate_1" },
+        .{ "SELECT x.k, y.* FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY y.k", "k k_1 name rate" },
+        .{ "SELECT x.name AS k, y.* FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k", "k k_1 name rate" },
+        .{ "SELECT y.*, x.rate AS k_1, x.k FROM dim AS x JOIN dim AS y ON x.k = y.k", "k name rate k_1 k_2" },
+        .{ "SELECT *, * FROM dim", "k name rate k_1 name_1 rate_1" },
+        .{ "SELECT s.k_1 FROM (SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k) AS s", "k_1" },
+        .{ "SELECT * FROM (SELECT k, name AS K_1 FROM dim) AS x JOIN dim AS y ON x.k = y.k", "k K_1 k_2 name rate" },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0]);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (bound.relations[bound.root.index()].schema) |field| try names.append(arena.allocator(), field.name);
+        try t.expectEqualStrings(case[1], try std.mem.join(arena.allocator(), " ", names.items));
+    }
+}
+
 test "plan: names and positions that mean nothing, or two things, are refused" {
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "SELECT a FROM t ORDER BY 2", error.UnknownColumn, "2" },
@@ -678,7 +701,9 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         .{ "SELECT count(*) AS n FROM t GROUP BY 0", error.UnknownColumn, "0" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT nope FROM t AS s WHERE s.a = t.a)", error.UnknownColumn, "nope" },
         .{ "SELECT a, b AS A FROM t", error.DuplicateOutputColumn, "a" },
-        .{ "SELECT *, * FROM t", error.DuplicateOutputColumn, "a" },
+        .{ "SELECT x.k, y.k FROM dim AS x JOIN dim AS y ON x.k = y.k", error.DuplicateOutputColumn, "k" },
+        .{ "SELECT *, rate AS k FROM dim", error.DuplicateOutputColumn, "k" },
+        .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k", error.AmbiguousColumn, "" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "" },
         .{ "SELECT count(a, b) AS n FROM t", error.WrongArity, "" },
         // The condition would belong to a join, and there is none.

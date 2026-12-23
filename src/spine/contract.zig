@@ -385,10 +385,13 @@ pub const JoinTable = struct {
     membership: ?Membership = null,
 };
 pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable };
+/// A result that needs all input seals a product for a later arm to read,
+/// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };
 
-/// Consume output synchronously before acting on flow. On more the input
-/// remains borrowed across resume calls. A data error is terminal.
+/// For take, endBlock and resumeWork, consume output synchronously before
+/// acting on flow. On more the input remains borrowed across resume calls.
+/// A data error is terminal. Drain has separate rules below.
 pub const Reply = struct {
     /// Sticky through all downstream resumes. Finish this source tile from
     /// reserved progress space before pausing. Never replay a committed pair.
@@ -436,6 +439,9 @@ pub const Worker = struct {
     take: *const fn (*anyopaque, Offer) anyerror!Reply,
     resumeWork: *const fn (*anyopaque) anyerror!Reply,
     endBlock: *const fn (*anyopaque, u64) anyerror!Reply,
+    /// Drain only coordinates keeper state. Return next with empty feedback,
+    /// more for another round, or not_proven. Worker order cannot define row
+    /// order. The driver must reject output with error.UnexpectedDrainOutput.
     /// Each round calls every keeper worker once. The driver joins all calls,
     /// then repeats the entire round if any returned more. Never wait for
     /// another worker inside drain, since calls may run serially.

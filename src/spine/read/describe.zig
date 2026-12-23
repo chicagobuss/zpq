@@ -4,24 +4,21 @@ const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
 const csv = @import("../../engine/csv_write.zig");
-const remote = @import("remote.zig");
+const store = @import("object.zig");
 const A = std.mem.Allocator;
 
 pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cloud: ?*const remote.Transport = if (std.mem.startsWith(u8, name, "s3://"))
-        @ptrCast(@alignCast(transport orelse return error.NoTransport))
-    else
-        null;
-    const paths = if (cloud) |t| try remote.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
+    const cloud = if (store.isRemote(name)) try store.Transport.of(transport) else null;
+    const paths = if (cloud) |t| try store.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
     if (paths.len == 0) return error.NoFiles;
     const versions = try arena.alloc([]const u8, paths.len);
     var fields: []C.Field = &.{};
     for (paths, 0..) |path, i| {
         const next = if (cloud) |t| blk: {
             var meta: schema.FileMetaData = undefined;
-            const obj = try remote.Object.open(t, arena, path, &meta, null);
-            versions[i] = obj.etag;
+            const obj = try store.Object.open(t, arena, path, &meta, null);
+            versions[i] = obj.version;
             break :blk try parquetFields(arena, meta);
         } else blk: {
             const file = try fs.mapFile(path);

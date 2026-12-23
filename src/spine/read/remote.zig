@@ -1,94 +1,303 @@
-//! Driver-owned transport. A range lives in its segment arena until consumption or cancellation.
+//! Row groups from any store: fetched ahead under one window, paused and taken up again. What a store is, object.zig
+//! says. Range admission is ordered. Completion is independent. A worker has the same claim path
+//! as a pump, so no progress depends on a speculative task having started.
 const std = @import("std");
-const s3 = @import("../../io/s3.zig");
-const http = @import("../../io/http.zig");
-const metadata = @import("../../core/parquet/metadata.zig");
+const C = @import("../contract.zig");
+const io = @import("../../core/blocking.zig").io;
+const store = @import("object.zig");
+const Group = @import("parquet.zig").Group;
 const schema = @import("../../core/schema.zig");
-const A = std.mem.Allocator;
+const Arena = std.heap.ArenaAllocator;
+const Piece = struct {
+    object: store.Object,
+    group: Group,
+    state: enum { pending, fetching, ready, borrowed, done } = .pending,
+    skip: bool = false,
+    bytes: []u8 = &.{},
+    issued: usize = 0,
+    active: usize = 0,
+    err: ?anyerror = null,
+    failed_at: usize = std.math.maxInt(usize),
+};
+const Job = struct { piece: *Piece, offset: usize, len: usize };
+const Worker = struct { scratch: Arena, n: ?usize = null, from: usize = 0, borrowed: bool = false };
+const State = struct {
+    arena: Arena,
+    workers: []Worker = &.{},
+    pieces: []Piece = &.{},
+    plan: C.ReadPlan,
+    initial: C.Feedback,
+    lock: std.Io.Mutex = .init,
+    change: std.Io.Condition = .init,
+    closed: bool = false,
+    paused: bool = false,
+    front: usize = 0,
+    serial: bool = false,
+    jobs: usize = 0,
+    live: usize = 0,
+    bytes: usize = 0,
 
-pub const Transport = struct {
-    io: std.Io,
-    pool: s3.AnyPool,
-    credentials: s3.Credentials,
-
-    fn get(t: *const Transport, a: A, url: s3.Url, r: s3.Range, tag: ?[]const u8, into: ?[]u8) !http.Response {
-        const opts: s3.GetOpts = .{ .range = r, .if_match = tag, .into = into };
-        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, t.credentials, url, opts);
-        if (tag) |etag| {
-            if (resp.status == 404) return error.SourceChanged;
-            // It fails for another version alone: any other status passes here and is refused below.
-            (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
+    fn get(ctx: *anyopaque) *State {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn deinit(ctx: *anyopaque) void {
+        const r = get(ctx);
+        const a = r.arena.child_allocator;
+        for (r.pieces) |p| a.free(p.bytes);
+        for (r.workers) |*w| w.scratch.deinit();
+        r.arena.deinit();
+        a.destroy(r);
+    }
+    fn close(ctx: *anyopaque) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        r.closed = true;
+        r.change.broadcast(io);
+    }
+    fn pause(ctx: *anyopaque, on: bool) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        r.paused = on;
+        if (!on) {
+            // Joined. Keep the original validators, any deferred failure, and what has been fetched: it is
+            // read next, in cursor order. A request that ran out of memory says nothing about the data.
+            r.serial = true;
+            for (r.pieces, 0..) |*p, i| if (p.err) |err| if (err == error.OutOfMemory) r.forget(i);
         }
-        if (resp.status != 206) return error.BadResponse;
-        return resp;
+        r.change.broadcast(io);
+    }
+    fn giveBack(r: *State, w: *Worker) void {
+        if (w.borrowed) {
+            r.release(&r.pieces[w.n.?]);
+            w.borrowed = false;
+        }
+        w.n = null;
+    }
+    fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
+        const r = get(ctx);
+        const w = &r.workers[id];
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        if (r.paused) {
+            _ = w.scratch.reset(.free_all);
+            r.giveBack(w);
+            return true;
+        }
+        if (w.borrowed) return error.UnreleasedTile;
+        w.n = null;
+        if (n >= r.pieces.len or r.closed) return false;
+        w.n = n;
+        if (row > r.pieces[n].group.rg.num_rows) return error.BadCursor;
+        w.from = @intCast(row);
+        if (r.serial) r.front = n;
+        return true;
+    }
+    // All transitions except the transfer and decode run under lock. A canceled request
+    // still owns both its slot and the target until the last writer returns.
+    fn release(r: *State, p: *Piece) void {
+        std.debug.assert(p.active == 0);
+        if (p.bytes.len != 0) {
+            r.live -= 1;
+            r.bytes -= p.bytes.len;
+            r.arena.child_allocator.free(p.bytes);
+            p.bytes = &.{};
+        }
+        p.state = .done;
+        r.change.broadcast(io);
+    }
+    /// As if this piece had never been asked for.
+    fn forget(r: *State, i: usize) void {
+        const p = &r.pieces[i];
+        r.release(p);
+        r.front = @min(r.front, i);
+        p.issued = 0;
+        p.err = null;
+        p.failed_at = std.math.maxInt(usize);
+        p.state = .pending;
+    }
+    /// Make room for the only worker left, at the price of asking again later. False if nothing was held for later.
+    fn surrender(r: *State, n: usize) bool {
+        var any = false;
+        for (r.pieces, 0..) |*p, i| {
+            if (i == n or p.bytes.len == 0 or p.err != null or (p.state != .ready and p.state != .fetching)) continue;
+            r.forget(i);
+            any = true;
+        }
+        return any;
+    }
+    fn narrow(r: *State, fb: C.Feedback) void {
+        if (fb.cuts.len == 0) return;
+        for (r.pieces) |*p| {
+            if (p.state == .borrowed or p.state == .done or p.skip) continue;
+            if (p.group.segment.judge(&.{fb.cuts}) != .none) continue;
+            p.skip = true;
+            if (p.active == 0) r.release(p);
+        }
+    }
+    fn claim(r: *State, worker: ?usize) ?Job {
+        const win = r.plan.window;
+        const parallel = if (r.serial) 1 else @max(1, win.jobs);
+        if (r.jobs >= parallel) return null;
+        while (r.front < r.pieces.len) : (r.front += 1) {
+            const i = r.front;
+            const p = &r.pieces[i];
+            if (p.state != .pending and p.state != .fetching) continue;
+            if (p.skip or p.err != null) continue;
+            const n = p.group.bytes.len;
+            if (p.state == .fetching and p.issued == n) continue;
+            if (worker) |w| if (i != w) return null;
+            if (p.state == .pending) {
+                if (n > win.bytes) {
+                    p.err = error.WindowTooSmall;
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                }
+                if (n == 0) {
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                }
+                if (r.live >= win.segments or n > win.bytes - r.bytes) return null;
+                p.bytes = r.arena.child_allocator.alloc(u8, n) catch |err| {
+                    p.err = err;
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                };
+                r.bytes += n;
+                r.live += 1;
+                p.state = .fetching;
+            }
+            // Even one remaining segment can use more than one range request.
+            const split = r.serial or win.segments == 1 or n > win.bytes / 2;
+            const size = if (split) (n - 1) / parallel + 1 else n;
+            const j = Job{ .piece = p, .offset = p.issued, .len = @min(size, n - p.issued) };
+            p.issued += j.len;
+            if (p.issued == n) r.front += 1;
+            p.active += 1;
+            r.jobs += 1;
+            r.change.broadcast(io);
+            return j;
+        }
+        return null;
+    }
+    fn fetch(r: *State, j: Job) !void {
+        var scratch = Arena.init(r.arena.child_allocator);
+        defer scratch.deinit();
+        const p = j.piece;
+        _ = try p.object.fetch(scratch.allocator(), p.group.bytes.start + j.offset, p.bytes[j.offset..][0..j.len]);
+    }
+    fn transfer(r: *State, j: Job) void {
+        r.lock.unlock(io);
+        const result = r.fetch(j);
+        r.lock.lockUncancelable(io);
+        const p = j.piece;
+        r.jobs -= 1;
+        p.active -= 1;
+        result catch |err| {
+            if (j.offset < p.failed_at) {
+                p.err = err;
+                p.failed_at = j.offset;
+            }
+        };
+        if (p.active == 0) {
+            if (p.skip) r.release(p) else if (p.err != null or p.issued == p.bytes.len) p.state = .ready;
+        }
+        r.change.broadcast(io);
+    }
+    fn pump(ctx: *anyopaque) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        while (!r.closed and !r.paused and !r.serial) {
+            if (r.claim(null)) |job| {
+                r.transfer(job);
+                continue;
+            }
+            if (r.front == r.pieces.len) return;
+            r.change.waitUncancelable(io, &r.lock);
+        }
+    }
+    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
+        const r = get(ctx);
+        const w = &r.workers[id];
+        _ = w.scratch.reset(.free_all);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        const n = w.n orelse return null;
+        const p = &r.pieces[n];
+        if (!fb.stop and !r.closed and !r.paused) r.narrow(fb);
+        if (w.borrowed or r.paused or r.closed) {
+            r.giveBack(w);
+            return null;
+        }
+        if (fb.stop or w.from == p.group.rg.num_rows) {
+            p.skip = true;
+            if (p.active == 0) r.release(p);
+            w.n = null;
+            return null;
+        }
+        while (!r.closed and !r.paused) {
+            if (p.skip or p.state == .done) break;
+            if (p.state == .ready) {
+                if (p.err) |err| {
+                    if (err != error.OutOfMemory or !r.serial or !r.surrender(n)) return err;
+                    r.forget(n);
+                    continue;
+                }
+                p.state = .borrowed;
+                w.borrowed = true;
+                r.lock.unlock(io);
+                const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
+                const offer = p.group.offer(w.scratch.allocator(), r.plan, p.bytes, w.from, &cuts);
+                r.lock.lockUncancelable(io);
+                return offer catch |err| {
+                    // Nothing was handed out, so the piece can be decoded again.
+                    p.state = .ready;
+                    w.borrowed = false;
+                    if (err != error.OutOfMemory or !r.serial or !r.surrender(n)) return err;
+                    _ = w.scratch.reset(.free_all);
+                    continue;
+                };
+            }
+            if (r.claim(w.n)) |job| {
+                r.transfer(job);
+                continue;
+            }
+            if (p.state == .ready or r.serial and r.surrender(n)) continue;
+            if (r.serial) return error.OutOfMemory; // nobody is left to wait for
+            r.change.waitUncancelable(io, &r.lock);
+        }
+        w.n = null;
+        return null;
     }
 };
 
-pub const Object = struct {
-    transport: *const Transport,
-    url: s3.Url,
-    etag: []const u8,
-    len: usize,
-
-    pub fn open(t: *const Transport, a: A, path: []const u8, meta: *schema.FileMetaData, expected: ?[]const u8) !Object {
-        const url = try s3.Url.parse(path);
-        const suffix = try t.get(a, url, .suffix(8), expected, null);
-        const tag = suffix.header("ETag") orelse return error.MissingETag;
-        if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
-        const range = suffix.header("Content-Range") orelse return error.BadResponse;
-        const slash = std.mem.lastIndexOfScalar(u8, range, '/') orelse return error.BadResponse;
-        const len = try std.fmt.parseInt(usize, range[slash + 1 ..], 10);
-        if (len < 12) return error.TooSmall;
-        const obj = Object{ .transport = t, .url = url, .etag = tag, .len = len };
-        const tail = try obj.checked(suffix, len - 8, 8);
-        if (metadata.hasEncryptedFooter(tail)) return error.EncryptedFile;
-        if (!std.mem.eql(u8, tail[4..], "PAR1")) return error.BadMagic;
-        const n = std.mem.readInt(u32, tail[0..4], .little);
-        if (n > len - 12 or n == 0) return error.BadMetadata;
-        meta.* = try metadata.openFooter(a, try obj.fetch(a, len - 8 - n, try a.alloc(u8, n)));
-        return obj;
-    }
-    /// Fill `into` with the bytes from `start` on. The request itself lives in `a`.
-    pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
-        if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
-        const response = try obj.transport.get(a, obj.url, .span(start, start + into.len - 1), obj.etag, into);
-        return obj.checked(response, start, into.len);
-    }
-    fn checked(obj: Object, resp: http.Response, start: usize, n: usize) ![]const u8 {
-        var buf: [96]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&buf, "bytes {d}-{d}/{d}", .{ start, start + n - 1, obj.len });
-        if (resp.body.len != n or !std.mem.eql(u8, resp.header("Content-Range") orelse "", expected)) return error.BadResponse;
-        return resp.body;
-    }
-};
-
-// Use the driver's endpoint for listing too. Match the CLI's single basename star.
-pub fn expand(t: *const Transport, a: A, path: []const u8) ![]const []const u8 {
-    const star = std.mem.indexOfScalar(u8, path, '*') orelse {
-        const one = try a.alloc([]const u8, 1);
-        one[0] = try a.dupe(u8, path);
-        return one;
-    };
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;
-    if (star <= slash) return error.BadArgs;
-    const url = try s3.Url.parse(path);
-    const tail = path[star + 1 ..];
-    const prefix = url.key[0 .. url.key.len - tail.len - 1];
-    var client = try s3.Client.init(a, t.credentials, url.bucket);
-    defer client.deinit();
-    var out: std.ArrayList([]const u8) = .empty;
-    for (try s3.listAll(a, &client, prefix)) |entry| {
-        const key = entry.key;
-        if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
-        if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
-        if (key.len == 0 or key[key.len - 1] == '/') continue;
-        try out.append(a, try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key }));
-    }
-    if (out.items.len == 0) return error.NoFiles;
-    std.mem.sort([]const u8, out.items, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.lessThan(u8, left, right);
+pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, workers: usize, initial: C.Feedback) !C.Reader {
+    const t = try store.Transport.of(ctx);
+    if (plan.window.segments == 0) return error.WindowTooSmall;
+    const r = try lease.allocator.create(State);
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .initial = initial, .closed = initial.stop };
+    if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
+    errdefer State.deinit(r);
+    const a = r.arena.allocator();
+    const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
+    var pieces: std.ArrayList(Piece) = .empty;
+    for (paths, 0..) |path, i| {
+        const meta = try a.create(schema.FileMetaData);
+        const tag = if (src.versions.len == 0 or src.versions[i].len == 0) null else src.versions[i];
+        const obj = try store.Object.open(t, a, path, meta, tag);
+        for (meta.row_groups.items) |*rg| {
+            const group = try Group.init(meta, pieces.items.len, rg, obj.len, plan);
+            const skip = rg.num_rows == 0 or group.segment.judge(&.{initial.cuts}) == .none;
+            try pieces.append(a, .{ .object = obj, .group = group, .state = if (skip) .done else .pending });
         }
-    }.less);
-    return out.items;
+    }
+    r.pieces = pieces.items;
+    r.workers = try a.alloc(Worker, workers);
+    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
+    return .{ .ctx = r, .vtable = &.{ .segment = State.segment, .nextTile = State.next, .pump = State.pump, .pause = State.pause, .close = State.close, .deinit = State.deinit } };
 }

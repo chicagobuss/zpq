@@ -101,7 +101,7 @@ pub const LimitStore = struct {
 
     pub const Worker = struct {
         parent: *LimitStore,
-        emit_arena: std.heap.ArenaAllocator,
+        mask: Scratch,
         held: ?Waiting = null,
         emitting: bool = false,
 
@@ -231,8 +231,8 @@ pub const LimitStore = struct {
 
         const drop = skip.*;
         const take = @min(kept - drop, left.*);
-        _ = w.emit_arena.reset(.retain_capacity);
-        const aa = w.emit_arena.allocator();
+        w.mask.clear();
+        const aa = w.mask.allocator();
 
         if (input.keep.len == 0) {
             const end_lane = drop + take;
@@ -352,7 +352,7 @@ pub const LimitStore = struct {
         const a = self.allocator;
         for (self.workers) |*w| {
             if (w.held) |*h| h.deinit();
-            w.emit_arena.deinit();
+            w.mask.deinit();
         }
         a.free(self.workers);
         for (self.segments.items) |*seg| seg.deinit(a);
@@ -382,7 +382,7 @@ pub fn start(
     for (ws) |*w| {
         w.* = .{
             .parent = self,
-            .emit_arena = std.heap.ArenaAllocator.init(a),
+            .mask = .of(a, lease.bytes, workers),
         };
     }
 

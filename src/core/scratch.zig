@@ -27,8 +27,12 @@ pub const Scratch = struct {
         return .{ .a = a, .most = most, .small = .init(a) };
     }
     /// For one of `workers` that share `bytes`: together they keep no more than a small part of it between tiles.
+    ///
+    /// With little to share they keep nothing. What is kept is given back when memory runs out, so how much a query needs
+    /// would depend on when it does. The attempts whose sizes are fixed have to need the same at every limit.
     pub fn of(a: A, bytes: usize, workers: usize) Scratch {
-        return .init(a, bytes / 16 / @max(1, workers));
+        const most = bytes / 16 / @max(1, workers);
+        return .init(a, if (most > least) most else 0);
     }
     pub fn deinit(s: *Scratch) void {
         s.release();

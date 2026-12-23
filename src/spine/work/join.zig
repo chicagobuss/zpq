@@ -9,6 +9,7 @@ const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const R = @import("rows.zig");
 const JT = @import("join_table.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
 const default_out_cap: usize = R.block;
@@ -403,14 +404,14 @@ const BuildStore = struct {
         key_slots: []usize = &.{},
         runs: std.ArrayList(Run) = .empty,
         drains: usize = 0,
-        eval_arena: std.heap.ArenaAllocator,
+        eval_memory: Scratch,
 
-        fn init(store: *BuildStore, n: usize) !Worker {
+        fn init(store: *BuildStore, n: usize, workers: usize) !Worker {
             return .{
                 .store = store,
                 .n = n,
                 .payload = try HeldCols.initSchema(store.alloc, store.schema),
-                .eval_arena = .init(store.alloc),
+                .eval_memory = .of(store.alloc, store.lease_bytes, workers),
             };
         }
 
@@ -419,7 +420,7 @@ const BuildStore = struct {
             if (w.keys) |*k| k.deinit();
             if (w.key_slots.len > 0) w.store.alloc.free(w.key_slots);
             w.runs.deinit(w.store.alloc);
-            w.eval_arena.deinit();
+            w.eval_memory.deinit();
         }
 
         pub fn tile(w: *Worker, t: C.Tile) !Reply {
@@ -430,9 +431,9 @@ const BuildStore = struct {
             }
             if (!hasKept(t)) return .{};
 
-            _ = w.eval_arena.reset(.retain_capacity);
+            w.eval_memory.clear();
             const scratch: C.Lease = .{
-                .allocator = w.eval_arena.allocator(),
+                .allocator = w.eval_memory.allocator(),
                 .bytes = store.lease_bytes,
             };
             const key_cols = try scratch.allocator.alloc(C.Column, store.key_ids.len);
@@ -556,7 +557,7 @@ const BuildStore = struct {
             }
         }
         s.concat_alloced = true;
-        for (s.workers) |*w| _ = w.eval_arena.reset(.free_all);
+        for (s.workers) |*w| w.eval_memory.release();
     }
 
     fn copyBuild(s: *BuildStore, worker: usize) void {
@@ -829,7 +830,7 @@ pub fn startBuild(
         alloc.free(store.workers);
     }
     for (store.workers, 0..) |*w, n| {
-        w.* = try BuildStore.Worker.init(store, n);
+        w.* = try BuildStore.Worker.init(store, n, workers);
         built += 1;
     }
     return stage.running(BuildStore, store);
@@ -861,11 +862,11 @@ const ProbeStore = struct {
         cand_build: []usize,
         cand_cols: []C.Column,
         cand_b_rows: []u32,
-        key_arena: std.heap.ArenaAllocator,
-        eval_arena: std.heap.ArenaAllocator,
-        /// Owns the most recently emitted tile buffers; reset at the start of
+        key_memory: Scratch,
+        eval_memory: Scratch,
+        /// Owns the most recently emitted tile buffers; cleared at the start of
         /// `emit()`, never in `finishTile()`, so the reply stays valid downstream.
-        out_arena: std.heap.ArenaAllocator,
+        out_memory: Scratch,
         probe_key_cols: []C.Column = &.{},
         probe_hashes: R.Hashes = undefined,
         probe_matcher: R.Source.Matcher = undefined,
@@ -876,7 +877,7 @@ const ProbeStore = struct {
         match_idx: usize = 0,
         matched_any: bool = false,
 
-        fn init(store: *ProbeStore) !Worker {
+        fn init(store: *ProbeStore, workers: usize) !Worker {
             const alloc = store.alloc;
             const cap = store.out_cap;
             const needs_build_cols = store.out_schema.len > store.probe_col_count;
@@ -907,9 +908,9 @@ const ProbeStore = struct {
                 .cand_build = cand_build,
                 .cand_cols = cand_cols,
                 .cand_b_rows = cand_b_rows,
-                .key_arena = .init(alloc),
-                .eval_arena = .init(alloc),
-                .out_arena = .init(alloc),
+                .key_memory = .of(alloc, store.lease_bytes, workers),
+                .eval_memory = .of(alloc, store.lease_bytes, workers),
+                .out_memory = .of(alloc, store.lease_bytes, workers),
             };
         }
 
@@ -922,9 +923,9 @@ const ProbeStore = struct {
             if (w.cand_build.len > 0) alloc.free(w.cand_build);
             if (w.cand_cols.len > 0) alloc.free(w.cand_cols);
             if (w.cand_b_rows.len > 0) alloc.free(w.cand_b_rows);
-            w.key_arena.deinit();
-            w.eval_arena.deinit();
-            w.out_arena.deinit();
+            w.key_memory.deinit();
+            w.eval_memory.deinit();
+            w.out_memory.deinit();
         }
 
         pub fn tile(w: *Worker, t: C.Tile) !Reply {
@@ -939,9 +940,9 @@ const ProbeStore = struct {
                 w.out_ordinal = 0;
             }
 
-            _ = w.key_arena.reset(.retain_capacity);
+            w.key_memory.clear();
             const key_scratch: C.Lease = .{
-                .allocator = w.key_arena.allocator(),
+                .allocator = w.key_memory.allocator(),
                 .bytes = store.lease_bytes,
             };
             const pkeys = try key_scratch.allocator.alloc(C.Column, store.plan.keys.len);
@@ -984,8 +985,8 @@ const ProbeStore = struct {
                 w.cand_probe[i] = p_row;
                 w.cand_build[i] = br;
             }
-            _ = w.eval_arena.reset(.retain_capacity);
-            const a = w.eval_arena.allocator();
+            w.eval_memory.clear();
+            const a = w.eval_memory.allocator();
             const pt = try R.gather(a, .{ .columns = t.columns }, .{ .rows = w.cand_probe[0..n] }, .{ .copy_text = false });
             const bt = try R.gather(a, .{ .columns = store.index.payload_tile.columns }, .{ .rows = w.cand_build[0..n] }, .{ .copy_text = false });
             @memcpy(w.cand_cols[0..p_len], pt.columns);
@@ -1061,8 +1062,8 @@ const ProbeStore = struct {
                 std.debug.assert(!has_more);
                 return .{};
             }
-            _ = w.out_arena.reset(.retain_capacity);
-            const a = w.out_arena.allocator();
+            w.out_memory.clear();
+            const a = w.out_memory.allocator();
             const p_len = store.probe_col_count;
             var all_present = store.plan.kind != .left;
             if (!all_present and w.out_build.len > 0) {
@@ -1103,8 +1104,8 @@ const ProbeStore = struct {
         fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !Reply {
             w.borrowed = null;
             w.probe_key_cols = &.{};
-            _ = w.key_arena.reset(.retain_capacity);
-            _ = w.eval_arena.reset(.retain_capacity);
+            w.key_memory.clear();
+            w.eval_memory.clear();
             return w.emit(t, out_len, false);
         }
 
@@ -1320,7 +1321,7 @@ pub fn startProbeWith(
         alloc.free(store.workers);
     }
     for (store.workers) |*w| {
-        w.* = try ProbeStore.Worker.init(store);
+        w.* = try ProbeStore.Worker.init(store, workers);
         built += 1;
     }
     return stage.running(ProbeStore, store);

@@ -9,6 +9,7 @@ const jsonl = @import("output/jsonl.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const read = @import("read.zig");
+const Scratch = @import("../core/scratch.zig").Scratch;
 const work = @import("work.zig");
 const t = std.testing;
 const none = std.math.maxInt(usize);
@@ -69,6 +70,9 @@ const queries = [_][]const u8{
     "SELECT id, name FROM '{s}' ORDER BY x, id",
     "SELECT DISTINCT few FROM '{s}'",
     "SELECT count(DISTINCT name) AS n FROM '{s}'",
+    "SELECT a.id, b.name FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.x > 60",
+    "SELECT a.id, b.few FROM '{s}' a LEFT JOIN '{s}' b ON a.id = b.id * 2 AND b.x > a.x",
+    "SELECT b.few, count(*) AS n FROM '{s}' a JOIN '{s}' b ON a.name = b.name WHERE a.id < 30 GROUP BY b.few",
 };
 /// One name is certain to win, so this needs far fewer groups than there are names.
 const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC LIMIT 1";
@@ -166,6 +170,11 @@ fn prepare(a: std.mem.Allocator, tmp: anytype) ![queries.len][]const u8 {
     var out: [queries.len][]const u8 = undefined;
     for (&out, queries) |*sql, form| sql.* = try std.mem.replaceOwned(u8, a, form, "{s}", path);
     return out;
+}
+
+test "spine limits: a fixed attempt keeps nothing from one tile to the next" {
+    // It would be given back when memory runs out, and what the attempt needs would depend on when it does.
+    try t.expectEqual(0, Scratch.of(t.allocator, c.Lease.least_bytes, 1).most);
 }
 
 test "spine limits: a fixed attempt needs the same at every limit, and succeeds from there on" {

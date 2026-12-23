@@ -100,7 +100,9 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
         .rows => |rows| rows.tiles[n],
         .lookup => |table| table.rows.tiles[n],
         .groups => |groups| groups: {
-            _ = at.scratch.reset(.retain_capacity);
+            // Nothing is kept from one tile to the next: whether there is memory to keep depends on the limit, and what
+            // the last attempts need must not.
+            _ = at.scratch.reset(.free_all);
             const from = n * groups_per_segment;
             const len = @min(groups_per_segment, groups.len - from);
             break :groups try gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = s.lease.bytes });

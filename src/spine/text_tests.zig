@@ -98,7 +98,9 @@ test "spine text: it is the same whether the workers or the sink write the rows"
                 try t.expectEqual(ends, text_of(&bench, workers, peak, &diag, &got));
                 try t.expectEqualStrings(want.written(), got.written());
                 try t.expectEqualDeep(said.detail, diag.detail);
-                try t.expectEqual(1, bench.disk.opened.load(.monotonic));
+                // Where the workers hold more tiles than there is room for, the second attempt writes the missing rows.
+                const opened = bench.disk.opened.load(.monotonic);
+                try t.expect(opened <= @as(usize, if (workers <= room) 1 else 2));
             };
         };
         // Any allocation can fail. Then the next attempt goes on behind the last frame.

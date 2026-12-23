@@ -2043,3 +2043,34 @@ test "spine types: native ILIKE and NOT ILIKE filter Parquet rows without text r
     const q4 = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE lower(s) || '!' ILIKE 'ab!'", .{path});
     try t.expectEqualStrings("{\"s\":\"ab\"}\n", try runJsonl(a, q4, 2));
 }
+
+test "spine types: native :: casts run end-to-end on Parquet" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cols: C.Schema = &.{
+        .{ .name = "i", .meaning = C.Meaning.int64 },
+    };
+    try writeParquetFile(a, tmp.dir, "cast.parquet", cols, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 7, 42 } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "cast.parquet", a);
+    defer a.free(path);
+
+    const q = try std.fmt.allocPrint(
+        a,
+        "SELECT '2024-01-02'::DATE AS d, '2020-05-15'::TIMESTAMP - INTERVAL 10 DAY AS ts, i::DECIMAL(10, 2) AS dec, i::INT::VARCHAR AS v, i::DOUBLE PRECISION b, (-1)::VARCHAR AS neg FROM '{s}' ORDER BY i",
+        .{path},
+    );
+    try t.expectEqualStrings(
+        "{\"d\":19724,\"ts\":1588636800000000,\"dec\":7.00,\"v\":\"7\",\"b\":7,\"neg\":\"-1\"}\n{\"d\":19724,\"ts\":1588636800000000,\"dec\":42.00,\"v\":\"42\",\"b\":42,\"neg\":\"-1\"}\n",
+        try runJsonl(a, q, 2),
+    );
+}

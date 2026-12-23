@@ -295,6 +295,7 @@ static const LpKeyword lp_keywords[] = {
     { "POSITION",          8,  TK_POSITION },
     { "PRAGMA",            6,  TK_PRAGMA },
     { "PRECEDING",         9,  TK_PRECEDING },
+    { "PRECISION",         9,  TK_PRECISION },
     { "PRIMARY",           7,  TK_PRIMARY },
     { "QUARTER",           7,  TK_INTERVAL_UNIT },
     { "QUARTERS",          8,  TK_INTERVAL_UNIT },
@@ -635,6 +636,10 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
     case CC_DOLLAR:
     case CC_VARALPHA: {
         int n = 0;
+        if (z[0] == ':' && z[1] == ':') {
+            *tokenType = TK_CAST_OP;
+            return 2;
+        }
         testcase( z[0]=='$' );  testcase( z[0]=='@' );
         testcase( z[0]==':' );  testcase( z[0]=='#' );
         *tokenType = TK_VARIABLE;
@@ -652,8 +657,6 @@ int lp_get_token(const unsigned char *z, int *tokenType) {
                     *tokenType = TK_ILLEGAL;
                 }
                 break;
-            } else if (c == ':' && z[i + 1] == ':') {
-                i++;
             } else {
                 break;
             }
@@ -806,23 +809,38 @@ static int lp_peekRawToken(const unsigned char **pz) {
     return 0;
 }
 
+/* True when a single-quoted string token's trimmed body is non-empty and
+** has no internal space/tab, so INTERVAL '<body'> still requires a unit word. */
+static int stringHasNoSpace(const char *z, int n) {
+    if (n < 2 || z[0] != '\'' || z[n - 1] != '\'') return 0;
+    int start = 1;
+    int end = n - 1;
+    while (start < end && (z[start] == ' ' || z[start] == '\t')) start++;
+    while (end > start && (z[end - 1] == ' ' || z[end - 1] == '\t')) end--;
+    if (start == end) return 0;
+    for (int i = start; i < end; i++) {
+        if (z[i] == ' ' || z[i] == '\t') return 0;
+    }
+    return 1;
+}
+
 /*
 ** DATE, TIME, TIMESTAMP and TIMESTAMPTZ are typed literals only when not
-** preceded by `.` and followed (across spaces/comments) by a single-quoted
+** preceded by `.` or `::` and followed (across spaces/comments) by a single-quoted
 ** string literal. Everywhere else they stay ordinary identifiers.
 */
 static int analyzeTypedLitKeyword(const unsigned char *z, int lastToken) {
-    if (lastToken == TK_DOT) return TK_ID;
+    if (lastToken == TK_DOT || lastToken == TK_CAST_OP) return TK_ID;
     return lp_peekRawToken(&z) == TK_STRING ? TK_TYPED_LIT : TK_ID;
 }
 
 /*
-** INTERVAL starts an interval expression only when not preceded by `.` and
+** INTERVAL starts an interval expression only when not preceded by `.` or `::` and
 ** followed by a string literal, or by a numeric literal or parenthesized
 ** expression followed by an interval unit keyword.
 */
 static int analyzeIntervalKeyword(const unsigned char *z, int lastToken) {
-    if (lastToken == TK_DOT) return TK_ID;
+    if (lastToken == TK_DOT || lastToken == TK_CAST_OP) return TK_ID;
     int t = lp_peekRawToken(&z);
     if (t == TK_STRING) return TK_INTERVAL;
     if (t == TK_INTEGER || t == TK_FLOAT || t == TK_QNUMBER) {
@@ -922,6 +940,8 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
     if (!parser) return -1;
 
     int lastTokenParsed = -1;
+    int doubleCastReady = 0;     /* 1 immediately after `:: DOUBLE` */
+    int expectIntervalUnit = 0;  /* 1 immediately after `INTERVAL '<word>'` */
     const char *z = sql;
     LpPositionState position = { 0 };
 
@@ -961,6 +981,8 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
                 tokenType = analyzeTypedLitKeyword((const unsigned char *)&z[n], lastTokenParsed);
             } else if (tokenType == TK_INTERVAL) {
                 tokenType = analyzeIntervalKeyword((const unsigned char *)&z[n], lastTokenParsed);
+            } else if (tokenType == TK_PRECISION) {
+                tokenType = doubleCastReady ? TK_PRECISION : TK_ID;
             } else if (tokenType == TK_COMMENT) {
                 advance_pos(&ctx->cur_pos, z, n);
                 z += n;
@@ -982,6 +1004,18 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
                 break;
             }
         }
+
+        if (expectIntervalUnit) {
+            expectIntervalUnit = 0;
+            if (tokenType == TK_ID && n > 0 && z[0] != '"' && z[0] != '`' && z[0] != '[') {
+                tokenType = TK_INTERVAL_UNIT;
+            }
+        }
+        if (lastTokenParsed == TK_INTERVAL && tokenType == TK_STRING && stringHasNoSpace(z, n)) {
+            expectIntervalUnit = 1;
+        }
+        doubleCastReady = (lastTokenParsed == TK_CAST_OP && tokenType == TK_ID &&
+                           n == 6 && strncasecmp(z, "double", 6) == 0);
 
         LpToken token;
         token.z = z;
@@ -1036,6 +1070,8 @@ recover:
             parser = lp_ParserAlloc(malloc, ctx);
             if (!parser) return -1;
             lastTokenParsed = TK_SEMI;
+            doubleCastReady = 0;
+            expectIntervalUnit = 0;
             ctx->n_errors = 0;
             ctx->result = NULL;
             ctx->explain = 0;

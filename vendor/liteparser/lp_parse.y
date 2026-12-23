@@ -198,6 +198,7 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 %token ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST.
 %token INTDIV.
 %token INTERVAL_UNIT.
+%token CAST_OP.
 %token CONFLICT DATABASE DEFERRED DESC DETACH EACH END EXCLUSIVE EXPLAIN FAIL.
 %token OR AND NOT IS ISNOT MATCH LIKE_KW BETWEEN IN ISNULL NOTNULL NE EQ.
 %token GT LE LT GE ESCAPE.
@@ -234,6 +235,7 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 %left CONCAT PTR.
 %left COLLATE.
 %right BITNOT.
+%left CAST_OP.
 %nonassoc ON.
 
 // Token classes
@@ -1508,9 +1510,27 @@ term(A) ::= INTERVAL(I) LP expr(E) RP INTERVAL_UNIT(U) interval_prec. {
   A = lp_make_interval(ctx, &I, E, &U);
 }
 
+// DuckDB's `expr::type` cast. `PRECISION` is only tokenized right after `:: DOUBLE`, keeping
+// `precision` usable as a column/alias everywhere else and avoiding any conflict with `SELECT a::INT b`.
+%type cast_type {LpToken}
+cast_type(A) ::= ids(A).
+cast_type(A) ::= ids(A) PRECISION. {
+  A.z = "DOUBLE PRECISION";
+  A.n = 16;
+}
+cast_type(A) ::= ids(A) LP signed RP(Y). {
+  A.n = (int)(&Y.z[Y.n] - A.z);
+}
+cast_type(A) ::= ids(A) LP signed COMMA signed RP(Y). {
+  A.n = (int)(&Y.z[Y.n] - A.z);
+}
+expr(A) ::= expr(E) CAST_OP cast_type(T). {
+  A = lp_make_cast(ctx, E, &T);
+}
+
 // These call keywords are names where no call can follow, as in `WITH position(x) AS (...)`. Declared here, after the
 // rules that use them, so their token numbers stay among the high ones the tokenizer treats specially.
-%fallback ID TRY_CAST POSITION EXTRACT SUBSTRING TYPED_LIT INTERVAL.
+%fallback ID TRY_CAST POSITION EXTRACT SUBSTRING TYPED_LIT INTERVAL PRECISION.
 
 // The final tokens (must be last in grammar)
 %token SPACE COMMENT ILLEGAL.

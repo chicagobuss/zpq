@@ -2484,3 +2484,118 @@ test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, a
         try t.expectError(case.err, bind.bind(a, &p, .{ .describe = Il.desc }, case.sql, .{}));
     }
 }
+
+test "plan: native :: cast respects unary precedence, DOUBLE PRECISION, params, and INTERVAL '5' FORTNIGHT" {
+    const admit = @import("meaning/admit.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. `-1::VARCHAR` parses as `-(1::VARCHAR)`, matching DuckDB 2.0.1; `(-1)::VARCHAR` casts -1.
+    const r_neg = try admit.parseOne(a, parse, "SELECT -1::VARCHAR AS x", .{});
+    const rc_neg: *const lp.LpNode = r_neg.u.select.result_columns.items[0] orelse return error.TestUnexpectedResult;
+    const e_neg: *const lp.LpNode = rc_neg.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_neg.kind == lp.LP_EXPR_UNARY_OP);
+    try t.expect(e_neg.u.unary.op == lp.LP_UOP_MINUS);
+    const e_neg_inner: *const lp.LpNode = e_neg.u.unary.operand orelse return error.TestUnexpectedResult;
+    try t.expect(e_neg_inner.kind == lp.LP_EXPR_CAST);
+    try t.expectEqualStrings("VARCHAR", std.mem.span(e_neg_inner.u.cast.type_name));
+
+    const r_paren = try admit.parseOne(a, parse, "SELECT (-1)::VARCHAR AS x", .{});
+    const rc_paren: *const lp.LpNode = r_paren.u.select.result_columns.items[0] orelse return error.TestUnexpectedResult;
+    const e_paren: *const lp.LpNode = rc_paren.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_paren.kind == lp.LP_EXPR_CAST);
+    try t.expectEqualStrings("VARCHAR", std.mem.span(e_paren.u.cast.type_name));
+    const e_paren_inner: *const lp.LpNode = e_paren.u.cast.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_paren_inner.kind == lp.LP_EXPR_UNARY_OP);
+    try t.expect(e_paren_inner.u.unary.op == lp.LP_UOP_MINUS);
+
+    // 2. Chained `::` is left-associative, `+` is looser than `::`, and `:param` stays untouched.
+    const r_chain = try admit.parseOne(a, parse, "SELECT a::INT::VARCHAR AS v", .{});
+    const e_chain: *const lp.LpNode = r_chain.u.select.result_columns.items[0].*.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_chain.kind == lp.LP_EXPR_CAST);
+    try t.expectEqualStrings("VARCHAR", std.mem.span(e_chain.u.cast.type_name));
+    const e_chain_in: *const lp.LpNode = e_chain.u.cast.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_chain_in.kind == lp.LP_EXPR_CAST);
+    try t.expectEqualStrings("INT", std.mem.span(e_chain_in.u.cast.type_name));
+
+    const r_add = try admit.parseOne(a, parse, "SELECT 1 + a::INT AS s", .{});
+    const e_add: *const lp.LpNode = r_add.u.select.result_columns.items[0].*.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(e_add.kind == lp.LP_EXPR_BINARY_OP);
+    try t.expect(e_add.u.binary.op == lp.LP_OP_ADD);
+    try t.expect(e_add.u.binary.right.*.kind == lp.LP_EXPR_CAST);
+
+    const r_param = try admit.parseOne(a, parse, "SELECT :param, :param::INT AS p", .{});
+    const p0: *const lp.LpNode = r_param.u.select.result_columns.items[0].*.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(p0.kind == lp.LP_EXPR_VARIABLE);
+    try t.expectEqualStrings(":param", std.mem.span(p0.u.variable.name));
+    const p1: *const lp.LpNode = r_param.u.select.result_columns.items[1].*.u.result_column.expr orelse return error.TestUnexpectedResult;
+    try t.expect(p1.kind == lp.LP_EXPR_CAST);
+    try t.expect(p1.u.cast.expr.*.kind == lp.LP_EXPR_VARIABLE);
+    try t.expectEqualStrings(":param", std.mem.span(p1.u.cast.expr.*.u.variable.name));
+    try t.expectEqualStrings("INT", std.mem.span(p1.u.cast.type_name));
+
+    // 3. `INTERVAL '1 day' d` still parses `d` as alias (not an interval unit).
+    const r_iv = try admit.parseOne(a, parse, "SELECT INTERVAL '1 day' d FROM t", .{});
+    const rc_iv: *const lp.LpNode = r_iv.u.select.result_columns.items[0] orelse return error.TestUnexpectedResult;
+    try t.expect(rc_iv.u.result_column.expr.*.kind == lp.LP_EXPR_INTERVAL);
+    try t.expectEqualStrings("d", std.mem.span(rc_iv.u.result_column.alias));
+
+    // 4. Binding checks: aliases, DOUBLE PRECISION (with comment), precision as name, DECIMAL, CASE, DATE 'lbl'.
+    const CastTbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "a", .meaning = c.Meaning.int64 },
+            .{ .name = "n", .meaning = c.Meaning.int64 },
+            .{ .name = "d", .meaning = .date },
+            .{ .name = "precision", .meaning = c.Meaning.int64 },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    const Check = struct {
+        sql: []const u8,
+        name: []const u8,
+        meaning: ?c.Meaning = null,
+    };
+    for ([_]Check{
+        .{ .sql = "SELECT (-1)::VARCHAR AS x FROM t", .name = "x", .meaning = .text },
+        .{ .sql = "SELECT a::INT b FROM t", .name = "b", .meaning = c.Meaning.int64 },
+        .{ .sql = "SELECT a::DOUBLE PRECISION b FROM t", .name = "b", .meaning = c.Meaning.float64 },
+        .{ .sql = "SELECT a::DOUBLE /* c */ PRECISION b FROM t", .name = "b", .meaning = c.Meaning.float64 },
+        .{ .sql = "SELECT a::INT precision FROM t", .name = "precision", .meaning = c.Meaning.int64 },
+        .{ .sql = "SELECT precision FROM t", .name = "precision", .meaning = c.Meaning.int64 },
+        .{ .sql = "SELECT 1 AS precision FROM t", .name = "precision" },
+        .{ .sql = "SELECT a::DECIMAL(10, 2) AS dec FROM t", .name = "dec", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } } },
+        .{ .sql = "SELECT a::VARCHAR(10) AS v10 FROM t", .name = "v10", .meaning = .text },
+        .{ .sql = "SELECT a::INT::VARCHAR AS v FROM t", .name = "v", .meaning = .text },
+        .{ .sql = "SELECT d::DATE 'lbl' FROM t", .name = "lbl", .meaning = .date },
+        .{ .sql = "SELECT 1 + a::INT AS s FROM t", .name = "s", .meaning = c.Meaning.int64 },
+        .{ .sql = "SELECT CASE WHEN n = 1 THEN 1 ELSE 2 END::BIGINT AS c FROM t", .name = "c", .meaning = c.Meaning.int64 },
+    }) |chk| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const b = try bind.bind(a, &p, .{ .describe = CastTbl.desc }, chk.sql, .{});
+        const out_schema = b.relations[b.root.index()].schema;
+        try t.expectEqual(@as(usize, 1), out_schema.len);
+        try t.expectEqualStrings(chk.name, out_schema[0].name);
+        if (chk.meaning) |m| try t.expect(out_schema[0].meaning.eql(m));
+    }
+
+    // 5. Refusals: `-1::VARCHAR`, unsupported cast targets, `INTERVAL '5' FORTNIGHT`, and `INTERVAL '1 day' d`.
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT -1::VARCHAR AS x FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT a::DATE 'lbl' FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT a::TIMESTAMPTZ AS x FROM t", .err = error.UnknownFunction },
+        .{ .sql = "SELECT a::TINYINT2 AS x FROM t", .err = error.UnknownFunction },
+        .{ .sql = "SELECT n FROM t WHERE d < DATE '2020-01-01' + INTERVAL '5' FORTNIGHT", .err = error.BadInterval },
+        .{ .sql = "SELECT INTERVAL '1 day' d FROM t", .err = error.IntervalNotSupported },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(case.err, bind.bind(a, &p, .{ .describe = CastTbl.desc }, case.sql, .{}));
+    }
+}

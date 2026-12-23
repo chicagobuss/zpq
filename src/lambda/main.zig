@@ -253,7 +253,7 @@ fn handleS3(
     if (footer_actual_start < tail_start) {
         const need = try client.get(a, url.key, s3.Range.span(footer_actual_start, tail_start - 1));
         s3.checkResponseEtag(need, etag) catch |err|
-            return service.rejectResponse(allocator, "engine", @errorName(err), "input", s3_url);
+            return service.rejectResponse(allocator, "engine", @errorName(err), "input", zpq.core.remote_url.stripQuery(s3_url));
         if (need.status != 206) return error.RangeStatus;
         if (need.body.len != tail_start - footer_actual_start) return error.RangeStatus;
         // The prefix itself starts at offset 0. Check it here: nothing later re-reads these bytes.
@@ -332,7 +332,7 @@ fn handleS3(
             const fetch_end_excl = @min(r.end, tail_start);
             const resp = try client.get(a, url.key, s3.Range.span(r.start, fetch_end_excl - 1));
             s3.checkResponseEtag(resp, etag) catch |err|
-                return service.rejectResponse(allocator, "engine", @errorName(err), "input", s3_url);
+                return service.rejectResponse(allocator, "engine", @errorName(err), "input", zpq.core.remote_url.stripQuery(s3_url));
             if (resp.status != 206) return error.RangeStatus;
             @memcpy(file_buf[r.start..fetch_end_excl], resp.body);
             if (r.start == 0 and !metadata.hasLeadingMagic(file_buf)) return error.NotParquet;

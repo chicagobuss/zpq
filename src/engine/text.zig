@@ -888,7 +888,7 @@ fn writeExplainLookup(writer: anytype, l: engine_join.Explained.Lookup) !void {
     try writer.writeAll("\"fk\":\"");
     try writeJsonString(writer, l.fk);
     try writer.writeAll("\",\"build\":{\"input\":\"");
-    try writeJsonString(writer, l.input);
+    try writeJsonString(writer, @import("../core/remote_url.zig").stripQuery(l.input));
     try writer.writeAll("\",\"key\":\"");
     try writeJsonString(writer, l.key);
     try writer.print("\",\"structure\":\"{s}\",\"keys\":{d},\"bytes\":{d},\"columns\":[", .{ l.structure, l.keys, l.bytes });

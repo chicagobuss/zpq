@@ -1098,7 +1098,7 @@ fn writeProfiled(
     }
     if (profile_url) |url_str| {
         try w.writeAll(",\"profile_trace\":{\"url\":");
-        try engine.writeJsonQuoted(w, url_str);
+        try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(url_str));
         if (uploadTrace(io, allocator, env, pool, p, url_str, zpq.profile.traceBytesFor(budget))) |st| {
             try w.print(",\"bytes\":{d},\"omitted_events\":{d}}}", .{ st.bytes, st.omitted });
         } else |err| {
@@ -1124,16 +1124,16 @@ fn uploadTrace(
     max_bytes: usize,
 ) !zpq.profile.TraceStats {
     const url = s3.Url.parse(url_str) catch return error.BadProfileUrl;
-    var creds = s3.Credentials.fromEnv(env) catch return error.NoCredentials;
-    creds.path_style = true;
     var trace: std.Io.Writer.Allocating = .init(allocator);
     defer trace.deinit();
     const st = try p.writeTraceCapped(allocator, &trace.writer, max_bytes);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
+    var creds = s3.Credentials.fromEnvForUrl(arena_state.allocator(), env, url) catch return error.NoCredentials;
+    if (!creds.isAzure()) creds.path_style = true;
     const inner = try pool.ensureForBucket(allocator, creds, url.bucket);
     const resp = try s3.putViaPool(io, inner, arena_state.allocator(), creds, url, trace.written());
-    if (resp.status != 200) return error.TraceUploadFailed;
+    if (resp.status != 200 and !(creds.isAzure() and resp.status == 201)) return error.TraceUploadFailed;
     return st;
 }
 
@@ -1643,7 +1643,7 @@ fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) !
     }
     if (diag.input) |input| {
         try w.writeAll(",\"input\":");
-        try engine.writeJsonQuoted(w, input);
+        try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
         if (diag.cause) |cause| try w.print(",\"cause\":\"{s}\"", .{@errorName(cause)});
     }
     if (diag.detail == .s3_request) try writeS3Failure(w, diag.detail.s3_request);
@@ -1887,6 +1887,7 @@ fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, poo
     if (pinned) try w.writeAll(",\"source_snapshots_checked\":true");
     if (typed) try w.writeAll(",\"column_types_settled\":true");
     if (observed) |sources| {
+        // Leave `source_snapshots` keys verbatim for now because the fan-out coordinator matches on exact input keys.
         try w.writeAll(",\"source_snapshots\":");
         try std.json.Stringify.value(sources.snapshots, .{}, w);
     }
@@ -1971,7 +1972,7 @@ fn writeResponse(
     defer aw.deinit();
     const w = &aw.writer;
     try w.writeAll("{\"ok\":true,\"output\":");
-    try engine.writeJsonQuoted(w, output);
+    try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(output));
     try w.print(
         ",\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"row_groups_in\":{d},\"row_groups_kept\":{d},\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d},\"mp_await\":{d},\"mp_complete\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":0,\"encode\":{d},\"sink\":{d}}},\"meta_cache\":{{\"hits\":{d},\"misses\":{d},\"revalidations\":{d},\"invalidations\":{d},\"inserts\":{d},\"evictions\":{d}}},",
         .{
@@ -2484,4 +2485,348 @@ test "parquet version rejects an unknown profile" {
     defer a.free(response);
     try expectStringField(response, "reason", "BadParquetVersion");
     try expectStringField(response, "parquet_version", "v3");
+}
+
+test "Azure Blob: SAS marker never appears in query, write, damaged page, schema mismatch, profile, or unrecognized https output (P1-1)" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const Helpers = struct {
+        const thrift = zpq.core.thrift;
+        const encoder = zpq.core.writer.encoder;
+
+        fn makeParquet(alloc: std.mem.Allocator, col2_name: []const u8, col2_string: bool) ![]u8 {
+            const id_elem: schema.SchemaElement = .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "id",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            const col2_elem: schema.SchemaElement = .{
+                .type = if (col2_string) .BYTE_ARRAY else .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = col2_name,
+                .num_children = null,
+                .converted_type = if (col2_string) .UTF8 else null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            var root = id_elem;
+            root.type = null;
+            root.repetition_type = null;
+            root.name = "root";
+            root.num_children = 2;
+
+            var meta: schema.FileMetaData = .{
+                .version = 1,
+                .schema = .empty,
+                .num_rows = 4,
+                .row_groups = .empty,
+                .created_by = null,
+            };
+            try meta.schema.append(alloc, root);
+            try meta.schema.append(alloc, id_elem);
+            try meta.schema.append(alloc, col2_elem);
+
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(alloc, "PAR1");
+
+            const ids = [_]i64{ 1, 2, 3, 4 };
+            const id_enc = try encoder.encodeColumn(alloc, .{
+                .values = .{ .i64 = .{ .values = &ids } },
+                .schema_elem = &id_elem,
+                .path_in_schema = &.{"id"},
+                .codec = .UNCOMPRESSED,
+            });
+            const col2_enc = if (col2_string) blk: {
+                const strs = [_][]const u8{ "a", "b", "c", "d" };
+                break :blk try encoder.encodeColumn(alloc, .{
+                    .values = .{ .string = .{ .values = &strs } },
+                    .schema_elem = &col2_elem,
+                    .path_in_schema = &.{col2_name},
+                    .codec = .UNCOMPRESSED,
+                });
+            } else blk: {
+                const vals = [_]i64{ 10, 20, 30, 40 };
+                break :blk try encoder.encodeColumn(alloc, .{
+                    .values = .{ .i64 = .{ .values = &vals } },
+                    .schema_elem = &col2_elem,
+                    .path_in_schema = &.{col2_name},
+                    .codec = .UNCOMPRESSED,
+                });
+            };
+
+            var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
+            const id_off = out.items.len;
+            try out.appendSlice(alloc, id_enc.bytes);
+            var id_cm = id_enc.meta;
+            id_cm.path_in_schema = .empty;
+            try id_cm.path_in_schema.append(alloc, "id");
+            id_cm.data_page_offset += @intCast(id_off);
+            try rg.columns.append(alloc, .{ .file_path = null, .file_offset = id_cm.data_page_offset, .meta_data = id_cm });
+            rg.total_byte_size += id_cm.total_uncompressed_size;
+
+            const c2_off = out.items.len;
+            try out.appendSlice(alloc, col2_enc.bytes);
+            var c2_cm = col2_enc.meta;
+            c2_cm.path_in_schema = .empty;
+            try c2_cm.path_in_schema.append(alloc, col2_name);
+            c2_cm.data_page_offset += @intCast(c2_off);
+            try rg.columns.append(alloc, .{ .file_path = null, .file_offset = c2_cm.data_page_offset, .meta_data = c2_cm });
+            rg.total_byte_size += c2_cm.total_uncompressed_size;
+            try meta.row_groups.append(alloc, rg);
+
+            var footer: thrift.Writer = .init(alloc);
+            try meta.write(&footer);
+            try out.appendSlice(alloc, footer.bytes());
+            var len_buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
+            try out.appendSlice(alloc, &len_buf);
+            try out.appendSlice(alloc, "PAR1");
+            return out.items;
+        }
+    };
+
+    const Capture = struct {
+        var bytes: [8192]u8 = undefined;
+        var len: usize = 0;
+        fn reset() void {
+            len = 0;
+        }
+        fn text() []const u8 {
+            return bytes[0..len];
+        }
+        fn write(message: []const u8) void {
+            const n = @min(message.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], message[0..n]);
+            len += n;
+        }
+    };
+
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    const sas = "sv=2023-11-03&sp=racwdl&spr=https,http&sig=" ++ marker;
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/";
+    const good_clean = base ++ "good.parquet";
+    const good_url = good_clean ++ "?" ++ sas;
+    const diff_name_url = base ++ "diff_name.parquet?" ++ sas;
+    const diff_type_url = base ++ "diff_type.parquet?" ++ sas;
+    const damaged_clean = base ++ "damaged.parquet";
+    const damaged_url = damaged_clean ++ "?" ++ sas;
+    const out_clean = base ++ "out/written.parquet";
+    const out_url = out_clean ++ "?" ++ sas;
+    const trace_clean = base ++ "out/trace.json";
+    const trace_url = trace_clean ++ "?" ++ sas;
+    const unknown_https_clean = "https://evil.example/unrecognized.parquet";
+    const unknown_https_url = unknown_https_clean ++ "?" ++ sas;
+
+    const good_pq = try Helpers.makeParquet(a, "val", false);
+    const diff_name_pq = try Helpers.makeParquet(a, "other", false);
+    const diff_type_pq = try Helpers.makeParquet(a, "val", true);
+    const damaged_pq = try a.dupe(u8, good_pq);
+    // Corrupt the first page header right after the leading PAR1 magic so metadata opens but page decode fails.
+    @memset(damaged_pq[4..12], 0xff);
+
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.expected_sas = sas;
+    try fake.putBlob("ctr", "good.parquet", good_pq, null);
+    try fake.putBlob("ctr", "diff_name.parquet", diff_name_pq, null);
+    try fake.putBlob("ctr", "diff_type.parquet", diff_type_pq, null);
+    try fake.putBlob("ctr", "damaged.parquet", damaged_pq, null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+
+    var pool: PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    // 1. Successful aggregate query with profile + profile_url upload.
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n, sum(val) AS s\",\"profile\":true,\"profile_url\":\"{s}\"}}",
+            .{ good_url, trace_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+        if (zpq.profile.enabled) {
+            try std.testing.expect(std.mem.indexOf(u8, resp, "\"profile_trace\":{\"url\":\"" ++ trace_clean ++ "\"") != null);
+            const trace = (try fake.getBlobCopy(gpa, "ctr", "out/trace.json")).?;
+            defer gpa.free(trace);
+            try std.testing.expect(trace.len > 0);
+            try std.testing.expect(std.mem.indexOf(u8, trace, good_clean) != null);
+            try std.testing.expect(std.mem.indexOf(u8, trace, marker) == null);
+        }
+    }
+
+    // 2. Successful write with SAS on input and output plus profile summary.
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\"],\"output_url\":\"{s}\",\"profile\":true}}",
+            .{ good_url, out_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"output\":\"" ++ out_clean ++ "\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+    }
+
+    const saved_diag_fn = zpq.frontend.diagnostic_fn;
+    zpq.frontend.diagnostic_fn = Capture.write;
+    defer zpq.frontend.diagnostic_fn = saved_diag_fn;
+
+    var registry = persistentPoolAdapter(&pool);
+    const ctx: engine.Context = .{
+        .gpa = gpa,
+        .env = env,
+        .io = std.testing.io,
+        .pool_registry = &registry,
+        .meta_cache = pool.metaCache(),
+    };
+
+    // 3. Damaged page: service response and CLI decode diagnostic omit the SAS marker.
+    {
+        const body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"sum(id) AS s\"}}", .{damaged_url});
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"engine\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+
+        var diag: Diag = .{};
+        const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(a, .{ .aggregate = "sum(id) AS s", .rules = zpq.core.meaning.Rules.flags });
+        const err = if (engine.runQuery(ctx, .{
+            .inputs = &.{damaged_url},
+            .plan_source = engine.meaning_plan.source(&parsed),
+            .diag = &diag,
+        })) |_| return error.TestUnexpectedResult else |e| e;
+        try std.testing.expect(diag.detail == .decode);
+        try std.testing.expectEqualStrings(damaged_clean, diag.detail.decode.input);
+        Capture.reset();
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), damaged_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), marker) == null);
+    }
+
+    // 4a. Schema mismatch (different column names) on aggregate (scan/execute.zig).
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\",\"{s}\"],\"aggregate\":\"count(*) AS n\"}}",
+            .{ good_url, diff_name_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"reason\":\"SchemaMismatch\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+
+        var diag: Diag = .{};
+        const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(a, .{ .aggregate = "count(*) AS n", .rules = zpq.core.meaning.Rules.flags });
+        const err = if (engine.runQuery(ctx, .{
+            .inputs = &.{ good_url, diff_name_url },
+            .plan_source = engine.meaning_plan.source(&parsed),
+            .diag = &diag,
+        })) |_| return error.TestUnexpectedResult else |e| e;
+        try std.testing.expect(diag.detail == .schema_mismatch);
+        try std.testing.expectEqualStrings(good_clean, diag.detail.schema_mismatch.first_input);
+        Capture.reset();
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), good_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), marker) == null);
+    }
+
+    // 4b. Schema mismatch (incompatible column types) on aggregate (parquet/column_types.zig).
+    {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"{s}\",\"{s}\"],\"aggregate\":\"min(val) AS m\"}}",
+            .{ good_url, diff_type_url },
+        );
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"reason\":\"SchemaMismatch\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+
+        var diag: Diag = .{};
+        const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(a, .{ .aggregate = "min(val) AS m", .rules = zpq.core.meaning.Rules.flags });
+        const err = if (engine.runQuery(ctx, .{
+            .inputs = &.{ good_url, diff_type_url },
+            .plan_source = engine.meaning_plan.source(&parsed),
+            .diag = &diag,
+        })) |_| return error.TestUnexpectedResult else |e| e;
+        try std.testing.expect(diag.detail == .column_types);
+        try std.testing.expectEqualStrings(good_clean, diag.detail.column_types.first_input);
+        Capture.reset();
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), good_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), marker) == null);
+    }
+
+    // 4c. Schema mismatch on write (engine/write.zig).
+    {
+        var diag: Diag = .{};
+        const err = if (engine.runQuery(ctx, .{
+            .inputs = &.{ good_url, diff_name_url },
+            .output = out_url,
+            .diag = &diag,
+        })) |_| return error.TestUnexpectedResult else |e| e;
+        try std.testing.expect(diag.detail == .schema_mismatch);
+        try std.testing.expectEqualStrings(good_clean, diag.detail.schema_mismatch.first_input);
+        Capture.reset();
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), good_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), marker) == null);
+    }
+
+    // 5. Unrecognized https:// address with query string is cut at `?` in service and CLI errors.
+    {
+        const body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n\"}}", .{unknown_https_url});
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp, unknown_https_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+
+        var diag: Diag = .{};
+        const parsed = try zpq.core.meaning.ParsedQuery.parseFlags(a, .{ .aggregate = "count(*) AS n", .rules = zpq.core.meaning.Rules.flags });
+        const err = if (engine.runQuery(ctx, .{
+            .inputs = &.{unknown_https_url},
+            .plan_source = engine.meaning_plan.source(&parsed),
+            .diag = &diag,
+        })) |_| return error.TestUnexpectedResult else |e| e;
+        Capture.reset();
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), unknown_https_clean) != null);
+        try std.testing.expect(std.mem.indexOf(u8, Capture.text(), marker) == null);
+    }
+
+    // 6. SQL text quoting a signed URL: syntax error right after the address, syntax error quoting the address,
+    //    and an unknown column in the same query (from the service).
+    if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
+        const sql_cases = [_][]const u8{
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{good_url}),
+            try std.fmt.allocPrint(a, "SELECT * '{s}'", .{good_url}),
+            try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{good_url}),
+        };
+        for (sql_cases) |sql_text| {
+            const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\",\"profile\":true}}", .{sql_text});
+            const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+            defer gpa.free(resp);
+            try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"engine\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
+        }
+    }
 }

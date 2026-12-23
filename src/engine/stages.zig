@@ -85,7 +85,7 @@ const FooterProvider = struct {
 
     fn tableMeta(raw: *anyopaque, a: std.mem.Allocator, table_path: []const u8) anyerror!?stage_plan.TableMeta {
         const self: *FooterProvider = @ptrCast(@alignCast(raw));
-        if (std.mem.startsWith(u8, table_path, "s3://")) return null;
+        if (@import("../core/remote_url.zig").isRemoteUrl(table_path)) return null;
         if (self.mem_store) |st| if (st.get(table_path) != null) return null;
         const matches = zpq.frontend.expandGlob(a, self.io, table_path, self.env, null) catch return null;
         if (matches.len != 1) return null;
@@ -190,7 +190,7 @@ const FdSink = struct {
 
 fn scratchDirHint(output: ?[]const u8) ?[]const u8 {
     const o = output orelse return null;
-    if (std.mem.eql(u8, o, "-") or std.mem.startsWith(u8, o, "s3://")) return null;
+    if (std.mem.eql(u8, o, "-") or @import("../core/remote_url.zig").isRemoteUrl(o)) return null;
     return std.fs.path.dirname(o) orelse ".";
 }
 
@@ -443,7 +443,7 @@ fn colSchemaElem(
         }
         return null;
     };
-    if (std.mem.startsWith(u8, table_path, "s3://")) return null;
+    if (@import("../core/remote_url.zig").isRemoteUrl(table_path)) return null;
     const matches = zpq.frontend.expandGlob(arena, req.io, table_path, req.env, null) catch return null;
     if (matches.len == 0 or (single_file_only and matches.len != 1)) return null;
     const m = local_fs.mapFile(matches[0]) catch return null;

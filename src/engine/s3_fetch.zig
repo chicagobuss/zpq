@@ -689,8 +689,9 @@ pub const S3Membership = struct {
         const cache = self.ctx.meta_cache orelse return null;
         const sp = &self.specs[s.file];
         if (sp.etag.len == 0) return null;
+        var bbuf: [512]u8 = undefined;
         const len: usize = @intCast(s.end - s.start);
-        return cache.getBlob(self.ctx.io, sp.url.bucket, sp.url.key, sp.etag, s.start, len, arena);
+        return cache.getBlob(self.ctx.io, sp.url.cacheBucket(&bbuf), sp.url.key, sp.etag, s.start, len, arena);
     }
 
     fn hasCached(ctx: *anyopaque, s: membership.Span) bool {
@@ -698,7 +699,8 @@ pub const S3Membership = struct {
         const cache = self.ctx.meta_cache orelse return false;
         const sp = &self.specs[s.file];
         if (sp.etag.len == 0 or s.end < s.start) return false;
-        return cache.hasBlob(self.ctx.io, sp.url.bucket, sp.url.key, sp.etag, s.start, @intCast(s.end - s.start));
+        var bbuf: [512]u8 = undefined;
+        return cache.hasBlob(self.ctx.io, sp.url.cacheBucket(&bbuf), sp.url.key, sp.etag, s.start, @intCast(s.end - s.start));
     }
 
     fn copyCached(ctx: *anyopaque, s: membership.Span, dest: []u8) bool {
@@ -706,7 +708,8 @@ pub const S3Membership = struct {
         const cache = self.ctx.meta_cache orelse return false;
         const sp = &self.specs[s.file];
         if (sp.etag.len == 0) return false;
-        return cache.copyBlob(self.ctx.io, sp.url.bucket, sp.url.key, sp.etag, s.start, dest);
+        var bbuf: [512]u8 = undefined;
+        return cache.copyBlob(self.ctx.io, sp.url.cacheBucket(&bbuf), sp.url.key, sp.etag, s.start, dest);
     }
 
     fn retain(ctx: *anyopaque, s: membership.Span, bytes: []const u8) void {
@@ -714,7 +717,8 @@ pub const S3Membership = struct {
         const cache = self.ctx.meta_cache orelse return;
         const sp = &self.specs[s.file];
         if (sp.etag.len == 0) return;
-        cache.putBlob(self.ctx.io, sp.url.bucket, sp.url.key, sp.etag, s.start, bytes);
+        var bbuf: [512]u8 = undefined;
+        cache.putBlob(self.ctx.io, sp.url.cacheBucket(&bbuf), sp.url.key, sp.etag, s.start, bytes);
     }
 };
 
@@ -988,7 +992,8 @@ fn getMetaObject(
         request.if_match = if (pin) |p| try p.header() else null;
         request.detect_if_match_rejection = request.if_match != null and sp.read_policy != null;
         const response = s3.getViaPoolWithOpts(io, pool, scratch, creds, sp.url, request) catch |err| {
-            sp.failure = s3.transportFailure(.GetObject, sp.url.bucket, sp.url.key, err);
+            const op: @import("../core/diag.zig").S3Failure.Op = if (request.method == .HEAD) .HeadObject else .GetObject;
+            sp.failure = s3.transportFailureFor(op, sp.url.provider, sp.url.bucket, sp.url.key, err);
             return err;
         };
         if (pin) |p| if (try p.rejected(request.if_match, response)) continue;
@@ -1006,7 +1011,10 @@ fn refuseGet(sp: *FetchSpec, creds: s3.Credentials, resp: http.Response) anyerro
 }
 
 fn doFetchMeta(t: anytype, scratch: std.mem.Allocator) !void {
+    if (t.creds.isAzure()) return doFetchMetaAzure(t, scratch);
     const sp = t.sp;
+    var bbuf: [512]u8 = undefined;
+    const cache_bucket = sp.url.cacheBucket(&bbuf);
 
     // Cache fast path: if we have a previously-cached entry, issue the
     // suffix GET with `If-None-Match`. A 304 means the object is
@@ -1017,7 +1025,7 @@ fn doFetchMeta(t: anytype, scratch: std.mem.Allocator) !void {
     // we proceed exactly as the cold path. The fresh entry is
     // installed at the end of the cold path.
     if (!sp.footer_only) if (t.ctx.meta_cache) |cache| {
-        if (try cache.get(t.ctx.io, sp.url.bucket, sp.url.key, t.ctx.gpa)) |entry| {
+        if (try cache.get(t.ctx.io, cache_bucket, sp.url.key, t.ctx.gpa)) |entry| {
             var kept_footer = false;
             defer {
                 t.ctx.gpa.free(entry.etag);
@@ -1049,7 +1057,7 @@ fn doFetchMeta(t: anytype, scratch: std.mem.Allocator) !void {
             // 206) on If-None-Match mismatch when the request would
             // otherwise have been a Range GET, so we accept 200 here
             // and continue with the response we already have.
-            cache.invalidate(t.ctx.io, sp.url.bucket, sp.url.key);
+            cache.invalidate(t.ctx.io, cache_bucket, sp.url.key);
             if (cond.status == 206 or cond.status == 200) {
                 try t.noteEtag(cond.header("ETag"));
                 try populateFromTailResponse(t, scratch, cond);
@@ -1066,6 +1074,87 @@ fn doFetchMeta(t: anytype, scratch: std.mem.Allocator) !void {
     defer t.account.sub(t.probe);
     const tail_resp = try getMetaObject(sp, t.ctx.io, t.pool, scratch, t.creds, .{
         .range = s3.Range.suffix(t.probe),
+        .prof = t.prof,
+    });
+    if (tail_resp.status != 206 and tail_resp.status != 200) return refuseGet(sp, t.creds, tail_resp);
+    noteFooterRtt(sp, tail_resp);
+    try t.noteEtag(tail_resp.header("ETag"));
+    try populateFromTailResponse(t, scratch, tail_resp);
+    try maybeCacheMeta(t.ctx, sp);
+}
+
+/// Azure Blob Storage does not support suffix ranges (`bytes=-N`), so metadata fetch discovers size and ETag via HEAD
+/// (revalidating a warm cache entry in 1 RTT with `If-None-Match` -> 304) and fetches the tail with a bounded range.
+fn doFetchMetaAzure(t: anytype, scratch: std.mem.Allocator) !void {
+    const sp = t.sp;
+    var bbuf: [512]u8 = undefined;
+    const cache_bucket = sp.url.cacheBucket(&bbuf);
+    var head_resp: ?http.Response = null;
+
+    if (!sp.footer_only) if (t.ctx.meta_cache) |cache| {
+        if (try cache.get(t.ctx.io, cache_bucket, sp.url.key, t.ctx.gpa)) |entry| {
+            var kept_footer = false;
+            defer {
+                t.ctx.gpa.free(entry.etag);
+                if (!kept_footer) t.ctx.gpa.free(entry.footer_bytes);
+            }
+            const cond = try getMetaObject(sp, t.ctx.io, t.pool, scratch, t.creds, .{
+                .method = .HEAD,
+                .if_none_match = entry.etag,
+                .prof = t.prof,
+            });
+            t.cache = if (cond.status == 304) 1 else 2;
+            noteFooterRtt(sp, cond);
+            if (cond.status == 304) {
+                try t.noteEtag(entry.etag);
+                sp.total_size = entry.total_size;
+                sp.footer_offset = entry.footer_offset;
+                sp.tail_start = entry.footer_offset;
+                sp.footer_region = entry.footer_bytes;
+                kept_footer = true;
+                sp.tail = sp.footer_region;
+                cache.noteRevalidated(t.ctx.io);
+                return;
+            }
+            cache.invalidate(t.ctx.io, cache_bucket, sp.url.key);
+            if (cond.status != 200) {
+                const r = s3.refusal(.HeadObject, sp.url.bucket, sp.url.key, cond, t.creds);
+                sp.failure = r.failure;
+                return r.err;
+            }
+            head_resp = cond;
+        }
+    };
+
+    const head = head_resp orelse blk: {
+        const resp = try getMetaObject(sp, t.ctx.io, t.pool, scratch, t.creds, .{
+            .method = .HEAD,
+            .prof = t.prof,
+        });
+        if (resp.status != 200) {
+            const r = s3.refusal(.HeadObject, sp.url.bucket, sp.url.key, resp, t.creds);
+            sp.failure = r.failure;
+            return r.err;
+        }
+        noteFooterRtt(sp, resp);
+        break :blk resp;
+    };
+
+    const total_size = std.fmt.parseInt(
+        u64,
+        std.mem.trim(u8, head.header("Content-Length") orelse return error.BadResponse, " \t"),
+        10,
+    ) catch return error.BadResponse;
+    if (total_size < 8) return error.TailTooSmall;
+    try t.noteEtag(head.header("ETag"));
+
+    const probe_len = @min(t.probe, total_size);
+    const range_start = total_size - probe_len;
+    t.account.add(probe_len);
+    defer t.account.sub(probe_len);
+
+    const tail_resp = try getMetaObject(sp, t.ctx.io, t.pool, scratch, t.creds, .{
+        .range = s3.Range.span(range_start, total_size - 1),
         .prof = t.prof,
     });
     if (tail_resp.status != 206 and tail_resp.status != 200) return refuseGet(sp, t.creds, tail_resp);
@@ -1092,7 +1181,12 @@ fn noteFooterRtt(sp: *FetchSpec, resp: http.Response) void {
 
 fn populateFromTailResponse(t: anytype, scratch: std.mem.Allocator, tail_resp: http.Response) !void {
     const sp = t.sp;
-    sp.total_size = try parseTotalFromContentRange(tail_resp.header("Content-Range"));
+    sp.total_size = if (tail_resp.header("Content-Range")) |cr|
+        try parseTotalFromContentRange(cr)
+    else if (t.creds.isAzure() and tail_resp.status == 200)
+        tail_resp.body.len
+    else
+        return error.BadResponse;
     sp.tail_start = try suffixStart(sp.total_size, tail_resp.body.len);
 
     if (tail_resp.body.len < 8) return error.TailTooSmall;
@@ -1173,10 +1267,11 @@ pub fn ensureHeadMagic(start: u64, bytes: []const u8) !void {
 fn maybeCacheMeta(ctx: Context, sp: *FetchSpec) !void {
     const cache = ctx.meta_cache orelse return;
     if (sp.etag.len == 0 or sp.footer_region.len < 8) return;
+    var bbuf: [512]u8 = undefined;
 
     cache.put(
         ctx.io,
-        sp.url.bucket,
+        sp.url.cacheBucket(&bbuf),
         sp.url.key,
         sp.etag,
         sp.total_size,

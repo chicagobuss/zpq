@@ -733,7 +733,7 @@ pub fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMe
         Diag.setInput(args.diag, args.inputs[i].name, null);
         Diag.set(args.diag, meta0.schema.items[at].name, .{ .schema_mismatch = .{
             .file = i,
-            .first_input = args.inputs[0].name,
+            .first_input = @import("../remote_url.zig").stripQuery(args.inputs[0].name),
             .other = .of(m.schema.items[at].name),
         } });
         return error.SchemaMismatch;
@@ -1207,7 +1207,7 @@ fn probeAggregateInputs(
             const bytes = if (waits) input.bytes else input.plan_bytes orelse input.bytes;
             file.* = .{
                 .bytes = bytes,
-                .local = !std.mem.startsWith(u8, input.name, "s3://") and (input.gate == null or probed) and
+                .local = !@import("../remote_url.zig").isRemoteUrl(input.name) and (input.gate == null or probed) and
                     (input.logical_size == 0 or input.logical_size == bytes.len),
                 .probed = probed,
                 .wait = if (probed and waits) input.dict_wait else null,

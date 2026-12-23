@@ -22,6 +22,7 @@ const s3 = @import("s3.zig");
 const tls = @import("tls.zig");
 const http = @import("http.zig");
 const sigv4 = @import("sigv4.zig");
+const azure_auth = @import("azure_auth.zig");
 const retry = @import("retry.zig");
 const profile = @import("../profile.zig");
 const diag_mod = @import("../core/diag.zig");
@@ -55,6 +56,7 @@ fn uriEncodeQueryValue(arena: std.mem.Allocator, s: []const u8) ![]u8 {
 /// instead of 4 × ~250 ms = 1000 ms serialized via backpressure.
 pub const TARGET_PART_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_PARTS: u32 = 10_000;
+pub const AZURE_MAX_BLOCKS: u32 = 50_000;
 /// In-flight byte budget. Honest bound: real upload concurrency
 /// is capped by the S3 pool's permit count (`s3.MAX_PARTS = 8`),
 /// not by this number. Sized to let the producer stage one part
@@ -126,6 +128,8 @@ pub const MultipartSink = struct {
     // Multipart state
     upload_id: ?[]const u8 = null,
     next_part_number: u32 = 1,
+    /// Per-sink random prefix embedded in Azure Block IDs so concurrent writers to one blob never collide.
+    azure_block_prefix: [10]u8 = @splat(0),
 
     // Producer-side accumulator
     buffer: std.ArrayList(u8) = .empty,
@@ -169,6 +173,8 @@ pub const MultipartSink = struct {
         criteria: s3.PoolCriteria,
         options: Options,
     ) MultipartSink {
+        var prefix: [10]u8 = @splat(0);
+        if (creds.isAzure()) io.random(&prefix);
         return .{
             .creds = creds,
             .url = url,
@@ -178,6 +184,7 @@ pub const MultipartSink = struct {
             .arena = arena,
             .io = io,
             .options = options,
+            .azure_block_prefix = prefix,
         };
     }
 
@@ -256,6 +263,12 @@ pub const MultipartSink = struct {
 
     fn ensureUploadId(self: *MultipartSink) !void {
         if (self.upload_id != null) return;
+        // Azure Block Blobs need no CreateMultipartUpload round trip: blocks stage directly under fixed-length IDs
+        // and commit atomically in Put Block List.
+        if (self.creds.isAzure()) {
+            self.upload_id = "azure-blocks";
+            return;
+        }
         // Lazy-create on first part. Some outputs are small enough to
         // stay below target_part_size and never flush — they go via
         // single PutObject in close().
@@ -290,7 +303,8 @@ pub const MultipartSink = struct {
     fn dispatchPart(self: *MultipartSink, owned: []u8, n: usize) !void {
         errdefer self.gpa.free(owned);
         try self.failIfWorkerError();
-        if (self.next_part_number > MAX_PARTS) return error.PartNumberOverflow;
+        const max_parts = if (self.creds.isAzure()) AZURE_MAX_BLOCKS else MAX_PARTS;
+        if (self.next_part_number > max_parts) return error.PartNumberOverflow;
 
         const part_no = self.next_part_number;
 
@@ -364,7 +378,8 @@ pub const MultipartSink = struct {
 
     fn abortOpenUpload(self: *MultipartSink) void {
         if (self.upload_id) |id| {
-            _ = abortLogged(self.arena, self.creds, self.url, self.options.control, id);
+            // Azure garbage-collects uncommitted blocks automatically; no abort RPC exists.
+            if (!self.creds.isAzure()) _ = abortLogged(self.arena, self.creds, self.url, self.options.control, id);
             self.upload_id = null;
         }
     }
@@ -410,14 +425,14 @@ pub const MultipartSink = struct {
         const t_complete_start = nowMonoNs();
         if (self.upload_id) |id| {
             const url = self.url;
-            var failure: S3Failure = .{ .op = .CompleteMultipartUpload, .phase = .connect, .bucket = .of(url.bucket), .key = .of(url.key) };
+            var failure: S3Failure = .{ .op = .CompleteMultipartUpload, .phase = .connect, .provider = self.creds.provider(), .bucket = .of(url.bucket), .key = .of(url.key) };
             const control = self.options.control;
             const etags = self.etags.items;
             completeMultipartUpload(self.arena, self.creds, url, control, self.io, id, etags, &failure) catch |err| {
                 if (failure.err == null and failure.phase != .response) failure.err = err;
                 // A Complete whose answer was lost may have committed the object: accept it only if the key now holds
-                // exactly this upload.
-                const applied = failure.phase == .request and
+                // exactly this upload (S3 multipart ETag check).
+                const applied = !self.creds.isAzure() and failure.phase == .request and
                     completedObjectMatches(self.arena, self.creds, self.url, self.etags.items);
                 if (!applied) {
                     self.controlFailed(failure);
@@ -428,8 +443,8 @@ pub const MultipartSink = struct {
             };
             self.upload_id = null;
         } else {
-            // No part ever flushed → single PutObject for the whole buffer.
-            var failure: S3Failure = .{ .op = .PutObject, .phase = .request, .bucket = .of(self.url.bucket), .key = .of(self.url.key) };
+            // No part ever flushed → single PutObject/PutBlob for the whole buffer.
+            var failure: S3Failure = .{ .op = .PutObject, .phase = .request, .provider = self.creds.provider(), .bucket = .of(self.url.bucket), .key = .of(self.url.key) };
             singlePut(self.io, self.pool, self.arena, self.creds, self.url, self.buffer.items, &failure) catch |err| {
                 self.controlFailed(failure);
                 return err;
@@ -504,6 +519,13 @@ fn partWorker(io: Io, ctx: *PartTaskCtx) Io.Cancelable!void {
         ctx.sink.recordError(err);
         return;
     };
+    if (ctx.sink.creds.isAzure()) {
+        if (resp.status != 201 and resp.status != 200) {
+            const r = s3.refusal(.UploadPart, ctx.sink.url.bucket, ctx.sink.url.key, resp, ctx.sink.creds);
+            ctx.sink.recordFailure(r.failure, r.err);
+        }
+        return;
+    }
     if (resp.status != 200) {
         const r = s3.refusal(.UploadPart, ctx.sink.url.bucket, ctx.sink.url.key, resp, ctx.sink.creds);
         ctx.sink.recordFailure(r.failure, r.err);
@@ -528,10 +550,30 @@ fn storePartEtag(ctx: *PartTaskCtx, resp: http.Response) bool {
 fn doUploadPart(ctx: *PartTaskCtx, arena: std.mem.Allocator, conn: *tls.Connection) !http.Response {
     const url = ctx.sink.url;
     const creds = try s3.sessionCredentialsWithIo(ctx.sink.io, arena, ctx.sink.creds, url.bucket, .read_write);
-    const upload_id = ctx.sink.upload_id.?;
-
     const host = try s3.hostFor(arena, creds, url.bucket);
     const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+
+    if (creds.azure) |az| {
+        // Fixed 15-byte raw ID: 10 random per-sink bytes + 5-digit part number (up to 50,000 blocks).
+        // Multiple of 3 -> 20-byte unpadded Base64 of uniform length; concurrent writers never overwrite each other's blocks.
+        var raw_id: [15]u8 = undefined;
+        @memcpy(raw_id[0..10], &ctx.sink.azure_block_prefix);
+        _ = std.fmt.bufPrint(raw_id[10..15], "{d:0>5}", .{ctx.part_number}) catch unreachable;
+        const b64 = std.base64.standard.Encoder.encode(ctx.etag_slot.buf[0..20], &raw_id);
+        ctx.etag_slot.len = b64.len;
+        const query = try std.fmt.allocPrint(arena, "blockid={s}&comp=block", .{try uriEncodeQueryValue(arena, b64)});
+        const auth = azure_auth.authorizeRequest(arena, ctx.sink.io, az, "PUT", path, query, &.{}, ctx.body.len, .{}) catch |err|
+            return s3.mapAzureAuthError(err);
+        return s3.withAzureSecret(try http.sendRequest(arena, conn, .{
+            .method = .PUT,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .body = ctx.body,
+        }), auth.secret);
+    }
+
+    const upload_id = ctx.sink.upload_id.?;
     const query = try std.fmt.allocPrint(arena, "partNumber={d}&uploadId={s}", .{ ctx.part_number, try uriEncodeQueryValue(arena, upload_id) });
     const path_with_query = try std.fmt.allocPrint(arena, "{s}?{s}", .{ path, query });
 
@@ -671,6 +713,39 @@ fn completeMultipartUpload(
     const creds = try s3.sessionCredentialsWithIo(io, arena, base, url.bucket, .read_write);
     const host = try s3.hostFor(arena, creds, url.bucket);
     const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+
+    if (creds.azure) |az| {
+        const query = "comp=blocklist";
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(arena, "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>");
+        for (etag_slots) |slot| {
+            try body.appendSlice(arena, "<Latest>");
+            try body.appendSlice(arena, slot.slice());
+            try body.appendSlice(arena, "</Latest>");
+        }
+        try body.appendSlice(arena, "</BlockList>");
+
+        var conn = try controlConnect(arena, creds, url, control, io, failure);
+        defer conn.deinit();
+
+        const extra = [_]http.Header{.{ .name = "Content-Type", .value = "application/xml; charset=utf-8" }};
+        const auth = azure_auth.authorizeRequest(arena, io, az, "PUT", path, query, &extra, body.items.len, .{}) catch |err|
+            return s3.mapAzureAuthError(err);
+        const resp = s3.withAzureSecret(try controlSend(arena, &conn, .{
+            .method = .PUT,
+            .host = host,
+            .path = auth.target,
+            .headers = auth.headers,
+            .body = body.items,
+            .total_ms = conn.timeouts.complete_ms,
+        }, failure), auth.secret);
+        if (resp.status != 201 and resp.status != 200) {
+            failure.* = refused(.CompleteMultipartUpload, url, resp, failure.*, creds);
+            return error.CompleteMultipartFailed;
+        }
+        return;
+    }
+
     const query = try std.fmt.allocPrint(arena, "uploadId={s}", .{try uriEncodeQueryValue(arena, upload_id)});
     const path_with_query = try std.fmt.allocPrint(arena, "{s}?{s}", .{ path, query });
 
@@ -907,7 +982,7 @@ fn singlePut(
         }
         return err;
     };
-    if (resp.status != 200) {
+    if (resp.status != 200 and !(creds.isAzure() and resp.status == 201)) {
         const r = s3.refusal(.PutObject, url.bucket, url.key, resp, creds);
         failure.* = r.failure;
         return r.err;

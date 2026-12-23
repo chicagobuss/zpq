@@ -88,7 +88,7 @@ pub const JoinSchemas = struct {
     /// What `expandGlob` says of `pattern`; an S3 pattern is listed the first time only. The listing names objects and
     /// nothing else (no ETag or size is kept), and the engine opens each one itself, so there is no check to carry.
     pub fn listing(self: *JoinSchemas, pattern: []const u8) ![][]const u8 {
-        if (!std.mem.startsWith(u8, pattern, "s3://")) return expandGlob(self.arena, self.io, pattern, self.env, self.diag);
+        if (!zpq.core.remote_url.isRemoteUrl(pattern)) return expandGlob(self.arena, self.io, pattern, self.env, self.diag);
         if (self.listed.get(pattern)) |names| return names;
         const names = expandGlob(self.arena, self.io, pattern, self.env, self.diag);
         // The map outlives this bind (`JoinMemo`), and `pattern` may not outlive the parse.
@@ -103,7 +103,7 @@ pub const JoinSchemas = struct {
         var want: std.ArrayList([]const u8) = .empty;
         var dedup: std.StringHashMapUnmanaged(void) = .empty;
         for (paths) |path| {
-            if (!std.mem.startsWith(u8, path, "s3://")) continue;
+            if (!zpq.core.remote_url.isRemoteUrl(path)) continue;
             const names = self.listing(path) catch return;
             for (names) |name| {
                 if (self.local.remote.contains(name) or dedup.contains(name)) continue;
@@ -129,7 +129,7 @@ pub const JoinSchemas = struct {
         var first: ?*const zpq.core.schema.FileMetaData = null;
         for (files) |file| {
             const m = zpq.engine.join.LocalSchemas.footer(&self.local, file) catch |err| {
-                if (self.diag) |d| d.input = file;
+                if (self.diag) |d| d.input = zpq.core.remote_url.stripQuery(file);
                 // A CSV is no table of a join: name that, not the Parquet reader's complaint about its bytes.
                 if ((err == error.NotParquet or err == error.BadMagic or err == error.TooSmall) and
                     (zpq.engine.csv_write.inputFormat(file, .auto) catch .parquet) == .csv) return error.CsvJoinNotSupported;
@@ -310,7 +310,7 @@ pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub fn noSqlMatches(table_name: []const u8) void {
-    diagnosticPrint("zpq query: no files matched FROM table: {s}\n", .{table_name});
+    diagnosticPrint("zpq query: no files matched FROM table: {s}\n", .{zpq.core.remote_url.stripQuery(table_name)});
 }
 
 pub fn queryError(err: anyerror, diag: *const Diag) void {
@@ -898,15 +898,15 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
             .{},
         ),
         error.OpenFailed => if (diag.input) |in|
-            diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) })
+            diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ zpq.core.remote_url.stripQuery(in), causeName(diag) })
         else
             diagnosticPrint("zpq query: failed to open input file\n", .{}),
         error.EmptyFile => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file {s} is empty\n", .{in})
+            diagnosticPrint("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
         else
             diagnosticPrint("zpq query: input file is empty\n", .{}),
         error.PathTooLong => if (diag.input) |in|
-            diagnosticPrint("zpq query: input file path {s} too long\n", .{in})
+            diagnosticPrint("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
         else
             diagnosticPrint("zpq query: input file path too long\n", .{}),
         else => return false,
@@ -916,6 +916,7 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
 
 fn decodeError(err: anyerror, diag: *const Diag) void {
     const at = diag.detail.decode;
+    const input = zpq.core.remote_url.stripQuery(at.input);
     var page_buf: [24]u8 = undefined;
     const page = if (at.page) |p| std.fmt.bufPrint(&page_buf, ", page {d}", .{p}) catch "" else "";
     if (err == error.UnsupportedEncoding) if (at.encoding) |encoding| {
@@ -923,7 +924,7 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
         diagnosticPrint("zpq query: cannot decode input file {s}\n" ++
             "  row group {d}, column `{s}`{s}:\n" ++
             "  unsupported encoding {s} (id {d}) (UnsupportedEncoding)\n", .{
-            at.input, at.row_group, at.column.get(), page, name, @backingInt(encoding),
+            input, at.row_group, at.column.get(), page, name, @backingInt(encoding),
         });
         return;
     };
@@ -939,11 +940,11 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
             null;
         if (why) |text| return diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n{s}" ++
             " SELECT, CAST the column to one type, and combine them with UNION ALL ({s})\n", .{
-            at.column.get(), value, at.input, at.row_group, text, @errorName(err),
+            at.column.get(), value, input, at.row_group, text, @errorName(err),
         });
     }
     diagnosticPrint("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
-        at.input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
+        input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
     });
 }
 
@@ -1068,11 +1069,11 @@ fn printDetail(diag: *const Diag) void {
             .{ @tagName(a.parser), name, a.hint },
         ),
         .schema_mismatch => |m| diagnosticPrint("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
-            m.first_input, m.file, diag.input.?, name, m.other.get(),
+            zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
         .column_types => |t| {
             diagnosticPrint("column `{s}` is {s} in {s} but {s} in {s}", .{
-                name, t.first_type, t.first_input, t.other_type, diag.input.?,
+                name, t.first_type, zpq.core.remote_url.stripQuery(t.first_input), t.other_type, zpq.core.remote_url.stripQuery(diag.input.?),
             });
             diagnosticPrint("{s}\n", .{switch (t.why) {
                 .types => ": one query cannot read both as one type;\n" ++
@@ -1127,9 +1128,9 @@ fn causeName(diag: *const Diag) []const u8 {
 /// the duckdb-style `prefix/*.parquet` shape we want for the demo.
 /// The paths returned are in `arena`, a plain one's copy included: callers keep them in maps and diagnostics.
 pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env: std.process.Environ, diag: ?*Diag) ![][]const u8 {
-    // s3:// patterns: handled separately. Plain s3 URLs (no glob char)
-    // pass through; globbed s3 URLs go through ListObjectsV2.
-    if (std.mem.startsWith(u8, pattern, "s3://")) {
+    // Remote URL patterns (s3:// or Azure Blob): plain URLs pass through;
+    // globbed URLs go through S3 ListObjectsV2 or Azure List Blobs.
+    if (zpq.core.remote_url.isRemoteUrl(pattern)) {
         return expandS3Glob(arena, pattern, env, diag);
     }
 
@@ -1146,12 +1147,12 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
     const basename: []const u8 = if (last_slash) |i| pattern[i + 1 ..] else pattern;
 
     if (std.mem.indexOfScalar(u8, dir_path, '*') != null) {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
 
     const names = local_fs.listFiles(arena, io, dir_path) catch {
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{dir_path});
+        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
         return error.OpenFailed;
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -1176,11 +1177,11 @@ fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) 
     const dir = dir_part orelse ".";
     const basename = std.fs.path.basenameWindows(pattern);
     if (std.mem.indexOfScalar(u8, dir, '*') != null) {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
     const names = local_fs.listFiles(arena, io, dir) catch {
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{dir});
+        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
         return error.OpenFailed;
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -1213,40 +1214,45 @@ fn expandS3Glob(
     env: std.process.Environ,
     diag: ?*Diag,
 ) ![][]const u8 {
-    if (std.mem.indexOfScalar(u8, pattern, '*') == null) {
+    // Preserve any trailing `?sas` query string on Azure HTTPS URLs across glob expansion.
+    const is_https = std.mem.startsWith(u8, pattern, "https://");
+    const qmark = if (is_https) std.mem.indexOfScalar(u8, pattern, '?') else null;
+    const pat_path = if (qmark) |q| pattern[0..q] else pattern;
+    const pat_query = if (qmark) |q| pattern[q..] else "";
+
+    if (std.mem.indexOfScalar(u8, pat_path, '*') == null) {
         const single = try arena.alloc([]const u8, 1);
         single[0] = try arena.dupe(u8, pattern);
         return single;
     }
 
-    // Split: s3://bucket/<prefix><basename-glob>. Find last '/' that
+    // Split: <scheme-and-container>/<prefix><basename-glob>. Find last '/' that
     // sits before the wildcard.
-    const star_pos = std.mem.indexOfScalar(u8, pattern, '*').?;
-    const last_slash = std.mem.lastIndexOfScalar(u8, pattern[0..star_pos], '/') orelse {
-        diagnosticPrint("zpq query: s3 glob needs a prefix path: {s}\n", .{pattern});
+    const star_pos = std.mem.indexOfScalar(u8, pat_path, '*').?;
+    const last_slash = std.mem.lastIndexOfScalar(u8, pat_path[0..star_pos], '/') orelse {
+        diagnosticPrint("zpq query: remote glob needs a prefix path: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     };
-    if (std.mem.indexOfScalar(u8, pattern[last_slash + 1 ..], '/') != null) {
-        diagnosticPrint("zpq query: s3 glob in directory portion not supported: {s}\n", .{pattern});
+    if (std.mem.indexOfScalar(u8, pat_path[last_slash + 1 ..], '/') != null) {
+        diagnosticPrint("zpq query: remote glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
-    const prefix_part = pattern[0 .. last_slash + 1]; // includes trailing '/'
-    const basename_glob = pattern[last_slash + 1 ..];
+    const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
+    const basename_glob = pat_path[last_slash + 1 ..];
 
-    // Parse out bucket + prefix-after-bucket. prefix_part starts
-    // with "s3://" so let the existing parser handle the URL structure.
-    const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder", .{prefix_part});
+    const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
     const url = s3.Url.parse(url_for_prefix) catch |err| {
-        diagnosticPrint("zpq query: bad s3 url {s}: {s}\n", .{ pattern, @errorName(err) });
+        diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
         return err;
     };
     const list_prefix = url.key[0 .. url.key.len - "placeholder".len];
 
-    const creds = s3.Credentials.fromEnv(env) catch |err| {
-        diagnosticPrint(
-            "zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n",
-            .{@errorName(err)},
-        );
+    const creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| {
+        if (url.provider == .azure) {
+            diagnosticPrint("zpq query: azure glob requires Azure credentials: {s}\n", .{@errorName(err)});
+        } else {
+            diagnosticPrint("zpq query: s3 glob requires S3_*/AWS_* env vars: {s}\n", .{@errorName(err)});
+        }
         return err;
     };
     var client = try s3.Client.init(arena, creds, url.bucket);
@@ -1257,11 +1263,12 @@ fn expandS3Glob(
     var out: std.ArrayList([]const u8) = .empty;
     for (entries) |e| {
         if (!s3GlobMatches(list_prefix, basename_glob, e.key)) continue;
-        const full = try std.fmt.allocPrint(arena, "s3://{s}/{s}", .{ url.bucket, e.key });
+        const rel = e.key[list_prefix.len..];
+        const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix_part, rel, pat_query });
         try out.append(arena, full);
     }
     if (out.items.len == 0) {
-        diagnosticPrint("zpq query: s3 glob matched no objects under prefix {s}\n", .{list_prefix});
+        diagnosticPrint("zpq query: remote glob matched no objects under prefix {s}\n", .{list_prefix});
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {

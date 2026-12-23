@@ -145,10 +145,11 @@ test "groups come in order of first appearance with the same totals for any numb
     // The last size makes two tiles of three blocks each.
     const sizes = [_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 64, 1 }, .{ 600, 7 }, .{ 600, 100 }, .{ 5000, 5000 } };
     const all_steps = [_]c.Step{ by(2, .general), by(2, .coded), by(1, .general), by(1, .coded) };
-    // With little memory the workers have their groups in common after the first block of rows, else never.
-    const memory = [_]usize{ 0, std.math.maxInt(usize) };
-    for (all_steps) |step| for (sizes) |size| for ([_]usize{ 1, 2, 3, 8 }) |workers| for (memory) |bytes| {
+    for (all_steps) |step| for (sizes) |size| for ([_]usize{ 1, 2, 3, 8 }) |workers| for (0..3) |much| {
         const n, const per = size;
+        // With little memory the workers have their groups in common after the first block of rows, else never. In
+        // between there is room for what a worker then knows of each name's code, and NULL's: its group and its hash.
+        const bytes = ([_]usize{ 0, 8 * workers * (names.len + 1) * 3 * @sizeOf(u32), std.math.maxInt(usize) })[much];
         const keys = step.op.group.keys.len;
         const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = bytes }, workers, evaluator);
         defer store.deinit(store.ctx);

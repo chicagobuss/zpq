@@ -101,8 +101,7 @@ const Candidates = struct {
             // The winners' texts are read after the last tile, when the reader may have let go of them.
             const texts = if (dictionary.id == null) values else try owned(a, values);
             const hashes = try a.alloc(u64, values.len);
-            const columns: [1]c.Column = .{.{ .data = .{ .bytes = texts } }};
-            rows.hash(.{ .columns = &columns }, .{ .range = .{ .start = 0, .len = hashes.len } }, .equal, hashes, null);
+            rows.hashValues(.{ .bytes = texts }, hashes);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             try seen.ensureTotalCapacity(w.scratch.allocator(), @intCast(hashes.len));
             for (hashes) |hash| {
@@ -132,9 +131,7 @@ const Candidates = struct {
             if (room < order.len) w.missed += counts[order[room]];
             if (counted.nulls > 0) {
                 const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .bytes = &.{""} } }};
-                var h: [1]u64 = undefined;
-                rows.hash(.{ .columns = &absent }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
-                try w.keep(&absent, 0, h[0], counted.nulls, at);
+                try w.keep(&absent, 0, rows.hashOfNull(), counted.nulls, at);
             }
         }
 

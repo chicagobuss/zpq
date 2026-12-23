@@ -23,6 +23,9 @@ pub const Codes = struct {
     most: usize,
     /// By key: what is known of the codes in the dictionary it has now.
     known: [most_keys]Known = @splat(.{}),
+    /// Whether the numbers are of groups that all workers have together, in the part that the key's hash belongs to.
+    /// Then each code's hash is known too.
+    together: bool = false,
     /// With more than one key, the values of each.
     numbers: []Number = &.{},
     /// By the keys' numbers: the group plus one, or zero if none is known yet.
@@ -31,8 +34,10 @@ pub const Codes = struct {
     const Known = struct {
         /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
         by_code: []u32 = &.{},
+        hashes: []u64 = &.{},
         /// Room for more codes than this dictionary may have.
         room: []u32 = &.{},
+        hash_room: []u64 = &.{},
         /// Which dictionary that is. A name holds only within a segment: the next arm of a UNION ALL can use it again.
         dictionary: ?struct { segment: u64, id: u64 } = null,
     };
@@ -63,7 +68,10 @@ pub const Codes = struct {
             number.values.deinit();
             number.layout.deinit(codes.a);
         }
-        for (codes.known) |known| codes.a.free(known.room);
+        for (codes.known) |known| {
+            codes.a.free(known.room);
+            codes.a.free(known.hash_room);
+        }
         codes.a.free(codes.numbers);
         codes.a.free(codes.grid);
         codes.* = .{ .a = codes.a, .most = 0 };
@@ -80,18 +88,48 @@ pub const Codes = struct {
                 inline else => |values| values.len,
             };
             const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
-            if (n > @min(codes.most, worth)) return false;
+            if (n > @min(if (codes.together) codes.most / 3 else codes.most, worth)) return false;
             known.dictionary = null;
-            if (n > known.room.len) {
-                codes.a.free(known.room);
-                known.room = &.{};
-                known.room = try codes.a.alloc(u32, n);
-            }
-            known.by_code = known.room[0..n];
+            known.by_code = try roomFor(u32, codes.a, &known.room, n);
             @memset(known.by_code, 0);
+            if (codes.together) {
+                known.hashes = try roomFor(u64, codes.a, &known.hash_room, n);
+                rows.hashValues(dictionary.values, known.hashes[0 .. n - 1]);
+                known.hashes[n - 1] = rows.hashOfNull();
+            }
             if (dictionary.id) |id| known.dictionary = .{ .segment = input.segment, .id = id };
         }
         return true;
+    }
+
+    fn roomFor(comptime T: type, a: Allocator, room: *[]T, n: usize) ![]T {
+        if (n > room.len) {
+            a.free(room.*);
+            room.* = &.{};
+            room.* = try a.alloc(T, n);
+        }
+        return room.*[0..n];
+    }
+
+    /// From here on the workers have their groups together. False if codes don't help with that: a pair's place in the
+    /// grid doesn't say what its hash is.
+    pub fn share(codes: *Codes) bool {
+        if (codes.numbers.len > 0) return false;
+        codes.known[0].dictionary = null;
+        codes.together = true;
+        return true;
+    }
+
+    /// The hashes of some rows' only key.
+    pub fn hashAll(codes: *const Codes, key: c.Column, input: c.Tile, lanes: []const u32, out: []u64) void {
+        const known = &codes.known[0];
+        var buffer: [rows.block]u32 = undefined;
+        var from: usize = 0;
+        while (from < lanes.len) : (from += rows.block) {
+            const some = lanes[from..@min(lanes.len, from + rows.block)];
+            const places = placesOf(key, known.by_code, input, some, &buffer);
+            for (places, out[from..][0..some.len]) |place, *hash| hash.* = known.hashes[place];
+        }
     }
 
     /// The groups of some rows, as `Part.findAll` has them. False if the grid would become too large: then whoever

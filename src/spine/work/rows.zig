@@ -607,6 +607,22 @@ pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: 
     }
 }
 
+/// What a key of one column has as its hash where it is NULL.
+pub fn hashOfNull() u64 {
+    const absent: [1]C.Column = .{.{ .valid = &.{0}, .data = .{ .int = &.{0} } }};
+    var out: [1]u64 = undefined;
+    hash(.{ .columns = &absent }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &out, null);
+    return out[0];
+}
+
+/// The hash of each value in a dictionary, as a key of one column has it.
+pub fn hashValues(values: C.Plain, out: []u64) void {
+    const column: [1]C.Column = .{.{ .data = switch (values) {
+        inline else => |of, lane| @unionInit(@FieldType(C.Column, "data"), @tagName(lane), of),
+    } }};
+    hash(.{ .columns = &column }, .{ .range = .{ .start = 0, .len = out.len } }, .equal, out, null);
+}
+
 /// The hashes of `len` rows for somebody who goes through them in order. They are worked out in blocks, which take the
 /// same room however many rows there are. A row that `keep` leaves out can hold anything and is never looked at, so
 /// don't ask for its hash.

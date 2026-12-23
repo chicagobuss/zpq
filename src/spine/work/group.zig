@@ -182,9 +182,9 @@ const Group = struct {
                 arg.* = try s.evaluator.eval(program, eval_tile, lease);
             }
 
-            if (w.lends) return w.lend(keys, args, filter_keeps, input, 0);
-
             const by_code = if (w.codes) |*codes| try codes.start(keys, input) else false;
+            if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
+
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             while (nextBlock(input, &from, &buffer)) |lanes| {
@@ -194,7 +194,7 @@ const Group = struct {
                     const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                     if (s.locks.len > 0 and w.own.size() > most) {
                         try w.handOver();
-                        return w.lend(keys, args, filter_keeps, input, from);
+                        return w.lend(false, keys, args, filter_keeps, input, from);
                     }
                     continue;
                 }
@@ -203,9 +203,10 @@ const Group = struct {
                 try w.find(by_code, keys, input, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
-                if (!by_code and s.locks.len > 0 and w.own.size() > most) {
+                if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
-                    return w.lend(keys, args, filter_keeps, input, from);
+                    const still = if (w.codes) |*codes| try codes.start(keys, input) else false;
+                    return w.lend(still, keys, args, filter_keeps, input, from);
                 }
             }
             return .{};
@@ -222,14 +223,17 @@ const Group = struct {
                 try part.takeAll(&w.own, shares.of(n));
             }
             w.own.deinit();
-            if (w.codes) |*codes| codes.deinit();
-            w.codes = null;
+            if (w.codes) |*codes| if (!codes.share()) {
+                codes.deinit();
+                w.codes = null;
+            };
             w.lends = true;
         }
 
         /// Sort the rows from `first` on by share, and add each share's to its groups while no other worker does.
         fn lend(
             w: *Worker,
+            by_code: bool,
             keys: []const c.Column,
             args: []const ?c.Column,
             filter_keeps: []const []const u64,
@@ -248,6 +252,7 @@ const Group = struct {
                 }
                 return .{};
             }
+            const codes = if (by_code) &w.codes.? else null;
             const a = w.scratch.allocator();
             const lanes = try a.alloc(u32, @min(input.len, at_once));
             const hashes = try a.alloc(u64, lanes.len);
@@ -258,7 +263,10 @@ const Group = struct {
             var from = first;
             while (nextBlock(input, &from, lanes)) |some| {
                 _ = try input.position(some[some.len - 1]);
-                rows.hash(.{ .columns = keys }, lanesOf(input, some), .equal, hashes[0..some.len], null);
+                if (codes) |known|
+                    known.hashAll(keys[0], input, some, hashes[0..some.len])
+                else
+                    rows.hash(.{ .columns = keys }, lanesOf(input, some), .equal, hashes[0..some.len], null);
                 @memset(ends, 0);
                 for (hashes[0..some.len]) |hash| ends[Part.shareOf(hash, ends.len)] += 1;
                 var begin: u32 = 0;
@@ -288,7 +296,8 @@ const Group = struct {
                         defer lock.unlock(io);
                         const its_first = if (share == 0) 0 else ends[share - 1];
                         const its_lanes = sorted_lanes[its_first..ends[share]];
-                        try s.addTo(share, keys, args, filter_keeps, input, its_lanes, sorted_hashes[its_first..ends[share]]);
+                        const its_hashes = sorted_hashes[its_first..ends[share]];
+                        try s.addTo(share, codes, keys, args, filter_keeps, input, its_lanes, its_hashes);
                     }
                     if (n == left.len) {
                         const lock = &s.locks[left[0]].mutex;
@@ -372,6 +381,7 @@ const Group = struct {
     fn addTo(
         s: *Group,
         share: usize,
+        codes: ?*Codes,
         keys: []const c.Column,
         args: []const ?c.Column,
         filter_keeps: []const []const u64,
@@ -385,7 +395,11 @@ const Group = struct {
             const to = @min(lanes.len, from + rows.block);
             var room: [rows.block]u32 = undefined;
             const groups = room[0 .. to - from];
-            try part.findAll(keys, input, lanes[from..to], hashes[from..to], groups);
+            // With one key there is no grid that could become too large.
+            if (codes) |known|
+                std.debug.assert(try known.findAll(part, keys, input, lanes[from..to], groups))
+            else
+                try part.findAll(keys, input, lanes[from..to], hashes[from..to], groups);
             try s.foldBlock(part, groups, lanes[from..to], args, filter_keeps);
         }
     }

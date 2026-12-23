@@ -1355,6 +1355,13 @@ test "spine read: a copy from S3 is the same file with little memory, with its B
     try t.expectEqual(0, try same(&times.transport, url, times.bytes));
 }
 
+test "spine read: a row group from S3 that is too large to copy is refused, whatever the workers do" {
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/mixed_text_join.parquet");
+    defer f.deinit();
+    try @import("copies_tests.zig").copiedOrRefused(&f.transport, url, f.bytes, 751_162);
+}
+
 test "spine read: a raw copy from S3 has the same chunks, indexes and filters as one from a local file" {
     const frames = @import("../../core/parquet/frame.zig");
     const files = "ci/fixtures/parquet/";

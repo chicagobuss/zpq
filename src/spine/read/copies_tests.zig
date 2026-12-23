@@ -9,6 +9,7 @@ const Settings = @import("../choose.zig").Settings;
 const parquet = @import("../output/parquet.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const bloom = @import("../../core/parquet/bloom.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const none = @import("tiles_tests.zig").none;
 
 const File = struct {
@@ -87,6 +88,68 @@ pub fn sameWithFixedSizes(transport: *read.Transport, comptime url: []const u8, 
         };
     }
     return filters;
+}
+
+/// Copy the remote file `url`, whose largest row group takes `largest` bytes, with less and less memory. From one limit
+/// on it is copied, as it is in `original`, and below that it is refused: never written anew, whatever the workers do.
+pub fn copiedOrRefused(transport: *read.Transport, comptime url: []const u8, original: []const u8, largest: usize) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const from = try metadata.open(arena.allocator(), original);
+    const Copy = struct {
+        /// Null if it was refused. Otherwise how many row groups were copied.
+        fn with(on: *read.Transport, memory: usize, workers: usize, file: *File, diag: *Diag) !?usize {
+            var q: query.Query = undefined;
+            const settings: Settings = .{ .copies = true, .memory = memory, .workers = workers, .all_workers = true };
+            try q.init(t.allocator, "SELECT * FROM '" ++ url ++ "'", settings, on, diag);
+            defer q.deinit();
+            const target: parquet.Target = .{ .ctx = file, .write = File.write, .reset = File.reset };
+            var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
+            defer sink.deinit();
+            _ = q.run(t.allocator, sink.sink()) catch |err| {
+                try t.expectEqual(error.ExceededMemoryBudget, err);
+                return null;
+            };
+            return sink.raw_rgs_copied;
+        }
+    };
+    // The limit from which one worker copies it, to within 4 KiB. The group alone is too much for the first.
+    var none_of_it: usize = largest;
+    var all_of_it: usize = 4 * largest + (4 << 20);
+    while (all_of_it - none_of_it > 4 << 10) {
+        const between = none_of_it + (all_of_it - none_of_it) / 2;
+        var file: File = .{};
+        defer file.bytes.deinit(t.allocator);
+        var diag: Diag = .{};
+        (if (try Copy.with(transport, between, 1, &file, &diag) == null) none_of_it else all_of_it) = between;
+    }
+    const near = 64 << 10;
+    for ([_]usize{ 1, 8 }) |workers| for ([_]usize{ largest, none_of_it - near, all_of_it + near }, 0..) |limit, case| for (0..5) |_| {
+        errdefer std.debug.print("{d} workers with {d} bytes, {d} for the group\n", .{ workers, limit, largest });
+        var file: File = .{};
+        defer file.bytes.deinit(t.allocator);
+        var diag: Diag = .{};
+        const copied = try Copy.with(transport, limit, workers, &file, &diag);
+        if (case < 2) {
+            try t.expectEqual(null, copied);
+            // What didn't fit is the row group with its indexes, so its size is in the message.
+            const asked = diag.detail.memory.requested;
+            if (case == 0) try t.expect(asked >= largest and asked - largest < near);
+            if (case == 0) try t.expect(diag.detail.memory.whole);
+            continue;
+        }
+        try t.expectEqual(from.row_groups.items.len, copied.?);
+        const to = try metadata.open(arena.allocator(), file.bytes.items);
+        for (from.row_groups.items, to.row_groups.items) |x, y| for (x.columns.items, y.columns.items) |own, copy| {
+            const a, const b = .{ own.meta_data.?, copy.meta_data.? };
+            try t.expectEqual(a.codec, b.codec);
+            const n: usize = @intCast(a.total_compressed_size);
+            try t.expectEqual(a.total_compressed_size, b.total_compressed_size);
+            const first: usize = @intCast(a.dictionary_page_offset orelse a.data_page_offset);
+            const there: usize = @intCast(b.dictionary_page_offset orelse b.data_page_offset);
+            try t.expectEqualSlices(u8, original[first..][0..n], file.bytes.items[there..][0..n]);
+        };
+    };
 }
 
 test "spine read: a file that is changed in place while its last row group is lent isn't read to its end" {

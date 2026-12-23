@@ -1517,3 +1517,10 @@ test "spine azure: a copy is the same file with little memory, with its Bloom fi
     defer times.deinit();
     try t.expectEqual(0, try same(&times.transport, az_url, times.bytes));
 }
+
+test "spine azure: a row group that is too large to copy is refused, whatever the workers do" {
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/mixed_text_join.parquet");
+    defer f.deinit();
+    try @import("copies_tests.zig").copiedOrRefused(&f.transport, az_url, f.bytes, 751_162);
+}

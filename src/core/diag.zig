@@ -208,8 +208,10 @@ pub const MemoryStop = struct {
     doing: []const u8 = "",
     /// How many row groups were done, of those it had to go through. Null if that isn't known.
     row_groups: ?struct { done: u64, of: u64 } = null,
+    /// It copies row groups of a remote file as they are, and holds each of them whole.
+    whole: bool = false,
 
-    /// Two lines, the second one indented as a frontend indents the first.
+    /// Two or three lines, those after the first indented as a frontend indents that one.
     pub fn format(self: MemoryStop, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("This attempt hit the {f} limit", .{Size{ .bytes = self.limit }});
         if (self.doing.len > 0) try w.print(" while {s}", .{self.doing});
@@ -219,6 +221,7 @@ pub const MemoryStop = struct {
             } else try w.print(", after {d} of {d} row groups", .{ groups.done, groups.of });
         };
         try w.print(".\n  It held {f} and requested another {f}.", .{ Size{ .bytes = self.held }, Size{ .bytes = self.requested } });
+        if (self.whole) try w.writeAll("\n  A remote row group that is copied as it is has to fit whole. Raise --max-memory.");
     }
 
     /// Rounded down, so that what was held never looks like more than the limit.
@@ -253,6 +256,11 @@ test "the message of a memory limit says what is known and leaves out the rest" 
         .{
             .{ .limit = 1024, .held = 1, .requested = 1023, .doing = "reading", .row_groups = .{ .done = 0, .of = 1 } },
             "This attempt hit the 1 KiB limit while reading.\n  It held 1 byte and requested another 1023 bytes.",
+        },
+        .{
+            .{ .limit = 40 * mb, .held = mb, .requested = 128 * mb, .doing = "reading", .row_groups = .{ .done = 2, .of = 3 }, .whole = true },
+            "This attempt hit the 40 MiB limit while reading, after 2 of 3 row groups.\n  It held 1 MiB and requested another 128 MiB.\n" ++
+                "  A remote row group that is copied as it is has to fit whole. Raise --max-memory.",
         },
         .{
             .{ .limit = 10 * mb + 111 * 1024, .held = 0, .requested = std.math.maxInt(usize) },

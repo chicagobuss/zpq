@@ -393,10 +393,16 @@ pub const Query = struct {
                 .requested = at.requested,
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
+                .whole = if (at.step) |id| q.takesWhole(last.steps[id.index()].op) else false,
             } }) else if (state.failed) |failed| q.locate(allocator, err, failed.source, failed.at);
             return err;
         };
         return state.attempt;
+    }
+
+    /// Whether a step holds whole row groups of a remote file, to copy them as they are.
+    fn takesWhole(q: *const Query, op: c.Step.Op) bool {
+        return op == .read and op.read.mode == .raw and q.bound.sources[op.read.source.index()].remote;
     }
 
     /// Tell the frontend which file couldn't be read, and where in it a page is damaged.

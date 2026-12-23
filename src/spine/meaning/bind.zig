@@ -150,16 +150,49 @@ const Binder = struct {
     fn query(b: *Binder, node: *Node) anyerror!Table {
         return switch (node.kind) {
             lp.LP_STMT_SELECT => b.select(node),
-            lp.LP_COMPOUND_SELECT => b.unionAll(node),
+            lp.LP_COMPOUND_SELECT => if (try b.whole(node)) |all| b.select(all) else b.unionAll(node),
             else => b.unsupported("A statement other than SELECT"),
         };
+    }
+
+    /// A WITH before several SELECTs is about all of them, and so are ORDER BY and LIMIT after them. The parser hangs
+    /// the one on the first SELECT and the others on the last. So `a UNION ALL b ORDER BY k` is read as what it means,
+    /// SELECT * FROM (a UNION ALL b) ORDER BY k. Null if there is nothing to move.
+    fn whole(b: *Binder, arms: *Node) !?*Node {
+        var first = arms;
+        while (first.kind == lp.LP_COMPOUND_SELECT) first = first.u.compound.left;
+        var last = arms;
+        while (last.kind == lp.LP_COMPOUND_SELECT) last = last.u.compound.right;
+        const before = first.kind == lp.LP_STMT_SELECT and first.u.select.with != null;
+        const after = last.kind == lp.LP_STMT_SELECT and
+            (last.u.select.order_by.count != 0 or last.u.select.limit != null);
+        if (!before and !after) return null;
+        const all: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_STMT_SELECT) orelse return error.OutOfMemory;
+        const star: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_STAR) orelse return error.OutOfMemory;
+        const items = try b.arena.alloc([*c]Node, 1);
+        items[0] = star;
+        all.u.select.result_columns = .{ .items = items.ptr, .count = 1, .capacity = 1 };
+        all.u.select.from = arms;
+        if (before) std.mem.swap([*c]Node, &all.u.select.with, &first.u.select.with);
+        if (after) {
+            std.mem.swap(lp.LpNodeList, &all.u.select.order_by, &last.u.select.order_by);
+            std.mem.swap([*c]Node, &all.u.select.limit, &last.u.select.limit);
+        }
+        return all;
+    }
+
+    fn arm(b: *Binder, node: *Node) !Table {
+        if (node.kind == lp.LP_COMPOUND_SELECT) return b.unionAll(node);
+        if (node.kind == lp.LP_STMT_SELECT and (node.u.select.order_by.count != 0 or node.u.select.limit != null))
+            return b.unsupported("ORDER BY or LIMIT before UNION ALL");
+        return b.query(node);
     }
 
     fn unionAll(b: *Binder, node: *Node) !Table {
         const both = node.u.compound;
         if (both.op != lp.LP_COMPOUND_UNION_ALL) return b.unsupported("A set operation other than UNION ALL");
-        const left = try b.query(both.left);
-        const right = try b.query(both.right);
+        const left = try b.arm(both.left);
+        const right = try b.arm(both.right);
         const l = b.schemaOf(left.relation);
         const r = b.schemaOf(right.relation);
         if (l.len != r.len) return b.unsupported("UNION ALL of different numbers of columns");
@@ -302,6 +335,7 @@ const Binder = struct {
                 try b.conjuncts(j.on_expr, &on);
                 return b.join(kind, left, right, on.items);
             },
+            lp.LP_COMPOUND_SELECT => return b.unionAll(node),
             else => return b.unsupported("What stands in FROM"),
         }
     }

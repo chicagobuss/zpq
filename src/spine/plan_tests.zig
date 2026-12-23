@@ -614,6 +614,37 @@ test "plan: the best row groups come first where the first key is a column and n
     );
 }
 
+test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
+    try expect("WITH x AS (SELECT a FROM t) SELECT a FROM x UNION ALL SELECT a FROM x ORDER BY a LIMIT 4 /* a /* b */ */", .{},
+        \\0: t (a)
+        \\1: 0 -> select a
+        \\2: 1 -> select a
+        \\3: 1 -> select a
+        \\4: 2, 3 -> union all
+        \\5: 4 -> select a
+        \\6: 5 -> order by a asc nulls last, limit 4
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a)
+        \\    [1] select a
+        \\    =>    [2] in input order
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    [3] select a
+        \\    [5] select a
+        \\    from [2] what it holds
+        \\    [4] select a
+        \\    [6] select a
+        \\    =>    [7] order by a asc nulls last, limit 4
+        \\  phase 2
+        \\    from [7] what it holds
+        \\    =>    [8] in input order
+        \\
+    );
+    const early = try refusal("SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t", error.UnsupportedQuery);
+    try t.expectEqualStrings("ORDER BY or LIMIT before UNION ALL", early.detail.unsupported.get());
+}
+
 test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT DISTINCT a FROM t", "DISTINCT" },

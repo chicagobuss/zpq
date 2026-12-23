@@ -2931,9 +2931,9 @@ const Binder = struct {
         }
 
         /// It is called as the query has it, with the table or the group in front.
-        fn unknown(l: Lookup, node: *Node) !noreturn {
-            const names = (try l.pathOf(node)).names;
-            Diag.setColumn(l.b.programs.diag, try std.mem.join(l.b.arena, ".", names));
+        fn unknown(l: Lookup, node: *Node) error{ UnknownColumn, OutOfMemory } {
+            const path = l.pathOf(node) catch return error.OutOfMemory;
+            Diag.setColumn(l.b.programs.diag, std.mem.join(l.b.arena, ".", path.names) catch return error.OutOfMemory);
             return error.UnknownColumn;
         }
 

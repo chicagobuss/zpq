@@ -799,6 +799,7 @@ fn evalCompareLeaf(col: c.Column, plan: LeafPlan, mask: []u64, len: usize) void 
 
 fn evalLikeLeaf(col: c.Column, m: filter_ast.LikeMatch, mask: []u64, len: usize) void {
     if (col.data == .dictionary) {
+        shapes.mark(.eval_tile_dict_sparse);
         const d = col.data.dictionary;
         const entries = d.values.bytes;
         const words = wordCount(len);

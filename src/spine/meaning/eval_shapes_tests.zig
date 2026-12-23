@@ -267,3 +267,170 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
         }
     }
 }
+
+test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL binding path" {
+    const lp = @import("liteparser_c");
+    const bind = @import("bind.zig");
+    const Programs = @import("programs.zig").Programs;
+    const Diag = @import("../../core/diag.zig").Diag;
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (&shapes.ran) |*flag| flag.store(false, .monotonic);
+
+    const low_pool = [_]c.Text{ "", "a", "Alpha", "ALPHA", "beta", "Long_AlPhA_str", "GAMMA", "a_b" };
+    const high_pool = try a.alloc(c.Text, 300);
+    for (high_pool, 0..) |*slot, i| {
+        const prefix = switch (i % 3) {
+            0 => "Item_",
+            1 => "ALPHA_",
+            else => "alpha_",
+        };
+        slot.* = try std.fmt.allocPrint(a, "{s}{d:0>3}", .{ prefix, i });
+    }
+
+    const buildIlikePlain = struct {
+        fn go(alloc: A, pool_low: []const c.Text, pool_high: []const c.Text, which: Example, len: usize) !c.Tile {
+            const words = (len + 63) / 64;
+            const s_low = try alloc.alloc(c.Text, len);
+            const s_high = try alloc.alloc(c.Text, len);
+            const v_low = try alloc.alloc(u64, words);
+            const v_high = try alloc.alloc(u64, words);
+            @memset(v_low, 0);
+            @memset(v_high, 0);
+            for (0..len) |i| {
+                s_low[i] = pool_low[i % pool_low.len];
+                s_high[i] = pool_high[i % pool_high.len];
+                if (which == .some_null) {
+                    if (i % 6 != 4) v_low[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                    if (i % 7 != 2) v_high[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                }
+            }
+            const use_bits = which != .all_there and which != .empty;
+            return .{
+                .len = len,
+                .columns = try alloc.dupe(c.Column, &.{
+                    .{ .valid = if (use_bits) v_low else &.{}, .data = .{ .bytes = s_low } },
+                    .{ .valid = if (use_bits) v_high else &.{}, .data = .{ .bytes = s_high } },
+                }),
+            };
+        }
+    }.go;
+
+    const scalarIlikeHit = struct {
+        fn go(which_f: usize, plain: c.Tile, row: usize) bool {
+            const lv = rows.value(plain.columns[0], row);
+            const hv = rows.value(plain.columns[1], row);
+            return switch (which_f) {
+                0 => if (lv) |v| filter_ast.likeGlobFold("%alpha%", v.bytes) else false,
+                1 => if (lv) |v| !filter_ast.likeGlobFold("alpha%", v.bytes) else false,
+                2 => if (hv) |v| filter_ast.likeGlobFold("alpha_%", v.bytes) else false,
+                3 => if (lv) |v| filter_ast.likeGlobFold("a_b", v.bytes) or filter_ast.likeGlobFold("gamma", v.bytes) else false,
+                4 => if (lv) |v| filter_ast.likeGlobFold("gamma", v.bytes) else false,
+                else => unreachable,
+            };
+        }
+    }.go;
+
+    const reads = [_]usize{ 0, 1 };
+    const meanings = [_]c.Meaning{ .text, .text };
+    const or_children = [_]filter_ast.Filter{
+        .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "a_b", .negate = false, .fold = true } },
+        .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "gamma", .negate = false, .fold = true } },
+    };
+    const filters = [_]filter_ast.Filter{
+        .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "%alpha%", .negate = false, .fold = true } },
+        .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "alpha%", .negate = true, .fold = true } },
+        .{ .like = .{ .col_idx = 1, .kind = .general, .operand = "alpha_%", .negate = false, .fold = true } },
+        .{ .or_filter = .{ .children = &or_children } },
+        .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "gamma", .negate = false, .fold = true } },
+    };
+
+    var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer eval_arena.deinit();
+
+    for (std.enums.values(Example)) |which| {
+        const len: usize = if (which == .empty) 0 else 1100;
+        const plain = try buildIlikePlain(a, &low_pool, high_pool, which, len);
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+
+        while (ways.next()) |way| {
+            errdefer way.print();
+            while (try way.next()) |tile| {
+                try shapes.check(tile, null);
+                _ = eval_arena.reset(.retain_capacity);
+                const ea = eval_arena.allocator();
+                for (filters, 0..) |flt, fi| {
+                    const out_col = (try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile)).?;
+                    try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                    for (0..tile.len) |lane| {
+                        const row = way.row(lane) orelse continue;
+                        try t.expectEqual(scalarIlikeHit(fi, plain, row), out_col.data.boolean[lane]);
+                    }
+                }
+            }
+        }
+    }
+
+    const required = [_]shapes.Path{
+        .eval_tile_dict_subtree,
+        .eval_tile_dict_single_code,
+        .eval_tile_dict_sparse,
+    };
+    for (required) |p| {
+        if (!shapes.ran[@backingInt(p)].load(.monotonic)) {
+            std.debug.print("ILIKE SHAPES fast path never ran: {t}\n", .{p});
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // Bind two SQL ILIKE/NOT ILIKE predicates end-to-end and run them across a `some_null` SHAPES sweep.
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "s_low", .meaning = .text, .nullable = true },
+            .{ .name = "s_high", .meaning = .text, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: A, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    const sql_cases = [_]struct { sql: []const u8, pat: []const u8, negate: bool }{
+        .{ .sql = "SELECT s_low FROM t WHERE s_low ILIKE '%AlPhA%'", .pat = "%alpha%", .negate = false },
+        .{ .sql = "SELECT s_low FROM t WHERE s_low NOT ILIKE 'a%'", .pat = "a%", .negate = true },
+    };
+    const plain = try buildIlikePlain(a, &low_pool, high_pool, .some_null, 1100);
+    for (sql_cases) |sc| {
+        var diag: Diag = .{};
+        var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sc.sql, .{});
+        const filter_prog = for (bound.relations) |rel| {
+            if (rel.does == .rows) if (rel.does.rows.filter) |fp| break fp;
+        } else return error.TestUnexpectedResult;
+        const eval = programs.evaluator();
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            while (try way.next()) |tile| {
+                try shapes.check(tile, null);
+                _ = eval_arena.reset(.retain_capacity);
+                const scratch: c.Lease = .{ .allocator = eval_arena.allocator(), .bytes = 1 << 20 };
+                const out_col = try eval.eval(filter_prog, tile, scratch);
+                try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                for (0..tile.len) |lane| {
+                    const row = way.row(lane) orelse continue;
+                    const want = if (rows.value(plain.columns[0], row)) |v|
+                        filter_ast.likeGlobFold(sc.pat, v.bytes) != sc.negate
+                    else
+                        false;
+                    try t.expectEqual(want, out_col.data.boolean[lane]);
+                }
+            }
+        }
+    }
+}

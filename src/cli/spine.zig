@@ -795,7 +795,7 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
             defer q.deinit();
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
-            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer);
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
             _ = try q.run(alloc, sink.sink());
             return aw.toOwnedSlice();
         }
@@ -1034,7 +1034,7 @@ test "spine cli: IN and NOT IN coerce mixed keys and preserve NULL semantics acr
             defer q.deinit();
             var aw: std.Io.Writer.Allocating = .init(a);
             defer aw.deinit();
-            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer);
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
             _ = try q.run(a, sink.sink());
             try std.testing.expectEqualStrings(tc.want, aw.written());
         }

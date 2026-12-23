@@ -2,6 +2,7 @@
 const std = @import("std");
 const s3 = @import("../../io/s3.zig");
 const store = @import("object.zig");
+const S3Failure = @import("../../core/diag.zig").S3Failure;
 const A = std.mem.Allocator;
 
 // One set of keys for every bucket, for now. A bucket with its own is settled here and nowhere else.
@@ -10,6 +11,8 @@ fn credentialsFor(t: *const store.Transport, _: s3.Url) !s3.Credentials {
 }
 
 pub const Object = struct {
+    transport: *store.Transport,
+    name: []const u8,
     io: std.Io,
     pool: s3.AnyPool,
     credentials: s3.Credentials,
@@ -26,24 +29,43 @@ pub const Object = struct {
 
     pub fn open(t: *store.Transport, addr: store.Address) !Object {
         const url = try s3.Url.parse(addr.open);
-        return .{ .io = t.io, .pool = try t.connections(), .credentials = try credentialsFor(t, url), .url = url };
+        return .{
+            .transport = t,
+            .name = addr.public,
+            .io = t.io,
+            .pool = try t.connections(),
+            .credentials = try credentialsFor(t, url),
+            .url = url,
+        };
     }
 
     pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
-        const resp = try s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, .{
+        const resp = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, .{
             .range = switch (range) {
                 .last => |n| .suffix(n),
                 .span => |r| .span(r.start, r.start + r.len - 1),
             },
             .if_match = version,
             .into = into,
-        });
+        }) catch |err| return o.unanswered(err);
         if (version) |etag| {
-            // Gone, or replaced since. `verify` looks at nothing else; `Part.from` refuses all other failures.
+            // Gone, or replaced since. `verify` looks at nothing else.
             if (resp.status == 404) return error.SourceChanged;
             (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
         }
-        return .from(resp);
+        // An empty object has no last bytes.
+        if (range == .last and resp.status == 416) return error.TooSmall;
+        return o.partOf(resp);
+    }
+
+    fn partOf(o: Object, resp: anytype) !store.Part {
+        if (resp.status == 206) return .from(resp);
+        const why = s3.refusal(.GetObject, o.url.bucket, o.url.key, resp, o.credentials);
+        return o.transport.refused(o.name, why.err, why.failure);
+    }
+
+    fn unanswered(o: Object, err: anyerror) anyerror {
+        return o.transport.refused(o.name, err, s3.transportFailure(.GetObject, o.url.bucket, o.url.key, err));
     }
 
     /// The last `n` bytes, or null if the object is still at `version`. For one that changed some stores send the range
@@ -53,12 +75,13 @@ pub const Object = struct {
         const ask: s3.GetOpts = .{ .range = .suffix(n), .if_none_match = version };
         const answer = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, ask) catch |err| switch (err) {
             error.BodyTooLarge => null,
-            else => return err,
+            else => return o.unanswered(err),
         };
         if (answer) |resp| switch (resp.status) {
             304 => return null,
             200 => {},
-            else => return try .from(resp),
+            416 => return error.TooSmall,
+            else => return try o.partOf(resp),
         };
         return try o.get(a, .{ .last = n }, null, null);
     }
@@ -77,7 +100,11 @@ pub const Object = struct {
         const tail = path[star + 1 ..];
         const prefix = url.key[0 .. url.key.len - tail.len - 1];
         var out: std.ArrayList(store.Address) = .empty;
-        for (try s3.listViaPool(t.io, try t.connections(), a, try credentialsFor(t, url), url.bucket, prefix)) |entry| {
+        var failure: ?S3Failure = null;
+        const pool = try t.connections();
+        const found = s3.listViaPool(t.io, pool, a, try credentialsFor(t, url), url.bucket, prefix, &failure) catch |err|
+            return if (failure) |why| t.refused(path, err, why) else err;
+        for (found) |entry| {
             const key = entry.key;
             if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
             if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;

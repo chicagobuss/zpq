@@ -1293,7 +1293,8 @@ pub fn requestViaPool(
 }
 
 /// Every key under `prefix`, as `listAll` finds them, over connections from the supplied pool and under the retry
-/// policy of `requestViaPool`. A directory bucket gives its keys in no particular order.
+/// policy of `requestViaPool`. A directory bucket gives its keys in no particular order. `failure` says why there is no
+/// list, if a request was refused or got no answer.
 pub fn listViaPool(
     io: Io,
     p: anytype,
@@ -1301,6 +1302,7 @@ pub fn listViaPool(
     creds: Credentials,
     bucket: []const u8,
     prefix: []const u8,
+    failure: *?S3Failure,
 ) ![]const ListEntry {
     if (directoryBucketZone(bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/"))
         return error.DirectoryBucketInvalidPrefix;
@@ -1347,8 +1349,15 @@ pub fn listViaPool(
     var all: std.ArrayList(ListEntry) = .empty;
     while (true) {
         const opts: RequestOpts = .{ .idempotent = true, .method = .GET };
-        const resp = try requestViaPool(io, p, arena, criteria, opts, request, List.send);
-        if (resp.status != 200) return refusal(.ListObjectsV2, bucket, prefix, resp, creds).err;
+        const resp = requestViaPool(io, p, arena, criteria, opts, request, List.send) catch |err| {
+            failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
+        if (resp.status != 200) {
+            const why = refusal(.ListObjectsV2, bucket, prefix, resp, creds);
+            failure.* = why.failure;
+            return why.err;
+        }
         const page = try parseListV2Body(arena, resp.body);
         try all.appendSlice(arena, page.entries);
         request.token = page.next_token orelse return all.items;

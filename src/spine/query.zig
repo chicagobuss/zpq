@@ -380,6 +380,7 @@ pub const Query = struct {
         const source = &q.bound.sources[id.index()];
         diag.keepInput(if (source.paths.len == 0) source.name else source.paths[at.file], err);
         read.explainCsv(allocator, source.*, at, err, diag);
+        read.explain(q.transport, err, diag);
         const row_group = at.row_group orelse return;
         const column = at.column orelse return;
         diag.detail = .{ .decode = .{

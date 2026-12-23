@@ -8,6 +8,7 @@ const all_pass = @import("tiles_tests.zig").all_pass;
 const drive = @import("../drive.zig");
 const query = @import("../query.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
+const Diag = @import("../../core/diag.zig").Diag;
 
 const url = "s3://bkt/obj";
 const Fixture = struct {
@@ -837,6 +838,75 @@ test "spine read: a pattern is listed and its files are read over one shared con
     try t.expectEqual(8000, known.facts.?.rows.?);
     try t.expectEqual(1, f.server.conns);
     try t.expectError(error.NoFiles, read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, "s3://bkt/q/*.parquet"));
+}
+
+test "spine read: what S3 says when it refuses something is told of the file that is due" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    for ([_][]const u8{ "d/a.parquet", "d/b.parquet", "d/c.parquet", "d/d.parquet" }) |key| try f.server.serveBytes(key, f.bytes);
+    f.server.fail_status = 403;
+    f.server.fail_code = "AccessDenied";
+    f.server.fail_body = "<Error><Code>AccessDenied</Code><Message>Not for you</Message></Error>";
+    const sql = "SELECT sum(id) AS s FROM 's3://bkt/d/*.parquet'";
+    const Case = struct { fail: []const u8, name: []const u8, said: []const u8 };
+    for ([_]Case{
+        .{ .fail = "GET /bkt/d/b.", .name = "s3://bkt/d/b.parquet", .said = "GET s3://bkt/d/b.parquet: 403 AccessDenied: Not for you" },
+        // More than one is refused, and the first of them is due first.
+        .{ .fail = "GET /bkt/d/", .name = "s3://bkt/d/a.parquet", .said = "GET s3://bkt/d/a.parquet: 403 AccessDenied: Not for you" },
+        .{ .fail = "list-type=2", .name = "s3://bkt/d/*.parquet", .said = "LIST s3://bkt/d/: 403 AccessDenied: Not for you" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.fail});
+        f.server.fail = case.fail;
+        f.server.fails_left = 1000;
+        defer f.server.fail = null;
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        try t.expectError(error.AccessDenied, q.init(t.allocator, sql, .{ .workers = 1 }, &f.transport, &diag));
+        try t.expectEqualStrings(case.name, diag.input.?);
+        try t.expectEqualStrings(case.said, try std.fmt.allocPrint(a, "{f}", .{diag.detail.s3_request}));
+    }
+    // The footers are here, and then a file is refused.
+    var diag: Diag = .{};
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 1 }, &f.transport, &diag);
+    defer q.deinit();
+    f.server.fail = "GET /bkt/d/c.";
+    f.server.fails_left = 1000;
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+    try t.expectError(error.AccessDenied, q.run(t.allocator, sink.sink()));
+    try t.expectEqualStrings("s3://bkt/d/c.parquet", diag.input.?);
+    try t.expectEqualStrings(
+        "GET s3://bkt/d/c.parquet: 403 AccessDenied: Not for you",
+        try std.fmt.allocPrint(a, "{f}", .{diag.detail.s3_request}),
+    );
+    // One that an earlier query read is refused when it is asked whether it changed.
+    var cache: MetaCache = undefined;
+    cache.init(t.allocator, 8);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    f.server.fail = null;
+    _ = try read.describe(&f.transport, a, t.allocator, null, "s3://bkt/d/a.parquet");
+    try t.expectEqual(1, cache.len);
+    f.server.fail = "GET /bkt/d/a.";
+    f.server.fails_left = 1000;
+    var known: Diag = .{};
+    var third: query.Query = undefined;
+    const one = "SELECT sum(id) AS s FROM 's3://bkt/d/a.parquet'";
+    try t.expectError(error.AccessDenied, third.init(t.allocator, one, .{ .workers = 1 }, &f.transport, &known));
+    try t.expectEqualStrings(
+        "GET s3://bkt/d/a.parquet: 403 AccessDenied: Not for you",
+        try std.fmt.allocPrint(a, "{f}", .{known.detail.s3_request}),
+    );
+    // An error of another kind isn't explained by what was said before.
+    var other: Diag = .{};
+    Diag.keepInput(&other, "s3://bkt/d/c.parquet", null);
+    read.explain(&f.transport, error.BadPage, &other);
+    try t.expect(other.detail == .none);
 }
 
 test "spine read: no more tiles are lent at once than leave room for the steps" {

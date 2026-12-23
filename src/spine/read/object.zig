@@ -14,6 +14,9 @@ const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 const Endings = @import("endings.zig").Endings;
+const diag_mod = @import("../../core/diag.zig");
+const Diag = diag_mod.Diag;
+const S3Failure = diag_mod.S3Failure;
 const A = std.mem.Allocator;
 
 /// How a query reaches files that are not on this machine. Nothing is set up until one is opened, so a query that has
@@ -39,6 +42,11 @@ pub const Transport = struct {
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
+    /// What a store answered instead of an object, or why no answer came: the last of each name. The files are asked
+    /// for side by side, so whoever reports an error looks here for the file that it is about.
+    refusals: std.StringHashMapUnmanaged(Refusal) = .empty,
+
+    const Refusal = struct { err: anyerror, failure: S3Failure };
 
     const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
 
@@ -57,6 +65,31 @@ pub const Transport = struct {
     pub fn storeAllocatorLocked(t: *Transport) A {
         if (t.arena == null) t.arena = .init(t.gpa);
         return t.arena.?.allocator();
+    }
+
+    /// Keep `failure` for the object or pattern `name`, which has no secret in it. Returns `err`.
+    pub fn refused(t: *Transport, name: []const u8, err: anyerror, failure: S3Failure) anyerror {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        const a = t.storeAllocatorLocked();
+        // Without memory the error is still right, and only says less.
+        const place = t.refusals.getOrPut(a, name) catch return err;
+        if (!place.found_existing) place.key_ptr.* = a.dupe(u8, name) catch {
+            t.refusals.removeByPtr(place.key_ptr);
+            return err;
+        };
+        place.value_ptr.* = .{ .err = err, .failure = failure };
+        return err;
+    }
+
+    /// Add what the store said about `diag.input`, if `err` comes from that.
+    pub fn explain(t: *Transport, err: anyerror, diag: *Diag) void {
+        const name = publicName(diag.input orelse return);
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        const said = t.refusals.getPtr(name) orelse return;
+        if (said.err == err) diag_mod.setS3Failure(diag, said.failure);
     }
 
     /// How many requests to send at once.

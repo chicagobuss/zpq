@@ -53,11 +53,34 @@ pub fn describeMany(
     diag: ?*Diag,
 ) !C.Source {
     if (comptime !has_host) return error.UnsupportedSource;
-    return @import("read/describe.zig").describeMany(transport, arena, brief, endings, inputs, diag);
+    return @import("read/describe.zig").describeMany(transport, arena, brief, endings, inputs, diag) catch |err| {
+        explain(transport, err, diag);
+        return err;
+    };
 }
 
 pub const describeMemory = @import("read/describe.zig").describeMemory;
-pub const learn = @import("read/learn.zig").learn;
+
+/// See `learn.zig`.
+pub fn learn(
+    transport: ?*anyopaque,
+    arena: std.mem.Allocator,
+    brief: std.mem.Allocator,
+    source: C.Source,
+    columns: []const C.ColumnId,
+    diag: ?*Diag,
+) !C.Source {
+    return @import("read/learn.zig").learn(transport, arena, brief, source, columns, diag) catch |err| {
+        explain(transport, err, diag);
+        return err;
+    };
+}
+
+/// If `err` is what a store across the network said about `diag.input`, add its own words.
+pub fn explain(transport: ?*anyopaque, err: anyerror, diag: ?*Diag) void {
+    if (comptime !has_host) return;
+    if (diag) |d| if (transport) |ctx| (Transport.of(ctx) catch return).explain(err, d);
+}
 pub const sourceElements = @import("read/snapshot.zig").sourceElements;
 
 /// Which record of a CSV file is wrong, for `Diag`. Nothing for other files.

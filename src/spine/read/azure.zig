@@ -11,10 +11,13 @@ const azure_auth = @import("../../io/azure_auth.zig");
 const http = @import("../../io/http.zig");
 const tls = @import("../../io/tls.zig");
 const remote_url = @import("../../core/remote_url.zig");
+const S3Failure = @import("../../core/diag.zig").S3Failure;
 const store = @import("object.zig");
 const A = std.mem.Allocator;
 
 pub const Object = struct {
+    transport: *store.Transport,
+    name: []const u8,
     io: std.Io,
     pool: s3.AnyPool,
     credentials: s3.Credentials,
@@ -37,7 +40,19 @@ pub const Object = struct {
             const a = t.storeAllocatorLocked();
             break :blk try s3.Credentials.fromEnvForUrl(a, t.env, url);
         };
-        return .{ .io = t.io, .pool = try t.connections(), .credentials = creds, .url = url };
+        return .{
+            .transport = t,
+            .name = addr.public,
+            .io = t.io,
+            .pool = try t.connections(),
+            .credentials = creds,
+            .url = url,
+        };
+    }
+
+    fn refused(o: Object, op: S3Failure.Op, resp: http.Response) anyerror {
+        const why = s3.refusal(op, o.url.bucket, o.url.key, resp, o.credentials);
+        return o.transport.refused(o.name, why.err, why.failure);
     }
 
     const HeadInfo = struct { version: []const u8, len: usize };
@@ -104,6 +119,7 @@ pub const Object = struct {
                 return s3.withAzureSecret(resp, auth.secret);
             }
         };
+        const op: S3Failure.Op = if (method == .HEAD) .HeadObject else .GetObject;
         return s3.requestViaPool(o.io, o.pool, a, criteria, .{
             .idempotent = true,
             .method = method,
@@ -116,7 +132,8 @@ pub const Object = struct {
             .range = range,
             .if_match = if_match,
             .into = into,
-        }, Send.send);
+        }, Send.send) catch |err|
+            return o.transport.refused(o.name, err, s3.transportFailureFor(op, .azure, o.url.bucket, o.url.key, err));
     }
 
     fn headProperties(o: Object, a: A, expected: ?[]const u8) !HeadInfo {
@@ -125,7 +142,7 @@ pub const Object = struct {
             if (resp.status == 404 or resp.status == 412) return error.SourceChanged;
             (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
         }
-        if (resp.status != 200) return error.BadResponse;
+        if (resp.status != 200) return o.refused(.HeadObject, resp);
         const tag = resp.header("ETag") orelse return error.MissingETag;
         // A weak tag (W/"...") promises the same meaning, not the same bytes.
         if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
@@ -144,6 +161,7 @@ pub const Object = struct {
                     if (resp.status == 404 or resp.status == 412 or resp.status == 416) return error.SourceChanged;
                     (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
                 }
+                if (resp.status != 206) return o.refused(.GetObject, resp);
                 return .from(resp);
             },
             .last => |n| return o.last(a, n, try o.headProperties(a, version), into),
@@ -214,7 +232,11 @@ pub const Object = struct {
 
         const creds = try s3.Credentials.fromEnvForUrl(a, t.env, url);
         var out: std.ArrayList(store.Address) = .empty;
-        for (try listBlobsViaPool(t.io, try t.connections(), a, creds, url.bucket, list_prefix)) |key| {
+        var failure: ?S3Failure = null;
+        const pool = try t.connections();
+        const found = listBlobsViaPool(t.io, pool, a, creds, url.bucket, list_prefix, &failure) catch |err|
+            return if (failure) |why| t.refused(publicName(path), err, why) else err;
+        for (found) |key| {
             if (key.len < list_prefix.len + tail.len or !std.mem.startsWith(u8, key, list_prefix)) continue;
             if (std.mem.indexOfScalar(u8, key[list_prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
             if (key.len == 0 or key[key.len - 1] == '/') continue;
@@ -247,6 +269,7 @@ fn listBlobsViaPool(
     creds: s3.Credentials,
     container: []const u8,
     prefix: []const u8,
+    failure: *?S3Failure,
 ) ![]const []const u8 {
     const List = struct {
         io: std.Io,
@@ -299,8 +322,16 @@ fn listBlobsViaPool(
     const criteria = try s3.poolCriteria(arena, creds, container);
     var all: std.ArrayList([]const u8) = .empty;
     while (true) {
-        const resp = try s3.requestViaPool(io, pool, arena, criteria, .{ .idempotent = true, .method = .GET }, req, List.send);
-        if (resp.status != 200) return s3.refusal(.ListObjectsV2, container, prefix, resp, creds).err;
+        const opts: s3.RequestOpts = .{ .idempotent = true, .method = .GET };
+        const resp = s3.requestViaPool(io, pool, arena, criteria, opts, req, List.send) catch |err| {
+            failure.* = s3.transportFailureFor(.ListObjectsV2, .azure, container, prefix, err);
+            return err;
+        };
+        if (resp.status != 200) {
+            const why = s3.refusal(.ListObjectsV2, container, prefix, resp, creds);
+            failure.* = why.failure;
+            return why.err;
+        }
         var pos: usize = 0;
         while (std.mem.indexOfPos(u8, resp.body, pos, "<Blob>")) |start| {
             const block_end = std.mem.indexOfPos(u8, resp.body, start, "</Blob>") orelse break;

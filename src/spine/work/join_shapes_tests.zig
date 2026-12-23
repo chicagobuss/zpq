@@ -1,0 +1,320 @@
+//! Joins of every kind over the same rows, said in every way that tiles can say them: first the rows that are looked
+//! up, then those that are collected. What comes out is compared with going through all pairs of rows.
+const std = @import("std");
+const c = @import("../contract.zig");
+const shapes = @import("../shapes.zig");
+const join = @import("join.zig");
+const rows = @import("rows.zig");
+const A = std.mem.Allocator;
+const t = std.testing;
+
+/// Both sides have these columns.
+const schema: c.Schema = &.{
+    .{ .name = "name", .meaning = .text, .nullable = true },
+    .{ .name = "size", .meaning = .float64, .nullable = true },
+    .{ .name = "kind", .meaning = .int64, .nullable = true },
+    .{ .name = "far", .meaning = .int64, .nullable = true },
+    .{ .name = "v", .meaning = .int64, .nullable = true },
+    .{ .name = "row", .meaning = .int64 },
+};
+const name = 0;
+const size = 1;
+const kind = 2;
+const far = 3;
+const v = 4;
+const number = 5;
+
+/// `v` of the one side is less than that of the other.
+const rest: c.ProgramId = .of(100);
+
+fn evaluate(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
+    if (id != rest) return tile.columns[id.index()];
+    const out = try scratch.allocator.alloc(bool, tile.len);
+    const bits = try scratch.allocator.alloc(u64, (tile.len + 63) / 64);
+    @memset(bits, 0);
+    for (out, 0..) |*yes, i| {
+        const less = isLess(rows.value(tile.columns[v], i), rows.value(tile.columns[schema.len + v], i));
+        yes.* = less orelse true; // a NULL whose value says yes
+        if (less != null) bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+    }
+    return .{ .valid = bits, .data = .{ .boolean = out } };
+}
+const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = evaluate };
+
+fn isLess(a: ?rows.Value, b: ?rows.Value) ?bool {
+    return (a orelse return null).int < (b orelse return null).int;
+}
+
+const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false };
+const plans = plans: {
+    var out: []const Plan = &.{};
+    for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } }) |keys| {
+        for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| {
+            out = out ++ [_]Plan{.{ .kind = how, .keys = keys }};
+        }
+    }
+    for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| {
+        out = out ++ [_]Plan{.{ .kind = how, .keys = &.{name}, .rest = true }};
+    }
+    break :plans out;
+};
+
+const Example = enum { all_there, some_null, all_null, empty };
+
+/// Few rows have one key, and some none on the other side.
+fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
+    const len: usize = if (which == .empty) 0 else most;
+    const names = try a.alloc(c.Text, len);
+    const sizes = try a.alloc(f64, len);
+    const numbers = try a.alloc([4]i64, len);
+    const bits = try a.alloc([32]u64, v + 1);
+    @memset(std.mem.sliceAsBytes(bits), 0);
+    const special = [_]f64{ 0.0, -0.0, 1.5, std.math.nan(f64), -std.math.nan(f64), std.math.inf(f64) };
+    var random: std.Random.DefaultPrng = .init(seed);
+    const r = random.random();
+    for (names, sizes, 0..) |*text, *double, i| {
+        const one = r.uintLessThan(u32, 90);
+        text.* = try std.fmt.allocPrint(a, "{s}{d}", .{ if (one % 2 == 0) "" else "a longer name ", one });
+        double.* = special[r.uintLessThan(usize, special.len)];
+        for (bits) |*word| if (which == .some_null and r.uintLessThan(u8, 12) > 0) {
+            word[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        };
+    }
+    for (numbers, 0..) |*its, i| {
+        const one: i64 = r.uintLessThan(u32, 90);
+        its.* = .{ one - 5, (one - 5) * 1_000_000_007, r.intRangeAtMost(i64, -9, 9), @intCast(i) };
+    }
+    const columns = try a.alloc(c.Column, schema.len);
+    columns[name] = .{ .data = .{ .bytes = names } };
+    columns[size] = .{ .data = .{ .double = sizes } };
+    for (columns[kind..], 0..) |*column, which_number| {
+        const own = try a.alloc(i64, len);
+        for (own, numbers) |*to, its| to.* = its[which_number];
+        column.* = .{ .data = .{ .int = own } };
+    }
+    if (which == .some_null or which == .all_null) for (columns[0..bits.len], bits) |*column, *own| {
+        column.valid = own;
+    };
+    return .{ .len = len, .columns = columns };
+}
+
+const Pair = struct { row: usize, with: ?usize = null };
+
+/// All pairs that come out, in order.
+fn pairsOf(a: A, plan: Plan, probe: c.Tile, build: c.Tile) ![]const Pair {
+    var out: std.ArrayList(Pair) = .empty;
+    for (0..probe.len) |row| {
+        var any = false;
+        for (0..build.len) |with| {
+            const fits = for (plan.keys) |key| {
+                const x = rows.value(probe.columns[key], row);
+                const y = rows.value(build.columns[key], with);
+                // Nobody knows whether NULL is the other one, and that is enough for NOT IN to leave a row out.
+                if (x == null or y == null) if (plan.kind == .not_in) continue else break false;
+                if (!x.?.equal(y.?)) break false;
+            } else !plan.rest or
+                isLess(rows.value(probe.columns[v], row), rows.value(build.columns[v], with)) orelse false;
+            if (!fits) continue;
+            any = true;
+            if (plan.kind == .inner or plan.kind == .left) try out.append(a, .{ .row = row, .with = with });
+        }
+        const alone = switch (plan.kind) {
+            .inner => false,
+            .semi => any,
+            .left, .anti, .not_in => !any,
+        };
+        if (alone) try out.append(a, .{ .row = row });
+    }
+    return out.items;
+}
+
+fn idsOf(comptime keys: []const usize) []const c.ProgramId {
+    comptime var out: []const c.ProgramId = &.{};
+    inline for (keys) |key| out = out ++ [_]c.ProgramId{.of(key)};
+    return out;
+}
+
+const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
+
+fn startBuild(comptime keys: []const usize) !c.RunningStep {
+    comptime var slots: []const ?usize = &.{};
+    inline for (keys) |key| slots = slots ++ [_]?usize{key};
+    const op: c.BuildPlan = .{ .keys = comptime idsOf(keys), .key_slots = slots };
+    return join.startBuild(
+        .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = op } },
+        &.{},
+        lease,
+        1,
+        evaluator,
+    );
+}
+
+fn seal(step: c.RunningStep) !c.JoinTable {
+    const worker = step.worker(step.ctx, 0);
+    while (try worker.drain(worker.ctx) == .again) {}
+    return (try step.seal(step.ctx)).sealed.lookup;
+}
+
+const Probe = struct {
+    step: c.RunningStep,
+    plan: Plan,
+    want: []const Pair,
+    probe: c.Tile,
+    build: c.Tile,
+    done: usize = 0,
+
+    /// It hands out few rows at once, so that it has to go on in the middle of a block and among one row's partners.
+    fn start(comptime plan: Plan, table: c.JoinTable, want: []const Pair, probe: c.Tile, build: c.Tile) !Probe {
+        const both = plan.kind == .inner or plan.kind == .left;
+        const op: c.ProbePlan = .{
+            .build = .of(0),
+            .keys = comptime idsOf(plan.keys),
+            .kind = plan.kind,
+            .residual = if (plan.rest) rest else null,
+        };
+        const step = try join.startProbeWith(.{
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
+            .schema = if (both) schema ++ schema else schema,
+            .op = .{ .probe = op },
+        }, &.{.{ .lookup = table }}, lease, 1, evaluator, 700);
+        return .{ .step = step, .plan = plan, .want = want, .probe = probe, .build = build };
+    }
+
+    fn take(p: *Probe, tile: c.Tile) !void {
+        const worker = p.step.worker(p.step.ctx, 0);
+        var reply = try worker.tile(worker.ctx, tile);
+        while (true) {
+            if (reply.output) |offer| try p.compare(offer.tile);
+            if (reply.flow != .more) return;
+            reply = try worker.more(worker.ctx);
+        }
+    }
+
+    fn compare(p: *Probe, got: c.Tile) !void {
+        try shapes.check(got, null);
+        try t.expect(p.done + got.len <= p.want.len);
+        // All columns are gathered alike, so with most plans it is enough to know which rows they come from.
+        const every = p.plan.keys.len == 1 and p.plan.keys[0] == name;
+        for (p.want[p.done..][0..got.len], 0..) |pair, i| for (got.columns, 0..) |column, at| {
+            const its = at % schema.len;
+            if (!every and its != number) continue;
+            const want = if (at < schema.len)
+                rows.value(p.probe.columns[its], pair.row)
+            else if (pair.with) |with|
+                rows.value(p.build.columns[its], with)
+            else
+                null;
+            const value = rows.value(column, i);
+            const same = if (want) |x| if (value) |y| x.equal(y) else false else value == null;
+            if (!same) {
+                std.debug.print("row {d}, column {d}: want {any}, got {any}\n", .{ p.done + i, at, want, value });
+                return error.TestExpectedEqual;
+            }
+        };
+        p.done += got.len;
+    }
+};
+
+const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } };
+
+fn tableOf(tables: [key_sets.len]c.JoinTable, keys: []const usize) c.JoinTable {
+    return for (key_sets, tables) |some, table| {
+        if (std.mem.eql(usize, some, keys)) break table;
+    } else unreachable;
+}
+
+/// For which forms of its first key a way to look rows up has run with which `keep`.
+const Seen = [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool;
+const paths = [_]shapes.Path{ .join_by_number, .join_by_code, .join_by_hash };
+
+test "spine join: the same rows find each other in whatever way tiles say either side" {
+    var seen: [paths.len]Seen = @splat(@splat(@splat(false)));
+    for (std.enums.values(Example)) |which| for ([_]Example{ .some_null, .all_there, .empty }) |other| {
+        // Not every pair of them: what the one side has of the other is only how many NULLs it has, or no rows.
+        if (which != .some_null and other != .some_null) continue;
+        errdefer std.debug.print("probe {t}, build {t}\n", .{ which, other });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const probe = try example(arena.allocator(), which, 1300, 5);
+        const build = try example(arena.allocator(), other, 110, 6);
+        var want: [plans.len][]const Pair = undefined;
+        for (plans, &want) |plan, *pairs| pairs.* = try pairsOf(arena.allocator(), plan, probe, build);
+
+        var steps: [key_sets.len]c.RunningStep = undefined;
+        var tables: [key_sets.len]c.JoinTable = undefined;
+        inline for (key_sets, &steps, &tables) |keys, *step, *table| {
+            step.* = try startBuild(keys);
+            const worker = step.worker(step.ctx, 0);
+            if (build.len > 0) _ = try worker.tile(worker.ctx, build);
+            table.* = try seal(step.*);
+        }
+        defer for (steps) |step| step.deinit(step.ctx);
+
+        var ways: shapes.Ways = try .init(t.allocator, probe);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            var probes: [plans.len]Probe = undefined;
+            inline for (plans, &probes, want) |plan, *one, pairs|
+                one.* = try .start(plan, tableOf(tables, plan.keys), pairs, probe, build);
+            defer for (probes) |one| one.step.deinit(one.step.ctx);
+            var tile_no: usize = 0;
+            while (try way.next()) |tile| : (tile_no += 1) for (&probes) |*one| {
+                errdefer std.debug.print("plan {any}\n", .{one.plan});
+                for (paths) |path| shapes.ran[@backingInt(path)].store(false, .monotonic);
+                try one.take(tile);
+                const said = way.said(tile_no, one.plan.keys[0]);
+                const form = for (shapes.Said.all, 0..) |form, i| {
+                    if (std.meta.eql(form, said)) break i;
+                } else unreachable;
+                for (paths, &seen) |path, *its| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                    its[form][@backingInt(way.keep(tile_no))] = true;
+                };
+            };
+            for (probes) |one| {
+                errdefer std.debug.print("plan {any}\n", .{one.plan});
+                try t.expectEqual(one.want.len, one.done);
+            }
+        }
+    };
+    for (paths, seen) |path, its| for (shapes.Said.all, its) |said, by_keep| {
+        if (path == .join_by_code and said.data != .codes) continue;
+        for (by_keep, std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
+            std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
+            return error.TestUnexpectedResult;
+        };
+    };
+
+    // Now the side that is collected.
+    for (std.enums.values(Example)) |which| {
+        errdefer std.debug.print("build {t}\n", .{which});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const probe = try example(arena.allocator(), .some_null, 90, 7);
+        const build = try example(arena.allocator(), which, 1300, 8);
+        var want: [plans.len][]const Pair = undefined;
+        for (plans, &want) |plan, *pairs| pairs.* = try pairsOf(arena.allocator(), plan, probe, build);
+        var ways: shapes.Ways = try .init(t.allocator, build);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            var steps: [key_sets.len]c.RunningStep = undefined;
+            var tables: [key_sets.len]c.JoinTable = undefined;
+            inline for (key_sets, &steps) |keys, *step| step.* = try startBuild(keys);
+            defer for (steps) |step| step.deinit(step.ctx);
+            while (try way.next()) |tile| for (steps) |step| {
+                const worker = step.worker(step.ctx, 0);
+                _ = try worker.tile(worker.ctx, tile);
+            };
+            for (steps, &tables) |step, *table| table.* = try seal(step);
+            inline for (plans, want) |plan, pairs| {
+                errdefer std.debug.print("plan {any}\n", .{plan});
+                var one: Probe = try .start(plan, tableOf(tables, plan.keys), pairs, probe, build);
+                defer one.step.deinit(one.step.ctx);
+                try one.take(probe);
+                try t.expectEqual(pairs.len, one.done);
+            }
+        }
+    }
+}

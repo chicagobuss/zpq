@@ -406,6 +406,9 @@ pub const Path = enum {
     kept_checked,
     hash_each_value,
     hash_through_codes,
+    join_by_number,
+    join_by_code,
+    join_by_hash,
 };
 
 /// Those that ran since a test last cleared this.

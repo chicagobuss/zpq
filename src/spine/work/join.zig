@@ -9,6 +9,8 @@ const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const R = @import("rows.zig");
 const JT = @import("join_table.zig");
+const Finder = @import("join_find.zig").Finder;
+const Found = @import("join_find.zig").Found;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
@@ -23,13 +25,6 @@ fn hasKept(t: C.Tile) bool {
     if (t.keep.len == 0) return t.len > 0;
     for (0..t.len) |r| if (R.valid(t.keep, r)) return true;
     return false;
-}
-
-fn plainInts(col: C.Column) ?[]const i64 {
-    return switch (col.data) {
-        .int => |s| s,
-        else => null,
-    };
 }
 
 fn gatherRows(alloc: Allocator, src: []const C.Column, idx: []const usize, dst: []C.Column) !void {
@@ -836,12 +831,18 @@ const ProbeStore = struct {
         /// `emit()`, never in `finishTile()`, so the reply stays valid downstream.
         out_memory: Scratch,
         probe_key_cols: []C.Column = &.{},
-        probe_hashes: R.Hashes = undefined,
-        probe_matcher: R.Source.Matcher = undefined,
+        finder: Finder,
         borrowed: ?C.Tile = null,
         current_segment: ?u64 = null,
         out_ordinal: u64 = 0,
-        probe_row: usize = 0,
+        /// The kept rows of the tile that are at hand, and what was found for each.
+        lanes: []const u32 = &.{},
+        found: [R.block]Found = undefined,
+        lane_room: [R.block]u32 = undefined,
+        /// Where the next ones begin in the tile.
+        next_lane: usize = 0,
+        /// Which of `lanes` it is the turn of, how many of those found for it are through, and whether any fits.
+        at: usize = 0,
         match_idx: usize = 0,
         matched_any: bool = false,
 
@@ -879,6 +880,7 @@ const ProbeStore = struct {
                 .key_memory = .of(alloc, store.lease_bytes, workers),
                 .eval_memory = .of(alloc, store.lease_bytes, workers),
                 .out_memory = .of(alloc, store.lease_bytes, workers),
+                .finder = .init(alloc, store.index, workers, store.lease_bytes),
             };
         }
 
@@ -891,6 +893,7 @@ const ProbeStore = struct {
             if (w.cand_build.len > 0) alloc.free(w.cand_build);
             if (w.cand_cols.len > 0) alloc.free(w.cand_cols);
             if (w.cand_b_rows.len > 0) alloc.free(w.cand_b_rows);
+            w.finder.deinit();
             w.key_memory.deinit();
             w.eval_memory.deinit();
             w.out_memory.deinit();
@@ -923,14 +926,12 @@ const ProbeStore = struct {
                 }
             }
 
-            const psrc: R.Source = .{ .columns = pkeys };
             w.probe_key_cols = pkeys;
-            w.probe_hashes = .{ .source = psrc, .len = t.len, .keep = t.keep };
-            w.probe_matcher = R.Source.Matcher.init(psrc, .{ .columns = store.index.key_tile.columns }, .distinct);
+            try w.finder.start(pkeys, t);
             w.borrowed = t;
-            w.probe_row = 0;
-            w.match_idx = 0;
-            w.matched_any = false;
+            w.next_lane = 0;
+            w.lanes = &.{};
+            w.at = 0;
             return w.step();
         }
 
@@ -982,25 +983,17 @@ const ProbeStore = struct {
             return false;
         }
 
-        /// The build rows with the key of probe row `p_row`.
-        fn matchesOf(w: *Worker, p_row: usize) []const u32 {
-            if (w.store.index.dense != null) {
-                const pv = R.value(w.probe_key_cols[0], p_row) orelse return &.{};
-                return w.store.index.findDenseKey(pv.int);
-            }
-            return w.store.index.findMatches(&w.probe_matcher, w.probe_hashes.at(p_row), p_row);
-        }
-
         /// SQL NOT IN semantics: empty build keeps all rows; non-NULL build and
         /// probe use hash lookup; otherwise any row matching non-NULL columns
         /// (with NULL treated as wildcard) and passing the residual eliminates it.
-        fn notInEliminated(w: *Worker, t: C.Tile, p_row: usize) !bool {
+        fn notInEliminated(w: *Worker, t: C.Tile, p_row: usize, found: Found) !bool {
             const store = w.store;
             const index = store.index;
             if (store.table.build_empty) return false;
-            if (!store.table.build_has_null and w.probe_hashes.at(p_row) != null) {
-                return w.hasPassingMatch(t, p_row, w.matchesOf(p_row));
-            }
+            const whole = for (w.probe_key_cols) |key| {
+                if (!R.valid(key.valid, p_row)) break false;
+            } else true;
+            if (!store.table.build_has_null and whole) return w.hasPassingMatch(t, p_row, found);
             if (store.plan.residual == null and store.plan.keys.len == 1 and store.table.build_has_null) {
                 return true;
             }
@@ -1077,8 +1070,8 @@ const ProbeStore = struct {
             return w.emit(t, out_len, false);
         }
 
-        fn advanceRow(w: *Worker) void {
-            w.probe_row += 1;
+        fn nextRow(w: *Worker) void {
+            w.at += 1;
             w.match_idx = 0;
             w.matched_any = false;
         }
@@ -1088,122 +1081,87 @@ const ProbeStore = struct {
             const t = w.borrowed.?;
             const cap = store.out_cap;
             var out_len: usize = 0;
-
-            const dense_ids: ?[]const i64 = if (store.index.dense != null and store.plan.residual == null)
-                plainInts(w.probe_key_cols[0])
-            else
-                null;
-            const dense_ok = dense_ids != null and w.probe_key_cols[0].valid.len == 0 and t.keep.len == 0;
-
-            if (dense_ok and store.plan.kind == .inner and store.plan.residual == null and store.out_schema.len > store.probe_col_count) {
-                const ids = dense_ids.?;
-                const d = store.index.dense.?;
-                const order = store.index.order;
-                while (w.probe_row < t.len) {
-                    if (out_len == cap) return w.emit(t, out_len, true);
-                    const p_row = w.probe_row;
-                    if (p_row + 16 < t.len) {
-                        const pk = ids[p_row + 16];
-                        if (pk >= d.lo) {
-                            const poff: u64 = @bitCast(pk -% d.lo);
-                            if (poff < d.span) @prefetch(&d.slots[@intCast(poff)], .{});
-                        }
-                    }
-                    const k = ids[p_row];
-                    if (k >= d.lo) {
-                        const off: u64 = @bitCast(k -% d.lo);
-                        if (off < d.span) {
-                            const slot = d.slots[@intCast(off)];
-                            var i = w.match_idx;
-                            while (i < slot.count) : (i += 1) {
-                                if (out_len == cap) {
-                                    w.match_idx = i;
-                                    return w.emit(t, out_len, true);
-                                }
-                                w.out_probe[out_len] = p_row;
-                                w.out_build[out_len] = if (order.len == 0) slot.head else order[slot.head + i];
-                                out_len += 1;
-                            }
-                        }
-                    }
-                    w.probe_row += 1;
+            while (true) {
+                if (w.at == w.lanes.len) {
+                    const lanes = R.nextBlock(t, &w.next_lane, &w.lane_room) orelse return w.finishTile(t, out_len);
+                    w.finder.find(lanes, w.found[0..lanes.each.len]);
+                    w.lanes = lanes.each;
+                    w.at = 0;
                     w.match_idx = 0;
+                    w.matched_any = false;
                 }
-                return w.finishTile(t, out_len);
-            }
-
-            while (w.probe_row < t.len) {
-                if (!R.valid(t.keep, w.probe_row)) {
-                    w.advanceRow();
-                    continue;
-                }
-                if (out_len == cap) return w.emit(t, out_len, true);
-
-                const p_row = w.probe_row;
                 switch (store.plan.kind) {
-                    .inner, .left => {
-                        if (dense_ok and p_row + 8 < t.len) {
-                            const pk = dense_ids.?[p_row + 8];
-                            if (store.index.dense) |d| {
-                                if (pk >= d.lo) {
-                                    const off: u64 = @bitCast(pk -% d.lo);
-                                    if (off < d.span) @prefetch(&d.slots[@intCast(off)], .{});
-                                }
-                            }
-                        }
-                        const matches = if (dense_ok)
-                            store.index.findDenseKey(dense_ids.?[p_row])
-                        else
-                            w.matchesOf(p_row);
-                        while (w.match_idx < matches.len) {
-                            const room = cap - out_len;
-                            if (room == 0) return w.emit(t, out_len, true);
-                            const take_n = @min(room, matches.len - w.match_idx);
-                            const batch = matches[w.match_idx..][0..take_n];
-                            if (store.plan.residual == null) {
-                                for (batch) |br| {
-                                    w.matched_any = true;
-                                    w.out_probe[out_len] = p_row;
-                                    w.out_build[out_len] = br;
-                                    out_len += 1;
-                                }
-                            } else {
-                                const mask = try w.evalResidualBatch(t, p_row, batch);
-                                for (batch, 0..) |br, bi| {
-                                    if (try residualTrue(mask, bi)) {
-                                        w.matched_any = true;
-                                        w.out_probe[out_len] = p_row;
-                                        w.out_build[out_len] = br;
-                                        out_len += 1;
-                                    }
-                                }
-                            }
-                            w.match_idx += take_n;
-                        }
-                        if (store.plan.kind == .left and !w.matched_any) {
-                            if (out_len == cap) return w.emit(t, out_len, true);
-                            w.out_probe[out_len] = p_row;
-                            w.out_build[out_len] = null;
-                            out_len += 1;
-                        }
-                        w.advanceRow();
+                    .inner => if (store.plan.residual == null) {
+                        if (!w.pairAll(&out_len)) return w.emit(t, out_len, true);
+                    } else while (w.at < w.lanes.len) : (w.nextRow()) {
+                        if (!try w.pairSome(t, &out_len)) return w.emit(t, out_len, true);
                     },
-                    .semi, .anti, .not_in => {
-                        const emit_probe = switch (store.plan.kind) {
-                            .semi => try w.hasPassingMatch(t, p_row, w.matchesOf(p_row)),
-                            .anti => !try w.hasPassingMatch(t, p_row, w.matchesOf(p_row)),
-                            .not_in => !try w.notInEliminated(t, p_row),
-                            else => unreachable,
+                    .left => while (w.at < w.lanes.len) : (w.nextRow()) {
+                        if (!try w.pairSome(t, &out_len)) return w.emit(t, out_len, true);
+                        if (w.matched_any) continue;
+                        if (out_len == cap) return w.emit(t, out_len, true);
+                        w.pair(&out_len, w.lanes[w.at], null);
+                    },
+                    inline .semi, .anti, .not_in => |kind| while (w.at < w.lanes.len) : (w.nextRow()) {
+                        if (out_len == cap) return w.emit(t, out_len, true);
+                        const row = w.lanes[w.at];
+                        const found = w.found[w.at];
+                        const goes_out = switch (kind) {
+                            .semi => try w.hasPassingMatch(t, row, found),
+                            .anti => !try w.hasPassingMatch(t, row, found),
+                            .not_in => !try w.notInEliminated(t, row, found),
+                            else => comptime unreachable,
                         };
-                        if (emit_probe) {
-                            w.out_probe[out_len] = p_row;
-                            out_len += 1;
-                        }
-                        w.advanceRow();
+                        if (goes_out) w.pair(&out_len, row, null);
                     },
                 }
             }
-            return w.finishTile(t, out_len);
+        }
+
+        inline fn pair(w: *Worker, out_len: *usize, row: u32, build: ?u32) void {
+            w.out_probe[out_len.*] = row;
+            if (w.out_build.len > 0) w.out_build[out_len.*] = if (build) |held| held else null;
+            out_len.* += 1;
+        }
+
+        /// Each row at hand with each that was found for it. False if there is no more room and some are left.
+        fn pairAll(w: *Worker, out_len: *usize) bool {
+            var n = out_len.*;
+            defer out_len.* = n;
+            var from = w.match_idx;
+            for (w.at.., w.lanes[w.at..], w.found[w.at..w.lanes.len]) |at, row, found| {
+                for (from.., found[from..]) |match, build| {
+                    if (n == w.out_probe.len) {
+                        w.at = at;
+                        w.match_idx = match;
+                        return false;
+                    }
+                    w.pair(&n, row, build);
+                }
+                from = 0;
+            }
+            w.at = w.lanes.len;
+            return true;
+        }
+
+        /// The same for one row and only with those that the rest of the condition is true for.
+        fn pairSome(w: *Worker, t: C.Tile, out_len: *usize) !bool {
+            const row = w.lanes[w.at];
+            const found = w.found[w.at];
+            while (w.match_idx < found.len) {
+                const n = @min(w.store.out_cap - out_len.*, found.len - w.match_idx);
+                if (n == 0) return false;
+                const some = found[w.match_idx..][0..n];
+                const rest = w.store.plan.residual != null;
+                const passes: ?C.Column = if (rest) try w.evalResidualBatch(t, row, some) else null;
+                for (some, 0..) |build, i| {
+                    if (passes) |column| if (!try residualTrue(column, i)) continue;
+                    w.matched_any = true;
+                    w.pair(out_len, row, build);
+                }
+                w.match_idx += n;
+            }
+            return true;
         }
     };
 
@@ -2250,5 +2208,74 @@ test "join: nullable keys stay null past 64 rows, 1 and 3 workers, dirty allocat
         }
         try t.expectEqual(present, seen_present);
         try t.expectEqual(present, idx.non_null_key_rows);
+    }
+}
+
+test "join: a dictionary key is looked up once per entry and reused while its id stays" {
+    const t = std.testing;
+    const eval = TestEval.evaluator();
+    const schema: C.Schema = &.{
+        .{ .name = "k", .meaning = .text, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
+    };
+    var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
+    const bs = try startBuild(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = schema,
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } },
+    }, &.{}, bl.lease(), 1, eval);
+    defer bs.deinit(bs.ctx);
+    _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .bytes = &.{ "aa", "bb", "cc" } } },
+            .{ .data = .{ .int = &.{ 1, 2, 3 } } },
+        },
+    });
+    const jt = (try bs.seal(bs.ctx)).sealed.lookup;
+
+    const probe_schema: C.Schema = &.{
+        .{ .name = "k", .meaning = .text, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "k", .meaning = .text, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
+    };
+    const ps = try startProbe(.{
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
+        .schema = probe_schema,
+        .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .inner } },
+    }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
+    defer ps.deinit(ps.ctx);
+
+    const values: []const C.Text = &.{ "aa", "zz", "cc" };
+    const codes_a: []const u32 = &.{ 0, 1, 2, 0 };
+    const codes_b: []const u32 = &.{ 2, 0, 1 };
+    var out = try R.RowSet.initSchema(t.allocator, probe_schema);
+    defer out.deinit();
+    try driveWorkerTile(ps.worker(ps.ctx, 0), .{
+        .segment = 0,
+        .len = 4,
+        .columns = &.{
+            .{ .valid = &.{0b1101}, .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = codes_a, .id = 7 } } },
+            .{ .data = .{ .int = &.{ 10, 20, 30, 40 } } },
+        },
+    }, &out);
+    try driveWorkerTile(ps.worker(ps.ctx, 0), .{
+        .segment = 0,
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = codes_b, .id = 7 } } },
+            .{ .data = .{ .int = &.{ 50, 60, 70 } } },
+        },
+    }, &out);
+    // First tile: aa, cc, aa (NULL skipped, zz misses). Second: cc, aa (zz misses).
+    try t.expectEqual(@as(usize, 5), out.len);
+    const want_v: []const i64 = &.{ 10, 30, 40, 50, 60 };
+    const want_b: []const i64 = &.{ 1, 3, 1, 3, 1 };
+    for (want_v, want_b, 0..) |v, b, row| {
+        try t.expectEqual(v, out.value(1, row).?.int);
+        try t.expectEqual(b, out.value(3, row).?.int);
     }
 }

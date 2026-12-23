@@ -380,6 +380,20 @@ pub const JoinIndex = struct {
         return self.order[slot.head..][0..slot.count];
     }
 
+    /// Soon `findDenseKey` will be asked for this one.
+    pub inline fn fetchNumber(self: *const JoinIndex, k: i64) void {
+        const d = self.dense orelse return;
+        const off = std.math.cast(usize, std.math.sub(i64, k, d.lo) catch return) orelse return;
+        if (off < d.span) @prefetch(&d.slots[off], .{});
+    }
+
+    /// Soon `findMatches` will be asked for a key with this hash.
+    pub inline fn fetchHash(self: *const JoinIndex, h: u64) void {
+        if (self.parts.len == 0) return;
+        const buckets = self.parts[self.partOf(h)].buckets;
+        @prefetch(&buckets[@intCast(h & (buckets.len - 1))], .{});
+    }
+
     pub fn findMatches(
         self: *const JoinIndex,
         match: *const R.Source.Matcher,

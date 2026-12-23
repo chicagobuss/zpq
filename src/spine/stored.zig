@@ -27,7 +27,7 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
             std.mem.sortUnstable(c.Text, present[0..n], {}, c.textBefore);
             return .{ .set = .{ .keys = .{ .bytes = present[0..n] } }, .with_null = n < groups.len, .seen = true };
         },
-        .rows => return error.UnsupportedPlan,
+        .rows, .scalar => return error.UnsupportedPlan,
     }
 }
 
@@ -42,6 +42,7 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
             rows += tile.len;
         },
         .groups => |groups| rows = groups.len,
+        .scalar => return 0,
     }
     var width: u64 = 0;
     for (schema) |field| width += field.lane().width();
@@ -53,6 +54,7 @@ fn segmentsOf(product: c.Product) usize {
         .rows => |rows| rows.tiles.len,
         .lookup => |table| table.rows.tiles.len,
         .groups => |groups| (groups.len + groups_per_segment - 1) / groups_per_segment,
+        .scalar => 0,
     };
 }
 
@@ -107,6 +109,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
             const len = @min(groups_per_segment, groups.len - from);
             break :groups try gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = s.lease.bytes });
         },
+        .scalar => unreachable,
     };
     tile.first = 0;
     return .{ .offer = .{ .tile = tile } };

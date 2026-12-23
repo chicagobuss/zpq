@@ -9,8 +9,10 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
-const Programs = @import("programs.zig").Programs;
-const Place = @import("programs.zig").Place;
+const programs_mod = @import("programs.zig");
+const Programs = programs_mod.Programs;
+const Place = programs_mod.Place;
+const scalar_slot = programs_mod.scalar_slot;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const diag_mod = @import("../../core/diag.zig");
@@ -45,6 +47,7 @@ pub const Error = error{
     SchemaMismatch,
     SelectAliasRequired,
     SqlParseError,
+    SubqueryNotSupported,
     TypeMismatch,
     UnknownColumn,
     UnsupportedAggType,
@@ -76,21 +79,25 @@ pub fn bindNode(
 ) !c.Bound {
     var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set };
     const table = try b.query(root);
-    const relations = try needed(arena, b.relations.items, table.relation);
-    try prune(arena, b.sources.items, relations, programs);
+    const kept = try needed(arena, b.relations.items, table.relation, b.scalars.items);
+    try prune(arena, b.sources.items, kept.relations, kept.root, programs, b.scalars.items);
     return .{
         .sources = b.sources.items,
-        .relations = relations,
+        .relations = kept.relations,
+        .scalars = b.scalars.items,
         .evaluator = programs.evaluator(),
-        .root = .of(relations.len - 1),
+        .root = kept.root,
     };
 }
 
-/// What `root` is made of, inputs first and `root` last. A filter that moved below a join left the old join behind.
-fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId) ![]c.Bound.Relation {
-    const wanted = try arena.alloc(bool, root.index() + 1);
+const Kept = struct { relations: []c.Bound.Relation, root: c.RelationId };
+
+/// What `root` and every scalar subquery are made of, inputs first. A filter that moved below a join left the old join behind.
+fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId, scalars: []c.Bound.Scalar) !Kept {
+    const wanted = try arena.alloc(bool, all.len);
     @memset(wanted, false);
     wanted[root.index()] = true;
+    for (scalars) |s| wanted[s.relation.index()] = true;
     var n = wanted.len;
     while (n > 0) {
         n -= 1;
@@ -106,7 +113,8 @@ fn needed(arena: std.mem.Allocator, all: []c.Bound.Relation, root: c.RelationId)
         for (inputs, relation.inputs) |*input, old| input.* = place[old.index()];
         try kept.append(arena, .{ .inputs = inputs, .schema = relation.schema, .does = relation.does });
     };
-    return kept.items;
+    for (scalars) |*s| s.relation = place[s.relation.index()];
+    return .{ .relations = kept.items, .root = place[root.index()] };
 }
 
 /// What the rest of a query needs a column for, each more than the one before.
@@ -138,14 +146,17 @@ fn prune(
     arena: std.mem.Allocator,
     sources: []const c.Source,
     relations: []c.Bound.Relation,
+    root: c.RelationId,
     programs: *Programs,
+    scalars: []c.Bound.Scalar,
 ) !void {
     const needs = try arena.alloc([]Need, relations.len);
     for (relations, needs) |rel, *own| {
         own.* = try arena.alloc(Need, rel.schema.len);
         @memset(own.*, .nothing);
     }
-    @memset(needs[relations.len - 1], .value);
+    @memset(needs[root.index()], .value);
+    for (scalars) |s| needs[s.relation.index()][0] = .value;
 
     var changed = true;
     while (changed) {
@@ -290,6 +301,7 @@ fn prune(
         rel.does = try Programs.forEachRelationProgram(.map, arena, rel.does, &remapper);
         rel.schema = new_schema;
     }
+    for (scalars) |*s| s.field.meaning = relations[s.relation.index()].schema[0].meaning;
 }
 
 /// A relation, and the names its columns can be called by.
@@ -324,6 +336,7 @@ const Table = struct {
 const Does = @FieldType(c.Bound.Relation, "does");
 
 const With = struct { name: []const u8, table: Table, before: ?*const With };
+const OuterScope = struct { names: []const Table.Name, parent: ?*const OuterScope = null };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -331,11 +344,14 @@ const Binder = struct {
     catalog: Catalog,
     sources: std.ArrayList(c.Source) = .empty,
     relations: std.ArrayList(c.Bound.Relation) = .empty,
+    scalars: std.ArrayList(c.Bound.Scalar) = .empty,
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     with: ?*const With = null,
+    outer_scope: ?*const OuterScope = null,
+    unnamed_select: bool = false,
     /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
     root_columns: ?[]const []const u8 = null,
     next_origin: usize = 0,
@@ -459,6 +475,9 @@ const Binder = struct {
                 if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
             }
             const named = try b.arena.create(With);
+            const saved_unnamed = b.unnamed_select;
+            b.unnamed_select = false;
+            defer b.unnamed_select = saved_unnamed;
             named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
             try b.shared.put(b.arena, named.table.relation, {});
             b.with = named;
@@ -472,7 +491,6 @@ const Binder = struct {
         var input = try b.fromWithWhere(s.from orelse return b.unsupported("SELECT without FROM"), where_conj.items, used_where);
         var remaining: Nodes = .empty;
         for (where_conj.items, used_where) |cond, used| if (!used) try remaining.append(b.arena, cond);
-        if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
 
         const column_set = b.root_columns;
         b.root_columns = null;
@@ -487,8 +505,11 @@ const Binder = struct {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
             var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node };
             try walk(item.node, &lookup);
-            if (slotOf(item.node)) |slot| item.conflicting = input.columns[slot].conflicting;
+            if (slotOf(item.node)) |slot| if (slot < scalar_slot) {
+                item.conflicting = input.columns[slot].conflicting;
+            };
         }
+        if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
         var all_keys: Nodes = .empty;
         if (s.group_by_all != 0) {
             var key_texts: std.ArrayList([]const u8) = .empty;
@@ -615,6 +636,9 @@ const Binder = struct {
             },
             lp.LP_FROM_SUBQUERY => {
                 const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias", "columns" });
+                const saved_unnamed = b.unnamed_select;
+                b.unnamed_select = false;
+                defer b.unnamed_select = saved_unnamed;
                 return b.aliasColumns(try b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else ""), inner.columns);
             },
             lp.LP_JOIN_CLAUSE => {
@@ -941,7 +965,7 @@ const Binder = struct {
                 },
             }
         }
-        const rest: ?c.ProgramId = if (residual) |node| try b.programs.condition(fields, node, try b.slots(node)) else null;
+        const rest: ?c.ProgramId = if (residual) |node| try b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) else null;
         if (kind == .left) {
             for (fields[width..]) |*field| field.nullable = true;
             for (pair[width..]) |*name| name.optional = true;
@@ -1129,8 +1153,10 @@ const Binder = struct {
                 if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children; // OVER and its parts
                 const text = try r.b.textOf(node);
                 for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
-                const call = try r.b.aggregate(node) orelse
+                const call = try r.b.aggregate(node) orelse {
+                    if (slotOf(node)) |slot| if (slot >= scalar_slot) return .skip;
                     return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnMustBeGrouped else .children;
+                };
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
                 if (call.arg) |expr| {
@@ -1141,7 +1167,7 @@ const Binder = struct {
                 }
                 var arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
                 const filt: ?c.ProgramId = if (call.filter) |f_node| try r.b.condition(r.input, f_node) else null;
-                const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields);
+                const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
                 const diag = r.b.programs.diag;
                 const rules = r.b.programs.rules;
                 const out_field: c.Field = switch (call.kind) {
@@ -1254,6 +1280,7 @@ const Binder = struct {
                         if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                     }
                 }
+                if (slotOf(node)) |slot| if (slot >= scalar_slot) return .skip;
                 if (node.kind == lp.LP_EXPR_COLUMN_REF) return error.ColumnMustBeGrouped;
                 return .children;
             }
@@ -1272,6 +1299,7 @@ const Binder = struct {
             found: bool = false,
             pub fn enter(f: *@This(), n: *Node) !Walk {
                 if (n.kind == lp.LP_EXPR_COLUMN_REF) {
+                    if (slotOf(n)) |slot| if (slot >= scalar_slot) return .skip;
                     f.found = true;
                     return .stop;
                 }
@@ -1315,6 +1343,7 @@ const Binder = struct {
             b: *Binder,
             found: bool = false,
             pub fn enter(f: *@This(), node: *Node) !Walk {
+                if (node.kind == lp.LP_EXPR_SUBQUERY or node.kind == lp.LP_EXPR_EXISTS) return .skip;
                 if (try f.b.aggregate(node) != null) f.found = true;
                 return if (f.found) .stop else .children;
             }
@@ -1453,6 +1482,9 @@ const Binder = struct {
             var dflt: ?[]const u8 = null;
             if (alias) |given| {
                 item.name = unquoted(given);
+            } else if (try hasSubquery(node)) {
+                if (!b.unnamed_select) return error.SelectAliasRequired;
+                item.name = try b.textOf(node);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
                 const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
                 item.name = try known.label(node) orelse std.mem.span(node.u.column_ref.column);
@@ -1470,7 +1502,7 @@ const Binder = struct {
                 }
             } else {
                 item.name = (if (joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
-                    error.Unnameable => if (has_group_by or try b.anyAggregate(&.{node}))
+                    error.Unnameable => if (b.unnamed_select or has_group_by or try b.anyAggregate(&.{node}))
                         try b.textOf(node)
                     else
                         return error.SelectAliasRequired,
@@ -1590,7 +1622,8 @@ const Binder = struct {
         pub fn enter(l: *Lookup, node: *Node) !Walk {
             if (tree.presenceOf(node)) |column| l.asked = column;
             switch (node.kind) {
-                lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => return l.b.unsupported("A subquery in an expression"),
+                lp.LP_EXPR_SUBQUERY => return l.b.bindScalarSubquery(node, l.names),
+                lp.LP_EXPR_EXISTS => return l.b.unsupported("A subquery in an expression"),
                 lp.LP_EXPR_COLUMN_REF => {},
                 else => return .children,
             }
@@ -1598,7 +1631,24 @@ const Binder = struct {
             const wants: c.ReadSlot.Wants = if (node == l.asked) .presence else .value;
             const slot = try l.slotOfName(node) orelse slot: {
                 if (try l.b.pickName(node, l.items, wants)) return .skip;
-                break :slot try l.slotFor(node) orelse return l.unknown(node);
+                if (try l.slotFor(node)) |found| break :slot found;
+                var sc = l.b.outer_scope;
+                while (sc) |scope| : (sc = scope.parent) {
+                    var outer_diag: Diag = .{};
+                    const saved_diag = l.b.programs.diag;
+                    l.b.programs.diag = &outer_diag;
+                    const outer_lookup: Lookup = .{ .b = l.b, .names = scope.names, .items = &.{} };
+                    const hit = outer_lookup.slotFor(node) catch |err| {
+                        l.b.programs.diag = saved_diag;
+                        return switch (err) {
+                            error.AmbiguousColumn, error.NestedColumnSelected => l.b.unsupported("A correlated scalar subquery"),
+                            else => err,
+                        };
+                    };
+                    l.b.programs.diag = saved_diag;
+                    if (hit != null) return l.b.unsupported("A correlated scalar subquery");
+                }
+                return l.unknown(node);
             };
             try l.b.use(l.names[slot], wants);
             return l.b.becomes(node, slot);
@@ -1790,12 +1840,54 @@ const Binder = struct {
         return b.relations.items[relation.index()].schema;
     }
 
+    fn bindScalarSubquery(b: *Binder, node: *Node, outer_names: []const Table.Name) !Walk {
+        const sub_parts = try b.parts(node.u.subquery, &.{"select"});
+        const saved_relations_len = b.relations.items.len;
+        const saved_sources_len = b.sources.items.len;
+        const saved_scalars_len = b.scalars.items.len;
+        const saved_programs_len = b.programs.list.items.len;
+        const saved_next_origin = b.next_origin;
+        errdefer {
+            b.relations.items.len = saved_relations_len;
+            b.sources.items.len = saved_sources_len;
+            b.scalars.items.len = saved_scalars_len;
+            b.programs.list.items.len = saved_programs_len;
+            b.next_origin = saved_next_origin;
+        }
+        const saved_filters = b.filters;
+        b.filters = .{};
+        defer b.filters = saved_filters;
+        const saved_outer = b.outer_scope;
+        const scope: OuterScope = .{ .names = outer_names, .parent = saved_outer };
+        b.outer_scope = &scope;
+        defer b.outer_scope = saved_outer;
+        const saved_unnamed = b.unnamed_select;
+        b.unnamed_select = true;
+        defer b.unnamed_select = saved_unnamed;
+
+        const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
+        const sub = try b.query(inner_copy);
+        if (sub.columns.len != 1) return error.SubqueryNotSupported;
+        try b.use(sub.columns[0], .value);
+        const sub_field = b.schemaOf(sub.relation)[0];
+        const field: c.Field = .{ .name = sub_field.name, .meaning = sub_field.meaning, .nullable = true };
+        try b.scalars.append(b.arena, .{ .relation = sub.relation, .field = field });
+        return b.becomes(node, scalar_slot + b.scalars.items.len - 1);
+    }
+
+    fn scalarFields(b: *Binder) !c.Schema {
+        if (b.scalars.items.len == 0) return &.{};
+        const out = try b.arena.alloc(c.Field, b.scalars.items.len);
+        for (b.scalars.items, out) |s, *dst| dst.* = s.field;
+        return out;
+    }
+
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.value(b.schemaOf(relation), node, try b.slots(node));
+        return b.programs.valueWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields());
     }
 
     fn condition(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.condition(b.schemaOf(relation), node, try b.slots(node));
+        return b.programs.conditionWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields());
     }
 
     /// The slots `node` reads, in ascending order.
@@ -1805,6 +1897,7 @@ const Binder = struct {
             slots: std.ArrayList(usize) = .empty,
             pub fn enter(s: *@This(), n: *Node) !Walk {
                 const slot = slotOf(n) orelse return .children;
+                if (slot >= scalar_slot) return .skip;
                 if (std.mem.indexOfScalar(usize, s.slots.items, slot) == null) try s.slots.append(s.b.arena, slot);
                 return .skip;
             }
@@ -1835,6 +1928,7 @@ const Binder = struct {
             by: usize,
             pub fn enter(s: *@This(), n: *Node) !Walk {
                 const slot = slotOf(n) orelse return .children;
+                if (slot >= scalar_slot) return .skip;
                 return s.b.becomes(n, slot - s.by);
             }
         };

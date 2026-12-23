@@ -6,6 +6,9 @@ const Query = @import("query.zig").Query;
 const lp = @import("liteparser_c");
 const bind = @import("meaning/bind.zig");
 const Programs = @import("meaning/programs.zig").Programs;
+const drive = @import("drive.zig");
+const read = @import("read.zig");
+const work = @import("work.zig");
 const jsonl = @import("output/jsonl.zig");
 const parquet_out = @import("output/parquet.zig");
 const metadata = @import("../core/parquet/metadata.zig");
@@ -3885,4 +3888,664 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         const bad_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
         try checkBorder(aa, parse, sr, bad_cast, error.ExpressionTooDeep);
     }
+}
+
+test "spine types: uncorrelated scalar subqueries cover all lanes, cardinality, order, cuts, retries, and TPC-H shapes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Run = struct {
+        fn mem(alloc: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize, scan_all: bool) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .memory = memory, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+    };
+
+    const main_schema: C.Schema = &.{
+        .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "flag", .meaning = .boolean, .nullable = true },
+        .{ .name = "dbl", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "txt", .meaning = .text, .nullable = true },
+        .{ .name = "dt", .meaning = .date, .nullable = true },
+        .{ .name = "dec", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .nullable = true },
+    };
+    const dec_vals = [_]i64{ 1000, 2000, 3000 };
+    try writeParquetFile(a, tmp.dir, "sc_main.parquet", main_schema, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 10, 20, 30 } } },
+            .{ .data = .{ .boolean = &.{ true, false, true } } },
+            .{ .data = .{ .double = &.{ 1.5, 2.5, 3.5 } } },
+            .{ .data = .{ .bytes = &.{ "alpha", "beta", "gamma" } } },
+            .{ .data = .{ .int = &.{ 19000, 19001, 19002 } } },
+            .{ .data = .{ .int = &dec_vals } },
+        },
+    });
+    try writeParquetFile(a, tmp.dir, "sc_empty.parquet", main_schema, .{
+        .len = 0,
+        .columns = &.{
+            .{ .data = .{ .int = &.{} } },
+            .{ .data = .{ .boolean = &.{} } },
+            .{ .data = .{ .double = &.{} } },
+            .{ .data = .{ .bytes = &.{} } },
+            .{ .data = .{ .int = &.{} } },
+            .{ .data = .{ .int = &.{} } },
+        },
+    });
+    try writeParquetFile(a, tmp.dir, "sc_one.parquet", &.{.{ .name = "k", .meaning = C.Meaning.int64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .int = &.{2} } }},
+    });
+    // Two rows across two files so multi-worker scalar seal hits total > 1 across workers.
+    try tmp.dir.createDir(futex_io, "sc_two", .default_dir);
+    var two_dir = try tmp.dir.openDir(futex_io, "sc_two", .{});
+    defer two_dir.close(futex_io);
+    try writeParquetFile(a, two_dir, "p0.parquet", &.{.{ .name = "k", .meaning = C.Meaning.int64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .int = &.{1} } }},
+    });
+    try writeParquetFile(a, two_dir, "p1.parquet", &.{.{ .name = "k", .meaning = C.Meaning.int64 }}, .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .int = &.{0} } }},
+    });
+
+    const main_p = try tmp.dir.realPathFileAlloc(futex_io, "sc_main.parquet", a);
+    defer a.free(main_p);
+    const empty_p = try tmp.dir.realPathFileAlloc(futex_io, "sc_empty.parquet", a);
+    defer a.free(empty_p);
+    const one_p = try tmp.dir.realPathFileAlloc(futex_io, "sc_one.parquet", a);
+    defer a.free(one_p);
+    const two_dir_p = try tmp.dir.realPathFileAlloc(futex_io, "sc_two", a);
+    defer a.free(two_dir_p);
+
+    // 1. All 5 lanes (bool, int, wide via sum(id), double, bytes) + date + mixed decimal scale, across workers 1/3/8.
+    {
+        const q = try std.fmt.allocPrint(a,
+            \\SELECT
+            \\  id,
+            \\  (SELECT bool_and(flag) FROM '{s}') AS sb,
+            \\  (SELECT max(id) FROM '{s}') AS si,
+            \\  (SELECT sum(id) FROM '{s}') AS sw,
+            \\  (SELECT max(dbl) FROM '{s}') AS sd,
+            \\  (SELECT max(txt) FROM '{s}') AS st,
+            \\  (SELECT max(dt) FROM '{s}') AS sdt
+            \\FROM '{s}'
+            \\WHERE dec >= (SELECT avg(dec) FROM '{s}')
+            \\ORDER BY id
+        , .{ main_p, main_p, main_p, main_p, main_p, main_p, main_p, main_p });
+        defer a.free(q);
+        const want = "{\"id\":20,\"sb\":false,\"si\":30,\"sw\":60,\"sd\":3.5,\"st\":\"gamma\",\"sdt\":19002}\n" ++
+            "{\"id\":30,\"sb\":false,\"si\":30,\"sw\":60,\"sd\":3.5,\"st\":\"gamma\",\"sdt\":19002}\n";
+        for ([_]usize{ 1, 3, 8 }) |w| {
+            const got = try Run.mem(a, q, w, null, false);
+            defer a.free(got);
+            try t.expectEqualStrings(want, got);
+        }
+    }
+
+    // 2. Zero rows yields typed NULL across all lanes; LIMIT 1 OFFSET 1 selects the single second row.
+    {
+        const q_null = try std.fmt.allocPrint(a,
+            \\SELECT
+            \\  (SELECT flag FROM '{s}') AS sb,
+            \\  (SELECT id FROM '{s}') AS si,
+            \\  (SELECT sum(id) FROM '{s}') AS sw,
+            \\  (SELECT dbl FROM '{s}') AS sd,
+            \\  (SELECT txt FROM '{s}') AS st
+            \\FROM '{s}'
+        , .{ empty_p, empty_p, empty_p, empty_p, empty_p, one_p });
+        defer a.free(q_null);
+        for ([_]usize{ 1, 3, 8 }) |w| {
+            const got = try Run.mem(a, q_null, w, null, false);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"sb\":null,\"si\":null,\"sw\":null,\"sd\":null,\"st\":null}\n", got);
+        }
+
+        const q_off = try std.fmt.allocPrint(a,
+            \\SELECT (SELECT id FROM '{s}' ORDER BY id LIMIT 1 OFFSET 1) AS mid FROM '{s}'
+        , .{ main_p, one_p });
+        defer a.free(q_off);
+        for ([_]usize{ 1, 3, 8 }) |w| {
+            const got = try Run.mem(a, q_off, w, null, false);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"mid\":20}\n", got);
+        }
+    }
+
+    // 3. Cardinality (>1 row -> SubqueryRows) across workers, LIMIT 0, unused CASE arm, and error precedence.
+    {
+        const q_two = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' WHERE k > (SELECT k FROM '{s}/*.parquet')", .{ one_p, two_dir_p });
+        defer a.free(q_two);
+        const q_lim0 = try std.fmt.allocPrint(a, "SELECT k, (SELECT k FROM '{s}/*.parquet') AS s FROM '{s}' LIMIT 0", .{ two_dir_p, one_p });
+        defer a.free(q_lim0);
+        const q_case = try std.fmt.allocPrint(a, "SELECT CASE WHEN false THEN (SELECT k FROM '{s}/*.parquet') ELSE 1 END AS v FROM '{s}'", .{ two_dir_p, one_p });
+        defer a.free(q_case);
+        const q_inner_err = try std.fmt.allocPrint(a, "SELECT (SELECT 10 // k FROM '{s}/*.parquet') AS v FROM '{s}'", .{ two_dir_p, one_p });
+        defer a.free(q_inner_err);
+        const q_outer_err = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' WHERE 10 // (k - 2) = 1 AND k > (SELECT k FROM '{s}/*.parquet')", .{ one_p, two_dir_p });
+        defer a.free(q_outer_err);
+        const q_sib_sel_first = try std.fmt.allocPrint(a, "SELECT (SELECT k FROM '{s}/*.parquet') AS v FROM '{s}' WHERE k > (SELECT 10 // (k - 2) FROM '{s}')", .{ two_dir_p, one_p, one_p });
+        defer a.free(q_sib_sel_first);
+        for ([_]usize{ 1, 3, 8 }) |w| {
+            try t.expectError(error.SubqueryRows, Run.mem(a, q_two, w, null, false));
+            try t.expectError(error.SubqueryRows, Run.mem(a, q_lim0, w, null, false));
+            try t.expectError(error.SubqueryRows, Run.mem(a, q_case, w, null, false));
+            try t.expectError(error.DivisionByZero, Run.mem(a, q_inner_err, w, null, false));
+            try t.expectError(error.SubqueryRows, Run.mem(a, q_outer_err, w, null, false));
+            try t.expectError(error.SubqueryRows, Run.mem(a, q_sib_sel_first, w, null, false));
+        }
+    }
+
+    // 4. Nested scalar, shared CTE (TPC-H Q15 shape), HAVING (TPC-H Q11 shape), JOIN ON residual, scalar_cmp cut.
+    {
+        const q_nested = try std.fmt.allocPrint(a,
+            \\SELECT id FROM '{s}'
+            \\WHERE id = (SELECT id FROM '{s}' WHERE id = (SELECT max(id) FROM '{s}'))
+        , .{ main_p, main_p, main_p });
+        defer a.free(q_nested);
+        const q_cte = try std.fmt.allocPrint(a,
+            \\WITH rev AS (SELECT txt, sum(id) AS total FROM '{s}' GROUP BY txt)
+            \\SELECT rev.txt, rev.total FROM rev
+            \\WHERE rev.total = (SELECT max(total) FROM rev)
+        , .{main_p});
+        defer a.free(q_cte);
+        const q_having = try std.fmt.allocPrint(a,
+            \\SELECT txt, sum(id) AS total FROM '{s}'
+            \\GROUP BY txt
+            \\HAVING sum(id) > (SELECT sum(id) * 0.4 FROM '{s}')
+            \\ORDER BY txt
+        , .{ main_p, main_p });
+        defer a.free(q_having);
+        const q_join_on = try std.fmt.allocPrint(a,
+            \\SELECT a.id FROM '{s}' a JOIN '{s}' b ON a.id = b.id AND a.dbl > (SELECT avg(dbl) FROM '{s}')
+            \\ORDER BY a.id
+        , .{ main_p, main_p, main_p });
+        defer a.free(q_join_on);
+        const q_cut = try std.fmt.allocPrint(a,
+            \\SELECT id FROM '{s}' WHERE id >= (SELECT max(id) FROM '{s}')
+        , .{ main_p, main_p });
+        defer a.free(q_cut);
+        for ([_]usize{ 1, 3, 8 }) |w| {
+            const g1 = try Run.mem(a, q_nested, w, null, false);
+            defer a.free(g1);
+            try t.expectEqualStrings("{\"id\":30}\n", g1);
+            const g2 = try Run.mem(a, q_cte, w, null, false);
+            defer a.free(g2);
+            try t.expectEqualStrings("{\"txt\":\"gamma\",\"total\":30}\n", g2);
+            const g3 = try Run.mem(a, q_having, w, null, false);
+            defer a.free(g3);
+            try t.expectEqualStrings("{\"txt\":\"gamma\",\"total\":30}\n", g3);
+            const g4 = try Run.mem(a, q_join_on, w, null, false);
+            defer a.free(g4);
+            try t.expectEqualStrings("{\"id\":30}\n", g4);
+            const g5 = try Run.mem(a, q_cut, w, null, false);
+            defer a.free(g5);
+            const g5_all = try Run.mem(a, q_cut, w, null, true);
+            defer a.free(g5_all);
+            try t.expectEqualStrings("{\"id\":30}\n", g5);
+            try t.expectEqualStrings(g5, g5_all);
+        }
+    }
+
+    // 5. Tight memory retry on a text scalar subquery: succeeds or refuses cleanly with budget.used == 0.
+    {
+        const q_txt = try std.fmt.allocPrint(a,
+            \\SELECT id, (SELECT max(txt) FROM '{s}') AS s FROM '{s}' ORDER BY id
+        , .{ main_p, main_p });
+        defer a.free(q_txt);
+        const ok = try Run.mem(a, q_txt, 3, 1 << 20, false);
+        defer a.free(ok);
+        try t.expectEqualStrings(
+            "{\"id\":10,\"s\":\"gamma\"}\n{\"id\":20,\"s\":\"gamma\"}\n{\"id\":30,\"s\":\"gamma\"}\n",
+            ok,
+        );
+        try t.expectError(error.ExceededMemoryBudget, Run.mem(a, q_txt, 3, 1024, false));
+    }
+}
+
+test "spine types: scalar subqueries match DuckDB on census_topk and handle standalone/agg/firstFailure edge cases" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fixture = "ci/fixtures/parquet/census_topk.parquet";
+
+    const Run = struct {
+        fn mem(alloc: std.mem.Allocator, sql: []const u8, workers: usize) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .scan_all = false }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+    };
+
+    const Case = struct { sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}') > 5", .want = "{\"n\":8000}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}') < 0", .want = "{\"n\":0}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}') = 1", .want = "{\"n\":0}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}' WHERE t < 0) IS NULL", .want = "{\"n\":8000}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}') IS NOT NULL", .want = "{\"n\":8000}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(s) FROM '{s}') = 'z_none'", .want = "{\"n\":0}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(s) FROM '{s}') = (SELECT max(s) FROM '{s}')", .want = "{\"n\":8000}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t > 5 AND (SELECT max(t) FROM '{s}') IN (1, 2, 3)", .want = "{\"n\":0}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t = (SELECT min(t) FROM '{s}') OR (SELECT max(t) FROM '{s}') < 0", .want = "{\"n\":1}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t = (SELECT min(t) FROM '{s}') OR (SELECT max(t) FROM '{s}' WHERE t < 0) IS NULL", .want = "{\"n\":8000}\n" },
+        .{ .sql = "SELECT t % 3 AS m, max((SELECT min(u) FROM '{s}')) AS x FROM '{s}' GROUP BY t % 3 ORDER BY m", .want = "{\"m\":0,\"x\":49758785}\n{\"m\":1,\"x\":49758785}\n{\"m\":2,\"x\":49758785}\n" },
+        .{ .sql = "SELECT t % 3 AS m, sum(u + (SELECT max(t) FROM '{s}')) AS x FROM '{s}' GROUP BY t % 3 ORDER BY m", .want = "{\"m\":0,\"x\":1379801744218104}\n{\"m\":1,\"x\":1332306224642348}\n{\"m\":2,\"x\":1304353506467215}\n" },
+        .{ .sql = "SELECT count(*) FILTER (WHERE t > (SELECT avg(t) FROM '{s}')) AS n FROM '{s}'", .want = "{\"n\":3174}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE (SELECT max(t) FROM '{s}') > t", .want = "{\"n\":7997}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t > (SELECT max(t) FROM '{s}' WHERE t < 0)", .want = "{\"n\":0}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t BETWEEN (SELECT min(t) FROM '{s}') AND (SELECT avg(t) FROM '{s}')", .want = "{\"n\":4826}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t IN ((SELECT min(t) FROM '{s}'), (SELECT max(t) FROM '{s}'))", .want = "{\"n\":4}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE t = (SELECT min(t) FROM '{s}') OR t = (SELECT max(t) FROM '{s}')", .want = "{\"n\":4}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE NOT (t > (SELECT min(t) FROM '{s}'))", .want = "{\"n\":1}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' WHERE s = (SELECT min(s) FROM '{s}')", .want = "{\"n\":1}\n" },
+        .{ .sql = "SELECT t, (SELECT max(u) FROM '{s}') - u AS d FROM '{s}' ORDER BY t LIMIT 2", .want = "{\"t\":28533,\"d\":781969854984}\n{\"t\":40711,\"d\":139866967530}\n" },
+        .{ .sql = "SELECT t FROM '{s}' ORDER BY t - (SELECT max(t) FROM '{s}') LIMIT 2", .want = "{\"t\":28533}\n{\"t\":40711}\n" },
+        .{ .sql = "SELECT t % 3 AS m, sum(u) + (SELECT count(*) FROM '{s}') AS x FROM '{s}' GROUP BY t % 3 ORDER BY m", .want = "{\"m\":0,\"x\":1374409744196448}\n{\"m\":1,\"x\":1326980224621055}\n{\"m\":2,\"x\":1299071506446164}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT t, (SELECT max(t) FROM '{s}') AS m FROM '{s}') WHERE t = m", .want = "{\"n\":3}\n" },
+        .{ .sql = "WITH x AS (SELECT max(t) AS m FROM '{s}') SELECT count(*) AS n FROM '{s}' WHERE t = (SELECT m FROM x)", .want = "{\"n\":3}\n" },
+        .{ .sql = "SELECT coalesce((SELECT max(t) FROM '{s}' WHERE t < 0), 7) AS c FROM '{s}' LIMIT 1", .want = "{\"c\":7}\n" },
+        .{ .sql = "SELECT (SELECT max(t) FROM '{s}' WHERE t < 0) AS c FROM '{s}' LIMIT 1", .want = "{\"c\":null}\n" },
+        .{ .sql = "SELECT (SELECT s FROM '{s}' ORDER BY s LIMIT 1) || '!' AS c FROM '{s}' LIMIT 1", .want = "{\"c\":\"key-000000049758785!\"}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' a JOIN '{s}' b ON a.t = b.t + (SELECT count(*) FROM '{s}') - 8000", .want = "{\"n\":8152}\n" },
+        .{ .sql = "SELECT count(*) AS n FROM '{s}' a LEFT JOIN '{s}' b ON a.t = b.t AND b.u > (SELECT avg(u) FROM '{s}') WHERE b.t IS NULL", .want = "{\"n\":3964}\n" },
+        .{ .sql = "SELECT (SELECT max(t) FROM '{s}') AS a, (SELECT max(t) FROM '{s}') AS b FROM '{s}' LIMIT 1", .want = "{\"a\":2000000011,\"b\":2000000011}\n" },
+        .{ .sql = "SELECT t % 3 AS m, count(*) AS n FROM '{s}' GROUP BY t % 3 HAVING count(*) > (SELECT count(*) / 3 FROM '{s}') ORDER BY m", .want = "{\"m\":0,\"n\":2696}\n" },
+        .{ .sql = "SELECT (SELECT t FROM '{s}' ORDER BY t LIMIT 1 OFFSET 1) AS second_t FROM '{s}' LIMIT 1", .want = "{\"second_t\":40711}\n" },
+        .{ .sql = "SELECT (SELECT t FROM '{s}' LIMIT 1 OFFSET 99999) AS c FROM '{s}' LIMIT 1", .want = "{\"c\":null}\n" },
+        .{ .sql = "SELECT t, (SELECT t FROM '{s}' ORDER BY t LIMIT 1 OFFSET 1) AS ok FROM '{s}' LIMIT 0", .want = "" },
+    };
+
+    for (cases) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case.sql, "{s}", fixture);
+        defer a.free(sql);
+        for ([_]usize{ 1, 8 }) |w| {
+            errdefer std.debug.print("failed ({d}w): {s}\n", .{ w, sql });
+            const got = try Run.mem(a, sql, w);
+            defer a.free(got);
+            try t.expectEqualStrings(case.want, got);
+        }
+    }
+
+    const err_cases = [_][]const u8{
+        "SELECT CASE WHEN t < 0 THEN (SELECT t FROM '{s}') ELSE 1 END AS c FROM '{s}' LIMIT 1",
+        "SELECT t, (SELECT t FROM '{s}' LIMIT 2 OFFSET 1) AS unused FROM '{s}' LIMIT 0",
+    };
+    for (err_cases) |tmpl| {
+        const sql = try std.mem.replaceOwned(u8, a, tmpl, "{s}", fixture);
+        defer a.free(sql);
+        for ([_]usize{ 1, 8 }) |w| {
+            try t.expectError(error.SubqueryRows, Run.mem(a, sql, w));
+        }
+    }
+
+    // Direct unit check for Programs.firstFailure / firstFailureWith (Crash #3).
+    {
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const parse = lp.arena_create(16 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const cat = struct {
+            fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+                return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                    .{ .name = "i", .meaning = C.Meaning.int64, .nullable = false },
+                } };
+            }
+        };
+        var p_val: Programs = .{ .arena = aa, .parse = parse };
+        const b_val = try bind.bind(aa, &p_val, .{ .describe = cat.describe }, "SELECT 10 // (i - (SELECT max(i) FROM u)) AS q FROM t", .{});
+        const pid_val = b_val.relations[b_val.root.index()].does.rows.project.?[0];
+
+        var p_cond: Programs = .{ .arena = aa, .parse = parse };
+        const b_cond = try bind.bind(aa, &p_cond, .{ .describe = cat.describe }, "SELECT i FROM t WHERE 10 // (i - (SELECT max(i) FROM u)) > 0", .{});
+        var pid_cond: ?C.ProgramId = null;
+        for (b_cond.relations) |rel| if (rel.does == .rows) if (rel.does.rows.filter) |fid| {
+            pid_cond = fid;
+            break;
+        };
+
+        const vals = [_]i64{ 1, 5, 3 };
+        const tile: C.Tile = .{ .len = vals.len, .columns = &.{.{ .data = .{ .int = &vals } }} };
+        const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+        for ([_]struct { *const Programs, C.ProgramId }{
+            .{ &p_val, pid_val },
+            .{ &p_cond, pid_cond.? },
+        }) |pair| {
+            const prog, const pid = pair;
+            try t.expectError(error.ScalarNotReady, prog.firstFailure(pid, tile, scratch));
+            const fail = (try prog.firstFailureWith(&.{.{ .int = 5 }}, pid, tile, scratch)).?;
+            try t.expectEqual(@as(usize, 1), fail.row);
+            try t.expectEqual(error.DivisionByZero, fail.err);
+            try t.expectEqual(@as(?Programs.Failure, null), try prog.firstFailureWith(&.{.{ .int = 9 }}, pid, tile, scratch));
+        }
+    }
+}
+
+test "spine types: scalar subquery cut skips row groups and tiles identically to literal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rg_rows: usize = 24_576;
+    const num_rgs: usize = 4;
+    const total_rows: usize = rg_rows * num_rgs;
+    const a_schema: C.Schema = &.{
+        .{ .name = "d", .meaning = .date, .nullable = false },
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    {
+        const ps = try parquet_out.ParquetSink.init(a, a_schema, null);
+        defer ps.deinit();
+        ps.rg_rows_limit = rg_rows;
+        const s = ps.sink();
+        const ds = try a.alloc(i64, rg_rows);
+        defer a.free(ds);
+        const vs = try a.alloc(i64, rg_rows);
+        defer a.free(vs);
+        for (0..num_rgs) |rg| {
+            for (0..rg_rows) |i| {
+                const row: i64 = @intCast(rg * rg_rows + i);
+                ds[i] = 18267 - @divFloor(@as(i64, @intCast(total_rows - 1)) - row, 8);
+                vs[i] = row;
+            }
+            try s.write(s.ctx, .{ .tile = .{ .len = rg_rows, .columns = &.{
+                .{ .data = .{ .int = ds } },
+                .{ .data = .{ .int = vs } },
+            } } });
+        }
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 4), ps.tile_rgs_encoded);
+        var file = try tmp.dir.createFile(futex_io, "a.parquet", .{ .truncate = true });
+        defer file.close(futex_io);
+        try file.writeStreamingAll(futex_io, ps.committed);
+    }
+    try writeParquetFile(a, tmp.dir, "b.parquet", &.{
+        .{ .name = "d", .meaning = .date, .nullable = false },
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+    }, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 10000, 18262 } } },
+            .{ .data = .{ .int = &.{ 0, 98262 } } },
+        },
+    });
+
+    const a_path = try tmp.dir.realPathFileAlloc(futex_io, "a.parquet", a);
+    defer a.free(a_path);
+    const b_path = try tmp.dir.realPathFileAlloc(futex_io, "b.parquet", a);
+    defer a.free(b_path);
+
+    const Counter = struct {
+        offers: usize = 0,
+        passed: usize = 0,
+        rows_handed: usize = 0,
+    };
+    const CountingOpen = struct {
+        inner: C.Reader,
+        vtable: C.Reader.VTable,
+        counter: *Counter,
+
+        fn open(
+            ctx: ?*anyopaque,
+            lease: C.Lease,
+            source: C.Source,
+            plan: C.ReadPlan,
+            workers: usize,
+            cuts: []const C.Cut,
+            evaluator: C.Evaluator,
+        ) !C.Reader {
+            const inner = try read.open(null, lease, source, plan, workers, cuts, evaluator);
+            if (!std.mem.endsWith(u8, source.name, "a.parquet")) return inner;
+            const r = try t.allocator.create(@This());
+            errdefer t.allocator.destroy(r);
+            r.* = .{
+                .inner = inner,
+                .counter = @ptrCast(@alignCast(ctx.?)),
+                .vtable = .{
+                    .segment = segment,
+                    .nextTile = nextTile,
+                    .close = close,
+                    .deinit = deinit,
+                    .rest = if (inner.vtable.rest == null) null else rest,
+                },
+            };
+            return .{ .ctx = r, .vtable = &r.vtable, .promising = inner.promising };
+        }
+
+        fn get(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
+            return get(ctx).inner.segment(worker, n);
+        }
+        fn nextTile(ctx: *anyopaque, worker: usize, feedback: C.Feedback) !?C.Next {
+            const r = get(ctx);
+            const next = try r.inner.nextTile(worker, feedback) orelse return null;
+            switch (next) {
+                .offer => |offer| {
+                    r.counter.offers += 1;
+                    switch (offer) {
+                        .tile => |tile| {
+                            const n: usize = if (tile.keep.len > 0) blk: {
+                                var count: usize = 0;
+                                for (tile.keep) |w| count += @popCount(w);
+                                break :blk count;
+                            } else tile.len;
+                            r.counter.rows_handed += n;
+                        },
+                        .frame => |f| r.counter.rows_handed += @intCast(f.rows),
+                    }
+                },
+                .passed => r.counter.passed += 1,
+            }
+            return next;
+        }
+        fn rest(ctx: *anyopaque, n: usize) C.Rest {
+            const inner = get(ctx).inner;
+            return inner.vtable.rest.?(inner.ctx, n);
+        }
+        fn close(ctx: *anyopaque) void {
+            get(ctx).inner.close();
+        }
+        fn deinit(ctx: *anyopaque) void {
+            const r = get(ctx);
+            r.inner.deinit();
+            t.allocator.destroy(r);
+        }
+    };
+
+    const RunCount = struct {
+        fn run(alloc: std.mem.Allocator, sql: []const u8, workers: usize, scan_all: bool) !struct { out: []u8, c: Counter } {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var counter: Counter = .{};
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            var state: C.Run = .{ .plan = &q.plan };
+            const host: drive.Host = .{
+                .allocator = alloc,
+                .held = q.held.used.load(.monotonic),
+                .open = CountingOpen.open,
+                .transport = &counter,
+                .start = work.start,
+            };
+            try drive.run(host, &state, sink.sink());
+            return .{ .out = try aw.toOwnedSlice(), .c = counter };
+        }
+    };
+
+    const pairs = [_][2][]const u8{
+        .{
+            try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE d >= DATE '2020-01-01'", .{a_path}),
+            try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE d >= (SELECT max(d) FROM '{s}')", .{ a_path, b_path }),
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE v >= 98256", .{a_path}),
+            try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE v >= (SELECT max(v) - 6 FROM '{s}')", .{ a_path, b_path }),
+        },
+    };
+    defer for (pairs) |p| {
+        a.free(p[0]);
+        a.free(p[1]);
+    };
+
+    const want = "{\"n\":48,\"s\":4717416}\n";
+    for (pairs) |p| {
+        const lit = try RunCount.run(a, p[0], 1, false);
+        defer a.free(lit.out);
+        const sub = try RunCount.run(a, p[1], 1, false);
+        defer a.free(sub.out);
+        const full = try RunCount.run(a, p[1], 1, true);
+        defer a.free(full.out);
+        const sub8 = try RunCount.run(a, p[1], 8, false);
+        defer a.free(sub8.out);
+
+        try t.expectEqualStrings(want, lit.out);
+        try t.expectEqualStrings(want, sub.out);
+        try t.expectEqualStrings(want, full.out);
+        try t.expectEqualStrings(want, sub8.out);
+        try t.expectEqual(lit.c.rows_handed, sub.c.rows_handed);
+        try t.expectEqual(lit.c.offers, sub.c.offers);
+        try t.expectEqual(lit.c.passed, sub.c.passed);
+        try t.expect(sub.c.passed >= 1);
+        try t.expect(sub.c.rows_handed < full.c.rows_handed / 4);
+    }
+}
+
+test "spine types: scalar subquery shares memory budget and releases inner memory before outer opens" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const total_rows: usize = 40_000;
+    const rg_rows: usize = 10_000;
+    const tbl_schema: C.Schema = &.{
+        .{ .name = "k", .meaning = .text, .nullable = false },
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const writeTable = struct {
+        fn write(alloc: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![:0]u8 {
+            const ps = try parquet_out.ParquetSink.init(alloc, tbl_schema, null);
+            defer ps.deinit();
+            ps.rg_rows_limit = rg_rows;
+            const s = ps.sink();
+            const ks = try alloc.alloc(C.Text, rg_rows);
+            defer alloc.free(ks);
+            const bufs = try alloc.alloc([32]u8, rg_rows);
+            defer alloc.free(bufs);
+            const vs = try alloc.alloc(i64, rg_rows);
+            defer alloc.free(vs);
+            var off: usize = 0;
+            while (off < total_rows) : (off += rg_rows) {
+                for (0..rg_rows) |i| {
+                    const row = off + i;
+                    ks[i] = try std.fmt.bufPrint(&bufs[i], "key-shared-{d:0>21}", .{row});
+                    vs[i] = @intCast(row + 1);
+                }
+                try s.write(s.ctx, .{ .tile = .{ .len = rg_rows, .columns = &.{
+                    .{ .data = .{ .bytes = ks } },
+                    .{ .data = .{ .int = vs } },
+                } } });
+            }
+            try s.commit(s.ctx);
+            var file = try dir.createFile(futex_io, name, .{ .truncate = true });
+            defer file.close(futex_io);
+            try file.writeStreamingAll(futex_io, ps.committed);
+            return try dir.realPathFileAlloc(futex_io, name, alloc);
+        }
+    }.write;
+
+    const inner_p = try writeTable(a, tmp.dir, "inner.parquet");
+    defer a.free(inner_p);
+    const outer_p = try writeTable(a, tmp.dir, "outer.parquet");
+    defer a.free(outer_p);
+
+    const measurePeak = struct {
+        fn run(alloc: std.mem.Allocator, sql: []const u8) !struct { peak: usize, out: []u8 } {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = 1, .memory = 1 << 30 }, null, null);
+            defer q.deinit();
+            var attempts = [_]C.Attempt{q.plan.attempts[q.plan.attempts.len - 1]};
+            attempts[0].edges = &.{};
+            attempts[0].budget.peak = std.math.maxInt(usize);
+            const plan: C.Plan = .{ .bound = q.plan.bound, .attempts = &attempts };
+            var state: C.Run = .{ .plan = &plan };
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            const host: drive.Host = .{
+                .allocator = alloc,
+                .held = q.held.used.load(.monotonic),
+                .open = read.open,
+                .start = work.start,
+            };
+            try drive.run(host, &state, sink.sink());
+            return .{ .peak = state.peak, .out = try aw.toOwnedSlice() };
+        }
+    }.run;
+
+    const runWithLimit = struct {
+        fn run(alloc: std.mem.Allocator, sql: []const u8, workers: usize, limit: usize) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .memory = limit }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+    }.run;
+
+    const q_inner = try std.fmt.allocPrint(a, "SELECT max(s) AS m FROM (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k)", .{inner_p});
+    defer a.free(q_inner);
+    const q_sub = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS n FROM (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k HAVING sum(v) >= (SELECT max(s) FROM (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k)))",
+        .{ outer_p, inner_p },
+    );
+    defer a.free(q_sub);
+    const q_join = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS n FROM (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k) o JOIN (SELECT k, sum(v) AS s FROM '{s}' GROUP BY k) i ON o.k = i.k",
+        .{ outer_p, inner_p },
+    );
+    defer a.free(q_join);
+
+    const inner_m = try measurePeak(a, q_inner);
+    defer a.free(inner_m.out);
+    const sub_m = try measurePeak(a, q_sub);
+    defer a.free(sub_m.out);
+    const join_m = try measurePeak(a, q_join);
+    defer a.free(join_m.out);
+
+    try t.expectEqualStrings("{\"n\":1}\n", sub_m.out);
+    try t.expect(sub_m.peak + (512 << 10) < join_m.peak);
+
+    const tight = sub_m.peak + (256 << 10);
+    for ([_]usize{ 1, 4 }) |w| {
+        const got = try runWithLimit(a, q_sub, w, tight);
+        defer a.free(got);
+        try t.expectEqualStrings(sub_m.out, got);
+    }
+    try t.expectError(error.ExceededMemoryBudget, runWithLimit(a, q_join, 1, tight));
+    try t.expectError(error.ExceededMemoryBudget, runWithLimit(a, q_sub, 1, inner_m.peak / 2));
 }

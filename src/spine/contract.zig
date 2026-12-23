@@ -17,6 +17,8 @@ pub const RelationId = Id("Bound.relations");
 pub const StepId = Id("Attempt.steps");
 /// A column of a source's schema. What a relation or a tile has in place n is its slot n, a plain number.
 pub const ColumnId = Id("Source.schema");
+/// A scalar subquery slot bound in `Bound.scalars`.
+pub const ScalarId = Id("Bound.scalars");
 /// An expression, which only the evaluator looks into.
 pub const ProgramId = Id("the evaluator's programs");
 
@@ -118,8 +120,13 @@ pub const ColumnFacts = struct {
 pub const Bound = struct {
     sources: []const Source,
     relations: []const Relation,
+    scalars: []const Scalar = &.{},
     evaluator: Evaluator,
     root: RelationId,
+    pub const Scalar = struct {
+        relation: RelationId,
+        field: Field,
+    };
     pub const Relation = struct {
         inputs: []const RelationId,
         schema: Schema,
@@ -255,6 +262,8 @@ pub const Step = struct {
         /// Streams in logical order. This ends the last phase.
         limit: LimitPlan,
         window: WindowPlan,
+        /// Seals one nullable cell from a single-column relation; >1 row is `SubqueryRows`.
+        scalar: ScalarId,
     };
 };
 /// Filter first, then evaluate projections against the surviving input lanes.
@@ -640,6 +649,36 @@ pub const KeySet = union(enum) {
     /// -0 equals +0. Text compares bytewise and false precedes true.
     keys: Plain,
     membership: Membership,
+
+    pub const Cmp = enum { eq, ne, lt, le, gt, ge };
+
+    /// The non-NULL values that pass `<col> <op> <val>`, or `.all` when no tighter cut applies.
+    pub fn compared(arena: std.mem.Allocator, val: ScalarValue, op: Cmp) !KeySet {
+        return switch (val) {
+            .null_ => .none,
+            .boolean => |v| switch (op) {
+                .eq => .{ .keys = .{ .boolean = try arena.dupe(bool, &.{v}) } },
+                .ne => .{ .keys = .{ .boolean = try arena.dupe(bool, &.{!v}) } },
+                else => .all,
+            },
+            .double => |v| if (std.math.isNan(v)) .all else switch (op) {
+                .eq => .{ .keys = .{ .double = try arena.dupe(f64, &.{v}) } },
+                .ne => .all,
+                .lt => .{ .range = .{ .double = .{ .upper = v, .upper_inclusive = false } } },
+                .le => .{ .range = .{ .double = .{ .upper = v, .upper_inclusive = true } } },
+                .gt => .{ .range = .{ .double = .{ .lower = v, .lower_inclusive = false } } },
+                .ge => .{ .range = .{ .double = .{ .lower = v, .lower_inclusive = true } } },
+            },
+            inline .int, .wide, .bytes => |v, tag| switch (op) {
+                .eq => .{ .keys = @unionInit(Plain, @tagName(tag), try arena.dupe(@TypeOf(v), &.{v})) },
+                .ne => .all,
+                .lt => .{ .range = @unionInit(Range, @tagName(tag), .{ .upper = v, .upper_inclusive = false }) },
+                .le => .{ .range = @unionInit(Range, @tagName(tag), .{ .upper = v, .upper_inclusive = true }) },
+                .gt => .{ .range = @unionInit(Range, @tagName(tag), .{ .lower = v, .lower_inclusive = false }) },
+                .ge => .{ .range = @unionInit(Range, @tagName(tag), .{ .lower = v, .lower_inclusive = true }) },
+            },
+        };
+    }
 };
 
 /// What a reader may leave out. A row has to pass every cut on its read,
@@ -660,6 +699,8 @@ pub const Cut = union(enum) {
     /// table's or the candidate groups'. The driver makes it a column cut
     /// before it opens the reader.
     keys_of: struct { producer: StepId, column: ColumnId },
+    /// Plan only. A comparison with a sealed scalar product resolved before opening the reader.
+    scalar_cmp: struct { producer: StepId, column: ColumnId, op: KeySet.Cmp },
 };
 
 /// What the segments after one can hold at best, by their footers, also those
@@ -764,7 +805,15 @@ pub const JoinTable = struct {
     /// Neither describes SQL NOT IN on its own. Keep the two facts above.
     key_set: KeySet = .all,
 };
-pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable };
+pub const ScalarValue = union(enum) {
+    null_,
+    boolean: bool,
+    int: i64,
+    wide: i128,
+    double: f64,
+    bytes: Text,
+};
+pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable, scalar: ScalarValue };
 /// A result that needs all input seals a product for a later arm to read,
 /// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };
@@ -794,6 +843,18 @@ pub const Drained = union(enum) { done, again, not_proven: Reason };
 pub const Evaluator = struct {
     ctx: *const anyopaque,
     evaluate: *const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!Column,
+    /// Bind an attempt-local evaluator once per attempt before the first phase.
+    /// Borrows the live `scalars` slice (starts empty on every attempt/retry):
+    /// `null` means unsealed (or released), `.null_` means SQL NULL. Only the
+    /// driver fills entries between phases as scalar steps seal, retains every
+    /// producer through its last consumer (including text borrowed by a reader
+    /// or cut), and clears its slot on release.
+    bind: *const fn (Evaluator, std.mem.Allocator, []const ?ScalarValue) anyerror!Evaluator = identityBind,
+
+    fn identityBind(e: Evaluator, _: std.mem.Allocator, scalars: []const ?ScalarValue) anyerror!Evaluator {
+        if (scalars.len > 0) return error.ScalarNotReady;
+        return e;
+    }
 
     pub fn eval(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !Column {
         return e.evaluate(e.ctx, program, tile, scratch);
@@ -803,7 +864,8 @@ pub const Evaluator = struct {
 /// Start once per step. One worker state per worker. The driver seals the
 /// phase keeper once after its final drain round.
 /// products[i] is the product sealed by step.inputs[i].
-/// The driver passes plan.bound.evaluator unchanged to every step.
+/// The driver binds plan.bound.evaluator once per attempt and passes that
+/// attempt-local evaluator to every step and Open.
 pub const Start = *const fn (
     step: Step,
     products: []const Product,

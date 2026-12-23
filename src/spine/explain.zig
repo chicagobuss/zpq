@@ -15,6 +15,7 @@ pub fn doing(op: c.Step.Op) []const u8 {
         .sort => "sorting",
         .window => "computing window functions",
         .limit => "putting the rows in order",
+        .scalar => "evaluating a scalar subquery",
     };
 }
 
@@ -43,6 +44,9 @@ pub const Explain = struct {
                 .union_all => try e.out.writeAll("union all"),
             }
             try e.out.writeAll("\n");
+        }
+        for (b.scalars, 0..) |sc, i| {
+            try e.out.print("scalar {d}: {d} ({s})\n", .{ i, sc.relation.index(), sc.field.name });
         }
     }
 
@@ -137,6 +141,7 @@ pub const Explain = struct {
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),
                 .limit => |plan| try e.sort(.{ .limit = plan.limit, .offset = plan.offset }),
+                .scalar => |sid| try e.out.print("scalar #{d}", .{sid.index()}),
             },
         }
         try e.out.writeAll("\n");
@@ -148,6 +153,18 @@ pub const Explain = struct {
             .keys_of => |keys_| try e.out.print(", {s} only as found in [{d}]", .{
                 source.schema[keys_.column.index()].name,
                 keys_.producer.index(),
+            }),
+            .scalar_cmp => |sc| try e.out.print(", {s} {s} scalar from [{d}]", .{
+                source.schema[sc.column.index()].name,
+                switch (sc.op) {
+                    .eq => "=",
+                    .ne => "!=",
+                    .lt => "<",
+                    .le => "<=",
+                    .gt => ">",
+                    .ge => ">=",
+                },
+                sc.producer.index(),
             }),
             .column => |column| {
                 const name = source.schema[column.id.index()].name;

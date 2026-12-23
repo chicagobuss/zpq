@@ -47,10 +47,15 @@ comptime {
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
 }
 
+/// Distinguishes scalar subquery slots from real input slots and grouped slots during binding.
+pub const scalar_slot: usize = tree.scalar_slot;
+
 pub const Program = struct {
     does: union(enum) {
         /// The input column itself, passed on as it is: a dictionary stays a dictionary.
         column: usize,
+        /// A sealed scalar subquery slot broadcast across every lane of a tile.
+        scalar: c.ScalarId,
         /// Explicit type/scale/lane coercion inserted by the binder (barrier to `choose.origin`).
         coerce: struct { input: c.ProgramId, from: c.Meaning, to: c.Meaning },
         value: bound_expr.BoundExpr,
@@ -65,6 +70,10 @@ pub const Program = struct {
     read_meanings: []const c.Meaning = &.{},
     /// What it wants of each slot in `reads` (parallel to `reads`). A `column` wants what its result is wanted for.
     wants: []const Wants = &.{},
+    /// Sealed scalar slots read by this program (appended after `reads` when evaluating).
+    scalars: []const c.ScalarId = &.{},
+    /// Meaning of each slot in `scalars` (parallel to `scalars`).
+    scalar_meanings: []const c.Meaning = &.{},
 };
 
 const Wants = c.ReadSlot.Wants;
@@ -105,7 +114,7 @@ pub const Programs = struct {
     list: std.ArrayList(Program) = .empty,
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
-        return .{ .ctx = p, .evaluate = evaluate };
+        return .{ .ctx = p, .evaluate = evaluate, .bind = bindScalars };
     }
 
     pub const Failure = eval_tile.Failure;
@@ -113,18 +122,29 @@ pub const Programs = struct {
     /// The first kept physical lane in `0..tile.len` where `id` raises a deterministic row error, or null if none.
     /// `OutOfMemory` and `Canceled` propagate immediately; never writes `Diag`.
     pub fn firstFailure(p: *const Programs, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?Failure {
+        return p.firstFailureWith(&.{}, id, tile, scratch);
+    }
+
+    pub fn firstFailureWith(
+        p: *const Programs,
+        scalars: []const ?c.ScalarValue,
+        id: c.ProgramId,
+        tile: c.Tile,
+        scratch: c.Lease,
+    ) anyerror!?Failure {
         const program = p.of(id);
-        if (program.does == .column or tile.len == 0) return null;
+        if (program.does == .column or program.does == .scalar or tile.len == 0) return null;
+        const work = try withScalars(scratch.allocator, program, scalars, tile);
         if (program.does == .value) {
             var bridge_state: LegacyBridge = .{
-                .reads = program.reads,
-                .read_meanings = program.read_meanings,
+                .reads = work.reads,
+                .read_meanings = work.meanings,
             };
             return eval_arith.firstBoundFailure(
                 program.does.value,
-                program.reads,
-                program.read_meanings,
-                tile,
+                work.reads,
+                work.meanings,
+                work.tile,
                 scratch.allocator,
                 bridge_state.bridge(),
             );
@@ -149,7 +169,7 @@ pub const Programs = struct {
                 _ = row_arena.reset(.retain_capacity);
                 var single = tile;
                 single.keep = probe_keep;
-                _ = evaluate(p, id, single, .{ .allocator = row_arena.allocator(), .bytes = scratch.bytes }) catch |err| {
+                _ = evaluateImpl(p, scalars, id, single, .{ .allocator = row_arena.allocator(), .bytes = scratch.bytes }) catch |err| {
                     if (err == error.OutOfMemory or err == error.Canceled) return err;
                     return .{ .row = row, .err = err };
                 };
@@ -237,7 +257,7 @@ pub const Programs = struct {
                 _ = try forEachSortKeys(.visit, {}, w.order, cb);
                 _ = try forEachWindowCalls(.visit, {}, w.calls, cb);
             },
-            .limit => {},
+            .limit, .scalar => {},
         }
     }
 
@@ -372,6 +392,7 @@ pub const Programs = struct {
         const new_id = try p.add(.{
             .does = switch (prog.does) {
                 .column => |slot| .{ .column = map[slot].?.slot },
+                .scalar => prog.does,
                 .coerce => |co| .{ .coerce = .{
                     .input = try p.remap(cache, co.input, map),
                     .from = co.from,
@@ -384,6 +405,8 @@ pub const Programs = struct {
             .reads = reads,
             .read_meanings = read_meanings,
             .wants = prog.wants,
+            .scalars = prog.scalars,
+            .scalar_meanings = prog.scalar_meanings,
         });
         try cache.entries.append(p.arena, .{
             .old = id,
@@ -412,6 +435,8 @@ pub const Programs = struct {
             .reads = src.reads,
             .read_meanings = src.read_meanings,
             .wants = src.wants,
+            .scalars = src.scalars,
+            .scalar_meanings = src.scalar_meanings,
         });
     }
 
@@ -432,34 +457,74 @@ pub const Programs = struct {
 
     /// `node`, whose column references are slot names (`slotName`) of an input with these `fields`.
     pub fn value(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
-        if (node.kind == lp.LP_EXPR_COLUMN_REF) return p.column(fields, reads[0]);
-        try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
+        return p.valueWithScalars(fields, node, reads, &.{});
+    }
+
+    pub fn valueWithScalars(
+        p: *Programs,
+        fields: c.Schema,
+        node: *const tree.Node,
+        reads: []const usize,
+        scalar_fields: c.Schema,
+    ) !c.ProgramId {
+        if (node.kind == lp.LP_EXPR_COLUMN_REF) {
+            if (tree.slotOf(node)) |slot| if (slot >= scalar_slot) {
+                const sid: c.ScalarId = .of(slot - scalar_slot);
+                const field = scalar_fields[sid.index()];
+                return p.add(.{
+                    .does = .{ .scalar = sid },
+                    .field = field,
+                    .reads = &.{},
+                    .read_meanings = &.{},
+                    .scalars = try p.arena.dupe(c.ScalarId, &.{sid}),
+                    .scalar_meanings = try p.arena.dupe(c.Meaning, &.{field.meaning}),
+                });
+            };
+            return p.column(fields, reads[0]);
+        }
+        const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
+        try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const sr = resolver_mod.SchemaResolver.initSlots(fields, reads);
-        const read_meanings = try p.meaningsFor(fields, reads);
-        const bound = try bound_expr.bindSyntax(p.arena, try lower.expression(node, 0), &sr, read_meanings, p.rules, p.diag);
+        const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
+        const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
+        const bound = try bound_expr.bindSyntax(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag);
         const meaning = bound.resultMeaning();
         return p.add(.{
             .does = .{ .value = bound },
-            .field = .{ .name = try p.nameOf(node, fields), .meaning = meaning, .nullable = true },
+            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = meaning, .nullable = true },
             .reads = reads,
-            .read_meanings = read_meanings,
+            .read_meanings = read_meanings[0..reads.len],
             .wants = try p.wantsOf(node, reads),
+            .scalars = rw.scalars,
+            .scalar_meanings = rw.scalar_meanings,
         });
     }
 
     pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
-        try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
+        return p.conditionWithScalars(fields, node, reads, &.{});
+    }
+
+    pub fn conditionWithScalars(
+        p: *Programs,
+        fields: c.Schema,
+        node: *const tree.Node,
+        reads: []const usize,
+        scalar_fields: c.Schema,
+    ) !c.ProgramId {
+        const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
+        try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const sr = resolver_mod.SchemaResolver.initSlots(fields, reads);
-        const bound = try filters.bindSyntaxWith(p.arena, try lower.predicate(node, 0), sr.resolver(), p.rules, p.diag);
+        const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
+        const bound = try filters.bindSyntaxWith(p.arena, try lower.predicate(rw.node, 0), sr.resolver(), p.rules, p.diag);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .condition = bound },
-            .field = .{ .name = try p.nameOf(node, fields), .meaning = .boolean },
+            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
             .reads = reads,
             .read_meanings = read_meanings,
             .wants = try p.wantsOf(node, reads),
+            .scalars = rw.scalars,
+            .scalar_meanings = rw.scalar_meanings,
         });
     }
 
@@ -474,12 +539,91 @@ pub const Programs = struct {
             pub fn enter(m: *@This(), at: *tree.Node) !tree.Walk {
                 if (tree.presenceOf(at) != null) return .skip;
                 const slot = tree.slotOf(at) orelse return .children;
+                if (slot >= scalar_slot) return .skip;
                 m.wants[std.mem.indexOfScalar(usize, m.reads, slot).?] = .value;
                 return .skip;
             }
         } = .{ .reads = reads, .wants = wants };
         try tree.walk(@constCast(node), &mark);
         return wants;
+    }
+
+    const Rewritten = struct {
+        node: *const tree.Node,
+        fields: c.Schema,
+        reads: []const usize,
+        scalars: []const c.ScalarId = &.{},
+        scalar_meanings: []const c.Meaning = &.{},
+    };
+
+    fn rewriteScalars(
+        p: *Programs,
+        fields: c.Schema,
+        node: *const tree.Node,
+        reads: []const usize,
+        scalar_fields: c.Schema,
+    ) !Rewritten {
+        if (scalar_fields.len == 0) return .{ .node = node, .fields = fields, .reads = reads };
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), n: *tree.Node) !tree.Walk {
+                if (tree.slotOf(n)) |slot| if (slot >= scalar_slot) {
+                    f.found = true;
+                    return .stop;
+                };
+                return .children;
+            }
+        };
+        var find: Find = .{};
+        try tree.walk(@constCast(node), &find);
+        if (!find.found) return .{ .node = node, .fields = fields, .reads = reads };
+
+        const copy = try tree.clone(p.parse, node);
+        var sids: std.ArrayList(c.ScalarId) = .empty;
+        var sfields: std.ArrayList(c.Field) = .empty;
+        var smeanings: std.ArrayList(c.Meaning) = .empty;
+        const Rewrite = struct {
+            p: *Programs,
+            base: usize,
+            scalar_fields: c.Schema,
+            sids: *std.ArrayList(c.ScalarId),
+            sfields: *std.ArrayList(c.Field),
+            smeanings: *std.ArrayList(c.Meaning),
+            pub fn enter(r: *@This(), n: *tree.Node) !tree.Walk {
+                const slot = tree.slotOf(n) orelse return .children;
+                if (slot < scalar_slot) return .skip;
+                const sid: c.ScalarId = .of(slot - scalar_slot);
+                const idx = std.mem.indexOfScalar(c.ScalarId, r.sids.items, sid) orelse blk: {
+                    const f = r.scalar_fields[sid.index()];
+                    try r.sids.append(r.p.arena, sid);
+                    try r.sfields.append(r.p.arena, f);
+                    try r.smeanings.append(r.p.arena, f.meaning);
+                    break :blk r.sids.items.len - 1;
+                };
+                try tree.setSlot(r.p.arena, n, r.base + idx);
+                return .skip;
+            }
+        };
+        var rewrite: Rewrite = .{
+            .p = p,
+            .base = fields.len,
+            .scalar_fields = scalar_fields,
+            .sids = &sids,
+            .sfields = &sfields,
+            .smeanings = &smeanings,
+        };
+        try tree.walk(copy, &rewrite);
+        const combined_fields = try std.mem.concat(p.arena, c.Field, &.{ fields, sfields.items });
+        const combined_reads = try p.arena.alloc(usize, reads.len + sids.items.len);
+        @memcpy(combined_reads[0..reads.len], reads);
+        for (0..sids.items.len) |i| combined_reads[reads.len + i] = fields.len + i;
+        return .{
+            .node = copy,
+            .fields = combined_fields,
+            .reads = combined_reads,
+            .scalars = sids.items,
+            .scalar_meanings = smeanings.items,
+        };
     }
 
     /// Reject `--filter` tokens on string/binary columns that are not single-quoted and match a column name
@@ -549,16 +693,22 @@ pub const Programs = struct {
     /// What a condition asks of single columns, one demand for each comparison.
     pub const Demands = struct {
         list: std.ArrayList(Demand) = .empty,
+        scalars: std.ArrayList(ScalarDemand) = .empty,
         /// Every row that passes the condition meets all demands. If this is set, every other row fails one.
         exact: bool = true,
     };
     pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool };
+    pub const ScalarDemand = struct {
+        slot: usize,
+        scalar: c.ScalarId,
+        op: c.KeySet.Cmp,
+    };
 
     /// Whether there can be a row it fails on, as a division by zero does. There is none if it only passes a column on,
     /// or compares columns with constants.
     pub fn canFail(p: *const Programs, id: c.ProgramId) bool {
         return switch (p.of(id).does) {
-            .column => false,
+            .column, .scalar => false,
             .coerce, .value => true,
             .condition => |filter| computes(filter),
         };
@@ -577,8 +727,24 @@ pub const Programs = struct {
     pub fn demands(p: *const Programs, a: std.mem.Allocator, id: c.ProgramId) !Demands {
         var all: Demands = .{};
         const prog = p.of(id);
-        try collect(a, prog.does.condition, prog.reads, prog.read_meanings, &all);
+        if (prog.scalars.len > 0) all.exact = false;
+        try collect(a, prog.does.condition, prog.reads, prog.read_meanings, prog.scalars, prog.scalar_meanings, &all);
         return all;
+    }
+
+    fn realSlot(reads: []const usize, col_idx: usize) ?usize {
+        return if (col_idx < reads.len) reads[col_idx] else null;
+    }
+
+    fn cmpOp(op: filter_ast.Operator) c.KeySet.Cmp {
+        return switch (op) {
+            .Eq => .eq,
+            .NotEq => .ne,
+            .Lt => .lt,
+            .LtEq => .le,
+            .Gt => .gt,
+            .GtEq => .ge,
+        };
     }
 
     fn collect(
@@ -586,11 +752,13 @@ pub const Programs = struct {
         filter: filter_ast.Filter,
         reads: []const usize,
         meanings: []const c.Meaning,
+        scalars: []const c.ScalarId,
+        scalar_meanings: []const c.Meaning,
         all: *Demands,
     ) !void {
         const one: Demand = switch (filter) {
             .and_filter => |every| {
-                for (every.children) |child| try collect(a, child, reads, meanings, all);
+                for (every.children) |child| try collect(a, child, reads, meanings, scalars, scalar_meanings, all);
                 if (every.null_member) all.exact = false;
                 return;
             },
@@ -598,40 +766,96 @@ pub const Programs = struct {
                 all.exact = false;
                 return;
             },
-            .null_check => |check| .{
-                .slot = reads[check.col_idx],
-                .set = if (check.is_not) .all else .none,
-                .keep_null = !check.is_not,
+            .expr => |ec| {
+                all.exact = false;
+                if (scalars.len > 0 and ec.left.* == .col_ref and ec.right.* == .col_ref) {
+                    const li = ec.left.col_ref.col_idx;
+                    const ri = ec.right.col_ref.col_idx;
+                    const n = reads.len;
+                    const pair: ?struct { real: usize, sc: usize, op: filter_ast.Operator } =
+                        if (li < n and ri >= n)
+                            .{ .real = li, .sc = ri - n, .op = ec.op }
+                        else if (ri < n and li >= n)
+                            .{ .real = ri, .sc = li - n, .op = switch (ec.op) {
+                                .Eq => .Eq,
+                                .NotEq => .NotEq,
+                                .Lt => .Gt,
+                                .LtEq => .GtEq,
+                                .Gt => .Lt,
+                                .GtEq => .LtEq,
+                            } }
+                        else
+                            null;
+                    if (pair) |pr| if (meanings[pr.real].eql(scalar_meanings[pr.sc])) {
+                        try all.scalars.append(a, .{
+                            .slot = reads[pr.real],
+                            .scalar = scalars[pr.sc],
+                            .op = cmpOp(pr.op),
+                        });
+                    };
+                }
+                return;
+            },
+            .null_check => |check| one: {
+                const slot = realSlot(reads, check.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
+                break :one .{
+                    .slot = slot,
+                    .set = if (check.is_not) .all else .none,
+                    .keep_null = !check.is_not,
+                };
             },
             .int32 => |leaf| one: {
+                const slot = realSlot(reads, leaf.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
                 const widened: filter_ast.Leaf(i64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try compared(a, widened);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
+                break :one .{ .slot = slot, .set = set, .keep_null = false };
             },
             .float => |leaf| one: {
+                const slot = realSlot(reads, leaf.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
                 const widened: filter_ast.Leaf(f64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try compared(a, widened);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
+                break :one .{ .slot = slot, .set = set, .keep_null = false };
             },
             .uint64 => |leaf| one: {
+                const slot = realSlot(reads, leaf.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
                 const lane = meanings[leaf.col_idx].lane();
                 const widened: filter_ast.Leaf(i128) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
                 const set = try comparedDecimal(a, widened, lane);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
+                break :one .{ .slot = slot, .set = set, .keep_null = false };
             },
             .decimal => |leaf| one: {
+                const slot = realSlot(reads, leaf.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
                 const lane = meanings[leaf.col_idx].lane();
                 const set = try comparedDecimal(a, leaf, lane);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
+                break :one .{ .slot = slot, .set = set, .keep_null = false };
             },
             inline .int64, .double, .string, .boolean => |leaf| one: {
+                const slot = realSlot(reads, leaf.col_idx) orelse {
+                    all.exact = false;
+                    return;
+                };
                 const set = try compared(a, leaf);
                 if (set == .all) all.exact = false;
-                break :one .{ .slot = reads[leaf.col_idx], .set = set, .keep_null = false };
+                break :one .{ .slot = slot, .set = set, .keep_null = false };
             },
             else => {
                 all.exact = false;
@@ -644,7 +868,7 @@ pub const Programs = struct {
     fn comparedDecimal(a: std.mem.Allocator, leaf: filter_ast.Leaf(i128), lane: c.Lane) !c.KeySet {
         if (lane == .wide) return compared(a, leaf);
         if (std.math.cast(i64, leaf.value)) |v| {
-            return compared(a, filter_ast.Leaf(i64){ .col_idx = leaf.col_idx, .op = leaf.op, .value = v });
+            return c.KeySet.compared(a, .{ .int = v }, cmpOp(leaf.op));
         }
         const above = leaf.value > 0;
         return switch (leaf.op) {
@@ -657,15 +881,15 @@ pub const Programs = struct {
 
     /// The values that pass a comparison with a constant. All of them, if there is no better way to say it.
     fn compared(a: std.mem.Allocator, leaf: anytype) !c.KeySet {
-        const v = leaf.value;
-        const T = @TypeOf(v);
-        if (leaf.op == .Eq) return .{ .keys = @unionInit(c.Plain, kindOf(T), try a.dupe(T, &.{v})) };
-        if (T == bool) return if (leaf.op == .NotEq) .{ .keys = .{ .boolean = try a.dupe(bool, &.{!v}) } } else .all;
-        return if (leaf.op == .NotEq) .all else .{ .range = @unionInit(c.Range, kindOf(T), switch (leaf.op) {
-            .Eq, .NotEq => unreachable,
-            .Gt, .GtEq => .{ .lower = v, .lower_inclusive = leaf.op == .GtEq },
-            .Lt, .LtEq => .{ .upper = v, .upper_inclusive = leaf.op == .LtEq },
-        }) };
+        const val: c.ScalarValue = switch (@TypeOf(leaf.value)) {
+            i64 => .{ .int = leaf.value },
+            i128 => .{ .wide = leaf.value },
+            f64 => .{ .double = leaf.value },
+            bool => .{ .boolean = leaf.value },
+            c.Text => .{ .bytes = leaf.value },
+            else => comptime unreachable,
+        };
+        return c.KeySet.compared(a, val, cmpOp(leaf.op));
     }
 
     /// `x IN (...)`, or the same written with OR. Null if the alternatives are anything but values of one column.
@@ -678,26 +902,28 @@ pub const Programs = struct {
         if (any.children.len == 0) return null;
         switch (any.children[0]) {
             .int32 => |first| {
+                const slot = realSlot(reads, first.col_idx) orelse return null;
                 const keys = try a.alloc(i64, any.children.len);
                 for (keys, any.children) |*key, child| {
                     if (child != .int32) return null;
                     if (child.int32.op != .Eq or child.int32.col_idx != first.col_idx) return null;
                     key.* = child.int32.value;
                 }
-                return dedupKeys(i64, reads[first.col_idx], keys);
+                return dedupKeys(i64, slot, keys);
             },
             .float => |first| {
+                const slot = realSlot(reads, first.col_idx) orelse return null;
                 const keys = try a.alloc(f64, any.children.len);
                 for (keys, any.children) |*key, child| {
                     if (child != .float) return null;
                     if (child.float.op != .Eq or child.float.col_idx != first.col_idx) return null;
                     key.* = child.float.value;
                 }
-                return dedupKeys(f64, reads[first.col_idx], keys);
+                return dedupKeys(f64, slot, keys);
             },
             .uint64 => |first| {
+                const slot = realSlot(reads, first.col_idx) orelse return null;
                 const lane = meanings[first.col_idx].lane();
-                const slot = reads[first.col_idx];
                 if (lane == .wide) {
                     const keys = try a.alloc(i128, any.children.len);
                     for (keys, any.children) |*key, child| {
@@ -721,8 +947,8 @@ pub const Programs = struct {
                 return dedupKeys(i64, slot, keys[0..n]);
             },
             .decimal => |first| {
+                const slot = realSlot(reads, first.col_idx) orelse return null;
                 const lane = meanings[first.col_idx].lane();
-                const slot = reads[first.col_idx];
                 if (lane == .wide) {
                     const keys = try a.alloc(i128, any.children.len);
                     for (keys, any.children) |*key, child| {
@@ -746,6 +972,7 @@ pub const Programs = struct {
                 return dedupKeys(i64, slot, keys[0..n]);
             },
             inline .int64, .double, .string => |first, tag| {
+                const slot = realSlot(reads, first.col_idx) orelse return null;
                 const T = @TypeOf(first.value);
                 const keys = try a.alloc(T, any.children.len);
                 for (keys, any.children) |*key, child| {
@@ -754,7 +981,7 @@ pub const Programs = struct {
                     if (leaf.op != .Eq or leaf.col_idx != first.col_idx) return null;
                     key.* = leaf.value;
                 }
-                return dedupKeys(T, reads[first.col_idx], keys);
+                return dedupKeys(T, slot, keys);
             },
             else => return null,
         }
@@ -792,7 +1019,7 @@ pub const Programs = struct {
     }
 
     fn nameOf(p: *Programs, node: *const tree.Node, fields: c.Schema) ![]const u8 {
-        return tree.readable(p.arena, p.parse, node, fields);
+        return tree.readable(p.arena, p.parse, node, fields, &.{});
     }
 
     fn add(p: *Programs, program: Program) !c.ProgramId {
@@ -801,50 +1028,120 @@ pub const Programs = struct {
     }
 };
 
+const BoundView = struct {
+    programs: *const Programs,
+    scalars: []const ?c.ScalarValue,
+};
+
+fn bindScalars(e: c.Evaluator, arena: std.mem.Allocator, scalars: []const ?c.ScalarValue) anyerror!c.Evaluator {
+    const p: *const Programs = @ptrCast(@alignCast(e.ctx));
+    const view_ptr = try arena.create(BoundView);
+    view_ptr.* = .{ .programs = p, .scalars = scalars };
+    return .{ .ctx = view_ptr, .evaluate = evaluateBound };
+}
+
+const WorkInputs = struct {
+    tile: c.Tile,
+    reads: []const usize,
+    meanings: []const c.Meaning,
+};
+
+fn withScalars(
+    a: std.mem.Allocator,
+    program: Program,
+    scalars: []const ?c.ScalarValue,
+    tile: c.Tile,
+) !WorkInputs {
+    if (program.scalars.len == 0) {
+        return .{ .tile = tile, .reads = program.reads, .meanings = program.read_meanings };
+    }
+    const real_n = program.reads.len;
+    const total_n = real_n + program.scalars.len;
+    const ext_cols = try a.alloc(c.Column, tile.columns.len + program.scalars.len);
+    @memcpy(ext_cols[0..tile.columns.len], tile.columns);
+    const ext_reads = try a.alloc(usize, total_n);
+    @memcpy(ext_reads[0..real_n], program.reads);
+    const ext_meanings = try a.alloc(c.Meaning, total_n);
+    @memcpy(ext_meanings[0..real_n], program.read_meanings);
+    for (program.scalars, program.scalar_meanings, 0..) |sid, m, i| {
+        if (sid.index() >= scalars.len) return error.ScalarNotReady;
+        const val = scalars[sid.index()] orelse return error.ScalarNotReady;
+        ext_cols[tile.columns.len + i] = try scalarColumn(a, val, m, tile.len);
+        ext_reads[real_n + i] = tile.columns.len + i;
+        ext_meanings[real_n + i] = m;
+    }
+    var work_tile = tile;
+    work_tile.columns = ext_cols;
+    return .{ .tile = work_tile, .reads = ext_reads, .meanings = ext_meanings };
+}
+
 fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
     const p: *const Programs = @ptrCast(@alignCast(ctx));
-    const column = try workOut(ctx, id, tile, scratch);
+    const column = try evaluateImpl(p, &.{}, id, tile, scratch);
     // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
     std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
     return column;
 }
 
-fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
-    const p: *const Programs = @ptrCast(@alignCast(ctx));
+fn evaluateBound(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
+    const v: *const BoundView = @ptrCast(@alignCast(ctx));
+    const column = try evaluateImpl(v.programs, v.scalars, id, tile, scratch);
+    std.debug.assert(column.data == .omitted or column.lane() == v.programs.of(id).field.lane());
+    return column;
+}
+
+fn evaluateImpl(
+    p: *const Programs,
+    scalars: []const ?c.ScalarValue,
+    id: c.ProgramId,
+    tile: c.Tile,
+    scratch: c.Lease,
+) anyerror!c.Column {
     const program = p.of(id);
     if (program.does == .column) return tile.columns[program.does.column];
     const a = scratch.allocator;
+    if (program.does == .scalar) {
+        const sid = program.does.scalar;
+        if (sid.index() >= scalars.len) return error.ScalarNotReady;
+        const val = scalars[sid.index()] orelse return error.ScalarNotReady;
+        return scalarColumn(a, val, program.field.meaning, tile.len);
+    }
     if (program.does == .coerce) {
         const co = program.does.coerce;
-        const src = try evaluate(ctx, co.input, tile, scratch);
+        const src = try evaluateImpl(p, scalars, co.input, tile, scratch);
         return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
     }
 
+    const work = try withScalars(a, program, scalars, tile);
+    const work_tile = work.tile;
+    const work_reads = work.reads;
+    const work_meanings = work.meanings;
+
     if (program.does == .value) {
         var bridge_state: LegacyBridge = .{
-            .reads = program.reads,
-            .read_meanings = program.read_meanings,
+            .reads = work_reads,
+            .read_meanings = work_meanings,
         };
         return eval_arith.evaluateBound(
             a,
             program.does.value,
             program.field.meaning,
-            program.reads,
-            program.read_meanings,
-            tile,
+            work_reads,
+            work_meanings,
+            work_tile,
             bridge_state.bridge(),
         );
     }
 
-    var effective_keep = tile.keep;
+    var effective_keep = work_tile.keep;
     var active_filter: ?filter_ast.Filter = null;
     if (program.does == .condition) {
         const filter = program.does.condition;
-        if (try eval_tile.evaluateFilter(a, filter, program.reads, program.read_meanings, tile)) |col| return col;
-        switch (try eval_tile.narrowMixedAnd(a, filter, program.reads, program.read_meanings, tile)) {
+        if (try eval_tile.evaluateFilter(a, filter, work_reads, work_meanings, work_tile)) |col| return col;
+        switch (try eval_tile.narrowMixedAnd(a, filter, work_reads, work_meanings, work_tile)) {
             .none => active_filter = filter,
             .all_false => {
-                const rows = try a.alloc(bool, tile.len);
+                const rows = try a.alloc(bool, work_tile.len);
                 @memset(rows, false);
                 return .{ .data = .{ .boolean = rows } };
             },
@@ -858,28 +1155,72 @@ fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Leas
         }
     }
 
-    const columns = try a.alloc(filter_eval.Batch.Column, program.reads.len);
-    const lookup = try a.alloc(?usize, program.reads.len);
-    for (program.reads, program.read_meanings, 0..) |slot, meaning, local| {
+    const columns = try a.alloc(filter_eval.Batch.Column, work_reads.len);
+    const lookup = try a.alloc(?usize, work_reads.len);
+    for (work_reads, work_meanings, 0..) |slot, meaning, local| {
         if (active_filter) |f| if (!filter_ast.reads(f, local)) {
             lookup[local] = null;
             continue;
         };
-        columns[local] = try batchColumn(a, tile.columns[slot], meaning, tile.len, effective_keep);
+        columns[local] = try batchColumn(a, work_tile.columns[slot], meaning, work_tile.len, effective_keep);
         lookup[local] = local;
     }
-    var kept = try Selection.init(a, tile.len);
+    var kept = try Selection.init(a, work_tile.len);
     if (effective_keep.len > 0) for (kept.mask, effective_keep) |*word, keep| {
         word.* &= keep;
     };
-    const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
+    const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = work_tile.len, .sel = &kept };
     switch (program.does) {
-        .column, .coerce, .value => unreachable,
+        .column, .scalar, .coerce, .value => unreachable,
         .condition => {
-            var passes = try Selection.init(a, tile.len);
+            var passes = try Selection.init(a, work_tile.len);
             @memcpy(passes.mask, kept.mask);
             try filter_eval.evaluate(active_filter.?, &batch, &passes, lookup, a);
-            return eval_tile.maskToBoolColumn(a, passes.mask, tile.len);
+            return eval_tile.maskToBoolColumn(a, passes.mask, work_tile.len);
+        },
+    }
+}
+
+fn scalarColumn(a: std.mem.Allocator, val: c.ScalarValue, meaning: c.Meaning, len: usize) !c.Column {
+    switch (val) {
+        .null_ => {
+            const valid = if (len == 0) &.{} else blk: {
+                const bits = try a.alloc(u64, (len + 63) / 64);
+                @memset(bits, 0);
+                break :blk bits;
+            };
+            return .{ .valid = valid, .data = switch (meaning.lane()) {
+                .boolean => blk: {
+                    const s = try a.alloc(bool, len);
+                    @memset(s, false);
+                    break :blk .{ .boolean = s };
+                },
+                .int => blk: {
+                    const s = try a.alloc(i64, len);
+                    @memset(s, 0);
+                    break :blk .{ .int = s };
+                },
+                .wide => blk: {
+                    const s = try a.alloc(i128, len);
+                    @memset(s, 0);
+                    break :blk .{ .wide = s };
+                },
+                .double => blk: {
+                    const s = try a.alloc(f64, len);
+                    @memset(s, 0);
+                    break :blk .{ .double = s };
+                },
+                .bytes => blk: {
+                    const s = try a.alloc(c.Text, len);
+                    @memset(s, "");
+                    break :blk .{ .bytes = s };
+                },
+            } };
+        },
+        inline .boolean, .int, .wide, .double, .bytes => |v, tag| {
+            const s = try a.alloc(@TypeOf(v), len);
+            @memset(s, v);
+            return .{ .data = @unionInit(@FieldType(c.Column, "data"), @tagName(tag), s) };
         },
     }
 }

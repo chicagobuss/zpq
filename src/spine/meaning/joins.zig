@@ -40,6 +40,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bou
     for (old) |relation| for (relation.inputs) |input| {
         o.readers[input.index()] += 1;
     };
+    for (bound.scalars) |s| o.readers[s.relation.index()] += 1;
     for (old, o.readers, o.sizes, 0..) |relation, readers, *size, i| {
         for (relation.inputs) |input| std.debug.assert(input.index() < i);
         size.* = .of(bound.sources, relation, o.sizes, readers > 1);
@@ -72,6 +73,11 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bou
     var out = bound;
     out.relations = o.relations.items;
     out.root = o.now[bound.root.index()];
+    if (bound.scalars.len > 0) {
+        const scalars = try arena.dupe(c.Bound.Scalar, bound.scalars);
+        for (scalars) |*s| s.relation = o.now[s.relation.index()];
+        out.scalars = scalars;
+    }
     return out;
 }
 

@@ -49,6 +49,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     for (bound.relations) |relation| for (relation.inputs) |input| {
         p.readers[input.index()] += 1;
     };
+    for (bound.scalars) |s| p.readers[s.relation.index()] += 1;
     // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
     // enough memory depends on nothing but the query and its files. All of these can be reached from any of the
     // others, so a query that can be answered at some limit can be at every higher one.
@@ -126,6 +127,7 @@ const Planner = struct {
     /// By relation: how many others read it, and the step that holds it in full, once there is one.
     readers: []usize,
     sealed: []?c.StepId = &.{},
+    scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
 
@@ -134,6 +136,12 @@ const Planner = struct {
         p.phases = .empty;
         p.sealed = try p.arena.alloc(?c.StepId, p.bound.relations.len);
         @memset(p.sealed, null);
+        p.scalar_steps = try p.arena.alloc(?c.StepId, p.bound.scalars.len);
+        @memset(p.scalar_steps, null);
+        for (p.bound.scalars, 0..) |sc, i| {
+            const from = try p.arms(sc.relation);
+            p.scalar_steps[i] = try p.phase(from, sc.relation, &.{}, .{ .scalar = .of(i) });
+        }
 
         const root = p.relationAt(p.bound.root);
         var last: c.Step.Op = .{ .limit = .{} };
@@ -144,7 +152,7 @@ const Planner = struct {
         }
         // LIMIT 0 needs no input to know its answer.
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
-        if (p.copies and try p.whole(p.bound.root)) {
+        if (p.copies and arms_.len > 0 and try p.whole(p.bound.root)) {
             p.stepAt(arms_[0].read).op.read.mode = .raw;
         }
         _ = try p.phase(arms_, p.bound.root, &.{}, last);
@@ -211,6 +219,7 @@ const Planner = struct {
                 if (!p.scan_all) if (rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
                     for (demands.list.items) |one| try p.narrow(from, relation.inputs[0], one.slot, .{ .demand = one });
+                    for (demands.scalars.items) |one| try p.narrowScalar(from, relation.inputs[0], one);
                     try p.settle(from, relation.inputs[0], rows, demands.exact);
                 };
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
@@ -308,9 +317,25 @@ const Planner = struct {
     }
 
     fn step(p: *Planner, id: c.RelationId, inputs: []const c.StepId, op: c.Step.Op) !c.StepId {
+        const CollectScalars = struct {
+            p: *const Planner,
+            out: *std.ArrayList(c.StepId),
+            pub fn call(ctx: *@This(), pid: c.ProgramId, _: Programs.ProgramUse) !void {
+                for (ctx.p.programs.of(pid).scalars) |sid| {
+                    const step_id = ctx.p.scalar_steps[sid.index()] orelse return error.MissingScalarProducer;
+                    if (std.mem.indexOfScalar(c.StepId, ctx.out.items, step_id) == null) {
+                        try ctx.out.append(ctx.p.arena, step_id);
+                    }
+                }
+            }
+        };
+        var all_inputs: std.ArrayList(c.StepId) = .empty;
+        try all_inputs.appendSlice(p.arena, inputs);
+        var collector: CollectScalars = .{ .p = p, .out = &all_inputs };
+        if (op != .read) try Programs.forEachStepProgram(op, &collector);
         try p.steps.append(p.arena, .{
             .relation = id,
-            .inputs = try p.arena.dupe(c.StepId, inputs),
+            .inputs = all_inputs.items,
             .schema = p.relationAt(id).schema,
             .op = op,
         });
@@ -371,6 +396,20 @@ const Planner = struct {
         }
     }
 
+    fn narrowScalar(p: *Planner, from: []const Draft, id: c.RelationId, d: Programs.ScalarDemand) !void {
+        const producer = p.scalar_steps[d.scalar.index()] orelse return error.MissingScalarProducer;
+        const place = p.origin(id, d.slot) orelse return;
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            if (target.op != .read or target.relation != place.relation) continue;
+            const cut: c.Cut = .{ .scalar_cmp = .{ .producer = producer, .column = place.column, .op = d.op } };
+            if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
+                target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
+            }
+            target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
+        }
+    }
+
     /// Tell the read of source `id` the filter of `rows`, so that it can begin with the columns that the filter reads.
     /// If the filter is `implied`, it asks no more than the read's cuts do. Where the reader sees that a whole row group
     /// passes them, the filter has no work, and columns that only it reads need not be there.
@@ -388,12 +427,22 @@ const Planner = struct {
             } else false else true;
             if (!wanted) try only.append(p.arena, column.*);
         }
-        for (from) |one| p.stepAt(one.read).op.read.filter = .{
-            .program = rows.filter.?,
-            .reads = reads,
-            .only = only.items,
-            .implied = implied,
-        };
+        const filter_scalars = p.programs.of(rows.filter.?).scalars;
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            for (filter_scalars) |sid| {
+                const producer = p.scalar_steps[sid.index()] orelse return error.MissingScalarProducer;
+                if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
+                    target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
+                }
+            }
+            target.op.read.filter = .{
+                .program = rows.filter.?,
+                .reads = reads,
+                .only = only.items,
+                .implied = implied,
+            };
+        }
     }
 
     // ---- quicker ways ----
@@ -664,7 +713,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .build, .sort, .limit, .window => return true,
+            .read, .group, .build, .sort, .limit, .window, .scalar => return true,
         }
         return check.fails;
     }

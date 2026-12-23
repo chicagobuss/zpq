@@ -3071,3 +3071,94 @@ test "plan: WHERE conditions push below joins regardless of order while keeping 
         try t.expect(std.mem.indexOf(u8, cut_line, "o_orderdate <=") != null);
     }
 }
+
+test "plan: uncorrelated scalar subqueries bind typed slots, show in explain, and refuse correlated" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. Typed nullable slot, scalar phase before consumer, scalar_cmp cut keeping filter, and explain without execution.
+    {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim)", .{});
+        try t.expectEqual(@as(usize, 1), bound.scalars.len);
+        try t.expect(bound.scalars[0].field.nullable);
+        try t.expect(bound.scalars[0].field.meaning.eql(c.Meaning.int64));
+        const plan = try choose.choose(aa, &bound, &programs, .{});
+        const att = plan.attempts[0];
+        try t.expect(att.phases.len >= 3);
+        const sc_step = att.phases[1].into;
+        try t.expectEqual(c.ScalarId.of(0), att.steps[sc_step.index()].op.scalar);
+        const read_step = att.steps[att.phases[att.phases.len - 1].arms[0].read.index()];
+        try t.expect(read_step.op.read.cuts.len == 1);
+        try t.expect(read_step.op.read.cuts[0] == .scalar_cmp);
+        try t.expectEqual(sc_step, read_step.op.read.cuts[0].scalar_cmp.producer);
+        try t.expect(std.mem.indexOfScalar(c.StepId, read_step.inputs, sc_step) != null);
+        // Exact filter step remains on the arm.
+        const filter_step = att.steps[att.phases[att.phases.len - 1].arms[0].steps[0].index()];
+        try t.expect(filter_step.op == .rows and filter_step.op.rows.filter != null);
+        try t.expect(std.mem.indexOfScalar(c.StepId, filter_step.inputs, sc_step) != null);
+
+        const text = try explained(aa, parse, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim)", .{});
+        try t.expect(std.mem.indexOf(u8, text, "scalar 0:") != null);
+        try t.expect(std.mem.indexOf(u8, text, "scalar #0") != null);
+        try t.expect(std.mem.indexOf(u8, text, "a > scalar from [") != null);
+    }
+
+    // 2. LIMIT 0 still schedules the independent scalar phase eagerly before the 0-arm limit phase.
+    {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = describe }, "SELECT a, (SELECT max(k) FROM dim) AS m FROM t LIMIT 0", .{});
+        const plan = try choose.choose(aa, &bound, &programs, .{});
+        const att = plan.attempts[0];
+        try t.expectEqual(@as(usize, 1), bound.scalars.len);
+        try t.expect(att.phases.len >= 2);
+        try t.expect(att.steps[att.phases[att.phases.len - 2].into.index()].op == .scalar);
+        try t.expectEqual(@as(usize, 0), att.phases[att.phases.len - 1].arms.len);
+    }
+
+    // 3. Shared CTE across outer comma join and scalar subquery (TPC-H Q15 shape) stays shared and remapped cleanly.
+    {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const sql =
+            \\WITH rev AS (
+            \\  SELECT k AS supplier_no, sum(rate) AS total_revenue FROM small GROUP BY k
+            \\)
+            \\SELECT large.k, rev.total_revenue
+            \\FROM large, rev
+            \\WHERE large.k = rev.supplier_no
+            \\  AND rev.total_revenue = (SELECT max(total_revenue) FROM rev)
+        ;
+        const bound = try bind.bind(aa, &programs, .{ .describe = describe }, sql, .{});
+        const ordered = try joins.ordered(aa, &programs, bound);
+        const plan = try choose.choose(aa, &ordered, &programs, .{});
+        try t.expectEqual(@as(usize, 1), ordered.scalars.len);
+        try t.expect(plan.attempts[0].phases.len >= 3);
+    }
+
+    // 4. Error cases: correlated (qualified & unqualified), genuine UnknownColumn, unaliased SELECT, multi-column subquery.
+    {
+        var diag: Diag = .{};
+        var p1: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
+        try t.expectError(error.UnsupportedQuery, bind.bind(aa, &p1, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k = t.a)", .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.unsupported.get(), "correlated") != null);
+
+        diag = .{};
+        var p2: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
+        try t.expectError(error.UnsupportedQuery, bind.bind(aa, &p2, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k = a)", .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.unsupported.get(), "correlated") != null);
+
+        diag = .{};
+        var p3: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
+        try t.expectError(error.UnknownColumn, bind.bind(aa, &p3, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(no_such_col) FROM dim)", .{}));
+        try t.expectEqualStrings("no_such_col", diag.column.get());
+
+        var p4: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.SelectAliasRequired, bind.bind(aa, &p4, .{ .describe = describe }, "SELECT (SELECT max(k) FROM dim) FROM t", .{}));
+
+        var p5: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.SubqueryNotSupported, bind.bind(aa, &p5, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT k, name FROM dim LIMIT 1)", .{}));
+    }
+}

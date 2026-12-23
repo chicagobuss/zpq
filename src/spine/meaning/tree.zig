@@ -13,6 +13,9 @@ pub const Memory = *lp.arena_t;
 /// Marks a column reference as a slot. The parser sets only the low bits.
 const slot_mark: c_uint = 1 << 16;
 
+/// Distinguishes scalar subquery slots from real input slots and grouped slots during binding.
+pub const scalar_slot: usize = 1 << 22;
+
 /// Make `node` a reference to column `slot` of the relation it is evaluated over.
 pub fn setSlot(arena: std.mem.Allocator, node: *Node, slot: usize) !void {
     node.kind = lp.LP_EXPR_COLUMN_REF;
@@ -127,20 +130,25 @@ pub fn text(memory: Memory, node: *Node) ![]const u8 {
     return std.mem.span(lp.lp_ast_to_sql(node, memory) orelse return error.OutOfMemory);
 }
 
-/// `node` as SQL for a person to read, its slots called by the names in `fields`.
-pub fn readable(arena: std.mem.Allocator, memory: Memory, node: *const Node, fields: c.Schema) ![]const u8 {
+/// `node` as SQL for a person to read, its slots called by the names in `fields` (and `scalars` for scalar slots).
+pub fn readable(arena: std.mem.Allocator, memory: Memory, node: *const Node, fields: c.Schema, scalars: c.Schema) ![]const u8 {
     const Names = struct {
         arena: std.mem.Allocator,
         fields: c.Schema,
+        scalars: c.Schema,
         pub fn enter(n: *@This(), one: *Node) !Walk {
             const slot = slotOf(one) orelse return .children;
-            one.u.column_ref.column = try n.arena.dupeSentinel(u8, n.fields[slot].name, 0);
+            const label = if (slot >= scalar_slot) blk: {
+                const idx = slot - scalar_slot;
+                break :blk if (idx < n.scalars.len) n.scalars[idx].name else "scalar";
+            } else n.fields[slot].name;
+            one.u.column_ref.column = try n.arena.dupeSentinel(u8, label, 0);
             one.u.column_ref.quoted = 0;
             return .skip;
         }
     };
     const copy = try clone(memory, node);
-    var names: Names = .{ .arena = arena, .fields = fields };
+    var names: Names = .{ .arena = arena, .fields = fields, .scalars = scalars };
     try walk(copy, &names);
     return text(memory, copy);
 }

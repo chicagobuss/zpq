@@ -38,7 +38,7 @@ pub const Segment = struct {
                 .column => |c| if (c.set == .none and !c.keep_null)
                     .none
                 else if (c.seen or s.footer == null) .some else s.footer.?.column(c),
-                .keys_of => .some,
+                .keys_of, .scalar_cmp => .some,
             });
             if (out == .none) return .none;
         }
@@ -69,7 +69,7 @@ pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cut
             if (col.data == .omitted) continue;
             keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
         },
-        .keys_of => {},
+        .keys_of, .scalar_cmp => {},
     };
     return keep;
 }

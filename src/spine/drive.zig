@@ -115,6 +115,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
         .sink = sink,
         .own = &own,
         .arena = arena.allocator(),
+        .evaluator = r.plan.bound.evaluator,
         .skip = r.written,
     };
     a.answer() catch |err| {
@@ -140,6 +141,8 @@ const RunningAttempt = struct {
     /// Both by step: what has been started, and what it sealed.
     running: []?c.RunningStep = &.{},
     products: []?c.Product = &.{},
+    scalars: []?c.ScalarValue = &.{},
+    evaluator: c.Evaluator,
     /// So many rows of the answer were written by earlier attempts and have yet to come by here again.
     skip: u64,
     /// Which rows are left of the one tile where they end. It is always there, so that an attempt needs no more memory
@@ -182,6 +185,9 @@ const RunningAttempt = struct {
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);
         @memset(a.products, null);
+        a.scalars = try a.arena.alloc(?c.ScalarValue, a.query.plan.bound.scalars.len);
+        @memset(a.scalars, null);
+        a.evaluator = try a.query.plan.bound.evaluator.bind(a.query.plan.bound.evaluator, a.arena, a.scalars);
         a.mask = try a.arena.alloc(u64, a.lease(null).rows / 64);
         defer a.release(a.spec.phases.len);
 
@@ -200,6 +206,10 @@ const RunningAttempt = struct {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
                 .sealed => |product| if (last) return error.AnswerNotHandedOut else {
                     a.products[spec.into.index()] = product;
+                    if (a.spec.steps[spec.into.index()].op == .scalar) {
+                        const sid = a.spec.steps[spec.into.index()].op.scalar;
+                        a.scalars[sid.index()] = product.scalar;
+                    }
                 },
                 .streamed => if (!last) return error.NothingSealed,
                 .not_proven => |reason| return setback(reason),
@@ -314,8 +324,7 @@ const RunningAttempt = struct {
         const step = a.spec.steps[id.index()];
         const products = try a.arena.alloc(c.Product, step.inputs.len);
         for (products, step.inputs) |*product, input| product.* = a.products[input.index()].?;
-        const evaluator = a.query.plan.bound.evaluator;
-        const started = try a.host.start(step, products, a.lease(id), a.workers, evaluator);
+        const started = try a.host.start(step, products, a.lease(id), a.workers, a.evaluator);
         a.running[id.index()] = started;
         return started;
     }
@@ -327,19 +336,28 @@ const RunningAttempt = struct {
             else => return stored.open(a.products[id.index()].?, a.lease(id), a.workers),
         };
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
-        for (cuts, plan.cuts) |*cut, planned| if (planned == .keys_of) {
-            const wanted = planned.keys_of;
-            const keys = try stored.keysOf(a.products[wanted.producer.index()].?, .{ .allocator = a.arena, .bytes = 0 });
-            cut.* = .{ .column = .{
-                .id = wanted.column,
-                .set = keys.set,
-                .keep_null = keys.with_null,
-                .seen = keys.seen,
-            } };
+        for (cuts, plan.cuts) |*cut, planned| switch (planned) {
+            .keys_of => |wanted| {
+                const keys = try stored.keysOf(a.products[wanted.producer.index()].?, .{ .allocator = a.arena, .bytes = 0 });
+                cut.* = .{ .column = .{
+                    .id = wanted.column,
+                    .set = keys.set,
+                    .keep_null = keys.with_null,
+                    .seen = keys.seen,
+                } };
+            },
+            .scalar_cmp => |sc| {
+                const val = a.products[sc.producer.index()].?.scalar;
+                cut.* = .{ .column = .{
+                    .id = sc.column,
+                    .set = try c.KeySet.compared(a.arena, val, sc.op),
+                    .keep_null = false,
+                } };
+            },
+            .column => {},
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        const evaluator = a.query.plan.bound.evaluator;
-        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, evaluator);
+        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator);
     }
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {
@@ -402,6 +420,9 @@ const RunningAttempt = struct {
             step.deinit(step.ctx);
             running.* = null;
             product.* = null;
+            if (a.spec.steps[n].op == .scalar) {
+                a.scalars[a.spec.steps[n].op.scalar.index()] = null;
+            }
         }
     }
 

@@ -14,6 +14,8 @@ pub const Source = struct {
     /// Check every known validator on every open. A mismatch is SourceChanged.
     versions: []const []const u8 = &.{},
     schema: Schema,
+    /// Bound owns these facts and any borrowed text for the query lifetime.
+    facts: ?Facts = null,
     replayable: bool = false,
     /// The planner can overlap remote requests without interpreting paths.
     remote: bool = false,
@@ -24,6 +26,22 @@ pub const Source = struct {
         for (s.versions) |version| if (version.len == 0) return false;
         return true;
     }
+};
+
+/// Only report facts established across the whole ordered path list.
+/// Missing means unknown. Column entries follow the full source schema.
+pub const Facts = struct {
+    rows: ?u64 = null,
+    bytes: ?u64 = null,
+    columns: []const ColumnFacts = &.{},
+};
+pub const ColumnFacts = struct {
+    bytes: ?u64 = null, // stored bytes
+    null_count: ?u64 = null,
+    distinct_upper: ?u64 = null, // non-NULL values
+    bounds: ?Range = null, // enclosing bounds, possibly wider than the extrema
+    has_nan: ?bool = null,
+    order: ?enum { unsorted, asc_nulls_first, asc_nulls_last, desc_nulls_first, desc_nulls_last } = null,
 };
 
 /// root and inputs index relations. Expression IDs name immutable programs.
@@ -69,10 +87,9 @@ pub const Edge = struct { reason: Reason, target: Id };
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,
-    progress_bytes: usize = 0,
 };
-/// Driver supplies bounded allocators backed by the query's one SharedBudget.
-/// No worker may acquire more capacity by racing another worker.
+/// The driver charges the allocator to one query budget. bytes describes
+/// available capacity at handoff, including any agreed window cap.
 pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
 pub const Run = struct { plan: *const Plan, attempt: Id = 0, published: bool = false };
 
@@ -100,6 +117,9 @@ pub const Step = struct {
         /// Streams in logical order. This ends the last phase unless copying.
         limit: LimitPlan,
         window: WindowPlan,
+        /// Supplied by output/. Encode tiles into frames before ordered
+        /// publication. The driver must bound how far workers can run ahead.
+        encode,
         copy,
     };
 };
@@ -193,23 +213,21 @@ pub const ProbePlan = struct {
 };
 pub const ReadPlan = struct {
     source: Id,
-    /// Preserve the source relation's column order, including filter inputs.
+    /// Preserve bound slot order. All column IDs below refer to the source.
     columns: []const Id,
-    key: ?Id = null, // original source column, independent of projection order
-    /// Raw is for identity copies with no filter or an exact constant range.
-    /// For a filtered copy, lend a frame only if every row provably matches
-    /// and none of the keys is NULL. Send uncertain groups through rows as tiles.
+    cuts: []const Cut = &.{},
+    /// Only set when the static column cuts together imply this exact filter.
+    /// If the entire chunk passes, READ may omit these filter-only columns
+    /// and mark the tile. Otherwise lend every slot for ordinary evaluation.
+    filter: ?struct { program: Id, only: []const Id } = null,
+    /// Raw is for identity copies. Forward a filtered frame only with proof
+    /// of the whole predicate, including NULLs. Otherwise send tiles.
     mode: enum { decoded, codes, raw } = .decoded,
-    /// Apply before the first fetch. None and constant permit an eager start.
-    /// Decoded tiles still pass through the exact predicate.
-    bounds: union(enum) {
-        none,
-        constant: struct { lower: ?i64 = null, upper: ?i64 = null }, // inclusive
-        /// Wait for this producer in the read step's sealed inputs.
-        after_seal: Id,
-    } = .none,
+    /// Opt in only on a path that can consume both the summary and tiles.
+    summary: ?Summary.Kind = null,
+    /// Preserve original coordinates through a sort for a pinned second read.
+    track_positions: bool = false,
     window: Window = .{},
-    pressure: enum { fixed, serial_once } = .fixed,
 };
 pub const Window = struct {
     bytes: usize = 0,
@@ -217,7 +235,8 @@ pub const Window = struct {
     /// The driver starts this many concurrent pump calls independent of
     /// compute parallelism. Local and CSV readers need zero.
     jobs: usize = 0,
-    progress_bytes: usize = 0,
+    /// A hint for sizing lookahead. The keeper still certifies an early stop.
+    may_stop_early: bool = false,
 };
 
 pub const Text = []const u8;
@@ -244,6 +263,8 @@ pub const Column = struct {
         double: []const f64,
         text: []const Text,
         dictionary: Dictionary,
+        /// A slot used only by Tile.passed_filter. Never a SQL NULL.
+        omitted,
     },
 };
 /// Logical order is independent of completion. Pairs follow build input order.
@@ -266,6 +287,12 @@ pub const Tile = struct {
     /// consecutive output ordinals across tiles, resumes and padded rows.
     first: u64 = 0,
     keep: []const u64 = &.{}, // empty means all kept
+    /// The matching rows step skips this predicate and clears the proof on use.
+    passed_filter: ?Id = null,
+    /// Source-local positions survive compaction and sort. A single-source
+    /// read can derive them from segment and first until the first reorder
+    /// or renumbering. Store one per retained lane. Stream order stays separate.
+    origins: ?struct { source: Id, positions: []const Position } = null,
 
     pub fn position(t: Tile, lane: usize) !Position {
         std.debug.assert(lane < t.len);
@@ -283,7 +310,23 @@ pub const Frame = struct {
     bytes: []const u8 = &.{},
     chunks: []const []const u8 = &.{},
 };
-pub const Offer = union(enum) { tile: Tile, frame: Frame };
+/// A summary replaces an entire, fully qualifying span. Advance the cursor
+/// by rows from first, even for one run. Fall back to tiles if proof fails.
+/// The driver stamps segment as for Tile. first_rows are segment offsets.
+pub const Summary = struct {
+    pub const Kind = enum { histogram, stats };
+    segment: u64,
+    first: u64,
+    rows: u64,
+    data: union(Kind) {
+        /// One projected key. NULL has its own invalid lane. Counts sum
+        /// to rows. First offsets preserve first-seen order across workers.
+        histogram: struct { values: Column, counts: []const u64, first_rows: []const u64 },
+        /// One entry per projected column. Only exact statistics qualify.
+        stats: []const struct { null_count: u64, extrema: ?Range, has_nan: ?bool = null },
+    },
+};
+pub const Offer = union(enum) { tile: Tile, frame: Frame, summary: Summary };
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.
 pub const Membership = union(enum) {
@@ -326,24 +369,55 @@ pub const Membership = union(enum) {
         }
     }
 };
-/// Immutable on each call. Only discard proven misses on a drop-safe edge.
-/// LEFT and ANTI can bypass lookup on a miss but must preserve the probe.
+fn Interval(comptime T: type) type {
+    return struct {
+        lower: ?T = null,
+        upper: ?T = null,
+        lower_inclusive: bool = true,
+        upper_inclusive: bool = true,
+    };
+}
+pub const Range = union(enum) {
+    int: Interval(i64),
+    double: Interval(f64),
+    text: Interval(Text),
+};
+
+/// Intersect all cuts on a read, including repeated columns. Zero cuts
+/// impose no restriction. An empty key or position set selects no values.
+/// Only discard proven misses on a drop-safe edge.
+/// A LEFT or ANTI miss still needs its probe row. If NULL or NaN can pass,
+/// excluding non-NULL or finite values alone cannot prove a chunk empty.
+pub const Cut = union(enum) {
+    column: struct {
+        id: Id,
+        set: union(enum) { all, none, range: Range, keys: Plain, membership: Membership },
+        keep_null: bool, // none + true means IS NULL
+    },
+    /// Sorted unique coordinates within this pinned source, across paths.
+    /// Return exactly these lanes before further cuts, including on partial pages.
+    positions: []const Position,
+    /// Plan only. Wait for this sealed input before fetching. Resolve lookup
+    /// keys or candidate groups (including NULL) to a column cut, or sorted
+    /// origins from stored rows to positions on the same pinned source.
+    after_seal: struct { producer: Id, target: union(enum) { column: Id, positions } },
+};
+
+/// Return only additional restrictions in source coordinates for this arm.
+/// Intersect with all earlier cuts. A tighter cut may replace a weaker one.
+/// The driver owns or copies borrowed updates before a worker reuses them.
+/// Reader snapshots are immutable through the last user, including pumps.
 pub const Feedback = struct {
+    cuts: []const Cut = &.{},
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
-    lower: ?i64 = null,
-    upper: ?i64 = null,
-    membership: ?Membership = null,
-    /// Null disables this cut. An empty string and a NULL group are distinct.
-    text_keys: ?[]const Text = null,
-    keep_null: bool = true,
 };
-/// Commit whole source tiles, including every match and LEFT pad. Source
-/// tiles keep gaps masked so first + len always names the next physical row.
-/// Preserve worker state and its output ordinal when resuming serially.
+/// The next physical row of this reader's segment. Advance only after
+/// consuming the whole offer, including every match and LEFT pad. Use
+/// first + len for masked tiles and first + rows for summaries.
 pub const Cursor = struct { segment: usize, row: u64 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
-/// The driver resolves plan.bounds into initial feedback before starting
+/// The driver resolves plan.cuts into initial feedback before starting
 /// any pumps. Later feedback can only narrow these bounds.
 pub const Open = *const fn (
     ctx: ?*anyopaque,
@@ -375,6 +449,9 @@ pub const Reader = struct {
     /// call. Copy anything retained. Other workers cannot expire this tile.
     /// On stop, release this worker's borrow and credits and return null.
     /// This is safe repeatedly, between segments, after errors and after close.
+    /// OutOfMemory is allowed only before handoff. Resuming at the same
+    /// cursor must reproduce the same rows. A partially applied step cannot
+    /// resume this way and must use the attempt's capacity edge.
     pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Offer {
         return r.vtable.nextTile(r.ctx, worker, feedback);
     }
@@ -387,7 +464,7 @@ pub const Reader = struct {
     pub fn pump(r: Reader) void {
         if (r.vtable.pump) |f| f(r.ctx);
     }
-    /// The driver sets tight before calling pause(true) once. The reader must
+    /// The driver sets its tight flag before calling pause(true) once. The reader must
     /// store its pause flag with .release, and workers and pumps must load it
     /// with .acquire, or protect all accesses with the same mutex. Observing
     /// the pause then makes prior writes visible, including the driver's
@@ -415,6 +492,8 @@ pub const Reader = struct {
 };
 
 /// The driver owns the backing lease through the last consuming step.
+/// Sealing must retain requested Tile.origins in result order even when
+/// the stored stream renumbers its segments and rows.
 pub const StoredRows = struct { tiles: []const Tile };
 /// A sealed table can lend selected groups in requested order without
 /// materializing every row. Scratch comes from the consumer's lease.
@@ -441,9 +520,6 @@ pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason 
 /// acting on flow. On more the input remains borrowed across resume calls.
 /// A data error is terminal. Drain has separate rules below.
 pub const Reply = struct {
-    /// Sticky through all downstream resumes. Finish this source tile from
-    /// reserved progress space before pausing. Never replay a committed pair.
-    tight: bool = false,
     /// Only the phase keeper can certify a complete ordered prefix. Name its
     /// last phase-wide segment, even if another worker made the prefix ready.
     /// No more input from that segment or later is needed. The driver takes
@@ -586,4 +662,118 @@ test "a repeat scan needs a known version for every path" {
     try std.testing.expect(s.canReplayPinned());
     s.replayable = false;
     try std.testing.expect(!s.canReplayPinned());
+}
+
+test "source facts follow the full schema and may be unknown" {
+    comptime {
+        const source: Source = .{ .name = "a", .schema = &.{.{ .name = "x", .ty = .double }}, .facts = .{
+            .rows = 8,
+            .bytes = 512,
+            .columns = &.{.{
+                .bytes = 80,
+                .null_count = 1,
+                .distinct_upper = 3,
+                .bounds = .{ .double = .{ .lower = 1, .upper = 4 } },
+                .order = .asc_nulls_last,
+            }},
+        } };
+        const column = source.facts.?.columns[0];
+        std.debug.assert(column.bounds.?.double.lower == 1 and column.has_nan == null);
+        std.debug.assert((Source{ .name = "csv", .schema = source.schema }).facts == null);
+    }
+}
+
+test "a range and sealed keys can narrow one read with later NULL-preserving feedback" {
+    comptime {
+        const plan: ReadPlan = .{ .source = 0, .columns = &.{ 7, 2 }, .cuts = &.{
+            .{ .column = .{ .id = 2, .set = .{ .range = .{ .int = .{ .lower = 200, .upper = 399 } } }, .keep_null = false } },
+            .{ .after_seal = .{ .producer = 3, .target = .{ .column = 7 } } },
+        } };
+        const initial: Feedback = .{ .cuts = &.{
+            plan.cuts[0],
+            .{ .column = .{ .id = 7, .set = .{ .keys = .{ .text = &.{ "", "x" } } }, .keep_null = true } },
+        } };
+        const next: Feedback = .{ .cuts = &.{
+            .{ .column = .{ .id = 7, .set = .{ .range = .{ .text = .{ .upper = "x" } } }, .keep_null = true } },
+        } };
+        std.debug.assert(initial.cuts[1].column.id == plan.cuts[1].after_seal.target.column);
+        std.debug.assert(next.cuts[0].column.keep_null and initial.cuts[1].column.set.keys.text[0].len == 0);
+    }
+}
+
+test "proof of a filter preserves slot numbers when a column is omitted" {
+    comptime {
+        const read: ReadPlan = .{
+            .source = 0,
+            .columns = &.{ 7, 3 },
+            .cuts = &.{.{ .column = .{ .id = 7, .set = .all, .keep_null = false } }},
+            .filter = .{ .program = 9, .only = &.{7} },
+        };
+        const tile: Tile = .{
+            .len = 1,
+            .passed_filter = read.filter.?.program,
+            .columns = &.{ .{ .data = .omitted }, .{ .data = .{ .int = &.{42} } } },
+        };
+        std.debug.assert(tile.passed_filter == 9 and tile.columns[1].data.int[0] == 42);
+    }
+}
+
+test "a summary advances by physical rows and carries either counts or exact statistics" {
+    comptime {
+        const run: Offer = .{ .summary = .{
+            .segment = 2,
+            .first = 7,
+            .rows = 1_000_000,
+            .data = .{ .histogram = .{
+                .values = .{ .data = .{ .int = &.{4} } },
+                .counts = &.{1_000_000},
+                .first_rows = &.{7},
+            } },
+        } };
+        const stats: Offer = .{ .summary = .{
+            .segment = 2,
+            .first = 7,
+            .rows = 1_000_000,
+            .data = .{ .stats = &.{.{ .null_count = 0, .extrema = .{ .int = .{ .lower = 4, .upper = 4 } } }} },
+        } };
+        std.debug.assert(run.summary.data.histogram.counts.len == 1 and run.summary.first + run.summary.rows == 1_000_007);
+        std.debug.assert(stats.summary.data.stats[0].extrema.?.int.upper == 4);
+    }
+}
+
+test "encoding is a worker step before the copy keeper" {
+    comptime {
+        const ops = [_]Step.Op{ .{ .read = .{ .source = 0, .columns = &.{0} } }, .encode, .copy };
+        const phase: Phase = .{ .arms = &.{.{ .read = 0, .steps = &.{1} }}, .into = 2 };
+        std.debug.assert(ops[phase.arms[0].steps[0]] == .encode and ops[phase.into] == .copy);
+    }
+}
+
+test "early stop is independent of pump count and the driver owns pressure" {
+    comptime {
+        const window: Window = .{ .jobs = 4, .may_stop_early = true };
+        std.debug.assert(window.may_stop_early and window.jobs == 4 and !(Window{}).may_stop_early);
+        std.debug.assert(!@hasField(Budget, "progress_bytes") and !@hasField(Window, "progress_bytes"));
+        std.debug.assert(!@hasField(ReadPlan, "pressure") and !@hasField(Reply, "tight"));
+    }
+}
+
+test "a sealed winner keeps its source coordinates after the stream is renumbered" {
+    comptime {
+        const source_row: Position = .{ .segment = 5, .row = 93 };
+        const stored: StoredRows = .{ .tiles = &.{.{
+            .columns = &.{},
+            .len = 1,
+            .origins = .{ .source = 2, .positions = &.{source_row} },
+        }} };
+        const winner = stored.tiles[0];
+        const plan: ReadPlan = .{
+            .source = 2,
+            .columns = &.{4},
+            .cuts = &.{.{ .after_seal = .{ .producer = 3, .target = .positions } }},
+        };
+        const cut: Cut = .{ .positions = winner.origins.?.positions };
+        std.debug.assert(plan.source == winner.origins.?.source and cut.positions[0].row == 93);
+        std.debug.assert((winner.position(0) catch unreachable).segment == 0 and cut.positions[0].segment == 5);
+    }
 }

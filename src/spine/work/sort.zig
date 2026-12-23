@@ -132,12 +132,15 @@ pub const SortStore = struct {
 
     // For a read that goes best first, under the lock:
     lock: std.Io.Mutex = .init,
-    /// By segment, in the order they are visited: what each brought, until all before it are in.
-    visits: std.ArrayList(?Visit) = .empty,
-    /// The segments before this one are all in, and `first` holds the best rows of them together.
-    next: usize = 0,
+    /// The visits before this one are all in, and `first` holds the best rows of them together.
+    next: u64 = 0,
     first: Held,
+    /// What visit `next` and those after it brought, as far as they have ended.
+    waiting: std.ArrayList(?Visit) = .empty,
+    /// Nothing more counts: there was enough, or putting visits together failed halfway. Doing that again could count
+    /// rows twice.
     enough: bool = false,
+    broken: bool = false,
 
     const Visit = struct { held: Held, rest: C.Rest };
 
@@ -177,21 +180,22 @@ pub const SortStore = struct {
             if (s.cap == null) return .{};
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
-            if (s.enough) return .{};
-            const n: usize = @intCast(segment);
-            while (s.visits.items.len <= n) try s.visits.append(s.allocator, null);
+            if (s.enough or s.broken) return .{};
+            errdefer s.broken = true;
+            const n: usize = @intCast(segment - s.next);
+            while (s.waiting.items.len <= n) try s.waiting.append(s.allocator, null);
             const fresh: Held = try .init(s);
-            s.visits.items[n] = visit;
+            s.waiting.items[n] = visit;
             w.held = fresh;
             return .{ .enough = try s.settle() };
         }
     };
 
-    /// Put together what is in without a gap. The answer is the last segment that matters, once that is certain.
+    /// Put together what is in without a gap. The answer is the last visit that matters, once that is certain.
     fn settle(s: *SortStore) !?u64 {
         const cap = s.cap.?;
-        while (s.next < s.visits.items.len) : (s.next += 1) {
-            const visit = if (s.visits.items[s.next]) |*visit| visit else return null;
+        while (s.waiting.items.len > 0) {
+            const visit = if (s.waiting.items[0]) |*visit| visit else return null;
             const first = &s.first;
             const more = &visit.held;
             if (first.keys == null) if (more.keys) |*keys| {
@@ -202,15 +206,23 @@ pub const SortStore = struct {
             if (first.rows.len > cap or (first.rows.len == cap and !first.best)) try first.keepBest(s);
             const best = visit.rest.best;
             visit.held.deinit();
-            s.visits.items[s.next] = null;
+            _ = s.waiting.orderedRemove(0);
+            s.next += 1;
             // A row that is equal in the first key could still come first by another key, or by its place in the file.
             if (best) |column| if (first.best) {
                 const last = first.keys.?.value(0, cap - 1);
-                s.enough = orderBy(s.plan.keys[0], last, rows.value(column, 0)) == .lt;
-                if (s.enough) return s.next;
+                if (orderBy(s.plan.keys[0], last, rows.value(column, 0)) != .lt) continue;
+                s.enough = true;
+                s.freeWaiting();
+                return s.next - 1;
             };
         }
         return null;
+    }
+
+    fn freeWaiting(s: *SortStore) void {
+        for (s.waiting.items) |*visit| if (visit.*) |*one| one.held.deinit();
+        s.waiting.clearAndFree(s.allocator);
     }
 
     pub fn seal(s: *SortStore) !C.Outcome {
@@ -276,8 +288,7 @@ pub const SortStore = struct {
             w.held.deinit();
             w.scratch.deinit();
         }
-        for (s.visits.items) |*visit| if (visit.*) |*one| one.held.deinit();
-        s.visits.deinit(a);
+        s.freeWaiting();
         s.first.deinit();
         a.free(s.workers);
         s.out_arena.deinit();
@@ -465,48 +476,49 @@ test "sort: bounded top-N compaction OOM safety" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runBoundedCompactionScenario, .{});
 }
 
+/// Counts what is out, and the most that ever was.
+const Tracked = struct {
+    inner: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        } };
+    }
+    fn allocFn(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.inner.rawAlloc(n, alignment, ra) orelse return null;
+        self.live += n;
+        if (self.live > self.peak) self.peak = self.live;
+        return p;
+    }
+    fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (!self.inner.rawResize(buf, alignment, new_len, ra)) return false;
+        self.live = self.live - buf.len + new_len;
+        if (self.live > self.peak) self.peak = self.live;
+        return true;
+    }
+    fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.inner.rawRemap(buf, alignment, new_len, ra) orelse return null;
+        self.live = self.live - buf.len + new_len;
+        if (self.live > self.peak) self.peak = self.live;
+        return p;
+    }
+    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.live -= buf.len;
+        self.inner.rawFree(buf, alignment, ra);
+    }
+};
+
 test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segments" {
-    const Tracked = struct {
-        inner: Allocator,
-        live: usize = 0,
-        peak: usize = 0,
-
-        fn allocator(self: *@This()) Allocator {
-            return .{ .ptr = self, .vtable = &.{
-                .alloc = allocFn,
-                .resize = resizeFn,
-                .remap = remapFn,
-                .free = freeFn,
-            } };
-        }
-        fn allocFn(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const p = self.inner.rawAlloc(n, alignment, ra) orelse return null;
-            self.live += n;
-            if (self.live > self.peak) self.peak = self.live;
-            return p;
-        }
-        fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (!self.inner.rawResize(buf, alignment, new_len, ra)) return false;
-            self.live = self.live - buf.len + new_len;
-            if (self.live > self.peak) self.peak = self.live;
-            return true;
-        }
-        fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const p = self.inner.rawRemap(buf, alignment, new_len, ra) orelse return null;
-            self.live = self.live - buf.len + new_len;
-            if (self.live > self.peak) self.peak = self.live;
-            return p;
-        }
-        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.live -= buf.len;
-            self.inner.rawFree(buf, alignment, ra);
-        }
-    };
-
     var tracked: Tracked = .{ .inner = std.testing.allocator };
     const schema = [_]C.Field{
         .{ .name = "k", .ty = .int },
@@ -646,22 +658,8 @@ fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const u
     const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
     defer st.deinit(st.ctx);
     var enough: ?u64 = null;
-    var promised: [16][1]i64 = undefined;
     for (ends) |n| {
-        const visit = visits[n];
-        const w = st.worker(st.ctx, n % workers);
-        for (visit.values, 0..) |value, r| {
-            const v = [1]i64{value orelse 0};
-            const at = [1]i64{@intCast(visit.place * 100 + r)};
-            const columns = [_]C.Column{
-                .{ .valid = if (value == null) &.{0} else &.{}, .data = .{ .int = &v } },
-                .{ .data = .{ .int = &at } },
-            };
-            _ = try w.tile(w.ctx, .{ .columns = &columns, .len = 1, .segment = visit.place, .first = r });
-        }
-        promised[n] = .{visit.rest orelse 0};
-        const best: ?C.Column = if (visit.rest == null) null else .{ .data = .{ .int = &promised[n] } };
-        const reply = try w.endSegment(w.ctx, n, .{ .best = best });
+        const reply = try give(st, &visits[n], n, n % workers);
         if (reply.enough) |last| {
             try std.testing.expectEqual(null, enough);
             enough = last;
@@ -670,6 +668,22 @@ fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const u
     const tiles = (try st.seal(st.ctx)).sealed.rows.tiles;
     const found = if (tiles.len == 0) &.{} else tiles[0].columns[1].data.int;
     return .{ .rows = try std.testing.allocator.dupe(i64, found), .enough = enough };
+}
+
+/// The rows of visit `n`, a tile for each, and its end.
+fn give(st: C.RunningStep, visit: *const Stop, n: usize, worker: usize) !C.Reply {
+    const w = st.worker(st.ctx, worker);
+    for (visit.values, 0..) |value, r| {
+        const v = [1]i64{value orelse 0};
+        const at = [1]i64{@intCast(visit.place * 100 + r)};
+        const columns = [_]C.Column{
+            .{ .valid = if (value == null) &.{0} else &.{}, .data = .{ .int = &v } },
+            .{ .data = .{ .int = &at } },
+        };
+        _ = try w.tile(w.ctx, .{ .columns = &columns, .len = 1, .segment = visit.place, .first = r });
+    }
+    const best: ?C.Column = if (visit.rest) |*rest| .{ .data = .{ .int = rest[0..1] } } else null;
+    return w.endSegment(w.ctx, n, .{ .best = best });
 }
 
 const smallest: []const C.SortKey = &.{.{ .expr = .of(0), .direction = .asc, .nulls = .last }};
@@ -766,4 +780,51 @@ fn runEarly(a: Allocator) !void {
 
 test "sort: running out of memory while segments wait for those before them leaves nothing behind" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runEarly, .{});
+}
+
+test "sort: what failed while visits were put together is not taken up again" {
+    // Doing the first visit twice would find 1 and 1, and that nothing under 3 is left.
+    const visits = [_]Stop{
+        .{ .place = 0, .values = &.{ 1, 2 }, .rest = 3 },
+        .{ .place = 1, .values = &.{4}, .rest = 5 },
+        .{ .place = 2, .values = &.{6}, .rest = null },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } },
+        .op = .{ .sort = .{ .keys = smallest, .limit = 2 } },
+    };
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        const st = try start(step, &.{}, .{ .allocator = failing.allocator(), .bytes = 1 << 20 }, 2, col_eval);
+        defer st.deinit(st.ctx);
+        _ = try give(st, &visits[1], 1, 1);
+        failing.fail_index = failing.alloc_index + fails;
+        const failed = if (give(st, &visits[0], 0, 0)) |_| false else |_| true;
+        if (!failed) break;
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(null, (try give(st, &visits[2], 2, 1)).enough);
+    }
+    try std.testing.expect(fails > 5);
+}
+
+test "sort: visits that never settle the matter take no memory once they are in" {
+    var tracked: Tracked = .{ .inner = std.heap.smp_allocator };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } },
+        .op = .{ .sort = .{ .keys = smallest, .limit = 1 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = tracked.allocator(), .bytes = 1 << 20 }, 1, col_eval);
+    defer st.deinit(st.ctx);
+    for (0..100_000) |n| {
+        const visit: Stop = .{ .place = 100_000 - n, .values = &.{7}, .rest = 7 };
+        try std.testing.expectEqual(null, (try give(st, &visit, n, 0)).enough);
+    }
+    const found = (try st.seal(st.ctx)).sealed.rows.tiles[0];
+    try std.testing.expectEqualSlices(i64, &.{100}, found.columns[1].data.int);
+    try std.testing.expect(tracked.peak < 32 * 1024);
 }

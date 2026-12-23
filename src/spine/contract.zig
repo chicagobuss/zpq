@@ -336,7 +336,10 @@ pub const Tile = struct {
     columns: []const Column,
     len: usize,
     /// Driver stamps the phase-wide segment before the first take, including
-    /// the arm offset. Streaming steps preserve it. A tile never spans segments.
+    /// the arm offset. Only a reader that has Reader.VTable.rest says itself
+    /// where a segment stands in the input: once for each place over all of the
+    /// source's files, and the same again after a pause. Streaming steps
+    /// preserve it. A tile never spans segments.
     segment: u64 = 0,
     /// Offset within this segment, including masked lanes. Fanout assigns
     /// consecutive output ordinals across tiles, resumes and padded rows.
@@ -447,9 +450,12 @@ pub const Cut = union(enum) {
     keys_of: struct { producer: StepId, column: ColumnId },
 };
 
-/// What a read that goes best first has not read yet can hold at best, by its
-/// footers: a column of one row. Null says nothing is known. A footer can be
-/// incorrect, so it only counts together with every segment before it.
+/// What the segments after one can hold at best, by their footers, also those
+/// that other workers are in or through with: a column of one row, in the order
+/// of ReadPlan.best_first. Null says nothing is known. A NULL in it says that a
+/// NULL is the best there can be, so with NULLs last not one value is left. A
+/// footer can be incorrect, so this counts only together with every segment
+/// before it. It lives as long as the reader.
 pub const Rest = struct { best: ?Column = null };
 
 pub const Feedback = struct {

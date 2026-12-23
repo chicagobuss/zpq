@@ -6,6 +6,8 @@ const frame = @import("../../core/parquet/frame.zig");
 const Segment = @import("cuts.zig").Segment;
 const Cuts = @import("cuts.zig").Cuts;
 const decode = @import("../../core/consumer/column.zig");
+const DecodeOptions = @import("../../core/parquet/column.zig").DecodeOptions;
+const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const fast = @import("../../core/writer/fastpath.zig");
 const A = std.mem.Allocator;
 
@@ -73,23 +75,29 @@ pub const Group = struct {
             } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, plan.columns) |*out, id| {
-            const physical = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, .{ .bytes = buf, .byte_origin = g.bytes.start }, id, .{ .encoded = plan.mode == .codes, .any_dictionary = plan.mode == .codes }, null);
-            const slice = try physical.sliceRows(from, n - from);
-            switch (slice) {
-                inline else => |col, tag| {
-                    if (col.max_rep != 0) return error.UnsupportedColumn;
-                    const valid = try validity(a, col.def_levels, col.max_def, n - from);
-                    out.* = .{ .valid = valid, .data = if (col.codes) |codes|
-                        .{ .dictionary = .{ .values = try plain(a, tag, col.dict, &.{}), .codes = codes } }
-                    else switch (try plain(a, tag, col.values, valid)) {
-                        inline else => |values, t| @unionInit(@TypeOf(out.data), @tagName(t), values),
-                    } };
-                },
-            }
-        }
+        for (cols, plan.columns) |*out, id| out.* = try g.column(a, plan, buf, id, from, n - from);
         const keep = try g.segment.lanes(a, plan, cols, from, n - from, cuts);
         return .{ .tile = .{ .columns = cols, .len = n - from, .first = from, .keep = keep } };
+    }
+
+    /// Rows `from` to `from + n` of one column, out of the row group's bytes from `g.bytes.start` on.
+    pub fn column(g: Group, a: A, plan: C.ReadPlan, buf: []const u8, id: C.Id, from: usize, n: usize) !C.Column {
+        const codes = plan.mode == .codes;
+        const options: DecodeOptions = .{ .encoded = codes, .any_dictionary = codes };
+        const src: RGSrc = .{ .bytes = buf, .byte_origin = g.bytes.start };
+        const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id, options, null);
+        switch (try all.sliceRows(from, n)) {
+            inline else => |col, tag| {
+                if (col.max_rep != 0) return error.UnsupportedColumn;
+                const valid = try validity(a, col.def_levels, col.max_def, n);
+                const data: @FieldType(C.Column, "data") = if (col.codes) |list|
+                    .{ .dictionary = .{ .values = try plain(a, tag, col.dict, &.{}), .codes = list } }
+                else switch (try plain(a, tag, col.values, valid)) {
+                    inline else => |values, t| @unionInit(@FieldType(C.Column, "data"), @tagName(t), values),
+                };
+                return .{ .valid = valid, .data = data };
+            },
+        }
     }
 };
 

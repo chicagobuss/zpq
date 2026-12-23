@@ -14,7 +14,10 @@ const Fixture = struct {
     transport: read.Transport,
 
     fn start(f: *Fixture) !void {
-        f.bytes = try @import("../../local_fs.zig").readFile(t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        return f.serve("ci/fixtures/parquet/bloom_keys.parquet");
+    }
+    fn serve(f: *Fixture, path: []const u8) !void {
+        f.bytes = try @import("../../local_fs.zig").readFile(t.allocator, path);
         errdefer t.allocator.free(f.bytes);
         try f.server.start(t.allocator);
         errdefer f.server.deinit();
@@ -282,4 +285,142 @@ test "spine read: a described S3 source opens without a request and never mixes 
     }
     try t.expectEqual(4000, n);
     try t.expectEqual(before, f.server.gets);
+}
+
+/// Every value of a source as text, one line per row, read by one worker. Also how many tiles it took.
+const Dump = struct {
+    text: std.ArrayList(u8) = .empty,
+    tiles: usize = 0,
+
+    fn add(d: *Dump, a: std.mem.Allocator, x: C.Tile, from: usize) !void {
+        d.tiles += 1;
+        try t.expectEqual(from, x.first);
+        for (0..x.len) |i| {
+            for (x.columns) |col| {
+                if (col.valid.len != 0 and col.valid[i / 64] >> @intCast(i % 64) & 1 == 0) {
+                    try d.text.appendSlice(a, "NULL|");
+                    continue;
+                }
+                switch (col.data) {
+                    .text => |v| try d.text.print(a, "{x}|", .{v[i]}),
+                    .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[i]))}),
+                    .dictionary => |dict| switch (dict.values) {
+                        .text => |v| try d.text.print(a, "{x}|", .{v[dict.codes[i]]}),
+                        .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[dict.codes[i]]))}),
+                        inline else => |v| try d.text.print(a, "{}|", .{v[dict.codes[i]]}),
+                    },
+                    .omitted => return error.BadColumn,
+                    inline else => |v| try d.text.print(a, "{}|", .{v[i]}),
+                }
+            }
+            try d.text.append(a, '\n');
+        }
+    }
+    /// `again`: pause after each tile, and come back to the row after it.
+    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
+        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, .{});
+        defer r.deinit();
+        defer r.close();
+        var d: Dump = .{};
+        var n: usize = 0;
+        while (try r.segment(0, n, 0)) : (n += 1) {
+            var row: usize = 0;
+            while (try r.nextTile(0, .{})) |offer| {
+                try d.add(a, offer.tile, row);
+                row += offer.tile.len;
+                if (!again) continue;
+                r.pause(true);
+                try t.expectEqual(null, try r.nextTile(0, .{}));
+                r.pause(false);
+                try t.expect(try r.segment(0, n, row));
+            }
+        }
+        return d;
+    }
+};
+
+test "spine read: a row group larger than the window comes in strips with every value in place" {
+    var whole_tiles: usize = 0;
+    var strip_tiles: usize = 0;
+    // They differ in codec, page version, dictionaries and NULLs.
+    for ([_][]const u8{
+        "census_dictionary_review",
+        "count_certificate_dict",
+        "duckdb_v1_dictionary",
+        "duckdb_v2_dictionary",
+        "census_widefilter",
+        "topn_descending",
+    }) |name| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
+        var f: Fixture = undefined;
+        try f.serve(path);
+        defer f.deinit();
+        const near = try read.describe(null, a, path);
+        const far = try read.describe(&f.transport, a, url);
+        const columns = try a.alloc(C.Id, near.schema.len);
+        for (columns, 0..) |*id, i| id.* = @intCast(columns.len - 1 - i);
+        const whole = try Dump.all(a, null, near, .{ .source = 0, .columns = columns }, false);
+        for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
+            var p: C.ReadPlan = .{ .source = 0, .columns = columns, .window = .{ .bytes = bytes } };
+            if (codes) p.mode = .codes;
+            const strips = try Dump.all(a, &f.transport, far, p, false);
+            try t.expectEqualStrings(whole.text.items, strips.text.items);
+            whole_tiles += whole.tiles;
+            strip_tiles += strips.tiles;
+            if (bytes == 700) {
+                const paused = try Dump.all(a, &f.transport, far, p, true);
+                try t.expectEqualStrings(whole.text.items, paused.text.items);
+            }
+        };
+    }
+    try t.expect(strip_tiles > whole_tiles);
+}
+
+test "spine read: a strip that ran out of memory at any point is asked for again from the same row" {
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try read.describe(&f.transport, a, url);
+    const p: C.ReadPlan = .{ .source = 0, .columns = &.{ 0, 1, 2 }, .window = .{ .bytes = 5000 } };
+    const want: Dump = try .all(a, &f.transport, src, p, false);
+    var failed: usize = 0;
+    var after: usize = 0;
+    while (true) : (after += 1) {
+        var short = std.testing.FailingAllocator.init(t.allocator, .{});
+        const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, .{});
+        defer r.deinit();
+        defer r.close();
+        if (after % 2 == 1) {
+            // Alone after a pause, the reader first tries with less.
+            r.pause(true);
+            r.pause(false);
+        }
+        short.fail_index = short.alloc_index + after / 2;
+        var got: Dump = .{};
+        var row: usize = 0;
+        try t.expect(try r.segment(0, 0, 0));
+        while (true) {
+            const offer = r.nextTile(0, .{}) catch |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                short.fail_index = std.math.maxInt(usize);
+                r.pause(true);
+                r.pause(false);
+                try t.expect(try r.segment(0, 0, row));
+                continue;
+            } orelse break;
+            try got.add(a, offer.tile, row);
+            row += offer.tile.len;
+        }
+        try t.expectEqual(2048, row);
+        try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+        if (!short.has_induced_failure) break;
+        failed += 1;
+    }
+    try t.expect(failed > 20);
 }

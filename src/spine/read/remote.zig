@@ -7,6 +7,7 @@ const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
 const Group = @import("parquet.zig").Group;
+const Strip = @import("strip.zig").Strip;
 const schema = @import("../../core/schema.zig");
 const Arena = std.heap.ArenaAllocator;
 const Piece = struct {
@@ -15,13 +16,15 @@ const Piece = struct {
     state: enum { pending, fetching, ready, borrowed, done } = .pending,
     skip: bool = false,
     bytes: []u8 = &.{},
+    /// Set instead of `bytes` while a row group larger than the window is read. It has the window to itself.
+    strip: ?*Strip = null,
     issued: usize = 0,
     active: usize = 0,
     err: ?anyerror = null,
     failed_at: usize = std.math.maxInt(usize),
 };
 const Job = struct { piece: *Piece, offset: usize, len: usize };
-const Worker = struct { scratch: Arena, n: ?usize = null, from: usize = 0, borrowed: bool = false };
+const Worker = struct { scratch: Arena, n: ?usize = null, from: usize = 0, len: usize = 0, borrowed: bool = false };
 const State = struct {
     arena: Arena,
     workers: []Worker = &.{},
@@ -44,7 +47,10 @@ const State = struct {
     fn deinit(ctx: *anyopaque) void {
         const r = get(ctx);
         const a = r.arena.child_allocator;
-        for (r.pieces) |p| a.free(p.bytes);
+        for (r.pieces) |p| {
+            a.free(p.bytes);
+            if (p.strip) |s| s.deinit();
+        }
         for (r.workers) |*w| w.scratch.deinit();
         r.arena.deinit();
         a.destroy(r);
@@ -69,9 +75,11 @@ const State = struct {
         }
         r.change.broadcast(io);
     }
-    fn giveBack(r: *State, w: *Worker) void {
+    /// `again`: the segment may be entered once more, so what a strip has not handed out yet stays.
+    fn giveBack(r: *State, w: *Worker, again: bool) void {
         if (w.borrowed) {
-            r.release(&r.pieces[w.n.?]);
+            const p = &r.pieces[w.n.?];
+            if (again and p.strip != null) p.state = .ready else r.release(p);
             w.borrowed = false;
         }
         w.n = null;
@@ -83,7 +91,7 @@ const State = struct {
         defer r.lock.unlock(io);
         if (r.paused) {
             _ = w.scratch.reset(.free_all);
-            r.giveBack(w);
+            r.giveBack(w, true);
             return true;
         }
         if (w.borrowed) return error.UnreleasedTile;
@@ -99,6 +107,12 @@ const State = struct {
     // still owns both its slot and the target until the last writer returns.
     fn release(r: *State, p: *Piece) void {
         std.debug.assert(p.active == 0);
+        if (p.strip) |s| {
+            r.live -= 1;
+            r.bytes -= r.plan.window.bytes;
+            s.deinit();
+            p.strip = null;
+        }
         if (p.bytes.len != 0) {
             r.live -= 1;
             r.bytes -= p.bytes.len;
@@ -122,7 +136,8 @@ const State = struct {
     fn surrender(r: *State, n: usize) bool {
         var any = false;
         for (r.pieces, 0..) |*p, i| {
-            if (i == n or p.bytes.len == 0 or p.err != null or (p.state != .ready and p.state != .fetching)) continue;
+            if (i == n or (p.bytes.len == 0 and p.strip == null) or p.err != null) continue;
+            if (p.state != .ready and p.state != .fetching) continue;
             r.forget(i);
             any = true;
         }
@@ -151,7 +166,13 @@ const State = struct {
             if (worker) |w| if (i != w) return null;
             if (p.state == .pending) {
                 if (n > win.bytes) {
-                    p.err = error.WindowTooSmall;
+                    // Only the worker that wants it reads it, once nothing else is held. Until then nothing passes it.
+                    if (worker == null or r.live > 0) return null;
+                    if (Strip.init(r.arena.child_allocator, p.object, p.group, r.plan)) |s| {
+                        p.strip = s;
+                        r.live += 1;
+                        r.bytes += win.bytes;
+                    } else |err| p.err = err;
                     p.state = .ready;
                     r.change.broadcast(io);
                     continue;
@@ -231,8 +252,13 @@ const State = struct {
         const n = w.n orelse return null;
         const p = &r.pieces[n];
         if (!fb.stop and !r.closed and !r.paused) r.narrow(fb);
+        if (w.borrowed and p.strip != null and !fb.stop and !r.paused and !r.closed) {
+            w.from += w.len;
+            w.borrowed = false;
+            p.state = .ready;
+        }
         if (w.borrowed or r.paused or r.closed) {
-            r.giveBack(w);
+            r.giveBack(w, !fb.stop);
             return null;
         }
         if (fb.stop or w.from == p.group.rg.num_rows) {
@@ -253,16 +279,25 @@ const State = struct {
                 w.borrowed = true;
                 r.lock.unlock(io);
                 const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
-                const offer = p.group.offer(w.scratch.allocator(), r.plan, p.bytes, w.from, &cuts);
+                const a = w.scratch.allocator();
+                const offer = if (p.strip) |s|
+                    s.offer(a, r.plan, w.from, &cuts)
+                else
+                    p.group.offer(a, r.plan, p.bytes, w.from, &cuts);
                 r.lock.lockUncancelable(io);
-                return offer catch |err| {
+                if (offer) |o| {
+                    w.len = if (o == .tile) o.tile.len else 0;
+                    return o;
+                } else |err| {
                     // Nothing was handed out, so the piece can be decoded again.
                     p.state = .ready;
                     w.borrowed = false;
-                    if (err != error.OutOfMemory or !r.serial or !r.surrender(n)) return err;
+                    if (err != error.OutOfMemory or !r.serial) return err;
                     _ = w.scratch.reset(.free_all);
-                    continue;
-                };
+                    if (r.surrender(n)) continue;
+                    if (p.strip) |s| if (s.shrink()) continue;
+                    return err;
+                }
             }
             if (r.claim(w.n)) |job| {
                 r.transfer(job);

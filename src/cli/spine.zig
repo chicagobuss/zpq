@@ -5,10 +5,13 @@ const std = @import("std");
 const zpq = @import("zpq");
 const spine = zpq.spine;
 
+pub const Format = enum { jsonl, json, csv, parquet };
+
 pub const Options = struct {
     sql: []const u8,
-    /// A Parquet file. Without one, the rows go to standard output as JSON lines.
+    /// A destination path, or `null` / `"-"` for standard output.
     output: ?[]const u8,
+    format: Format = .jsonl,
     fsync: bool = zpq.output_publication.default_fsync,
     workers: usize,
     memory: ?usize,
@@ -25,11 +28,17 @@ pub fn run(
     transport: *spine.Transport,
     diag: *zpq.core.diag.Diag,
 ) !void {
+    const to_stdout = options.output == null or std.mem.eql(u8, options.output.?, "-");
+    if (to_stdout and options.format == .parquet and !options.explain and try std.Io.File.stdout().isTty(io)) {
+        std.debug.print("zpq query: refusing to write Parquet to a terminal\n", .{});
+        return error.BadArgs;
+    }
+
     var q: spine.Query = undefined;
     try q.init(gpa, options.sql, .{
         .workers = options.workers,
         .memory = options.memory,
-        .copies = options.output != null,
+        .copies = options.format == .parquet,
     }, transport, diag);
     defer q.deinit();
 
@@ -41,13 +50,101 @@ pub fn run(
         try explain.planned(q.plan);
         return out.interface.flush();
     }
-    const attempt = if (options.output) |path| try toFile(gpa, io, &q, path, options.fsync) else try toStdout(gpa, &q);
+    const attempt = if (to_stdout)
+        try toStdout(gpa, &q, options.format, diag)
+    else
+        try toFile(gpa, io, &q, options.output.?, options.format, options.fsync, diag);
     if (options.summary) std.debug.print("{{\"attempt\":{d}}}\n", .{attempt});
 }
 
-fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query) !usize {
-    var out: spine.jsonl.Stdout = .{};
-    return q.run(gpa, out.open(q.schema()));
+const FdWriter = struct {
+    fd: zpq.local_fs.fd_t,
+    interface: std.Io.Writer,
+    err: ?anyerror = null,
+
+    fn init(fd: zpq.local_fs.fd_t, buf: []u8) FdWriter {
+        return .{
+            .fd = fd,
+            .interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = buf,
+            },
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *FdWriter = @fieldParentPtr("interface", w);
+        if (w.end > 0) {
+            zpq.local_fs.writeAll(self.fd, w.buffer[0..w.end]) catch |e| {
+                self.err = e;
+                return error.WriteFailed;
+            };
+            w.end = 0;
+        }
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            if (slice.len > 0) {
+                zpq.local_fs.writeAll(self.fd, slice) catch |e| {
+                    self.err = e;
+                    return error.WriteFailed;
+                };
+            }
+            consumed += slice.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            if (last.len > 0) {
+                zpq.local_fs.writeAll(self.fd, last) catch |e| {
+                    self.err = e;
+                    return error.WriteFailed;
+                };
+            }
+            consumed += last.len;
+        }
+        return consumed;
+    }
+};
+
+fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag) !usize {
+    return switch (format) {
+        .jsonl => blk: {
+            var out = spine.jsonl.Sink.init(q.schema(), writer);
+            break :blk q.run(gpa, out.sink());
+        },
+        .json => blk: {
+            var out = spine.json.Sink.init(q.schema(), writer, diag);
+            break :blk q.run(gpa, out.sink());
+        },
+        .csv => blk: {
+            var out = spine.csv.Sink.init(q.schema(), writer, diag);
+            break :blk q.run(gpa, out.sink());
+        },
+        .parquet => unreachable,
+    };
+}
+
+fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag: *zpq.core.diag.Diag) !usize {
+    switch (format) {
+        .jsonl => {
+            var out: spine.jsonl.Stdout = .{};
+            return q.run(gpa, out.open(q.schema()));
+        },
+        .json => {
+            var out: spine.json.Stdout = .{};
+            return q.run(gpa, out.open(q.schema(), diag));
+        },
+        .csv => {
+            var out: spine.csv.Stdout = .{};
+            return q.run(gpa, out.open(q.schema(), diag));
+        },
+        .parquet => {
+            const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
+            defer file.deinit();
+            const attempt = try q.run(gpa, file.sink());
+            try zpq.local_fs.writeAll(std.Io.File.stdout().handle, file.committed);
+            return attempt;
+        },
+    }
 }
 
 fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]const u8) {
@@ -64,7 +161,15 @@ fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]cons
 }
 
 /// The file is there in full or not at all.
-fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, path: []const u8, fsync: bool) !usize {
+fn toFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    q: *const spine.Query,
+    path: []const u8,
+    format: Format,
+    fsync: bool,
+    diag: *zpq.core.diag.Diag,
+) !usize {
     var inputs = try collectInputs(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
@@ -77,10 +182,21 @@ fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, path: []con
         }
         return err;
     };
-    const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
-    defer file.deinit();
-    const attempt = try q.run(gpa, file.sink());
-    try zpq.local_fs.writeAll(publication.fd orelse return error.BadOutputUrl, file.committed);
+    const fd = publication.fd orelse return error.BadOutputUrl;
+    const attempt = if (format == .parquet) blk: {
+        const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
+        defer file.deinit();
+        const att = try q.run(gpa, file.sink());
+        try zpq.local_fs.writeAll(fd, file.committed);
+        break :blk att;
+    } else blk: {
+        var buf: [4096]u8 = undefined;
+        var fw = FdWriter.init(fd, &buf);
+        const att = runTextToWriter(gpa, q, format, &fw.interface, diag) catch |err| {
+            return if (err == error.WriteFailed) fw.err orelse err else err;
+        };
+        break :blk att;
+    };
     try publication.commit(io);
     return attempt;
 }
@@ -159,4 +275,54 @@ test "spine cli: toFile refuses input-is-output (direct and symlink) and directo
     while (try it.next(io)) |entry| {
         try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
     }
+}
+
+test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "in.parquet" });
+    defer a.free(in_path);
+    const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "packaging/fixtures/tiny.parquet", a, .limited(16 << 20));
+    defer a.free(src_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
+
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{in_path});
+    defer a.free(sql);
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    // No extension inference: explicit format decides the output encoding.
+    const jsonl_path = try std.fs.path.join(a, &.{ dir_path, "out.answer" });
+    defer a.free(jsonl_path);
+    try run(a, io, .{ .sql = sql, .output = jsonl_path, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const jsonl_bytes = try tmp.dir.readFileAlloc(io, "out.answer", a, .limited(1 << 20));
+    defer a.free(jsonl_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, jsonl_bytes, "{\"n\":") and std.mem.endsWith(u8, jsonl_bytes, "}\n"));
+
+    const json_path = try std.fs.path.join(a, &.{ dir_path, "out.json" });
+    defer a.free(json_path);
+    try run(a, io, .{ .sql = sql, .output = json_path, .format = .json, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const json_bytes = try tmp.dir.readFileAlloc(io, "out.json", a, .limited(1 << 20));
+    defer a.free(json_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, json_bytes, "[{\"n\":") and std.mem.endsWith(u8, json_bytes, "}]\n"));
+
+    const csv_path = try std.fs.path.join(a, &.{ dir_path, "out.csv" });
+    defer a.free(csv_path);
+    try run(a, io, .{ .sql = sql, .output = csv_path, .format = .csv, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const csv_bytes = try tmp.dir.readFileAlloc(io, "out.csv", a, .limited(1 << 20));
+    defer a.free(csv_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, csv_bytes, "n\n") and std.mem.endsWith(u8, csv_bytes, "\n"));
+
+    const pq_path = try std.fs.path.join(a, &.{ dir_path, "out.pq" });
+    defer a.free(pq_path);
+    try run(a, io, .{ .sql = sql, .output = pq_path, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const pq_bytes = try tmp.dir.readFileAlloc(io, "out.pq", a, .limited(1 << 20));
+    defer a.free(pq_bytes);
+    try std.testing.expect(pq_bytes.len >= 8 and std.mem.eql(u8, pq_bytes[0..4], "PAR1") and std.mem.eql(u8, pq_bytes[pq_bytes.len - 4 ..], "PAR1"));
 }

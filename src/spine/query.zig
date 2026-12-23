@@ -14,7 +14,14 @@ const work = @import("work.zig");
 pub const Explain = @import("explain.zig").Explain;
 pub const Transport = read.Transport;
 pub const jsonl = @import("output/jsonl.zig");
+pub const json = @import("output/json.zig");
+pub const csv = @import("output/csv.zig");
 pub const parquet = @import("output/parquet.zig");
+
+test {
+    _ = json;
+    _ = csv;
+}
 
 /// A query that is bound and planned, and can run as often as you like.
 pub const Query = struct {

@@ -1576,6 +1576,9 @@ test "plan: a form of SQL that can't be run says which one it is" {
         .{ "SELECT a FROM t ORDER BY COLUMNS('^a')", error.ColumnsNotSupported, "COLUMNS(...) is supported" },
         .{ "SELECT count(* EXCLUDE a) FROM t", error.SqlParseError, "" },
         .{ "SELECT max(COLUMNS('^[ad]$')) AS m FROM t", error.DuplicateOutputColumn, "" },
+        // The two conditions aren't the same, so the second isn't answered with the first.
+        .{ "SELECT a FROM t WHERE NOT (a IS NULL) AND d > 0 OR (NOT a) IS NULL AND d < 9", error.UnexpectedChar, "" },
+        .{ "SELECT count(*) FILTER (WHERE NOT (a IS NULL)) AS n, count(*) FILTER (WHERE (NOT a) IS NULL) AS m FROM t", error.UnexpectedChar, "" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         const diag = try refusal(case[0], case[1]);

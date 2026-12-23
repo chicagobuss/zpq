@@ -8,10 +8,22 @@ pub const Schema = []const Field;
 pub const Source = struct {
     name: []const u8,
     paths: []const []const u8 = &.{}, // empty means the single path in name
+    /// Opaque validators captured by describe, borrowing from the bound query.
+    /// An empty list means unversioned. Otherwise require one per path in order
+    /// (one for name when paths is empty). An empty entry means unknown.
+    /// Check every known validator on every open. A mismatch is SourceChanged.
+    versions: []const []const u8 = &.{},
     schema: Schema,
     replayable: bool = false,
     /// The planner can overlap remote requests without interpreting paths.
     remote: bool = false,
+
+    /// A later scan may rely on earlier results only for the same input.
+    pub fn canReplayPinned(s: Source) bool {
+        if (!s.replayable or s.versions.len != @max(1, s.paths.len)) return false;
+        for (s.versions) |version| if (version.len == 0) return false;
+        return true;
+    }
 };
 
 /// root and inputs index relations. Expression IDs name immutable programs.
@@ -553,4 +565,19 @@ test "the candidate count includes skipped ranks and the second fold is general"
     const first = group.plan(.{ .candidates = try std.math.add(usize, cut.limit.?, cut.offset) });
     try std.testing.expectEqual(13, first.loop.candidates);
     try std.testing.expect(group.plan(.general).loop == .general);
+}
+
+test "a repeat scan needs a known version for every path" {
+    var s: Source = .{ .name = "a", .schema = &.{}, .replayable = true };
+    try std.testing.expect(!s.canReplayPinned());
+    s.versions = &.{"v1"};
+    try std.testing.expect(s.canReplayPinned());
+    s.paths = &.{ "a", "b" };
+    try std.testing.expect(!s.canReplayPinned());
+    s.versions = &.{ "v1", "" };
+    try std.testing.expect(!s.canReplayPinned());
+    s.versions = &.{ "v1", "v2" };
+    try std.testing.expect(s.canReplayPinned());
+    s.replayable = false;
+    try std.testing.expect(!s.canReplayPinned());
 }

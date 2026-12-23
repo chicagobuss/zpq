@@ -2366,3 +2366,55 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         try t.expectError(case.err, bind.bind(a, &p, .{ .describe = Lit.desc }, case.sql, .{}));
     }
 }
+
+test "plan: unaliased join expressions use sql_names.ofJoin while single-table qualified expressions require alias" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const J = struct {
+        const s_f: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "fk", .meaning = c.Meaning.int64 },
+            .{ .name = "price", .meaning = c.Meaning.int64 },
+        };
+        const s_d: c.Schema = &.{
+            .{ .name = "pk", .meaning = c.Meaning.int64 },
+            .{ .name = "k", .meaning = c.Meaning.int64 },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "f")) return .{ .name = "f", .schema = s_f, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "d")) return .{ .name = "d", .schema = s_d, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "ja")) return .{ .name = "ja", .schema = &.{
+                .{ .name = "id", .meaning = c.Meaning.int64 },
+                .{ .name = "k", .meaning = c.Meaning.int64 },
+                .{ .name = "price", .meaning = c.Meaning.int64 },
+            }, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "jb")) return .{ .name = "jb", .schema = s_d, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var p: Programs = .{ .arena = a, .parse = parse };
+    const b1 = try bind.bind(a, &p, .{ .describe = J.desc }, "SELECT f.id + 1 FROM f JOIN d ON f.fk = d.pk", .{});
+    const s1 = b1.relations[b1.root.index()].schema;
+    try t.expectEqual(@as(usize, 1), s1.len);
+    try t.expectEqualStrings("(f.id + 1)", s1[0].name);
+
+    const b2 = try bind.bind(a, &p, .{ .describe = J.desc }, "SELECT a.price + 1, price + 1, a.id FROM ja a JOIN jb b ON a.k = b.k", .{});
+    const s2 = b2.relations[b2.root.index()].schema;
+    try t.expectEqual(@as(usize, 3), s2.len);
+    try t.expectEqualStrings("(a.price + 1)", s2[0].name);
+    try t.expectEqualStrings("(price + 1)", s2[1].name);
+    try t.expectEqualStrings("id", s2[2].name);
+
+    const b3 = try bind.bind(a, &p, .{ .describe = J.desc }, "SELECT f.id + 1 FROM f, d WHERE f.fk = d.pk", .{});
+    const s3 = b3.relations[b3.root.index()].schema;
+    try t.expectEqual(@as(usize, 1), s3.len);
+    try t.expectEqualStrings("(f.id + 1)", s3[0].name);
+
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &p, .{ .describe = J.desc }, "SELECT f.id + 1 FROM f", .{}));
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &p, .{ .describe = J.desc }, "SELECT CASE WHEN f.id > 1 THEN 1 ELSE 0 END FROM f JOIN d ON f.fk = d.pk", .{}));
+}

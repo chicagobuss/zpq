@@ -465,7 +465,8 @@ const Binder = struct {
 
         const column_set = b.root_columns;
         b.root_columns = null;
-        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0);
+        const joined = s.from != null and s.from.*.kind == lp.LP_JOIN_CLAUSE;
+        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0, joined);
         const keys = list(s.group_by);
         const order = list(s.order_by);
         for (items) |item| try b.resolve(item.node, input.columns, &.{});
@@ -1291,7 +1292,7 @@ const Binder = struct {
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
     /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
     /// refused, in a subquery too.
-    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, has_group_by: bool) ![]const Item {
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, has_group_by: bool, joined: bool) ![]const Item {
         if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
         var default_names: std.ArrayList(?[]const u8) = .empty;
@@ -1337,7 +1338,7 @@ const Binder = struct {
                     dflt = text;
                 }
             } else {
-                item.name = sql_names.of(b.arena, node) catch |err| switch (err) {
+                item.name = (if (joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
                     error.Unnameable => if (has_group_by or try b.anyAggregate(&.{node}))
                         try b.textOf(node)
                     else

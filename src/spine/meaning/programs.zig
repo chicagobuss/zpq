@@ -398,7 +398,15 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
             .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
         else
             return error.UnsupportedType,
-        .i64 => if (expressions.intTypeOf(meta, bound)) |it| switch (it) {
+        .i64 => if (bound.temporal()) |t| switch (t) {
+            .date => .date,
+            .time_ms => .{ .time = .{ .unit = .millis, .utc = bound.isUtc() } },
+            .time_us => .{ .time = .{ .unit = .micros, .utc = bound.isUtc() } },
+            .time_ns => .{ .time = .{ .unit = .nanos, .utc = bound.isUtc() } },
+            .ts_ms => .{ .timestamp = .{ .unit = .millis, .utc = bound.isUtc() } },
+            .ts_us => .{ .timestamp = .{ .unit = .micros, .utc = bound.isUtc() } },
+            .ts_ns => .{ .timestamp = .{ .unit = .nanos, .utc = bound.isUtc() } },
+        } else if (expressions.intTypeOf(meta, bound)) |it| switch (it) {
             .i8 => c.Meaning.int8,
             .i16 => c.Meaning.int16,
             .i32 => c.Meaning.int32,
@@ -704,6 +712,13 @@ fn view(
             return .{ .i128 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
         }
         return error.UnsupportedType;
+    }
+    if ((meaning == .date or (meaning == .time and meaning.time.unit == .millis)) and lane == .int) {
+        const out = try a.alloc(i32, values.len);
+        for (out, values, 0..) |*dst, v, i| {
+            dst.* = if (c.isSet(valid, i)) std.math.cast(i32, v) orelse return error.Overflow else 0;
+        }
+        return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
     }
     if (meaning == .int and meaning.int.bits <= 32 and lane == .int) {
         const out = try a.alloc(i32, values.len);

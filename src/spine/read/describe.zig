@@ -157,6 +157,24 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
             .INT64 => .{ .int = .{ .bits = 64, .signed = i.isSigned } },
             else => null,
         },
+        .DATE => if (e.type == .INT32) .date else null,
+        .TIME => |t| switch (e.type orelse return null) {
+            .INT32 => if (t.unit == .MILLIS) .{ .time = .{ .unit = .millis, .utc = t.isAdjustedToUTC } } else null,
+            .INT64 => switch (t.unit) {
+                .MICROS => .{ .time = .{ .unit = .micros, .utc = t.isAdjustedToUTC } },
+                .NANOS => .{ .time = .{ .unit = .nanos, .utc = t.isAdjustedToUTC } },
+                .MILLIS => null,
+            },
+            else => null,
+        },
+        .TIMESTAMP => |t| if (e.type == .INT64) .{ .timestamp = .{
+            .unit = switch (t.unit) {
+                .MILLIS => .millis,
+                .MICROS => .micros,
+                .NANOS => .nanos,
+            },
+            .utc = t.isAdjustedToUTC,
+        } } else null,
         else => null,
     };
     if (e.converted_type != null) return null; // INTERVAL has no logical type
@@ -223,7 +241,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
     const a = arena.allocator();
     const Case = struct { file: []const u8, columns: []const u8 };
     for ([_]Case{
-        .{ .file = "nested_key_shape", .columns = "tags.key_value.key: MAP, tags.key_value.value: MAP, ts: TIMESTAMP, " ++
+        .{ .file = "nested_key_shape", .columns = "tags.key_value.key: MAP, tags.key_value.value: MAP, ts int, " ++
             "flag boolean, name bytes, ratio double, " },
         .{ .file = "dotted_twin", .columns = "a.b int, \"a\".\"b\": a group of fields, " },
         .{ .file = "list_int64", .columns = "id int, l.list.element: LIST, " },

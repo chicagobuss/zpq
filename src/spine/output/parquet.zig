@@ -468,9 +468,23 @@ fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
         .binary => e.type == .BYTE_ARRAY and e.effectiveLogicalType() == null,
         .uuid => if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
         .interval => e.converted_type == .INTERVAL,
-        .date => if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
-        .time => if (e.effectiveLogicalType()) |lt| lt == .TIME else false,
-        .timestamp => if (e.effectiveLogicalType()) |lt| lt == .TIMESTAMP else false,
+        .date => e.type == .INT32 and if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
+        .time => |cl| if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .TIME => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
+                .millis => e.type == .INT32 and t.unit == .MILLIS,
+                .micros => e.type == .INT64 and t.unit == .MICROS,
+                .nanos => e.type == .INT64 and t.unit == .NANOS,
+            },
+            else => false,
+        } else false,
+        .timestamp => |cl| e.type == .INT64 and if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .TIMESTAMP => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
+                .millis => t.unit == .MILLIS,
+                .micros => t.unit == .MICROS,
+                .nanos => t.unit == .NANOS,
+            },
+            else => false,
+        } else false,
         .int96 => e.type == .INT96,
         .null_only => e.isNullType(),
     };

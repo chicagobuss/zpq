@@ -7,6 +7,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const json_string = @import("../../engine/json_string.zig");
 const cells = @import("cells.zig");
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
@@ -94,6 +95,9 @@ pub const Stdout = struct {
 const Style = struct {
     pub const float = writeCsvFloat;
     pub const text = writeCsvText;
+    pub fn temporal(w: *std.Io.Writer, spec: json_string.TemporalSpec, value: i128) !void {
+        try json_string.writeTemporal(w, spec, value);
+    }
 };
 
 fn writeCsvFloat(w: *std.Io.Writer, f: anytype) !void {

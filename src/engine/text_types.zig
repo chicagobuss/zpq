@@ -2,6 +2,7 @@
 const std = @import("std");
 const schema = @import("../core/schema.zig");
 const expr_ast = @import("../core/expr/ast.zig");
+const json_string = @import("json_string.zig");
 
 /// How a byte value is written as JSON text, from its column's annotation (`docs/binary-output.md`). Every form is
 /// lossless and no two values print alike: a string is never equal to an object. An answer column also marks a
@@ -77,69 +78,25 @@ pub const Temporal = struct {
         };
     }
 
-    fn perSecond(self: Temporal) i128 {
-        return switch (self.unit) {
-            .ms => 1_000,
-            .us => 1_000_000,
-            .ns => 1_000_000_000,
-        };
-    }
-
-    fn digits(self: Temporal) usize {
-        return switch (self.unit) {
-            .ms => 3,
-            .us => 6,
-            .ns => 9,
-        };
-    }
-
     /// `v` (days, or units since midnight or the epoch) as `YYYY-MM-DD`, `HH:MM:SS.fff` or `YYYY-MM-DD HH:MM:SS.fff`,
     /// every fractional digit of the unit printed.
     pub fn write(self: Temporal, writer: anytype, v: i128) !void {
-        // DuckDB's infinite DATE (±maxInt(i32) days) and TIMESTAMP (±maxInt(i64) in any unit) print as it prints them.
-        const inf: ?i128 = switch (self.kind) {
-            .date => std.math.maxInt(i32),
-            .timestamp => if (self.int96) null else std.math.maxInt(i64),
-            .time => null,
-        };
-        if (inf) |m| if (v == m or v == -m) return writer.writeAll(if (v > 0) "infinity" else "-infinity");
-        if (self.kind == .date) return writeCivilDate(writer, v);
-        const per = self.perSecond();
-        const day = per * 86_400;
-        const days = @divFloor(v, day);
-        const in_day = @mod(v, day);
-        if (self.kind == .timestamp) {
-            try writeCivilDate(writer, days);
-            try writer.writeByte(' ');
-        }
-        // A TIME must lie within 00:00:00..24:00:00 in its unit.
-        if (self.kind == .time and (v < 0 or v > day)) return error.InvalidTimeValue;
-        const t = if (self.kind == .time) v else in_day;
-        const secs = @divFloor(t, per);
-        try writer.print("{d:0>2}:{d:0>2}:{d:0>2}.", .{ @as(u128, @intCast(@divFloor(secs, 3600))), @as(u128, @intCast(@mod(@divFloor(secs, 60), 60))), @as(u128, @intCast(@mod(secs, 60))) });
-        var frac_buf: [9]u8 = undefined;
-        const frac = std.fmt.bufPrint(&frac_buf, "{d}", .{@as(u128, @intCast(@mod(t, per)))}) catch unreachable;
-        for (0..self.digits() - frac.len) |_| try writer.writeByte('0');
-        try writer.writeAll(frac);
-        if (self.utc) try writer.writeByte('Z');
+        return json_string.writeTemporal(writer, .{
+            .kind = switch (self.kind) {
+                .date => .date,
+                .time => .time,
+                .timestamp => .timestamp,
+            },
+            .unit = switch (self.unit) {
+                .ms => .ms,
+                .us => .us,
+                .ns => .ns,
+            },
+            .utc = self.utc,
+            .int96 = self.int96,
+        }, v);
     }
 };
-
-/// Day `days` since 1970-01-01 as a proleptic Gregorian `YYYY-MM-DD` (H. Hinnant's civil_from_days); a year before
-/// 1 prints signed, as ISO 8601 writes it.
-fn writeCivilDate(writer: anytype, days: i128) !void {
-    const z = days + 719_468;
-    const era = @divFloor(z, 146_097);
-    const doe = z - era * 146_097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36_524) - @divFloor(doe, 146_096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    const y = yoe + era * 400 + @intFromBool(m <= 2);
-    if (y < 0) try writer.writeByte('-');
-    try writer.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u128, @intCast(@abs(y))), @as(u128, @intCast(m)), @as(u128, @intCast(d)) });
-}
 
 /// What an answer column needs besides its `TextKind` to print as CSV: DATE/TIME/TIMESTAMP text, and an avg_state
 /// split into `<name>__sum` and `<name>__count` cells, as `-o` writes it; and whether it is DECIMAL (an exact sum,

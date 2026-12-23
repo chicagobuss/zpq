@@ -601,3 +601,138 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         try t.expectError(error.SchemaMismatch, runJsonl(a, sql, 1));
     }
 }
+
+test "spine types: DATE, TIME, and TIMESTAMP order, cuts, expressions, GROUP BY, JOIN, Parquet round-trip" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ts_us_utc: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } };
+    const ts_ms_local: C.Meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } };
+    const time_ms_local: C.Meaning = .{ .time = .{ .unit = .millis, .utc = false } };
+    const time_us_utc: C.Meaning = .{ .time = .{ .unit = .micros, .utc = true } };
+
+    const fields = [_]C.Field{
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "ts_u", .meaning = ts_us_utc, .nullable = true },
+        .{ .name = "ts_m", .meaning = ts_ms_local, .nullable = false },
+        .{ .name = "t_ms", .meaning = time_ms_local, .nullable = false },
+        .{ .name = "t_us", .meaning = time_us_utc, .nullable = false },
+    };
+    // 19723 = 2024-01-01, 19724 = 2024-01-02, 19725 = 2024-01-03
+    // 1704067200000000 us = 2024-01-01 00:00:00Z
+    // 1704153600000000 us = 2024-01-02 00:00:00Z
+    // 3723456 ms = 01:02:03.456
+    const ds = [_]i64{ 19725, 19723, 0, 19724 };
+    const d_valid = [_]u64{0b1011};
+    const tsu = [_]i64{ 1_704_240_000_000_000, 1_704_067_200_000_000, 1_704_153_600_000_000, 0 };
+    const tsu_valid = [_]u64{0b0111};
+    const tsm = [_]i64{ 1_704_240_000_000, 1_704_067_200_000, 1_704_153_600_000, 1_704_153_600_000 };
+    const tms = [_]i64{ 3_723_456, 1_000, 3_723_456, 86_399_000 };
+    const tus = [_]i64{ 3_723_456_000, 1_000_000, 3_723_456_000, 86_399_000_000 };
+
+    try writeParquetFile(a, tmp.dir, "temporal.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{
+            .{ .valid = &d_valid, .data = .{ .int = &ds } },
+            .{ .valid = &tsu_valid, .data = .{ .int = &tsu } },
+            .{ .data = .{ .int = &tsm } },
+            .{ .data = .{ .int = &tms } },
+            .{ .data = .{ .int = &tus } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "temporal.parquet", a);
+    defer a.free(path);
+
+    // 1. ORDER BY DATE + filter cut using ISO literal on DATE and TIME(MILLIS).
+    const sql_cut = try std.fmt.allocPrint(
+        a,
+        "SELECT d, t_ms FROM '{s}' WHERE d >= '2024-01-02' AND t_ms = '01:02:03.456' ORDER BY d",
+        .{path},
+    );
+    defer a.free(sql_cut);
+    const got_cut = try runJsonl(a, sql_cut, 2);
+    defer a.free(got_cut);
+    try t.expectEqualStrings("{\"d\":19725,\"t_ms\":3723456}\n", got_cut);
+
+    // 2. TIMESTAMP filter cut + YEAR / DATE_TRUNC / CAST AS VARCHAR expressions.
+    const sql_expr = try std.fmt.allocPrint(
+        a,
+        "SELECT YEAR(d) AS y, CAST(d AS VARCHAR) AS ds, DATE_TRUNC('day', ts_u) AS day_ts FROM '{s}' WHERE ts_u >= '2024-01-02 00:00:00' ORDER BY ts_u",
+        .{path},
+    );
+    defer a.free(sql_expr);
+    const got_expr = try runJsonl(a, sql_expr, 2);
+    defer a.free(got_expr);
+    try t.expectEqualStrings(
+        "{\"y\":null,\"ds\":null,\"day_ts\":1704153600000000}\n" ++
+            "{\"y\":2024,\"ds\":\"2024-01-03\",\"day_ts\":1704240000000000}\n",
+        got_expr,
+    );
+
+    // 3. GROUP BY TIME(MILLIS) and self-JOIN on DATE.
+    const sql_grp = try std.fmt.allocPrint(
+        a,
+        "SELECT t_ms, count(*) AS c FROM '{s}' GROUP BY t_ms ORDER BY t_ms",
+        .{path},
+    );
+    defer a.free(sql_grp);
+    const got_grp = try runJsonl(a, sql_grp, 2);
+    defer a.free(got_grp);
+    try t.expectEqualStrings(
+        "{\"t_ms\":1000,\"c\":1}\n{\"t_ms\":3723456,\"c\":2}\n{\"t_ms\":86399000,\"c\":1}\n",
+        got_grp,
+    );
+
+    const sql_join = try std.fmt.allocPrint(
+        a,
+        "SELECT a.d, b.ts_m FROM '{s}' a JOIN '{s}' b ON a.d = b.d ORDER BY a.d",
+        .{ path, path },
+    );
+    defer a.free(sql_join);
+    const got_join = try runJsonl(a, sql_join, 2);
+    defer a.free(got_join);
+    try t.expectEqualStrings(
+        "{\"d\":19723,\"ts_m\":1704067200000}\n" ++
+            "{\"d\":19724,\"ts_m\":1704153600000}\n" ++
+            "{\"d\":19725,\"ts_m\":1704240000000}\n",
+        got_join,
+    );
+
+    // 4. SUM over DATE is refused (UnsupportedType).
+    const sql_bad_sum = try std.fmt.allocPrint(a, "SELECT SUM(d) AS s FROM '{s}'", .{path});
+    defer a.free(sql_bad_sum);
+    try t.expectError(error.UnsupportedType, runJsonl(a, sql_bad_sum, 1));
+
+    // 5. Parquet output preserves DATE, TIME (unit + UTC), and TIMESTAMP (unit + UTC) — both raw-copy and tile-encoded.
+    const sql_raw = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{path});
+    defer a.free(sql_raw);
+    const raw_pq = try runParquet(a, sql_raw, true, 2);
+    defer a.free(raw_pq.bytes);
+    try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+
+    const sql_enc = try std.fmt.allocPrint(
+        a,
+        "SELECT d, ts_u, ts_m, t_ms, t_us FROM '{s}' WHERE d IS NOT NULL ORDER BY d",
+        .{path},
+    );
+    defer a.free(sql_enc);
+    const enc_pq = try runParquet(a, sql_enc, false, 2);
+    defer a.free(enc_pq.bytes);
+    try t.expectEqual(@as(usize, 1), enc_pq.tile_rgs);
+    {
+        var meta = try metadata.open(a, enc_pq.bytes);
+        defer meta.deinit(a);
+        try t.expectEqual(schema.Type.INT32, meta.schema.items[1].type.?);
+        try t.expect(meta.schema.items[1].effectiveLogicalType().? == .DATE);
+        const lt_tsu = meta.schema.items[2].effectiveLogicalType().?.TIMESTAMP;
+        try t.expect(lt_tsu.isAdjustedToUTC and lt_tsu.unit == .MICROS);
+        const lt_tsm = meta.schema.items[3].effectiveLogicalType().?.TIMESTAMP;
+        try t.expect(!lt_tsm.isAdjustedToUTC and lt_tsm.unit == .MILLIS);
+        const lt_tms = meta.schema.items[4].effectiveLogicalType().?.TIME;
+        try t.expect(meta.schema.items[4].type.? == .INT32 and !lt_tms.isAdjustedToUTC and lt_tms.unit == .MILLIS);
+        const lt_tus = meta.schema.items[5].effectiveLogicalType().?.TIME;
+        try t.expect(meta.schema.items[5].type.? == .INT64 and lt_tus.isAdjustedToUTC and lt_tus.unit == .MICROS);
+    }
+}

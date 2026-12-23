@@ -26,14 +26,25 @@ fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Pl
             else => unreachable,
         },
         // 0.1 as a FLOAT is "0.1", though the DOUBLE it is kept as has more digits.
-        .float => |width| if (width == .f64)
-            try Style.float(w, values.double[i])
+        .float => |width| if (width == .f32)
+            try Style.float(w, @as(f32, @floatCast(values.double[i])))
         else
-            try Style.float(w, @as(f32, @floatCast(values.double[i]))),
+            try Style.float(w, values.double[i]),
+        .date => try Style.temporal(w, .{ .kind = .date }, values.int[i]),
+        .time => |cl| try Style.temporal(w, .{ .kind = .time, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
+        .timestamp => |cl| try Style.temporal(w, .{ .kind = .timestamp, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
         .text => try Style.text(w, values.bytes[i]),
         // The reader offers no column of these yet.
-        .date, .time, .timestamp, .int96, .binary, .uuid, .interval => return error.UnsupportedColumn,
+        .int96, .binary, .uuid, .interval => return error.UnsupportedColumn,
     }
+}
+
+fn unitOf(u: c.Meaning.TimeUnit) @FieldType(json_string.TemporalSpec, "unit") {
+    return switch (u) {
+        .millis => .ms,
+        .micros => .us,
+        .nanos => .ns,
+    };
 }
 
 pub const Json = struct {
@@ -45,5 +56,9 @@ pub const Json = struct {
         try w.writeByte('"');
         try json_string.writeJsonText(w, value);
         try w.writeByte('"');
+    }
+
+    pub fn temporal(w: *std.Io.Writer, _: json_string.TemporalSpec, value: i128) !void {
+        try w.print("{d}", .{value});
     }
 };

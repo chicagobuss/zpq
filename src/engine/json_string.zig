@@ -87,6 +87,72 @@ pub fn writeDecimal(writer: anytype, unscaled: anytype, scale: i32) !void {
     }
 }
 
+pub const TemporalSpec = struct {
+    kind: enum { date, time, timestamp },
+    unit: enum { ms, us, ns } = .us,
+    utc: bool = false,
+    /// An INT96 holds no infinity: its every value is an instant.
+    int96: bool = false,
+};
+
+/// `v` (days, or units since midnight or the epoch) as `YYYY-MM-DD`, `HH:MM:SS.fff` or `YYYY-MM-DD HH:MM:SS.fff`,
+/// every fractional digit of the unit printed, matching DuckDB's infinite DATE/TIMESTAMP sentinels.
+pub fn writeTemporal(writer: anytype, spec: TemporalSpec, v: i128) !void {
+    const inf: ?i128 = switch (spec.kind) {
+        .date => std.math.maxInt(i32),
+        .timestamp => if (spec.int96) null else std.math.maxInt(i64),
+        .time => null,
+    };
+    if (inf) |m| if (v == m or v == -m) return writer.writeAll(if (v > 0) "infinity" else "-infinity");
+    if (spec.kind == .date) return writeCivilDate(writer, v);
+    const per: i128 = switch (spec.unit) {
+        .ms => 1_000,
+        .us => 1_000_000,
+        .ns => 1_000_000_000,
+    };
+    const digits: usize = switch (spec.unit) {
+        .ms => 3,
+        .us => 6,
+        .ns => 9,
+    };
+    const day = per * 86_400;
+    const days = @divFloor(v, day);
+    const in_day = @mod(v, day);
+    if (spec.kind == .timestamp) {
+        try writeCivilDate(writer, days);
+        try writer.writeByte(' ');
+    }
+    if (spec.kind == .time and (v < 0 or v > day)) return error.InvalidTimeValue;
+    const t = if (spec.kind == .time) v else in_day;
+    const secs = @divFloor(t, per);
+    try writer.print("{d:0>2}:{d:0>2}:{d:0>2}.", .{
+        @as(u128, @intCast(@divFloor(secs, 3600))),
+        @as(u128, @intCast(@mod(@divFloor(secs, 60), 60))),
+        @as(u128, @intCast(@mod(secs, 60))),
+    });
+    var frac_buf: [9]u8 = undefined;
+    const frac = std.fmt.bufPrint(&frac_buf, "{d}", .{@as(u128, @intCast(@mod(t, per)))}) catch unreachable;
+    for (0..digits - frac.len) |_| try writer.writeByte('0');
+    try writer.writeAll(frac);
+    if (spec.utc) try writer.writeByte('Z');
+}
+
+/// Day `days` since 1970-01-01 as a proleptic Gregorian `YYYY-MM-DD` (H. Hinnant's civil_from_days); a year before
+/// 1 prints signed, as ISO 8601 writes it.
+fn writeCivilDate(writer: anytype, days: i128) !void {
+    const z = days + 719_468;
+    const era = @divFloor(z, 146_097);
+    const doe = z - era * 146_097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36_524) - @divFloor(doe, 146_096), 365);
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m = if (mp < 10) mp + 3 else mp - 9;
+    const y = yoe + era * 400 + @intFromBool(m <= 2);
+    if (y < 0) try writer.writeByte('-');
+    try writer.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u128, @intCast(@abs(y))), @as(u128, @intCast(m)), @as(u128, @intCast(d)) });
+}
+
 test "writeJsonString: escapes, and replaces invalid UTF-8 with U+FFFD per byte" {
     const cases = [_]struct { in: []const u8, want: []const u8 }{
         .{ .in = "a\"b\\c\n\x01", .want = "a\\\"b\\\\c\\n\\u0001" },

@@ -12,6 +12,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
 const rows = @import("rows.zig");
+const Block = @import("block.zig").Block;
 const totals_of = @import("totals.zig");
 const Allocator = std.mem.Allocator;
 
@@ -529,9 +530,9 @@ pub const Part = struct {
             }
             for (part.layout.keys, keys, 0..) |key, column, i| switch (key.lane) {
                 inline else => |lane| if (part.nulls.items.len > 0 or column.valid.len > 0)
-                    part.compare(lane, true, i, column, lanes, groups, found)
+                    part.compare(lane, true, i, column, some, groups, found)
                 else
-                    part.compare(lane, false, i, column, lanes, groups, found),
+                    part.compare(lane, false, i, column, some, groups, found),
             };
         }
         for (lanes, hashes, groups, found) |lane, hash, *group, known| if (!known) {
@@ -550,19 +551,15 @@ pub const Part = struct {
         comptime nulls: bool,
         key: usize,
         column: c.Column,
-        lanes: []const u32,
+        lanes: rows.Lanes,
         groups: []const u32,
         found: []bool,
     ) void {
         const cells = part.field(part.layout.keys[key].in);
-        const values: rows.Values(rows.Of(lane)) = .of(column);
-        switch (values) {
-            inline else => |from| for (lanes, groups, found) |at, group, *known| {
-                const none = nulls and !rows.valid(column.valid, at);
-                const same = if (nulls and none != part.isNull(key, group))
-                    false
-                else
-                    none or part.holds(lane, cells.in(group), from.at(at));
+        switch (Block(rows.Of(lane)).of(column, lanes)) {
+            inline else => |from| for (groups, found, 0..) |group, *known, i| {
+                const null_there = nulls and part.isNull(key, group);
+                const same = if (from.at(i)) |x| !null_there and part.holds(lane, cells.in(group), x) else null_there;
                 known.* = known.* and same;
             },
         }
@@ -741,11 +738,10 @@ pub const Part = struct {
         switch (own.keep) {
             inline else => |keep| {
                 const Total = totals_of.Of(keep);
-                const values: rows.Values(Total.Arg) = .of(arg orelse .{ .data = .omitted });
-                switch (values) {
-                    inline else => |from| for (groups, lanes.each) |group, lane| if (rows.valid(from.valid, lane)) {
+                switch (Block(Total.Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
+                    inline else => |from| for (groups, 0..) |group, i| if (from.at(i)) |x| {
                         const into: *Total = @ptrCast(kept.in(group));
-                        try into.add(part.a, from.at(lane));
+                        try into.add(part.a, x);
                     },
                 }
             },
@@ -757,20 +753,19 @@ pub const Part = struct {
         switch (part.layout.totals[which].keep) {
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
-                const values: rows.Values(Arg) = .of(arg orelse .{ .data = .omitted });
                 const kept = part.total(keep, which, group);
-                if (Arg != void and lanes.run and values == .plain and values.plain.valid.len == 0) {
-                    return kept.addAll(part.a, values.plain.values[lanes.each[0]..][0..lanes.each.len]);
-                }
-                var buffer: [rows.block]Arg = undefined;
-                var n: usize = 0;
-                switch (values) {
-                    inline else => |from| for (lanes.each) |lane| if (rows.valid(from.valid, lane)) {
-                        buffer[n] = from.at(lane);
-                        n += 1;
+                switch (Block(Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
+                    .plain => |from| try kept.addAll(part.a, from.each),
+                    inline else => |from| {
+                        var buffer: [rows.block]Arg = undefined;
+                        var n: usize = 0;
+                        for (0..lanes.each.len) |i| if (from.at(i)) |x| {
+                            buffer[n] = x;
+                            n += 1;
+                        };
+                        try kept.addAll(part.a, buffer[0..n]);
                     },
                 }
-                try kept.addAll(part.a, buffer[0..n]);
             },
         }
     }
@@ -808,12 +803,11 @@ pub const Part = struct {
         const ds = &part.distinct[ds_idx];
         switch (spec.lane) {
             inline else => |lane| {
-                const values: rows.Values(rows.Of(lane)) = .of(arg);
-                switch (values) {
-                    inline else => |from| for (eff_lanes.each, val_hashes, 0..) |at, vh, i| {
+                switch (Block(rows.Of(lane)).of(arg, eff_lanes)) {
+                    inline else => |from| for (val_hashes, 0..) |vh, i| {
                         const group: u32 = if (eff_groups) |gs| gs[i] else 0;
                         std.debug.assert(group < part.len());
-                        const x = from.at(at);
+                        const x = from.at(i) orelse continue;
                         if (try ds.insert(part.a, lane, group, x, vh)) {
                             // Pass the canonicalized value that `DistinctSet` stored (e.g. +0.0 for -0.0) so
                             // 1-worker swap and multi-worker `take` produce identical bits for SUM/AVG DISTINCT.

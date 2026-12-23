@@ -6,6 +6,7 @@ pub const drive = @import("spine/drive.zig");
 pub const shapes = @import("spine/shapes.zig");
 pub const work = struct {
     pub const rows = @import("spine/work/rows.zig");
+    pub const block = @import("spine/work/block.zig");
     pub const kept = @import("spine/work/kept.zig");
     pub const select = @import("spine/work/select.zig");
     pub const group = @import("spine/work/group.zig");

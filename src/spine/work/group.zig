@@ -18,6 +18,7 @@ const groups_of = @import("groups.zig");
 const Codes = @import("group_coded.zig").Codes;
 const Part = groups_of.Part;
 const mark = @import("../shapes.zig").mark;
+const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -132,19 +133,8 @@ const Group = struct {
                     }
                     const fcol = try s.evaluator.eval(fprog, input, lease);
                     const words = try a.alloc(u64, (input.len + 63) / 64);
-                    @memset(words, 0);
-                    var any = false;
-                    const vals: rows.Values(bool) = .of(fcol);
-                    switch (vals) {
-                        inline else => |from| for (0..input.len) |row| {
-                            if (rows.valid(input.keep, row) and rows.valid(from.valid, row) and from.at(row)) {
-                                words[row >> 6] |= @as(u64, 1) << @truncate(row);
-                                any = true;
-                            }
-                        },
-                    }
+                    filter_any[i] = try passing(words, fcol, input);
                     filter_keeps[i] = words;
-                    filter_any[i] = any;
                 }
             }
 
@@ -172,7 +162,7 @@ const Group = struct {
             const counted = by_code and w.codes.?.only_counts;
             if (counted) mark(.group_counted);
             const left = if (counted)
-                try w.codes.?.countKnown(a, keys[0], input) orelse return .{}
+                try w.codes.?.countKnown(a, input) orelse return .{}
             else
                 input;
 
@@ -258,7 +248,7 @@ const Group = struct {
                 _ = try input.position(some.each[some.each.len - 1]);
                 const theirs = hashes[0..some.each.len];
                 if (codes) |known|
-                    known.hashAll(keys[0], some, theirs)
+                    known.hashAll(some, theirs)
                 else
                     rows.hash(.{ .columns = keys }, some.indices(), .equal, theirs, null);
                 @memset(ends, 0);

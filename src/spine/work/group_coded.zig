@@ -11,6 +11,7 @@ const c = @import("../contract.zig");
 const groups_of = @import("groups.zig");
 const Part = groups_of.Part;
 const rows = @import("rows.zig");
+const block = @import("block.zig");
 const Allocator = std.mem.Allocator;
 
 /// The most keys a grid is made for.
@@ -35,6 +36,8 @@ pub const Codes = struct {
     grid: []u32 = &.{},
 
     const Known = struct {
+        /// The key in this tile.
+        codes: block.Codes = undefined,
         /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
         by_code: []u32 = &.{},
         hashes: []u64 = &.{},
@@ -88,8 +91,8 @@ pub const Codes = struct {
     /// `own` are the worker's groups, for what was counted in the last dictionary.
     pub fn start(codes: *Codes, own: *Part, keys: []const c.Column, input: c.Tile) !bool {
         for (keys, codes.known[0..keys.len]) |key, *known| {
-            if (key.data != .dictionary) return false;
-            const dictionary = key.data.dictionary;
+            known.codes = block.Codes.of(key) orelse return false;
+            const dictionary = known.codes.dictionary;
             if (known.dictionary) |last| if (last.segment == input.segment and last.id == dictionary.id) continue;
             const n = 1 + switch (dictionary.values) {
                 inline else => |values| values.len,
@@ -138,7 +141,7 @@ pub const Codes = struct {
     }
 
     /// Count the rows whose group is known, and return the tile with only the others, if there are any.
-    pub fn countKnown(codes: *Codes, a: Allocator, key: c.Column, input: c.Tile) !?c.Tile {
+    pub fn countKnown(codes: *Codes, a: Allocator, input: c.Tile) !?c.Tile {
         const known = &codes.known[0];
         const others = try a.alloc(u64, (input.len + 63) / 64);
         @memset(others, 0);
@@ -147,7 +150,7 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         var from: usize = 0;
         while (rows.nextBlock(input, &from, &lanes_buffer)) |lanes| {
-            const places = placesOf(key, known.by_code, lanes, &buffer);
+            const places = placesOf(known, lanes, &buffer);
             var first = false;
             for (places) |place| {
                 const n = known.counts[place];
@@ -177,13 +180,13 @@ pub const Codes = struct {
     }
 
     /// The hashes of some rows' only key.
-    pub fn hashAll(codes: *const Codes, key: c.Column, lanes: rows.Lanes, out: []u64) void {
+    pub fn hashAll(codes: *const Codes, lanes: rows.Lanes, out: []u64) void {
         const known = &codes.known[0];
         var buffer: [rows.block]u32 = undefined;
         var from: usize = 0;
         while (from < lanes.each.len) : (from += rows.block) {
             const some = lanes.each[from..@min(lanes.each.len, from + rows.block)];
-            const places = placesOf(key, known.by_code, .of(some), &buffer);
+            const places = placesOf(known, .of(some), &buffer);
             for (places, out[from..][0..some.len]) |place, *hash| hash.* = known.hashes[place];
         }
     }
@@ -200,14 +203,14 @@ pub const Codes = struct {
     ) !bool {
         var buffer: [rows.block]u32 = undefined;
         if (keys.len == 1) {
-            const by_code = codes.known[0].by_code;
-            try lookUp(by_code, placesOf(keys[0], by_code, lanes, &buffer), part, keys, input, lanes, groups);
+            const known = &codes.known[0];
+            try lookUp(known.by_code, placesOf(known, lanes, &buffer), part, keys, input, lanes, groups);
             return true;
         }
         var numbers: [most_keys][rows.block]u32 = undefined;
         var fits = true;
-        for (keys, codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |key, *number, known, *into, i| {
-            const places = placesOf(key, known.by_code, lanes, &buffer);
+        for (codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |*number, *known, *into, i| {
+            const places = placesOf(known, lanes, &buffer);
             try lookUp(known.by_code, places, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.each.len]);
             fits = fits and number.values.len() <= number.side;
         }
@@ -237,14 +240,17 @@ pub const Codes = struct {
         return true;
     }
 
-    /// Each lane's code. Where the key has no NULLs and the lanes follow one another, they stand in the column like that.
-    fn placesOf(key: c.Column, by_code: []const u32, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
-        const codes = key.data.dictionary.codes;
-        if (key.valid.len == 0 and lanes.run) return codes[lanes.each[0]..][0..lanes.each.len];
-        const none: u32 = @intCast(by_code.len - 1);
-        const places = buffer[0..lanes.each.len];
-        for (places, lanes.each) |*place, lane| place.* = if (rows.valid(key.valid, lane)) codes[lane] else none;
-        return places;
+    /// Each row's code, and the place after the last one for NULL.
+    fn placesOf(known: *const Known, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
+        switch (known.codes.block(lanes)) {
+            .all => |all| return all.each,
+            .some => |some| {
+                const none: u32 = @intCast(known.by_code.len - 1);
+                const places = buffer[0..lanes.each.len];
+                for (places, 0..) |*place, i| place.* = some.at(i) orelse none;
+                return places;
+            },
+        }
     }
 };
 

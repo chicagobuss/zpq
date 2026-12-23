@@ -8,6 +8,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const rows = @import("rows.zig");
+const Block = @import("block.zig").Block;
 const shapes = @import("../shapes.zig");
 const Allocator = std.mem.Allocator;
 
@@ -287,10 +288,9 @@ const Column = struct {
         }
         if (column.lane != .bytes) return;
         var bytes: usize = 0;
-        const values: rows.Values(C.Text) = .of(from);
-        switch (values) {
-            inline else => |texts| for (some.each) |lane| {
-                if (C.isSet(from.valid, lane)) bytes += texts.at(lane).len;
+        switch (Block(C.Text).of(from, some)) {
+            inline else => |texts| for (0..some.each.len) |i| {
+                if (texts.at(i)) |text| bytes += text.len;
             },
         }
         try column.texts.items[chunk].makeRoom(a, bytes);
@@ -304,27 +304,37 @@ const Column = struct {
             inline else => |own| {
                 const T = rows.Of(own);
                 const out = column.of(own, chunk)[place..][0..some.each.len];
-                const values: rows.Values(T) = .of(from);
-                switch (values) {
-                    inline else => |of_lane, how| if (T == C.Text) {
-                        const texts = &column.texts.items[chunk];
-                        for (out, some.each) |*to, lane|
-                            to.* = if (C.isSet(from.valid, lane)) texts.put(of_lane.at(lane)) else "";
-                    } else if (how == .plain and some.run) {
-                        shapes.mark(.kept_copied);
-                        @memcpy(out, of_lane.values[some.each[0]..][0..out.len]);
-                    } else if (how == .plain or from.valid.len == 0) {
+                const values: Block(T) = .of(from, some);
+                if (T == C.Text) {
+                    const texts = &column.texts.items[chunk];
+                    switch (values) {
+                        inline else => |given| for (out, 0..) |*to, i| {
+                            to.* = if (given.at(i)) |text| texts.put(text) else "";
+                        },
+                    }
+                } else switch (values) {
+                    .plain => |all| copy(T, out, all.each),
+                    // With each NULL comes the value that stands there. Its bit says that nobody should look.
+                    .some_plain => |given| if (given.loaded()) |all| copy(T, out, all) else {
                         shapes.mark(.kept_picked);
-                        for (out, some.each) |*to, lane| to.* = of_lane.at(lane);
-                    } else {
+                        for (out, given.lanes) |*to, lane| to.* = given.of_lanes[lane];
+                    },
+                    .coded => |all| {
+                        shapes.mark(.kept_picked);
+                        for (out, all.codes.each) |*to, code| to.* = all.values[code];
+                    },
+                    .some_coded => |given| {
                         shapes.mark(.kept_checked);
-                        // Where there is no value, the code can be one that no dictionary has.
-                        for (out, some.each) |*to, lane|
-                            to.* = if (C.isSet(from.valid, lane)) of_lane.at(lane) else std.mem.zeroes(T);
+                        for (out, 0..) |*to, i| to.* = given.at(i) orelse std.mem.zeroes(T);
                     },
                 }
             },
         }
+    }
+
+    fn copy(comptime T: type, out: []T, from: []const T) void {
+        shapes.mark(.kept_copied);
+        @memcpy(out, from);
     }
 
     fn gather(column: *const Column, a: Allocator, numbers: []const u32, shift: u5) !C.Column {

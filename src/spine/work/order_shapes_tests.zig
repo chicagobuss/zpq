@@ -5,6 +5,7 @@ const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const stored = @import("../stored.zig");
 const rows = @import("rows.zig");
+const Block = @import("block.zig").Block;
 const sort = @import("sort.zig");
 const window = @import("window.zig");
 const A = std.mem.Allocator;
@@ -544,16 +545,27 @@ const Rows = struct {
     }
 };
 
-/// The typed loops ask for a column's values once and then for one after another.
-fn checkValues(way: *const shapes.Way, tile: c.Tile, plain: c.Tile) !void {
-    for (plain.columns, tile.columns) |want, got| switch (rows.columnType(want)) {
-        inline else => |lane| switch (@as(rows.Values(rows.Of(lane)), .of(got))) {
-            inline else => |values| for (0..tile.len) |i| {
-                const row = way.row(i) orelse continue;
-                const x = rows.value(want, row);
-                try t.expectEqual(x != null, c.isSet(values.valid, i));
-                if (x) |one| try expectSame(one, @unionInit(rows.Value, @tagName(lane), values.at(i)));
-            },
+/// The typed loops get a column a block of rows at a time. By column: which forms there were.
+const Forms = [schema.len][std.enums.values(std.meta.Tag(Block(i64))).len]bool;
+
+fn checkBlocks(way: *const shapes.Way, tile: c.Tile, plain: c.Tile, forms: *Forms) !void {
+    for (plain.columns, tile.columns, forms) |want, got, *seen| switch (rows.columnType(want)) {
+        inline else => |lane| {
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (rows.nextBlock(tile, &from, &buffer)) |lanes| switch (Block(rows.Of(lane)).of(got, lanes)) {
+                inline else => |some, form| {
+                    seen[@backingInt(form)] = true;
+                    for (lanes.each, 0..) |at, i| {
+                        const x: ?rows.Value = if (some.at(i)) |x| @unionInit(rows.Value, @tagName(lane), x) else null;
+                        try expectSame(rows.value(want, way.row(at).?), x);
+                    }
+                    if (@hasDecl(@TypeOf(some), "loaded") and form == .some_plain) if (some.loaded()) |all| {
+                        for (all, 0..) |x, i| if (some.at(i) != null)
+                            try expectSame(rows.value(want, way.row(lanes.each[i]).?), @unionInit(rows.Value, @tagName(lane), x));
+                    };
+                },
+            };
         },
     };
 }
@@ -561,6 +573,7 @@ fn checkValues(way: *const shapes.Way, tile: c.Tile, plain: c.Tile) !void {
 test "spine rows: they are held, hashed, compared and gathered alike in whatever way tiles say them" {
     const keys = [_][]const usize{ &.{name}, &.{size}, &.{kind}, &.{wide}, &.{yes}, &.{ yes, name }, &.{ wide, size } };
     var hashed: [2]Loops = @splat(@splat(@splat(false)));
+    var forms: Forms = @splat(@splat(false));
     const paths = [_]shapes.Path{ .hash_each_value, .hash_through_codes };
     for (Example.usual) |which| {
         errdefer std.debug.print("rows: {t}\n", .{which});
@@ -601,7 +614,7 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
                         seen[form][@backingInt(way.keep(way.tiles - 1))] = true;
                     };
                 }
-                try checkValues(way, tile, plain);
+                try checkBlocks(way, tile, plain, &forms);
 
                 const before = all.len;
                 const n = try all.append(tile);
@@ -637,6 +650,7 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
         }
     }
     for (paths, hashed) |path, seen| try expectRan(path, seen, true, 0);
+    for (forms) |seen| for (seen) |once| try t.expect(once);
 }
 
 test "spine stored: a tile that a step sealed can be longer than any that a reader offers" {

@@ -9,6 +9,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
 const groups = @import("groups.zig");
+const Codes = @import("block.zig").Codes;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 
@@ -73,15 +74,21 @@ const Candidates = struct {
             const s = w.shared;
             w.scratch.clear();
             const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = s.lease.bytes };
-            const key = try s.evaluator.eval(s.plan.keys[0], input, lease);
-            if (key.data != .dictionary) return no_proof;
-            const dictionary = key.data.dictionary;
+            const key = Codes.of(try s.evaluator.eval(s.plan.keys[0], input, lease)) orelse return no_proof;
+            const dictionary = key.dictionary;
             const at: c.Position = .{ .segment = input.segment, .row = input.first };
             if (w.counted) |last| if (last.at.segment != at.segment or last.id != dictionary.id) try w.settle();
             if (w.counted == null and !try w.begin(dictionary, at)) return no_proof;
             const counted = &w.counted.?;
-            for (0..input.len) |row| if (rows.valid(input.keep, row)) {
-                if (rows.valid(key.valid, row)) counted.counts[dictionary.codes[row]] += 1 else counted.nulls += 1;
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (rows.nextBlock(input, &from, &buffer)) |lanes| switch (key.block(lanes)) {
+                .all => |all| for (all.each) |code| {
+                    counted.counts[code] += 1;
+                },
+                .some => |some| for (0..lanes.each.len) |i| {
+                    if (some.at(i)) |code| counted.counts[code] += 1 else counted.nulls += 1;
+                },
             };
             if (dictionary.id == null) try w.settle();
             return .{};

@@ -1053,6 +1053,10 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
         .{ .name = "has_more_but_no_way_to_ask", .says = "cannot initialize union field with uninstantiable type 'noreturn'" },
         .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'spine.contract.Drained'" },
         .{ .name = "drains_in_the_middle_of_a_phase", .says = "only a keeper drains" },
+        .{
+            .name = "takes_codes_side_by_side_where_rows_are_missing",
+            .says = "a row without a value may have a code that no dictionary has",
+        },
     };
     const spine_mod = b.createModule(.{
         .root_source_file = srcFile(b, "spine.zig"),

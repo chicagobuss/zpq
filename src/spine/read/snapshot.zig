@@ -16,8 +16,14 @@ pub const CsvConfig = struct {
 
 /// One per path, in order.
 pub const Snapshot = struct { files: []const File };
-/// `meta` is null for CSV, which has no footer. `csv` is non-null for CSV files.
-pub const File = struct { meta: ?*const schema.FileMetaData = null, csv: ?CsvConfig = null, len: usize };
+/// `meta` is null for CSV, which has no footer. `csv` is non-null for CSV files. `whole` is all of a small remote file,
+/// which came with its footer.
+pub const File = struct {
+    meta: ?*const schema.FileMetaData = null,
+    csv: ?CsvConfig = null,
+    len: usize,
+    whole: ?[]const u8 = null,
+};
 
 /// What describe kept of path `i`; null for a source made in another way.
 pub fn file(src: C.Source, i: usize) ?File {

@@ -28,6 +28,7 @@ const Fixture = struct {
             try std.fmt.bufPrintSentinel(&f.endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{f.server.port}, 0),
         };
         f.transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &f.env } } };
+        f.transport.tail = 8; // most tests count what comes after the footers
     }
     fn deinit(f: *Fixture) void {
         f.transport.deinit();
@@ -675,5 +676,32 @@ test "spine read: no more tiles are lent at once than leave room for the steps" 
         }
         thread.join();
         try t.expect(try other.got != null);
+    }
+}
+
+test "spine read: a footer takes one request, and a small object no other" {
+    const Case = struct { tail: usize, open: usize, all: usize };
+    for ([_]Case{
+        // Larger than what is asked for at first, but not its footer.
+        .{ .tail = 64 << 10, .open = 1, .all = 1 + 8 },
+        .{ .tail = 100, .open = 2, .all = 2 + 8 },
+        .{ .tail = 1 << 20, .open = 1, .all = 1 },
+    }) |case| {
+        var f: Fixture = undefined;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try f.start();
+        defer f.deinit();
+        f.transport.tail = case.tail;
+        const src = try read.describe(&f.transport, a, url);
+        try t.expectEqual(case.open, f.server.gets);
+        var p = plan(8);
+        p.window.jobs = 1;
+        const file = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const near: Dump = try .all(a, null, file, p, false);
+        const far: Dump = try .all(a, &f.transport, src, p, false);
+        try t.expectEqualStrings(near.text.items, far.text.items);
+        try t.expectEqual(case.all, f.server.gets);
     }
 }

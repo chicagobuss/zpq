@@ -24,6 +24,9 @@ pub const Transport = struct {
     input_format: @import("snapshot.zig").InputFormat = .auto,
     /// Local CSV reader options (`--csv-*`).
     csv: @import("../../engine/csv_write.zig").Options = .{},
+    /// How much of an object's end to ask for at first. Nearly every footer fits in this, and a small object does as a
+    /// whole. A longer footer costs a second request.
+    tail: usize = 64 << 10,
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
 
@@ -115,39 +118,58 @@ pub const Object = struct {
     store: Store,
     version: []const u8,
     len: usize,
+    /// All of it, if it was small enough to come with its footer.
+    whole: ?[]const u8 = null,
 
-    /// Read the footer. With `expected`, any other version is SourceChanged, from the first request on.
+    /// Read the footer. With `expected`, any other version is SourceChanged, from the first request on. An object that
+    /// came whole with it is kept if it has at most `keep` bytes.
     pub fn open(
         t: *Transport,
         a: A,
         path: []const u8,
         meta: *schema.FileMetaData,
         expected: ?[]const u8,
+        keep: usize,
     ) !Object {
         const store: Store = try .open(t, path);
+        var request = std.heap.ArenaAllocator.init(t.gpa);
+        defer request.deinit();
         const tail = switch (store) {
-            inline else => |o| try o.get(a, .{ .last = 8 }, expected, null),
+            inline else => |o| try o.get(request.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
         };
         const len = tail.total;
         if (len < 12) return error.TooSmall;
-        if (tail.start != len - 8) return error.BadResponse;
-        if (metadata.hasEncryptedFooter(tail.bytes)) return error.EncryptedFile;
-        if (!std.mem.eql(u8, tail.bytes[4..], "PAR1")) return error.BadMagic;
-        const n = std.mem.readInt(u32, tail.bytes[0..4], .little);
+        const bytes = tail.bytes;
+        if (bytes.len < 8 or tail.start != len - bytes.len) return error.BadResponse;
+        const end = bytes[bytes.len - 8 ..];
+        if (metadata.hasEncryptedFooter(end)) return error.EncryptedFile;
+        if (!std.mem.eql(u8, end[4..], "PAR1")) return error.BadMagic;
+        const n = std.mem.readInt(u32, end[0..4], .little);
         if (n > len - 12 or n == 0) return error.BadMetadata;
-        const obj: Object = .{ .store = store, .version = tail.version, .len = len };
-        meta.* = try metadata.openFooter(a, try obj.fetch(a, len - 8 - n, try a.alloc(u8, n)));
+        var obj: Object = .{ .store = store, .version = try a.dupe(u8, tail.version), .len = len };
+        if (bytes.len == len and len <= keep) obj.whole = try a.dupe(u8, bytes);
+        const footer = if (obj.whole) |all|
+            all[len - 8 - n ..][0..n]
+        else if (bytes.len >= n + 8)
+            try a.dupe(u8, bytes[bytes.len - 8 - n ..][0..n])
+        else
+            try obj.fetch(request.allocator(), len - 8 - n, try a.alloc(u8, n));
+        meta.* = try metadata.openFooter(a, footer);
         return obj;
     }
 
     /// An object whose footer was read before. It asks for nothing yet.
-    pub fn reopen(t: *Transport, path: []const u8, version: []const u8, len: usize) !Object {
-        return .{ .store = try .open(t, path), .version = version, .len = len };
+    pub fn reopen(t: *Transport, path: []const u8, version: []const u8, len: usize, whole: ?[]const u8) !Object {
+        return .{ .store = try .open(t, path), .version = version, .len = len, .whole = whole };
     }
 
     /// Fill `into` with the bytes from `start` on. The request itself lives in `a`.
     pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
         if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
+        if (obj.whole) |all| {
+            @memcpy(into, all[start..][0..into.len]);
+            return into;
+        }
         const range: Range = .{ .span = .{ .start = start, .len = into.len } };
         const part = switch (obj.store) {
             inline else => |o| try o.get(a, range, obj.version, into),

@@ -514,10 +514,10 @@ pub fn open(
         const kept = if (pinned != null) snapshot.file(src, i) else null;
         // With the footer at hand no request is due: each range asks for the footer's own version.
         const obj, const meta = if (kept) |f|
-            .{ try store.Object.reopen(t, path, pinned.?, f.len), f.meta.? }
+            .{ try store.Object.reopen(t, path, pinned.?, f.len, f.whole), f.meta.? }
         else blk: {
             const meta = try a.create(schema.FileMetaData);
-            break :blk .{ try store.Object.open(t, a, path, meta, pinned), meta };
+            break :blk .{ try store.Object.open(t, a, path, meta, pinned, 0), meta };
         };
         for (meta.row_groups.items) |*rg| {
             const group = try RowGroup.init(a, meta, pieces.items.len, rg, obj.len, plan);

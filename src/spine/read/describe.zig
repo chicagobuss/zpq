@@ -34,11 +34,14 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const metas = try arena.alloc(schema.FileMetaData, paths.len);
     const columns = try arena.alloc(Columns, paths.len);
     var footers = true;
+    // Small remote files are kept whole, up to this much in all: it lies outside the query's memory limit.
+    var keep: usize = 1 << 20;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         if (cloud) |t| {
-            const obj = try store.Object.open(t, arena, path, meta, null);
+            const obj = try store.Object.open(t, arena, path, meta, null, keep);
             versions[i] = obj.version;
-            kept.* = .{ .meta = meta, .len = obj.len };
+            kept.* = .{ .meta = meta, .len = obj.len, .whole = obj.whole };
+            if (obj.whole) |bytes| keep -= bytes.len;
             continue;
         }
         const file = try fs.mapFile(path);

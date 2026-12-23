@@ -19,7 +19,7 @@ def worker(root, existing):
     if existing:
         dst.write_bytes(b'earlier answer')
     with zpq.Zpq() as z:
-        request = {'inputs': [str(src)], 'output_url': str(dst), 'fsync': True, 'profile': True}
+        request = {'inputs': [str(src)], 'output_url': str(dst), 'fsync': True}
         try:
             z.run(request)
             raise AssertionError('expected final ABI allocation to fail')

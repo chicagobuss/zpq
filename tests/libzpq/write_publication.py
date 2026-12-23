@@ -15,17 +15,16 @@ import zpq
 
 with tempfile.TemporaryDirectory(dir=os.environ.get("ZPQ_TEST_PARQUET_DIR"), prefix='zpq-lib-publication-') as d:
     root = Path(d)
-    src, bad_src, dst = (root / n for n in ('input.parquet', 'bad.parquet', 'out"quoted.parquet'))
+    src, late, dst = (root / n for n in ('input.parquet', 'late.parquet', 'out"quoted.parquet'))
     table = pa.table({'k': [1, 2, 1], 'v': [3, 4, 5]})
     pq.write_table(table, src)
-    bad = pa.Array.from_buffers(pa.decimal128(20, 0), 10_000,
-                               [None, pa.py_buffer((10**21).to_bytes(16, 'little', signed=True) * 10_000)])
-    pq.write_table(pa.table({'d': bad}), bad_src, compression='NONE', use_dictionary=False)
+    # The last of many rows divides by zero, when a part of the output is there already.
+    pq.write_table(pa.table({'k': range(200_000, -1, -1)}), late, row_group_size=20_000)
     con = duckdb.connect(config={"memory_limit": "8GB"})
     with zpq.Zpq() as z:
         for j in (1, 16):
             for old in (None, b'preserve this result'):
-                for request in ({'inputs': [str(bad_src)], 'filter': 'd IS NOT NULL'},
+                for request in ({'inputs': [str(late)], 'select': '1000 // k AS n'},
                                 {'inputs': [str(src)], 'select': 'missing'}):
                     if old is None:
                         dst.unlink(missing_ok=True)

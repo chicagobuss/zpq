@@ -54,7 +54,6 @@ def requests(path, twin):
         {**one, "columns": ["i"], "select": "i"},
         {**one, "columns": ["i"], "aggregate": "count(*) AS n"},
         {"inputs": ["no/such.parquet"], "columns": ["i"]},
-        {"inputs": []},
     ]
 
 

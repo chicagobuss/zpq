@@ -478,17 +478,24 @@ def test_binary_text(z):
         pq.write_table(pa.table({"v": pa.array([b"\xff" * 16, None, bytes(range(16))], pa.binary(16)).cast(pa.uuid())}),
                        uuids)
         fixtures = "ci/fixtures/parquet"
-        for src in (blob, uuids, f"{fixtures}/format_geometry.parquet", f"{fixtures}/format_interval.parquet"):
-            for sql in (f"SELECT * FROM '{src}'", f"SELECT min(v) AS lo, max(v) AS hi FROM '{src}'",
-                        f"SELECT v, count(*) AS n FROM '{src}' GROUP BY v"):
-                want = subprocess.run([cli, "query", "--query", sql], capture_output=True, text=True, check=True).stdout
-                check(z.query_raw(sql, parallelism=1) == want, f"library text differs from the CLI's: {sql}")
+        interval = f"{fixtures}/format_interval.parquet"
+        asked = [f"SELECT * FROM '{interval}'"]
+        for src in (blob, uuids, f"{fixtures}/format_geometry.parquet"):
+            asked += [f"SELECT * FROM '{src}'", f"SELECT min(v) AS lo, max(v) AS hi FROM '{src}'",
+                      f"SELECT v, count(*) AS n FROM '{src}' GROUP BY v"]
+        for sql in asked:
+            want = subprocess.run([cli, "query", "--query", sql], capture_output=True, text=True, check=True).stdout
+            check(z.query_raw(sql, parallelism=1) == want, f"library text differs from the CLI's: {sql}")
+        # An INTERVAL has no order.
+        r = z.run({"sql": f"SELECT min(v) AS lo FROM '{interval}'"}, check=False)
+        check(r.get("reason") == "TypeMismatch", f"min of an INTERVAL {r}")
         bad = pa.Array.from_buffers(pa.string(), 2, [None, pa.py_buffer(struct.pack("<iii", 0, 1, 3)),
                                                      pa.py_buffer(b"\xff\xfe\x80")])
         pq.write_table(pa.table({"bad": bad}), invalid)
-        for sql in (f"SELECT * FROM '{invalid}'", f"SELECT max(bad) AS hi FROM '{invalid}'"):
+        # The new engine names the column of the answer, today's the one in the file.
+        for sql, columns in ((f"SELECT * FROM '{invalid}'", ("bad",)), (f"SELECT max(bad) AS hi FROM '{invalid}'", ("bad", "hi"))):
             r = z.run({"sql": sql}, check=False)
-            check(r.get("reason") == "InvalidUtf8" and r.get("column") == "bad", f"invalid UTF-8 {r}")
+            check(r.get("reason") == "InvalidUtf8" and r.get("column") in columns, f"invalid UTF-8 {r}")
 
 
 def test_arrow_types(z):

@@ -420,7 +420,7 @@ pub const WindowTotal = struct {
     as: @FieldType(Answer, "as") = .itself,
 };
 pub const Call = struct {
-    kind: enum { count, sum, min, max, avg, arg_min, arg_max },
+    kind: enum { count, sum, min, max, avg, arg_min, arg_max, approx_count_distinct },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
@@ -443,6 +443,7 @@ pub const Total = struct {
     /// Integers are added up in 128 bits, so no number of rows is too many. Decimals can fill 128 bits themselves and
     /// are added up in 192. Extremes keep one value per lane (`min_*`, `max_*`). `arg_min` and `arg_max` keep
     /// `(arg, arg2, Position)` inline across any lane pair, breaking ties by earliest logical position.
+    /// `hll_*` selects DuckDB's HyperLogLog hash width from logical `Meaning`, not storage lane.
     keep: enum {
         count,
         int,
@@ -460,6 +461,15 @@ pub const Total = struct {
         max_bytes,
         arg_min,
         arg_max,
+        hll_bool,
+        hll_w32,
+        hll_w64,
+        hll_u64,
+        hll_ts_ms,
+        hll_w128,
+        hll_f32,
+        hll_f64,
+        hll_bytes,
     },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max

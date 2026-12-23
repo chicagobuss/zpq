@@ -297,6 +297,7 @@ pub const Explain = struct {
                 .max_bool, .max_int, .max_wide, .max_double, .max_bytes => "max",
                 .arg_min => "arg_min",
                 .arg_max => "arg_max",
+                .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => "approx_count_distinct",
             };
             const is_distinct = if (@TypeOf(call) == c.Call) call.distinct else call.distinct != null;
             try e.out.print("{s}{s}({s}{s}", .{

@@ -646,3 +646,134 @@ test "spine group: arg_min and arg_max match across tile shapes, dictionaries, k
         }
     }
 }
+
+test "spine group: approx_count_distinct matches across tile shapes, dictionaries, keep masks, and workers" {
+    const hll = @import("hll.zig");
+    for ([_]Example{ .all_there, .some_null, .all_null, .empty }) |which| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const plain = try example(aa, which);
+        const want_grp = try groupsOf(aa, plain, by_name);
+
+        const HllWant = struct {
+            s_bytes: [hll.registers]u8 = @splat(0),
+            s_w32: [hll.registers]u8 = @splat(0),
+            s_w64: [hll.registers]u8 = @splat(0),
+        };
+        const want_by_g = try aa.alloc(HllWant, want_grp.len);
+        @memset(want_by_g, .{});
+        var want_all: HllWant = .{};
+        for (0..plain.len) |r| {
+            const rn = rows.value(plain.columns[0], r);
+            const rv = rows.value(plain.columns[3], r);
+            const g_idx = for (want_grp, 0..) |wg, i| {
+                if (same(rows.value(plain.columns[0], wg.row), rn)) break i;
+            } else unreachable;
+            for ([_]*HllWant{ &want_by_g[g_idx], &want_all }) |dst| {
+                if (rn) |n| hll.insert(&dst.s_bytes, hll.hashInfallible(.bytes, n.bytes));
+                if (rv) |v| {
+                    hll.insert(&dst.s_w32, hll.hashInfallible(.w32, v.int));
+                    hll.insert(&dst.s_w64, hll.hashInfallible(.w64, v.int));
+                }
+            }
+        }
+
+        const grp_step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                name,
+                .{ .name = "hb", .meaning = c.Meaning.int64 },
+                .{ .name = "h32", .meaning = c.Meaning.int64 },
+                .{ .name = "h64", .meaning = c.Meaning.int64 },
+            },
+            .op = .{ .group = .{
+                .keys = by_name,
+                .totals = &.{
+                    .{ .keep = .hll_bytes, .arg = .of(0) },
+                    .{ .keep = .hll_w32, .arg = .of(3) },
+                    .{ .keep = .hll_w64, .arg = .of(3) },
+                },
+            } },
+        };
+        const all_step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "hb", .meaning = c.Meaning.int64 },
+                .{ .name = "h32", .meaning = c.Meaning.int64 },
+                .{ .name = "h64", .meaning = c.Meaning.int64 },
+            },
+            .op = .{ .group = .{
+                .keys = &.{},
+                .totals = &.{
+                    .{ .keep = .hll_bytes, .arg = .of(0) },
+                    .{ .keep = .hll_w32, .arg = .of(3) },
+                    .{ .keep = .hll_w64, .arg = .of(3) },
+                },
+            } },
+        };
+
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            const worker_counts = [_]usize{ 1, 3 };
+            var st_g: [worker_counts.len]c.RunningStep = undefined;
+            var st_a: [worker_counts.len]c.RunningStep = undefined;
+            var begun: usize = 0;
+            defer for (0..begun) |wi| {
+                st_g[wi].deinit(st_g[wi].ctx);
+                st_a[wi].deinit(st_a[wi].ctx);
+            };
+            for (worker_counts, 0..) |workers, wi| {
+                st_g[wi] = try group.start(grp_step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator);
+                errdefer st_g[wi].deinit(st_g[wi].ctx);
+                st_a[wi] = try group.start(all_step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator);
+                begun += 1;
+            }
+            while (try way.next()) |tile| {
+                for (worker_counts, 0..) |workers, wi| {
+                    const wg = st_g[wi].worker(st_g[wi].ctx, tile.segment % workers);
+                    _ = try wg.tile(wg.ctx, tile);
+                    const wa = st_a[wi].worker(st_a[wi].ctx, tile.segment % workers);
+                    _ = try wa.tile(wa.ctx, tile);
+                }
+            }
+            for (worker_counts, 0..) |workers, wi| {
+                for ([_]c.RunningStep{ st_g[wi], st_a[wi] }) |st| {
+                    var more = true;
+                    while (more) {
+                        more = false;
+                        for (0..workers) |id| {
+                            const w = st.worker(st.ctx, id);
+                            if (try w.drain(w.ctx) == .again) more = true;
+                        }
+                    }
+                }
+                var brief: std.heap.ArenaAllocator = .init(t.allocator);
+                defer brief.deinit();
+                const ba = brief.allocator();
+
+                const tg = (try st_g[wi].seal(st_g[wi].ctx)).sealed.groups;
+                try t.expectEqual(want_grp.len, tg.len);
+                const idxs = try ba.alloc(usize, tg.len);
+                for (idxs, 0..) |*idx, i| idx.* = i;
+                const gg = (try tg.gather(tg.ctx, idxs, .{ .allocator = ba, .bytes = 0 })).columns;
+                for (want_by_g, 0..) |w, i| {
+                    try expect(.{ .int = hll.count(&w.s_bytes) }, rows.value(gg[1], i));
+                    try expect(.{ .int = hll.count(&w.s_w32) }, rows.value(gg[2], i));
+                    try expect(.{ .int = hll.count(&w.s_w64) }, rows.value(gg[3], i));
+                }
+
+                const ta = (try st_a[wi].seal(st_a[wi].ctx)).sealed.groups;
+                try t.expectEqual(@as(usize, 1), ta.len);
+                const ga = (try ta.gather(ta.ctx, &.{0}, .{ .allocator = ba, .bytes = 0 })).columns;
+                try expect(.{ .int = hll.count(&want_all.s_bytes) }, rows.value(ga[0], 0));
+                try expect(.{ .int = hll.count(&want_all.s_w32) }, rows.value(ga[1], 0));
+                try expect(.{ .int = hll.count(&want_all.s_w64) }, rows.value(ga[2], 0));
+            }
+        }
+    }
+}

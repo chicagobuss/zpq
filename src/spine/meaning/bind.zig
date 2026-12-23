@@ -58,6 +58,7 @@ pub const Error = error{
     SetOperationNullability,
     SetOperationTypes,
     SqlParseError,
+    StarOnlyValidInCount,
     SubqueryNotSupported,
     TypeMismatch,
     UnknownColumn,
@@ -2022,8 +2023,13 @@ const Binder = struct {
             .arg_min, .arg_max => blk: {
                 const arg_prog = b.programs.of(arg.?);
                 const val_prog = b.programs.of(arg2.?);
-                try checkArgMinMax(diag, @tagName(of.kind), arg_prog, val_prog);
+                try checkAggTypes(diag, @tagName(of.kind), .arg_minmax, arg_prog, val_prog);
                 break :blk arg_prog.field.meaning;
+            },
+            .approx_count_distinct => blk: {
+                const arg_prog = b.programs.of(arg.?);
+                try checkAggTypes(diag, "approx_count_distinct", .approx_count_distinct, arg_prog, null);
+                break :blk c.Meaning.int64;
             },
         };
         return .{
@@ -3090,6 +3096,17 @@ const Binder = struct {
         const f = try b.parts(node.u.function, &.{ "name", "args", "distinct", "filter" });
         const args = list(f.args);
         const is_distinct = f.distinct != 0;
+        if (entry.kind == .approx_count_distinct) {
+            if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
+            if (args.len != 1) return error.WrongArity;
+            if (is_distinct) return error.DistinctNotSupported;
+            return .{
+                .kind = .approx_count_distinct,
+                .arg = args[0],
+                .filter = f.filter,
+                .distinct = false,
+            };
+        }
         if (entry.kind == .arg_min or entry.kind == .arg_max) {
             if (args.len != 2 or args[0].kind == lp.LP_EXPR_STAR or args[1].kind == lp.LP_EXPR_STAR)
                 return error.WrongArity;
@@ -3207,7 +3224,7 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "stddev", null },
     .{ "stddev_samp", null },
     .{ "stddev_pop", null },
-    .{ "approx_count_distinct", null },
+    .{ "approx_count_distinct", AggEntry{ .kind = .approx_count_distinct } },
     .{ "median", null },
     .{ "quantile_cont", null },
     .{ "string_agg", null },
@@ -3275,23 +3292,31 @@ fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, v
     } };
 }
 
-const ArgRefusal = struct {
+const AggRefusal = struct {
+    func: enum { arg_minmax, approx_count_distinct },
     role: enum { arg, val, either },
-    kind: enum { interval, int96, boolean, decimal, uint64, computed_float },
+    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only },
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
 /// Refusals kept to match today's engine; `work/` handles every lane, so deleting an entry lifts it later.
-const arg_minmax_refusals = [_]ArgRefusal{
-    .{ .role = .either, .kind = .interval, .err = .interval_mismatch },
-    .{ .role = .arg, .kind = .int96, .err = .int96_mismatch },
-    .{ .role = .either, .kind = .boolean, .err = .unsupported_agg },
-    .{ .role = .arg, .kind = .decimal, .err = .unsupported_agg },
-    .{ .role = .arg, .kind = .uint64, .err = .unsupported_agg },
-    .{ .role = .arg, .kind = .computed_float, .err = .unsupported_agg },
+/// For `approx_count_distinct`, `.interval` precedes `.non_column` so non-column INTERVAL expressions report TypeMismatch.
+const agg_type_refusals = [_]AggRefusal{
+    .{ .func = .arg_minmax, .role = .either, .kind = .interval, .err = .interval_mismatch },
+    .{ .func = .arg_minmax, .role = .arg, .kind = .int96, .err = .int96_mismatch },
+    .{ .func = .arg_minmax, .role = .either, .kind = .boolean, .err = .unsupported_agg },
+    .{ .func = .arg_minmax, .role = .arg, .kind = .decimal, .err = .unsupported_agg },
+    .{ .func = .arg_minmax, .role = .arg, .kind = .uint64, .err = .unsupported_agg },
+    .{ .func = .arg_minmax, .role = .arg, .kind = .computed_float, .err = .unsupported_agg },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .interval, .err = .interval_mismatch },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .non_column, .err = .unsupported_agg },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .time, .err = .unsupported_agg },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .uuid, .err = .unsupported_agg },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .float16, .err = .unsupported_agg },
+    .{ .func = .approx_count_distinct, .role = .arg, .kind = .null_only, .err = .unsupported_agg },
 };
 
-fn matchesArgRefusal(kind: @FieldType(ArgRefusal, "kind"), prog: programs_mod.Program) bool {
+fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Program) bool {
     const m = prog.field.meaning;
     return switch (kind) {
         .interval => m == .interval,
@@ -3300,27 +3325,36 @@ fn matchesArgRefusal(kind: @FieldType(ArgRefusal, "kind"), prog: programs_mod.Pr
         .decimal => m == .decimal,
         .uint64 => m == .int and !m.int.signed and m.int.bits == 64,
         .computed_float => prog.does == .value and prog.does.value.involvesFloat(),
+        .non_column => prog.does != .column,
+        .time => m == .time,
+        .uuid => m == .uuid,
+        .float16 => m == .float and m.float == .f16,
+        .null_only => m == .null_only,
     };
 }
 
-fn checkArgMinMax(
+fn checkAggTypes(
     diag: ?*Diag,
     fn_name: []const u8,
+    func: @FieldType(AggRefusal, "func"),
     arg_prog: programs_mod.Program,
-    val_prog: programs_mod.Program,
+    val_prog: ?programs_mod.Program,
 ) error{ TypeMismatch, UnsupportedAggType }!void {
     const m_arg = arg_prog.field.meaning;
-    const m_val = val_prog.field.meaning;
-    for (arg_minmax_refusals) |rule| {
+    for (agg_type_refusals) |rule| {
+        if (rule.func != func) continue;
         const hit = switch (rule.role) {
-            .arg => matchesArgRefusal(rule.kind, arg_prog),
-            .val => matchesArgRefusal(rule.kind, val_prog),
-            .either => matchesArgRefusal(rule.kind, arg_prog) or matchesArgRefusal(rule.kind, val_prog),
+            .arg => matchesAggRefusal(rule.kind, arg_prog),
+            .val => if (val_prog) |vp| matchesAggRefusal(rule.kind, vp) else false,
+            .either => matchesAggRefusal(rule.kind, arg_prog) or if (val_prog) |vp| matchesAggRefusal(rule.kind, vp) else false,
         };
         if (!hit) continue;
         switch (rule.err) {
             .interval_mismatch => {
-                setArgIntervalMismatch(diag, fn_name, m_arg, m_val);
+                if (val_prog) |vp|
+                    setArgIntervalMismatch(diag, fn_name, m_arg, vp.field.meaning)
+                else
+                    setIntervalMismatch(diag, fn_name, m_arg);
                 return error.TypeMismatch;
             },
             .int96_mismatch => {

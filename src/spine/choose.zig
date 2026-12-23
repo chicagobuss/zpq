@@ -751,6 +751,17 @@ const Planner = struct {
                 });
                 answer.* = .{ .of = of, .as = .itself };
             },
+            .approx_count_distinct => {
+                const arg_id = call.arg orelse return error.UnsupportedAggregate;
+                if (call.distinct) return error.UnsupportedAggregate;
+                const keep = hllKeepFor(p.programs.of(arg_id).field.meaning) orelse return error.UnsupportedAggregate;
+                const of = try addTotal(&totals, p.arena, .{
+                    .keep = keep,
+                    .arg = arg_id,
+                    .filter = call.filter,
+                });
+                answer.* = .{ .of = of, .as = .itself };
+            },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }
@@ -770,6 +781,27 @@ const Planner = struct {
             break :kept .{ .keep = alone.totals[alone.answers[0].of].keep, .as = alone.answers[0].as };
         } else null;
         return .{ .asked = asked, .totals = totals };
+    }
+
+    fn hllKeepFor(m: c.Meaning) ?@FieldType(c.Total, "keep") {
+        return switch (m) {
+            .boolean => .hll_bool,
+            .int => |i| if (i.bits <= 32) .hll_w32 else if (i.bits == 64) (if (i.signed) .hll_w64 else .hll_u64) else .hll_w128,
+            .float => |f| switch (f) {
+                .f16 => null,
+                .f32 => .hll_f32,
+                .f64 => .hll_f64,
+            },
+            .decimal => |d| if (d.precision <= 9) .hll_w32 else if (d.precision <= 18) .hll_w64 else .hll_w128,
+            .date => .hll_w32,
+            .timestamp => |cl| switch (cl.unit) {
+                .millis => .hll_ts_ms,
+                .micros, .nanos => .hll_w64,
+            },
+            .int96 => .hll_w128,
+            .text, .json, .binary => .hll_bytes,
+            .time, .uuid, .interval, .null_only => null,
+        };
     }
 
     fn addTotal(list: *std.ArrayList(c.Total), a: std.mem.Allocator, total: c.Total) !u32 {

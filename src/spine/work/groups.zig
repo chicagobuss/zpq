@@ -12,6 +12,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
 const distinct = @import("distinct.zig");
+const hll = @import("hll.zig");
 const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
 const totals_of = @import("totals.zig");
@@ -152,6 +153,8 @@ pub const Layout = struct {
     distinct: []const Distinct = &.{},
     /// For each total: its index in `distinct`, or null if not distinct. Empty when `distinct` is empty.
     total_distinct: []const ?u32 = &.{},
+    /// Number of HLL totals (`hll_*`), so `Part.size()` reflects their 1,024-byte sketches per group.
+    hll_count: usize = 0,
     /// How long a group's records are.
     words: [2]usize,
 
@@ -186,11 +189,16 @@ pub const Layout = struct {
         errdefer a.free(total_list);
         const record: u1 = @intFromBool(apart);
         var any_distinct = false;
+        var hll_count: usize = 0;
         for (total_list, totals) |*kept, total| {
             kept.* = .{ .keep = total.keep, .in = .{ .record = record, .at = words[record] } };
             words[record] += switch (total.keep) {
                 inline else => |keep| wordsOf(totals_of.Of(keep)),
             };
+            switch (total.keep) {
+                .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => hll_count += 1,
+                else => {},
+            }
             if (total.distinct != null) any_distinct = true;
         }
         const answer_list = if (answers.len > 0)
@@ -203,7 +211,7 @@ pub const Layout = struct {
         errdefer a.free(answer_list);
 
         if (!any_distinct) {
-            return .{ .keys = key_list, .totals = total_list, .answers = answer_list, .words = words };
+            return .{ .keys = key_list, .totals = total_list, .answers = answer_list, .hll_count = hll_count, .words = words };
         }
 
         const total_distinct = try a.alloc(?u32, totals.len);
@@ -242,6 +250,7 @@ pub const Layout = struct {
             .answers = answer_list,
             .distinct = distinct_list,
             .total_distinct = total_distinct,
+            .hll_count = hll_count,
             .words = words,
         };
     }
@@ -347,7 +356,7 @@ pub const Part = struct {
     /// About how much memory the rows go to, all over it.
     pub fn size(part: *const Part) usize {
         const words = part.layout.words;
-        return part.slots.len * @sizeOf(u64) + part.len() * (words[0] + words[1]) * @sizeOf(u64);
+        return part.slots.len * @sizeOf(u64) + part.len() * ((words[0] + words[1]) * @sizeOf(u64) + part.layout.hll_count * hll.registers);
     }
 
     /// A key that somebody lends: in a row, or of another part's group.
@@ -738,7 +747,7 @@ pub const Part = struct {
         rests: []const distinct.Rest(lane),
     ) !void {
         for (spec.totals) |which| switch (part.layout.totals[which].keep) {
-            .arg_min, .arg_max => unreachable,
+            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => unreachable,
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 if (Arg != void and Arg != rows.Of(lane)) unreachable;

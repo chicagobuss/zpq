@@ -10,6 +10,7 @@ const c = @import("../contract.zig");
 const cmp = @import("../../core/cmp.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
+const hll = @import("hll.zig");
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
@@ -33,6 +34,15 @@ pub fn Of(comptime keep: Keep) type {
         .max_bytes => ExtremeBytes(true),
         .arg_min => ArgExtreme(false),
         .arg_max => ArgExtreme(true),
+        .hll_bool => Hll(.boolean),
+        .hll_w32 => Hll(.w32),
+        .hll_w64 => Hll(.w64),
+        .hll_u64 => Hll(.u64),
+        .hll_ts_ms => Hll(.ts_ms),
+        .hll_w128 => Hll(.w128),
+        .hll_f32 => Hll(.f32),
+        .hll_f64 => Hll(.f64),
+        .hll_bytes => Hll(.bytes),
     };
 }
 
@@ -942,4 +952,155 @@ test "totals: ArgExtreme covers all lanes, ties by Position, floats, bytes, merg
         try t.expectEqualStrings("a", agg.val.bytes.slice());
         try t.expectEqual(@as(u64, 1), agg.pos.row);
     }
+}
+
+/// DuckDB 2.0 HyperLogLog (`hll.zig`), allocating the 1,024-byte sketch lazily on the attempt lease.
+pub fn Hll(comptime kind: hll.Kind) type {
+    return struct {
+        sketch: ?*[hll.registers]u8 = null,
+        _pad: if (@sizeOf(usize) == 4) u32 else u0 = 0,
+
+        const Self = @This();
+        pub const Arg = switch (kind) {
+            .boolean => bool,
+            .w32, .w64, .ts_ms => i64,
+            .u64, .w128 => i128,
+            .f32, .f64 => f64,
+            .bytes => c.Text,
+        };
+
+        comptime {
+            std.debug.assert(@alignOf(Self) <= @alignOf(u64) and @sizeOf(Self) == @sizeOf(u64));
+        }
+
+        pub fn deinit(t: *Self, a: Allocator) void {
+            if (t.sketch) |s| a.destroy(s);
+            t.sketch = null;
+        }
+
+        fn ensure(t: *Self, a: Allocator) !*[hll.registers]u8 {
+            if (t.sketch) |s| return s;
+            const mem = try a.create([hll.registers]u8);
+            @memset(mem, 0);
+            t.sketch = mem;
+            return mem;
+        }
+
+        pub fn add(t: *Self, a: Allocator, x: Arg) !void {
+            const h = try hll.hash(kind, x);
+            hll.insert(try t.ensure(a), h);
+        }
+
+        pub fn addAll(t: *Self, a: Allocator, values: []const Arg) !void {
+            if (values.len == 0) return;
+            if (kind == .ts_ms) {
+                for (values) |x| {
+                    const h = try hll.hashTsMs(x);
+                    hll.insert(try t.ensure(a), h);
+                }
+                return;
+            }
+            const s = try t.ensure(a);
+            for (values) |x| hll.insert(s, hll.hashInfallible(kind, x));
+        }
+
+        pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
+            const src = more.sketch orelse return;
+            if (t.sketch) |dst| {
+                hll.merge(dst, src);
+                return;
+            }
+            const mem = try a.create([hll.registers]u8);
+            @memcpy(mem, src);
+            t.sketch = mem;
+        }
+
+        pub fn value(t: Self) !?rows.Value {
+            return .{ .int = if (t.sketch) |s| hll.count(s) else 0 };
+        }
+    };
+}
+
+test {
+    _ = hll;
+}
+
+test "totals: Hll covers all kinds, INT32 -1 vs BIGINT -1, ts_ms overflow, merge, and OOM" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // Empty sketch yields non-NULL 0 without allocating.
+    var empty: Hll(.w32) = .{};
+    try t.expect(empty.sketch == null);
+    try t.expectEqual(@as(i64, 0), (try empty.value()).?.int);
+
+    // INT32 -1 and BIGINT -1 share lane `.int` but hash differently in `.w32` vs `.w64`.
+    var w32: Hll(.w32) = .{};
+    defer w32.deinit(a);
+    var w64: Hll(.w64) = .{};
+    defer w64.deinit(a);
+    try w32.add(a, -1);
+    try w64.add(a, -1);
+    var reg32: [hll.registers]u8 = @splat(0);
+    var reg64: [hll.registers]u8 = @splat(0);
+    hll.insert(&reg32, try hll.hash(.w32, @as(i64, -1)));
+    hll.insert(&reg64, try hll.hash(.w64, @as(i64, -1)));
+    try t.expectEqualSlices(u8, &reg32, w32.sketch.?);
+    try t.expectEqualSlices(u8, &reg64, w64.sketch.?);
+    try t.expect(!std.mem.eql(u8, w32.sketch.?, w64.sketch.?));
+
+    // ts_ms hashes before allocating so overflow leaves sketch null.
+    var ts: Hll(.ts_ms) = .{};
+    defer ts.deinit(a);
+    try t.expectError(error.ConversionOutOfRange, ts.add(a, std.math.maxInt(i64) / 1000 + 1));
+    try t.expect(ts.sketch == null);
+    try ts.add(a, std.math.maxInt(i64));
+    try ts.add(a, -std.math.maxInt(i64));
+    try t.expectEqual(@as(i64, 2), (try ts.value()).?.int);
+
+    // All remaining kinds accept add/addAll/merge/value and match direct hll calls.
+    var b: Hll(.boolean) = .{};
+    defer b.deinit(a);
+    try b.addAll(a, &.{ false, true, false });
+    try t.expectEqual(@as(i64, 2), (try b.value()).?.int);
+
+    var u: Hll(.u64) = .{};
+    defer u.deinit(a);
+    try u.addAll(a, &.{ 1, std.math.maxInt(u64) });
+    try t.expectEqual(@as(i64, 2), (try u.value()).?.int);
+
+    var w128: Hll(.w128) = .{};
+    defer w128.deinit(a);
+    try w128.addAll(a, &.{ -3, 123456789012345678901234567890 });
+    try t.expectEqual(@as(i64, 2), (try w128.value()).?.int);
+
+    var f32h: Hll(.f32) = .{};
+    defer f32h.deinit(a);
+    try f32h.addAll(a, &.{ 0.0, -0.0, std.math.nan(f64), -std.math.nan(f64) });
+    try t.expectEqual(@as(i64, 2), (try f32h.value()).?.int);
+
+    var f64h: Hll(.f64) = .{};
+    defer f64h.deinit(a);
+    try f64h.addAll(a, &.{ 0.0, -0.0, std.math.nan(f64), -std.math.nan(f64) });
+    try t.expectEqual(@as(i64, 2), (try f64h.value()).?.int);
+
+    var bh: Hll(.bytes) = .{};
+    defer bh.deinit(a);
+    try bh.addAll(a, &.{ "alpha", "beta", "alpha" });
+    try t.expectEqual(@as(i64, 2), (try bh.value()).?.int);
+
+    // Const-donor merge works into empty and populated destinations, and handles OOM cleanly.
+    const RunOom = struct {
+        fn run(alloc: Allocator) !void {
+            var d: Hll(.w64) = .{};
+            defer d.deinit(alloc);
+            var s: Hll(.w64) = .{};
+            defer s.deinit(alloc);
+            try s.addAll(alloc, &.{ 1, 2, 3, 4 });
+            try d.merge(alloc, &s);
+            try d.merge(alloc, &s);
+            try t.expectEqual(@as(i64, 4), (try d.value()).?.int);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
 }

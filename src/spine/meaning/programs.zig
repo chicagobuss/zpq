@@ -808,6 +808,10 @@ pub const Programs = struct {
             if (call.filter) |filter| if (p.canFail(filter)) return true;
             if (call.arg2) |arg2| if (p.canFail(arg2)) return true;
             const arg = call.arg orelse continue;
+            if (call.kind == .approx_count_distinct) {
+                const m = p.of(arg).field.meaning;
+                if (m == .timestamp and m.timestamp.unit == .millis) return true;
+            }
             // The sum of numbers this wide may not fit.
             if (p.canFail(arg) or p.of(arg).field.lane() == .wide) return true;
         }

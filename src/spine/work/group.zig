@@ -17,6 +17,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const distinct = @import("distinct.zig");
+const hll = @import("hll.zig");
 const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
 const Codes = @import("group_coded.zig").Codes;
@@ -1121,6 +1122,24 @@ const Group = struct {
                 if (afail) |f| {
                     if (best == null or f.row < best.?.row) best = f;
                     if (best.?.row == 0) return best.?.err;
+                }
+                if (total.keep == .hll_ts_ms) {
+                    const limit_row = if (afail) |f|
+                        (if (best) |b| @min(f.row, b.row) else f.row)
+                    else
+                        (if (best) |b| b.row else input.len);
+                    if (limit_row != 0) {
+                        const arg_prefix = try clipTile(eval_tile, limit_row, lease);
+                        const acol = try s.evaluator.eval(aprog, arg_prefix, lease);
+                        for (0..limit_row) |r| {
+                            if (!c.isSet(arg_prefix.keep, r) or !c.isSet(acol.valid, r)) continue;
+                            _ = hll.hashTsMs(acol.data.int[r]) catch |err| {
+                                if (best == null or r < best.?.row) best = .{ .row = r, .err = err };
+                                if (best.?.row == 0) return best.?.err;
+                                break;
+                            };
+                        }
+                    }
                 }
                 if (total.arg2) |a2prog| {
                     const a2_limit = if (afail) |f|

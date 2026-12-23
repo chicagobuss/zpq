@@ -1597,7 +1597,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
         .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
         .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
-        .{ "SELECT approx_count_distinct(a) AS n FROM t", "approx_count_distinct" },
         .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
@@ -2877,7 +2876,6 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
         "stddev_pop(v)",
         "median(v)",
         "string_agg(s, ',')",
-        "approx_count_distinct(v)",
     }) |agg_spec| {
         diag = .{};
         try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
@@ -4292,4 +4290,167 @@ test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain,
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT arg_max(i, iv) FROM tbl", .{}));
     try t.expect(std.mem.indexOf(u8, diag.detail.type_mismatch.what.get(), "INTERVAL") != null);
+}
+
+test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enforces refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "i8", .meaning = c.Meaning.int8, .nullable = true },
+            .{ .name = "i32", .meaning = c.Meaning.int32, .nullable = true },
+            .{ .name = "i64", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "u64", .meaning = c.Meaning.uint64, .nullable = true },
+            .{ .name = "i128", .meaning = c.Meaning.int128, .nullable = true },
+            .{ .name = "f32", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "f64", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "f16", .meaning = c.Meaning.float16, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 3 } }, .nullable = true },
+            .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "tms", .meaning = .{ .timestamp = .{ .unit = .millis, .utc = true } }, .nullable = true },
+            .{ .name = "tus", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "tns", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "bin", .meaning = c.Meaning.bytes, .nullable = true },
+            .{ .name = "tm", .meaning = .{ .time = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "uu", .meaning = .uuid, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+            .{ .name = "nl", .meaning = .null_only, .nullable = true },
+        };
+        const conflict_schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "bad", .meaning = c.Meaning.int32, .nullable = true },
+        };
+        const conflict_u: []const c.Source.Unsupported = &.{
+            .{ .column = .of(1), .reason = .{ .mismatch = .{ .type = .int32, .other = 1, .other_type = .text } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "cf")) return .{ .name = "cf", .schema = conflict_schema, .unsupported = conflict_u, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // Bind every supported Meaning (including INT32 and BIGINT in one query) and verify exact `Total.keep`.
+    const sql =
+        \\SELECT
+        \\  approx_count_distinct(b) AS kb,
+        \\  approx_count_distinct(i8) AS ki8,
+        \\  approx_count_distinct(i32) AS ki32,
+        \\  approx_count_distinct(i64) AS ki64,
+        \\  approx_count_distinct(u64) AS ku64,
+        \\  approx_count_distinct(i128) AS ki128,
+        \\  approx_count_distinct(f32) AS kf32,
+        \\  approx_count_distinct(f64) AS kf64,
+        \\  approx_count_distinct(d9) AS kd9,
+        \\  approx_count_distinct(d18) AS kd18,
+        \\  approx_count_distinct(d38) AS kd38,
+        \\  approx_count_distinct(dt) AS kdt,
+        \\  approx_count_distinct(tms) AS ktms,
+        \\  approx_count_distinct(tus) AS ktus,
+        \\  approx_count_distinct(tns) AS ktns,
+        \\  approx_count_distinct(t96) AS kt96,
+        \\  approx_count_distinct(s) AS ks,
+        \\  approx_count_distinct(bin) AS kbin
+        \\FROM tbl
+    ;
+    var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+    const out_s = bound.relations[bound.root.index()].schema;
+    const want_keeps = [_]@FieldType(c.Total, "keep"){
+        .hll_bool,
+        .hll_w32,
+        .hll_w32,
+        .hll_w64,
+        .hll_u64,
+        .hll_w128,
+        .hll_f32,
+        .hll_f64,
+        .hll_w32,
+        .hll_w64,
+        .hll_w128,
+        .hll_w32,
+        .hll_ts_ms,
+        .hll_w64,
+        .hll_w64,
+        .hll_w128,
+        .hll_bytes,
+        .hll_bytes,
+    };
+    try t.expectEqual(want_keeps.len, out_s.len);
+    for (out_s) |f| {
+        try t.expect(f.meaning.eql(c.Meaning.int64));
+        try t.expect(!f.nullable);
+    }
+
+    const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+    var found_group: ?c.GroupPlan = null;
+    for (planned.attempts[0].steps) |step| {
+        if (step.op == .group) found_group = step.op.group;
+    }
+    const gp = found_group.?;
+    try t.expectEqual(want_keeps.len, gp.totals.len);
+    for (want_keeps, gp.totals) |wk, total| try t.expectEqual(wk, total.keep);
+
+    // Explain names `approx_count_distinct(...)`.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const exp: Explain = .{ .out = &aw.writer, .programs = &programs };
+    try exp.planned(planned);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "approx_count_distinct(i32)") != null);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "approx_count_distinct(i64)") != null);
+
+    // `TIMESTAMP(MS)` makes `firstKeys` refuse to skip rows because `hll_ts_ms` can fail with `ConversionOutOfRange`.
+    var b_ts = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT s, approx_count_distinct(tms) AS n FROM tbl GROUP BY s ORDER BY s LIMIT 2", .{});
+    const p_ts = try choose.choose(a, &b_ts, &programs, .{ .workers = 1 });
+    for (p_ts.attempts) |att| {
+        for (att.steps) |step| {
+            if (step.op == .group) try t.expect(step.op.group.loop != .first);
+        }
+    }
+
+    // Flags binding works for `--aggregate approx_count_distinct(...)`.
+    const flags = @import("meaning/flags.zig");
+    const fb = try flags.build(a, parse, .{ .inputs = &.{"tbl"}, .aggregate = "approx_count_distinct(i32), approx_count_distinct(i64) AS n64" }, &diag);
+    const fb_bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, fb.node, fb.column_set, false);
+    const fb_s = fb_bound.relations[fb_bound.root.index()].schema;
+    try t.expectEqualStrings("approx_count_distinct", fb_s[0].name);
+    try t.expectEqualStrings("n64", fb_s[1].name);
+    try t.expect(!fb_s[0].nullable);
+
+    // `prune` demands `.value`, so a conflicting column triggers SchemaMismatch.
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT approx_count_distinct(bad) FROM cf", .{}));
+
+    // Refusals matching today's engine.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT approx_count_distinct(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT approx_count_distinct() FROM tbl", error.WrongArity },
+        .{ "SELECT approx_count_distinct(i32, i64) FROM tbl", error.WrongArity },
+        .{ "SELECT approx_count_distinct(DISTINCT i32) FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT approx_count_distinct(iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT approx_count_distinct(i32 + 1) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(1) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(NULL) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(tm) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(uu) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(f16) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT approx_count_distinct(nl) FROM tbl", error.UnsupportedAggType },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT approx_count_distinct(iv) FROM tbl", .{}));
+    try t.expectEqualStrings("approx_count_distinct(INTERVAL)", diag.detail.type_mismatch.what.get());
 }

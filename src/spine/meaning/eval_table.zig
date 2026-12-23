@@ -2834,7 +2834,24 @@ fn ScalarDispatch(
                 break :blk dv;
             } else null;
 
-            try callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a);
+            callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a) catch |err| {
+                if (err == error.OutOfMemory or err == error.Canceled) return err;
+                // Cold error path: dictionary-order evaluation faulted; re-evaluate active rows in row order
+                // so the first active failing row wins even when callers invoke `evaluateExpr` directly.
+                var one_out: [1]Out = undefined;
+                for (0..words) |w| {
+                    const base = w * 64;
+                    const rem = @min(64, len - base);
+                    var bits = if (active) |m| m[w] else fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const bi: u6 = @intCast(@ctz(bits));
+                        const code = d.codes[base + bi];
+                        var one_valid = [1]u64{1};
+                        try callChunk(run_slice, ctx_bytes, dvals[code..][0..1], &oa_val, &ob_val, null, &one_out, if (comptime optional) &one_valid else null, a);
+                    }
+                }
+                return err;
+            };
 
             if (comptime optional) {
                 const dv = dvalid.?;

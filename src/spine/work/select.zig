@@ -1,4 +1,8 @@
 //! The rows step: WHERE or HAVING, then the SELECT list. It holds nothing, so what comes out is still in input order.
+//!
+//! A row that fails, by an overflow for example, fails the query only if it is wanted. A LIMIT may have all its rows
+//! before that one, wherever the tile ends. So the rows before it go out first, and the error comes when the next step
+//! asks for more.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -24,12 +28,52 @@ const Select = struct {
 
     pub const Worker = struct {
         shared: *Select,
-        /// What the last tile's result is made of. The next tile takes its place.
+        /// What the last result is made of. The next one takes its place.
         scratch: Scratch,
+        /// The tile at hand, and how many of its rows are through.
+        input: c.Tile = .{ .columns = &.{}, .len = 0 },
+        done: usize = 0,
 
         pub fn tile(w: *Worker, input: c.Tile) !Reply {
+            w.input = input;
+            w.done = 0;
+            return w.more();
+        }
+
+        /// The rest of the tile, which nearly always is all of it, or as much of that as doesn't fail.
+        pub fn more(w: *Worker) !Reply {
+            var n = w.input.len - w.done;
+            while (true) {
+                w.scratch.clear();
+                const out = w.apply(try w.part(n)) catch |err| {
+                    if (err == error.OutOfMemory or n <= 1) return err;
+                    n /= 2;
+                    continue;
+                };
+                w.done += n;
+                return .{
+                    .output = if (out) |rest| .{ .tile = rest } else null,
+                    .flow = if (w.done < w.input.len) .more else .next,
+                };
+            }
+        }
+
+        /// The next `n` rows, as a tile that leaves out all others.
+        fn part(w: *Worker, n: usize) !c.Tile {
+            var some = w.input;
+            if (n == some.len) return some;
+            const keep = try w.scratch.allocator().alloc(u64, (some.len + 63) / 64);
+            @memset(keep, 0);
+            for (w.done..w.done + n) |lane| if (c.isSet(some.keep, lane)) {
+                keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
+            };
+            some.keep = keep;
+            return some;
+        }
+
+        /// Null if no row is left.
+        fn apply(w: *Worker, input: c.Tile) !?c.Tile {
             const s = w.shared;
-            w.scratch.clear();
             const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = s.lease.bytes };
             var out = input;
             out.passed_filter = null;
@@ -37,7 +81,7 @@ const Select = struct {
             if (s.plan.filter) |filter| if (input.passed_filter != filter) {
                 const passes = try s.evaluator.eval(filter, input, lease);
                 const keep = try lease.allocator.alloc(u64, (input.len + 63) / 64);
-                if (!try passing(keep, passes, input)) return .{};
+                if (!try passing(keep, passes, input)) return null;
                 out.keep = keep;
             };
             if (s.plan.project) |proj| {
@@ -45,7 +89,7 @@ const Select = struct {
                 for (columns, proj) |*column, program| column.* = try s.evaluator.eval(program, out, lease);
                 out.columns = columns;
             }
-            return .{ .output = .{ .tile = out } };
+            return out;
         }
 
         /// The reader has proven that all of an undecoded row group passes.
@@ -61,6 +105,72 @@ const Select = struct {
         a.destroy(s);
     }
 };
+
+test "select: rows before one that fails go out, and the error comes only when more is asked for" {
+    const t = std.testing;
+    const Fails = struct {
+        at: usize,
+        failure: anyerror = error.Overflow,
+        calls: usize = 0,
+
+        /// Program 0 is a condition that every third row fails to meet, and 1 the row's number. Both fail at one row.
+        fn evaluate(ctx: *const anyopaque, program: c.ProgramId, tile: c.Tile, lease: c.Lease) anyerror!c.Column {
+            const e: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            e.calls += 1;
+            const numbers = try lease.allocator.alloc(i64, tile.len);
+            const yes = try lease.allocator.alloc(bool, tile.len);
+            for (numbers, yes, 0..) |*number, *y, i| if (c.isSet(tile.keep, i)) {
+                if (i == e.at) return e.failure;
+                number.* = @intCast(i);
+                y.* = i % 3 != 0;
+            };
+            return .{ .data = if (program == c.ProgramId.of(0)) .{ .boolean = yes } else .{ .int = numbers } };
+        }
+    };
+    const step: c.Step = .{
+        .relation = .of(0),
+        .schema = &.{},
+        .op = .{ .rows = .{ .filter = .of(0), .project = &.{.of(1)} } },
+    };
+    const lent: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+    var odd: [16]u64 = @splat(0xaaaaaaaaaaaaaaaa);
+    for ([_]usize{ 1, 2, 63, 64, 65, 1000 }) |len| for ([_][]const u64{ &.{}, odd[0 .. (len + 63) / 64] }) |keep| {
+        for ([_]usize{ 0, 1, 2, 31, 64, 998, 999, 5000 }) |at| {
+            var fails: Fails = .{ .at = at };
+            const running = try start(step, &.{}, lent, 1, .{ .ctx = &fails, .evaluate = Fails.evaluate });
+            defer running.deinit(running.ctx);
+            const w = running.worker(running.ctx, 0);
+            const wanted = at < len and c.isSet(keep, at);
+            var next: usize = 0;
+            var failed = false;
+            var reply: anyerror!c.Reply = w.tile(w.ctx, .{ .columns = &.{}, .len = len, .keep = keep });
+            while (reply) |got| {
+                if (got.output) |offer| for (0..len) |lane| if (c.isSet(offer.tile.keep, lane)) {
+                    while (next % 3 == 0 or !c.isSet(keep, next)) next += 1;
+                    try t.expectEqual(next, lane);
+                    try t.expectEqual(@as(i64, @intCast(lane)), offer.tile.columns[0].data.int[lane]);
+                    next += 1;
+                };
+                if (got.flow == .next) break;
+                reply = w.more(w.ctx);
+            } else |err| {
+                try t.expectEqual(error.Overflow, err);
+                failed = true;
+            }
+            try t.expectEqual(wanted, failed);
+            for (next..if (failed) at else len) |i| try t.expect(i % 3 == 0 or !c.isSet(keep, i));
+            // It costs nothing where no row fails. The first row by itself meets the condition in no case.
+            if (!wanted) try t.expectEqual(@as(usize, if (len == 1) 1 else 2), fails.calls);
+        }
+    };
+    // With less at once memory might do, but that is not for a step to try.
+    var fails: Fails = .{ .at = 5, .failure = error.OutOfMemory };
+    const running = try start(step, &.{}, lent, 1, .{ .ctx = &fails, .evaluate = Fails.evaluate });
+    defer running.deinit(running.ctx);
+    const w = running.worker(running.ctx, 0);
+    try t.expectError(error.OutOfMemory, w.tile(w.ctx, .{ .columns = &.{}, .len = 10 }));
+    try t.expectEqual(1, fails.calls);
+}
 
 /// The rows of `input` for which a condition is true, as bits. False if there are none.
 fn passing(keep: []u64, condition: c.Column, input: c.Tile) !bool {

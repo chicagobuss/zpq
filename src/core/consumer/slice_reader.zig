@@ -788,10 +788,10 @@ pub const SliceReader = struct {
 
     /// A byte-array chunk reads on `held` until its dictionary is in, which so lives as long as the reader without a
     /// copy (a copy off `pages` held it twice while it was made); its pages after that read on `pages`. The
-    /// dictionary page comes first, so once a data page is in there is none to come.
+    /// dictionary page comes first, so once a data page is in there is none to come, unless it was put off.
     pub fn holdDictionary(self: *SliceReader, r: *column_mod.ColumnChunkReader([]const u8)) !void {
         if (self.dict_held) return;
-        self.dict_held = r.dictionary != null or r.data_page_seen;
+        self.dict_held = r.dictionary != null or (r.data_page_seen and r.dictionary_at == null);
         if (!self.dict_held) return;
         r.arena = self.pages.allocator();
         r.pages.arena = self.pages.allocator();
@@ -832,33 +832,52 @@ pub const SliceReader = struct {
         };
     }
 
-    /// Pass over the next `n` rows. A data page whose rows all fall in the skip is passed over by its header, never
-    /// decompressed; within a page the rows decode onto `a` and are dropped. Lets a few rows of a row group be read
-    /// without decoding the pages between them.
+    /// Pass over the next page by its header, or over what is left of the one at hand, if that is at most `most` rows.
+    /// Nothing of it is decompressed or decoded, so nobody learns of damage in it. Returns the rows passed over, or null
+    /// if there are more.
+    pub fn passPage(self: *SliceReader, most: usize) !?usize {
+        const rows = switch (self.raw.*) {
+            inline else => |*r| try self.passPageOf(r, @min(most, self.left)),
+        } orelse return null;
+        self.left -= rows;
+        self.taken += rows;
+        return rows;
+    }
+
+    fn passPageOf(self: *SliceReader, r: anytype, most: usize) !?usize {
+        if (most == 0) return null;
+        const rest = r.pageValuesLeft();
+        if (rest > most) return null;
+        if (rest > 0) {
+            r.leavePage();
+            return rest;
+        }
+        if (@TypeOf(r.*).Value == []const u8) {
+            self.resetPages();
+            r.releaseExpansion();
+            self.armBytePage(r);
+        }
+        const rows = try r.passPageWithin(most) orelse return null;
+        if (@TypeOf(r.*).Value == []const u8) try self.holdDictionary(r);
+        self.pages_passed += 1;
+        return rows;
+    }
+
+    /// Pass over the next `n` rows: whole pages as `passPage` does, and within the last one the rows decode onto `a` and
+    /// are dropped. Lets a few rows of a row group be read without decoding the pages between them.
     pub fn skip(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !void {
         const n = @min(n_want, self.left);
-        self.left -= n;
-        self.taken += n;
+        var left = n;
+        while (try self.passPage(left)) |rows| left -= rows;
+        self.left -= left;
+        self.taken += left;
         switch (self.raw.*) {
             inline else => |*r| {
                 const T = @TypeOf(r.*).Value;
-                var left = n;
                 var discard: []T = &.{};
                 var discard_def: []u32 = &.{};
                 while (left > 0) {
                     if (r.pageValuesLeft() == 0) {
-                        if (T == []const u8) {
-                            self.resetPages();
-                            r.releaseExpansion();
-                            self.armBytePage(r);
-                        }
-                        const passed = try r.passPageWithin(left);
-                        if (T == []const u8) try self.holdDictionary(r);
-                        if (passed) |rows| {
-                            left -= rows;
-                            self.pages_passed += 1;
-                            continue;
-                        }
                         if (T == []const u8) self.armBytePage(r);
                         if (!try r.nextPage()) return error.ShortDecode;
                         if (T == []const u8) try self.holdDictionary(r);
@@ -1044,6 +1063,7 @@ test "SliceReader.skip reads the rows after it as decoding every row would, pass
     const testing = std.testing;
     // V1 and V2 pages of about 40 rows, a dictionary turning PLAIN part-way through `s`, NULLs, NaN, DECIMAL
     // (tools/zpq-gen topn_gather).
+    var put_off: usize = 0;
     for ([_][]const u8{ "ci/fixtures/parquet/topn_gather_a.parquet", "ci/fixtures/parquet/topn_gather_b.parquet" }) |path| {
         const bytes = metadata.readFileSlice(path, testing.allocator) catch |err| {
             if (err == error.FileNotFound) return error.SkipZigTest;
@@ -1087,8 +1107,19 @@ test "SliceReader.skip reads the rows after it as decoding every row would, pass
                 }
             }
             try testing.expect(sparse.pages_passed > 0);
+            // Where no row is wanted, the dictionary isn't either.
+            var none = (try SliceReader.init(a, testing.allocator, rg, &meta, src, ci, .{})).?;
+            defer none.deinit();
+            while (none.left > 0) try testing.expect(try none.passPage(none.left) != null);
+            switch (none.raw.*) {
+                inline else => |*r| {
+                    try testing.expectEqual(null, r.dictionary);
+                    put_off += @intFromBool(r.dictionary_at != null);
+                },
+            }
         }
     }
+    try testing.expect(put_off > 0);
 }
 
 test "row subgroups seek misaligned columns and share dictionary backing across reader lifetimes" {

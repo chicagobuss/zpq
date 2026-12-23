@@ -497,6 +497,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
         dictionary: ?[]const T = null,
         /// A data page of this chunk has been installed: a dictionary page may no longer follow.
         data_page_seen: bool = false,
+        /// Where the dictionary page is, if data pages were passed over before anybody needed it.
+        dictionary_at: ?struct { pos: usize, ordinal: u32 } = null,
 
         active: ActiveDecoder(T) = .idle,
 
@@ -1339,7 +1341,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
         }
 
         /// With the current page drained, pass over the next data page of this flat chunk by its header alone, never
-        /// decompressing it, when it holds at most `max_rows` rows; a dictionary page in the way is installed first.
+        /// decompressing it, when it holds at most `max_rows` rows. A dictionary page in the way waits for the first
+        /// page that is read.
         /// The rows passed over, or null when the next page must be installed to be read (it holds more rows, or the
         /// chunk is done).
         pub fn passPageWithin(self: *Self, max_rows: usize) Error!?usize {
@@ -1347,7 +1350,12 @@ pub fn ColumnChunkReader(comptime T: type) type {
             try self.holdScratch();
             self.resetPageState();
             while (try self.pages.peek()) |p| switch (p.header.type) {
-                .DICTIONARY_PAGE => try self.installDictionary((try self.pages.next()).?),
+                .DICTIONARY_PAGE => {
+                    if (self.dictionary != null or self.dictionary_at != null or self.data_page_seen)
+                        return error.UnexpectedDictionaryPage;
+                    self.dictionary_at = .{ .pos = self.pages.pos, .ordinal = self.pages.ordinal };
+                    self.pages.pass(p);
+                },
                 .INDEX_PAGE => self.pages.pass(p),
                 .DATA_PAGE, .DATA_PAGE_V2 => {
                     // A flat column's leaves are its rows, nulls included.
@@ -1363,6 +1371,11 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 },
             };
             return null;
+        }
+
+        /// Pass over what is left of the page at hand. None of it is decoded.
+        pub fn leavePage(self: *Self) void {
+            self.resetPageState();
         }
 
         fn resetPageState(self: *Self) void {
@@ -1711,6 +1724,17 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// was set up for use; false if the chunk is exhausted.
         pub fn advancePage(self: *Self) Error!bool {
             try self.holdScratch();
+            if (self.dictionary_at) |at| {
+                const here = .{ self.pages.pos, self.pages.ordinal };
+                self.pages.pos = at.pos;
+                self.pages.ordinal = at.ordinal;
+                // It did come before every data page.
+                self.data_page_seen = false;
+                try self.installDictionary((try self.pages.next()).?);
+                self.data_page_seen = true;
+                self.pages.pos, self.pages.ordinal = here;
+                self.dictionary_at = null;
+            }
             while (true) {
                 if (self.gate) |gate| if (try self.pages.peek()) |p| if (p.header.type == .DATA_PAGE or
                     p.header.type == .DATA_PAGE_V2)

@@ -194,7 +194,14 @@ function runNative(zpqBin, sql) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const fixtureNames = ['bloom_keys', 'census_topk', 'census_widefilter', 'decimal_exact'];
+const fixtureNames = [
+  'bloom_keys',
+  'census_topk',
+  'census_widefilter',
+  'decimal_exact',
+  'count_certificate_dict',
+  'count_certificate_plain',
+];
 const fixtures = {};
 for (const name of fixtureNames) {
   const path = join(opts.fixtures, `${name}.parquet`);
@@ -235,6 +242,28 @@ const queries = [
     wasmSql: "SELECT sum(d9) AS s9, sum(d18) AS s18, sum(d38) AS s38, sum(dn) AS sdn FROM 'decimal_exact'",
     nativeSql: `SELECT sum(d9) AS s9, sum(d18) AS s18, sum(d38) AS s38, sum(dn) AS sdn FROM '${fixtures.decimal_exact.path}'`,
   },
+  {
+    // Both sides have 32,768 rows (> 16,384 threshold) across 16 row groups to exercise 8-worker join probing and
+    // wasm32 32-bit half-word atomics in work/keys.zig and work/key_table.zig.
+    label: 'join-large-int-8w',
+    threadedWorkers: 8,
+    files: [
+      { name: 'a', bytes: fixtures.count_certificate_dict.bytes },
+      { name: 'b', bytes: fixtures.count_certificate_plain.bytes },
+    ],
+    wasmSql: "SELECT count(*) AS n, sum(a.v + b.v) AS total FROM 'a' a JOIN 'b' b ON a.k = b.k",
+    nativeSql: `SELECT count(*) AS n, sum(a.v + b.v) AS total FROM '${fixtures.count_certificate_dict.path}' a JOIN '${fixtures.count_certificate_plain.path}' b ON a.k = b.k`,
+  },
+  {
+    label: 'join-large-text-8w',
+    threadedWorkers: 8,
+    files: [
+      { name: 'a', bytes: fixtures.count_certificate_dict.bytes },
+      { name: 'b', bytes: fixtures.count_certificate_plain.bytes },
+    ],
+    wasmSql: "SELECT count(*) AS n, sum(a.v + b.v) AS total FROM 'a' a JOIN 'b' b ON a.s = b.s",
+    nativeSql: `SELECT count(*) AS n, sum(a.v + b.v) AS total FROM '${fixtures.count_certificate_dict.path}' a JOIN '${fixtures.count_certificate_plain.path}' b ON a.s = b.s`,
+  },
 ];
 
 const expected = new Map();
@@ -246,11 +275,12 @@ async function runMode(modeName, wasmPath, threaded, workerCount) {
   const rt = await createRuntime(wasmPath, threaded);
   try {
     for (const q of queries) {
-      const res = runWasmQuery(rt, { sql: q.wasmSql, files: q.files, workers: workerCount });
+      const w = threaded ? (q.threadedWorkers ?? workerCount) : 1;
+      const res = runWasmQuery(rt, { sql: q.wasmSql, files: q.files, workers: w });
       assert.equal(res.rc, 0, `${modeName}/${q.label} failed: ${JSON.stringify(res.body)}`);
       assert.equal(res.body.ok, true);
       assert.equal(res.body.text, expected.get(q.label), `${modeName}/${q.label} mismatch vs native`);
-      console.log(`PASS [${modeName}, workers=${workerCount}]: ${q.label} (${res.body.text.trim().split('\n').length} rows)`);
+      console.log(`PASS [${modeName}, workers=${w}]: ${q.label} (${res.body.text.trim().split('\n').length} rows)`);
     }
 
     // Memory limit refusal: tight budget over 2.5 MiB wide-filter sort must refuse cleanly.
@@ -266,7 +296,7 @@ async function runMode(modeName, wasmPath, threaded, workerCount) {
 
     if (threaded) {
       const poolThreads = rt.api.zpq_pool_threads();
-      assert.ok(poolThreads >= 2, `Expected threaded pool to spawn workers, got ${poolThreads}`);
+      assert.ok(poolThreads >= 7, `Expected threaded pool to spawn workers for 8-worker join, got ${poolThreads}`);
       console.log(`PASS [${modeName}]: zpq_pool_threads=${poolThreads}`);
     }
   } finally {

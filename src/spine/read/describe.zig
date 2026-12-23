@@ -55,7 +55,7 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
     snapshot.* = .{ .files = files };
     return .{
-        .name = try arena.dupe(u8, name),
+        .name = try arena.dupe(u8, store.publicName(name)),
         .schema = all.fields,
         .unsupported = unsupported.items,
         .paths = paths,

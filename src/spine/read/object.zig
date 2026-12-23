@@ -1,6 +1,10 @@
 //! A file in a store across the network, at one version. The reader (remote.zig) and describe.zig see only this.
 //! A new store is a file like s3.zig and a line in `Store`: say which names are its own, list a pattern, open a name
 //! with the credentials that name needs, and answer a range with the version it came from.
+//!
+//! A secret that is part of an address, such as a signature, ends here. Outside, a source goes by its `publicName`,
+//! and `expand` returns only such names, so whoever prints one has nothing to cut. A store that takes signed addresses
+//! keeps the signature in `Transport`, where its `open` finds it by the public name.
 const std = @import("std");
 const s3 = @import("s3.zig");
 const io_s3 = @import("../../io/s3.zig");
@@ -62,6 +66,12 @@ const stores = @typeInfo(Store).@"union".field_types;
 pub fn isRemote(path: []const u8) bool {
     inline for (stores) |store| if (store.owns(path)) return true;
     return false;
+}
+
+/// The name without anything secret, for errors, plans and traces.
+pub fn publicName(path: []const u8) []const u8 {
+    inline for (stores) |store| if (store.owns(path)) return store.publicName(path);
+    return path;
 }
 
 /// The objects a name with at most one `*` stands for, in name order.

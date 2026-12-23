@@ -19,6 +19,11 @@ pub const Object = struct {
         return std.mem.startsWith(u8, path, "s3://");
     }
 
+    /// An s3:// name has no room for a secret.
+    pub fn publicName(path: []const u8) []const u8 {
+        return path;
+    }
+
     pub fn open(t: *store.Transport, path: []const u8) !Object {
         const url = try s3.Url.parse(path);
         return .{ .io = t.io, .pool = try t.connections(), .credentials = try credentialsFor(t, url), .url = url };

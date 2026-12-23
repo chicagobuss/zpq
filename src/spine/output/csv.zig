@@ -199,3 +199,50 @@ test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, fr
     } }));
     try std.testing.expectEqualStrings("s", diag.column.get());
 }
+
+test "csv: DATE, TIME, TIMESTAMP, INT96, BINARY, BSON, UUID, and INTERVAL formatting" {
+    const schema = [_]C.Field{
+        .{ .name = "d", .meaning = .date },
+        .{ .name = "tm", .meaning = .{ .time = .{ .unit = .millis, .utc = false } } },
+        .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } } },
+        .{ .name = "i96", .meaning = .int96 },
+        .{ .name = "bin", .meaning = C.Meaning.bytes },
+        .{ .name = "u", .meaning = .uuid },
+        .{ .name = "iv", .meaning = .interval },
+    };
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var out = Sink.init(&schema, &aw.writer, null);
+    const s = out.sink();
+
+    var iv: [12]u8 = undefined;
+    std.mem.writeInt(u32, iv[0..4], 2, .little);
+    std.mem.writeInt(u32, iv[4..8], 5, .little);
+    std.mem.writeInt(u32, iv[8..12], 1000, .little);
+    const ds = [_]i64{19723};
+    const tms = [_]i64{3_723_456};
+    const tss = [_]i64{1_704_067_200_000_000};
+    const i96s = [_]i128{1_704_067_200_000_000_000};
+    const bins = [_]C.Text{"\xff"};
+    const us = [_]C.Text{"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\xfe\xff"};
+    const ivs = [_]C.Text{&iv};
+
+    try s.write(s.ctx, .{ .tile = .{
+        .len = 1,
+        .columns = &.{
+            .{ .data = .{ .int = &ds } },
+            .{ .data = .{ .int = &tms } },
+            .{ .data = .{ .int = &tss } },
+            .{ .data = .{ .wide = &i96s } },
+            .{ .data = .{ .bytes = &bins } },
+            .{ .data = .{ .bytes = &us } },
+            .{ .data = .{ .bytes = &ivs } },
+        },
+    } });
+    try s.commit(s.ctx);
+    try std.testing.expectEqualStrings(
+        "d,tm,ts,i96,bin,u,iv\n" ++
+            "2024-01-01,01:02:03.456,2024-01-01 00:00:00.000000Z,2024-01-01 00:00:00.000000000,\"{\"\"base64\"\":\"\"/w==\"\"}\",00010203-0405-0607-0809-0a0b0c0dfeff,\"{\"\"months\"\":2,\"\"days\"\":5,\"\"millis\"\":1000}\"\n",
+        aw.written(),
+    );
+}

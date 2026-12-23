@@ -91,7 +91,7 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const meta = try p.footerFor(fields);
         const bound = try expressions.bindSyntax(p.arena, try lower.expression(node, 0), meta, p.diag);
-        const meaning = try exprMeaning(meta, bound);
+        const meaning = try exprMeaning(meta, bound, fields);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .value = bound },
@@ -391,13 +391,16 @@ pub const Programs = struct {
     }
 };
 
-fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
+fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr, fields: c.Schema) !c.Meaning {
     if (bound.isBoolean()) return .boolean;
     return switch (bound.typeOf()) {
         .dec => if (bound.isInt96())
             .int96
         else if (bound.decSpec()) |d|
-            .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
+            if (d.scale == 0 and !hasDecimalSource(bound, fields))
+                c.Meaning.int128
+            else
+                .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
         else
             return error.UnsupportedType,
         .i64 => if (bound.temporal()) |t| switch (t) {
@@ -431,6 +434,25 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
             .fixed => .{ .binary = .{ .fixed_len = if (bound.fixedLen()) |fl| std.math.cast(u32, fl) else null } },
             .uuid => .uuid,
             .interval => .interval,
+        },
+    };
+}
+
+/// True if `bound` mentions a real DECIMAL column, a decimal literal, or an explicit CAST AS DECIMAL.
+/// Keeps arithmetic over `int128` columns (e.g. `sum(i32) + 1`, presented to `core/expr` as DECIMAL(38,0))
+/// typed as `Meaning.int128` rather than DECIMAL(38,0).
+fn hasDecimalSource(e: ast.Expr, fields: c.Schema) bool {
+    return switch (e) {
+        .literal => |l| l == .dec,
+        .col_ref => |r| r.col_idx < fields.len and fields[r.col_idx].meaning == .decimal,
+        .binop => |b| hasDecimalSource(b.left.*, fields) or hasDecimalSource(b.right.*, fields),
+        .call => |call| call.func == .cast_dec or for (call.args) |arg| {
+            if (hasDecimalSource(arg.*, fields)) break true;
+        } else false,
+        .case_ => |cs| blk: {
+            for (cs.whens) |w| if (w.then) |then| if (hasDecimalSource(then.*, fields)) break :blk true;
+            if (cs.else_) |el| if (hasDecimalSource(el.*, fields)) break :blk true;
+            break :blk false;
         },
     };
 }

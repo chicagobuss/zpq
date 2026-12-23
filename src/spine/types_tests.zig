@@ -356,6 +356,32 @@ test "spine types: wide BIGINT sum answers in JSONL and refuses AggIntTooWide in
     try t.expectEqualStrings("{\"s\":24000000000000000000}\n", got);
 
     try t.expectError(error.AggIntTooWide, runParquet(a, sql, false, 2));
+
+    // `sum(i32) + 1` stays an integer (INT64 in Parquet), NOT DECIMAL(38,0), whereas `CAST(sum(i32) AS DECIMAL(10,0))` stays DECIMAL.
+    {
+        const s32 = [_]C.Field{.{ .name = "x", .meaning = C.Meaning.int32 }};
+        const xs = [_]i64{ 10, 20, 30 };
+        try writeParquetFile(a, tmp.dir, "sum_i32_expr.parquet", &s32, .{
+            .len = 3,
+            .columns = &.{.{ .data = .{ .int = &xs } }},
+        });
+        const p32 = try tmp.dir.realPathFileAlloc(futex_io, "sum_i32_expr.parquet", a);
+        defer a.free(p32);
+
+        const sql_int = try std.fmt.allocPrint(
+            a,
+            "SELECT sum(x) + 1 AS s1, CAST(sum(x) AS DECIMAL(10, 0)) AS sd FROM '{s}'",
+            .{p32},
+        );
+        defer a.free(sql_int);
+        const pq_int = try runParquet(a, sql_int, false, 1);
+        defer a.free(pq_int.bytes);
+        var meta = try metadata.open(a, pq_int.bytes);
+        defer meta.deinit(a);
+        try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+        try t.expect(decimal.kindFromSchema(&meta.schema.items[1]) == null);
+        try t.expect(decimal.kindFromSchema(&meta.schema.items[2]) != null);
+    }
 }
 
 test "spine types: drifted INT32 + nullable DOUBLE glob settles to DOUBLE, inexact INT64 refuses IntegerNotDouble" {

@@ -81,7 +81,22 @@ pub const RowGroup = struct {
             if (g.omits(plan, id) or id.index() >= g.rg.columns.items.len) continue;
             const cm = g.rg.columns.items[id.index()].meta_data orelse continue;
             const se = g.meta.settledSchema(cm.path_in_schema.items);
-            const value: usize = switch (cm.type) {
+            const value: usize = if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
+                const k = decimal.kindFromSchema(&se.?).?;
+                const narrow = k.precision <= 18;
+                const dst: usize = if (narrow) 8 else @sizeOf(i128);
+                if (g.meta.widened(cm.path_in_schema.items) != null) {
+                    // Widened/rescaled decimals go through decodeWriteColumnMaybeCoded (f64 view + exact + tile).
+                    break :blk 8 + @sizeOf(i128) + dst;
+                }
+                break :blk switch (cm.type) {
+                    .INT32 => 4 + dst,
+                    .INT64 => if (narrow) 8 else 8 + dst,
+                    .FIXED_LEN_BYTE_ARRAY => if (narrow) @as(usize, @sizeOf(i128) + 8) else @sizeOf(i128),
+                    .BYTE_ARRAY => @sizeOf(C.Text) + if (narrow) @as(usize, @sizeOf(i128) + 8) else @sizeOf(i128),
+                    else => @sizeOf(i128),
+                };
+            } else switch (cm.type) {
                 .BOOLEAN => 1,
                 .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
                 .INT64 => if (se != null and schema.isUnsignedInt64(se.?)) 8 + @sizeOf(i128) else 8,
@@ -180,6 +195,57 @@ pub const RowGroup = struct {
             const valid = try validity(a, c128.def_levels, c128.max_def, n);
             return .{ .valid = valid, .data = .{ .wide = c128.values } };
         }
+        if (settled_elem) |se| if (decimal.kindFromSchema(&se)) |k| {
+            const narrow = k.precision <= 18;
+            if (g.meta.widened(cm.path_in_schema.items) == null) {
+                // Exact-only decode: skip the unused f64 view altogether.
+                const chunk_opts = column_mod.chunkOptions(.{
+                    .encoded = codes,
+                    .any_dictionary = codes,
+                    .decimal_exact_only = true,
+                }, g.meta, cm);
+                const buf_off = want.start - @as(usize, @intCast(src.byte_origin));
+                if (buf_off + want.len > src.bytes.len) return error.BadRange;
+                const raw_chunk = src.bytes[buf_off..][0..want.len];
+                const levels = g.meta.storedLevels(cm.path_in_schema.items);
+                if (levels.max_rep != 0) return error.UnsupportedColumn;
+                const n_leaves: usize = std.math.cast(usize, cm.num_values) orelse return error.BadMetadata;
+                const exact_col: filter_eval.Batch.Column = switch (k.physical) {
+                    .INT32 => (if (codes) try decode.codedOrValues(i32, .i32, a, raw_chunk, cm, levels, n_leaves, chunk_opts, null) else null) orelse
+                        try decimal.decodeAggregateColumn(a, raw_chunk, cm.codec, levels, n_leaves, k, chunk_opts, null),
+                    .INT64 => (if (codes) try decode.codedOrValues(i64, .i64, a, raw_chunk, cm, levels, n_leaves, chunk_opts, null) else null) orelse
+                        try decimal.decodeAggregateColumn(a, raw_chunk, cm.codec, levels, n_leaves, k, chunk_opts, null),
+                    .FIXED_LEN_BYTE_ARRAY, .BYTE_ARRAY => .{
+                        .i128 = try decimal.decodeColumnAsI128WithOptions(a, raw_chunk, cm.codec, levels, n_leaves, k, chunk_opts),
+                    },
+                    else => return error.UnsupportedColumn,
+                };
+                const exact_rows = switch (exact_col) {
+                    inline else => |c| c.rowCount(),
+                };
+                if (exact_rows != g.segment.rows) return error.ColumnRowCountMismatch;
+                const exact_sliced = try exact_col.sliceRows(from, n);
+                return switch (exact_sliced) {
+                    inline .i32, .i64, .i128 => |col, tag| blk: {
+                        const valid = try validity(a, col.def_levels, col.max_def, n);
+                        if (col.codes) |list| {
+                            const d = @unionInit(filter_eval.Exact, @tagName(tag), col.dict);
+                            break :blk .{ .valid = valid, .data = .{ .dictionary = .{
+                                .values = try decimalPlain(a, narrow, d, &.{}),
+                                .codes = list,
+                            } } };
+                        }
+                        const v = @unionInit(filter_eval.Exact, @tagName(tag), col.values);
+                        break :blk .{ .valid = valid, .data = switch (try decimalPlain(a, narrow, v, valid)) {
+                            .int => |vals| .{ .int = vals },
+                            .wide => |vals| .{ .wide = vals },
+                            else => unreachable,
+                        } };
+                    },
+                    else => return error.UnsupportedColumn,
+                };
+            }
+        };
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
         const sliced = try all.sliceRows(from, n);
         if (settled_elem) |se| if (se.isNullType()) {

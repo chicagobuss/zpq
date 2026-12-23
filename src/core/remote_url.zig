@@ -95,6 +95,13 @@ pub const RedactedSlices = struct {
         };
     }
 
+    fn isQueryStop(c: u8) bool {
+        return c <= 0x20 or switch (c) {
+            '"', '\'', '`' => true,
+            else => false,
+        };
+    }
+
     fn isBackslashStop(s: []const u8, idx: usize) bool {
         if (s[idx] != '\\') return false;
         // Keep scanning across JSON `\uXXXX` and `\/` escapes inside a URL query, but stop before `\"`, `\'`, `\\`, etc.
@@ -121,7 +128,7 @@ pub const RedactedSlices = struct {
                     const is_u_q = s[j] == '\\' and j + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[j..], "\\u003f");
                     if (is_q or is_u_q) {
                         var end = if (is_u_q) j + 6 else j + 1;
-                        while (end < s.len and !isStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
+                        while (end < s.len and !isQueryStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
                         self.pos = end;
                         return s[start..j];
                     }
@@ -198,8 +205,8 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
 
     const redacted = try redactQueriesAlloc(
         testing.allocator,
-        "{\"inputs\":[\"https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=1\\u0026sig=SECRET\"]," ++
-            "\"sql\":\"SELECT * FROM 'https://evil.example/b.parquet?sig=SECRET2'\",\"keep\":\"s3://b/k?v=1\"}",
+        "{\"inputs\":[\"https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http\\u0026sig=SECRET\"]," ++
+            "\"sql\":\"SELECT * FROM 'https://evil.example/b.parquet?spr=https,http;a)b]c}d<e>&sig=SECRET2'\",\"keep\":\"s3://b/k?v=1\"}",
     );
     defer testing.allocator.free(redacted);
     try testing.expectEqualStrings(
@@ -207,4 +214,11 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
             "\"sql\":\"SELECT * FROM 'https://evil.example/b.parquet'\",\"keep\":\"s3://b/k?v=1\"}",
         redacted,
     );
+
+    const repro = try redactQueriesAlloc(
+        testing.allocator,
+        "FROM 'https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http&sig=SECRET' x",
+    );
+    defer testing.allocator.free(repro);
+    try testing.expectEqualStrings("FROM 'https://exampleaccount.blob.core.windows.net/c/a.parquet' x", repro);
 }

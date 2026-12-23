@@ -2613,7 +2613,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
     };
 
     const marker = "SAS_MARKER_DO_NOT_PRINT";
-    const sas = "sv=2023-11-03&sp=racwdl&sig=" ++ marker;
+    const sas = "sv=2023-11-03&sp=racwdl&spr=https,http&sig=" ++ marker;
     const base = "https://exampleaccount.blob.core.windows.net/ctr/";
     const good_clean = base ++ "good.parquet";
     const good_url = good_clean ++ "?" ++ sas;

@@ -516,7 +516,7 @@ test "Azure Blob: inline SAS stripped from Diag, Profiler trace, and mismatched 
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const sas_url = "https://testacct.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&sig=LEAK_CHECK_SAS_SECRET";
+    const sas_url = "https://testacct.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&spr=https,http&sig=LEAK_CHECK_SAS_SECRET";
     const clean_url = "https://testacct.blob.core.windows.net/ctr/f.parquet";
 
     // Diag.setInput strips the SAS query string.

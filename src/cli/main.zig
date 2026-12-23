@@ -2131,7 +2131,8 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     const marker = "SAS_MARKER_DO_NOT_PRINT";
-    const sas_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet?sv=2023-11-03&sig=" ++ marker;
+    const sas = "sv=2023-11-03&spr=https,http&sig=" ++ marker;
+    const sas_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet?" ++ sas;
     const clean_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet";
     try writeSummaryTo(&aw.writer, sas_url, 10, .{}, 1000);
     const json = aw.written();
@@ -2225,7 +2226,7 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
             var fake: zpq.io.fake_azure.FakeAzure = undefined;
             try fake.start(std.testing.allocator);
             defer fake.deinit();
-            fake.expected_sas = "sv=2023-11-03&sig=" ++ marker;
+            fake.expected_sas = sas;
             try fake.putBlob("ctr", "out.parquet", pq.items, null);
 
             const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);

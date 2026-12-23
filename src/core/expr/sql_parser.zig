@@ -13,16 +13,19 @@ const sql_names = @import("sql_names.zig");
 const sql_values = @import("sql_values.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const remote_url = @import("../remote_url.zig");
 const KeyDomain = @import("../join/lookup.zig").KeyDomain;
 
 // CLI machine diagnostics use the same parser messages without mixing prose into JSON stderr.
 pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
 /// Never inlined: its buffers would be in the frame of every function that reports, and some of those nest.
 pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    if (diagnostic_fn == null and sql_values.written.len == 0) return std.debug.print(fmt, args);
     var buffer: [8192]u8 = undefined;
     var shown: [8192]u8 = undefined;
-    const text = sql_values.asWritten(&shown, std.fmt.bufPrint(&buffer, fmt, args) catch return);
+    const raw = std.fmt.bufPrint(&buffer, fmt, args) catch return;
+    const step = if (sql_values.written.len > 0) sql_values.asWritten(&shown, raw) else raw;
+    const dst = if (step.ptr == shown[0..].ptr) &buffer else &shown;
+    const text = remote_url.redactQueriesBuf(dst, step);
     if (diagnostic_fn) |report| report(text) else std.debug.print("{s}", .{text});
 }
 

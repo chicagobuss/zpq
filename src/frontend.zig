@@ -916,6 +916,7 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
 
 fn decodeError(err: anyerror, diag: *const Diag) void {
     const at = diag.detail.decode;
+    const input = zpq.core.remote_url.stripQuery(at.input);
     var page_buf: [24]u8 = undefined;
     const page = if (at.page) |p| std.fmt.bufPrint(&page_buf, ", page {d}", .{p}) catch "" else "";
     if (err == error.UnsupportedEncoding) if (at.encoding) |encoding| {
@@ -923,7 +924,7 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
         diagnosticPrint("zpq query: cannot decode input file {s}\n" ++
             "  row group {d}, column `{s}`{s}:\n" ++
             "  unsupported encoding {s} (id {d}) (UnsupportedEncoding)\n", .{
-            at.input, at.row_group, at.column.get(), page, name, @backingInt(encoding),
+            input, at.row_group, at.column.get(), page, name, @backingInt(encoding),
         });
         return;
     };
@@ -939,11 +940,11 @@ fn decodeError(err: anyerror, diag: *const Diag) void {
             null;
         if (why) |text| return diagnosticPrint("zpq query: column `{s}` holds {d} in {s} (row group {d}),\n{s}" ++
             " SELECT, CAST the column to one type, and combine them with UNION ALL ({s})\n", .{
-            at.column.get(), value, at.input, at.row_group, text, @errorName(err),
+            at.column.get(), value, input, at.row_group, text, @errorName(err),
         });
     }
     diagnosticPrint("zpq query: cannot decode input file {s}\n  row group {d}, column `{s}`{s}:\n  {s} ({s})\n", .{
-        at.input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
+        input, at.row_group, at.column.get(), page, decodeCause(err), @errorName(err),
     });
 }
 
@@ -1068,11 +1069,11 @@ fn printDetail(diag: *const Diag) void {
             .{ @tagName(a.parser), name, a.hint },
         ),
         .schema_mismatch => |m| diagnosticPrint("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
-            m.first_input, m.file, diag.input.?, name, m.other.get(),
+            zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
         .column_types => |t| {
             diagnosticPrint("column `{s}` is {s} in {s} but {s} in {s}", .{
-                name, t.first_type, t.first_input, t.other_type, diag.input.?,
+                name, t.first_type, zpq.core.remote_url.stripQuery(t.first_input), t.other_type, zpq.core.remote_url.stripQuery(diag.input.?),
             });
             diagnosticPrint("{s}\n", .{switch (t.why) {
                 .types => ": one query cannot read both as one type;\n" ++
@@ -1140,12 +1141,12 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
     const basename: []const u8 = if (last_slash) |i| pattern[i + 1 ..] else pattern;
 
     if (std.mem.indexOfScalar(u8, dir_path, '*') != null) {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
 
     const names = local_fs.listFiles(arena, io, dir_path) catch {
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{dir_path});
+        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
         return error.OpenFailed;
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -1170,11 +1171,11 @@ fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) 
     const dir = dir_part orelse ".";
     const basename = std.fs.path.basenameWindows(pattern);
     if (std.mem.indexOfScalar(u8, dir, '*') != null) {
-        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{pattern});
+        diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
     const names = local_fs.listFiles(arena, io, dir) catch {
-        diagnosticPrint("zpq query: cannot open dir {s}\n", .{dir});
+        diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
         return error.OpenFailed;
     };
     var out: std.ArrayList([]const u8) = .empty;

@@ -733,7 +733,7 @@ pub fn validateAggregateSchemas(args: MultiAggArgs, metas: []const schema.FileMe
         Diag.setInput(args.diag, args.inputs[i].name, null);
         Diag.set(args.diag, meta0.schema.items[at].name, .{ .schema_mismatch = .{
             .file = i,
-            .first_input = args.inputs[0].name,
+            .first_input = @import("../remote_url.zig").stripQuery(args.inputs[0].name),
             .other = .of(m.schema.items[at].name),
         } });
         return error.SchemaMismatch;

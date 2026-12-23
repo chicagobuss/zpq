@@ -34,9 +34,20 @@ pub const Diag = struct {
     pub fn set(diag: ?*Diag, name: []const u8, detail: Detail) void {
         const d = diag orelse return;
         d.column.set(name);
-        d.detail = detail;
+        d.detail = sanitizeDetail(detail);
     }
 };
+
+fn sanitizeDetail(detail: Detail) Detail {
+    var out = detail;
+    switch (out) {
+        .schema_mismatch => |*m| m.first_input = remote_url.stripQuery(m.first_input),
+        .column_types => |*t| t.first_input = remote_url.stripQuery(t.first_input),
+        .decode => |*d| d.input = remote_url.stripQuery(d.input),
+        else => {},
+    }
+    return out;
+}
 
 /// A name copied into fixed storage, so it outlives the arenas of the query that failed. Truncated past the buffer.
 pub const Text = struct {

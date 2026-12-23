@@ -255,7 +255,7 @@ fn runWriteOver(
             Diag.setInput(args.diag, opened.inputs[i].name, null);
             Diag.set(args.diag, first.get(), .{ .schema_mismatch = .{
                 .file = i,
-                .first_input = opened.inputs[0].name,
+                .first_input = @import("../core/remote_url.zig").stripQuery(opened.inputs[0].name),
                 .other = other,
             } });
         }

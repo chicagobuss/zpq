@@ -143,6 +143,7 @@ pub const io = struct {
     pub const tls = @import("io/tls.zig");
     pub const sigv4 = @import("io/sigv4.zig");
     pub const azure_auth = @import("io/azure_auth.zig");
+    pub const fake_azure = if (@import("builtin").is_test) @import("io/fake_azure.zig") else struct {};
     pub const http = @import("io/http.zig");
     pub const s3 = @import("io/s3.zig");
     pub const pool = @import("io/pool.zig");

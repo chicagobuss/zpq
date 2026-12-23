@@ -142,7 +142,7 @@ pub fn resolveDecodeFailure(diag: ?*Diag, metas: []const schema.FileMetaData, in
         break;
     };
     d.detail = .{ .decode = .{
-        .input = inputs[file].name,
+        .input = @import("../remote_url.zig").stripQuery(inputs[file].name),
         .row_group = rg,
         .column = path,
         .page = site.page,
@@ -160,8 +160,7 @@ pub fn isDecodeError(err: anyerror) bool {
         "SizeMismatch",         "NegativeSize",               "MissingChunkBytes",        "UnexpectedEndOfChunk",
         "LevelOutOfRange",      "IntOutOfRange",              "PageLargerThanChunk",      "UnsupportedEncoding",
         "UnsupportedPageType",  "PageValueCountExceedsChunk", "DictionaryLargerThanPage", "UnsupportedCodec",
-        "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",
-        "IntegerNotBigint",
+        "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",         "IntegerNotBigint",
     };
     for (names) |n| if (std.mem.eql(u8, n, @errorName(err))) return true;
     return false;

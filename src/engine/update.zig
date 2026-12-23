@@ -141,7 +141,7 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     // result over the path the file this one would read is no longer the one there (checked before publishing).
     const lock_fd = local_fs.openRead(req.target) catch |err| {
         if (err == error.FileNotFound and std.mem.indexOfAny(u8, req.target, "*?[") != null) {
-            problem.set("UPDATE takes one file, not a pattern: {s}", .{req.target});
+            problem.set("UPDATE takes one file, not a pattern: {s}", .{@import("../core/remote_url.zig").stripQuery(req.target)});
             return error.UpdateRefused;
         }
         return err;
@@ -149,12 +149,12 @@ fn runCharged(footers: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, re
     defer local_fs.close(lock_fd);
     if (@import("builtin").os.tag == .windows) {
         if (!try local_fs.tryWindowsUpdateLock(lock_fd)) {
-            problem.set("another UPDATE of {s} is running", .{req.target});
+            problem.set("another UPDATE of {s} is running", .{@import("../core/remote_url.zig").stripQuery(req.target)});
             return error.UpdateRefused;
         }
     } else {
         if (std.posix.errno(std.posix.system.flock(lock_fd, std.posix.LOCK.EX | std.posix.LOCK.NB)) != .SUCCESS) {
-            problem.set("another UPDATE of {s} is running", .{req.target});
+            problem.set("another UPDATE of {s} is running", .{@import("../core/remote_url.zig").stripQuery(req.target)});
             return error.UpdateRefused;
         }
     }

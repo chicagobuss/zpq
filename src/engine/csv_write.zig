@@ -1787,7 +1787,7 @@ pub fn writeQuery(ctx: Context, args: QueryArgs, path: []const u8, out_path: []c
 /// A refusal's place and reason, for the frontend's message.
 pub fn describe(d: *Diag, args: QueryArgs, path: []const u8, err: anyerror, report: *const Report) void {
     const f = &report.failure;
-    d.input = path;
+    d.input = @import("../core/remote_url.zig").stripQuery(path);
     const reason: []const u8 = switch (err) {
         error.CsvMalformed => f.malformed.describe(),
         error.CsvFieldCount => "field count",

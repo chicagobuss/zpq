@@ -52,6 +52,8 @@ pub fn start(
     };
     errdefer s.free();
     if (plan.enough) |enough| {
+        // The loop for codes finds its groups by all of them.
+        std.debug.assert(plan.loop != .coded);
         for (enough.once) |table| {
             if (!(try table.from(step, products)).once) break;
         } else {

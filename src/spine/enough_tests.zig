@@ -14,7 +14,7 @@ const people = 700;
 
 /// `rows` finds many people more than once, some never, and has rows without any. Each person is there once in `people`,
 /// and in `twice` too but for one: that one is in the first row group and with another name in the last. Some have no
-/// name and no place, and one has no key.
+/// name and no place, and one has no key. Two have zeros of both signs in `d`.
 const Files = struct {
     arena: std.heap.ArenaAllocator,
     tmp: Tmp,
@@ -53,7 +53,7 @@ const Files = struct {
                 // Few names, so that many people have the same one.
                 name.* = if (i % 9 == 0) null else try std.fmt.allocPrint(a, "somebody with the name {d}", .{i % 40});
                 place.* = if (i % 9 == 0) null else @intCast(i % 7);
-                zero.* = @floatFromInt(i);
+                zero.* = if (i == 1) -0.0 else @floatFromInt(i);
             }
             try f.write(file, &.{ "k", "name", "place", "d" }, &.{ whole, .text, whole, .float64 }, .{ keys, names, places, zeros }, 100);
         }
@@ -176,7 +176,7 @@ const cases = [_]Case{
     // Where nobody was found this is 0 too, and then there is no name.
     .{ .sql = "SELECT coalesce(p.k, 0) AS k, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = coalesce(p.k, 0) GROUP BY coalesce(p.k, 0), p.name" },
     .{ .sql = "SELECT coalesce(p.k, 0) AS k, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k GROUP BY coalesce(p.k, 0), p.name" },
-    .{ .sql = "SELECT x.k, x.z, count(*) AS n FROM {rows} r LEFT JOIN (SELECT k, name, coalesce(name, 'nobody') AS z FROM {people}) x ON r.id = x.k GROUP BY x.name, x.z" },
+    .{ .sql = "SELECT x.name, x.z, count(*) AS n FROM {rows} r LEFT JOIN (SELECT k, name, coalesce(name, 'nobody') AS z FROM {people}) x ON r.id = x.k GROUP BY x.name, x.z" },
     // No key of a table is among them.
     .{ .sql = "SELECT p.name, p.place, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.place" },
     .{ .sql = "SELECT p.name, w.name AS place, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.name, w.name" },
@@ -187,11 +187,14 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, q.k AS other, q.name AS o, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k JOIN {people} q ON r.other = q.k GROUP BY p.k, p.name, q.k, q.name", .enough = .{ 2, 2 } },
     // Each half has a table of its own.
     .{ .sql = "SELECT k, name, count(*) AS n FROM (SELECT p.k, p.name FROM {rows} r JOIN {people} p ON r.id = p.k UNION ALL SELECT p.k, p.name FROM {rows} r JOIN {twice} p ON r.id = p.k) GROUP BY k, name" },
-    // Groups are there once, whatever file they come from.
-    .{ .sql = "SELECT g.k, g.n, g.low, count(*) AS rows FROM {rows} r JOIN (SELECT k, count(*) AS n, min(name) AS low FROM {twice} GROUP BY k) g ON r.id = g.k GROUP BY g.k, g.n, g.low", .enough = .{ 1, 1 } },
+    // Groups are there once, whatever file they come from, so this depends on no table.
+    .{ .sql = "SELECT g.k, g.n, g.low, count(*) AS rows FROM {rows} r JOIN (SELECT k, count(*) AS n, min(name) AS low FROM {twice} GROUP BY k) g ON r.id = g.k GROUP BY g.k, g.n, g.low", .enough = .{ 1, 0 } },
     .{ .sql = "SELECT id, n, count(*) AS m FROM (SELECT id, v, count(*) AS n FROM {rows} GROUP BY id, v) GROUP BY id, n" },
-    // Zeros of both signs are the same key.
+    // Zeros of both signs are the same key, but nothing else follows from that: neither whose zero it is nor its text.
     .{ .sql = "SELECT r.d, p.name, count(*) AS n FROM {rows} r JOIN {people} p ON r.d = p.d GROUP BY r.d, p.name" },
+    .{ .sql = "SELECT r.d, CAST(r.d AS VARCHAR) AS said, count(*) AS n FROM {rows} r GROUP BY r.d, CAST(r.d AS VARCHAR)" },
+    .{ .sql = "SELECT p.d, p.name, count(*) AS n FROM {rows} r JOIN {people} p ON CAST(r.d AS VARCHAR) = CAST(p.d AS VARCHAR) GROUP BY p.d, p.name" },
+    .{ .sql = "SELECT p.d, p.name, count(*) AS n FROM {rows} r LEFT JOIN {people} p ON CAST(r.d AS VARCHAR) = CAST(p.d AS VARCHAR) GROUP BY p.d, p.name" },
 };
 
 test "keys that follow from others: the groups are the same as by all keys" {

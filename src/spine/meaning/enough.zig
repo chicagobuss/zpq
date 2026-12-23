@@ -142,7 +142,7 @@ const Facts = struct {
         if (try found) |from|
             try f.add(.{ .from = from, .to = right, .once = id })
         else if (join.kind == .inner and !padded)
-            try f.add(.{ .from = try f.readBy(join.right_keys, right), .to = right, .once = id });
+            if (try f.readBy(join.right_keys, right)) |from| try f.add(.{ .from = from, .to = right, .once = id });
 
         // The same goes for what a row asks for. But if ON has another condition, it may have found something and
         // another row with the same key nothing.
@@ -150,7 +150,7 @@ const Facts = struct {
             if (try asked) |from|
                 try f.add(.{ .from = from, .to = right, .once = id })
             else if (!padded)
-                try f.add(.{ .from = try f.readBy(join.left_keys, left), .to = right, .once = id });
+                if (try f.readBy(join.left_keys, left)) |from| try f.add(.{ .from = from, .to = right, .once = id });
         }
 
         // Equal and of one type means the same.
@@ -170,7 +170,7 @@ const Facts = struct {
         const program = f.programs.of(id);
         if (program.does == .column) return input[program.does.column];
         const out = try f.new(1);
-        if (!padded) try f.add(.{ .from = try f.readBy(&.{id}, input), .to = out });
+        if (!padded) if (try f.readBy(&.{id}, input)) |from| try f.add(.{ .from = from, .to = out });
         return out[0];
     }
 
@@ -185,10 +185,17 @@ const Facts = struct {
         return out;
     }
 
-    /// All columns that these programs read.
-    fn readBy(f: *Facts, ids: []const c.ProgramId, input: []const Value) Error![]const Value {
+    /// All columns that these programs read, if what they give follows from them. It doesn't from a floating-point
+    /// number: zeros of both signs are one key of a GROUP BY, but not one text.
+    fn readBy(f: *Facts, ids: []const c.ProgramId, input: []const Value) Error!?[]const Value {
         var out: std.ArrayList(Value) = .empty;
-        for (ids) |id| for (f.programs.of(id).reads) |slot| try out.append(f.arena, input[slot]);
+        for (ids) |id| {
+            const program = f.programs.of(id);
+            for (program.reads, program.read_meanings) |slot, meaning| {
+                if (meaning == .float) return null;
+                try out.append(f.arena, input[slot]);
+            }
+        }
         return out.items;
     }
 
@@ -214,18 +221,24 @@ const Facts = struct {
         for (keys, given) |key, is| if (is) {
             out[key] = .itself;
         };
-        var more = true;
-        while (more) {
-            more = false;
-            next: for (f.list.items, 0..) |fact, i| {
-                for (fact.from) |value| if (out[value] == null) continue :next;
-                for (fact.to) |value| if (out[value] == null) {
-                    out[value] = .{ .fact = i };
-                    more = true;
-                };
-            }
-        }
+        // A join is asked only for what nothing else says, since its answer may be no.
+        while (f.learn(out, false) or f.learn(out, true)) {}
         return out;
+    }
+
+    /// What follows from what is known, by a fact that needs no join, or by the first one that does. False if nothing.
+    fn learn(f: *const Facts, how: []?How, joins: bool) bool {
+        var more = false;
+        next: for (f.list.items, 0..) |fact, i| {
+            if ((fact.once != null) != joins) continue;
+            for (fact.from) |value| if (how[value] == null) continue :next;
+            for (fact.to) |value| if (how[value] == null) {
+                how[value] = .{ .fact = i };
+                more = true;
+            };
+            if (joins and more) return true;
+        }
+        return more;
     }
 
     /// The joins that have to have each key once for this to be so. A fact comes after those that it needs, so this ends.

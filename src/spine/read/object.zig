@@ -163,16 +163,20 @@ pub const Object = struct {
         return .{ .store = try .open(t, path), .version = version, .len = len, .whole = whole };
     }
 
-    /// Fill `into` with the bytes from `start` on. The request itself lives in `a`.
+    /// Fill `into` with the bytes from `start` on. What the request itself needs beyond its usual size comes from `a`.
     pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
         if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
         if (obj.whole) |all| {
             @memcpy(into, all[start..][0..into.len]);
             return into;
         }
+        // The headers may arrive with 16 KB of the body behind them or alone. A request that was sent must not fail for
+        // want of that little memory: it would have to be sent again.
+        var usual: [64 << 10]u8 = undefined;
+        var request: std.heap.BufferFirstAllocator = .init(&usual, a);
         const range: Range = .{ .span = .{ .start = start, .len = into.len } };
         const part = switch (obj.store) {
-            inline else => |o| try o.get(a, range, obj.version, into),
+            inline else => |o| try o.get(request.allocator(), range, obj.version, into),
         };
         if (part.start != start or part.bytes.len != into.len or part.total != obj.len) return error.BadResponse;
         return part.bytes;

@@ -373,41 +373,93 @@ test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
     try std.testing.expect(pq_bytes.len >= 8 and std.mem.eql(u8, pq_bytes[0..4], "PAR1") and std.mem.eql(u8, pq_bytes[pq_bytes.len - 4 ..], "PAR1"));
 }
 
-test "spine cli: no way of writing Parquet takes a field out of its group" {
-    const a = std.testing.allocator;
+/// The columns and groups below `all[at]`, as in `st?{a? s?} id!`: `?` if they may be missing, `!` if not.
+fn writeFields(all: []const zpq.core.schema.SchemaElement, at: *usize, out: *std.Io.Writer) !void {
+    const count: usize = @intCast(all[at.*].num_children orelse return);
+    at.* += 1;
+    for (0..count) |i| {
+        const one = all[at.*];
+        if (i > 0) try out.writeByte(' ');
+        try out.print("{s}{s}", .{ one.name, if (one.repetition_type == .OPTIONAL) "?" else "!" });
+        if (one.num_children != null) {
+            try out.writeByte('{');
+            try writeFields(all, at, out);
+            try out.writeByte('}');
+        } else at.* += 1;
+    }
+}
+
+test "spine cli: Parquet keeps its groups, --columns takes fields out of them, and SQL makes a named field a column" {
     const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(dir_path);
     const out = try std.fs.path.join(a, &.{ dir_path, "out.parquet" });
-    defer a.free(out);
-    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    const lines = try std.fs.path.join(a, &.{ dir_path, "out.jsonl" });
+    var transport: spine.Transport = .{ .gpa = std.testing.allocator, .io = io, .env = .empty };
     defer transport.deinit();
 
     const nested = "ci/fixtures/parquet/struct_fields.parquet";
+    // `st.a` is a text here.
     const other = "ci/fixtures/parquet/struct_fields_text.parquet";
-    for ([_]struct { ?[]const u8, ?spine.FlagQuery, ?anyerror }{
-        // SQL, a copy of the whole file, flags, and files that differ in one field.
-        .{ "SELECT id, st.a FROM '" ++ nested ++ "' WHERE id < 5", null, error.UnsupportedColumn },
-        .{ "SELECT * FROM '" ++ nested ++ "'", null, error.UnsupportedColumn },
-        .{ null, .{ .inputs = &.{nested} }, error.UnsupportedColumn },
-        .{ null, .{ .inputs = &.{nested}, .columns = "st" }, error.UnsupportedColumn },
-        .{ null, .{ .inputs = &.{ nested, other }, .columns = "id,st.s" }, error.UnsupportedColumn },
-        .{ null, .{ .inputs = &.{ nested, other } }, error.SchemaMismatch },
-        .{ "SELECT id FROM '" ++ nested ++ "' WHERE st.a = 1", null, null },
+    const st = "st?{a? s? deep?{x? r!} f?}";
+    const all = "id! " ++ st ++ " req!{n! o?}";
+    // `count` and `sum(id)` of what is written, or the sum of `st.a` where it has no `id`.
+    const Wrote = struct { fields: []const u8, sum: []const u8 = "id", rows: []const u8 };
+    for ([_]struct { sql: ?[]const u8 = null, flags: ?spine.FlagQuery = null, wrote: anyerror!Wrote }{
+        .{
+            .sql = "SELECT id, st.a FROM '" ++ nested ++ "' WHERE id < 5",
+            .wrote = .{ .fields = "id! st.a?", .rows = "{\"n\":5,\"s\":10}\n" },
+        },
+        .{
+            .sql = "SELECT * FROM '" ++ nested ++ "'",
+            .wrote = .{ .fields = all, .rows = "{\"n\":300,\"s\":44850}\n" },
+        },
+        .{
+            .flags = .{ .inputs = &.{nested} },
+            .wrote = .{ .fields = all, .rows = "{\"n\":300,\"s\":44850}\n" },
+        },
+        .{
+            .flags = .{ .inputs = &.{nested}, .columns = "st" },
+            .wrote = .{ .fields = st, .sum = "st.a", .rows = "{\"n\":300,\"s\":20626}\n" },
+        },
+        // The files agree on this field, and it stays in its group.
+        .{
+            .flags = .{ .inputs = &.{ nested, other }, .columns = "id,st.s" },
+            .wrote = .{ .fields = "id! st?{s?}", .rows = "{\"n\":305,\"s\":44860}\n" },
+        },
+        // The files differ in one field, and that one is asked for too.
+        .{ .flags = .{ .inputs = &.{ nested, other } }, .wrote = error.SchemaMismatch },
+        .{
+            .sql = "SELECT id FROM '" ++ nested ++ "' WHERE st.a = 1",
+            .wrote = .{ .fields = "id!", .rows = "{\"n\":1,\"s\":1}\n" },
+        },
     }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.sql orelse case.flags.?.columns orelse "all columns"});
         var diag: zpq.core.diag.Diag = .{};
-        const ran = run(a, io, .{ .sql = case[0], .flags = case[1], .output = out, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
-        if (case[2]) |err| {
+        const ran = run(std.testing.allocator, io, .{ .sql = case.sql, .flags = case.flags, .output = out, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const wrote = case.wrote catch |err| {
             try std.testing.expectError(err, ran);
-            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out.parquet", .{}));
-        } else try ran;
+            var it = tmp.dir.iterate();
+            while (try it.next(io)) |entry| try std.testing.expectEqualStrings("out.jsonl", entry.name);
+            continue;
+        };
+        try ran;
+        const bytes = try tmp.dir.readFileAlloc(io, "out.parquet", a, .limited(1 << 20));
+        const meta = try zpq.core.parquet.metadata.open(a, bytes);
+        var fields: std.Io.Writer.Allocating = .init(a);
+        var at: usize = 0;
+        try writeFields(meta.schema.items, &at, &fields.writer);
+        try std.testing.expectEqualStrings(wrote.fields, fields.written());
+
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum({s}) AS s FROM '{s}'", .{ wrote.sum, out });
+        try run(std.testing.allocator, io, .{ .sql = sql, .output = lines, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        try std.testing.expectEqualStrings(wrote.rows, try tmp.dir.readFileAlloc(io, "out.jsonl", a, .limited(1 << 20)));
+        try tmp.dir.deleteFile(io, "out.parquet");
     }
-    // Only `id` is written.
-    const bytes = try tmp.dir.readFileAlloc(io, "out.parquet", a, .limited(1 << 20));
-    defer a.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "st.a") == null);
 }
 
 test "spine cli: scan_all disables read cuts and best_first, and --input-format csv reads non-.csv files with custom options" {

@@ -1712,3 +1712,105 @@ test "spine types: poisoned dictionary entry faults only when a kept non-NULL ro
     try t.expectEqual(@as(i64, 6), out2.data.int[1]);
     try t.expect(!C.isSet(out2.valid, 2));
 }
+
+test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "y", .meaning = C.Meaning.int32, .nullable = true },
+                .{ .name = "s", .meaning = .text, .nullable = true },
+                .{ .name = "x", .meaning = C.Meaning.int64, .nullable = true },
+            } };
+        }
+    };
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const n: usize = 130;
+    const dict_y = [_]i64{ 0, 2, 10, 15, 20, 99 };
+    const dict_s = [_]C.Text{ "Alpha", "beta", "alphabet", "gamma" };
+    const codes_y = try aa.alloc(u32, n);
+    const codes_s = try aa.alloc(u32, n);
+    const xs = try aa.alloc(i64, n);
+    const valid_y = try aa.alloc(u64, (n + 63) / 64);
+    @memset(valid_y, ~@as(u64, 0));
+    for (0..n) |i| {
+        codes_y[i] = @intCast(i % dict_y.len);
+        codes_s[i] = @intCast(i % dict_s.len);
+        xs[i] = @intCast(i);
+    }
+    // Row 1 is NULL in y with a poisoned out-of-range code; tile.keep also excludes row 7.
+    valid_y[0] &= ~@as(u64, 1 << 1);
+    codes_y[1] = std.math.maxInt(u32);
+    const keep = try aa.alloc(u64, (n + 63) / 64);
+    @memset(keep, ~@as(u64, 0));
+    keep[0] &= ~@as(u64, 1 << 7);
+    codes_y[7] = std.math.maxInt(u32);
+
+    const tile: C.Tile = .{
+        .len = n,
+        .keep = keep,
+        .columns = &.{
+            .{ .valid = valid_y, .data = .{ .dictionary = .{ .values = .{ .int = &dict_y }, .codes = codes_y } } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict_s }, .codes = codes_s } } },
+            .{ .data = .{ .int = xs } },
+        },
+    };
+
+    const Case = struct { sql: []const u8, expected: *const fn (usize, i64, C.Text, i64) bool };
+    const cases = [_]Case{
+        .{ .sql = "SELECT y, s, x FROM t WHERE y = 2", .expected = struct {
+            fn f(i: usize, y: i64, _: C.Text, _: i64) bool {
+                return i != 1 and i != 7 and y == 2;
+            }
+        }.f },
+        .{ .sql = "SELECT y, s, x FROM t WHERE y BETWEEN 10 AND 20 AND s LIKE 'alpha%'", .expected = struct {
+            fn f(i: usize, y: i64, s: C.Text, _: i64) bool {
+                return i != 1 and i != 7 and y >= 10 and y <= 20 and std.mem.startsWith(u8, s, "alpha");
+            }
+        }.f },
+        .{ .sql = "SELECT y, s, x FROM t WHERE y IN (2, 20) OR s = 'gamma'", .expected = struct {
+            fn f(i: usize, y: i64, s: C.Text, _: i64) bool {
+                if (i == 7) return false;
+                const left = i != 1 and (y == 2 or y == 20);
+                return left or std.mem.eql(u8, s, "gamma");
+            }
+        }.f },
+        .{ .sql = "SELECT y, s, x FROM t WHERE y IS NULL", .expected = struct {
+            fn f(i: usize, _: i64, _: C.Text, _: i64) bool {
+                return i == 1;
+            }
+        }.f },
+        // Mixed AND: tile-native y = 2 narrows before evaluating x + 1 > 20.
+        .{ .sql = "SELECT y, s, x FROM t WHERE y = 2 AND x + 1 > 20", .expected = struct {
+            fn f(i: usize, y: i64, _: C.Text, x: i64) bool {
+                return i != 1 and i != 7 and y == 2 and x + 1 > 20;
+            }
+        }.f },
+        // All-false tile-native conjunct short-circuits before x // 0 can fault.
+        .{ .sql = "SELECT y, s, x FROM t WHERE y = 999 AND x // 0 > 0", .expected = struct {
+            fn f(_: usize, _: i64, _: C.Text, _: i64) bool {
+                return false;
+            }
+        }.f },
+    };
+
+    for (cases) |tc| {
+        var programs: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &programs, .{ .describe = opened.describe }, tc.sql, .{});
+        const filter_id = bound.relations[1].does.rows.filter.?;
+        const out = try programs.evaluator().eval(filter_id, tile, scratch);
+        try t.expectEqual(@as(usize, 0), out.valid.len);
+        for (0..n) |i| {
+            const y = dict_y[i % dict_y.len];
+            const s = dict_s[i % dict_s.len];
+            try t.expectEqual(tc.expected(i, y, s, xs[i]), out.data.boolean[i]);
+        }
+    }
+}

@@ -28,6 +28,7 @@ pub const parquet = @import("output/parquet.zig");
 test {
     _ = json;
     _ = csv;
+    _ = @import("meaning/eval_tile.zig");
 }
 
 /// A query that is bound and planned, and can run as often as you like.

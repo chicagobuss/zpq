@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
+const eval_tile = @import("eval_tile.zig");
 const lp = @import("liteparser_c");
 const ast = @import("../../core/expr/ast.zig");
 const eval = @import("../../core/expr/eval.zig");
@@ -714,27 +715,51 @@ fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lea
         return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
     }
 
+    var effective_keep = tile.keep;
+    var active_filter: ?filter_ast.Filter = null;
+    if (program.does == .condition) {
+        const filter = program.does.condition;
+        if (try eval_tile.evaluateFilter(a, filter, program.reads, program.read_meanings, tile)) |col| return col;
+        switch (try eval_tile.narrowMixedAnd(a, filter, program.reads, program.read_meanings, tile)) {
+            .none => active_filter = filter,
+            .all_false => {
+                const rows = try a.alloc(bool, tile.len);
+                @memset(rows, false);
+                return .{ .data = .{ .boolean = rows } };
+            },
+            .narrowed => |narrow| {
+                effective_keep = narrow.mask;
+                active_filter = if (narrow.remaining.len == 1)
+                    narrow.remaining[0]
+                else
+                    .{ .and_filter = .{ .children = narrow.remaining } };
+            },
+        }
+    }
+
     const columns = try a.alloc(filter_eval.Batch.Column, program.reads.len);
     const lookup = try a.alloc(?usize, program.reads.len);
     for (program.reads, program.read_meanings, 0..) |slot, meaning, local| {
-        columns[local] = try batchColumn(a, tile.columns[slot], meaning, tile.len, tile.keep);
+        if (active_filter) |f| if (!filter_ast.reads(f, local)) {
+            lookup[local] = null;
+            continue;
+        };
+        columns[local] = try batchColumn(a, tile.columns[slot], meaning, tile.len, effective_keep);
         lookup[local] = local;
     }
     var kept = try Selection.init(a, tile.len);
-    if (tile.keep.len > 0) for (kept.mask, tile.keep) |*word, keep| {
+    if (effective_keep.len > 0) for (kept.mask, effective_keep) |*word, keep| {
         word.* &= keep;
     };
     const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
     switch (program.does) {
         .column, .coerce => unreachable,
         .value => |expr| return tileColumn(a, try eval.evalGroupKeyExpr(a, &batch, lookup, expr), program.field.meaning, tile.len),
-        .condition => |filter| {
+        .condition => {
             var passes = try Selection.init(a, tile.len);
             @memcpy(passes.mask, kept.mask);
-            try filter_eval.evaluate(filter, &batch, &passes, lookup, a);
-            const rows = try a.alloc(bool, tile.len);
-            for (rows, 0..) |*row, i| row.* = c.isSet(passes.mask, i);
-            return .{ .data = .{ .boolean = rows } };
+            try filter_eval.evaluate(active_filter.?, &batch, &passes, lookup, a);
+            return eval_tile.maskToBoolColumn(a, passes.mask, tile.len);
         },
     }
 }

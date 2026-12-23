@@ -739,6 +739,27 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     };
 }
 
+test "plan: a fixed attempt asks a store for one row group at a time, and as much at every limit" {
+    for ([_]?usize{ null, 64 << 10, 1 << 30 }) |memory| for ([_]usize{ 1, 8 }) |workers| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, "SELECT a FROM far", .{});
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = workers, .memory = memory });
+        for (plan.attempts) |attempt| {
+            const window = attempt.steps[0].op.read.window;
+            if (attempt.budget.fixed) {
+                try t.expectEqual(c.Window{ .jobs = 0, .segments = 1, .bytes = 1 << 20 }, window);
+            } else {
+                try t.expectEqual(8, window.jobs);
+                try t.expect(window.segments > workers and window.bytes >= 1 << 20);
+            }
+        }
+    };
+}
+
 test "plan: under a memory limit a file is read best first only if no other is read while rows go out" {
     const best = "SELECT a FROM t ORDER BY a LIMIT 5";
     const beside = "SELECT s.a FROM t JOIN (" ++ best ++ ") AS s ON t.a = s.a";

@@ -27,7 +27,8 @@ pub const Settings = struct {
 /// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
 const requests = 8;
 const ahead_bytes = 64 << 20;
-/// The same for an attempt whose sizes are fixed. Much less would mean very many requests.
+/// The same for an attempt whose sizes are fixed. Much less would mean very many requests. Nothing is read ahead there:
+/// how much of that is in at a time would depend on how fast it comes.
 const least_ahead_bytes = 1 << 20;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
@@ -249,11 +250,14 @@ const Planner = struct {
         return p.step(id, &.{}, .{ .read = .{
             .source = source.id,
             .columns = source.columns,
-            .window = if (p.sourceAt(source.id).remote) .{
+            .window = if (!p.sourceAt(source.id).remote) .{} else if (p.fixed) .{
+                .segments = 1,
+                .bytes = least_ahead_bytes,
+            } else .{
                 .jobs = requests,
                 .segments = p.workers + requests,
-                .bytes = if (p.fixed) least_ahead_bytes else std.math.clamp(p.peak / 2, least_ahead_bytes, ahead_bytes),
-            } else .{},
+                .bytes = std.math.clamp(p.peak / 2, least_ahead_bytes, ahead_bytes),
+            },
         } });
     }
 

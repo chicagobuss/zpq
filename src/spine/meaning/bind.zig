@@ -86,7 +86,7 @@ pub fn bindNode(
     const table = try b.query(root);
     if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
     for (table.columns) |name| try b.use(name, .presence);
-    try b.bindFilters(table.relation);
+    try b.bindFilters(table.relation, b.scalars.items);
     const wanted = try shape.wanted(arena, table.columns, b.schemaOf(table.relation), groups);
     const kept = try needed(arena, b.relations.items, table.relation, b.scalars.items);
     const places = try prune(arena, b.sources.items, kept.relations, kept.root, programs, wanted, b.scalars.items);
@@ -1270,10 +1270,10 @@ const Binder = struct {
     }
 
     /// Bind the conditions that have come together, now that no more will come. Binding them all again with each new one
-    /// would take the square of their number, in time and in memory.
-    fn bindFilters(b: *Binder, root: c.RelationId) !void {
+    /// would take the square of their number, in time and in memory. `scalars` are the subqueries that belong to `root`.
+    fn bindFilters(b: *Binder, root: c.RelationId, scalars: []const c.Bound.Scalar) !void {
         if (b.filters.count() == 0) return;
-        for (try reached(b.arena, b.relations.items, root, b.scalars.items), 0..) |is_wanted, i| {
+        for (try reached(b.arena, b.relations.items, root, scalars), 0..) |is_wanted, i| {
             if (!is_wanted) continue;
             const found = b.filters.getPtr(.of(i)) orelse continue;
             if (found.bound) continue;
@@ -2176,7 +2176,7 @@ const Binder = struct {
 
         const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
         const sub = try b.query(inner_copy);
-        try b.bindFilters(sub.relation); // as long as its own `filters` are there
+        try b.bindFilters(sub.relation, b.scalars.items[saved_scalars_len..]); // as long as its own `filters` are there
         for (sub.columns) |name| if (name.whole) return b.isGroup(sub.columns, name);
         if (sub.columns.len != 1) return error.SubqueryNotSupported;
         try b.use(sub.columns[0], .value);

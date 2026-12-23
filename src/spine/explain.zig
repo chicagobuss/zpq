@@ -11,11 +11,11 @@ pub const Explain = struct {
     pub fn meaning(e: Explain, b: c.Bound) !void {
         for (b.relations, 0..) |relation, id| {
             try e.out.print("{d}: ", .{id});
-            for (relation.inputs, 0..) |input, i| try e.out.print("{s}{d}", .{ if (i > 0) ", " else "", input });
+            for (relation.inputs, 0..) |input, i| try e.out.print("{s}{d}", .{ if (i > 0) ", " else "", input.index() });
             if (relation.inputs.len > 0) try e.out.writeAll(" -> ");
             switch (relation.does) {
                 .source => |source| {
-                    try e.out.print("{s} (", .{b.sources[source.id].name});
+                    try e.out.print("{s} (", .{b.sources[source.id.index()].name});
                     for (relation.schema, 0..) |field, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", field.name });
                     try e.out.writeAll(")");
                 },
@@ -37,8 +37,6 @@ pub const Explain = struct {
             for (attempt.edges) |edge| try e.out.print(", then attempt {d} if {s}", .{ edge.target, switch (edge.reason) {
                 .capacity => "memory runs out",
                 .proof => "the quick way turns out not to be allowed",
-                .duplicate_build_key => "a key that should be unique is not",
-                .unsorted => "the input is not in the order it promised",
             } });
             try e.out.writeAll("\n");
             for (attempt.phases, 0..) |phase, i| {
@@ -54,19 +52,18 @@ pub const Explain = struct {
         }
     }
 
-    fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.Id, from: bool) !void {
-        const one = attempt.steps[id];
-        try e.out.print("{s}[{d}] ", .{ if (from) "    from " else "    ", id });
+    fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.StepId, from: bool) !void {
+        const one = attempt.steps[id.index()];
+        try e.out.print("{s}[{d}] ", .{ if (from) "    from " else "    ", id.index() });
         switch (one.op) {
             .read => |read| {
-                const source = p.bound.sources[read.source];
+                const source = p.bound.sources[read.source.index()];
                 try e.out.print("{s} (", .{source.name});
-                for (read.columns, 0..) |column, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", source.schema[column].name });
+                for (read.columns, 0..) |column, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", source.schema[column.index()].name });
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
                 for (read.cuts) |cut| try e.leftOut(source, cut);
                 if (read.filter != null) try e.out.writeAll("; the filter asks no more than this");
-                if (read.window.may_stop_early) try e.out.writeAll("; may stop early");
             },
             else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {
                 .read => unreachable,
@@ -81,17 +78,15 @@ pub const Explain = struct {
                 .build => |build| {
                     try e.out.writeAll("table of ");
                     try e.list(build.keys);
-                    if (build.unique) try e.out.writeAll(", unique");
                 },
                 .probe => |probe| {
-                    try e.out.print("{s} join with [{d}] on ", .{ @tagName(probe.kind), probe.build });
+                    try e.out.print("{s} join with [{d}] on ", .{ @tagName(probe.kind), probe.build.index() });
                     try e.list(probe.keys);
                     if (probe.residual) |residual| try e.out.print(" and {s}", .{e.text(residual)});
                 },
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),
-                .limit => |cut| try e.sort(.{ .limit = cut.limit, .offset = cut.offset }),
-                .encode => try e.out.writeAll("encode"),
+                .limit => |plan| try e.sort(.{ .limit = plan.limit, .offset = plan.offset }),
                 .copy => try e.out.writeAll("copy"),
             },
         }
@@ -101,13 +96,12 @@ pub const Explain = struct {
     /// Something the reader can leave rows out by.
     fn leftOut(e: Explain, source: c.Source, one: c.Cut) !void {
         switch (one) {
-            .positions => |list_| try e.out.print(", only {d} rows", .{list_.len}),
-            .after_seal => |after| switch (after.target) {
-                .column => |id| try e.out.print(", {s} only as found in [{d}]", .{ source.schema[id].name, after.producer }),
-                .positions => try e.out.print(", only the rows found in [{d}]", .{after.producer}),
-            },
+            .keys_of => |keys_| try e.out.print(", {s} only as found in [{d}]", .{
+                source.schema[keys_.column.index()].name,
+                keys_.producer.index(),
+            }),
             .column => |column| {
-                const name = source.schema[column.id].name;
+                const name = source.schema[column.id.index()].name;
                 switch (column.set) {
                     .all => try e.out.print(", {s} is {s}null", .{ name, if (column.keep_null) "anything or " else "not " }),
                     .none => try e.out.print(", {s} is null", .{name}),
@@ -146,7 +140,7 @@ pub const Explain = struct {
         try e.list(p.project);
     }
 
-    fn group(e: Explain, by: []const c.Id, calls: []const c.Call) !void {
+    fn group(e: Explain, by: []const c.ProgramId, calls: []const c.Call) !void {
         try e.out.writeAll("group");
         if (by.len > 0) try e.out.writeAll(" by ");
         try e.list(by);
@@ -155,7 +149,7 @@ pub const Explain = struct {
         }
     }
 
-    fn join(e: Explain, kind: c.Join.Kind, left: []const c.Id, right: []const c.Id, residual: ?c.Id) !void {
+    fn join(e: Explain, kind: c.Join.Kind, left: []const c.ProgramId, right: []const c.ProgramId, residual: ?c.ProgramId) !void {
         try e.out.print("{s} join on ", .{@tagName(kind)});
         for (left, right, 0..) |l, r, i| try e.out.print("{s}{s} = {s}", .{ if (i > 0) " and " else "", e.text(l), e.text(r) });
         if (residual) |rest| try e.out.print("{s}{s}", .{ if (left.len > 0) " and " else "", e.text(rest) });
@@ -192,11 +186,11 @@ pub const Explain = struct {
         });
     }
 
-    fn list(e: Explain, ids: []const c.Id) !void {
+    fn list(e: Explain, ids: []const c.ProgramId) !void {
         for (ids, 0..) |id, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", e.text(id) });
     }
 
-    fn text(e: Explain, id: c.Id) []const u8 {
+    fn text(e: Explain, id: c.ProgramId) []const u8 {
         return e.programs.of(id).field.name;
     }
 };

@@ -7,8 +7,8 @@ const group = @import("group.zig");
 const rows = @import("rows.zig");
 const t = std.testing;
 
-fn column(_: *const anyopaque, id: c.Id, tile: c.Tile, _: c.Lease) anyerror!c.Column {
-    return tile.columns[id];
+fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerror!c.Column {
+    return tile.columns[id.index()];
 }
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = column };
 
@@ -20,13 +20,13 @@ const schema: c.Schema = &.{
     .{ .name = "sum(v)", .ty = .int, .nullable = true },
     .{ .name = "sum(d)", .ty = .double, .nullable = true },
 };
-const by_two: c.Step = .{ .relation = 0, .inputs = &.{}, .schema = schema, .op = .{ .group = .{
-    .keys = &.{ 0, 1 },
+const by_two: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .group = .{
+    .keys = &.{ .of(0), .of(1) },
     .calls = &.{
         .{ .kind = .count },
-        .{ .kind = .count, .arg = 2 },
-        .{ .kind = .sum, .arg = 2 },
-        .{ .kind = .sum, .arg = 3 },
+        .{ .kind = .count, .arg = .of(2) },
+        .{ .kind = .sum, .arg = .of(2) },
+        .{ .kind = .sum, .arg = .of(3) },
     },
 } } };
 
@@ -73,7 +73,7 @@ fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u
 }
 
 /// Feed segments of up to `per` rows to the workers, each worker's own in order, and seal.
-fn feed(store: c.Store, input: []const Row, per: usize, workers: usize, random: std.Random) !c.Outcome {
+fn feed(store: c.RunningStep, input: []const Row, per: usize, workers: usize, random: std.Random) !c.Outcome {
     var scratch: std.heap.ArenaAllocator = .init(t.allocator);
     defer scratch.deinit();
     const segments = std.math.divCeil(usize, input.len, per) catch unreachable;
@@ -89,7 +89,7 @@ fn feed(store: c.Store, input: []const Row, per: usize, workers: usize, random: 
                 var lent: std.heap.ArenaAllocator = .init(t.allocator);
                 defer lent.deinit();
                 const tile = try tileOf(lent.allocator(), some, segment, first);
-                const reply = try worker.take(worker.ctx, .{ .tile = tile });
+                const reply = try worker.tile(worker.ctx, tile);
                 switch (reply.flow) {
                     .not_proven => |reason| return .{ .not_proven = reason },
                     else => {},
@@ -190,7 +190,7 @@ fn expectValue(want: ?rows.Value, from: c.Column, i: usize) !void {
 /// Some of the calls of `by_two`, over all rows.
 fn withoutKeys(comptime from: usize, comptime to: usize) c.Step {
     const plan: c.GroupPlan = .{ .keys = &.{}, .calls = by_two.op.group.calls[from..to] };
-    return .{ .relation = 0, .inputs = &.{}, .schema = schema[2 + from .. 2 + to], .op = .{ .group = plan } };
+    return .{ .relation = .of(0), .inputs = &.{}, .schema = schema[2 + from .. 2 + to], .op = .{ .group = plan } };
 }
 
 test "without keys there is one group, over no rows too" {
@@ -240,8 +240,8 @@ fn small(a: std.mem.Allocator, step: c.Step, start: c.Start) !void {
 
 const by_name: c.Schema = &.{ schema[0], schema[2] };
 fn countOf(wanted: usize) c.Step {
-    const plan: c.GroupPlan = .{ .keys = &.{0}, .calls = &.{.{ .kind = .count }}, .loop = .{ .candidates = wanted } };
-    return .{ .relation = 0, .inputs = &.{}, .schema = by_name, .op = .{ .group = plan } };
+    const plan: c.GroupPlan = .{ .keys = &.{.of(0)}, .calls = &.{.{ .kind = .count }}, .loop = .{ .candidates = wanted } };
+    return .{ .relation = .of(0), .inputs = &.{}, .schema = by_name, .op = .{ .group = plan } };
 }
 
 test "running out of memory anywhere in a grouping loses nothing" {
@@ -250,7 +250,7 @@ test "running out of memory anywhere in a grouping loses nothing" {
 }
 
 /// `texts[i]` stands `counts[i]` times in a segment of its own dictionary.
-fn countIn(store: c.Store, segment: u64, texts: []const c.Text, counts: []const usize, nulls: usize) !c.Reply {
+fn countIn(store: c.RunningStep, segment: u64, texts: []const c.Text, counts: []const usize, nulls: usize) !c.Reply {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -267,7 +267,7 @@ fn countIn(store: c.Store, segment: u64, texts: []const c.Text, counts: []const 
     };
     const tile: c.Tile = .{ .columns = &.{names_of}, .len = codes.items.len, .segment = segment };
     const worker = store.worker(store.ctx, segment % 2);
-    return worker.take(worker.ctx, .{ .tile = tile });
+    return worker.tile(worker.ctx, tile);
 }
 
 test "candidates are proven only if what was left out cannot win" {
@@ -308,7 +308,7 @@ test "candidates need a dictionary that names each text once, and count NULL as 
         try t.expectEqual(.proof, (try countIn(store, 0, &.{ "a", "b", "a" }, &.{ 1, 1, 1 }, 0)).flow.not_proven);
         const worker = store.worker(store.ctx, 0);
         const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .text = &.{ "a", "a" } } }}, .len = 2 };
-        try t.expectEqual(.proof, (try worker.take(worker.ctx, .{ .tile = plain })).flow.not_proven);
+        try t.expectEqual(.proof, (try worker.tile(worker.ctx, plain)).flow.not_proven);
     }
     const store = try start(countOf(2), &.{}, lease, 2, evaluator);
     defer store.deinit(store.ctx);
@@ -356,8 +356,8 @@ test "shared Accum owns NULL, overflow, exact double, and partial merges" {
 
     // Totals.mergePartial feeds finished partials directly into a Part without per-row Value tagging.
     const step_plan: c.GroupPlan = .{
-        .keys = &.{0},
-        .calls = &.{ .{ .kind = .count }, .{ .kind = .sum, .arg = 1 }, .{ .kind = .sum, .arg = 2 } },
+        .keys = &.{.of(0)},
+        .calls = &.{ .{ .kind = .count }, .{ .kind = .sum, .arg = .of(1) }, .{ .kind = .sum, .arg = .of(2) } },
     };
     const part_schema: c.Schema = &.{
         .{ .name = "k", .ty = .int },

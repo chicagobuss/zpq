@@ -1,19 +1,10 @@
-//! Parquet output sink implementing `contract.Sink` for raw whole-RG copy (battle query 8)
-//! and encoded `Tile` fallback.
+//! Rows into one Parquet file.
 //!
-//! Lives in `output/` — imports `core/parquet/frame.zig`, `core/writer/*`, and `work/rows.zig`.
-//! - When given `.frame` with `format == frame.format`, copies all compressed column chunks and
-//!   deep-clones `RowGroup` and source `SchemaElement` metadata INSIDE `write()` so zero
-//!   pointers into the reader's `FileMetaData`, `RowGroup`, or `Frame.bytes` survive `write()`.
-//! - When given `.tile`, buffers kept rows in `rows.RowSet` and encodes them via `core/writer/encoder.zig`.
-//! - Interleaves raw frames (by `ordinal`) and tile segments (by `Position.segment`) in exact
-//!   logical order across 1, 3, and 8 workers.
-//! - `staged = true`: `abort()` frees all staged state cleanly; `commit()` emits valid Parquet.
+//! A frame of the reader's own format goes in as it is, nothing decoded; its metadata is copied, so the reader may let
+//! go of it. Rows that come as tiles are encoded. Both take the place in the file that their segment has in the input.
 //!
-//! **Skeleton memory tradeoff (known loss to recover post-skeleton):** `ParquetSink` currently
-//! stages all raw row groups and buffered tiles in memory until `commit()`, then assembles the
-//! complete output file into `committed: []u8`. Fine for the skeleton's battle queries; a
-//! production sink should stream completed row groups directly to an output fd/writer.
+//! Until `commit` everything is held in memory, outside the query's memory limit, and `abort` leaves nothing behind.
+//! That is a known loss: finished row groups should go to the file as they come.
 const std = @import("std");
 const C = @import("../contract.zig");
 const rows = @import("../work/rows.zig");
@@ -46,7 +37,7 @@ pub const ParquetSink = struct {
     allocator: Allocator,
     out_schema: C.Schema,
     write_lock: std.Io.Mutex = .init,
-    /// Holds staged raw chunks and cloned metadata in memory until `commit()` (skeleton tradeoff).
+    /// Holds staged raw chunks and cloned metadata in memory until `commit()`.
     frame_arena: std.heap.ArenaAllocator,
     /// Deep-owned source Parquet schema captured on the first raw frame (preserves physical
     /// types such as INT32 / UTF8 / DECIMAL for raw-copied chunks).
@@ -109,7 +100,6 @@ pub const ParquetSink = struct {
             .tile => |t| {
                 _ = try self.tiles.append(t);
             },
-            .summary => return error.UnexpectedSummary,
         }
     }
 
@@ -410,7 +400,7 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Q8 raw whole-RG copy (with reader freed BEFORE commit! + zero-decode
+// Tests: raw whole-RG copy (with reader freed BEFORE commit! + zero-decode
 // byte-identical proof), mixed raw + tile segment ordering, empty output,
 // abort, and OOM at every allocation.
 // ---------------------------------------------------------------------------

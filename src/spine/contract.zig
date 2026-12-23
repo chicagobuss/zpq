@@ -1,7 +1,41 @@
 //! Shared vocabulary. Only the driver starts tasks, funds leases, retries and publishes.
 //! Implementations import this file. It imports no stage, file format or SQL parser.
+//!
+//! Words that stand for one thing everywhere:
+//!     segment   what one worker takes at a time and reads alone: a row group, a batch of CSV, a tile of a product
+//!     keeper    the step a phase ends in. It alone sees all of the phase's rows, or hands them out in order
+//!     drain     once every segment is in, each worker finishes its share of what the keeper holds
+//!     seal      then the keeper turns what it holds into a product that later phases read
+//!     tight     memory is nearly used up. The driver sees it, pauses the reader and lets one worker finish at a time
+//!     cut       something a reader may leave out. SQL's LIMIT and OFFSET go by their own names
 const std = @import("std");
-pub const Id = u32;
+
+/// A number into one of the query's lists. Each list has a type of its own, so a step's number can't be given where a
+/// relation's is asked for.
+pub const SourceId = Id("Bound.sources");
+pub const RelationId = Id("Bound.relations");
+pub const StepId = Id("Attempt.steps");
+/// A column of a source's schema. What a relation or a tile has in place n is its slot n, a plain number.
+pub const ColumnId = Id("Source.schema");
+/// An expression, which only the evaluator looks into.
+pub const ProgramId = Id("the evaluator's programs");
+
+fn Id(comptime list: []const u8) type {
+    return enum(u32) {
+        _,
+        /// What it counts. Without a use in here all five would be one type.
+        pub const into = list;
+
+        /// Inline, so that a list of known numbers stays a constant and isn't one on the stack of whoever wrote it.
+        pub inline fn of(n: usize) @This() {
+            return @fromBackingInt(@as(u32, @intCast(n)));
+        }
+        pub fn index(id: @This()) usize {
+            return @backingInt(id);
+        }
+    };
+}
+
 pub const Type = enum { boolean, int, double, text };
 pub const Field = struct { name: []const u8, ty: Type, nullable: bool = false };
 pub const Schema = []const Field;
@@ -47,25 +81,23 @@ pub const ColumnFacts = struct {
     distinct_upper: ?u64 = null, // non-NULL values
     bounds: ?Range = null, // enclosing bounds, possibly wider than the extrema
     has_nan: ?bool = null,
-    order: ?enum { unsorted, asc_nulls_first, asc_nulls_last, desc_nulls_first, desc_nulls_last } = null,
 };
 
-/// root and inputs index relations. Expression IDs name immutable programs.
-/// A shared relation may feed several consumers, including both sides of a join.
+/// Programs are immutable. A shared relation may feed several consumers, including both sides of a join.
 pub const Bound = struct {
     sources: []const Source,
     relations: []const Relation,
     evaluator: Evaluator,
-    root: Id,
+    root: RelationId,
     pub const Relation = struct {
-        inputs: []const Id,
+        inputs: []const RelationId,
         schema: Schema,
         /// Sources have no inputs. Joins take left then right. UNION ALL
         /// concatenates its inputs in order. All other operations are unary.
         does: union(enum) {
-            /// id indexes sources. Each schema slot maps to one original
-            /// source column. An empty projection still preserves row counts.
-            source: struct { id: Id, columns: []const Id },
+            /// Each schema slot maps to one original source column. An empty
+            /// projection still preserves row counts.
+            source: struct { id: SourceId, columns: []const ColumnId },
             rows: RowsPlan,
             group: Grouping,
             join: Join,
@@ -81,35 +113,36 @@ pub const Plan = struct {
     attempts: []const Attempt, // enter at zero, edges point strictly forward
 };
 pub const Attempt = struct {
-    steps: []const Step, // dependency order, IDs are indices
+    steps: []const Step, // dependency order
     phases: []const Phase,
-    root: Id,
     workers: usize,
     budget: Budget,
     edges: []const Edge = &.{},
 };
-pub const Reason = enum { proof, capacity, duplicate_build_key, unsorted };
-pub const Edge = struct { reason: Reason, target: Id };
+pub const Reason = enum { proof, capacity };
+/// target indexes Plan.attempts.
+pub const Edge = struct { reason: Reason, target: usize };
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,
 };
-/// The driver charges the allocator to one query budget. bytes describes
-/// available capacity at handoff, including any agreed window cap.
+/// The driver charges the allocator to one query budget. bytes promises
+/// nothing. For a reader it is the window it was planned with, for a step all
+/// that is free at the moment it starts.
 pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
-pub const Run = struct { plan: *const Plan, attempt: Id = 0, published: bool = false };
+pub const Run = struct { plan: *const Plan, attempt: usize = 0, published: bool = false };
 
 /// Arms concatenate in plan order. The driver numbers their segments in that
 /// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.
-pub const Phase = struct { arms: []const Arm, into: Id };
+pub const Phase = struct { arms: []const Arm, into: StepId };
 /// read names a source step or a product sealed by an earlier phase.
 /// Arm-local projections perform bound coercions before the shared sink.
-pub const Arm = struct { read: Id, steps: []const Id };
+pub const Arm = struct { read: StepId, steps: []const StepId };
 
 pub const Step = struct {
-    relation: Id,
-    /// Sealed producer step IDs in product order. Arm order wires the stream.
-    inputs: []const Id,
+    relation: RelationId,
+    /// Sealed producers in product order. Arm order wires the stream.
+    inputs: []const StepId,
     schema: Schema,
     op: Op,
     pub const Op = union(enum) {
@@ -123,27 +156,24 @@ pub const Step = struct {
         /// Streams in logical order. This ends the last phase unless copying.
         limit: LimitPlan,
         window: WindowPlan,
-        /// Supplied by output/. Encode tiles into frames before ordered
-        /// publication. The driver must bound how far workers can run ahead.
-        encode,
         copy,
     };
 };
 /// Filter first, then evaluate projections against the surviving input lanes.
 /// Empty project preserves the input. HAVING is a filter on completed groups
-/// before sorting. A final projection drops hidden sort columns after the cut.
+/// before sorting. A final projection drops hidden sort columns after LIMIT.
 pub const RowsPlan = struct {
-    filter: ?Id = null,
-    project: []const Id = &.{},
+    filter: ?ProgramId = null,
+    project: []const ProgramId = &.{},
 };
 pub const SortKey = struct {
-    expr: Id,
+    expr: ProgramId,
     direction: enum { asc, desc },
     nulls: enum { first, last },
 };
-/// In Bound, empty keys mean no ORDER BY. In a physical sort, apply the
-/// cut after ordering and before sealing. A plain sort with no keys or cut
-/// materializes reusable input, including a CTE with multiple readers.
+/// In Bound, empty keys mean no ORDER BY. In a physical sort, apply offset
+/// and limit after ordering and before sealing. A plain sort with neither
+/// keys nor limit materializes reusable input, including a CTE with multiple readers.
 pub const SortPlan = struct {
     keys: []const SortKey = &.{},
     limit: ?usize = null,
@@ -159,18 +189,18 @@ pub const LimitPlan = struct {
 /// A partition sum includes all peers and all other rows in the partition,
 /// even when it shares a sort with rank.
 pub const WindowPlan = struct {
-    partition: []const Id,
+    partition: []const ProgramId,
     order: []const SortKey,
     calls: []const WindowCall,
 };
-pub const WindowCall = union(enum) { rank, partition_sum: Id };
+pub const WindowCall = union(enum) { rank, partition_sum: ProgramId };
 pub const Call = struct {
     kind: enum { count, sum },
-    arg: ?Id = null, // absent only for count(*)
+    arg: ?ProgramId = null, // absent only for count(*)
 };
 /// Output columns are keys then calls, each in declaration order.
 pub const Grouping = struct {
-    keys: []const Id,
+    keys: []const ProgramId,
     calls: []const Call,
 
     pub fn plan(g: Grouping, loop: GroupPlan.Loop) GroupPlan {
@@ -187,7 +217,7 @@ pub const GroupPlan = struct {
         /// Recount with general on the same snapshot, including eligible NULLs.
         candidates: usize,
     };
-    keys: []const Id,
+    keys: []const ProgramId,
     calls: []const Call,
     loop: Loop = .general,
 };
@@ -196,43 +226,39 @@ pub const GroupPlan = struct {
 pub const Join = struct {
     pub const Kind = enum { inner, left, semi, anti, not_in };
     kind: Kind,
-    left_keys: []const Id,
-    right_keys: []const Id,
-    residual: ?Id = null,
+    left_keys: []const ProgramId,
+    right_keys: []const ProgramId,
+    residual: ?ProgramId = null,
 
-    pub fn build(j: Join, unique: bool) BuildPlan {
-        return .{ .keys = j.right_keys, .unique = unique };
+    pub fn build(j: Join) BuildPlan {
+        return .{ .keys = j.right_keys };
     }
 
-    pub fn probe(j: Join, build_id: Id) ProbePlan {
-        return .{ .build = build_id, .keys = j.left_keys, .kind = j.kind, .residual = j.residual };
+    pub fn probe(j: Join, table: StepId) ProbePlan {
+        return .{ .build = table, .keys = j.left_keys, .kind = j.kind, .residual = j.residual };
     }
 };
-pub const BuildPlan = struct { keys: []const Id, unique: bool = false };
+pub const BuildPlan = struct { keys: []const ProgramId };
 pub const ProbePlan = struct {
     /// Probe consumes the sealed table even when its reader started early.
-    build: Id,
-    keys: []const Id,
+    build: StepId,
+    keys: []const ProgramId,
     kind: Join.Kind,
     /// Evaluate on candidate pairs (probe columns then build columns) before padding.
-    residual: ?Id = null,
+    residual: ?ProgramId = null,
 };
 pub const ReadPlan = struct {
-    source: Id,
-    /// Preserve bound slot order. All column IDs below refer to the source.
-    columns: []const Id,
+    source: SourceId,
+    /// Preserve bound slot order.
+    columns: []const ColumnId,
     cuts: []const Cut = &.{},
     /// Only set when the static column cuts together imply this exact filter.
     /// If the entire chunk passes, READ may omit these filter-only columns
     /// and mark the tile. Otherwise lend every slot for ordinary evaluation.
-    filter: ?struct { program: Id, only: []const Id } = null,
+    filter: ?struct { program: ProgramId, only: []const ColumnId } = null,
     /// Raw is for identity copies. Forward a filtered frame only with proof
     /// of the whole predicate, including NULLs. Otherwise send tiles.
     mode: enum { decoded, codes, raw } = .decoded,
-    /// Opt in only on a path that can consume both the summary and tiles.
-    summary: ?Summary.Kind = null,
-    /// Preserve original coordinates through a sort for a pinned second read.
-    track_positions: bool = false,
     window: Window = .{},
 };
 pub const Window = struct {
@@ -241,11 +267,13 @@ pub const Window = struct {
     /// The driver starts this many concurrent pump calls independent of
     /// compute parallelism. Local and CSV readers need zero.
     jobs: usize = 0,
-    /// A hint for sizing lookahead. The keeper still certifies an early stop.
-    may_stop_early: bool = false,
 };
 
 pub const Text = []const u8;
+/// The order of text everywhere, byte by byte. For `std.mem.sort`.
+pub fn textBefore(_: void, a: Text, b: Text) bool {
+    return std.mem.lessThan(u8, a, b);
+}
 pub const Plain = union(enum) {
     boolean: []const bool,
     int: []const i64,
@@ -260,6 +288,10 @@ pub const Dictionary = struct {
     /// to one offer. Never identify a dictionary by a recycled buffer address.
     id: ?u64 = null,
 };
+/// The bits of a column or a tile, one for each lane. No bits at all means that every one is set.
+pub fn isSet(bits: []const u64, lane: usize) bool {
+    return bits.len == 0 or bits[lane / 64] >> @intCast(lane % 64) & 1 != 0;
+}
 pub const Column = struct {
     /// Set bits are present. Empty means all present. Never read an absent lane.
     valid: []const u64 = &.{},
@@ -294,11 +326,7 @@ pub const Tile = struct {
     first: u64 = 0,
     keep: []const u64 = &.{}, // empty means all kept
     /// The matching rows step skips this predicate and clears the proof on use.
-    passed_filter: ?Id = null,
-    /// Source-local positions survive compaction and sort. A single-source
-    /// read can derive them from segment and first until the first reorder
-    /// or renumbering. Store one per retained lane. Stream order stays separate.
-    origins: ?struct { source: Id, positions: []const Position } = null,
+    passed_filter: ?ProgramId = null,
 
     pub fn position(t: Tile, lane: usize) !Position {
         std.debug.assert(lane < t.len);
@@ -316,23 +344,7 @@ pub const Frame = struct {
     bytes: []const u8 = &.{},
     chunks: []const []const u8 = &.{},
 };
-/// A summary replaces an entire, fully qualifying span. Advance the cursor
-/// by rows from first, even for one run. Fall back to tiles if proof fails.
-/// The driver stamps segment as for Tile. first_rows are segment offsets.
-pub const Summary = struct {
-    pub const Kind = enum { histogram, stats };
-    segment: u64,
-    first: u64,
-    rows: u64,
-    data: union(Kind) {
-        /// One projected key. NULL has its own invalid lane. Counts sum
-        /// to rows. First offsets preserve first-seen order across workers.
-        histogram: struct { values: Column, counts: []const u64, first_rows: []const u64 },
-        /// One entry per projected column. Only exact statistics qualify.
-        stats: []const struct { null_count: u64, extrema: ?Range, has_nan: ?bool = null },
-    },
-};
-pub const Offer = union(enum) { tile: Tile, frame: Frame, summary: Summary };
+pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.
 pub const Membership = union(enum) {
@@ -401,49 +413,41 @@ pub const KeySet = union(enum) {
     membership: Membership,
 };
 
-/// Intersect all cuts on a read, including repeated columns. Zero cuts
-/// impose no restriction. An empty key or position set selects no values.
+/// What a reader may leave out. A row has to pass every cut on its read,
+/// including repeated columns. An empty key set selects no values.
 /// Only discard proven misses on a drop-safe edge.
 /// A LEFT or ANTI miss still needs its probe row. If NULL or NaN can pass,
 /// excluding non-NULL or finite values alone cannot prove a chunk empty.
 pub const Cut = union(enum) {
     column: struct {
-        id: Id,
+        id: ColumnId,
         set: KeySet,
         keep_null: bool, // none + true means IS NULL
     },
-    /// Sorted unique coordinates within this pinned source, across paths.
-    /// Return exactly these lanes before further cuts, including on partial pages.
-    positions: []const Position,
-    /// Plan only. Wait for this sealed input before fetching. Resolve lookup
-    /// keys or candidate groups (including NULL) to a column cut, or sorted
-    /// origins from stored rows to positions on the same pinned source.
-    after_seal: struct { producer: Id, target: union(enum) { column: Id, positions } },
+    /// Plan only. The keys that an earlier phase will have sealed, a join
+    /// table's or the candidate groups'. The driver makes it a column cut
+    /// before it opens the reader.
+    keys_of: struct { producer: StepId, column: ColumnId },
 };
 
-/// Return only additional restrictions in source coordinates for this arm.
-/// Intersect with all earlier cuts. A tighter cut may replace a weaker one.
-/// The driver owns or copies borrowed updates before a worker reuses them.
-/// Reader snapshots are immutable through the last user, including pumps.
 pub const Feedback = struct {
-    cuts: []const Cut = &.{},
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
 };
 /// The next physical row of this reader's segment. Advance only after
 /// consuming the whole offer, including every match and LEFT pad. Use
-/// first + len for masked tiles and first + rows for summaries.
+/// first + len for masked tiles too.
 pub const Cursor = struct { segment: usize, row: u64 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
-/// The driver resolves plan.cuts into initial feedback before starting
-/// any pumps. Later feedback can only narrow these bounds.
+/// The driver resolves plan.cuts before opening the reader. The resolved
+/// cuts stay immutable through deinit, including all workers and pumps.
 pub const Open = *const fn (
     ctx: ?*anyopaque,
     lease: Lease,
     source: Source,
     plan: ReadPlan,
     workers: usize,
-    initial: Feedback,
+    initial: []const Cut,
 ) anyerror!Reader;
 pub const Reader = struct {
     ctx: *anyopaque,
@@ -492,7 +496,7 @@ pub const Reader = struct {
     /// Wake all waiters, stop admitting ranges and let pumps exit. Preserve
     /// active borrows until returned. While paused, segment and nextTile
     /// release the caller's borrow and return true and null respectively.
-    /// Neither reply establishes EOF. Save cursors without calling endBlock.
+    /// Neither reply establishes EOF. Save cursors without calling endSegment.
     /// After joining workers and pumps, call pause(false) once. Resume in
     /// segment order without lookahead or pumps. A tentative segment resumed
     /// from zero can be past EOF. A cursor at segment end yields null again.
@@ -510,8 +514,6 @@ pub const Reader = struct {
 };
 
 /// The driver owns the backing lease through the last consuming step.
-/// Sealing must retain requested Tile.origins in result order even when
-/// the stored stream renumbers its segments and rows.
 pub const StoredRows = struct { tiles: []const Tile };
 /// A sealed table can lend selected groups in requested order without
 /// materializing every row. Scratch comes from the consumer's lease.
@@ -537,7 +539,7 @@ pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: 
 /// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };
 
-/// For take, endBlock and resumeWork, consume output synchronously before
+/// For tile, frame, more and endSegment, consume output synchronously before
 /// acting on flow. On more the input remains borrowed across resume calls.
 /// A data error is terminal. Drain has separate rules below.
 pub const Reply = struct {
@@ -548,16 +550,16 @@ pub const Reply = struct {
     /// Failure to deliver required output always counts.
     enough: ?u64 = null,
     output: ?Offer = null,
-    flow: union(enum) { next: Feedback, more, not_proven: Reason } = .{ .next = .{} },
+    flow: union(enum) { next, more, not_proven: Reason } = .next,
 };
 /// The binder owns immutable programs for the query lifetime. Workers may
 /// call concurrently. Evaluate only kept lanes, preserving input indices.
 /// A result borrows the tile and the caller's scratch until either expires.
 pub const Evaluator = struct {
     ctx: *const anyopaque,
-    evaluate: *const fn (*const anyopaque, Id, Tile, Lease) anyerror!Column,
+    evaluate: *const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!Column,
 
-    pub fn eval(e: Evaluator, program: Id, tile: Tile, scratch: Lease) !Column {
+    pub fn eval(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !Column {
         return e.evaluate(e.ctx, program, tile, scratch);
     }
 };
@@ -572,19 +574,26 @@ pub const Start = *const fn (
     lease: Lease,
     workers: usize,
     evaluator: Evaluator,
-) anyerror!Store;
-pub const Store = struct {
+) anyerror!RunningStep;
+/// Steps are written as plain structs with functions of these names, which
+/// stage.zig turns into this.
+pub const RunningStep = struct {
     ctx: *anyopaque,
-    worker: *const fn (*anyopaque, usize) Worker,
+    worker: *const fn (*anyopaque, usize) StepWorker,
     seal: *const fn (*anyopaque) anyerror!Outcome,
     deinit: *const fn (*anyopaque) void,
 };
-pub const Worker = struct {
+/// One worker's state in one step.
+pub const StepWorker = struct {
     ctx: *anyopaque,
-    take: *const fn (*anyopaque, Offer) anyerror!Reply,
-    resumeWork: *const fn (*anyopaque) anyerror!Reply,
-    endBlock: *const fn (*anyopaque, u64) anyerror!Reply,
-    /// Drain only coordinates keeper state. Return next with empty feedback,
+    tile: *const fn (*anyopaque, Tile) anyerror!Reply,
+    /// Only a step that can use undecoded chunks takes one.
+    frame: *const fn (*anyopaque, Frame) anyerror!Reply,
+    /// Asked for as long as the last reply said more.
+    more: *const fn (*anyopaque) anyerror!Reply,
+    /// The worker has given this step all of the segment.
+    endSegment: *const fn (*anyopaque, u64) anyerror!Reply,
+    /// Drain only coordinates keeper state. Return next,
     /// more for another round, or not_proven. Worker order cannot define row
     /// order. The driver must reject output with error.UnexpectedDrainOutput.
     /// Each round calls every keeper worker once. The driver joins all calls,
@@ -601,21 +610,19 @@ pub const Sink = struct {
     commit: *const fn (*anyopaque) anyerror!void,
     abort: *const fn (*anyopaque) void,
 };
-pub const Bind = *const fn ([]const u8, Lease) anyerror!Bound;
-pub const Choose = *const fn (*const Bound, Lease) anyerror!Plan;
 
 test "a step can evaluate a bound projection without knowing its representation" {
     const Programs = struct {
         slot: usize,
-        fn lookup(ctx: *const anyopaque, id: Id, tile: Tile, _: Lease) !Column {
+        fn lookup(ctx: *const anyopaque, id: ProgramId, tile: Tile, _: Lease) !Column {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
-            if (id != 42) return error.UnknownExpression;
+            if (id != ProgramId.of(42)) return error.UnknownExpression;
             return tile.columns[self.slot];
         }
     };
     const programs: Programs = .{ .slot = 1 };
     const evaluator: Evaluator = .{ .ctx = &programs, .evaluate = Programs.lookup };
-    const rows: RowsPlan = .{ .project = &.{42} };
+    const rows: RowsPlan = .{ .project = &.{.of(42)} };
     const tile: Tile = .{ .len = 1, .columns = &.{
         .{ .data = .{ .boolean = &.{true} } },
         .{ .data = .{ .int = &.{19} } },
@@ -623,7 +630,7 @@ test "a step can evaluate a bound projection without knowing its representation"
     const scratch: Lease = .{ .allocator = std.testing.failing_allocator, .bytes = 0 };
     const column = try evaluator.eval(rows.project[0], tile, scratch);
     try std.testing.expectEqual(19, column.data.int[0]);
-    try std.testing.expectError(error.UnknownExpression, evaluator.eval(0, tile, scratch));
+    try std.testing.expectError(error.UnknownExpression, evaluator.eval(.of(0), tile, scratch));
 }
 
 test "equal sort keys keep segment order across reversed arrivals and fanout" {
@@ -642,32 +649,42 @@ test "equal sort keys keep segment order across reversed arrivals and fanout" {
 
 test "choosing a loop preserves bound join sides, residual and aggregate arguments" {
     const relation: Bound.Relation = .{
-        .inputs = &.{ 1, 2 },
+        .inputs = &.{ .of(1), .of(2) },
         .schema = &.{},
-        .does = .{ .join = .{ .kind = .left, .left_keys = &.{7}, .right_keys = &.{9}, .residual = 11 } },
+        .does = .{ .join = .{ .kind = .left, .left_keys = &.{.of(7)}, .right_keys = &.{.of(9)}, .residual = .of(11) } },
     };
     const join = relation.does.join;
-    const build = join.build(false);
-    const probe = join.probe(5);
-    try std.testing.expectEqual(9, build.keys[0]);
-    try std.testing.expectEqual(7, probe.keys[0]);
-    try std.testing.expectEqual(5, probe.build);
+    const build = join.build();
+    const probe = join.probe(.of(5));
+    try std.testing.expectEqual(ProgramId.of(9), build.keys[0]);
+    try std.testing.expectEqual(ProgramId.of(7), probe.keys[0]);
+    try std.testing.expectEqual(StepId.of(5), probe.build);
     try std.testing.expectEqual(.left, probe.kind);
-    try std.testing.expectEqual(11, probe.residual.?);
+    try std.testing.expectEqual(ProgramId.of(11), probe.residual.?);
 
-    const group: Grouping = .{ .keys = &.{3}, .calls = &.{.{ .kind = .sum, .arg = 4 }} };
+    const group: Grouping = .{ .keys = &.{.of(3)}, .calls = &.{.{ .kind = .sum, .arg = .of(4) }} };
     const chosen = group.plan(.coded);
     try std.testing.expect(chosen.loop == .coded);
-    try std.testing.expectEqual(3, chosen.keys[0]);
-    try std.testing.expectEqual(4, chosen.calls[0].arg.?);
+    try std.testing.expectEqual(ProgramId.of(3), chosen.keys[0]);
+    try std.testing.expectEqual(ProgramId.of(4), chosen.calls[0].arg.?);
 }
 
 test "the candidate count includes skipped ranks and the second fold is general" {
-    const group: Grouping = .{ .keys = &.{1}, .calls = &.{.{ .kind = .count }} };
-    const cut: SortPlan = .{ .limit = 10, .offset = 3 };
-    const first = group.plan(.{ .candidates = try std.math.add(usize, cut.limit.?, cut.offset) });
+    const group: Grouping = .{ .keys = &.{.of(1)}, .calls = &.{.{ .kind = .count }} };
+    const sort: SortPlan = .{ .limit = 10, .offset = 3 };
+    const first = group.plan(.{ .candidates = try std.math.add(usize, sort.limit.?, sort.offset) });
     try std.testing.expectEqual(13, first.loop.candidates);
     try std.testing.expect(group.plan(.general).loop == .general);
+}
+
+test "a number into one list is no number into another" {
+    const all = [_]type{ SourceId, RelationId, StepId, ColumnId, ProgramId };
+    comptime for (all, 0..) |x, i| for (all[i + 1 ..]) |y| std.debug.assert(x != y);
+    try std.testing.expectEqual(7, StepId.of(7).index());
+    // Were `of` an ordinary call, this would not be a constant, and a function that returns such a list would return
+    // a place on its own stack.
+    const list = &[_]ColumnId{.of(3)};
+    comptime std.debug.assert(list[0] == ColumnId.of(3));
 }
 
 test "a repeat scan needs a known version for every path" {
@@ -695,7 +712,6 @@ test "source facts follow the full schema and may be unknown" {
                 .null_count = 1,
                 .distinct_upper = 3,
                 .bounds = .{ .double = .{ .lower = 1, .upper = 4 } },
-                .order = .asc_nulls_last,
             }},
         } };
         const column = source.facts.?.columns[0];
@@ -704,98 +720,35 @@ test "source facts follow the full schema and may be unknown" {
     }
 }
 
-test "a range and sealed keys can narrow one read with later NULL-preserving feedback" {
+test "a range and sealed keys narrow one read while preserving requested NULLs" {
     comptime {
-        const plan: ReadPlan = .{ .source = 0, .columns = &.{ 7, 2 }, .cuts = &.{
-            .{ .column = .{ .id = 2, .set = .{ .range = .{ .int = .{ .lower = 200, .upper = 399 } } }, .keep_null = false } },
-            .{ .after_seal = .{ .producer = 3, .target = .{ .column = 7 } } },
+        const plan: ReadPlan = .{ .source = .of(0), .columns = &.{ .of(7), .of(2) }, .cuts = &.{
+            .{ .column = .{ .id = .of(2), .set = .{ .range = .{ .int = .{ .lower = 200, .upper = 399 } } }, .keep_null = false } },
+            .{ .keys_of = .{ .producer = .of(3), .column = .of(7) } },
         } };
-        const initial: Feedback = .{ .cuts = &.{
+        const initial: []const Cut = &.{
             plan.cuts[0],
-            .{ .column = .{ .id = 7, .set = .{ .keys = .{ .text = &.{ "", "x" } } }, .keep_null = true } },
-        } };
-        const next: Feedback = .{ .cuts = &.{
-            .{ .column = .{ .id = 7, .set = .{ .range = .{ .text = .{ .upper = "x" } } }, .keep_null = true } },
-        } };
-        std.debug.assert(initial.cuts[1].column.id == plan.cuts[1].after_seal.target.column);
-        std.debug.assert(next.cuts[0].column.keep_null and initial.cuts[1].column.set.keys.text[0].len == 0);
+            .{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .text = &.{ "", "x" } } }, .keep_null = true } },
+        };
+        std.debug.assert(initial[1].column.id == plan.cuts[1].keys_of.column);
+        std.debug.assert(initial[1].column.keep_null and initial[1].column.set.keys.text[0].len == 0);
     }
 }
 
 test "proof of a filter preserves slot numbers when a column is omitted" {
     comptime {
         const read: ReadPlan = .{
-            .source = 0,
-            .columns = &.{ 7, 3 },
-            .cuts = &.{.{ .column = .{ .id = 7, .set = .all, .keep_null = false } }},
-            .filter = .{ .program = 9, .only = &.{7} },
+            .source = .of(0),
+            .columns = &.{ .of(7), .of(3) },
+            .cuts = &.{.{ .column = .{ .id = .of(7), .set = .all, .keep_null = false } }},
+            .filter = .{ .program = .of(9), .only = &.{.of(7)} },
         };
         const tile: Tile = .{
             .len = 1,
             .passed_filter = read.filter.?.program,
             .columns = &.{ .{ .data = .omitted }, .{ .data = .{ .int = &.{42} } } },
         };
-        std.debug.assert(tile.passed_filter == 9 and tile.columns[1].data.int[0] == 42);
-    }
-}
-
-test "a summary advances by physical rows and carries either counts or exact statistics" {
-    comptime {
-        const run: Offer = .{ .summary = .{
-            .segment = 2,
-            .first = 7,
-            .rows = 1_000_000,
-            .data = .{ .histogram = .{
-                .values = .{ .data = .{ .int = &.{4} } },
-                .counts = &.{1_000_000},
-                .first_rows = &.{7},
-            } },
-        } };
-        const stats: Offer = .{ .summary = .{
-            .segment = 2,
-            .first = 7,
-            .rows = 1_000_000,
-            .data = .{ .stats = &.{.{ .null_count = 0, .extrema = .{ .int = .{ .lower = 4, .upper = 4 } } }} },
-        } };
-        std.debug.assert(run.summary.data.histogram.counts.len == 1 and run.summary.first + run.summary.rows == 1_000_007);
-        std.debug.assert(stats.summary.data.stats[0].extrema.?.int.upper == 4);
-    }
-}
-
-test "encoding is a worker step before the copy keeper" {
-    comptime {
-        const ops = [_]Step.Op{ .{ .read = .{ .source = 0, .columns = &.{0} } }, .encode, .copy };
-        const phase: Phase = .{ .arms = &.{.{ .read = 0, .steps = &.{1} }}, .into = 2 };
-        std.debug.assert(ops[phase.arms[0].steps[0]] == .encode and ops[phase.into] == .copy);
-    }
-}
-
-test "early stop is independent of pump count and the driver owns pressure" {
-    comptime {
-        const window: Window = .{ .jobs = 4, .may_stop_early = true };
-        std.debug.assert(window.may_stop_early and window.jobs == 4 and !(Window{}).may_stop_early);
-        std.debug.assert(!@hasField(Budget, "progress_bytes") and !@hasField(Window, "progress_bytes"));
-        std.debug.assert(!@hasField(ReadPlan, "pressure") and !@hasField(Reply, "tight"));
-    }
-}
-
-test "a sealed winner keeps its source coordinates after the stream is renumbered" {
-    comptime {
-        const source_row: Position = .{ .segment = 5, .row = 93 };
-        const stored: StoredRows = .{ .tiles = &.{.{
-            .columns = &.{},
-            .len = 1,
-            .origins = .{ .source = 2, .positions = &.{source_row} },
-        }} };
-        const winner = stored.tiles[0];
-        const plan: ReadPlan = .{
-            .source = 2,
-            .columns = &.{4},
-            .cuts = &.{.{ .after_seal = .{ .producer = 3, .target = .positions } }},
-        };
-        const cut: Cut = .{ .positions = winner.origins.?.positions };
-        std.debug.assert(plan.source == winner.origins.?.source and cut.positions[0].row == 93);
-        std.debug.assert((winner.position(0) catch unreachable).segment == 0 and cut.positions[0].segment == 5);
+        std.debug.assert(tile.passed_filter == ProgramId.of(9) and tile.columns[1].data.int[0] == 42);
     }
 }
 
@@ -817,7 +770,7 @@ test "a sealed text build lends its key set directly to a column cut" {
             .index = "stub",
             .key_set = .{ .keys = .{ .text = &.{ "", "tea" } } },
         };
-        const cut: Cut = .{ .column = .{ .id = 7, .set = table.key_set, .keep_null = false } };
+        const cut: Cut = .{ .column = .{ .id = .of(7), .set = table.key_set, .keep_null = false } };
         std.debug.assert(cut.column.set.keys.text[0].len == 0 and !cut.column.keep_null);
         const unknown: JoinTable = .{ .rows = table.rows, .index = table.index };
         std.debug.assert(unknown.key_set == .all);

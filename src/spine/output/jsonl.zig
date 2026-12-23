@@ -34,20 +34,19 @@ pub const Sink = struct {
         const tile = switch (offer) {
             .tile => |t| t,
             .frame => return error.UnexpectedFrame,
-            .summary => return error.UnexpectedSummary,
         };
         if (tile.columns.len != self.schema.len) return error.SchemaMismatch;
         const w = self.writer;
 
         for (0..tile.len) |r| {
-            if (!isKept(tile.keep, r)) continue;
+            if (!C.isSet(tile.keep, r)) continue;
             try w.writeByte('{');
             for (self.schema, tile.columns, 0..) |field, col, ci| {
                 if (ci > 0) try w.writeByte(',');
                 try w.writeByte('"');
                 try json_string.writeJsonString(w, field.name);
                 try w.writeAll("\":");
-                if (!isValid(col.valid, r)) {
+                if (!C.isSet(col.valid, r)) {
                     try w.writeAll("null");
                 } else {
                     try writeCell(w, col, r);
@@ -102,16 +101,6 @@ fn writeJsonTextQuoted(w: *std.Io.Writer, s: C.Text) !void {
     try w.writeByte('"');
     try json_string.writeJsonText(w, s);
     try w.writeByte('"');
-}
-
-inline fn isValid(valid: []const u64, row: usize) bool {
-    if (valid.len == 0) return true;
-    return (valid[row / 64] >> @intCast(row % 64)) & 1 != 0;
-}
-
-inline fn isKept(keep: []const u64, row: usize) bool {
-    if (keep.len == 0) return true;
-    return (keep[row / 64] >> @intCast(row % 64)) & 1 != 0;
 }
 
 // ---------------------------------------------------------------------------

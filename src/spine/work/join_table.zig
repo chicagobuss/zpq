@@ -1,9 +1,7 @@
-//! Immutable join build index for the execution spine.
+//! The index a join looks its keys up in, made once from every row of one side.
 //!
-//! Imports only `std`, `../contract.zig`, and `rows.zig`. Once sealed, a
-//! `JoinIndex` is strictly read-only across concurrent probes and retries.
-//! Future RIGHT/FULL joins would track per-probe matched build rows on
-//! `ProbeStore` rather than mutating this index.
+//! After it is sealed nothing changes it, so any number of joins may read it at the same time. Which of its
+//! rows found a partner is not kept here: that belongs to one join, and two joins may share this index.
 const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
@@ -13,11 +11,6 @@ pub const Bucket = struct {
     hash: u64 = 0,
     first_pos: u32 = 0,
     count: u32 = 0,
-};
-
-pub const BuildOutcome = union(enum) {
-    ok: *JoinIndex,
-    duplicate_build_key,
 };
 
 /// Read-only hash index over build rows ordered by input `Position`.
@@ -32,7 +25,6 @@ pub const JoinIndex = struct {
     row_count: usize,
     non_null_key_rows: usize,
     has_null_key: bool,
-    unique: bool,
     /// Always carries `schema.len` typed columns (even at 0 rows) so LEFT JOIN
     /// can gather NULL-padded rows without a separate empty-build path.
     payload_tile: C.Tile,
@@ -46,11 +38,10 @@ pub const JoinIndex = struct {
         alloc: Allocator,
         schema: C.Schema,
         key_count: usize,
-        require_unique: bool,
         payload: *const R.RowSet,
         keys: ?*const R.RowSet,
         perm: []const usize,
-    ) !BuildOutcome {
+    ) !*JoinIndex {
         const row_count = perm.len;
         if (row_count > std.math.maxInt(u32)) return error.TooManyBuildRows;
 
@@ -65,7 +56,6 @@ pub const JoinIndex = struct {
             .row_count = row_count,
             .non_null_key_rows = 0,
             .has_null_key = false,
-            .unique = require_unique,
             .payload_tile = .{ .columns = &.{}, .len = 0 },
             .key_tile = .{ .columns = &.{}, .len = 0 },
             .tile_storage = .{.{ .columns = &.{}, .len = 0 }},
@@ -79,7 +69,7 @@ pub const JoinIndex = struct {
         idx.tile_storage = .{idx.payload_tile};
         if (row_count == 0) {
             idx.key_set = .none;
-            return .{ .ok = idx };
+            return idx;
         }
 
         const kset = keys orelse return error.KeyCountMismatch;
@@ -129,10 +119,6 @@ pub const JoinIndex = struct {
                     break;
                 }
                 if (g.hash == h and R.equal(ksrc, r, ksrc, g.rep, .distinct)) {
-                    if (require_unique) {
-                        idx.deinit();
-                        return .duplicate_build_key;
-                    }
                     next[g.tail] = @intCast(r);
                     g.tail = @intCast(r);
                     g.count += 1;
@@ -202,15 +188,11 @@ pub const JoinIndex = struct {
                 sorted[ti] = idx.key_tile.columns[0].data.text[g.rep];
                 ti += 1;
             }
-            std.mem.sortUnstable(C.Text, sorted, {}, textBefore);
+            std.mem.sortUnstable(C.Text, sorted, {}, C.textBefore);
             idx.key_set = .{ .keys = .{ .text = sorted } };
         }
 
-        return .{ .ok = idx };
-    }
-
-    fn textBefore(_: void, x: C.Text, y: C.Text) bool {
-        return std.mem.lessThan(u8, x, y);
+        return idx;
     }
 
     pub fn isSingleIntKey(self: *const JoinIndex) bool {

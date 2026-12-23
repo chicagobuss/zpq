@@ -1,15 +1,8 @@
-//! Sort step (`Op.sort`: ORDER BY direction/nulls, LIMIT, OFFSET; empty keys = hold in input order).
+//! ORDER BY with LIMIT and OFFSET. Without keys it keeps the order of the input, for rows that are read more than once.
 //!
-//! Always holds and seals its rows (`Outcome.sealed` `.rows` tiles, `<= 256` rows each).
-//! When `plan.limit != null`, each worker keeps a bounded top-(`offset +| limit`) buffer with an
-//! O(1) cutoff check and periodic compaction so high-cardinality ORDER BY ... LIMIT queries never
-//! materialize all input rows. `seal` sorts `(worker, row)` references directly across workers
-//! without duplicating worker buffers, and releases key and row buffers as soon as tiles are built.
-//! When `plan.keys.len == 0`, preserves logical input order via `Position.before` (used to
-//! materialize reusable inputs such as a CTE read multiple times).
-//!
-//! Matches `contract.Start` and `stage.store`, backed by `work/rows.zig`.
-//! Imports only `std`, `../contract.zig`, `../stage.zig`, and `rows.zig` — never sees Parquet or SQL.
+//! With a limit, a worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops
+//! the rest, and from then on it compares every row with the last one it kept. Sealing sorts references to all workers'
+//! rows, not the rows. Rows that are equal in every key come out in the order of the input.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -21,11 +14,6 @@ const min_compact_slack: usize = 64;
 
 comptime {
     _ = @as(C.Start, start);
-}
-
-fn comparePos(a: C.Position, b: C.Position) std.math.Order {
-    if (a.segment != b.segment) return std.math.order(a.segment, b.segment);
-    return std.math.order(a.row, b.row);
 }
 
 fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!void {
@@ -82,7 +70,7 @@ pub const SortStore = struct {
                     if (o != .eq) return o;
                 }
             }
-            return comparePos(pos, w.rows.?.positions.items[cutoff]);
+            return if (pos.before(w.rows.?.positions.items[cutoff])) .lt else .gt;
         }
 
         fn compact(w: *Worker, cap: usize) !void {
@@ -374,7 +362,7 @@ pub fn start(
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .sort => |s| s,
         else => return error.InvalidStepOp,
@@ -412,7 +400,7 @@ pub fn start(
         .workers = ws,
         .out_arena = std.heap.ArenaAllocator.init(a),
     };
-    return stage.store(SortStore, self);
+    return stage.running(SortStore, self);
 }
 
 // ---------------------------------------------------------------------------
@@ -422,14 +410,14 @@ pub fn start(
 // ---------------------------------------------------------------------------
 
 const ColEval = struct {
-    fn eval(_: *const anyopaque, id: C.Id, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
-        if (id == 99) {
+    fn eval(_: *const anyopaque, id: C.ProgramId, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
+        if (id == C.ProgramId.of(99)) {
             const src = tile.columns[0];
             const out = try scratch.allocator.alloc(i64, tile.len);
             for (src.data.int, out) |v, *o| o.* = -v;
             return .{ .valid = src.valid, .data = .{ .int = out } };
         }
-        return tile.columns[id];
+        return tile.columns[id.index()];
     }
 };
 const col_eval: C.Evaluator = .{ .ctx = &col_eval, .evaluate = ColEval.eval };
@@ -441,11 +429,11 @@ fn runSortScenario(a: Allocator) !void {
         .{ .name = "v", .ty = .double, .nullable = true },
     };
     const keys = [_]C.SortKey{
-        .{ .expr = 0, .direction = .desc, .nulls = .last },
-        .{ .expr = 1, .direction = .asc, .nulls = .first },
+        .{ .expr = .of(0), .direction = .desc, .nulls = .last },
+        .{ .expr = .of(1), .direction = .asc, .nulls = .first },
     };
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .sort = .{ .keys = &keys, .limit = 5, .offset = 1 } },
@@ -463,7 +451,7 @@ fn runSortScenario(a: Allocator) !void {
         .{ .data = .{ .double = &t2_v } },
     };
     const w2 = st.worker(st.ctx, 2);
-    _ = try w2.take(w2.ctx, .{ .tile = .{ .columns = &t2_cols, .len = 2, .segment = 2, .first = 0 } });
+    _ = try w2.tile(w2.ctx, .{ .columns = &t2_cols, .len = 2, .segment = 2, .first = 0 });
 
     const dict1 = [_]C.Text{ "alpha", "gamma" };
     const t1_k = [_]i64{ 20, 10, 20 };
@@ -475,7 +463,7 @@ fn runSortScenario(a: Allocator) !void {
         .{ .data = .{ .double = &t1_v } },
     };
     const w1 = st.worker(st.ctx, 1);
-    _ = try w1.take(w1.ctx, .{ .tile = .{ .columns = &t1_cols, .len = 3, .segment = 1, .first = 0 } });
+    _ = try w1.tile(w1.ctx, .{ .columns = &t1_cols, .len = 3, .segment = 1, .first = 0 });
 
     const dict0 = [_]C.Text{ "beta", "alpha" };
     const t0_k = [_]i64{ 10, 999, 10, 0 };
@@ -490,7 +478,7 @@ fn runSortScenario(a: Allocator) !void {
         .{ .data = .{ .double = &t0_v } },
     };
     const w0 = st.worker(st.ctx, 0);
-    _ = try w0.take(w0.ctx, .{ .tile = .{ .columns = &t0_cols, .len = 4, .segment = 0, .first = 0, .keep = &t0_keep } });
+    _ = try w0.tile(w0.ctx, .{ .columns = &t0_cols, .len = 4, .segment = 0, .first = 0, .keep = &t0_keep });
 
     const out = try st.seal(st.ctx);
     const tiles = out.sealed.rows.tiles;
@@ -516,9 +504,9 @@ fn runBoundedCompactionScenario(a: Allocator) !void {
         .{ .name = "k", .ty = .int },
         .{ .name = "s", .ty = .text },
     };
-    const keys = [_]C.SortKey{.{ .expr = 0, .direction = .desc, .nulls = .last }};
+    const keys = [_]C.SortKey{.{ .expr = .of(0), .direction = .desc, .nulls = .last }};
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .sort = .{ .keys = &keys, .limit = 5, .offset = 2 } },
@@ -542,7 +530,7 @@ fn runBoundedCompactionScenario(a: Allocator) !void {
             .{ .data = .{ .int = &ks } },
             .{ .data = .{ .text = &ss } },
         };
-        _ = try w.take(w.ctx, .{ .tile = .{ .columns = &cols, .len = 50, .segment = @intCast(ti), .first = 0 } });
+        _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 50, .segment = @intCast(ti), .first = 0 });
     }
     const out = try st.seal(st.ctx);
     const t = out.sealed.rows.tiles[0];
@@ -604,9 +592,9 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
         .{ .name = "id", .ty = .int },
         .{ .name = "payload", .ty = .text },
     };
-    const keys = [_]C.SortKey{.{ .expr = 0, .direction = .desc, .nulls = .last }};
+    const keys = [_]C.SortKey{.{ .expr = .of(0), .direction = .desc, .nulls = .last }};
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .sort = .{ .keys = &keys, .limit = 5, .offset = 0 } },
@@ -637,7 +625,7 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
             .{ .data = .{ .text = &ps } },
         };
         const w = st.worker(st.ctx, ti % 2);
-        _ = try w.take(w.ctx, .{ .tile = .{ .columns = &cols, .len = 250, .segment = @intCast(seg), .first = 0 } });
+        _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 250, .segment = @intCast(seg), .first = 0 });
     }
 
     const out = try st.seal(st.ctx);
@@ -653,7 +641,7 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
 test "sort: empty keys seals rows in logical Position order (reusable CTE materialization)" {
     const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .sort = .{} },
@@ -664,9 +652,9 @@ test "sort: empty keys seals rows in logical Position order (reusable CTE materi
     const s2 = [_]i64{ 50, 60 };
     const s0 = [_]i64{ 10, 20 };
     const s1 = [_]i64{ 30, 40 };
-    _ = try st.worker(st.ctx, 2).take(st.worker(st.ctx, 2).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s2 } }}, .len = 2, .segment = 2 } });
-    _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 } });
-    _ = try st.worker(st.ctx, 1).take(st.worker(st.ctx, 1).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 } });
+    _ = try st.worker(st.ctx, 2).tile(st.worker(st.ctx, 2).ctx, .{ .columns = &.{.{ .data = .{ .int = &s2 } }}, .len = 2, .segment = 2 });
+    _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 });
+    _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 });
 
     const out = try st.seal(st.ctx);
     try std.testing.expectEqualSlices(i64, &.{ 10, 20, 30, 40, 50, 60 }, out.sealed.rows.tiles[0].columns[0].data.int);
@@ -674,9 +662,9 @@ test "sort: empty keys seals rows in logical Position order (reusable CTE materi
 
 test "sort: computed key via Evaluator, limit 0, offset past end, and empty input" {
     const schema = [_]C.Field{.{ .name = "k", .ty = .int }};
-    const keys = [_]C.SortKey{.{ .expr = 99, .direction = .asc, .nulls = .last }};
+    const keys = [_]C.SortKey{.{ .expr = .of(99), .direction = .asc, .nulls = .last }};
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .sort = .{ .keys = &keys, .limit = 10 } },
@@ -695,28 +683,28 @@ test "sort: computed key via Evaluator, limit 0, offset past end, and empty inpu
         defer st.deinit(st.ctx);
         const w = st.worker(st.ctx, 0);
         const ks = [_]i64{ 3, 1, 9, 2 };
-        _ = try w.take(w.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 4 } });
+        _ = try w.tile(w.ctx, .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 4 });
         const out = try st.seal(st.ctx);
         try std.testing.expectEqualSlices(i64, &.{ 9, 3, 2, 1 }, out.sealed.rows.tiles[0].columns[0].data.int);
     }
 
     // Offset past end seals empty rows
     {
-        const s_off: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &keys, .limit = 5, .offset = 10 } } };
+        const s_off: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &keys, .limit = 5, .offset = 10 } } };
         const st = try start(s_off, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 1, col_eval);
         defer st.deinit(st.ctx);
         const ks = [_]i64{ 1, 2, 3 };
-        _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 3 } });
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 3 });
         try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
     }
 
     // Ordered sort with limit = 0 seals empty rows
     {
-        const s0: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &keys, .limit = 0 } } };
+        const s0: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &keys, .limit = 0 } } };
         const st = try start(s0, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 2, col_eval);
         defer st.deinit(st.ctx);
         const ks = [_]i64{ 1, 2 };
-        _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 2 } });
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 2 });
         try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
     }
 }

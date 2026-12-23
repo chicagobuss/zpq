@@ -11,7 +11,7 @@ const rows = @import("rows.zig");
 const groups = @import("groups.zig");
 const stage = @import("../stage.zig");
 
-pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
     const s = try a.create(Candidates);
     errdefer a.destroy(s);
@@ -29,7 +29,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     s.kept.list[0] = .{};
     s.kept.list[0] = try .init(a, s.plan, step.schema);
     for (s.workers) |*w| w.kept = try .init(a, s.plan, step.schema);
-    return stage.store(Candidates, s);
+    return stage.running(Candidates, s);
 }
 
 const Candidates = struct {

@@ -44,11 +44,11 @@ pub const Query = struct {
 
     /// The names and types of the answer's columns.
     pub fn schema(q: *const Query) c.Schema {
-        return q.bound.relations[q.bound.root].schema;
+        return q.bound.relations[q.bound.root.index()].schema;
     }
 
     /// Run it, and say which of the plan's attempts gave the answer.
-    pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !c.Id {
+    pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !usize {
         var state: c.Run = .{ .plan = &q.plan };
         try drive.run(.{ .allocator = allocator, .open = read.open, .transport = q.transport, .start = work.start }, &state, sink);
         return state.attempt;

@@ -52,12 +52,12 @@ const Fixture = struct {
             .created_by = null,
             .row_groups = .empty,
         };
-        return (cuts.Segment{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg } }).judge(&.{list});
+        return (cuts.Segment{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg } }).judge(list);
     }
 
     fn expect(f: Fixture, want: cuts.Verdict, set: Set, keep_null: bool) !void {
-        const cut: C.Cut = .{ .column = .{ .id = 0, .set = set, .keep_null = keep_null } };
-        try std.testing.expectEqual(want, try f.judge(&.{cut}));
+        const cut: C.Cut = .{ .column = .{ .id = .of(0), .set = set, .keep_null = keep_null } };
+        try std.testing.expectEqual(want, f.judge(&.{cut}));
     }
 };
 
@@ -146,37 +146,21 @@ test "spine read: text and boolean cuts, and several cuts together" {
     try b.expect(.some, .{ .keys = .{ .boolean = &.{true} } }, false);
 
     const range: C.Range = .{ .text = .{ .lower = "b" } };
-    const from: C.Cut = .{ .column = .{ .id = 0, .set = .{ .range = range }, .keep_null = false } };
-    const key: C.Cut = .{ .column = .{ .id = 0, .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } };
-    try std.testing.expectEqual(.every, try f.judge(&.{}));
-    try std.testing.expectEqual(.every, try f.judge(&.{ from, from }));
-    try std.testing.expectEqual(.none, try f.judge(&.{ from, key }));
-    try std.testing.expectEqual(.none, try f.judge(&.{ from, .{ .positions = &.{} } }));
-    try std.testing.expectEqual(.some, try f.judge(&.{ from, .{ .positions = &.{.{ .segment = 0, .row = 3 }} } }));
+    const from: C.Cut = .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
+    const key: C.Cut = .{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } };
+    try std.testing.expectEqual(.every, f.judge(&.{}));
+    try std.testing.expectEqual(.every, f.judge(&.{ from, from }));
+    try std.testing.expectEqual(.none, f.judge(&.{ from, key }));
 }
 
-test "spine read: positions keep their rows alone, and awaited keys keep theirs in values and codes alike" {
+test "spine read: keys the plan waited for keep their rows in values and codes alike" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const at: C.Cut = .{ .positions = &.{
-        .{ .segment = 1, .row = 0 },
-        .{ .segment = 3, .row = 1 },
-        .{ .segment = 3, .row = 4 },
-    } };
-    const s: cuts.Segment = .{ .n = 3, .rows = 5 };
-    try std.testing.expectEqual(.some, s.judge(&.{&.{at}}));
-    try std.testing.expectEqual(.every, (cuts.Segment{ .n = 1, .rows = 1 }).judge(&.{&.{at}}));
-    try std.testing.expectEqual(.none, (cuts.Segment{ .n = 2, .rows = 5 }).judge(&.{&.{at}}));
-    var plan: C.ReadPlan = .{ .source = 0, .columns = &.{7} };
-    const list: [1]C.Cut = .{at};
-    try std.testing.expectEqual(0b1000, (try s.lanes(a, plan, &.{}, 1, 4, &.{&list}))[0] & 0b1110);
-    const short: cuts.Segment = .{ .n = 3, .rows = 4 };
-    try std.testing.expectError(error.BadPosition, short.lanes(a, plan, &.{}, 0, 4, &.{&list}));
-
+    var plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(7)} };
     const nan = std.math.nan(f64);
     const two: C.Plain = .{ .double = &.{ 2, nan } };
-    const keys: [1]C.Cut = .{.{ .column = .{ .id = 7, .set = .{ .keys = two }, .keep_null = true } }};
+    const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = .{ .keys = two }, .keep_null = true } }};
     const values: C.Column = .{ .valid = &.{0b10111}, .data = .{ .double = &.{ 1, 2, nan, 0, 3 } } };
     const codes: C.Column = .{ .valid = &.{0b10111}, .data = .{ .dictionary = .{
         .values = .{ .double = &.{ 1, nan, 2, 3 } },
@@ -184,9 +168,8 @@ test "spine read: positions keep their rows alone, and awaited keys keep theirs 
     } } };
     for ([_]C.Column{ values, codes }) |col| {
         plan.cuts = &.{};
-        try std.testing.expectEqual(0, (try s.lanes(a, plan, &.{col}, 0, 5, &.{&keys})).len);
-        plan.cuts = &.{.{ .after_seal = .{ .producer = 1, .target = .{ .column = 7 } } }};
-        try std.testing.expectEqual(0b01110, (try s.lanes(a, plan, &.{col}, 0, 5, &.{&keys}))[0]);
-        try std.testing.expectEqual(0b00010, (try s.lanes(a, plan, &.{col}, 0, 5, &.{ &keys, &list }))[0]);
+        try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys)).len);
+        plan.cuts = &.{.{ .keys_of = .{ .producer = .of(1), .column = .of(7) } }};
+        try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys))[0]);
     }
 }

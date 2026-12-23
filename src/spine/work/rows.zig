@@ -1,8 +1,5 @@
-//! Shared key meaning, kept-row storage, and tile gather for spine steps.
-//!
-//! Imports only `std`, `../contract.zig`, and `../../core/bytes.zig`. Grouping,
-//! join, sort, and window share this file so NULL rules, dictionary decoding,
-//! `-0.0`/`NaN` handling, and text equality/ordering exist in one place.
+//! Rows held in memory, and what it means for two keys to be equal or in order: the rules for NULL, NaN, -0.0, text and
+//! dictionaries. GROUP BY, joins, sorts and windows all use these, so the rules are the same everywhere.
 const std = @import("std");
 const C = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
@@ -108,11 +105,7 @@ inline fn clearBit(bits: []u64, row: usize) void {
     bits[row >> 6] &= ~(@as(u64, 1) << @truncate(row));
 }
 
-/// Empty `valid` or `keep` slice means every lane is present/kept.
-pub inline fn valid(bits: []const u64, row: usize) bool {
-    if (bits.len == 0) return true;
-    return (bits[row >> 6] & (@as(u64, 1) << @truncate(row))) != 0;
-}
+pub const valid = C.isSet;
 
 pub fn columnType(col: C.Column) C.Type {
     return switch (col.data) {

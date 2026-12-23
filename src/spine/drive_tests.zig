@@ -5,57 +5,68 @@ const c = @import("contract.zig");
 const drive = @import("drive.zig");
 const spawn = @import("../core/spawn.zig");
 const blocking = @import("../core/blocking.zig");
-const store = @import("stage.zig").store;
+const stage = @import("stage.zig");
 
 const none = std.math.maxInt(usize);
 
 // ---- the plan ----
 
-fn noProgram(_: *const anyopaque, _: c.Id, _: c.Tile, _: c.Lease) anyerror!c.Column {
+fn noProgram(_: *const anyopaque, _: c.ProgramId, _: c.Tile, _: c.Lease) anyerror!c.Column {
     return error.UnknownExpression;
 }
 
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = noProgram };
 const schema: c.Schema = &.{.{ .name = "n", .ty = .int }};
 const sources = [_]c.Source{ .{ .name = "a", .schema = schema }, .{ .name = "b", .schema = schema } };
-const bound: c.Bound = .{ .sources = &sources, .relations = &.{}, .evaluator = evaluator, .root = 0 };
+const bound: c.Bound = .{ .sources = &sources, .relations = &.{}, .evaluator = evaluator, .root = .of(0) };
 
 /// Steps the plans below pick from. `rows` hands every row on `times` over, `sort` hands rows out in order up to a
 /// limit, `group` adds them up.
 const steps = [_]c.Step{
-    read(0, 0), //                                                 0
-    read(0, 2), //                                                 1: with two pumps
-    read(1, 0), //                                                 2
-    step(.{ .rows = .{} }, &.{}), //                               3
-    step(.{ .sort = .{} }, &.{}), //                               4
-    step(.{ .sort = .{ .limit = 5 } }, &.{}), //                   5
-    step(.{ .group = .{ .keys = &.{}, .calls = &.{} } }, &.{}), // 6
-    step(.{ .sort = .{} }, &.{6}), // 7
+    // 0 to 2 read; 1 with two pumps
+    read(.of(0), 0),
+    read(.of(0), 2),
+    read(.of(1), 0),
+    // 3 to 7 take rows
+    step(.{ .rows = .{} }, &.{}),
+    step(.{ .sort = .{} }, &.{}),
+    step(.{ .sort = .{ .limit = 5 } }, &.{}),
+    step(.{ .group = .{ .keys = &.{}, .calls = &.{} } }, &.{}),
+    step(.{ .sort = .{} }, &.{.of(6)}),
+    // 8 is a table of keys, and 9 reads only where those are
+    step(.{ .build = .{ .keys = &.{.of(0)} } }, &.{}),
+    step(.{ .read = .{ .source = .of(1), .columns = &.{.of(0)}, .cuts = &.{
+        .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
+        .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },
+    } } }, &.{.of(8)}),
 };
 
-fn step(op: c.Step.Op, inputs: []const c.Id) c.Step {
-    return .{ .relation = 0, .inputs = inputs, .schema = schema, .op = op };
+fn step(op: c.Step.Op, inputs: []const c.StepId) c.Step {
+    return .{ .relation = .of(0), .inputs = inputs, .schema = schema, .op = op };
 }
 
-fn read(source: c.Id, jobs: usize) c.Step {
-    return step(.{ .read = .{ .source = source, .columns = &.{0}, .window = .{ .jobs = jobs } } }, &.{});
+fn read(source: c.SourceId, jobs: usize) c.Step {
+    return step(.{ .read = .{ .source = source, .columns = &.{.of(0)}, .window = .{ .jobs = jobs } } }, &.{});
 }
 
 const Shape = []const c.Phase;
-const in_order: Shape = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 4 }};
-const limited: Shape = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 5 }};
-const limited_with_pumps: Shape = &.{.{ .arms = &.{.{ .read = 1, .steps = &.{3} }}, .into = 5 }};
-const both_files: Shape = &.{.{ .arms = &.{ .{ .read = 0, .steps = &.{3} }, .{ .read = 2, .steps = &.{} } }, .into = 5 }};
+const in_order: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(4) }};
+const limited: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(5) }};
+const limited_with_pumps: Shape = &.{.{ .arms = &.{.{ .read = .of(1), .steps = &.{.of(3)} }}, .into = .of(5) }};
+const both_files: Shape = &.{.{ .arms = &.{ .{ .read = .of(0), .steps = &.{.of(3)} }, .{ .read = .of(2), .steps = &.{} } }, .into = .of(5) }};
+const among_keys: Shape = &.{
+    .{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(8) },
+    .{ .arms = &.{.{ .read = .of(9), .steps = &.{} }}, .into = .of(4) },
+};
 const summed: Shape = &.{
-    .{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 6 },
-    .{ .arms = &.{.{ .read = 6, .steps = &.{} }}, .into = 4 },
+    .{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(6) },
+    .{ .arms = &.{.{ .read = .of(6), .steps = &.{} }}, .into = .of(4) },
 };
 
 fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt {
     return .{
         .steps = &steps,
         .phases = phases,
-        .root = phases[phases.len - 1].into,
         .workers = workers,
         .budget = .{ .peak = 1 << 20 },
         .edges = edges,
@@ -78,21 +89,26 @@ const Disk = struct {
     /// How many segments were finished when the slow one went on.
     finished_early: usize = 0,
     opened: std.atomic.Value(u32) = .init(0),
+    /// The first of the keys that a read was to keep to.
+    key: ?i64 = null,
     pauses: u32 = 0,
     /// Workers that hold a tile, and the most there have been since the last pause ended.
     holding: std.atomic.Value(u32) = .init(0),
     most_after_pause: std.atomic.Value(u32) = .init(0),
 
-    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, _: c.Feedback) anyerror!c.Reader {
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut) anyerror!c.Reader {
         const disk: *Disk = @ptrCast(@alignCast(ctx.?));
+        for (cuts) |cut| if (cut.column.set == .keys) {
+            disk.key = cut.column.set.keys.int[0];
+        };
         _ = disk.opened.fetchAdd(1, .monotonic);
         const input = try lease.allocator.create(Input);
         errdefer lease.allocator.destroy(input);
         const lanes = try lease.allocator.alloc(Input.Lane, workers);
         errdefer lease.allocator.free(lanes);
         @memset(lanes, .{});
-        const file = disk.files[plan.source];
-        std.debug.assert(std.mem.eql(u8, source.name, sources[plan.source].name));
+        const file = disk.files[plan.source.index()];
+        std.debug.assert(std.mem.eql(u8, source.name, sources[plan.source.index()].name));
         const closed = try lease.allocator.alloc(bool, file.len);
         @memset(closed, false);
         input.* = .{ .disk = disk, .file = file, .lease = lease, .lanes = lanes, .done = closed };
@@ -260,12 +276,12 @@ const Bench = struct {
     /// The last test's bench: a step is started from its plan alone, so it finds its settings here.
     var current: *Bench = undefined;
 
-    fn start(plan: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, _: c.Evaluator) anyerror!c.Store {
+    fn start(plan: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, _: c.Evaluator) anyerror!c.RunningStep {
         const bench = current;
         const made = switch (plan.op) {
             .rows => try Repeat.create(lease.allocator, workers, bench.times),
             .sort => |sort| try InOrder.create(lease.allocator, workers, sort.limit orelse none),
-            .group => try Sum.create(lease.allocator, workers, bench),
+            .group, .build => try Sum.create(lease.allocator, workers, bench, plan.op == .build),
             else => return error.Unsupported,
         };
         bench.most_live = @max(bench.most_live, bench.live.fetchAdd(1, .monotonic) + 1);
@@ -339,16 +355,16 @@ const Repeat = struct {
             var out = w.input;
             out.first = w.given;
             w.given += out.len;
-            return .{ .output = .{ .tile = out }, .flow = if (w.left > 0) .more else .{ .next = .{} } };
+            return .{ .output = .{ .tile = out }, .flow = if (w.left > 0) .more else .next };
         }
     };
 
-    fn create(gpa: std.mem.Allocator, workers: usize, times: usize) !c.Store {
+    fn create(gpa: std.mem.Allocator, workers: usize, times: usize) !c.RunningStep {
         const s = try gpa.create(Repeat);
         errdefer gpa.destroy(s);
         s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers) };
         @memset(s.workers, .{ .times = times });
-        return store(Repeat, s);
+        return stage.running(Repeat, s);
     }
     pub fn seal(_: *Repeat) !c.Outcome {
         return .streamed;
@@ -387,7 +403,7 @@ const InOrder = struct {
             try mine.tiles.append(a, try a.dupe(i64, input.columns[0].data.int));
             return s.handOut(w);
         }
-        pub fn end(w: *Worker, segment: u64) !c.Reply {
+        pub fn endSegment(w: *Worker, segment: u64) !c.Reply {
             const s = w.shared;
             s.lock.lockUncancelable(blocking.io);
             defer s.lock.unlock(blocking.io);
@@ -434,12 +450,12 @@ const InOrder = struct {
         return .{ .enough = if (s.left == 0) s.head else null };
     }
 
-    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize) !c.Store {
+    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize) !c.RunningStep {
         const s = try gpa.create(InOrder);
         errdefer gpa.destroy(s);
         s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = try gpa.alloc(Worker, workers), .left = limit };
         @memset(s.workers, .{ .shared = s });
-        return store(InOrder, s);
+        return stage.running(InOrder, s);
     }
     pub fn seal(_: *InOrder) !c.Outcome {
         return .streamed;
@@ -458,6 +474,8 @@ const Sum = struct {
     workers: []Worker,
     bench: *Bench,
     fails: bool,
+    /// Seal the sum as the only key of a table, not as a group.
+    table: bool,
     rows: std.atomic.Value(usize) = .init(0),
     handed_in: std.atomic.Value(u32) = .init(0),
     total: [1]i64 = .{0},
@@ -498,16 +516,18 @@ const Sum = struct {
         }
     };
 
-    fn create(gpa: std.mem.Allocator, workers: usize, bench: *Bench) !c.Store {
+    fn create(gpa: std.mem.Allocator, workers: usize, bench: *Bench, table: bool) !c.RunningStep {
         const s = try gpa.create(Sum);
         errdefer gpa.destroy(s);
         const fails = bench.attempts.fetchAdd(1, .monotonic) < bench.failing;
-        s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers), .bench = bench, .fails = fails };
+        s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers), .bench = bench, .fails = fails, .table = table };
         for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n };
-        return store(Sum, s);
+        return stage.running(Sum, s);
     }
     pub fn seal(s: *Sum) !c.Outcome {
         s.column = .{.{ .data = .{ .int = &s.total } }};
+        const keys: c.KeySet = .{ .keys = .{ .int = &s.total } };
+        if (s.table) return .{ .sealed = .{ .lookup = .{ .rows = .{ .tiles = &.{} }, .index = s, .key_set = keys } } };
         return .{ .sealed = .{ .groups = .{ .ctx = s, .len = 1, .gather = gather } } };
     }
     fn gather(ctx: *const anyopaque, indices: []const usize, _: c.Lease) anyerror!c.Tile {
@@ -596,6 +616,14 @@ test "the second file is numbered after the first, and not opened when the first
         bench = .{ .disk = .{ .files = &.{ numbers, &.{&.{.damage}} } } };
         try often(&bench, &.{attemptOf(both_files, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
         try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
+    }
+}
+
+test "a read that waits for an earlier phase's keys is opened with them" {
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{ numbers, &.{&.{rowsOf(&.{ 7, 78 })}} } } };
+        try often(&bench, &.{attemptOf(among_keys, workers, &.{})}, &.{ 7, 78 });
+        try std.testing.expectEqual(78, bench.disk.key);
     }
 }
 

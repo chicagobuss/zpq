@@ -34,7 +34,7 @@ const Local = struct {
     pieces: []Piece = &.{},
     workers: []Worker = &.{},
     plan: C.ReadPlan,
-    initial: C.Feedback,
+    cuts: []const C.Cut,
     paused: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
 
@@ -66,14 +66,13 @@ const Local = struct {
         if (fb.stop or done or r.closed.load(.acquire) or r.paused.load(.acquire)) return null;
         const p = &r.pieces[w.n];
         if (w.from == p.segment.rows) return null;
-        const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
-        if (p.segment.judge(&cuts) == .none) return null;
+        if (p.segment.judge(r.cuts) == .none) return null;
         try p.file.map.intact(p.file.path);
         const a = w.scratch.allocator();
-        if (p.csv) |b| return try b.offer(a, r.plan, p.segment, w.from, &cuts);
+        if (p.csv) |b| return try b.offer(a, r.plan, w.from, r.cuts);
         const g = p.group;
         const bytes = p.file.map.bytes[g.bytes.start..][0..g.bytes.len];
-        return try g.offer(a, r.plan, bytes, w.from, &cuts);
+        return try g.offer(a, r.plan, bytes, w.from, r.cuts);
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         get(ctx).paused.store(on, .release);
@@ -91,9 +90,9 @@ const Local = struct {
     }
 };
 
-pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, initial: C.Feedback) !C.Reader {
+pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
     const r = try lease.allocator.create(Local);
-    r.* = .{ .plan = plan, .arena = .init(lease.allocator), .initial = initial };
+    r.* = .{ .plan = plan, .arena = .init(lease.allocator), .cuts = cuts };
     errdefer Local.deinit(r);
     const a = r.arena.allocator();
     const paths = if (source.paths.len == 0) &[_][]const u8{source.name} else source.paths;

@@ -6,36 +6,31 @@ const c = @import("contract.zig");
 /// Groups are gathered this many at a time. Each gathering is a segment, so workers can share them.
 const groups_per_segment = 2048;
 
-/// A cut that had to wait for `product`, now that it is known: a join's keys, or the keys of the groups that are
+pub const Keys = struct { set: c.KeySet, with_null: bool };
+
+/// What another read is cut by once `product` is sealed: a join table's keys, or the keys of the groups that are
 /// candidates. Lives as long as `lease` and `product`.
-pub fn resolve(waiting: c.Cut, product: c.Product, lease: c.Lease) !c.Cut {
-    const id = switch (waiting.after_seal.target) {
-        .column => |id| id,
-        .positions => return error.UnsupportedPlan, // no step keeps track of source positions yet
-    };
+pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     switch (product) {
-        .lookup => |table| return .{ .column = .{ .id = id, .set = table.key_set, .keep_null = false } },
+        .lookup => |table| return .{ .set = table.key_set, .with_null = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
             if (keys.data != .text) return error.UnsupportedPlan;
             const present = try lease.allocator.alloc(c.Text, groups.len);
             var n: usize = 0;
-            for (keys.data.text, 0..) |key, i| if (has(keys.valid, i)) {
+            for (keys.data.text, 0..) |key, i| if (c.isSet(keys.valid, i)) {
                 present[n] = key;
                 n += 1;
             };
-            std.mem.sortUnstable(c.Text, present[0..n], {}, before);
-            const set: c.KeySet = .{ .keys = .{ .text = present[0..n] } };
-            return .{ .column = .{ .id = id, .set = set, .keep_null = n < groups.len } };
+            std.mem.sortUnstable(c.Text, present[0..n], {}, c.textBefore);
+            return .{ .set = .{ .keys = .{ .text = present[0..n] } }, .with_null = n < groups.len };
         },
         .rows => return error.UnsupportedPlan,
     }
 }
 
-fn before(_: void, a: c.Text, b: c.Text) bool {
-    return std.mem.lessThan(u8, a, b);
-}
-
+/// Groups come out by number, the one that appeared first in the input before the others. In that order they reach a
+/// sort too, which leaves equal rows as they came.
 pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
     const s = try lease.allocator.create(Stored);
     errdefer lease.allocator.destroy(s);
@@ -100,10 +95,6 @@ fn gather(groups: c.GroupTable, from: usize, len: usize, lease: c.Lease) !c.Tile
     const indices = try lease.allocator.alloc(usize, len);
     for (indices, from..) |*index, i| index.* = i;
     return groups.gather(groups.ctx, indices, lease);
-}
-
-fn has(valid: []const u64, i: usize) bool {
-    return valid.len == 0 or valid[i / 64] >> @intCast(i % 64) & 1 != 0;
 }
 
 fn pause(ctx: *anyopaque, on: bool) void {

@@ -132,7 +132,7 @@ test "plan: row groups are copied undecoded only if the cuts are the whole filte
         \\2: 1 -> in input order, limit 3
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] t (a, b, d, f); may stop early
+        \\    from [0] t (a, b, d, f)
         \\    [1] select a, b, d, f
         \\    =>    [2] in input order, limit 3
         \\
@@ -435,7 +435,7 @@ test "plan: a window sees all rows first" {
     );
 }
 
-test "plan: LIMIT 0 reads nothing, and any other LIMIT may stop the read early" {
+test "plan: LIMIT 0 reads nothing, and any other LIMIT keeps the input order" {
     try expect(
         "SELECT a FROM far LIMIT 0",
         .{},
@@ -457,7 +457,7 @@ test "plan: LIMIT 0 reads nothing, and any other LIMIT may stop the read early" 
         \\2: 1 -> in input order, limit 4
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] far (a); may stop early
+        \\    from [0] far (a)
         \\    [1] select a
         \\    =>    [2] in input order, limit 4
         \\

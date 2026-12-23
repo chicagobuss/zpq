@@ -1,8 +1,4 @@
-//! Raw copy step (battle query 8): forwards whole kept `Frame`s untouched (zero decoding!)
-//! and passes partial `Tile`s through to the output `Sink` unchanged.
-//!
-//! Matches `contract.Start` at 63ac7236 and `stage.store` at 11d49a2c. Imports only `std`,
-//! `../contract.zig`, and `../stage.zig` — never sees Parquet or any file format.
+//! The step before a file that takes whole row groups as they were read: it hands on frames and tiles as they come.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -50,7 +46,7 @@ pub fn start(
     lease: C.Lease,
     workers: usize,
     _: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     if (step.op != .copy) return error.InvalidStepOp;
     if (workers == 0) return error.InvalidWorkers;
     const a = lease.allocator;
@@ -60,7 +56,7 @@ pub fn start(
     const ws = try a.alloc(CopyStore.Worker, workers);
     @memset(ws, .{});
     self.* = .{ .allocator = a, .workers = ws };
-    return stage.store(CopyStore, self);
+    return stage.running(CopyStore, self);
 }
 
 // ---------------------------------------------------------------------------
@@ -68,7 +64,7 @@ pub fn start(
 // ---------------------------------------------------------------------------
 
 const DummyEval = struct {
-    fn eval(_: *const anyopaque, _: C.Id, _: C.Tile, _: C.Lease) anyerror!C.Column {
+    fn eval(_: *const anyopaque, _: C.ProgramId, _: C.Tile, _: C.Lease) anyerror!C.Column {
         return error.Unused;
     }
 };
@@ -76,29 +72,29 @@ const dummy_eval: C.Evaluator = .{ .ctx = &dummy_eval, .evaluate = DummyEval.eva
 
 fn runCopyScenario(a: Allocator) !void {
     const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
-    const step: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .copy };
+    const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .copy };
     const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
     defer st.deinit(st.ctx);
 
     const w0 = st.worker(st.ctx, 0);
     const raw_bytes = "opaque-compressed-rg-bytes";
-    const r0 = try w0.take(w0.ctx, .{ .frame = .{
+    const r0 = try w0.frame(w0.ctx, .{
         .ordinal = 2,
         .rows = 100,
         .format = "parquet/rg-v1",
         .bytes = raw_bytes,
-    } });
+    });
     try std.testing.expectEqual(@as(u64, 2), r0.output.?.frame.ordinal);
     try std.testing.expectEqualStrings(raw_bytes, r0.output.?.frame.bytes);
 
-    const r_empty_f = try w0.take(w0.ctx, .{ .frame = .{ .ordinal = 3, .rows = 0 } });
+    const r_empty_f = try w0.frame(w0.ctx, .{ .ordinal = 3, .rows = 0 });
     try std.testing.expect(r_empty_f.output == null);
-    const r_empty_t = try w0.take(w0.ctx, .{ .tile = .{ .columns = &.{}, .len = 0 } });
+    const r_empty_t = try w0.tile(w0.ctx, .{ .columns = &.{}, .len = 0 });
     try std.testing.expect(r_empty_t.output == null);
 
     const vals = [_]i64{ 1, 2, 3 };
     const w1 = st.worker(st.ctx, 1);
-    const r1 = try w1.take(w1.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &vals } }}, .len = 3, .segment = 1, .first = 10 } });
+    const r1 = try w1.tile(w1.ctx, .{ .columns = &.{.{ .data = .{ .int = &vals } }}, .len = 3, .segment = 1, .first = 10 });
     try std.testing.expectEqual(@as(usize, 3), r1.output.?.tile.len);
     try std.testing.expectEqual(@as(u64, 1), r1.output.?.tile.segment);
     try std.testing.expectEqual(@as(u64, 10), r1.output.?.tile.first);

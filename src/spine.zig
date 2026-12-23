@@ -2,7 +2,6 @@
 const std = @import("std");
 pub const contract = @import("spine/contract.zig");
 pub const drive = @import("spine/drive.zig");
-pub const Wire = @import("core/wire.zig").Wire;
 pub const work = struct {
     pub const rows = @import("spine/work/rows.zig");
     pub const select = @import("spine/work/select.zig");
@@ -27,23 +26,10 @@ test {
     _ = drive;
 }
 
-test "spine contracts and checked tile dispatch" {
+test "spine contracts" {
     const C = contract;
     std.testing.refAllDecls(C);
     std.testing.refAllDecls(C.Reader);
-    const Count = struct {
-        pub const Reply = C.Reply;
-        n: u64 = 0,
-        fn take(self: *@This(), t: C.Tile) anyerror!Reply {
-            self.n += t.len;
-            return .{};
-        }
-    };
-    const Tiles = union(enum) { tile: C.Tile };
-    var counter: Count = .{};
-    const reply = try Wire(Tiles, Count, .{Count.take}).send(&counter, .{ .tile = .{ .columns = &.{}, .len = 3 } });
-    try std.testing.expect(reply.flow == .next);
-    try std.testing.expectEqual(3, counter.n);
 }
 
 test "membership prunes ranges including signed endpoints and word boundaries" {

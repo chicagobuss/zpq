@@ -8,10 +8,10 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
 const Object = @import("object.zig").Object;
-const Cuts = @import("cuts.zig").Cuts;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
+const lanesKept = @import("cuts.zig").lanesKept;
 const A = std.mem.Allocator;
 
 pub const Strip = struct {
@@ -34,10 +34,10 @@ pub const Strip = struct {
         errdefer a.free(lanes);
         var total: usize = 0;
         for (lanes, plan.columns) |*l, id| {
-            if (id >= chunks.len) return error.BadColumn;
+            if (id.index() >= chunks.len) return error.BadColumn;
             l.* = .{ .start = 0, .len = 0, .omitted = true };
             if (group.omits(plan, id)) continue;
-            const cm = chunks[id].meta_data orelse return error.BadMetadata;
+            const cm = chunks[id.index()].meta_data orelse return error.BadMetadata;
             const span = chunkRange(&cm, object.len) orelse return error.InvalidColumnOffsets;
             l.* = .{ .start = span.start, .len = span.len };
             total = try std.math.add(usize, total, span.len);
@@ -63,7 +63,7 @@ pub const Strip = struct {
 
     /// The rows from `from` on that every column has, at least one. `scratch` holds the tile, which also borrows from
     /// the lanes until the next call. After an error the same row can be asked for again.
-    pub fn offer(s: *Strip, scratch: A, plan: C.ReadPlan, from: usize, cuts: Cuts) !C.Offer {
+    pub fn offer(s: *Strip, scratch: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
         const rows = s.group.segment.rows;
         if (from >= rows) return error.BadCursor;
         var end = rows;
@@ -83,7 +83,7 @@ pub const Strip = struct {
             var rg = s.group.rg.*;
             rg.columns = .fromOwnedSlice(s.chunks);
             rg.num_rows = @intCast(part.rows);
-            const cm = &s.chunks[id].meta_data.?;
+            const cm = &s.chunks[id.index()].meta_data.?;
             cm.dictionary_page_offset = if (l.dictionary > 0) 0 else null;
             cm.data_page_offset = @intCast(l.dictionary);
             cm.total_compressed_size = @intCast(part.bytes);
@@ -97,7 +97,7 @@ pub const Strip = struct {
             };
             col.* = try group.column(scratch, plan, l.held.items[0..part.bytes], id, from - l.first, end - from);
         }
-        const keep = try s.group.segment.lanes(scratch, plan, cols, from, end - from, cuts);
+        const keep = try lanesKept(scratch, plan, cols, end - from, cuts);
         return .{ .tile = .{
             .columns = cols,
             .len = end - from,

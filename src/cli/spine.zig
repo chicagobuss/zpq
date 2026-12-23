@@ -38,13 +38,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, transport: ?*sp
     if (options.summary) std.debug.print("{{\"attempt\":{d}}}\n", .{attempt});
 }
 
-fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query) !u32 {
+fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query) !usize {
     var out: spine.jsonl.Stdout = .{};
     return q.run(gpa, out.open(q.schema()));
 }
 
 /// The file is there in full or not at all.
-fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, path: []const u8) !u32 {
+fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, path: []const u8) !usize {
     var publication: zpq.output_publication.OutputPublication = .{};
     defer publication.abort();
     _ = try publication.prepare(io, path, &.{});

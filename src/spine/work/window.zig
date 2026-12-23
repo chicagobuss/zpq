@@ -1,13 +1,7 @@
-//! Window step (`WindowPlan`: `partition`, `order`, `calls: rank | partition_sum`).
+//! Window functions: `rank`, and a sum over the partition.
 //!
-//! Matches `contract.Start` at 63ac7236 and `stage.store` at 11d49a2c, backed by `work/rows.zig`.
-//! Evaluates partition, order, and `partition_sum` expressions via `contract.Evaluator`, collects
-//! kept rows per worker, sorts once in `seal()` by `(partition, order, Position.before)`, computes
-//! every `.rank` (comparing only `order` expressions, excluding `Position`) and whole-partition
-//! `.partition_sum` (including NULL partitions, ties, and all-NULL sums), and emits owned
-//! `<= 256`-row `Product.rows` tiles in deterministic order.
-//!
-//! Imports only `std`, `../contract.zig`, `../stage.zig`, and `rows.zig` — never sees Parquet or SQL.
+//! All rows are collected and sorted once, by partition and then by the window's order. Rows that are equal in the
+//! window's order have the same rank. What comes out is in the order of the input again.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -259,8 +253,7 @@ pub const WindowStore = struct {
             p_start = p_end;
         }
 
-        // Emit rows in logical input Position order (matching shipping `engine/window.zig`)
-        // so window evaluation attaches columns without reordering partitions or rows.
+        // Back to the order of the input: a window adds columns and moves no row.
         const PosCtx = struct {
             positions: []const C.Position,
             perm: []usize,
@@ -296,7 +289,7 @@ pub fn start(
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .window => |w| w,
         else => return error.InvalidStepOp,
@@ -342,22 +335,22 @@ pub fn start(
         .workers = ws,
         .out_arena = std.heap.ArenaAllocator.init(a),
     };
-    return stage.store(WindowStore, self);
+    return stage.running(WindowStore, self);
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Q7 shape (partition_sum + rank, NULL partition, cross-segment ties,
+// Tests: a sum per partition beside rank (NULL partition, cross-segment ties,
 // all-NULL sum, empty input, rank without ORDER BY, double sum, and OOM).
 // ---------------------------------------------------------------------------
 
 const ColEval = struct {
-    fn eval(_: *const anyopaque, id: C.Id, tile: C.Tile, _: C.Lease) anyerror!C.Column {
-        return tile.columns[id];
+    fn eval(_: *const anyopaque, id: C.ProgramId, tile: C.Tile, _: C.Lease) anyerror!C.Column {
+        return tile.columns[id.index()];
     }
 };
 const col_eval: C.Evaluator = .{ .ctx = &col_eval, .evaluate = ColEval.eval };
 
-fn runWindowQ7Scenario(a: Allocator) !void {
+fn runWindowScenario(a: Allocator) !void {
     const out_schema = [_]C.Field{
         .{ .name = "dept", .ty = .text, .nullable = true },
         .{ .name = "item", .ty = .text },
@@ -365,16 +358,16 @@ fn runWindowQ7Scenario(a: Allocator) !void {
         .{ .name = "dept_rev", .ty = .int, .nullable = true },
         .{ .name = "rk", .ty = .int },
     };
-    const part = [_]C.Id{0};
+    const part = [_]C.ProgramId{.of(0)};
     const order = [_]C.SortKey{
-        .{ .expr = 2, .direction = .desc, .nulls = .last },
+        .{ .expr = .of(2), .direction = .desc, .nulls = .last },
     };
     const calls = [_]C.WindowCall{
-        .{ .partition_sum = 2 },
+        .{ .partition_sum = .of(2) },
         .rank,
     };
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &out_schema,
         .op = .{ .window = .{ .partition = &part, .order = &order, .calls = &calls } },
@@ -395,7 +388,7 @@ fn runWindowQ7Scenario(a: Allocator) !void {
         .{ .valid = &t1_rev_valid, .data = .{ .int = &t1_rev } },
     };
     const w1 = st.worker(st.ctx, 1);
-    _ = try w1.take(w1.ctx, .{ .tile = .{ .columns = &t1_cols, .len = 4, .segment = 1, .first = 0 } });
+    _ = try w1.tile(w1.ctx, .{ .columns = &t1_cols, .len = 4, .segment = 1, .first = 0 });
 
     const t0_dept = [_]C.Text{ "", "", "empty_sum" };
     const t0_dept_valid = [_]u64{0b100};
@@ -408,7 +401,7 @@ fn runWindowQ7Scenario(a: Allocator) !void {
         .{ .valid = &t0_rev_valid, .data = .{ .int = &t0_rev } },
     };
     const w0 = st.worker(st.ctx, 0);
-    _ = try w0.take(w0.ctx, .{ .tile = .{ .columns = &t0_cols, .len = 3, .segment = 0, .first = 0 } });
+    _ = try w0.tile(w0.ctx, .{ .columns = &t0_cols, .len = 3, .segment = 0, .first = 0 });
 
     const out = try st.seal(st.ctx);
     const t = out.sealed.rows.tiles[0];
@@ -430,8 +423,8 @@ fn runWindowQ7Scenario(a: Allocator) !void {
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 1, 1, 1, 1, 3 }, t.columns[4].data.int);
 }
 
-test "window: Q7 partition_sum + rank with NULL partitions, cross-segment ties, all-NULL sum, and OOM" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, runWindowQ7Scenario, .{});
+test "window: partition_sum + rank with NULL partitions, cross-segment ties, all-NULL sum, and OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, runWindowScenario, .{});
 }
 
 test "window: empty input, rank without ORDER BY, and double partition_sum with NULLs" {
@@ -440,9 +433,9 @@ test "window: empty input, rank without ORDER BY, and double partition_sum with 
         .{ .name = "sx", .ty = .double, .nullable = true },
         .{ .name = "rk", .ty = .int },
     };
-    const calls = [_]C.WindowCall{ .{ .partition_sum = 0 }, .rank };
+    const calls = [_]C.WindowCall{ .{ .partition_sum = .of(0) }, .rank };
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &out_schema,
         .op = .{ .window = .{ .partition = &.{}, .order = &.{}, .calls = &calls } },
@@ -462,8 +455,8 @@ test "window: empty input, rank without ORDER BY, and double partition_sum with 
         const xs0 = [_]f64{ 1e16, 0.0, 1.0 };
         const xv0 = [_]u64{0b101};
         const xs1 = [_]f64{ -1e16, 1e-16 };
-        _ = try st.worker(st.ctx, 1).take(st.worker(st.ctx, 1).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .double = &xs1 } }}, .len = 2, .segment = 1 } });
-        _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .valid = &xv0, .data = .{ .double = &xs0 } }}, .len = 3, .segment = 0 } });
+        _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{ .columns = &.{.{ .data = .{ .double = &xs1 } }}, .len = 2, .segment = 1 });
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .valid = &xv0, .data = .{ .double = &xs0 } }}, .len = 3, .segment = 0 });
         const t = (try st.seal(st.ctx)).sealed.rows.tiles[0];
         const expected: f64 = 1.0 + 1e-16;
         try std.testing.expectEqualSlices(f64, &.{ expected, expected, expected, expected, expected }, t.columns[1].data.double);

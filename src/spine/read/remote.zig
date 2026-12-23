@@ -30,7 +30,7 @@ const State = struct {
     workers: []Worker = &.{},
     pieces: []Piece = &.{},
     plan: C.ReadPlan,
-    initial: C.Feedback,
+    cuts: []const C.Cut,
     lock: std.Io.Mutex = .init,
     change: std.Io.Condition = .init,
     closed: bool = false,
@@ -154,15 +154,6 @@ const State = struct {
         }
         return any;
     }
-    fn narrow(r: *State, fb: C.Feedback) void {
-        if (fb.cuts.len == 0) return;
-        for (r.pieces) |*p| {
-            if (p.state == .borrowed or p.state == .done or p.skip) continue;
-            if (p.group.segment.judge(&.{fb.cuts}) != .none) continue;
-            p.skip = true;
-            if (p.active == 0) r.release(p);
-        }
-    }
     fn claim(r: *State, worker: ?usize) ?Job {
         const win = r.plan.window;
         const parallel = if (r.serial) 1 else @max(1, win.jobs);
@@ -262,7 +253,6 @@ const State = struct {
         defer r.lock.unlock(io);
         const n = w.n orelse return null;
         const p = &r.pieces[n];
-        if (!fb.stop and !r.closed and !r.paused) r.narrow(fb);
         if (w.borrowed and p.strip != null and !fb.stop and !r.paused and !r.closed) {
             w.from += w.len;
             w.borrowed = false;
@@ -289,12 +279,11 @@ const State = struct {
                 p.state = .borrowed;
                 w.borrowed = true;
                 r.lock.unlock(io);
-                const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
                 const a = w.scratch.allocator();
                 const offer = if (p.strip) |s|
-                    s.offer(a, r.plan, w.from, &cuts)
+                    s.offer(a, r.plan, w.from, r.cuts)
                 else
-                    p.group.offer(a, r.plan, p.bytes, w.from, &cuts);
+                    p.group.offer(a, r.plan, p.bytes, w.from, r.cuts);
                 r.lock.lockUncancelable(io);
                 if (offer) |o| {
                     w.len = if (o == .tile) o.tile.len else 0;
@@ -325,11 +314,11 @@ const State = struct {
     }
 };
 
-pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, workers: usize, initial: C.Feedback) !C.Reader {
+pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, workers: usize, cuts: []const C.Cut) !C.Reader {
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(State);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .initial = initial, .closed = initial.stop };
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer State.deinit(r);
     const a = r.arena.allocator();
@@ -347,7 +336,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
         };
         for (meta.row_groups.items) |*rg| {
             const group = try Group.init(meta, pieces.items.len, rg, obj.len, plan);
-            const skip = rg.num_rows == 0 or group.segment.judge(&.{initial.cuts}) == .none;
+            const skip = rg.num_rows == 0 or group.segment.judge(cuts) == .none;
             try pieces.append(a, .{ .object = obj, .group = group, .state = if (skip) .done else .pending });
         }
     }

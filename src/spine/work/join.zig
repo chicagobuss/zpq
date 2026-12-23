@@ -1,9 +1,9 @@
-//! Skeleton join `Build` and `Probe` steps built on `rows.zig` and `stage.zig`.
+//! The two steps of a join: one collects the rows of one side by key, the other looks the other side's rows up.
 //!
-//! Covers INNER, LEFT, SEMI, ANTI, and SQL NOT IN (with optional residual ON
-//! evaluated on candidate pairs before LEFT padding), strict build-input match
-//! ordering, bounded output tiles with `.more` resume, and consecutive
-//! segment-local output ordinals.
+//! INNER, LEFT, SEMI, ANTI and SQL's NOT IN, each with the rest of its ON condition where there is one. That
+//! rest is evaluated for each pair of rows before a LEFT JOIN decides that a row found no partner. A row's
+//! partners come out in the order the other side was read in, whatever the number of workers. Many partners
+//! come out a tile at a time: the step answers `more` and is called again.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -39,8 +39,7 @@ const BuildStore = struct {
     lease_bytes: usize,
     evaluator: C.Evaluator,
     schema: C.Schema,
-    key_ids: []const C.Id,
-    require_unique: bool,
+    key_ids: []const C.ProgramId,
     workers: []Worker,
     sealed_index: ?*JT.JoinIndex = null,
 
@@ -137,32 +136,22 @@ const BuildStore = struct {
             const Ctx = struct {
                 positions: []const C.Position,
                 fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-                    const pa = ctx.positions[a];
-                    const pb = ctx.positions[b];
-                    if (pa.segment != pb.segment) return pa.segment < pb.segment;
-                    if (pa.row != pb.row) return pa.row < pb.row;
-                    return a < b;
+                    return ctx.positions[a].before(ctx.positions[b]);
                 }
             };
             std.mem.sort(usize, perm, Ctx{ .positions = merged_payload.positions.items }, Ctx.lessThan);
         }
 
-        const built = try JT.JoinIndex.build(
+        const index = try JT.JoinIndex.build(
             alloc,
             s.schema,
             s.key_ids.len,
-            s.require_unique,
             &merged_payload,
             if (merged_keys) |*k| k else null,
             perm,
         );
-        return switch (built) {
-            .ok => |index| blk: {
-                s.sealed_index = index;
-                break :blk .{ .sealed = .{ .lookup = index.table() } };
-            },
-            .duplicate_build_key => .{ .not_proven = .duplicate_build_key },
-        };
+        s.sealed_index = index;
+        return .{ .sealed = .{ .lookup = index.table() } };
     }
 
     pub fn deinit(s: *BuildStore) void {
@@ -179,7 +168,7 @@ pub fn startBuild(
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .build => |b| b,
         else => return error.UnexpectedStepOp,
@@ -196,7 +185,6 @@ pub fn startBuild(
         .evaluator = evaluator,
         .schema = step.schema,
         .key_ids = plan.keys,
-        .require_unique = plan.unique,
         .workers = &.{},
     };
     store.workers = try alloc.alloc(BuildStore.Worker, workers);
@@ -209,15 +197,13 @@ pub fn startBuild(
         w.* = try BuildStore.Worker.init(store);
         built += 1;
     }
-    return stage.store(BuildStore, store);
+    return stage.running(BuildStore, store);
 }
 
 // ---------------------------------------------------------------------------
 // Probe step
 // ---------------------------------------------------------------------------
 
-/// Read-only probe store. Future RIGHT/FULL joins would track per-probe matched
-/// build rows here rather than mutating the sealed `JoinIndex`.
 const ProbeStore = struct {
     alloc: Allocator,
     lease_bytes: usize,
@@ -343,7 +329,7 @@ const ProbeStore = struct {
             return w.step();
         }
 
-        pub fn end(w: *Worker, _: u64) !C.Reply {
+        pub fn endSegment(w: *Worker, _: u64) !C.Reply {
             w.current_segment = null;
             w.out_ordinal = 0;
             return .{};
@@ -443,7 +429,7 @@ const ProbeStore = struct {
                     .segment = t.segment,
                     .first = first,
                 } },
-                .flow = if (has_more) .more else .{ .next = .{} },
+                .flow = if (has_more) .more else .next,
             };
         }
 
@@ -542,7 +528,7 @@ const ProbeStore = struct {
     }
 };
 
-fn findBuildProduct(step: C.Step, products: []const C.Product, build_id: C.Id) error{ BuildProductMissing, ExpectedLookupProduct }!C.JoinTable {
+fn findBuildProduct(step: C.Step, products: []const C.Product, build_id: C.StepId) error{ BuildProductMissing, ExpectedLookupProduct }!C.JoinTable {
     for (step.inputs, 0..) |producer, i| {
         if (producer != build_id) continue;
         if (i >= products.len) return error.BuildProductMissing;
@@ -560,7 +546,7 @@ pub fn startProbe(
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     return startProbeWith(step, products, lease, workers, evaluator, default_out_cap);
 }
 
@@ -571,7 +557,7 @@ pub fn startProbeWith(
     workers: usize,
     evaluator: C.Evaluator,
     out_cap: usize,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .probe => |p| p,
         else => return error.UnexpectedStepOp,
@@ -620,7 +606,7 @@ pub fn startProbeWith(
         w.* = try ProbeStore.Worker.init(store);
         built += 1;
     }
-    return stage.store(ProbeStore, store);
+    return stage.running(ProbeStore, store);
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +685,8 @@ const TestEval = struct {
     /// 201     -> residual: `col[1] == col[3]`
     /// 202     -> residual: `col[1] > 1000`
     /// 203     -> residual: `col[1] >= col[3]`
-    fn evalFn(_: *const anyopaque, id: C.Id, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
+    fn evalFn(_: *const anyopaque, program: C.ProgramId, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
+        const id = program.index();
         if (id < 100) return tile.columns[id];
         if (id < 200) {
             const ci = id - 100;
@@ -743,11 +730,11 @@ const TestEval = struct {
     }
 };
 
-fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *R.RowSet) !void {
-    var reply = try w.take(w.ctx, .{ .tile = tile });
+fn driveWorkerTile(w: C.StepWorker, tile: C.Tile, out: *R.RowSet) !void {
+    var reply = try w.tile(w.ctx, tile);
     if (reply.output) |o| _ = try out.append(o.tile);
     while (reply.flow == .more) {
-        reply = try w.resumeWork(w.ctx);
+        reply = try w.more(w.ctx);
         if (reply.output) |o| _ = try out.append(o.tile);
     }
     if (reply.flow == .not_proven) return error.UnexpectedNotProven;
@@ -782,7 +769,7 @@ fn expectRowSetsEqual(alloc: Allocator, a: *const R.RowSet, b: *const R.RowSet) 
     }
 }
 
-test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight budget rollback" {
+test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget rollback" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const dim_schema: C.Schema = &.{
@@ -790,10 +777,10 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
         .{ .name = "dv", .ty = .int, .nullable = false },
     };
     const build_step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = dim_schema,
-        .op = .{ .build = .{ .keys = &.{0}, .unique = true } },
+        .op = .{ .build = .{ .keys = &.{.of(0)} } },
     };
 
     const MemCase = struct { keys: []const i64, valid: []const u64, tag: ?std.meta.Tag(C.Membership) };
@@ -812,13 +799,13 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
             t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
         }
         const w = store.worker(store.ctx, 0);
-        _ = try w.take(w.ctx, .{ .tile = .{
+        _ = try w.tile(w.ctx, .{
             .len = mc.keys.len,
             .columns = &.{
                 .{ .valid = mc.valid, .data = .{ .int = mc.keys } },
                 .{ .data = .{ .int = vals[0..mc.keys.len] } },
             },
-        } });
+        });
         const jt = (try store.seal(store.ctx)).sealed.lookup;
         const tag = mc.tag orelse {
             try t.expect(jt.build_has_null and !jt.build_empty);
@@ -850,10 +837,10 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
         .{ .name = "dv", .ty = .int, .nullable = false },
     };
     const probe_step: C.Step = .{
-        .relation = 1,
-        .inputs = &.{0},
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
         .schema = out_schema,
-        .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
+        .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .inner } },
     };
     const dim_tiles = [_]C.Tile{
         .{ .segment = 0, .len = 3, .columns = &.{ .{ .data = .{ .int = &.{ 1, 2, 3 } } }, .{ .data = .{ .int = &.{ 10, 20, 30 } } } } },
@@ -881,12 +868,12 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
             var next_idx: std.atomic.Value(usize) = .init(0);
             var err_slot: std.atomic.Value(bool) = .init(false);
             const Runner = struct {
-                fn run(st: C.Store, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), bad: *std.atomic.Value(bool)) void {
+                fn run(st: C.RunningStep, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), bad: *std.atomic.Value(bool)) void {
                     const w = st.worker(st.ctx, wi);
                     while (true) {
                         const i = cursor.fetchAdd(1, .monotonic);
                         if (i >= tiles.len) return;
-                        _ = w.take(w.ctx, .{ .tile = tiles[tiles.len - 1 - i] }) catch {
+                        _ = w.tile(w.ctx, tiles[tiles.len - 1 - i]) catch {
                             bad.store(true, .release);
                             return;
                         };
@@ -909,7 +896,7 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
             var next_idx: std.atomic.Value(usize) = .init(0);
             var err_slot: std.atomic.Value(bool) = .init(false);
             const Runner = struct {
-                fn run(st: C.Store, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), out: *R.RowSet, bad: *std.atomic.Value(bool)) void {
+                fn run(st: C.RunningStep, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), out: *R.RowSet, bad: *std.atomic.Value(bool)) void {
                     const w = st.worker(st.ctx, wi);
                     while (true) {
                         const i = cursor.fetchAdd(1, .monotonic);
@@ -943,14 +930,14 @@ test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight bud
         var bl: BudgetLease = .{ .backing = t.allocator, .limit = lim };
         if (startBuild(build_step, &.{}, bl.lease(), 1, eval)) |bs| {
             const w = bs.worker(bs.ctx, 0);
-            _ = w.take(w.ctx, .{ .tile = dim_tiles[0] }) catch {};
+            _ = w.tile(w.ctx, dim_tiles[0]) catch {};
             bs.deinit(bs.ctx);
         } else |_| {}
         try t.expectEqual(@as(usize, 0), bl.used);
     }
 }
 
-test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, residual ON, and empty build" {
+test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, residual ON, and empty build" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const b_schema: C.Schema = &.{
@@ -964,10 +951,10 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         .{ .name = "bv", .ty = .int, .nullable = true },
     };
     const build_step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = b_schema,
-        .op = .{ .build = .{ .keys = &.{0}, .unique = false } },
+        .op = .{ .build = .{ .keys = &.{.of(0)} } },
     };
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
     const bs = try startBuild(build_step, &.{}, bl.lease(), 2, eval);
@@ -975,22 +962,22 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         bs.deinit(bs.ctx);
         t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
     }
-    _ = try bs.worker(bs.ctx, 1).take(bs.worker(bs.ctx, 1).ctx, .{ .tile = .{
+    _ = try bs.worker(bs.ctx, 1).tile(bs.worker(bs.ctx, 1).ctx, .{
         .segment = 1,
         .len = 4,
         .columns = &.{
             .{ .valid = &.{0b0111}, .data = .{ .int = &.{ 2, 2, 3, 999 } } },
             .{ .data = .{ .int = &.{ 40, 50, 300, 999 } } },
         },
-    } });
-    _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+    });
+    _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
         .segment = 0,
         .len = 4,
         .columns = &.{
             .{ .data = .{ .int = &.{ 2, 2, 2, 9 } } },
             .{ .data = .{ .int = &.{ 10, 20, 30, 900 } } },
         },
-    } });
+    });
     const jt = (try bs.seal(bs.ctx)).sealed.lookup;
 
     const probe_tile: C.Tile = .{
@@ -1004,10 +991,10 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
 
     {
         const ps = try startProbeWith(.{
-            .relation = 1,
-            .inputs = &.{0},
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
             .schema = out_schema,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .left } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
@@ -1029,10 +1016,10 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
 
     {
         const ps = try startProbeWith(.{
-            .relation = 2,
-            .inputs = &.{0},
+            .relation = .of(2),
+            .inputs = &.{.of(0)},
             .schema = out_schema,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 200 } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .left, .residual = .of(200) } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
@@ -1050,10 +1037,10 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
 
     {
         const ps = try startProbeWith(.{
-            .relation = 3,
-            .inputs = &.{0},
+            .relation = .of(3),
+            .inputs = &.{.of(0)},
             .schema = out_schema,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 203 } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .left, .residual = .of(203) } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
@@ -1073,10 +1060,10 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         defer eb.deinit(eb.ctx);
         const ejt = (try eb.seal(eb.ctx)).sealed.lookup;
         const ps = try startProbe(.{
-            .relation = 4,
-            .inputs = &.{0},
+            .relation = .of(4),
+            .inputs = &.{.of(0)},
             .schema = out_schema,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .left } },
         }, &.{.{ .lookup = ejt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
@@ -1090,7 +1077,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
     }
 }
 
-test "query 6: shared UNION ALL build probed concurrently by two independent probes and self-join" {
+test "join: a shared UNION ALL build probed concurrently by two independent probes and self-join" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const s: C.Schema = &.{
@@ -1105,41 +1092,41 @@ test "query 6: shared UNION ALL build probed concurrently by two independent pro
     };
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
     const bs = try startBuild(.{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = s,
-        .op = .{ .build = .{ .keys = &.{0} } },
+        .op = .{ .build = .{ .keys = &.{.of(0)} } },
     }, &.{}, bl.lease(), 1, eval);
     defer {
         bs.deinit(bs.ctx);
         t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
     }
     const w = bs.worker(bs.ctx, 0);
-    _ = try w.take(w.ctx, .{ .tile = .{
+    _ = try w.tile(w.ctx, .{
         .segment = 0,
         .len = 2,
         .columns = &.{ .{ .data = .{ .text = &.{ "alpha", "beta" } } }, .{ .data = .{ .int = &.{ 1, 2 } } } },
-    } });
-    _ = try w.take(w.ctx, .{ .tile = .{
+    });
+    _ = try w.tile(w.ctx, .{
         .segment = 1,
         .len = 2,
         .columns = &.{ .{ .data = .{ .text = &.{ "alpha", "gamma" } } }, .{ .data = .{ .int = &.{ 3, 4 } } } },
-    } });
+    });
     const jt = (try bs.seal(bs.ctx)).sealed.lookup;
     try t.expectEqual(@as(usize, 1), jt.rows.tiles.len);
 
     const p1 = try startProbe(.{
-        .relation = 1,
-        .inputs = &.{0},
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
         .schema = out_s,
-        .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
+        .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .inner } },
     }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
     defer p1.deinit(p1.ctx);
     const p2 = try startProbe(.{
-        .relation = 2,
-        .inputs = &.{0},
+        .relation = .of(2),
+        .inputs = &.{.of(0)},
         .schema = out_s,
-        .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
+        .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .inner } },
     }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
     defer p2.deinit(p2.ctx);
 
@@ -1149,7 +1136,7 @@ test "query 6: shared UNION ALL build probed concurrently by two independent pro
     defer out2.deinit();
 
     const ProbeCtx = struct {
-        store: C.Store,
+        store: C.RunningStep,
         tile: C.Tile,
         out: *R.RowSet,
         ok: bool = false,
@@ -1181,7 +1168,7 @@ test "query 6: shared UNION ALL build probed concurrently by two independent pro
     try t.expectEqual(@as(usize, 1), out2.len);
 }
 
-test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep/poison, unique, frame" {
+test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep/poison, frame" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
@@ -1191,15 +1178,15 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "k", .ty = .int, .nullable = true },
             .{ .name = "v", .ty = .int, .nullable = false },
         };
-        const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+        _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 3,
             .columns = &.{
                 .{ .valid = &.{0b011}, .data = .{ .int = &.{ 1, 2, 777 } } },
                 .{ .data = .{ .int = &.{ 10, 20, 30 } } },
             },
-        } });
+        });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expect(jt.build_has_null and !jt.build_empty);
         const probe_tile: C.Tile = .{
@@ -1215,10 +1202,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .kind = .not_in, .want = &.{} },
         }) |tc| {
             const ps = try startProbe(.{
-                .relation = 1,
-                .inputs = &.{0},
+                .relation = .of(1),
+                .inputs = &.{.of(0)},
                 .schema = s,
-                .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = tc.kind } },
+                .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = tc.kind } },
             }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
             defer ps.deinit(ps.ctx);
             var out = try R.RowSet.initSchema(t.allocator, s);
@@ -1228,10 +1215,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             for (tc.want, 0..) |wv, i| try t.expectEqual(wv, out.value(1, i).?.int);
         }
         const ps_res = try startProbe(.{
-            .relation = 2,
-            .inputs = &.{0},
+            .relation = .of(2),
+            .inputs = &.{.of(0)},
             .schema = s,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .not_in, .residual = .of(202) } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps_res.deinit(ps_res.ctx);
         var out_res = try R.RowSet.initSchema(t.allocator, s);
@@ -1245,21 +1232,21 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "a", .ty = .int, .nullable = true },
             .{ .name = "b", .ty = .text, .nullable = true },
         };
-        const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ 0, 1 } } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1) } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+        _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 2,
             .columns = &.{
                 .{ .valid = &.{0b01}, .data = .{ .int = &.{ 1, 999 } } },
                 .{ .data = .{ .dictionary = .{ .values = .{ .text = &.{ "x", "y" } }, .codes = &.{ 0, 1 } } } },
             },
-        } });
+        });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         const ps = try startProbe(.{
-            .relation = 1,
-            .inputs = &.{0},
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
             .schema = s,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1 }, .kind = .not_in } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{ .of(0), .of(1) }, .kind = .not_in } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, s);
@@ -1281,24 +1268,24 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "b", .ty = .boolean, .nullable = false },
             .{ .name = "k", .ty = .int, .nullable = false },
         };
-        const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ 0, 1, 102 } } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1), .of(102) } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         const nan = std.math.nan(f64);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+        _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 2,
             .columns = &.{
                 .{ .data = .{ .dictionary = .{ .values = .{ .double = &.{ -0.0, nan } }, .codes = &.{ 0, 1 } } } },
                 .{ .data = .{ .dictionary = .{ .values = .{ .boolean = &.{ true, false } }, .codes = &.{ 0, 1 } } } },
                 .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 10, 20 } }, .codes = &.{ 0, 1 } } } },
             },
-        } });
+        });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         const out_s: C.Schema = &.{ s[0], s[1], s[2], s[0], s[1], s[2] };
         const ps = try startProbe(.{
-            .relation = 1,
-            .inputs = &.{0},
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
             .schema = out_s,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1, 2 }, .kind = .inner } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{ .of(0), .of(1), .of(2) }, .kind = .inner } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_s);
@@ -1316,23 +1303,23 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{.{ .name = "s", .ty = .text, .nullable = true }};
-        const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+        _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 3,
             .keep = &.{0b101},
             .columns = &.{.{
                 .valid = &.{0b001},
                 .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
             }},
-        } });
+        });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expectEqual(@as(usize, 2), jt.rows.tiles[0].len);
         const ps = try startProbe(.{
-            .relation = 1,
-            .inputs = &.{0},
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
             .schema = s,
-            .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .semi } },
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{.of(0)}, .kind = .semi } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, s);
@@ -1351,28 +1338,20 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{.{ .name = "k", .ty = .int, .nullable = true }};
-        const step: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0}, .unique = true } } };
+        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } };
         const bs1 = try startBuild(step, &.{}, bl.lease(), 1, eval);
         defer bs1.deinit(bs1.ctx);
-        _ = try bs1.worker(bs1.ctx, 0).take(bs1.worker(bs1.ctx, 0).ctx, .{ .tile = .{
+        _ = try bs1.worker(bs1.ctx, 0).tile(bs1.worker(bs1.ctx, 0).ctx, .{
             .len = 3,
             .columns = &.{.{ .valid = &.{0b001}, .data = .{ .int = &.{ 7, 1, 1 } } }},
-        } });
+        });
         try t.expect((try bs1.seal(bs1.ctx)) == .sealed);
-
-        const bs2 = try startBuild(step, &.{}, bl.lease(), 1, eval);
-        defer bs2.deinit(bs2.ctx);
-        _ = try bs2.worker(bs2.ctx, 0).take(bs2.worker(bs2.ctx, 0).ctx, .{ .tile = .{
-            .len = 2,
-            .columns = &.{.{ .data = .{ .int = &.{ 7, 7 } } }},
-        } });
-        try t.expectEqual(C.Reason.duplicate_build_key, (try bs2.seal(bs2.ctx)).not_proven);
     }
 
     {
         const s: C.Schema = &.{.{ .name = "k", .ty = .int }};
-        const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        try t.expectError(error.UnexpectedOffer, bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .frame = .{ .ordinal = 0, .rows = 0 } }));
+        try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .ordinal = 0, .rows = 0 }));
     }
 }

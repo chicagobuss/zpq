@@ -41,7 +41,7 @@ const Fixture = struct {
 const fields: C.Schema = &.{.{ .name = "id", .ty = .int }};
 const source = C.Source{ .name = url, .schema = fields, .replayable = true };
 fn plan(segments: usize) C.ReadPlan {
-    return .{ .source = 0, .columns = &.{0}, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 } };
+    return .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 } };
 }
 
 // The file has eight groups. In group g, row j holds 16*j + 2*g.
@@ -72,13 +72,13 @@ const Count = struct {
             return .{ .output = .{ .tile = .{ .len = 1, .columns = &s.columns } } };
         }
     };
-    fn start(_: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) !C.Store {
+    fn start(_: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) !C.RunningStep {
         const a = lease.allocator;
         const s = try a.create(Count);
         errdefer a.destroy(s);
         s.* = .{ .a = a, .workers = try a.alloc(Worker, workers) };
         for (s.workers) |*w| w.* = .{ .owner = s };
-        return @import("../stage.zig").store(Count, s);
+        return @import("../stage.zig").running(Count, s);
     }
     pub fn seal(_: *Count) !C.Outcome {
         return .streamed;
@@ -87,7 +87,7 @@ const Count = struct {
         s.a.free(s.workers);
         s.a.destroy(s);
     }
-    fn evaluate(_: *const anyopaque, _: C.Id, _: C.Tile, _: C.Lease) !C.Column {
+    fn evaluate(_: *const anyopaque, _: C.ProgramId, _: C.Tile, _: C.Lease) !C.Column {
         unreachable;
     }
     fn write(ctx: *anyopaque, x: C.Offer) !void {
@@ -102,18 +102,17 @@ test "spine read: driver pauses S3 with one segment of credit, joins pumps and r
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = 0, .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = .of(0), .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
     for ([_]usize{ 1, 3, 8 }) |workers| {
         const steps = [_]C.Step{
-            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .read = plan(1) } },
-            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(1) } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
         };
         const attempt: C.Attempt = .{
             .steps = &steps,
             .workers = workers,
-            .root = 1,
             .budget = .{ .peak = 4 << 20 },
-            .phases = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{} }}, .into = 1 }},
+            .phases = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }},
         };
         const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
         var run: C.Run = .{ .plan = &spec };
@@ -127,11 +126,11 @@ test "spine read: S3 workers without room to decode side by side take turns and 
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = 0, .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = .of(0), .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
     for ([_]usize{ 1, 3, 8 }) |workers| {
         const steps = [_]C.Step{
-            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .read = plan(8) } },
-            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(8) } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
         };
         var peak: usize = 256 << 10;
         var least = peak;
@@ -139,9 +138,8 @@ test "spine read: S3 workers without room to decode side by side take turns and 
             const attempt: C.Attempt = .{
                 .steps = &steps,
                 .workers = workers,
-                .root = 1,
                 .budget = .{ .peak = peak },
-                .phases = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{} }}, .into = 1 }},
+                .phases = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }},
             };
             const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
             var run: C.Run = .{ .plan = &spec };
@@ -168,7 +166,7 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     defer f.deinit();
     var p = plan(8);
     p.columns = &.{};
-    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, .{});
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{});
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
@@ -186,21 +184,20 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     try t.expectEqual(before, f.server.gets);
 }
 
-test "spine read: S3 fetches only the row groups that every cut, first or later, leaves" {
+test "spine read: S3 fetches only the row groups that every cut leaves" {
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    // Group g holds 2g to 7984 + 2g: the first cut leaves 1 to 7, the second 0 to 5, and the later one not 1.
-    const first = [_]C.Cut{ within(7986, null), within(null, 11) };
-    const later = [_]C.Cut{within(7988, null)};
+    // Group g holds 2g to 7984 + 2g: the first cut leaves 1 to 7, the second 0 to 5, and the third 2 to 7.
+    const all = [_]C.Cut{ within(7986, null), within(null, 11), within(7988, null) };
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
-    const r = try read.open(&f.transport, lease, source, plan(8), 1, .{ .cuts = &first });
+    const r = try read.open(&f.transport, lease, source, plan(8), 1, &all);
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
     for (0..8) |i| {
         try t.expect(try r.segment(0, i, 0));
-        const got = try r.nextTile(0, .{ .cuts = &later });
+        const got = try r.nextTile(0, .{});
         try t.expectEqual(i >= 2 and i <= 5, got != null);
         if (got) |x| try t.expectEqual(@as(i64, @intCast(2 * i)), x.tile.columns[0].data.int[0]);
         try t.expect(try r.nextTile(0, .{}) == null);
@@ -209,7 +206,7 @@ test "spine read: S3 fetches only the row groups that every cut, first or later,
 }
 fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
-    return .{ .column = .{ .id = 0, .set = .{ .range = range }, .keep_null = false } };
+    return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
 }
 
 test "spine read: every S3 open sends the described ETag on the trailer GET" {
@@ -224,7 +221,7 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     // A source that comes without its footers reads them at the version it names.
     src.opened = null;
     for (0..2) |_| {
-        const r = try read.open(&f.transport, lease, src, plan(2), 1, .{});
+        const r = try read.open(&f.transport, lease, src, plan(2), 1, &.{});
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0, 0));
@@ -233,13 +230,13 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     // The fake server uses object length as its ETag. A 412 must cost no payload.
     try f.server.serveBytes("obj", f.bytes[1..]);
     const before = f.server.get_bytes;
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, .{}));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}));
     try t.expectEqual(before, f.server.get_bytes);
     // An endpoint that ignores If-Match must still return the same validator.
     f.server.lock();
     f.server.ignore_if_match = true;
     f.server.unlock();
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, .{}));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}));
 }
 
 test "spine read: a described S3 source opens without a request and never mixes versions" {
@@ -253,10 +250,10 @@ test "spine read: a described S3 source opens without a request and never mixes 
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
     var count = plan(8);
     count.columns = &.{};
-    const rows = try read.open(&f.transport, lease, src, count, 1, .{});
+    const rows = try read.open(&f.transport, lease, src, count, 1, &.{});
     defer rows.deinit();
     defer rows.close();
-    const r = try read.open(&f.transport, lease, src, plan(8), 1, .{});
+    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{});
     defer r.deinit();
     defer r.close();
     try t.expectEqual(2, f.server.gets);
@@ -269,7 +266,7 @@ test "spine read: a described S3 source opens without a request and never mixes 
     try f.server.serveBytes("obj", f.bytes[1..]);
     try t.expect(try r.segment(0, 1, 0));
     try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
-    const late = try read.open(&f.transport, lease, src, plan(8), 1, .{});
+    const late = try read.open(&f.transport, lease, src, plan(8), 1, &.{});
     defer late.deinit();
     defer late.close();
     try t.expect(try late.segment(0, 0, 0));
@@ -318,7 +315,7 @@ const Dump = struct {
     }
     /// `again`: pause after each tile, and come back to the row after it.
     fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
-        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, .{});
+        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, &.{});
         defer r.deinit();
         defer r.close();
         var d: Dump = .{};
@@ -360,11 +357,11 @@ test "spine read: a row group larger than the window comes in strips with every 
         defer f.deinit();
         const near = try read.describe(null, a, path);
         const far = try read.describe(&f.transport, a, url);
-        const columns = try a.alloc(C.Id, near.schema.len);
-        for (columns, 0..) |*id, i| id.* = @intCast(columns.len - 1 - i);
-        const whole = try Dump.all(a, null, near, .{ .source = 0, .columns = columns }, false);
+        const columns = try a.alloc(C.ColumnId, near.schema.len);
+        for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
+        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns }, false);
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
-            var p: C.ReadPlan = .{ .source = 0, .columns = columns, .window = .{ .bytes = bytes } };
+            var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
             const strips = try Dump.all(a, &f.transport, far, p, false);
             try t.expectEqualStrings(whole.text.items, strips.text.items);
@@ -387,13 +384,13 @@ test "spine read: a strip that ran out of memory at any point is asked for again
     defer arena.deinit();
     const a = arena.allocator();
     const src = try read.describe(&f.transport, a, url);
-    const p: C.ReadPlan = .{ .source = 0, .columns = &.{ 0, 1, 2 }, .window = .{ .bytes = 5000 } };
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 5000 } };
     const want: Dump = try .all(a, &f.transport, src, p, false);
     var failed: usize = 0;
     var after: usize = 0;
     while (true) : (after += 1) {
         var short = std.testing.FailingAllocator.init(t.allocator, .{});
-        const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, .{});
+        const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, &.{});
         defer r.deinit();
         defer r.close();
         if (after % 2 == 1) {
@@ -434,7 +431,7 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
     defer arena.deinit();
     const a = arena.allocator();
     const src = try read.describe(&f.transport, a, url);
-    const p: C.ReadPlan = .{ .source = 0, .columns = &.{ 0, 1, 2 }, .window = .{ .bytes = 64 << 20 } };
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 64 << 20 } };
     const want: Dump = try .all(a, &f.transport, src, p, false);
     var whole: usize = 0;
     var strips: usize = 0;
@@ -447,7 +444,7 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
         const before = f.server.get_bytes;
         defer std.debug.assert(budget.used.load(.monotonic) == 0);
         const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
-        const r = read.open(&f.transport, lease, src, p, 1, .{}) catch |err| {
+        const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
             try t.expectEqual(error.OutOfMemory, err);
             refused += 1;
             continue;
@@ -484,15 +481,15 @@ test "spine read: a column only the filter needs is not fetched where the whole 
     const src = try read.describe(&f.transport, arena.allocator(), url);
     // Column 0 of group g begins at 2g: this passes groups 3 to 7 whole, and the others in part.
     const cuts = [_]C.Cut{within(6, null)};
-    const await0: C.Cut = .{ .after_seal = .{ .producer = 0, .target = .{ .column = 0 } } };
+    const await0: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
     for ([_]bool{ false, true }) |strips| for ([_]bool{ false, true }) |awaited| {
         var p = plan(8);
-        p.columns = &.{ 1, 0 };
+        p.columns = &.{ .of(1), .of(0) };
         p.cuts = if (awaited) &.{ cuts[0], await0 } else &cuts;
-        p.filter = .{ .program = 9, .only = &.{0} };
+        p.filter = .{ .program = .of(9), .only = &.{.of(0)} };
         if (strips) p.window.bytes = 100;
         const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
-        const r = try read.open(&f.transport, lease, src, p, 1, .{ .cuts = &cuts });
+        const r = try read.open(&f.transport, lease, src, p, 1, &cuts);
         defer r.deinit();
         defer r.close();
         for (0..8) |g| {
@@ -503,7 +500,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
                 const x = offer.tile;
                 rows += x.len;
                 try t.expectEqual(500, x.columns[0].data.text.len);
-                try t.expectEqual(@as(?C.Id, if (g >= 3) 9 else null), x.passed_filter);
+                try t.expectEqual(@as(?C.ProgramId, if (g >= 3) .of(9) else null), x.passed_filter);
                 try t.expectEqual(g >= 3 and !awaited, x.columns[1].data == .omitted);
             }
             try t.expectEqual(500, rows);

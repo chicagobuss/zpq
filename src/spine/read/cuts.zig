@@ -23,105 +23,64 @@ pub const Verdict = enum {
     }
 };
 
-/// What `open` was given, and what later feedback adds. All of them hold together.
-pub const Cuts = []const []const C.Cut;
-
-/// One segment before it is read. CSV has no footer, so there only positions and empty sets decide.
+/// One segment before it is read. CSV has no footer, so there only empty sets decide.
 pub const Segment = struct {
     n: usize,
     rows: usize,
     footer: ?Footer = null,
 
-    /// All cuts together. The driver resolves `after_seal`; until then it restricts nothing.
-    pub fn judge(s: Segment, cuts: Cuts) Verdict {
+    /// All cuts together. Until the driver knows the keys of a `keys_of`, it restricts nothing.
+    pub fn judge(s: Segment, cuts: []const C.Cut) Verdict {
         var out: Verdict = .every;
-        for (cuts) |list| for (list) |cut| {
+        for (cuts) |cut| {
             out = out.both(switch (cut) {
                 .column => |c| if (s.footer) |f| f.column(c) else if (c.set == .none and !c.keep_null) .none else .some,
-                .positions => |all| blk: {
-                    const here = within(all, s.n).len;
-                    break :blk if (here == 0) .none else if (here == s.rows) .every else .some;
-                },
-                .after_seal => .some,
+                .keys_of => .some,
             });
             if (out == .none) return .none;
-        };
+        }
         return out;
     }
 
     /// The plan's filter, if the footer proves that every row passes it. Its own cuts say all that it does; those on
-    /// positions, or on keys still to come, are no part of it.
-    pub fn passes(s: Segment, plan: C.ReadPlan) ?C.Id {
+    /// keys still to come are no part of it.
+    pub fn passes(s: Segment, plan: C.ReadPlan) ?C.ProgramId {
         const filter = plan.filter orelse return null;
         for (plan.cuts) |cut| {
-            if (cut == .column and s.judge(&.{&.{cut}}) != .every) return null;
+            if (cut == .column and s.judge(&.{cut}) != .every) return null;
         }
         return filter.program;
     }
-
-    /// Which of the `len` lanes from row `from` on the cuts keep; empty for all. Positions keep exactly their rows.
-    /// Keys the plan waited for (a second read's candidates) are applied here too, since no filter after the reader
-    /// knows them. Any other column cut repeats a predicate that is evaluated later.
-    pub fn lanes(
-        s: Segment,
-        a: A,
-        plan: C.ReadPlan,
-        cols: []const C.Column,
-        from: usize,
-        len: usize,
-        cuts: Cuts,
-    ) ![]const u64 {
-        var keep: []u64 = &.{};
-        for (cuts) |list| for (list) |cut| switch (cut) {
-            .positions => |all| {
-                const bits = try a.alloc(u64, (len + 63) / 64);
-                @memset(bits, 0);
-                for (within(all, s.n)) |p| {
-                    if (p.row >= s.rows) return error.BadPosition;
-                    if (p.row >= from and p.row - from < len) set(bits, @intCast(p.row - from));
-                }
-                keep = both(keep, bits);
-            },
-            .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
-                const col = cols[std.mem.indexOfScalar(C.Id, plan.columns, c.id) orelse continue];
-                if (col.data == .omitted) continue;
-                keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
-            },
-            .after_seal => {},
-        };
-        return keep;
-    }
 };
 
-fn within(all: []const C.Position, n: usize) []const C.Position {
-    const S = struct {
-        fn order(segment: usize, p: C.Position) std.math.Order {
-            return std.math.order(segment, p.segment);
-        }
+/// Which of `len` lanes the cuts keep; empty for all. Keys the plan waited for (a second read's candidates) are applied
+/// here, since no filter after the reader knows them. Any other cut repeats a predicate evaluated later.
+pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cuts: []const C.Cut) ![]const u64 {
+    var keep: []u64 = &.{};
+    for (cuts) |cut| switch (cut) {
+        .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
+            const col = cols[std.mem.indexOfScalar(C.ColumnId, plan.columns, c.id) orelse continue];
+            if (col.data == .omitted) continue;
+            keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
+        },
+        .keys_of => {},
     };
-    const lo, const hi = std.sort.equalRange(C.Position, all, n, S.order);
-    return all[lo..hi];
+    return keep;
 }
 
 /// Whether the plan names column `id` only for its filter. Keys to come for it are matched here, so it is read then.
-pub fn forFilterOnly(plan: C.ReadPlan, id: C.Id) bool {
+pub fn forFilterOnly(plan: C.ReadPlan, id: C.ColumnId) bool {
     const filter = plan.filter orelse return false;
-    return std.mem.indexOfScalar(C.Id, filter.only, id) != null and !awaited(plan, id);
+    return std.mem.indexOfScalar(C.ColumnId, filter.only, id) != null and !awaited(plan, id);
 }
 
-fn awaited(plan: C.ReadPlan, id: C.Id) bool {
-    for (plan.cuts) |cut| switch (cut) {
-        .after_seal => |s| if (s.target == .column and s.target.column == id) return true,
-        else => {},
-    };
+fn awaited(plan: C.ReadPlan, id: C.ColumnId) bool {
+    for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) return true;
     return false;
 }
 
 fn set(bits: []u64, i: usize) void {
     bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-}
-fn has(bits: []const u64, i: usize) bool {
-    return bits.len == 0 or bits[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0;
 }
 fn both(keep: []u64, more: []u64) []u64 {
     if (keep.len == 0) return more;
@@ -142,10 +101,10 @@ fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64
         },
         .omitted => return error.BadColumn,
     };
-    for (0..len) |i| if (!has(col.valid, i)) {
+    for (0..len) |i| if (!C.isSet(col.valid, i)) {
         if (keep_null) set(bits, i);
     } else if (entries) |hits| {
-        if (has(hits, col.data.dictionary.codes[i])) set(bits, i);
+        if (C.isSet(hits, col.data.dictionary.codes[i])) set(bits, i);
     };
     return bits;
 }
@@ -155,11 +114,11 @@ fn match(a: A, values: C.Plain, valid: []const u64, keys: C.Plain) ![]const u64 
     switch (values) {
         inline else => |list, tag| {
             const wanted = @field(keys, @tagName(tag));
-            // At least one word: `has` reads no words as all set.
+            // At least one word: no words at all read as all set.
             const bits = try a.alloc(u64, @max(1, (list.len + 63) / 64));
             @memset(bits, 0);
             const T = @TypeOf(list[0]);
-            for (list, 0..) |v, i| if (has(valid, i)) {
+            for (list, 0..) |v, i| if (C.isSet(valid, i)) {
                 if (std.sort.binarySearch(T, wanted, v, order(T)) != null) set(bits, i);
             };
             return bits;
@@ -190,7 +149,7 @@ pub const Footer = struct {
     rg: *const schema.RowGroup,
 
     fn column(g: Footer, c: @FieldType(C.Cut, "column")) Verdict {
-        const id: usize = c.id;
+        const id = c.id.index();
         const values: Verdict = switch (c.set) {
             .all => g.present(id),
             .none => .none,

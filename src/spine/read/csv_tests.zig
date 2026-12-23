@@ -8,8 +8,8 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     const a = arena.allocator();
     const fields: C.Schema = &.{ .{ .name = "k", .ty = .int }, .{ .name = "t", .ty = .text, .nullable = true } };
     const batches = try csv.Batch.split(a, "k,t\r\n1,\"a,b\"\"c\"\r\n2,\r\n3,\"\"\r\n4,\"d\ne\"", fields);
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{ 1, 0 } };
-    const tile = (try batches[0].offer(a, plan, .{ .n = 0, .rows = 4 }, 0, &.{})).tile;
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
+    const tile = (try batches[0].offer(a, plan, 0, &.{})).tile;
     try t.expectEqual(4, tile.len);
     try t.expectEqual(13, tile.columns[0].valid[0]);
     try t.expectEqualStrings("a,b\"c", tile.columns[0].data.text[0]);
@@ -23,7 +23,7 @@ test "spine read: CSV projection through the driver contract" {
         .{ .name = "u", .ty = .int },   .{ .name = "f", .ty = .double },                .{ .name = "dec", .ty = .text },
         .{ .name = "ts", .ty = .text }, .{ .name = "c", .ty = .text },
     };
-    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = 0, .columns = &.{ 0, 1, 2 } }, 1, .{});
+    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 1));

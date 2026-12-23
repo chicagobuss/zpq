@@ -4,7 +4,7 @@ const c = @import("contract.zig");
 
 pub const start: c.Start = dispatch;
 
-fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const begin: c.Start = switch (step.op) {
         .rows => @import("work/select.zig").start,
         .group => |group| switch (group.loop) {
@@ -18,7 +18,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
         .window => @import("work/window.zig").start,
         .copy => @import("work/copy.zig").start,
         .limit => @import("work/limit.zig").start,
-        .read, .encode => return error.UnsupportedStep,
+        .read => return error.UnsupportedStep,
     };
     return begin(step, products, lease, workers, evaluator);
 }

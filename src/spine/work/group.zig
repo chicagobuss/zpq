@@ -11,7 +11,7 @@ const groups_of = @import("groups.zig");
 const Part = groups_of.Part;
 const stage = @import("../stage.zig");
 
-pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
     const plan = step.op.group;
     const s = try a.create(Group);
@@ -33,7 +33,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
         const nothing: rows.Source = .{ .columns = &.{} };
         _ = try s.workers[0].own.find(nothing, 0, rows.hash(nothing, 0, .equal).?, .{ .segment = 0, .row = 0 });
     }
-    return stage.store(Group, s);
+    return stage.running(Group, s);
 }
 
 const Group = struct {

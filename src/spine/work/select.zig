@@ -5,13 +5,13 @@ const c = @import("../contract.zig");
 const rows = @import("rows.zig");
 const stage = @import("../stage.zig");
 
-pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.Store {
+pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
     const s = try a.create(Select);
     errdefer a.destroy(s);
     s.* = .{ .plan = step.op.rows, .evaluator = evaluator, .lease = lease, .workers = try a.alloc(Select.Worker, workers) };
     for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .init(a) };
-    return stage.store(Select, s);
+    return stage.running(Select, s);
 }
 
 const Select = struct {

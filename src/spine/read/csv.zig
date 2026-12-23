@@ -3,8 +3,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const scan = @import("../../core/csv/scan.zig");
 const types = @import("../../core/csv/types.zig");
-const Segment = @import("cuts.zig").Segment;
-const Cuts = @import("cuts.zig").Cuts;
+const lanesKept = @import("cuts.zig").lanesKept;
 const A = std.mem.Allocator;
 
 pub const Batch = struct {
@@ -40,20 +39,19 @@ pub const Batch = struct {
         if (rows > 0) try list.append(a, .{ .bytes = bytes[start..], .rows = rows, .schema = schema });
         return list.items;
     }
-    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, segment: Segment, from: usize, cuts: Cuts) !C.Offer {
+    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
         if (plan.mode == .raw) return error.UnsupportedFormat;
         const n = b.rows - from;
         // split already framed and counted every record, including quoted newlines.
         if (plan.columns.len == 0) {
-            const keep = try segment.lanes(a, plan, &.{}, from, n, cuts);
-            return .{ .tile = .{ .columns = &.{}, .first = from, .len = n, .keep = keep } };
+            return .{ .tile = .{ .columns = &.{}, .first = from, .len = n } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (plan.columns, cols) |id, *col| {
-            if (id >= b.schema.len) return error.BadColumn;
+            if (id.index() >= b.schema.len) return error.BadColumn;
             const bits = try a.alloc(u64, (n + 63) / 64);
             @memset(bits, 0);
-            col.* = .{ .valid = bits, .data = switch (b.schema[id].ty) {
+            col.* = .{ .valid = bits, .data = switch (b.schema[id.index()].ty) {
                 .int => .{ .int = try a.alloc(i64, n) },
                 .double => .{ .double = try a.alloc(f64, n) },
                 .text => .{ .text = try a.alloc(C.Text, n) },
@@ -70,7 +68,7 @@ pub const Batch = struct {
             if (row >= from and (v.quoted or v.bytes.len != 0)) {
                 const i = row - from;
                 // These slices belong to this tile and are immutable once offered.
-                for (plan.columns, cols) |id, *col| if (id == ci) {
+                for (plan.columns, cols) |id, *col| if (id.index() == ci) {
                     @constCast(col.valid)[i / 64] |= @as(u64, 1) << @intCast(i % 64);
                     switch (col.data) {
                         .int => |x| @constCast(x)[i] = types.parseInt(v.bytes) orelse return error.BadInt,
@@ -88,7 +86,7 @@ pub const Batch = struct {
             }
         }
         if (row != b.rows) return error.CsvWidth;
-        const keep = try segment.lanes(a, plan, cols, from, n, cuts);
+        const keep = try lanesKept(a, plan, cols, n, cuts);
         return .{ .tile = .{ .columns = cols, .len = n, .first = from, .keep = keep } };
     }
 };

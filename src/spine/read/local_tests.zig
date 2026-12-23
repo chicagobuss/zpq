@@ -5,12 +5,12 @@ const schema = @import("../../core/schema.zig");
 const t = std.testing;
 const lease = C.Lease{ .allocator = t.allocator, .bytes = 16 << 20 };
 const file = "ci/fixtures/parquet/column_order.parquet";
-fn between(id: C.Id, lower: i64, upper: ?i64) C.Cut {
+fn between(id: C.ColumnId, lower: i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = id, .set = .{ .range = range }, .keep_null = false } };
 }
 test "spine read: local projection, resume, pause, independent workers and repeated files" {
-    const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = 0, .columns = &.{ 1, 0 } }, 2, .{});
+    const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = .of(0), .columns = &.{ .of(1), .of(0) } }, 2, &.{});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 1));
@@ -38,7 +38,7 @@ test "spine read: local projection, resume, pause, independent workers and repea
 test "spine read: dictionary, definition levels, raw bytes and bad footer" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
     for ([_]bool{ true, false }) |codes| {
-        const r = try read.open(null, lease, src, .{ .source = 0, .columns = &.{1}, .mode = if (codes) .codes else .raw }, 1, .{});
+        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(1)}, .mode = if (codes) .codes else .raw }, 1, &.{});
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0, 0));
@@ -55,14 +55,14 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
             try t.expect(offer.frame.metadata != null);
         }
     }
-    try t.expectError(error.BadMagic, read.open(null, lease, .{ .name = "build.zig", .schema = &.{}, .paths = &.{ file, "build.zig" } }, .{ .source = 0, .columns = &.{0} }, 1, .{}));
+    try t.expectError(error.BadMagic, read.open(null, lease, .{ .name = "build.zig", .schema = &.{}, .paths = &.{ file, "build.zig" } }, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}));
 }
 
 test "spine read: text candidate holes preserve the physical cursor" {
-    const wait: C.Cut = .{ .after_seal = .{ .producer = 0, .target = .{ .column = 0 } } };
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{ 1, 0 }, .cuts = &.{wait} };
-    const key = [_]C.Cut{.{ .column = .{ .id = 0, .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } }};
-    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, .{ .cuts = &key });
+    const wait: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) }, .cuts = &.{wait} };
+    const key = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } }};
+    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key);
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -73,7 +73,7 @@ test "spine read: text candidate holes preserve the physical cursor" {
 
 test "spine read: code requests allow plain fallback" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
-    const r = try read.open(null, lease, src, .{ .source = 0, .columns = &.{0}, .mode = .codes }, 1, .{});
+    const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .codes }, 1, &.{});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -103,8 +103,8 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const frame = @import("../../core/parquet/frame.zig");
     const fast = @import("../../core/writer/fastpath.zig");
     const src = C.Source{ .name = file, .schema = &.{} };
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{1}, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(1, 1, 3)} });
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(1)}, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 1, 3)});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -123,7 +123,7 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     try t.expect(try r.segment(0, 1, 0));
     try t.expect(try r.nextTile(0, .{}) == null);
 
-    const boundary = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(1, 2, null)} });
+    const boundary = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 2, null)});
     defer boundary.deinit();
     defer boundary.close();
     try t.expect(try boundary.segment(0, 0, 0));
@@ -134,8 +134,8 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
 
 test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{0}, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(0, std.math.minInt(i64), null)} });
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(0)}, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, &.{between(.of(0), std.math.minInt(i64), null)});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -150,7 +150,7 @@ test "spine read: local count uses only footer or CSV record boundaries" {
         .{ .name = file, .schema = fields },
         .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = &csv_fields },
     }, [_]usize{ 2, 9 }) |src, expected| {
-        const r = try read.open(null, lease, src, .{ .source = 0, .columns = &.{} }, 1, .{});
+        const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{} }, 1, &.{});
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0, 1));
@@ -174,9 +174,9 @@ test "spine read: pin every path including a same-size replacement on the second
     try t.expect(src.canReplayPinned());
     try t.expectEqual(2, src.versions.len);
     try t.expect(src.facts == null); // CSV has no footer to establish any
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{0} };
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(0)} };
     {
-        const r = try read.open(null, lease, src, plan, 1, .{});
+        const r = try read.open(null, lease, src, plan, 1, &.{});
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 1, 0));
@@ -184,12 +184,12 @@ test "spine read: pin every path including a same-size replacement on the second
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = "k\n3\n" });
     try fs.rename(try std.fs.path.join(a, &.{ tmp.path, "new" }), src.paths[1]);
-    try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, .{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, &.{}));
     var mixed = src;
     mixed.versions = &.{ "", src.versions[1] };
-    try t.expectError(error.SourceChanged, read.open(null, lease, mixed, plan, 1, .{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, mixed, plan, 1, &.{}));
     mixed.versions = src.versions[0..1];
-    try t.expectError(error.InvalidSourceVersions, read.open(null, lease, mixed, plan, 1, .{}));
+    try t.expectError(error.InvalidSourceVersions, read.open(null, lease, mixed, plan, 1, &.{}));
 }
 
 test "spine read: check the described Parquet file before parsing on the first open" {
@@ -203,7 +203,7 @@ test "spine read: check the described Parquet file before parsing on the first o
     var src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
     src.paths = &.{};
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
-    try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = 0, .columns = &.{0} }, 1, .{}));
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}));
 }
 
 test "spine read: facts cover all files, and what one row group leaves open stays unknown" {

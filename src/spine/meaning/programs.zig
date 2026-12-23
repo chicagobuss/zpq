@@ -42,19 +42,19 @@ pub const Programs = struct {
         return .{ .ctx = p, .evaluate = evaluate };
     }
 
-    pub fn of(p: *const Programs, id: c.Id) Program {
-        return p.list.items[id];
+    pub fn of(p: *const Programs, id: c.ProgramId) Program {
+        return p.list.items[id.index()];
     }
 
-    pub fn column(p: *Programs, fields: c.Schema, slot: usize) !c.Id {
+    pub fn column(p: *Programs, fields: c.Schema, slot: usize) !c.ProgramId {
         return p.add(.{ .does = .{ .column = slot }, .field = fields[slot], .reads = try p.arena.dupe(usize, &.{slot}) });
     }
 
     /// `node`, whose column references are slot names (`slotName`) of an input with these `fields`.
-    pub fn value(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.Id {
+    pub fn value(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
         if (node.kind == lp.LP_EXPR_COLUMN_REF) return p.column(fields, reads[0]);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const meta = try p.describe(fields);
+        const meta = try p.footerFor(fields);
         const bound = try expressions.bindSyntax(p.arena, try lower.expression(node, 0), meta, p.diag);
         const ty: c.Type = switch (bound.typeOf()) {
             .i64 => .int,
@@ -65,30 +65,31 @@ pub const Programs = struct {
         return p.add(.{ .does = .{ .value = bound }, .field = .{ .name = try p.nameOf(node, fields), .ty = ty, .nullable = true }, .reads = reads });
     }
 
-    pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.Id {
+    pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
-        const meta = try p.describe(fields);
+        const meta = try p.footerFor(fields);
         const bound = try filters.bindSyntax(p.arena, try lower.predicate(node, 0), meta, p.diag);
         return p.add(.{ .does = .{ .condition = bound }, .field = .{ .name = try p.nameOf(node, fields), .ty = .boolean }, .reads = reads });
     }
 
-    /// What a condition asks of single columns, one cut for each comparison. Column ids are the input's slots.
-    pub const Cuts = struct {
-        list: std.ArrayList(c.Cut) = .empty,
-        /// Every row that passes the condition passes all cuts. If this is set, every other row fails one.
+    /// What a condition asks of single columns, one demand for each comparison.
+    pub const Demands = struct {
+        list: std.ArrayList(Demand) = .empty,
+        /// Every row that passes the condition meets all demands. If this is set, every other row fails one.
         exact: bool = true,
     };
+    pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool };
 
-    pub fn cuts(p: *const Programs, a: std.mem.Allocator, id: c.Id) !Cuts {
-        var all: Cuts = .{};
+    pub fn demands(p: *const Programs, a: std.mem.Allocator, id: c.ProgramId) !Demands {
+        var all: Demands = .{};
         try collect(a, p.of(id).does.condition, &all);
         return all;
     }
 
-    fn collect(a: std.mem.Allocator, filter: filter_ast.Filter, all: *Cuts) !void {
-        const cut: @FieldType(c.Cut, "column") = switch (filter) {
+    fn collect(a: std.mem.Allocator, filter: filter_ast.Filter, all: *Demands) !void {
+        const one: Demand = switch (filter) {
             .and_filter => |every| {
-                for (every.children) |one| try collect(a, one, all);
+                for (every.children) |child| try collect(a, child, all);
                 if (every.null_member) all.exact = false;
                 return;
             },
@@ -97,21 +98,21 @@ pub const Programs = struct {
                 return;
             },
             .null_check => |check| .{
-                .id = @intCast(check.col_idx),
+                .slot = check.col_idx,
                 .set = if (check.is_not) .all else .none,
                 .keep_null = !check.is_not,
             },
-            inline .int64, .double, .string, .boolean => |leaf| cut: {
+            inline .int64, .double, .string, .boolean => |leaf| one: {
                 const set = try compared(a, leaf);
                 if (set == .all) all.exact = false;
-                break :cut .{ .id = @intCast(leaf.col_idx), .set = set, .keep_null = false };
+                break :one .{ .slot = leaf.col_idx, .set = set, .keep_null = false };
             },
             else => {
                 all.exact = false;
                 return;
             },
         };
-        try all.list.append(a, .{ .column = cut });
+        try all.list.append(a, one);
     }
 
     /// The values that pass a comparison with a constant. All of them, if there is no better way to say it.
@@ -128,7 +129,7 @@ pub const Programs = struct {
     }
 
     /// `x IN (...)`, or the same written with OR. Null if the alternatives are anything but values of one column.
-    fn oneOf(a: std.mem.Allocator, any: filter_ast.Composite) !?@FieldType(c.Cut, "column") {
+    fn oneOf(a: std.mem.Allocator, any: filter_ast.Composite) !?Demand {
         if (any.children.len == 0) return null;
         switch (any.children[0]) {
             inline .int64, .double, .string => |first, tag| {
@@ -147,7 +148,7 @@ pub const Programs = struct {
                     n += 1;
                 };
                 const set: c.KeySet = .{ .keys = @unionInit(c.Plain, kindOf(T), keys[0..n]) };
-                return .{ .id = @intCast(first.col_idx), .set = set, .keep_null = false };
+                return .{ .slot = first.col_idx, .set = set, .keep_null = false };
             },
             else => return null,
         }
@@ -176,14 +177,14 @@ pub const Programs = struct {
         return tree.readable(p.arena, p.parse, node, fields);
     }
 
-    fn add(p: *Programs, program: Program) !c.Id {
+    fn add(p: *Programs, program: Program) !c.ProgramId {
         try p.list.append(p.arena, program);
-        return @intCast(p.list.items.len - 1);
+        return .of(p.list.items.len - 1);
     }
 
-    /// The expression code binds against a Parquet file's metadata, so an input is described as one. Its columns go by
-    /// slot, so nothing in there can be confused by what a query calls them.
-    fn describe(p: *Programs, fields: c.Schema) !*const schema.FileMetaData {
+    /// On loan: the expression code binds against a Parquet file's metadata, so an input is made to look like one. Its
+    /// columns go by slot, so nothing in there can be confused by what a query calls them.
+    fn footerFor(p: *Programs, fields: c.Schema) !*const schema.FileMetaData {
         var elements: std.ArrayList(schema.SchemaElement) = try .initCapacity(p.arena, fields.len + 1);
         elements.appendAssumeCapacity(element("schema", null, null, @intCast(fields.len)));
         for (fields, 0..) |field, slot| {
@@ -215,7 +216,7 @@ fn element(name: []const u8, ty: ?schema.Type, repetition: ?schema.FieldRepetiti
     };
 }
 
-fn evaluate(ctx: *const anyopaque, id: c.Id, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
+fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
     const p: *const Programs = @ptrCast(@alignCast(ctx));
     const program = p.of(id);
     if (program.does == .column) return tile.columns[program.does.column];
@@ -241,7 +242,7 @@ fn evaluate(ctx: *const anyopaque, id: c.Id, tile: c.Tile, scratch: c.Lease) any
             @memcpy(passes.mask, kept.mask);
             try filter_eval.evaluate(filter, &batch, &passes, lookup, a);
             const rows = try a.alloc(bool, tile.len);
-            for (rows, 0..) |*row, i| row.* = has(passes.mask, i);
+            for (rows, 0..) |*row, i| row.* = c.isSet(passes.mask, i);
             return .{ .data = .{ .boolean = rows } };
         },
     }
@@ -251,7 +252,7 @@ fn evaluate(ctx: *const anyopaque, id: c.Id, tile: c.Tile, scratch: c.Lease) any
 fn batchColumn(a: std.mem.Allocator, column: c.Column, n: usize) !filter_eval.Batch.Column {
     const levels: ?[]u32 = if (column.valid.len == 0) null else try a.alloc(u32, n);
     if (levels) |all| for (all, 0..) |*level, i| {
-        level.* = @intFromBool(has(column.valid, i));
+        level.* = @intFromBool(c.isSet(column.valid, i));
     };
     return switch (column.data) {
         .dictionary => |dictionary| switch (dictionary.values) {
@@ -281,16 +282,12 @@ fn view(comptime ty: c.Type, values: anytype, levels: ?[]const u32) filter_eval.
 fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, valid: []const u64) !@TypeOf(values) {
     const T = @typeInfo(@TypeOf(values)).pointer.child;
     const rows = try a.alloc(T, codes.len);
-    for (rows, codes, 0..) |*row, code, i| row.* = if (has(valid, i)) values[code] else switch (T) {
+    for (rows, codes, 0..) |*row, code, i| row.* = if (c.isSet(valid, i)) values[code] else switch (T) {
         c.Text => "",
         bool => false,
         else => 0,
     };
     return rows;
-}
-
-fn has(valid: []const u64, i: usize) bool {
-    return valid.len == 0 or valid[i / 64] >> @intCast(i % 64) & 1 != 0;
 }
 
 fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, n: usize) !c.Column {

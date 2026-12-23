@@ -1,13 +1,8 @@
-//! Streaming ordered LIMIT / OFFSET step (`Op.limit`).
+//! The last step of a query that needs no order of its own: it hands the rows out in the order of the input, and
+//! OFFSET and LIMIT count in that order across all arms.
 //!
-//! Ends the final phase of every non-copy query: buffers out-of-order segments, hands tiles
-//! out one worker at a time in logical segment order applying `offset` and `limit` once across
-//! all arms and segments, frees completed segments as `head` advances, reports
-//! `Reply.enough = head` only in the reply after the last row has been handed out (`flow == .next`),
-//! and returns `Outcome.streamed` on `seal()`.
-//!
-//! Matches `contract.Start` at 3615e197 and `stage.store`, backed by `work/rows.zig`.
-//! Imports only `std`, `../contract.zig`, `../stage.zig`, and `rows.zig` — never sees Parquet or SQL.
+//! Workers read segments ahead of each other, so rows wait here until every segment before theirs has ended. One worker
+//! at a time hands out. Once the last row is out, `Reply.enough` says how many segments were needed.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -65,7 +60,7 @@ pub const LimitStore = struct {
             return s.handOut(w);
         }
 
-        pub fn end(w: *Worker, segment: u64) !C.Reply {
+        pub fn endSegment(w: *Worker, segment: u64) !C.Reply {
             const s = w.parent;
             std.debug.assert(s.plan.limit != 0);
             s.lock.lockUncancelable(futex_io);
@@ -155,7 +150,7 @@ pub fn start(
     lease: C.Lease,
     workers: usize,
     _: C.Evaluator,
-) anyerror!C.Store {
+) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .limit => |l| l,
         else => return error.InvalidStepOp,
@@ -182,7 +177,7 @@ pub fn start(
         .skip = plan.offset,
         .left = plan.limit orelse std.math.maxInt(usize),
     };
-    return stage.store(LimitStore, self);
+    return stage.running(LimitStore, self);
 }
 
 // ---------------------------------------------------------------------------
@@ -191,13 +186,13 @@ pub fn start(
 // ---------------------------------------------------------------------------
 
 const DummyEval = struct {
-    fn eval(_: *const anyopaque, _: C.Id, _: C.Tile, _: C.Lease) anyerror!C.Column {
+    fn eval(_: *const anyopaque, _: C.ProgramId, _: C.Tile, _: C.Lease) anyerror!C.Column {
         return error.Unused;
     }
 };
 const dummy_eval: C.Evaluator = .{ .ctx = &dummy_eval, .evaluate = DummyEval.eval };
 
-fn drainReplies(alloc: Allocator, w: C.Worker, first: C.Reply, out_ids: *std.ArrayList(i64), out_enough: *?u64) !void {
+fn drainReplies(alloc: Allocator, w: C.StepWorker, first: C.Reply, out_ids: *std.ArrayList(i64), out_enough: *?u64) !void {
     var rep = first;
     while (true) {
         if (rep.output) |off| try out_ids.appendSlice(alloc, off.tile.columns[0].data.int);
@@ -207,7 +202,7 @@ fn drainReplies(alloc: Allocator, w: C.Worker, first: C.Reply, out_ids: *std.Arr
             out_enough.* = e;
         }
         if (rep.flow != .more) break;
-        rep = try w.resumeWork(w.ctx);
+        rep = try w.more(w.ctx);
     }
 }
 
@@ -217,7 +212,7 @@ fn runStreamingLimitScenario(a: Allocator) !void {
         .{ .name = "tag", .ty = .text, .nullable = true },
     };
     const step: C.Step = .{
-        .relation = 0,
+        .relation = .of(0),
         .inputs = &.{},
         .schema = &schema,
         .op = .{ .limit = .{ .limit = 3, .offset = 1 } },
@@ -234,23 +229,23 @@ fn runStreamingLimitScenario(a: Allocator) !void {
 
     const s2_id = [_]i64{ 50, 60, 70 };
     const s2_tag = [_]C.Text{ "e", "f", "g" };
-    try drainReplies(a, w2, try w2.take(w2.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .text = &s2_tag } } }, .len = 3, .segment = 2 } }), &got_ids, &enough);
-    try drainReplies(a, w2, try w2.endBlock(w2.ctx, 2), &got_ids, &enough);
+    try drainReplies(a, w2, try w2.tile(w2.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .text = &s2_tag } } }, .len = 3, .segment = 2 }), &got_ids, &enough);
+    try drainReplies(a, w2, try w2.endSegment(w2.ctx, 2), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
     const s1_id = [_]i64{ 30, 40 };
     const s1_tag = [_]C.Text{ "c", "" };
     const s1_v = [_]u64{0b01};
-    try drainReplies(a, w1, try w1.take(w1.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .text = &s1_tag } } }, .len = 2, .segment = 1 } }), &got_ids, &enough);
-    try drainReplies(a, w1, try w1.endBlock(w1.ctx, 1), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .text = &s1_tag } } }, .len = 2, .segment = 1 }), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
     const s0_id = [_]i64{ 10, 20 };
     const s0_tag = [_]C.Text{ "a", "b" };
-    try drainReplies(a, w0, try w0.take(w0.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .text = &s0_tag } } }, .len = 2, .segment = 0 } }), &got_ids, &enough);
-    try drainReplies(a, w0, try w0.endBlock(w0.ctx, 0), &got_ids, &enough);
+    try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .text = &s0_tag } } }, .len = 2, .segment = 0 }), &got_ids, &enough);
+    try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0), &got_ids, &enough);
 
     try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40 }, got_ids.items);
     try std.testing.expectEqual(@as(?u64, 1), enough);
@@ -267,7 +262,7 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
 
     // Unbounded ordered passthrough (limit = null, offset = 0)
     {
-        const step: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{} } };
+        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{} } };
         const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
         defer st.deinit(st.ctx);
         var got: std.ArrayList(i64) = .empty;
@@ -278,10 +273,10 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
         const w1 = st.worker(st.ctx, 1);
         const s1 = [_]i64{ 3, 4 };
         const s0 = [_]i64{ 1, 2 };
-        try drainReplies(a, w1, try w1.take(w1.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 } }), &got, &enough);
-        try drainReplies(a, w1, try w1.endBlock(w1.ctx, 1), &got, &enough);
-        try drainReplies(a, w0, try w0.take(w0.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 } }), &got, &enough);
-        try drainReplies(a, w0, try w0.endBlock(w0.ctx, 0), &got, &enough);
+        try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 }), &got, &enough);
+        try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1), &got, &enough);
+        try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 }), &got, &enough);
+        try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0), &got, &enough);
         try std.testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, got.items);
         try std.testing.expectEqual(@as(?u64, null), enough);
         try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));
@@ -289,7 +284,7 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
 
     // Zero-arm LIMIT 0 seals cleanly as .streamed
     {
-        const s0: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{ .limit = 0 } } };
+        const s0: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{ .limit = 0 } } };
         const st = try start(s0, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
         defer st.deinit(st.ctx);
         try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));

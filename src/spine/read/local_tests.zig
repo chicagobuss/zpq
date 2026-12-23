@@ -73,3 +73,20 @@ test "spine read: code requests allow plain fallback" {
     try t.expect(col.data == .int);
     try t.expectEqual(-32767, col.data.int[1]);
 }
+
+test "spine read: describe sorted files and reject incompatible schemas" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try read.describe(null, a, "ci/fixtures/parquet/count_certificate_*.parquet");
+    try t.expectEqual(2, src.paths.len);
+    try t.expect(std.mem.lessThan(u8, src.paths[0], src.paths[1]));
+    try t.expectEqual(C.Type.int, src.schema[0].ty);
+    try t.expect(src.schema[1].nullable);
+    const single = try read.describe(null, a, file);
+    try t.expectEqualStrings("s", single.schema[0].name);
+    try t.expectEqual(C.Type.text, single.schema[0].ty);
+    try t.expectError(error.SchemaMismatch, read.describe(null, a, "ci/fixtures/parquet/c*.parquet"));
+    try t.expectError(error.UnsupportedColumn, read.describe(null, a, "ci/fixtures/parquet/decimal_exact.parquet"));
+    try t.expectError(error.NoFiles, read.describe(null, a, "ci/fixtures/parquet/missing*.parquet"));
+}

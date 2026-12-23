@@ -4,3 +4,4 @@ const local = @import("read/local.zig");
 pub const ParquetFrame = @import("read/parquet.zig").Group;
 
 pub const open: C.Open = local.open;
+pub const describe = @import("read/describe.zig").describe;

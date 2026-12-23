@@ -24,7 +24,7 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
     for (relations) |*relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
         // Without an equality every row of the other side is a match, and so it is with a key that all rows share.
         const join = &relation.does.join;
-        join.left_keys = try arena.dupe(c.ProgramId, &.{try programs.constant(1)});
+        join.left_keys = try arena.dupe(c.ProgramId, &.{try programs.constant(c.Meaning.int64, 1)});
         join.right_keys = join.left_keys;
     };
     out.relations = relations;
@@ -163,7 +163,7 @@ const Size = struct {
                     size.files = size.files and more.files;
                 }
             },
-            .group => |group| if (group.keys.len == 0) return .{ .rows = 1, .exact = true } else {
+            inline .group, .regroup => |group| if (group.keys.len == 0) return .{ .rows = 1, .exact = true } else {
                 size.exact = false;
             },
             .window => {},

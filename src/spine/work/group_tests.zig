@@ -7,6 +7,7 @@ const Codes = @import("group_coded.zig").Codes;
 const group = @import("group.zig");
 const Part = @import("groups.zig").Part;
 const rows = @import("rows.zig");
+const shapes = @import("../shapes.zig");
 const t = std.testing;
 
 fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerror!c.Column {
@@ -211,6 +212,171 @@ test "groups come in order of first appearance with the same totals for any numb
         }
         try t.expectEqual(next, table.len);
     };
+}
+
+test "groups put together by fewer keys are those that the rows make by these keys" {
+    var prng = std.Random.DefaultPrng.init(5);
+    const random = prng.random();
+    var input: [4000]Row = undefined;
+    for (&input) |*row| row.* = randomRow(random, true);
+    const own: []const c.Total = &.{
+        .{ .keep = .count },
+        .{ .keep = .int, .arg = .of(2) },
+        .{ .keep = .count, .arg = .of(2), .distinct = .int },
+        .{ .keep = .double, .arg = .of(3) },
+        .{ .keep = .int, .arg = .of(2), .distinct = .int },
+        .{ .keep = .count, .arg = .of(0), .distinct = .bytes },
+        .{ .keep = .max_bytes, .arg = .of(0) },
+        .{ .keep = .double, .arg = .of(1), .distinct = .double },
+        .{ .keep = .count, .arg = .of(2) },
+    };
+    const answers: []const c.Answer = &.{
+        .{ .of = 0 },
+        .{ .of = 1 },
+        .{ .of = 2 },
+        .{ .of = 3 },
+        .{ .of = 4 },
+        .{ .of = 5 },
+        .{ .of = 6 },
+        .{ .of = 7 },
+        .{ .of = 1, .count = 8, .as = .mean },
+    };
+    const n_field = schema[2];
+    const calls: c.Schema = &.{ n_field, schema[4], n_field, schema[5], schema[4], n_field, schema[0], schema[5], schema[5] };
+    const Way = struct { keys: []const usize, of: usize };
+    // The first has the groups by both keys, and each of the others is made of an earlier one.
+    const ways = [_]Way{
+        .{ .keys = &.{ 0, 1 }, .of = 0 },
+        .{ .keys = &.{0}, .of = 0 },
+        .{ .keys = &.{1}, .of = 0 },
+        .{ .keys = &.{}, .of = 0 },
+        .{ .keys = &.{}, .of = 1 },
+        .{ .keys = &.{ 1, 0 }, .of = 0 },
+    };
+    shapes.forget();
+    for ([_]usize{ 0, 1, 4000 }) |n| for ([_][2]usize{ .{ 1, 1 }, .{ 3, 1 }, .{ 1, 3 }, .{ 3, 8 }, .{ 8, 3 } }) |workers| for ([_]usize{
+        0, std.math.maxInt(usize),
+    }) |bytes| {
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = bytes };
+        var made: [ways.len]c.RunningStep = undefined;
+        var products: [ways.len]c.Product = undefined;
+        var begun: usize = 0;
+        defer for (made[0..begun]) |one| one.deinit(one.ctx);
+        inline for (ways, 0..) |way, which| {
+            const keys: c.Schema = comptime keys: {
+                var fields: [way.keys.len]c.Field = undefined;
+                for (&fields, way.keys) |*field, key| field.* = schema[key];
+                const all = fields;
+                break :keys &all;
+            };
+            const ids: []const c.ProgramId = comptime ids: {
+                var all: [way.keys.len]c.ProgramId = undefined;
+                for (&all, way.keys) |*id, key| id.* = .of(key);
+                const every = all;
+                break :ids &every;
+            };
+            var step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = keys ++ calls, .op = .{ .group = .{
+                .keys = ids,
+                .totals = own,
+                .answers = answers,
+            } } };
+            const plain = try group.start(step, &.{}, lease, workers[0], evaluator);
+            defer plain.deinit(plain.ctx);
+            const want = (try feed(plain, input[0..n], 90, workers[0], random)).sealed.groups;
+
+            const inputs = [_]c.StepId{.of(way.of)};
+            var slots: [answers.len]usize = undefined;
+            for (&slots, ways[way.of].keys.len..) |*slot, at| slot.* = at;
+            const store = if (which == 0) rows: {
+                step.op.group.for_regroup = true;
+                break :rows try group.start(step, &.{}, lease, workers[0], evaluator);
+            } else again: {
+                step.inputs = &inputs;
+                step.op = .{ .regroup = .{
+                    .groups = .{ .step = .of(way.of) },
+                    .keys = way.keys,
+                    .calls = &slots,
+                    .for_regroup = true,
+                } };
+                break :again try group.startAgain(step, products[way.of..][0..1], lease, workers[1], evaluator);
+            };
+            made[which] = store;
+            begun += 1;
+            if (which == 0) {
+                products[0] = (try feed(store, input[0..n], 90, workers[0], random)).sealed;
+            } else {
+                try drain(store, workers[1]);
+                products[which] = (try store.seal(store.ctx)).sealed;
+            }
+
+            const got = products[which].mergeable.view;
+            errdefer std.debug.print("way {d} of {d} rows, workers {any}, {d} bytes\n", .{ which, n, workers, bytes });
+            try t.expectEqual(want.len, got.len);
+            var arena: std.heap.ArenaAllocator = .init(t.allocator);
+            defer arena.deinit();
+            const indices = try arena.allocator().alloc(usize, got.len);
+            for (indices, 0..) |*index, i| index.* = i;
+            const some: c.Lease = .{ .allocator = arena.allocator(), .bytes = 0 };
+            const x = try want.gather(want.ctx, indices, some);
+            const y = try got.gather(got.ctx, indices, some);
+            for (x.columns, y.columns) |from, to| for (0..got.len) |i| try expectValue(rows.value(from, i), to, i);
+        }
+    };
+    try t.expect(shapes.rowsBy(.group_of_groups) > 0);
+    try t.expect(shapes.rowsBy(.group_of_values) > 0);
+}
+
+test "only groups that still have all they have come to can be put together" {
+    var prng = std.Random.DefaultPrng.init(6);
+    const random = prng.random();
+    var input: [100]Row = undefined;
+    for (&input) |*row| row.* = randomRow(random, true);
+    const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+    const both = schema[0..1] ++ schema[2..3];
+    var step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = both, .op = .{ .group = .{
+        .keys = &.{.of(0)},
+        .totals = &.{.{ .keep = .count, .arg = .of(2), .distinct = .int }},
+    } } };
+    // These are for readers alone, and the values that the count has seen are gone.
+    const plain = try group.start(step, &.{}, lease, 1, evaluator);
+    defer plain.deinit(plain.ctx);
+    const for_readers = (try feed(plain, &input, 90, 1, random)).sealed;
+    // As a window has them. Nobody but the window knows what is there.
+    const of_others: c.Product = .{ .groups = .{
+        .ctx = @ptrFromInt(8),
+        .len = 100,
+        .gather = for_readers.groups.gather,
+    } };
+    step.op.group.for_regroup = true;
+    const kept = try group.start(step, &.{}, lease, 1, evaluator);
+    defer kept.deinit(kept.ctx);
+    const right = (try feed(kept, &input, 90, 1, random)).sealed;
+
+    const Case = struct {
+        of: c.Product,
+        keys: []const usize = &.{0},
+        calls: []const usize = &.{1},
+        schema: c.Schema = both,
+    };
+    for ([_]Case{
+        .{ .of = for_readers },
+        .{ .of = of_others },
+        .{ .of = right, .keys = &.{1} }, // a call
+        .{ .of = right, .keys = &.{2} },
+        .{ .of = right, .calls = &.{0} }, // a key
+        .{ .of = right, .calls = &.{2} },
+        .{ .of = right, .schema = schema[2..3] ++ schema[2..3] },
+        .{ .of = right, .schema = schema[0..1] ++ schema[0..1] },
+        .{ .of = right, .schema = schema[0..1] },
+    }, 0..) |case, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        const again: c.Step = .{ .relation = .of(0), .inputs = &.{.of(0)}, .schema = case.schema, .op = .{ .regroup = .{
+            .groups = .{ .step = .of(0) },
+            .keys = case.keys,
+            .calls = case.calls,
+        } } };
+        try t.expectError(error.UnexpectedProduct, group.startAgain(again, &.{case.of}, lease, 1, evaluator));
+    }
 }
 
 /// Zeros of both signs are one key, and so are all NaNs.
@@ -1326,7 +1492,6 @@ test "DISTINCT across all five lanes, shared sets, FILTER+DISTINCT, ungrouped ha
 
 test "DISTINCT with more values than one worker keeps to itself" {
     const a = t.allocator;
-    const shapes = @import("../shapes.zig");
     const values = 26_000; // each twice, in tiles far apart
     const per_tile = 4_000;
     var arena: std.heap.ArenaAllocator = .init(a);

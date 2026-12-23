@@ -16,6 +16,7 @@ const scalar_slot = programs_mod.scalar_slot;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const shape = @import("shape.zig");
+const sets_ = @import("sets.zig");
 const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
 const windows_ = @import("windows.zig");
@@ -276,6 +277,12 @@ fn prune(
                     if (isFilterOfSource(relations, rel.*)) Need.passed(inputs[0], own, &changed) else Need.same(inputs[0], own, &changed);
                 },
                 .group => for (own) |*need| need.raise(.value, &changed),
+                .regroup => |regrouping| {
+                    for (own) |*need| need.raise(.value, &changed);
+                    for ([_][]const usize{ regrouping.keys, regrouping.calls }) |slots| for (slots) |slot| {
+                        inputs[0][slot].raise(.value, &changed);
+                    };
+                },
                 .join => |join| if (join.out) |out| {
                     // A key may need a column's value where whoever reads it afterwards only asks for its presence.
                     const left = inputs[0].len;
@@ -322,7 +329,7 @@ fn prune(
                     const from = if (at < left.len) left[at] else maps[rel.inputs[1].index()][at - left.len];
                     break :passed from.?.presence;
                 },
-                .group, .union_all => unreachable,
+                .group, .regroup, .union_all => unreachable,
             } };
             kept += 1;
         }
@@ -367,6 +374,14 @@ fn prune(
                     still[place.slot] = before[slot].?.slot;
                 };
                 window.kept = still;
+            },
+            .regroup => |*regrouping| {
+                const before = maps[rel.inputs[0].index()];
+                for ([_]*[]const usize{ &regrouping.keys, &regrouping.calls }) |slots| {
+                    const now = try arena.alloc(usize, slots.len);
+                    for (now, slots.*) |*to, slot| to.* = before[slot].?.slot;
+                    slots.* = now;
+                }
             },
             .group, .join, .sort, .union_all => {},
         }
@@ -772,7 +787,8 @@ const Binder = struct {
         };
         const joined = s.from != null and withoutParentheses(s.from).kind == lp.LP_JOIN_CLAUSE;
         const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0 or s.group_by_all != 0, joined);
-        const explicit_keys = list(s.group_by);
+        const several = try sets_.read(b.arena, list(s.group_by), b.programs.diag);
+        const explicit_keys = if (several) |asked| asked.keys else list(s.group_by);
         const order = list(s.order_by);
         for (items) |*item| {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
@@ -846,7 +862,7 @@ const Binder = struct {
 
         const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
         var relation = input.relation;
-        if (try b.group(relation, keys, after.items)) |grouped| relation = grouped;
+        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items)) |grouped| relation = grouped;
         const having: ?c.ProgramId = if (s.having != null) try b.condition(relation, s.having) else null;
         _ = if (s.having != null) after.pop();
         if (having) |program| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = program } });
@@ -1574,18 +1590,30 @@ const Binder = struct {
 
     /// The grouped relation, or null when the query has neither keys nor aggregates. In `after`, every key and every
     /// aggregate call becomes the slot that holds it. A column that is left over has no one value in a group.
-    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, after: []const *Node) !?c.RelationId {
+    /// `several`: the sets of `keys` that rows are grouped by, one after the other, if it isn't once by all of them.
+    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node) !?c.RelationId {
         const fields = b.schemaOf(input);
         var out: std.ArrayList(c.Field) = .empty;
-        const key_ids = try b.arena.alloc(c.ProgramId, keys.len);
-        const texts = try b.arena.alloc([]const u8, keys.len);
-        for (keys, key_ids, texts) |key, *id, *text| {
-            text.* = try b.textOf(key);
-            id.* = try b.value(input, key);
-            const field = b.programs.of(id.*).field;
+        var key_ids: std.ArrayList(c.ProgramId) = .empty;
+        var texts: std.ArrayList([]const u8) = .empty;
+        const places = try b.arena.alloc(usize, keys.len);
+        for (keys, places) |key, *place| {
+            const text = try b.textOf(key);
+            place.* = for (texts.items, 0..) |known, i| {
+                if (std.mem.eql(u8, known, text)) break i;
+            } else texts.items.len;
+            if (place.* < texts.items.len) continue;
+            const id = try b.value(input, key);
+            const field = b.programs.of(id).field;
             if (field.meaning == .interval) return b.unsupported("GROUP BY INTERVAL");
+            try texts.append(b.arena, text);
+            try key_ids.append(b.arena, id);
             try out.append(b.arena, field);
         }
+        const as_written = try b.arena.alloc([]const u8, after.len);
+        for (as_written, after) |*text, node| text.* = try tree.readable(b.arena, b.programs.parse, node, fields, try b.scalarFields());
+        const marks: []const []const usize = if (several == null) &.{} else try b.marksOf(texts.items, after);
+        for (marks) |_| try out.append(b.arena, .{ .name = "GROUPING", .meaning = c.Meaning.int64, .nullable = false });
         var calls: std.ArrayList(c.Call) = .empty;
         var call_texts: std.ArrayList([]const u8) = .empty;
         const Replace = struct {
@@ -1593,6 +1621,8 @@ const Binder = struct {
             input: c.RelationId,
             fields: c.Schema,
             texts: []const []const u8,
+            /// The first slot of a call. Before it are the keys, and what GROUPING says.
+            before: usize,
             out: *std.ArrayList(c.Field),
             calls: *std.ArrayList(c.Call),
             call_texts: *std.ArrayList([]const u8),
@@ -1611,11 +1641,11 @@ const Binder = struct {
                 const text = try r.b.textOf(node);
                 for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                 const call = try r.b.aggregate(node) orelse {
-                    if (slotOf(node)) |slot| if (slot >= scalar_slot) return .skip;
+                    if (slotOf(node)) |slot| if (slot >= grouped_slot) return .skip;
                     return if (node.kind == lp.LP_EXPR_COLUMN_REF) r.ungrouped(node) else .children;
                 };
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
-                    return r.b.becomes(node, grouped_slot + r.texts.len + i);
+                    return r.b.becomes(node, grouped_slot + r.before + i);
                 if (call.arg) |expr| {
                     if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
                 }
@@ -1630,25 +1660,183 @@ const Binder = struct {
                 try r.out.append(r.b.arena, added.field);
                 try r.calls.append(r.b.arena, added.call);
                 try r.call_texts.append(r.b.arena, text);
-                return r.b.becomes(node, grouped_slot + r.texts.len + r.calls.items.len - 1);
+                return r.b.becomes(node, grouped_slot + r.before + r.calls.items.len - 1);
             }
         };
-        if (keys.len == 0 and !try b.anyAggregate(after)) return null;
+        if (keys.len == 0 and several == null and !try b.anyAggregate(after)) return null;
         var replace: Replace = .{
             .b = b,
             .input = input,
             .fields = fields,
-            .texts = texts,
+            .texts = texts.items,
+            .before = texts.items.len + marks.len,
             .out = &out,
             .calls = &calls,
             .call_texts = &call_texts,
         };
-        for (after) |node| {
-            replace.within = try tree.readable(b.arena, b.programs.parse, node, fields, try b.scalarFields());
+        for (after, as_written) |node, text| {
+            replace.within = text;
             try walk(node, &replace);
         }
         for (after) |node| try b.renumber(node, grouped_slot);
-        return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids, .calls = calls.items } });
+        const wanted = several orelse
+            return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids.items, .calls = calls.items } });
+        const sets = try b.arena.alloc(sets_.Set, wanted.len);
+        for (sets, wanted) |*set, written| {
+            set.* = 0;
+            for (places, 0..) |place, i| if (written & sets_.bitOf(i) != 0) {
+                set.* |= sets_.bitOf(place);
+            };
+        }
+        return try b.groupSets(input, sets, .{ .keys = key_ids.items, .calls = calls.items }, marks, out.items);
+    }
+
+    /// What GROUPING is asked for: each time the keys, by number.
+    fn marksOf(b: *Binder, keys: []const []const u8, after: []const *Node) ![]const []const usize {
+        const Find = struct {
+            b: *Binder,
+            keys: []const []const u8,
+            marks: std.ArrayList([]const usize) = .empty,
+
+            pub fn enter(f: *@This(), node: *Node) !Walk {
+                if (!sets_.isGrouping(node)) return if (try f.b.aggregate(node) == null) .children else .skip;
+                const args = list((try f.b.parts(node.u.function, &.{ "name", "args" })).args);
+                const own = try f.b.arena.alloc(usize, args.len);
+                for (own, args) |*key, arg| {
+                    const text = try f.b.textOf(arg);
+                    key.* = for (f.keys, 0..) |known, i| {
+                        if (std.mem.eql(u8, known, text)) break i;
+                    } else return f.refused();
+                }
+                if (args.len == 0 or args.len > 63) return f.refused();
+                const n = for (f.marks.items, 0..) |known, i| {
+                    if (std.mem.eql(usize, known, own)) break i;
+                } else f.marks.items.len;
+                if (n == f.marks.items.len) try f.marks.append(f.b.arena, own);
+                return f.b.becomes(node, grouped_slot + f.keys.len + n);
+            }
+
+            fn refused(f: *@This()) error{GroupingSetsGrouping} {
+                Diag.refuse(f.b.programs.diag, "GROUPING takes keys, written as they are in the GROUP BY", .{});
+                return error.GroupingSetsGrouping;
+            }
+        };
+        var find: Find = .{ .b = b, .keys = keys };
+        for (after) |node| try walk(node, &find);
+        return find.marks.items;
+    }
+
+    /// Rows grouped by one set of the keys after the other. `all` has every key and every call, `fields` a column for
+    /// each key, then for each of `marks`, then for each call. A key that a set lacks is NULL.
+    ///
+    /// A set whose keys are all in another one is made of the groups of that one, so `input` is read only once for ROLLUP
+    /// and CUBE. Of those that have them the one with the fewest keys has the fewest groups.
+    fn groupSets(
+        b: *Binder,
+        input: c.RelationId,
+        sets: []const sets_.Set,
+        all: c.Grouping,
+        marks: []const []const usize,
+        fields: []c.Field,
+    ) !c.RelationId {
+        const before = all.keys.len + marks.len;
+        for (fields[0..all.keys.len]) |*field| field.nullable = true;
+        const Made = struct { set: sets_.Set, relation: c.RelationId };
+        var made: std.ArrayList(Made) = .empty;
+        const by_size = try b.arena.dupe(sets_.Set, sets);
+        std.mem.sort(sets_.Set, by_size, {}, sets_.hasMoreKeys);
+        const below_all = for (by_size) |set| {
+            if (set & ~by_size[0] != 0) break try b.toReadAgain(input);
+        } else input;
+        for (by_size) |set| {
+            var finer: ?Made = null;
+            for (made.items) |one| {
+                if (one.set & set == set and (finer == null or @popCount(one.set) < @popCount(finer.?.set))) finer = one;
+            }
+            if (finer) |of| if (of.set == set) continue;
+            var schema: std.ArrayList(c.Field) = .empty;
+            var ids: std.ArrayList(c.ProgramId) = .empty;
+            var there: std.ArrayList(usize) = .empty;
+            for (all.keys, fields[0..all.keys.len], 0..) |id, field, key| if (set & sets_.bitOf(key) != 0) {
+                try schema.append(b.arena, field);
+                try ids.append(b.arena, id);
+                if (finer) |of| try there.append(b.arena, sets_.slotIn(of.set, key));
+            };
+            try schema.appendSlice(b.arena, fields[before..]);
+            const relation = if (finer) |of| regrouped: {
+                const calls = try b.arena.alloc(usize, all.calls.len);
+                for (calls, @popCount(of.set)..) |*slot, at| slot.* = at;
+                break :regrouped try b.add(&.{of.relation}, schema.items, .{ .regroup = .{ .keys = there.items, .calls = calls } });
+            } else grouped: {
+                const below = if (made.items.len == 0) below_all else try b.again(below_all);
+                break :grouped try b.add(&.{below}, schema.items, .{ .group = .{ .keys = ids.items, .calls = all.calls } });
+            };
+            try made.append(b.arena, .{ .set = set, .relation = relation });
+        }
+
+        var together: ?c.RelationId = null;
+        for (sets) |set| {
+            const relation = for (made.items) |one| {
+                if (one.set == set) break one.relation;
+            } else unreachable;
+            const has = b.schemaOf(relation);
+            const project = try b.arena.alloc(c.ProgramId, fields.len);
+            for (project[0..all.keys.len], fields[0..all.keys.len], 0..) |*program, field, key| {
+                program.* = if (set & sets_.bitOf(key) != 0)
+                    try b.programs.column(has, sets_.slotIn(set, key))
+                else
+                    try b.programs.constant(field.meaning, null);
+            }
+            for (project[all.keys.len..before], fields[all.keys.len..before], marks) |*program, field, keys| {
+                var lacks: i64 = 0;
+                for (keys) |key| lacks = lacks << 1 | @intFromBool(set & sets_.bitOf(key) == 0);
+                program.* = try b.programs.constant(field.meaning, lacks);
+            }
+            for (project[before..], @popCount(set)..) |*program, slot| program.* = try b.programs.column(has, slot);
+            const arm = try b.add(&.{relation}, fields, .{ .rows = .{ .project = project } });
+            together = if (together) |others| try b.add(&.{ others, arm }, fields, .union_all) else arm;
+        }
+        return together.?;
+    }
+
+    /// `relation` for several to read, all of whom have to see the same rows. If a source of it could be another one by
+    /// the time it's read again, its rows are read once and kept.
+    fn toReadAgain(b: *Binder, relation: c.RelationId) !c.RelationId {
+        if (b.staysTheSame(relation)) return relation;
+        // The planner keeps what several read, but never a source as such.
+        const kept = switch (b.relations.items[relation.index()].does) {
+            .source => try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{} }),
+            else => relation,
+        };
+        try b.shared.put(b.arena, kept, {});
+        return kept;
+    }
+
+    fn staysTheSame(b: *const Binder, relation: c.RelationId) bool {
+        const one = b.relations.items[relation.index()];
+        return switch (one.does) {
+            .source => |of| b.sources.items[of.id.index()].canReplayPinned(),
+            .rows, .join, .union_all => for (one.inputs) |input| {
+                if (!b.staysTheSame(input)) break false;
+            } else true,
+            .group, .regroup, .window, .sort => true, // worked out only once
+        };
+    }
+
+    /// The same rows, to be read once more and not kept. What is worked out as a whole is there only once, and so is
+    /// what `toReadAgain` keeps. A WITH table is neither.
+    fn again(b: *Binder, relation: c.RelationId) !c.RelationId {
+        if (!b.staysTheSame(relation)) return relation;
+        const one = b.relations.items[relation.index()];
+        switch (one.does) {
+            .source, .rows, .join, .union_all => {},
+            .group, .regroup, .window, .sort => return relation,
+        }
+        const inputs = try b.arena.dupe(c.RelationId, one.inputs);
+        for (inputs) |*input| input.* = try b.again(input.*);
+        const made = try b.add(inputs, one.schema, one.does);
+        if (b.filters.get(relation)) |waiting| try b.filters.put(b.arena, made, waiting);
+        return made;
     }
 
     /// An aggregate over rows of `input`, and what its answer is. The same for groups and for windows.

@@ -239,6 +239,10 @@ const RunningAttempt = struct {
         for (phase.arms) |one| if (a.products[one.read.index()]) |product| {
             most = @max(most, stored.workersFor(product, a.spec.steps[one.read.index()].schema));
         };
+        // What the keeper itself works on, if no arm brings it anything.
+        if (phase.arms.len == 0) for (a.spec.steps[phase.into.index()].inputs) |input| {
+            most = @max(most, stored.workersFor(a.products[input.index()].?, a.spec.steps[input.index()].schema));
+        };
         return @min(most, a.spec.workers);
     }
 

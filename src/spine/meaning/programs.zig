@@ -42,7 +42,9 @@ comptime {
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 9);
-    std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 5);
+    std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 6);
+    std.debug.assert(@typeInfo(c.Regrouping).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.RegroupPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.KeysPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 3);
@@ -195,7 +197,7 @@ pub const Programs = struct {
         cb: anytype,
     ) anyerror!(if (mode == .map) @FieldType(c.Bound.Relation, "does") else void) {
         switch (does) {
-            .source, .union_all => return if (mode == .map) does else {},
+            .source, .regroup, .union_all => return if (mode == .map) does else {},
             .rows => |rows| {
                 const out = try forEachRows(mode, arena, rows, cb);
                 return if (mode == .map) .{ .rows = out } else {};
@@ -264,7 +266,8 @@ pub const Programs = struct {
                 _ = try forEachSortKeys(.visit, {}, w.asked.order, cb);
                 _ = try forEachWindowCalls(.visit, {}, w.asked.calls, cb);
             },
-            .limit, .scalar => {},
+            // The programs of what it adds up are those of the step that made the groups.
+            .regroup, .limit, .scalar => {},
         }
     }
 
@@ -457,11 +460,19 @@ pub const Programs = struct {
         });
     }
 
-    /// The same whole number for every row.
-    pub fn constant(p: *Programs, number: i64) !c.ProgramId {
+    /// The number `x` in every row, or NULL.
+    pub fn constant(p: *Programs, meaning: c.Meaning, x: ?i64) !c.ProgramId {
         return p.add(.{
-            .does = .{ .value = .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = number }, .int_lit = number } } },
-            .field = .{ .name = try std.fmt.allocPrint(p.arena, "{d}", .{number}), .meaning = c.Meaning.int64 },
+            .does = .{ .value = .{ .literal = .{
+                .meaning = meaning,
+                .val = if (x) |n| .{ .int_const = n } else .null_const,
+                .int_lit = if (x) |n| n else null,
+            } } },
+            .field = .{
+                .name = if (x) |n| try std.fmt.allocPrint(p.arena, "{d}", .{n}) else "NULL",
+                .meaning = meaning,
+                .nullable = x == null,
+            },
             .reads = &.{},
             .read_meanings = &.{},
         });

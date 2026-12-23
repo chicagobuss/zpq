@@ -178,6 +178,7 @@ pub const Bound = struct {
             source: struct { id: SourceId, columns: []const ReadSlot },
             rows: RowsPlan,
             group: Grouping,
+            regroup: Regrouping,
             join: Join,
             window: Windowing,
             sort: SortPlan,
@@ -312,6 +313,8 @@ pub const Step = struct {
         read: ReadPlan,
         rows: RowsPlan,
         group: GroupPlan,
+        /// Has no arms. What it reads is there already.
+        regroup: RegroupPlan,
         keys: KeysPlan,
         build: BuildPlan,
         probe: ProbePlan,
@@ -422,6 +425,13 @@ pub const Grouping = struct {
     keys: []const ProgramId,
     calls: []const Call,
 };
+/// Groups put together by only some of their keys. The input is a grouping, or another of these. Every call comes to what
+/// it would over all rows that the groups are made of.
+/// Output columns are those keys then those calls, each by its slot in the input.
+pub const Regrouping = struct {
+    keys: []const usize,
+    calls: []const usize,
+};
 /// What a group keeps for one call, and the values that go into it.
 pub const Total = struct {
     /// Integers are added up in 128 bits, so no number of rows is too many. Decimals can fill 128 bits themselves and
@@ -491,6 +501,8 @@ pub const GroupPlan = struct {
     /// One per output aggregate column. Empty defaults to 1-to-1 `.itself` on `totals`.
     answers: []const Answer = &.{},
     loop: Loop = .general,
+    /// Seal `MergeableGroups`, for a step that puts them together.
+    for_regroup: bool = false,
     /// Fewer keys that make the same groups. Only for the general loop.
     enough: ?Enough = null,
 
@@ -500,6 +512,16 @@ pub const GroupPlan = struct {
         /// It holds only if each of these tables has every key once. If one doesn't, all keys count.
         once: []const Sealed(Matches),
     };
+};
+/// Makes groups by fewer keys of those that an earlier step has sealed. What they keep to answer their calls, it knows
+/// from them.
+pub const RegroupPlan = struct {
+    groups: Sealed(MergeableGroups),
+    /// By their slots there, as are the calls.
+    keys: []const usize,
+    calls: []const usize,
+    /// As in `GroupPlan`.
+    for_regroup: bool = false,
 };
 /// Key programs see their own input. The residual sees left then right
 /// before padding. The current physical join probes left and builds right.
@@ -1034,10 +1056,19 @@ pub const StoredRows = struct { tiles: []const Tile };
 /// A sealed table can lend selected groups in requested order without
 /// materializing every row. Scratch comes from the consumer's lease.
 pub const GroupTable = struct {
-    ctx: *const anyopaque,
+    ctx: *const anyopaque, // private to the step that made it: a window's isn't a group's
     len: usize,
     gather: *const fn (*const anyopaque, []const usize, Lease) anyerror!Tile,
 };
+/// Groups that others by fewer keys can be made of, since all that they have come to is still there: their totals, and
+/// for every DISTINCT call the values it has had.
+pub const MergeableGroups = struct {
+    /// To read them like any others.
+    view: GroupTable,
+    state: *const GroupState,
+};
+/// Private to the steps that make groups.
+pub const GroupState = opaque {};
 /// Asks a join's other side for the keys of a tile's rows, and says exactly which rows the join lets through. Each worker
 /// has its own for each read or probe, since it remembers what it found for the codes of a dictionary.
 pub const Lookup = struct {
@@ -1070,7 +1101,14 @@ pub const ScalarValue = union(enum) {
     double: f64,
     bytes: Text,
 };
-pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, keys: Keys, matches: Matches, scalar: ScalarValue };
+pub const Product = union(enum) {
+    rows: StoredRows,
+    groups: GroupTable,
+    mergeable: MergeableGroups,
+    keys: Keys,
+    matches: Matches,
+    scalar: ScalarValue,
+};
 /// A result that needs all input seals a product for a later arm to read,
 /// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };

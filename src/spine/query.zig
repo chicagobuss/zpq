@@ -283,7 +283,7 @@ pub const Query = struct {
                     originOf(bound, programs, rel.inputs[1], slot - lw);
             },
             .window => |w| if (slot < w.kept.len) originOf(bound, programs, rel.inputs[0], w.kept[slot]) else null,
-            .group, .union_all => null,
+            .group, .regroup, .union_all => null,
         };
     }
 

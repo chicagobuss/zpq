@@ -10,6 +10,9 @@
 //!
 //! With many groups that would be as many copies of each as there are workers, and none of them in a cache. Then the
 //! workers have the shares in common from the start: each sorts its rows by share and adds them where nobody else is.
+//!
+//! Groups by fewer keys can be made of groups that are there: each of those goes the way of a row, but what it brings to
+//! its group are totals and not values.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -30,6 +33,10 @@ const Scratch = @import("../../core/scratch.zig").Scratch;
 const most_apart = 32 << 20;
 /// How many rows are sorted by share at once.
 const at_once = 64 << 10;
+/// How many groups of an earlier step a worker takes at once.
+const groups_at_once = 16 << 10;
+/// Where no row stands, and none comes later.
+const after_all = std.math.maxInt(u64);
 
 pub fn start(
     step: c.Step,
@@ -38,17 +45,62 @@ pub fn start(
     workers: usize,
     evaluator: c.Evaluator,
 ) !c.RunningStep {
+    return startWith(step, step.op.group, null, products, lease, workers, evaluator);
+}
+
+/// The rows of this one are the groups that an earlier step has made.
+pub fn startAgain(
+    step: c.Step,
+    products: []const c.Product,
+    lease: c.Lease,
+    workers: usize,
+    evaluator: c.Evaluator,
+) !c.RunningStep {
+    const plan = step.op.regroup;
+    const groups: *const groups_of.Parts = .of(try plan.groups.from(step, products));
+    const layout = groups.list[0].layout;
+    const width = plan.keys.len;
+    if (step.schema.len != width + plan.calls.len) return error.UnexpectedProduct;
+    for (step.schema[0..width], plan.keys) |field, slot| {
+        if (slot >= layout.keys.len or layout.keys[slot].lane != field.lane()) return error.UnexpectedProduct;
+    }
+    const answers = try lease.allocator.alloc(c.Answer, plan.calls.len);
+    defer lease.allocator.free(answers); // the layout has its own
+    for (answers, step.schema[width..], plan.calls) |*answer, field, slot| {
+        if (slot < layout.keys.len or slot >= groups.schema.len) return error.UnexpectedProduct;
+        if (groups.schema[slot].lane() != field.lane()) return error.UnexpectedProduct;
+        answer.* = layout.answers[slot - layout.keys.len];
+    }
+    const like: c.GroupPlan = .{
+        .keys = &.{}, // there is nothing to work out
+        .totals = groups.totals,
+        .answers = answers,
+        .for_regroup = plan.for_regroup,
+    };
+    return startWith(step, like, .{ .groups = groups, .keys = plan.keys }, products, lease, workers, evaluator);
+}
+
+fn startWith(
+    step: c.Step,
+    plan: c.GroupPlan,
+    finer: ?Finer,
+    products: []const c.Product,
+    lease: c.Lease,
+    workers: usize,
+    evaluator: c.Evaluator,
+) !c.RunningStep {
     const a = lease.allocator;
-    const plan = step.op.group;
     const s = try a.create(Group);
     errdefer a.destroy(s);
+    const width = if (finer) |of| of.keys.len else plan.keys.len;
     s.* = .{
         .plan = plan,
+        .finer = finer,
         .evaluator = evaluator,
         .lease = lease,
-        .layout = try .init(a, step.schema[0..plan.keys.len], plan.totals, plan.answers, plan.loop == .coded),
+        .layout = try .init(a, step.schema[0..width], plan.totals, plan.answers, plan.loop == .coded),
         .workers = &.{},
-        .parts = .{ .schema = step.schema },
+        .parts = .{ .schema = step.schema, .totals = plan.totals },
     };
     errdefer s.free();
     if (plan.enough) |enough| {
@@ -62,8 +114,13 @@ pub fn start(
         }
     }
     s.workers = try a.alloc(Group.Worker, workers);
-    for (s.workers, 0..) |*w, n|
-        w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers), .own = .init(a, &s.layout) };
+    for (s.workers, 0..) |*w, n| w.* = .{
+        .shared = s,
+        .n = n,
+        .scratch = .of(a, lease.bytes, workers),
+        .own = .init(a, &s.layout),
+        .stage = if (finer == null) .sort else .regroup,
+    };
     // Some more than workers, so that nobody waits long for the last one.
     s.parts.list = try a.alloc(Part, if (workers == 1) 1 else try std.math.ceilPowerOfTwo(usize, 4 * workers));
     for (s.parts.list) |*part| part.* = .init(a, &s.layout);
@@ -87,16 +144,62 @@ pub fn start(
         } else true;
     };
     // Without keys there is one group, even over no rows at all.
-    if (plan.keys.len == 0) {
+    if (width == 0) {
         const nothing: Part.Lent = .{ .row = .{ .columns = &.{}, .lane = 0 } };
         for (s.workers) |*w| _ = try w.own.find(nothing, 0, .{ .segment = 0, .row = 0 });
     }
     return stage.running(Group, s);
 }
 
+/// A key of some groups that stand side by side.
+const GroupCells = struct {
+    of: *const Part,
+    first: usize,
+    column: usize,
+
+    pub fn at(cells: GroupCells, i: usize) ?rows.Value {
+        return cells.of.value(cells.column, cells.first + i);
+    }
+};
+
+/// The same of groups by their names.
+const NamedCells = struct {
+    parts: []const Part,
+    names: []const u32,
+    column: usize,
+
+    pub fn at(cells: NamedCells, i: usize) ?rows.Value {
+        const name = cells.names[i];
+        const n = cells.parts.len;
+        return cells.parts[Part.shareIn(name, n)].value(cells.column, Part.groupIn(name, n));
+    }
+};
+
+/// Groups of an earlier step, and which of their keys count here.
+const Finer = struct { groups: *const groups_of.Parts, keys: []const usize };
+
+/// What rows bring to their groups.
+const Brought = union(enum) {
+    values: struct {
+        /// By total, as is what the values of `arg_min` and `arg_max` are chosen by. That is empty without such a total.
+        args: []const ?c.Column,
+        args2: []const ?c.Column,
+        /// By total, the rows that its filter leaves. Empty without filters.
+        keeps: []const []const u64,
+        /// Where lane 0 stands.
+        base: c.Position,
+    },
+    /// They are finer groups themselves, those from `first` on, and bring what they have come to.
+    totals: struct { of: *const Part, first: usize },
+    /// They are values that finer groups have had, for one DISTINCT argument.
+    had: struct { which: usize, values: c.Column },
+};
+
 const Group = struct {
     const Reply = stage.Reply(@This());
     plan: c.GroupPlan,
+    /// Where the groups come from if no rows do.
+    finer: ?Finer,
     evaluator: c.Evaluator,
     lease: c.Lease,
     layout: groups_of.Layout,
@@ -115,6 +218,10 @@ const Group = struct {
 
     /// What the drain does, one after the other. The three in the middle are only for DISTINCT calls.
     const Stage = enum {
+        /// The groups of an earlier step come in.
+        regroup,
+        /// And then the values that its DISTINCT calls have had.
+        regroup_values,
         /// Each worker sorts its own groups by share.
         sort,
         /// Each share takes its groups from all workers.
@@ -254,29 +361,44 @@ const Group = struct {
             }
 
             if (keys.len == 0) return w.tileUngrouped(input, args, args2, filter_keeps, filter_any);
+            return w.take(keys, by, .{ .values = .{
+                .args = args,
+                .args2 = args2,
+                .keeps = filter_keeps,
+                .base = .{ .segment = input.segment, .row = input.first },
+            } }, input);
+        }
+
+        /// `by`: the columns that tell the groups apart, as in `Group.by`.
+        fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
+            const s = w.shared;
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
-            if (w.lends) return w.lend(by_code, keys, by, args, args2, filter_keeps, input, 0);
+            if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
             const counted = by_code and w.codes.?.only_counts;
             const left = if (counted)
-                try w.codes.?.countKnown(a, input) orelse return .{}
+                try w.codes.?.countKnown(w.scratch.allocator(), input) orelse return .{}
             else
                 input;
-            const base: c.Position = .{ .segment = left.segment, .row = left.first };
 
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             while (rows.nextBlock(left, &from, &buffer)) |lanes| {
                 _ = try left.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
+                if (keys.len == 0) {
+                    try s.foldBlock(&w.own, null, lanes, brought);
+                    try w.note(null, null, lanes, brought);
+                    continue;
+                }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
                 try w.find(by_code, keys, by, left, lanes, groups);
-                try s.foldBlock(&w.own, groups, lanes, args, args2, filter_keeps, base);
-                try w.note(groups, null, lanes, args, filter_keeps);
+                try s.foldBlock(&w.own, groups, lanes, brought);
+                try w.note(groups, null, lanes, brought);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                 if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
                     const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
-                    return w.lend(still, keys, by, args, args2, filter_keeps, left, from);
+                    return w.lend(still, keys, by, brought, left, from);
                 }
             }
             return .{};
@@ -291,7 +413,6 @@ const Group = struct {
             filter_any: []const bool,
         ) !Reply {
             const s = w.shared;
-            const base: c.Position = .{ .segment = input.segment, .row = input.first };
             var needs_lanes = w.pairs.len > 0;
             var any_fast_count = false;
             for (s.plan.totals, args, 0..) |total, arg, which| {
@@ -311,14 +432,67 @@ const Group = struct {
                 if (lastKeptLane(input)) |last| _ = try input.position(last);
                 return .{};
             }
+            const brought: Brought = .{ .values = .{
+                .args = args,
+                .args2 = args2,
+                .keeps = filter_keeps,
+                .base = .{ .segment = input.segment, .row = input.first },
+            } };
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             while (rows.nextBlock(input, &from, &buffer)) |lanes| {
                 _ = try input.position(lanes.each[lanes.each.len - 1]);
-                try s.foldBlock(&w.own, null, lanes, args, args2, filter_keeps, base);
-                try w.note(null, null, lanes, args, filter_keeps);
+                try s.foldBlock(&w.own, null, lanes, brought);
+                try w.note(null, null, lanes, brought);
             }
             return .{};
+        }
+
+        /// Take some groups of an earlier step. Where one began is said later: as a row it would come after all there are.
+        fn takeGroups(w: *Worker, of: *const Part, first: usize, len: usize) !void {
+            w.scratch.clear();
+            const a = w.scratch.allocator();
+            const slots = w.shared.finer.?.keys;
+            const keys = try a.alloc(c.Column, slots.len);
+            for (keys, slots) |*key, slot| {
+                const cells: GroupCells = .{ .of = of, .first = first, .column = slot };
+                key.* = try rows.columnFrom(a, of.layout.keys[slot].lane, len, cells, false);
+            }
+            mark(.group_of_groups, len);
+            _ = try w.take(keys, keys, .{ .totals = .{ .of = of, .first = first } }, .{ .columns = &.{}, .len = len, .segment = after_all });
+        }
+
+        /// Take what is in one set of the values that an earlier step's DISTINCT calls have had.
+        fn takeValues(w: *Worker, which: usize, set: *const distinct.Set) !void {
+            const finer = w.shared.finer.?;
+            const parts = finer.groups.list;
+            switch (w.shared.layout.distinct[which].lane) {
+                inline else => |lane| {
+                    var some: distinct.Set.Some(lane) = undefined;
+                    var from: usize = 0;
+                    while (true) {
+                        const n = set.next(lane, &from, set.places, &some);
+                        if (n == 0) return;
+                        w.scratch.clear();
+                        const a = w.scratch.allocator();
+                        const keys = try a.alloc(c.Column, finer.keys.len);
+                        for (keys, finer.keys) |*key, slot| {
+                            const cells: NamedCells = .{ .parts = parts, .names = some.groups[0..n], .column = slot };
+                            key.* = try rows.columnFrom(a, parts[0].layout.keys[slot].lane, n, cells, false);
+                        }
+                        const values = try a.alloc(rows.Of(lane), n);
+                        for (values, some.groups[0..n], some.hashes[0..n], some.rests[0..n]) |*value, name, hash, rest| {
+                            const of = &parts[Part.shareIn(name, parts.len)];
+                            const key = of.hashes.items[Part.groupIn(name, parts.len)];
+                            value.* = distinct.valueOf(lane, .{ .hash = hash, .rest = rest }, key);
+                        }
+                        const column: c.Column = .{ .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), values) };
+                        mark(.group_of_values, n);
+                        const input: c.Tile = .{ .columns = &.{}, .len = n, .segment = after_all };
+                        _ = try w.take(keys, keys, .{ .had = .{ .which = which, .values = column } }, input);
+                    }
+                },
+            }
         }
 
         /// From here on this worker's rows go to the shares.
@@ -351,9 +525,7 @@ const Group = struct {
             by_code: bool,
             keys: []const c.Column,
             by: []const c.Column,
-            args: []const ?c.Column,
-            args2: []const ?c.Column,
-            filter_keeps: []const []const u64,
+            brought: Brought,
             input: c.Tile,
             first: usize,
         ) !Reply {
@@ -398,7 +570,7 @@ const Group = struct {
                     const its_groups = if (groups.len > 0) groups[its_first..its_end] else groups;
                     const its_lanes = sorted_lanes[its_first..its_end];
                     const its_hashes = sorted_hashes[its_first..its_end];
-                    try s.addTo(share, codes, keys, args, args2, filter_keeps, input, its_lanes, its_hashes, its_groups);
+                    try s.addTo(share, codes, keys, brought, input, its_lanes, its_hashes, its_groups);
                 }
                 if (groups.len == 0) continue;
                 for (0..left.len) |share| {
@@ -407,7 +579,7 @@ const Group = struct {
                         const n = @min(rows.block, ends[share] - at);
                         defer at += n;
                         const its_hashes = sorted_hashes[at..][0..n];
-                        try w.note(groups[at..][0..n], its_hashes, .of(sorted_lanes[at..][0..n]), args, filter_keeps);
+                        try w.note(groups[at..][0..n], its_hashes, .of(sorted_lanes[at..][0..n]), brought);
                     }
                 }
             }
@@ -443,12 +615,17 @@ const Group = struct {
             groups: ?[]const u32,
             hashes: ?[]const u64,
             lanes: rows.Lanes,
-            args: []const ?c.Column,
-            filter_keeps: []const []const u64,
+            brought: Brought,
         ) !void {
             for (w.shared.layout.distinct, 0..) |spec, which| {
-                const arg = args[spec.first_total] orelse continue;
-                const keep = if (filter_keeps.len > 0) filter_keeps[spec.first_total] else &.{};
+                const arg: c.Column, const keep: []const u64 = switch (brought) {
+                    .values => |of| .{
+                        of.args[spec.first_total] orelse continue,
+                        if (of.keeps.len > 0) of.keeps[spec.first_total] else &.{},
+                    },
+                    .totals => return,
+                    .had => |of| if (of.which == which) .{ of.values, &.{} } else continue,
+                };
                 // The lanes with a value, and for each its group and the hash of the group's key.
                 var lane_room: [rows.block]u32 = undefined;
                 var group_room: [rows.block]u32 = undefined;
@@ -561,6 +738,28 @@ const Group = struct {
             const shares = s.parts.list;
             const no_values = s.pairs.len == 0;
             switch (w.stage) {
+                .regroup => {
+                    const parts = s.finer.?.groups.list;
+                    // By a number of its own for each piece, over all parts.
+                    var before: usize = 0;
+                    var of: usize = 0;
+                    while (s.next(.regroup, std.math.maxInt(usize))) |n| {
+                        while (of < parts.len and n - before >= piecesOf(&parts[of])) : (of += 1) before += piecesOf(&parts[of]);
+                        if (of == parts.len) break;
+                        const first = (n - before) * groups_at_once;
+                        try w.takeGroups(&parts[of], first, @min(groups_at_once, parts[of].len() - first));
+                    }
+                    w.stage = if (no_values) .sort else .regroup_values;
+                },
+                .regroup_values => {
+                    const each = distinct.Shared.count;
+                    const all = s.finer.?.groups.values;
+                    while (s.next(.regroup_values, all.len * each)) |n| {
+                        const sets = all[n / each].sets;
+                        if (sets.len > 0) try w.takeValues(n / each, &sets[n % each]);
+                    }
+                    w.stage = .sort;
+                },
                 .sort => {
                     w.scratch.release();
                     if (w.codes) |*codes| {
@@ -587,7 +786,7 @@ const Group = struct {
                 .share => {
                     for (w.pairs, s.pairs, 0..) |*own, *shared, which| {
                         // One worker that never had to give any has them all.
-                        if (own.len == 0 or (shares.len == 1 and shared.sets.len == 0)) continue;
+                        if (own.len == 0 or (shares.len == 1 and shared.sets.len == 0 and !s.plan.for_regroup)) continue;
                         try w.give(which);
                         own.deinit(a);
                     }
@@ -600,7 +799,7 @@ const Group = struct {
                         const sets = s.pairs[n / each].sets;
                         if (sets.len == 0) continue;
                         try s.addUp(n / each, &sets[n % each]);
-                        sets[n % each].deinit(a);
+                        if (!s.plan.for_regroup) sets[n % each].deinit(a);
                     }
                     w.stage = .finish;
                 },
@@ -616,6 +815,10 @@ const Group = struct {
             return .again;
         }
     };
+
+    fn piecesOf(part: *const Part) usize {
+        return std.math.divCeil(usize, part.len(), groups_at_once) catch unreachable;
+    }
 
     /// A piece of a stage that no worker has begun with.
     fn next(s: *Group, of: Stage, end: usize) ?usize {
@@ -693,16 +896,13 @@ const Group = struct {
         share: usize,
         codes: ?*Codes,
         keys: []const c.Column,
-        args: []const ?c.Column,
-        args2: []const ?c.Column,
-        filter_keeps: []const []const u64,
+        brought: Brought,
         input: c.Tile,
         lanes: []const u32,
         hashes: []const u64,
         names: []u32,
     ) !void {
         const part = &s.parts.list[share];
-        const base: c.Position = .{ .segment = input.segment, .row = input.first };
         var from: usize = 0;
         while (from < lanes.len) : (from += rows.block) {
             const to = @min(lanes.len, from + rows.block);
@@ -715,7 +915,7 @@ const Group = struct {
                 std.debug.assert(try known.findAll(part, keys, input, some, groups))
             else
                 try part.findAll(keys, input, some, hashes[from..to], groups);
-            try s.foldBlock(part, groups, some, args, args2, filter_keeps, base);
+            try s.foldBlock(part, groups, some, brought);
             if (names.len > 0) for (names[from..to], groups) |*name, group| {
                 name.* = try Part.nameOf(share, s.parts.list.len, group);
             };
@@ -727,23 +927,34 @@ const Group = struct {
         part: *Part,
         groups: ?[]const u32,
         lanes: rows.Lanes,
-        args: []const ?c.Column,
-        args2: []const ?c.Column,
-        filter_keeps: []const []const u64,
-        base: c.Position,
+        brought: Brought,
     ) !void {
+        const values = switch (brought) {
+            .values => |of| of,
+            .totals => |from| {
+                if (groups) |of| for (of, lanes.each) |group, lane| {
+                    part.beginsBy(group, from.of.positions.items[from.first + lane]);
+                };
+                // Those of DISTINCT calls come from the values, once each of them is there only once.
+                for (s.layout.totals, 0..) |_, which| if (!s.layout.isDistinct(which)) {
+                    try part.merge(which, groups, lanes, from.of, from.first);
+                };
+                return;
+            },
+            .had => return,
+        };
         var f_lanes: [rows.block]u32 = undefined;
         var f_groups: [rows.block]u32 = undefined;
-        for (args, 0..) |arg, which| {
+        for (values.args, 0..) |arg, which| {
             if (s.layout.isDistinct(which)) continue;
-            if (groups == null and s.plan.totals[which].keep == .count) continue;
-            const mask = if (filter_keeps.len > 0) filter_keeps[which] else &.{};
+            if (groups == null and s.plan.totals[which].keep == .count) continue; // `tileUngrouped` has counted them
+            const mask = if (values.keeps.len > 0) values.keeps[which] else &.{};
             const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
-            const arg2 = if (args2.len > 0) args2[which] else null;
+            const arg2 = if (values.args2.len > 0) values.args2[which] else null;
             if (eff.groups) |gs|
-                try part.fold(which, gs, eff.lanes, arg, arg2, base)
+                try part.fold(which, gs, eff.lanes, arg, arg2, values.base)
             else
-                try part.foldInto(which, 0, eff.lanes, arg, arg2, base);
+                try part.foldInto(which, 0, eff.lanes, arg, arg2, values.base);
         }
     }
 
@@ -886,7 +1097,9 @@ const Group = struct {
 
     pub fn seal(s: *Group) !c.Outcome {
         for (s.workers) |*w| w.free();
-        return .{ .sealed = .{ .groups = s.parts.table() } };
+        if (!s.plan.for_regroup) return .{ .sealed = .{ .groups = s.parts.table() } };
+        s.parts.values = s.pairs;
+        return .{ .sealed = .{ .mergeable = s.parts.mergeable() } };
     }
 
     pub fn deinit(s: *Group) void {

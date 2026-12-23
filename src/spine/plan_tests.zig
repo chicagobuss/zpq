@@ -166,6 +166,16 @@ fn expectJoins(sql: []const u8, want: []const u8) !void {
     try t.expectEqualStrings(want, found.items);
 }
 
+/// What a query means, before how it will run.
+fn expectMeaning(sql: []const u8, want: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const all = try explained(arena.allocator(), parse, sql, .{});
+    try t.expectEqualStrings(want, all[0..std.mem.indexOf(u8, all, "attempt").?]);
+}
+
 /// The steps with windows, one to a line.
 fn expectWindows(sql: []const u8, want: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -874,6 +884,149 @@ test "plan: UNION ALL is one phase with two arms" {
     );
 }
 
+test "plan: ROLLUP and CUBE read the rows once, and other sets no more often than they have to" {
+    try expectMeaning("SELECT a, b, sum(d) AS s FROM t GROUP BY ROLLUP (a, b)",
+        \\0: t (a, b, d)
+        \\1: 0 -> group by a, b: sum(d)
+        \\2: 1 -> regroup by a
+        \\3: 2 -> regroup
+        \\4: 1 -> select a, b, sum(d)
+        \\5: 2 -> select a, NULL, sum(d)
+        \\6: 4, 5 -> union all
+        \\7: 3 -> select NULL, NULL, sum(d)
+        \\8: 6, 7 -> union all
+        \\9: 8 -> select a, b, sum(d)
+        \\
+    );
+    // Neither of the two has the other's key. The last one takes the first there is, as all have one key.
+    try expectMeaning("SELECT GROUPING(a, b) AS g, count(*) AS n FROM t WHERE a > 1 GROUP BY GROUPING SETS (a, b, ())",
+        \\0: t (a)
+        \\1: 0 -> where a > 1
+        \\2: 1 -> group by a: count(*)
+        \\3: t (a, b)
+        \\4: 3 -> where a > 1
+        \\5: 4 -> group by b: count(*)
+        \\6: 2 -> regroup
+        \\7: 2 -> select 1, count(*)
+        \\8: 5 -> select 2, count(*)
+        \\9: 7, 8 -> union all
+        \\10: 6 -> select 3, count(*)
+        \\11: 9, 10 -> union all
+        \\12: 11 -> select GROUPING, count(*)
+        \\
+    );
+    // The same set twice, from groups that are there once.
+    try expectMeaning("SELECT a, count(DISTINCT b) AS n FROM t GROUP BY a, GROUPING SETS (a, ()) HAVING a > 1 ORDER BY a",
+        \\0: t (a, b)
+        \\1: 0 -> group by a: count(distinct b)
+        \\2: 1 -> select a, count(DISTINCT b)
+        \\3: 1 -> select a, count(DISTINCT b)
+        \\4: 2, 3 -> union all
+        \\5: 4 -> where a > 1
+        \\6: 5 -> select a, count(DISTINCT b)
+        \\7: 6 -> order by a asc nulls last
+        \\
+    );
+}
+
+test "plan: what several sets are made of is read once if it could change" {
+    try expectMeaning("SELECT a, b, count(*) AS n FROM unpinned GROUP BY GROUPING SETS (a, b)",
+        \\0: unpinned (a, b)
+        \\1: 0 -> all rows
+        \\2: 1 -> group by a: count(*)
+        \\3: 1 -> group by b: count(*)
+        \\4: 2 -> select a, NULL, count(*)
+        \\5: 3 -> select NULL, b, count(*)
+        \\6: 4, 5 -> union all
+        \\7: 6 -> select a, b, count(*)
+        \\
+    );
+    try expect("SELECT count(*) AS n FROM unpinned WHERE a > 1 GROUP BY GROUPING SETS (a, b)", .{},
+        \\0: unpinned (a, b)
+        \\1: 0 -> where a > 1
+        \\2: 1 -> group by a: count(*)
+        \\3: 1 -> group by b: count(*)
+        \\4: 2 -> select count(*)
+        \\5: 3 -> select count(*)
+        \\6: 4, 5 -> union all
+        \\7: 6 -> select count(*)
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] unpinned (a, b), a > 1; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [2] in input order
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    =>    [3] group by a: count(*), general loop
+        \\  phase 2
+        \\    from [2] what it holds
+        \\    =>    [5] group by b: count(*), general loop
+        \\  phase 3
+        \\    from [3] what it holds
+        \\    [4] select count(*)
+        \\    [7] select count(*)
+        \\    from [5] what it holds
+        \\    [6] select count(*)
+        \\    [8] select count(*)
+        \\    =>    [9] in input order
+        \\
+    );
+    // One set has all keys, so nobody else needs the rows.
+    try expectMeaning("SELECT count(*) AS n FROM unpinned GROUP BY CUBE (a, b)",
+        \\0: unpinned (a, b)
+        \\1: 0 -> group by a, b: count(*)
+        \\2: 1 -> regroup by b
+        \\3: 1 -> regroup by a
+        \\4: 2 -> regroup
+        \\5: 1 -> select count(*)
+        \\6: 2 -> select count(*)
+        \\7: 5, 6 -> union all
+        \\8: 3 -> select count(*)
+        \\9: 7, 8 -> union all
+        \\10: 4 -> select count(*)
+        \\11: 9, 10 -> union all
+        \\12: 11 -> select count(*)
+        \\
+    );
+}
+
+test "plan: the sets of a GROUP BY multiply, and each comes out in its turn" {
+    for ([_][3][]const u8{
+        .{ "a, b", "ROLLUP (a, b)", "a b; a; -; " },
+        .{ "a, b", "CUBE (a, b)", "a b; b; a; -; " },
+        .{ "a, b, d", "a, ROLLUP (b, d)", "a b d; a b; a; " },
+        .{ "a, b", "ROLLUP (a), ROLLUP (b)", "a b; a; b; -; " },
+        .{ "a, b, d", "rollup (a, (b, d,), a)", "a b d; a b d; a; -; " },
+        .{ "a, b", "GROUPING SETS ((a, b), a, ())", "a b; a; -; " },
+        .{ "a, b, d, f", "GROUPING SETS (ROLLUP (a), CUBE (b, d), GROUPING SETS (f))", "a; -; b d; d; b; -; f; " },
+        .{ "a, b", "a, GROUPING SETS ((a), (b, a))", "a; a b; " },
+        .{ "a, b", "1, CUBE (2)", "a b; a; " },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM t GROUP BY {s}", .{ case[0], case[1] });
+        const all = try explained(a, parse, sql, .{});
+        // Every set is one of these lines, and after them comes the SELECT list.
+        var got: std.ArrayList(u8) = .empty;
+        var last: usize = 0;
+        var lines = std.mem.splitSequence(u8, all[0..std.mem.indexOf(u8, all, "attempt").?], "-> select ");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            last = got.items.len;
+            var names = std.mem.splitSequence(u8, line[0..std.mem.indexOfScalar(u8, line, '\n').?], ", ");
+            while (names.next()) |name| if (!std.mem.eql(u8, name, "NULL")) try got.print(a, "{s} ", .{name});
+            if (got.items.len == last) try got.appendSlice(a, "- ");
+            got.items[got.items.len - 1] = ';';
+            try got.append(a, ' ');
+        }
+        try t.expectEqualStrings(case[2], got.items[0..last]);
+    }
+}
+
 test "plan: a window sees all rows first" {
     try expect(
         "SELECT a, rank() OVER (PARTITION BY b ORDER BY d DESC) AS r FROM t",
@@ -1340,9 +1493,13 @@ test "plan: a form of SQL that can't be run says which one it is" {
         .{ "SELECT a FROM t INTERSECT ALL SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
         .{ "SELECT a FROM t UNION BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
         .{ "SELECT a FROM t UNION ALL BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
-        .{ "SELECT count(*) AS n FROM t GROUP BY ROLLUP (a)", error.UnsupportedQuery, "ROLLUP" },
-        .{ "SELECT count(*) AS n FROM t GROUP BY a, CUBE (b, d,)", error.UnsupportedQuery, "CUBE" },
-        .{ "SELECT count(*) AS n FROM t GROUP BY GROUPING SETS ((a, b,), a, ())", error.UnsupportedQuery, "GROUPING SETS" },
+        .{ "SELECT ROLLUP(a) AS r FROM t", error.UnsupportedQuery, "ROLLUP" },
+        .{ "SELECT a FROM t GROUP BY a HAVING CUBE(a) > 0", error.UnsupportedQuery, "CUBE" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY ROLLUP (a, CUBE (b))", error.GroupingSetsNesting, "but not here" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY ROLLUP ()", error.SqlParseError, "needs at least one key" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY CUBE (a, b, d, f, a + 1, a + 2, a + 3)", error.GroupingSetsTooMany, "at most 64 grouping sets" },
+        .{ "SELECT GROUPING(b) AS g FROM t GROUP BY ROLLUP (a)", error.GroupingSetsGrouping, "GROUPING takes keys" },
+        .{ "SELECT b FROM t GROUP BY ROLLUP (a)", error.ColumnMustBeGrouped, "column 'b' must be in the GROUP BY list" },
         .{ "SELECT * REPLACE (a + 1 AS a) FROM t", error.UnsupportedQuery, "REPLACE" },
         .{ "SELECT * EXCLUDE a RENAME (b AS c) FROM t", error.UnsupportedQuery, "RENAME" },
         .{ "SELECT * EXCLUDE (t.a) FROM t JOIN far USING (a)", error.UnsupportedQuery, "EXCLUDE of one table's column that USING joins" },

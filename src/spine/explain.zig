@@ -10,6 +10,7 @@ pub fn doing(op: c.Step.Op) []const u8 {
         .read => "reading",
         .rows => "working out expressions",
         .group => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
+        .regroup => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
         .keys, .build => "making the table of a join",
         .probe => "joining",
         .sort => "sorting",
@@ -67,6 +68,7 @@ pub const Explain = struct {
                 },
                 .rows => |plan| try e.rows(plan),
                 .group => |plan| try e.group(plan.keys, plan.calls),
+                .regroup => |plan| try e.regroup(relation.schema[0..plan.keys.len]),
                 .join => |plan| try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual),
                 .window => |asked| try e.window(asked, relation.schema),
                 .sort => |plan| try e.sort(plan),
@@ -99,17 +101,17 @@ pub const Explain = struct {
                 try e.out.print("  phase {d}", .{i});
                 if (phase.workers < attempt.workers) {
                     try e.out.print(", {d} worker{s}", .{ phase.workers, if (phase.workers == 1) "" else "s" });
-                    for (phase.arms) |arm| if (attempt.steps[arm.read.index()].op != .read) {
-                        try e.out.writeAll(" or more, as what it reads is worth");
-                        break;
-                    };
+                    const again = for (phase.arms) |arm| {
+                        if (attempt.steps[arm.read.index()].op != .read) break true;
+                    } else attempt.steps[phase.into.index()].op == .regroup;
+                    if (again) try e.out.writeAll(" or more, as what it reads is worth");
                 }
                 try e.out.writeAll("\n");
                 for (phase.arms) |arm| {
                     try e.step(p, attempt, arm.read, true);
                     for (arm.steps) |id| try e.step(p, attempt, id, false);
                 }
-                if (phase.arms.len == 0) try e.out.writeAll("    nothing to read\n");
+                if (phase.arms.len == 0 and attempt.steps[phase.into.index()].op != .regroup) try e.out.writeAll("    nothing to read\n");
                 try e.out.writeAll("    =>");
                 try e.step(p, attempt, phase.into, false);
             }
@@ -177,6 +179,10 @@ pub const Explain = struct {
                         try e.out.writeAll(if (enough.keys.len == 1) " is enough" else " are enough");
                         for (enough.once, 0..) |table, i| try e.out.print("{s}[{d}]", .{ if (i > 0) ", " else " if each key is there once in ", table.step.index() });
                     }
+                },
+                .regroup => |plan| {
+                    try e.regroup(one.schema[0..plan.keys.len]);
+                    try e.out.print(" of the groups in [{d}]", .{plan.groups.step.index()});
                 },
                 .keys => |plan| {
                     try e.out.writeAll("which ");
@@ -266,6 +272,7 @@ pub const Explain = struct {
 
     fn rows(e: Explain, p: c.RowsPlan) !void {
         if (p.filter) |filter| try e.out.print("where {s}", .{e.text(filter)});
+        if (p.filter == null and p.project == null) try e.out.writeAll("all rows");
         const proj = p.project orelse return;
         if (p.filter != null) try e.out.writeAll(" ");
         if (proj.len == 0) return e.out.writeAll("select ()");
@@ -298,6 +305,11 @@ pub const Explain = struct {
             try e.out.writeByte(')');
             if (call.filter) |filter| try e.out.print(" filter (where {s})", .{e.text(filter)});
         }
+    }
+
+    fn regroup(e: Explain, by: c.Schema) !void {
+        try e.out.writeAll("regroup");
+        for (by, 0..) |key, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else " by ", key.name });
     }
 
     fn join(e: Explain, kind: c.Join.Kind, left: []const c.ProgramId, right: []const c.ProgramId, residual: ?c.ProgramId) !void {

@@ -24,6 +24,10 @@ pub const Parts = struct {
     schema: c.Schema,
     /// By number in the result.
     order: []Place = &.{},
+    /// What the groups keep, and by `Layout.distinct` the values that DISTINCT calls have had, a group being named as in
+    /// `Part.nameOf`. Only for `mergeable`.
+    totals: []const c.Total = &.{},
+    values: []const distinct.Shared = &.{},
 
     /// Make room for the numbers, once every part is finished.
     pub fn count(parts: *Parts, a: Allocator) !void {
@@ -80,6 +84,18 @@ pub const Parts = struct {
     /// Lend the numbered groups. The parts must stay where they are.
     pub fn table(parts: *const Parts) c.GroupTable {
         return .{ .ctx = parts, .len = parts.order.len, .gather = gather };
+    }
+
+    /// The same for a step that puts the groups together. `totals` and `values` have to be there.
+    pub fn mergeable(parts: *const Parts) c.MergeableGroups {
+        const layout = parts.list[0].layout;
+        std.debug.assert(parts.totals.len == layout.totals.len and parts.values.len == layout.distinct.len);
+        return .{ .view = parts.table(), .state = @ptrCast(parts) };
+    }
+
+    /// The groups that `mergeable` has lent.
+    pub fn of(groups: c.MergeableGroups) *const Parts {
+        return @ptrCast(@alignCast(groups.state));
     }
 
     const Next = struct { at: c.Position, part: u32, group: u32, end: u32 };
@@ -619,6 +635,16 @@ pub const Part = struct {
                         try kept.addAll(part.a, buffer[0..n]);
                     },
                 }
+            },
+        }
+    }
+
+    /// What finer groups have come to goes to those they belong to. Lane 0 is group `first` of `other`.
+    pub fn merge(part: *Part, which: usize, groups: ?[]const u32, lanes: rows.Lanes, other: *const Part, first: usize) !void {
+        switch (part.layout.totals[which].keep) {
+            inline else => |keep| for (lanes.each, 0..) |lane, i| {
+                const into = part.total(keep, which, if (groups) |of| of[i] else 0);
+                try into.merge(part.a, other.total(keep, which, first + lane));
             },
         }
     }

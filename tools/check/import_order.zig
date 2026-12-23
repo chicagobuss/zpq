@@ -26,6 +26,7 @@ const rules = [_]Rule{
             shapes,
             "spine/meaning/",
             "core/types.zig",
+            "core/limits.zig",
             "core/resolver.zig",
             "core/rules.zig",
             "core/cmp.zig",

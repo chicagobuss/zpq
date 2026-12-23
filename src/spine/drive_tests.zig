@@ -96,6 +96,8 @@ pub const File = []const []const Piece;
 
 const Disk = struct {
     files: []const File,
+    /// What is there from the second time on that anything is opened.
+    changed: ?[]const File = null,
     /// A worker further ahead of the oldest open segment than this waits, as one does whose memory credit is not free.
     window: usize = none,
     /// How many workers can hold a tile at once before there is no memory for one more.
@@ -120,13 +122,14 @@ const Disk = struct {
         for (cuts) |cut| if (cut.column.set == .keys) {
             disk.key = cut.column.set.keys.int[0];
         };
-        _ = disk.opened.fetchAdd(1, .monotonic);
+        const again = disk.opened.fetchAdd(1, .monotonic) > 0;
         const input = try lease.allocator.create(Input);
         errdefer lease.allocator.destroy(input);
         const lanes = try lease.allocator.alloc(Input.Lane, workers);
         errdefer lease.allocator.free(lanes);
         @memset(lanes, .{});
-        const file = disk.files[plan.source.index()];
+        const files = if (again) disk.changed orelse disk.files else disk.files;
+        const file = files[plan.source.index()];
         std.debug.assert(std.mem.eql(u8, source.name, sources[plan.source.index()].name));
         const closed = try lease.allocator.alloc(bool, file.len);
         @memset(closed, false);
@@ -1004,6 +1007,55 @@ test "a phase has as many workers as its files or what it reads of an earlier ph
         try bench.run(&.{attemptOf(&phases, workers, &.{})});
         try std.testing.expectEqualSlices(i64, &.{78}, bench.out.rows.items);
         try std.testing.expectEqualSlices(usize, &.{ @min(worth, workers), 1 }, &bench.workers_of);
+    };
+}
+
+test "all sets of a GROUP BY see the same rows, although their source has changed since they were read" {
+    const lp = @import("liteparser_c");
+    const bind = @import("meaning/bind.zig");
+    const choose = @import("choose.zig");
+    const Programs = @import("meaning/programs.zig").Programs;
+    const Opened = struct {
+        fn describe(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!c.Source {
+            const version: *const [1][]const u8 = @ptrCast(@alignCast(ctx.?));
+            return .{ .name = sources[0].name, .schema = schema, .versions = version, .replayable = true };
+        }
+    };
+    const later: File = &.{&.{rowsOf(&.{ 100, 101, 102 })}};
+    const Case = struct { version: [1][]const u8, opened: u32, want: []const i64 };
+    for ([_]Case{
+        .{ .version = .{""}, .opened = 1, .want = &.{ 11, 12, 10, 11, 12 } },
+        // Where the version is known a reader would say that this is another one, which the one here doesn't.
+        .{ .version = .{"1"}, .opened = 2, .want = &.{ 11, 12, 100, 101, 102 } },
+    }) |case| for ([_][]const u8{
+        "SELECT max(n) AS n FROM a GROUP BY GROUPING SETS ((n % 2), (n % 3))",
+        "SELECT max(n) AS n FROM a WHERE n > 0 GROUP BY GROUPING SETS ((n % 2), (n % 3))",
+        "SELECT max(m) AS n FROM (SELECT n AS m FROM a) AS x GROUP BY GROUPING SETS ((m % 2), (m % 3))",
+        "WITH x AS (SELECT * FROM a) SELECT max(n) AS n FROM x GROUP BY GROUPING SETS ((n % 2), (n % 3))",
+    }) |sql| for (each_worker_count) |workers| {
+        errdefer std.debug.print("{s}, version '{s}', {d} workers\n", .{ sql, case.version[0], workers });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const catalog: bind.Catalog = .{ .ctx = @constCast(&case.version), .describe = Opened.describe };
+        const written = try bind.bind(a, &programs, catalog, sql, .{});
+        const plan = try choose.choose(a, &written, &programs, .{ .workers = workers, .all_workers = true });
+        var disk: Disk = .{ .files = &.{numbers}, .changed = &.{later} };
+        var out: Out = .{};
+        defer out.rows.deinit(std.testing.allocator);
+        var r: c.Run = .{ .plan = &plan };
+        const host: drive.Host = .{
+            .allocator = std.testing.allocator,
+            .open = Disk.open,
+            .transport = &disk,
+            .start = @import("work.zig").start,
+        };
+        try drive.run(host, &r, out.sink());
+        try std.testing.expectEqualSlices(i64, case.want, out.rows.items);
+        try std.testing.expectEqual(case.opened, disk.opened.load(.monotonic));
     };
 }
 

@@ -387,6 +387,8 @@ pub const Path = enum {
     group_hands_over,
     group_shared_by_key,
     group_shared_by_code,
+    group_of_groups,
+    group_of_values,
     distinct_shared,
     limit_passes_on,
     limit_cuts_lanes,

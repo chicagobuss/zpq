@@ -107,7 +107,7 @@ const Facts = struct {
                 for (out, project) |*value, program| value.* = try f.result(program, input, padded);
                 return out;
             },
-            .group => |group| {
+            inline .group, .regroup => |group| {
                 const out = try f.new(relation.schema.len);
                 if (!padded) try f.add(.{ .from = out[0..group.keys.len], .to = out[group.keys.len..] });
                 return out;

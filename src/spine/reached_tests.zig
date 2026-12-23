@@ -128,6 +128,17 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = if (path == .flat_run) 12_000 else 5000,
         } },
         .flat_by_code => .{ .not_yet = "no plan hands on codes to whoever writes the answer" },
+        // Both take what an earlier step has made: its groups, and the values that DISTINCT has had there.
+        .group_of_groups, .group_of_values => .{ .by = .{
+            .sql = "SELECT k, GROUPING(k, i) AS g, count(*) AS n, count(DISTINCT i % 7) AS d FROM " ++ F ++
+                "group_order.parquet' GROUP BY ROLLUP (k, i) ORDER BY n DESC, k, g LIMIT 3",
+            .answer =
+            \\{"k":null,"g":3,"n":12000,"d":5}
+            \\{"k":"mu","g":0,"n":3233,"d":1}
+            \\{"k":"mu","g":1,"n":3233,"d":1}
+            ,
+            .rows = 10,
+        } },
         .limit_passes_on => .{ .by = .{
             .sql = "SELECT id, s FROM " ++ F ++ "many_tiny.parquet' LIMIT 4 OFFSET 4",
             .answer =

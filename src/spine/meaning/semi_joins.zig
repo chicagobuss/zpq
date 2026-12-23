@@ -112,7 +112,7 @@ const Moves = struct {
                 if (held < slots.len or join.kind != .inner or m.readers[table.index()] != 1) return null;
                 return try m.heldWith(table, below) orelse .{ .id = table, .slots = below };
             },
-            .source, .group, .window, .sort, .union_all => return null,
+            .source, .group, .regroup, .window, .sort, .union_all => return null,
         }
     }
 

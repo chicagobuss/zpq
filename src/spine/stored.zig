@@ -33,7 +33,7 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
                 },
             }
         },
-        .rows, .scalar => return error.UnsupportedPlan,
+        .rows, .mergeable, .scalar => return error.UnsupportedPlan,
     }
 }
 
@@ -64,6 +64,7 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
             rows += tile.len;
         },
         .groups => |groups| rows = groups.len,
+        .mergeable => |groups| rows = groups.view.len,
         .keys, .scalar => return 0,
     }
     var width: u64 = 0;
@@ -75,9 +76,14 @@ fn segmentsOf(product: c.Product) usize {
     return switch (product) {
         .rows => |rows| rows.tiles.len,
         .matches => |table| table.rows.tiles.len,
-        .groups => |groups| (groups.len + groups_per_segment - 1) / groups_per_segment,
+        .groups => |groups| segmentsIn(groups),
+        .mergeable => |groups| segmentsIn(groups.view),
         .keys, .scalar => 0,
     };
+}
+
+fn segmentsIn(groups: c.GroupTable) usize {
+    return (groups.len + groups_per_segment - 1) / groups_per_segment;
 }
 
 /// Groups come out by number, the one that appeared first in the input before the others. In that order they reach a
@@ -123,18 +129,21 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
     var tile = switch (s.product) {
         .rows => |rows| rows.tiles[n],
         .matches => |table| table.rows.tiles[n],
-        .groups => |groups| groups: {
-            // Nothing is kept from one tile to the next: whether there is memory to keep depends on the limit, and what
-            // the last attempts need must not.
-            _ = at.scratch.reset(.free_all);
-            const from = n * groups_per_segment;
-            const len = @min(groups_per_segment, groups.len - from);
-            break :groups try gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = s.lease.bytes });
-        },
+        .groups => |groups| try gatherSegment(groups, n, at, s.lease),
+        .mergeable => |groups| try gatherSegment(groups.view, n, at, s.lease),
         .keys, .scalar => unreachable,
     };
     tile.first = 0;
     return .{ .offer = .{ .tile = tile } };
+}
+
+fn gatherSegment(groups: c.GroupTable, n: usize, at: *Place, lease: c.Lease) !c.Tile {
+    // Nothing is kept from one tile to the next: whether there is memory to keep depends on the limit, and what the last
+    // attempts need must not.
+    _ = at.scratch.reset(.free_all);
+    const from = n * groups_per_segment;
+    const len = @min(groups_per_segment, groups.len - from);
+    return gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = lease.bytes });
 }
 
 fn gather(groups: c.GroupTable, from: usize, len: usize, lease: c.Lease) !c.Tile {

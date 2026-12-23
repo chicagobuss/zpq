@@ -12,6 +12,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
             .candidates => @import("work/candidates.zig").start,
             .first => @import("work/first.zig").start,
         },
+        .regroup => @import("work/group.zig").startAgain,
         .keys => |keys| if (keys.span != null) @import("work/join_span.zig").start else @import("work/join.zig").startBuild,
         .build => @import("work/join.zig").startBuild,
         .probe => |probe| switch (probe.does) {

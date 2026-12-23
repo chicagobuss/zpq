@@ -202,6 +202,16 @@ const cases = [_]Case{
     // Groups are there once, whatever file they come from, so this depends on no table.
     .{ .sql = "SELECT g.k, g.n, g.low, count(*) AS rows FROM {rows} r JOIN (SELECT k, count(*) AS n, min(name) AS low FROM {twice} GROUP BY k) g ON r.id = g.k GROUP BY g.k, g.n, g.low", .enough = .{ 1, 0 } },
     .{ .sql = "SELECT id, n, count(*) AS m FROM (SELECT id, v, count(*) AS n FROM {rows} GROUP BY id, v) GROUP BY id, n" },
+    // The largest set may go by fewer keys. The others are made of its groups, and there every key counts again: a name
+    // may stand alone in a set without the key that it follows from.
+    .{ .sql = "SELECT p.name, p.k, p.place, count(*) AS n, sum(r.v) AS s FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY ROLLUP (p.name, p.k, p.place)", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.name, p.k, p.place, count(*) AS n, sum(r.v) AS s FROM {rows} r JOIN {twice} p ON r.id = p.k GROUP BY ROLLUP (p.name, p.k, p.place)", .enough = .{ 1, 1 }, .twice = true },
+    .{ .sql = "SELECT p.k, p.name, grouping(p.k, p.name) AS g, count(DISTINCT r.other) AS n FROM {rows} r LEFT JOIN {people} p ON r.id = p.k GROUP BY CUBE (p.k, p.name)", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.k, p.name, grouping(p.k, p.name) AS g, count(DISTINCT r.other) AS n FROM {rows} r LEFT JOIN {twice} p ON r.id = p.k GROUP BY CUBE (p.k, p.name)", .enough = .{ 1, 1 }, .twice = true },
+    // Two sets that are read apart. Only in one is there a key that the other follows from.
+    .{ .sql = "SELECT p.k, p.name, p.place, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY GROUPING SETS ((p.k, p.name), (p.name, p.place))", .enough = .{ 1, 1 } },
+    // NULL stands for a key that a set lacks, so in all of them together nothing follows from anything.
+    .{ .sql = "SELECT k, name, count(*) AS n FROM (SELECT p.k, p.name, p.place FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY GROUPING SETS ((p.k, p.place), (p.name, p.place))) GROUP BY k, name", .enough = .{ 1, 1 } },
     // Zeros of both signs are the same key, but nothing else follows from that: neither whose zero it is nor its text.
     .{ .sql = "SELECT r.d, p.name, count(*) AS n FROM {rows} r JOIN {people} p ON r.d = p.d GROUP BY r.d, p.name" },
     .{ .sql = "SELECT r.d, CAST(r.d AS VARCHAR) AS said, count(*) AS n FROM {rows} r GROUP BY r.d, CAST(r.d AS VARCHAR)" },

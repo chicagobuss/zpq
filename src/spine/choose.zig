@@ -169,11 +169,22 @@ const Planner = struct {
                     break :blk .coded;
                 } else .general;
                 var plan = try p.grouped(grouping, loop);
+                plan.for_regroup = p.regroups(id);
                 if (loop == .general) plan.enough = try p.enoughFor(id, from);
                 const tables = if (plan.enough) |found| found.once else &.{};
                 const inputs = try p.arena.alloc(c.StepId, tables.len);
                 for (inputs, tables) |*input, table| input.* = table.step;
                 sealed.* = try p.phase(from, id, inputs, .{ .group = plan });
+            },
+            .regroup => |regrouping| {
+                _ = try p.arms(relation.inputs[0]);
+                const finer = p.sealed[relation.inputs[0].index()].?;
+                sealed.* = try p.phase(&.{}, id, &.{finer}, .{ .regroup = .{
+                    .groups = .{ .step = finer },
+                    .keys = regrouping.keys,
+                    .calls = regrouping.calls,
+                    .for_regroup = p.regroups(id),
+                } });
             },
             .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = try p.windowed(window) }),
             .sort => |sort| {
@@ -730,6 +741,13 @@ const Planner = struct {
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }
 
+    /// Whether somebody puts the groups of `id` together.
+    fn regroups(p: *const Planner, id: c.RelationId) bool {
+        return for (p.bound.relations) |relation| {
+            if (relation.does == .regroup and relation.inputs[0] == id) break true;
+        } else false;
+    }
+
     /// What a window adds up is kept like a group's total.
     fn windowed(p: *const Planner, asked: c.Windowing) !c.WindowPlan {
         const totals = try p.arena.alloc(?c.WindowTotal, asked.calls.len);
@@ -910,7 +928,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .keys, .build, .sort, .limit, .window, .scalar => return true,
+            .read, .group, .regroup, .keys, .build, .sort, .limit, .window, .scalar => return true,
         }
         return check.fails;
     }

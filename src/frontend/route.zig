@@ -1,11 +1,18 @@
 //! Which engine runs a query. That is decided here and nowhere else, once for each query and before anything is read.
-//! All that counts is what is asked for. Files, their schemas, the memory and the workers are never passed in, so the
-//! choice can't depend on them. And what one engine fails at or refuses never goes to the other.
+//! All that counts is what is asked for: the options, and the text of the query. Files, their schemas, the memory and
+//! the workers are never passed in, so the choice can't depend on them. And what one engine fails at or refuses never
+//! goes to the other.
 
 const std = @import("std");
 const build_options = @import("build_options");
 const system = @import("../core/system.zig");
 const Diag = @import("../core/diag.zig").Diag;
+const forms = if (build_options.enable_sql) @import("../spine/query.zig").forms else struct {
+    pub const Statement = void;
+    pub const Form = void;
+};
+
+pub const Statement = forms.Statement;
 
 pub const Engine = enum {
     /// src/spine, the new one. `--explain` calls it that too.
@@ -17,7 +24,7 @@ pub const Engine = enum {
 /// The engine for whoever doesn't ask for one.
 pub const default: Engine = .today;
 
-/// What can be asked for beside the query itself that the new engine can't do yet, or not as fast. What it can't do of
+/// What can be asked for beside the query itself that the new engine can't do yet, or not in full. What it can't do of
 /// a query's own meaning it refuses by name where it finds that out.
 pub const Gap = enum {
     fanout_command,
@@ -36,7 +43,7 @@ pub const Gap = enum {
     profile,
     profile_summary,
     stage_timestamps,
-    parquet_not_copied,
+    parquet_output,
 
     /// The same words for a flag of the command line and a field of a request.
     pub fn name(gap: Gap) []const u8 {
@@ -57,43 +64,69 @@ pub const Gap = enum {
             .profile => "The option profile",
             .profile_summary => "The option profile-summary",
             .stage_timestamps => "The option stage-timestamps",
-            .parquet_not_copied => "Writing Parquet other than as a plain copy",
+            .parquet_output => "Parquet output",
         };
     }
 };
 
 pub const Gaps = std.EnumSet(Gap);
 
-/// The gaps for which today's engine still runs. This list is all of them: nothing else gets there by another way.
-/// `fanout_command` says what the program does. It isn't an exception that somebody decided on, and any other name here
-/// has to be one: a query with that gap goes to today's engine whole, with all the SQL that one knows.
-pub const kept: Gaps = .initOne(.fanout_command);
+/// What today's engine still runs: a query with one of these goes there whole, with whatever else is in it.
+const Exceptions = struct {
+    gaps: Gaps = .empty,
+    /// What can stand in a query, for as long as the new engine lacks it.
+    forms: []const forms.Form = &.{},
+};
 
-/// The new engine can do these, only slower than today's. So nobody is ever refused for them.
-const slower: Gaps = .initOne(.parquet_not_copied);
+/// These are all of them: nothing else gets to today's engine by another way. `fanout_command` says what the program
+/// does. It isn't an exception that somebody decided on, and any other name here has to be one.
+const kept: Exceptions = .{ .gaps = .initOne(.fanout_command) };
+
+comptime {
+    for (kept.forms) |form| if (!form.missing())
+        @compileError("the new engine has this now, or nobody can recognize it: " ++ form.name());
+}
+
+/// The new engine does these, only not everything about them. It refuses what it can't do when it gets there, so nobody
+/// is refused for them here: by themselves they are only names that an exception can have.
+const partly: Gaps = .initOne(.parquet_output);
+
+pub const Choice = struct {
+    engine: Engine,
+    /// The exception that sent the query to today's engine.
+    because: ?[]const u8 = null,
+};
 
 /// The engine for a query that needs `gaps`, or `error.UnsupportedQuery` with the name of the first one in `diag`.
 /// Whoever asks for an engine gets that one or a refusal: the exceptions are only for those who don't.
-pub fn choose(asked: ?Engine, gaps: Gaps, diag: ?*Diag) error{UnsupportedQuery}!Engine {
+pub fn choose(gpa: std.mem.Allocator, asked: ?Engine, gaps: Gaps, statement: ?Statement, diag: ?*Diag) !Choice {
     // A program built without the SQL parser has only the one engine.
-    if (!build_options.enable_sql) return .today;
-    switch (decide(asked orelse default, if (asked == null) kept else .empty, gaps)) {
-        .run => |engine| return engine,
-        .refuse => |gap| {
-            Diag.set(diag, "", .{ .unsupported = .of(gap.name()) });
-            return error.UnsupportedQuery;
-        },
-    }
+    if (!build_options.enable_sql) return .{ .engine = .today };
+    return decide(gpa, asked orelse default, if (asked == null) kept else .{}, gaps, statement, diag);
 }
 
-const Decision = union(enum) { run: Engine, refuse: Gap };
-
-/// If several gaps are in the way, the one that comes first in `Gap` is named, whatever the order they were found in.
-fn decide(engine: Engine, exceptions: Gaps, gaps: Gaps) Decision {
-    if (engine == .today) return .{ .run = .today };
-    var refused = gaps.differenceWith(exceptions).differenceWith(slower).iterator();
-    if (refused.next()) |gap| return .{ .refuse = gap };
-    return .{ .run = if (gaps.intersectWith(exceptions).count() > 0) .today else .spine };
+/// A gap that is no exception refuses the query, whatever else it asks for. If there are several, the one that comes
+/// first in `Gap` is named, whatever the order they were found in. The text is only read if it can make a difference.
+fn decide(
+    gpa: std.mem.Allocator,
+    engine: Engine,
+    exceptions: Exceptions,
+    gaps: Gaps,
+    statement: ?Statement,
+    diag: ?*Diag,
+) !Choice {
+    if (engine == .today) return .{ .engine = .today };
+    var refused = gaps.differenceWith(exceptions.gaps).differenceWith(partly).iterator();
+    if (refused.next()) |gap| {
+        Diag.set(diag, "", .{ .unsupported = .of(gap.name()) });
+        return error.UnsupportedQuery;
+    }
+    var excepted = gaps.intersectWith(exceptions.gaps).iterator();
+    if (excepted.next()) |gap| return .{ .engine = .today, .because = gap.name() };
+    if (exceptions.forms.len > 0) if (statement) |asked|
+        if (try forms.first(gpa, asked, exceptions.forms, diag)) |form|
+            return .{ .engine = .today, .because = form.name() };
+    return .{ .engine = .spine };
 }
 
 /// `ZPQ_ENGINE=spine` or `today`, so that tests can run both engines of one program. Only programs built for tests
@@ -106,29 +139,53 @@ pub fn forTests(env: std.process.Environ) error{UnknownEngine}!?Engine {
 
 const t = std.testing;
 
+const spine: Choice = .{ .engine = .spine };
+
+fn today(because: []const u8) Choice {
+    return .{ .engine = .today, .because = because };
+}
+
+/// What `decide` says about a query for the new engine, the name of what it refuses it for included.
+fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Exceptions, gaps: Gaps, sql: ?[]const u8) !void {
+    const statement: ?Statement = if (sql) |text| .{ .query = .{ .sql = text } } else null;
+    var diag: Diag = .{};
+    const got = decide(t.allocator, .spine, exceptions, gaps, statement, &diag);
+    switch (want) {
+        .choice => |choice| try t.expectEqualDeep(choice, try got),
+        .refused => |gap| {
+            try t.expectError(error.UnsupportedQuery, got);
+            try t.expectEqualStrings(gap.name(), diag.detail.unsupported.get());
+        },
+    }
+}
+
 test "the new engine runs what it can do, and the rest is refused by name" {
-    try t.expectEqual(Decision{ .run = .spine }, decide(.spine, .empty, .empty));
-    try t.expect(kept.eql(.initOne(.fanout_command))); // another name takes a decision first
+    if (!build_options.enable_sql) return error.SkipZigTest;
+    // Another name takes a decision first.
+    try t.expect(kept.gaps.eql(.initOne(.fanout_command)));
+    try t.expectEqual(0, kept.forms.len);
+
+    try expect(.{ .choice = spine }, .{}, .empty, null);
     for (std.enums.values(Gap)) |gap| {
-        if (slower.contains(gap)) {
-            try t.expectEqual(Decision{ .run = .spine }, decide(.spine, .empty, .initOne(gap)));
+        const only: Gaps = .initOne(gap);
+        // Whoever asks for today's engine gets it, whatever the query needs.
+        try t.expectEqualDeep(Choice{ .engine = .today }, try choose(t.allocator, .today, only, null, null));
+        if (partly.contains(gap)) {
+            try expect(.{ .choice = spine }, .{}, only, null);
             continue;
         }
-        try t.expectEqual(Decision{ .refuse = gap }, decide(.spine, .empty, .initOne(gap)));
-        var diag: Diag = .{};
-        try t.expectError(error.UnsupportedQuery, choose(.spine, .initOne(gap), &diag));
-        try t.expectEqualStrings(gap.name(), diag.detail.unsupported.get());
-        // Whoever asks for today's engine gets it, and so does whoever asks for none if the gap is an exception.
-        try t.expectEqual(Engine.today, try choose(.today, .initOne(gap), null));
-        if (kept.contains(gap)) try t.expectEqual(Engine.today, try choose(null, .initOne(gap), null));
+        try expect(.{ .refused = gap }, .{}, only, null);
+        // Whoever asks for the new one gets no exception.
+        try t.expectError(error.UnsupportedQuery, choose(t.allocator, .spine, only, null, null));
     }
 }
 
 test "an exception lets through nothing but itself, in whatever order gaps are found" {
+    if (!build_options.enable_sql) return error.SkipZigTest;
     for (std.enums.values(Gap)) |kept_one| {
-        const exceptions: Gaps = .initOne(kept_one);
-        try t.expectEqual(Decision{ .run = .spine }, decide(.spine, exceptions, .empty));
-        try t.expectEqual(Decision{ .run = .today }, decide(.spine, exceptions, exceptions));
+        const exceptions: Exceptions = .{ .gaps = .initOne(kept_one) };
+        try expect(.{ .choice = spine }, exceptions, .empty, null);
+        try expect(.{ .choice = today(kept_one.name()) }, exceptions, .initOne(kept_one), null);
         for (std.enums.values(Gap)) |other| if (other != kept_one) {
             var one_way: Gaps = .empty;
             one_way.insert(kept_one);
@@ -136,12 +193,45 @@ test "an exception lets through nothing but itself, in whatever order gaps are f
             var other_way: Gaps = .empty;
             other_way.insert(other);
             other_way.insert(kept_one);
-            const want: Decision = if (slower.contains(other)) .{ .run = .today } else .{ .refuse = other };
-            try t.expectEqual(want, decide(.spine, exceptions, one_way));
-            try t.expectEqual(want, decide(.spine, exceptions, other_way));
+            for ([_]Gaps{ one_way, other_way }) |both| if (partly.contains(other))
+                try expect(.{ .choice = today(kept_one.name()) }, exceptions, both, null)
+            else
+                try expect(.{ .refused = other }, exceptions, both, null);
         };
     }
 }
+
+test "a query with an exception in it goes to today's engine whole" {
+    if (!build_options.enable_sql) return error.SkipZigTest;
+    const exceptions: Exceptions = .{ .gaps = .initOne(.trust_stats), .forms = &.{.{ .function = "median" }} };
+    const nothing = "SELECT x FROM 't'";
+    const median = "SELECT median(x) AS m FROM 't'";
+    // var_samp is none, and median takes it along, whichever comes first.
+    for ([_][]const u8{
+        median,
+        "SELECT median(x) AS m, var_samp(x) AS v FROM 't'",
+        "SELECT var_samp(x) AS v, median(x) AS m FROM 't'",
+        "WITH unused AS (SELECT median(x) AS m FROM 't') SELECT x FROM 't'",
+    }) |sql| {
+        try expect(.{ .choice = today("median") }, exceptions, .empty, sql);
+        // An option that is no exception refuses it all the same.
+        try expect(.{ .refused = .bloom_filter }, exceptions, .initOne(.bloom_filter), sql);
+    }
+    try expect(.{ .choice = spine }, exceptions, .empty, nothing);
+    try expect(.{ .choice = spine }, exceptions, .empty, "SELECT var_samp(x) AS v FROM 't'");
+    // A CSV file is one by its name, or because --input-format says so.
+    const csv: Exceptions = .{ .forms = &.{.csv_input} };
+    try expect(.{ .choice = today("CSV input") }, csv, .empty, "SELECT x FROM 't.csv'");
+    try expect(.{ .choice = spine }, csv, .empty, nothing);
+    // An option that is one is enough by itself.
+    try expect(.{ .choice = today(Gap.trust_stats.name()) }, exceptions, .initOne(.trust_stats), nothing);
+    // What is no statement ends here. With no form to look for, nobody reads it.
+    const broken: Statement = .{ .query = .{ .sql = "SELEC x" }, .admit = .{ .report = quiet } };
+    try t.expectError(error.SqlParseError, decide(t.allocator, .spine, exceptions, .empty, broken, null));
+    try t.expectEqualDeep(spine, try decide(t.allocator, .spine, .{}, .empty, broken, null));
+}
+
+fn quiet(_: []const u8) void {}
 
 test "tests can choose the engine, and only by a word that is one" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

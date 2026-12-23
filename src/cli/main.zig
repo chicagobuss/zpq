@@ -144,7 +144,7 @@ fn runMain(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "fanout")) {
         // Always today's engine, or none: that is what the route's list says of it.
         var diag: Diag = .{};
-        _ = zpq.route.choose(null, .initOne(.fanout_command), &diag) catch |err| {
+        _ = zpq.route.choose(gpa, null, .initOne(.fanout_command), null, &diag) catch |err| {
             zpq.frontend.queryError(err, &diag);
             exitWith(queryExitCode(err, false));
         };
@@ -371,6 +371,26 @@ const QueryOptions = struct {
         }
     }
 
+    /// The query itself, in SQL or in flags.
+    fn statement(self: *const QueryOptions, env: std.process.Environ) zpq.route.Statement {
+        var admit = admission(self, env);
+        admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
+        const csv: ?bool = switch (self.input_format) {
+            .auto => null,
+            .csv => true,
+            .parquet => false,
+        };
+        return .{ .admit = admit, .csv = csv, .query = if (self.query) |sql| .{ .sql = sql } else .{ .flags = .{
+            .inputs = self.inputs_raw.items,
+            .columns = self.columns_csv,
+            .select = self.select,
+            .filter = self.filter,
+            .group_by = self.group_by,
+            .aggregate = self.aggregate,
+            .column_order = self.column_order,
+        } } };
+    }
+
     /// What is asked for beside the query that not every engine can do.
     fn gaps(self: *const QueryOptions) zpq.route.Gaps {
         return .init(.{
@@ -386,19 +406,8 @@ const QueryOptions = struct {
             .profile = self.profile_out.trace_path != null,
             .profile_summary = self.profile_out.summary != null,
             .stage_timestamps = self.stage_timestamps,
-            .parquet_not_copied = self.outputFormat() == .parquet and !self.copiesFiles(),
+            .parquet_output = self.outputFormat() == .parquet,
         });
-    }
-
-    /// Whether all that is asked for is the files as they are. Only options count: SQL never does, whatever it says.
-    fn copiesFiles(self: *const QueryOptions) bool {
-        if (self.query != null or self.filter != null or self.limit != null) return false;
-        if (self.select != null or self.columns_csv != null or self.aggregate != null or self.group_by != null) return false;
-        if (self.input_format == .csv) return false;
-        for (self.inputs_raw.items) |path| {
-            if (self.input_format == .auto and std.ascii.endsWithIgnoreCase(path, ".csv")) return false;
-        }
-        return true;
     }
 
     fn parse(self: *QueryOptions, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !bool {
@@ -932,13 +941,20 @@ fn runQuery(
     }
     try options.checkTogether();
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
-    switch (try zpq.route.choose(asked, options.gaps(), diag)) {
-        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, diag) else unreachable,
+    const statement: zpq.route.Statement = if (build_options.enable_sql) options.statement(init.minimal.environ) else {};
+    switch ((try zpq.route.choose(gpa, asked, options.gaps(), statement, diag)).engine) {
+        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, statement, diag) else unreachable,
         .today => return runParsed(init, &options, diag, arena),
     }
 }
 
-fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, diag: *Diag) !void {
+fn runSpine(
+    init: std.process.Init,
+    gpa: std.mem.Allocator,
+    options: *const QueryOptions,
+    statement: zpq.route.Statement,
+    diag: *Diag,
+) !void {
     const env = init.minimal.environ;
     var csv_opts = options.csv;
     csv_opts.nulls = options.csv_nulls.items;
@@ -955,19 +971,9 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .csv = csv_opts,
     };
     defer transport.deinit();
-    var admit = admission(options, env);
-    admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
     try @import("spine.zig").run(gpa, init.io, .{
-        .sql = options.query,
-        .flags = if (options.query == null) .{
-            .inputs = options.inputs_raw.items,
-            .columns = options.columns_csv,
-            .select = options.select,
-            .filter = options.filter,
-            .group_by = options.group_by,
-            .aggregate = options.aggregate,
-            .column_order = options.column_order,
-        } else null,
+        .sql = if (statement.query == .sql) statement.query.sql else null,
+        .flags = if (statement.query == .flags) statement.query.flags else null,
         .limit = options.limit,
         .output = options.output,
         .format = switch (options.outputFormat()) {
@@ -983,7 +989,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
         .all_workers = options.all_workers,
         .memory = options.max_memory,
-        .admit = admit,
+        .admit = statement.admit,
         .explain = options.explain,
         .summary = options.summary,
     }, &transport, diag);
@@ -2336,7 +2342,7 @@ test "each option that is a gap is told as that one and no other" {
             for ([_]?CliFormat{ null, .jsonl, .json, .csv, .parquet }) |format| {
                 o.output = output;
                 o.format = format;
-                const want: Gaps = if (o.outputFormat() == .parquet) .initOne(.parquet_not_copied) else .empty;
+                const want: Gaps = if (o.outputFormat() == .parquet) .initOne(.parquet_output) else .empty;
                 try std.testing.expectEqual(want, o.gaps());
             }
         }
@@ -2345,9 +2351,10 @@ test "each option that is a gap is told as that one and no other" {
         var o: QueryOptions = .{ .output = "out.parquet" };
         defer o.deinit(gpa);
         try o.inputs_raw.append(gpa, "in.parquet");
-        try std.testing.expectEqual(Gaps.empty, o.gaps()); // a plain copy
+        try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
         switch (gap) {
             .fanout_command, .fan_out, .request_without_sql, .row_groups => continue, // no option of a query
+            .parquet_output => continue, // as it stands
             .remote_output => o.output = "s3://b/k.parquet",
             .arrow => o.format = .arrow,
             .parquet_version => o.parquet_version = .v1,
@@ -2360,20 +2367,15 @@ test "each option that is a gap is told as that one and no other" {
             .profile => o.profile_out.trace_path = "trace.json",
             .profile_summary => o.profile_out.summary = .json,
             .stage_timestamps => o.stage_timestamps = true,
-            .parquet_not_copied => o.filter = "id < 3",
         }
         try o.checkTogether();
-        try std.testing.expectEqual(Gaps.initOne(gap), o.gaps());
+        var want: Gaps = .initOne(gap);
+        want.setPresent(.parquet_output, o.outputFormat() == .parquet);
+        try std.testing.expectEqual(want, o.gaps());
     }
     for ([_][]const u8{ "az://c/k.parquet", "abfs://c@a/k.parquet" }) |output| {
         const o: QueryOptions = .{ .output = output };
-        try std.testing.expectEqual(Gaps.initOne(.remote_output), o.gaps());
-    }
-    for ([_][]const u8{ "in.csv", "IN.CSV" }) |path| {
-        var o: QueryOptions = .{ .output = "out.parquet" };
-        defer o.deinit(gpa);
-        try o.inputs_raw.append(gpa, path);
-        try std.testing.expectEqual(Gaps.initOne(.parquet_not_copied), o.gaps());
+        try std.testing.expectEqual(Gaps.init(.{ .remote_output = true, .parquet_output = true }), o.gaps());
     }
 }
 
@@ -2643,7 +2645,7 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
             .output = "az://c/o.parquet?" ++ sas,
         };
         var diag: Diag = .{};
-        try std.testing.expectError(error.UnsupportedQuery, zpq.route.choose(.spine, o.gaps(), &diag));
+        try std.testing.expectError(error.UnsupportedQuery, zpq.route.choose(gpa, .spine, o.gaps(), null, &diag));
         machine_diagnostics = false;
         StderrCap.len = 0;
         zpq.frontend.queryError(error.UnsupportedQuery, &diag);

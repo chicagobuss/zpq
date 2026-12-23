@@ -2769,6 +2769,11 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "min_by", null },
 });
 
+/// Whether `name` is an aggregate that is known and refused.
+pub fn lacksFunction(name: []const u8) bool {
+    return (aggregates.get(name) orelse return false) == null;
+}
+
 /// Two files have no one type for this column.
 fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict: c.Source.Conflict) error{SchemaMismatch} {
     if (paths.len > conflict.other) Diag.disagree(diag, name, paths[0], paths[conflict.other], .{ .column_types = .{

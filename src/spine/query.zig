@@ -8,6 +8,7 @@ const ledger = @import("../core/ledger.zig");
 const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
 const flags = @import("meaning/flags.zig");
+pub const forms = @import("meaning/forms.zig");
 const tree = @import("meaning/tree.zig");
 const joins = @import("meaning/joins.zig");
 const Programs = @import("meaning/programs.zig").Programs;

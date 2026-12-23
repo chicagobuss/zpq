@@ -8,6 +8,7 @@ const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
 const flags = @import("meaning/flags.zig");
 const tree = @import("meaning/tree.zig");
+const joins = @import("meaning/joins.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
@@ -98,6 +99,7 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, .{ .ctx = &many, .describe = ManyCatalog.desc }, built.node, built.column_set);
             },
         }
+        q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
     }

@@ -1,0 +1,515 @@
+//! Puts the joins of a query into the order they are made in. A join reads its left side and holds its right one, and
+//! its rows come in the order of the left side. So of the tables that inner joins connect, the one with the most rows
+//! goes to the left (docs/output-format.md, "Join order"). After it comes always the smallest that something connects
+//! with those already there, but first those that don't multiply the rows.
+//!
+//! This goes by the query and by what its files say about themselves. It isn't told the memory limit or the number of
+//! workers, since the order of the rows may depend on neither.
+
+const std = @import("std");
+const c = @import("../contract.zig");
+const order = @import("../../core/expr/join_order.zig");
+const Diag = @import("../../core/diag.zig").Diag;
+const Programs = @import("programs.zig").Programs;
+
+/// The same query with its joins in that order. Everything above a join finds its columns where they were.
+pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    const out = try inOrder(arena, programs, bound);
+    for (out.relations) |relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
+        Diag.set(programs.diag, "", .{ .unsupported = .of("A join without an equality between its tables") });
+        return error.UnsupportedQuery;
+    };
+    return out;
+}
+
+fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    const old = bound.relations;
+    for (old) |relation| {
+        if (joins(relation)) break;
+    } else return bound;
+    var o: Orderer = .{
+        .arena = arena,
+        .programs = programs,
+        .bound = &bound,
+        .readers = try arena.alloc(usize, old.len),
+        .sizes = try arena.alloc(Size, old.len),
+        .now = try arena.alloc(c.RelationId, old.len),
+    };
+    @memset(o.readers, 0);
+    for (old) |relation| for (relation.inputs) |input| {
+        o.readers[input.index()] += 1;
+    };
+    for (old, o.readers, o.sizes, 0..) |relation, readers, *size, i| {
+        for (relation.inputs) |input| std.debug.assert(input.index() < i);
+        size.* = .of(bound.sources, relation, o.sizes, readers > 1);
+    }
+    // The last join of a chain comes after the others, and it is the one that takes them in.
+    const places = try arena.alloc(union(enum) { itself, inside, replaced, chain: Chain }, old.len);
+    @memset(places, .itself);
+    var changes = false;
+    var at = old.len;
+    while (at > 0) {
+        at -= 1;
+        if (places[at] != .itself or !joins(old[at])) continue;
+        var chain: Chain = .{ .fields = old[at].schema };
+        try o.gather(&chain, .of(at));
+        const moves = try o.place(&chain);
+        for (chain.links) |link| places[link.index()] = if (moves) .replaced else .inside;
+        if (moves) places[at] = .{ .chain = chain };
+        changes = changes or moves;
+    }
+    if (!changes) return bound;
+    for (old, o.now, places) |relation, *now, place| switch (place) {
+        .replaced => {},
+        .chain => |*chain| now.* = try o.make(chain, relation.schema),
+        .itself, .inside => {
+            const inputs = try arena.dupe(c.RelationId, relation.inputs);
+            for (inputs) |*input| input.* = o.now[input.index()];
+            now.* = try o.add(inputs, relation.schema, relation.does);
+        },
+    };
+    var out = bound;
+    out.relations = o.relations.items;
+    out.root = o.now[bound.root.index()];
+    return out;
+}
+
+fn joins(relation: c.Bound.Relation) bool {
+    return relation.does == .join and (relation.does.join.kind == .inner or relation.does.join.kind == .left);
+}
+
+/// What inner and left joins put together, one after the other. In a row of the last one the columns of the members
+/// come in the order they have here, which is that of the FROM.
+const Chain = struct {
+    /// Of a row of the last join.
+    fields: c.Schema,
+    members: std.ArrayList(Member) = .empty,
+    /// Conditions on the rows of several members, as they were written. None belongs to an outer join.
+    conditions: std.ArrayList(c.ProgramId) = .empty,
+    /// One of them can fail on a row. Then all wait for the last join: whether a row that no other table matches gets
+    /// as far as a condition would go by the sizes of the tables, and so would whether the query fails.
+    wait: bool = false,
+    /// The relations this replaces, without the last join.
+    links: []const c.RelationId = &.{},
+    /// The members in the order to join them in.
+    order: []usize = &.{},
+    /// By column of a row before `workOutKeys`: where it is after that.
+    slots: ?[]const ?usize = null,
+};
+
+const Member = struct {
+    relation: c.RelationId,
+    /// Its first column.
+    at: usize = 0,
+    width: usize,
+    /// How it is joined to those before it. The left keys and the residual count columns from the chain's first one,
+    /// the right keys from its own.
+    join: c.Join = .{ .kind = .inner, .left_keys = &.{}, .right_keys = &.{} },
+    /// Its columns and then keys worked out from them, if there are such.
+    project: ?[]const c.ProgramId = null,
+    schema: c.Schema,
+};
+
+/// What is known about the rows of a relation before anything is read.
+const Size = struct {
+    /// It has no more than this.
+    rows: u64,
+    /// It has exactly as many.
+    exact: bool = false,
+    /// It comes from files as it is read. Then their rows count, even if a condition leaves out some.
+    files: bool = false,
+
+    const unknown: Size = .{ .rows = std.math.maxInt(u64) };
+
+    fn settled(size: Size) bool {
+        return size.exact or size.files;
+    }
+
+    fn of(sources: []const c.Source, relation: c.Bound.Relation, sizes: []const Size, shared: bool) Size {
+        const input: Size = if (relation.inputs.len > 0) sizes[relation.inputs[0].index()] else .unknown;
+        var size = input;
+        size.files = false;
+        switch (relation.does) {
+            .source => |source| {
+                const facts = sources[source.id.index()].facts orelse return .unknown;
+                return .{ .rows = facts.rows orelse return .unknown, .exact = true, .files = true };
+            },
+            .rows => |rows| {
+                size.exact = input.exact and rows.filter == null;
+                size.files = input.files;
+            },
+            .union_all => {
+                size.files = input.files;
+                for (relation.inputs[1..]) |other| {
+                    const more = sizes[other.index()];
+                    size.rows +|= more.rows;
+                    size.exact = size.exact and more.exact;
+                    size.files = size.files and more.files;
+                }
+            },
+            .group => |group| if (group.keys.len == 0) return .{ .rows = 1, .exact = true } else {
+                size.exact = false;
+            },
+            .window => {},
+            .sort => |sort| size.rows = @min(size.rows -| sort.offset, sort.limit orelse size.rows),
+            .join => |join| if (join.kind == .inner or join.kind == .left) return .unknown else {
+                size.exact = false;
+            },
+        }
+        // What several read is worked out once, before anyone reads it.
+        if (shared) size.files = false;
+        return size;
+    }
+};
+
+const Orderer = struct {
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    bound: *const c.Bound,
+    /// By relation: how many others read it.
+    readers: []usize,
+    sizes: []Size,
+    /// By relation: the one that has its rows now.
+    now: []c.RelationId,
+    relations: std.ArrayList(c.Bound.Relation) = .empty,
+    cache: Programs.RemapCache = .{},
+
+    const Does = @FieldType(c.Bound.Relation, "does");
+
+    fn add(o: *Orderer, inputs: []const c.RelationId, schema: c.Schema, does: Does) !c.RelationId {
+        try o.relations.append(o.arena, .{ .inputs = inputs, .schema = schema, .does = does });
+        return .of(o.relations.items.len - 1);
+    }
+
+    fn relationAt(o: *const Orderer, id: c.RelationId) c.Bound.Relation {
+        return o.bound.relations[id.index()];
+    }
+
+    /// All that is joined in `last`, from left to right. A relation that others read too is worked out for itself.
+    fn gather(o: *Orderer, chain: *Chain, last: c.RelationId) !void {
+        var steps: std.ArrayList(c.RelationId) = .empty;
+        var id = last;
+        while (true) {
+            try steps.append(o.arena, id);
+            id = o.relationAt(id).inputs[0];
+            if (!o.goesOn(id)) break;
+        }
+        chain.links = steps.items[1..];
+        const first = o.relationAt(id).schema;
+        try chain.members.append(o.arena, .{ .relation = id, .width = first.len, .schema = first });
+        var left = steps.items.len;
+        while (left > 0) {
+            left -= 1;
+            const relation = o.relationAt(steps.items[left]);
+            const join = switch (relation.does) {
+                .rows => |rows| {
+                    try chain.conditions.append(o.arena, rows.filter.?);
+                    continue;
+                },
+                .join => |join| join,
+                else => unreachable,
+            };
+            const schema = o.relationAt(relation.inputs[1]).schema;
+            var member: Member = .{
+                .relation = relation.inputs[1],
+                .at = o.relationAt(relation.inputs[0]).schema.len,
+                .width = schema.len,
+                .join = join,
+                .schema = schema,
+            };
+            // Of an inner join's rows it's all the same when they are tested, as long as all is there to test.
+            if (join.kind == .inner) if (join.residual) |residual| {
+                try chain.conditions.append(o.arena, residual);
+                member.join.residual = null;
+            };
+            try chain.members.append(o.arena, member);
+        }
+    }
+
+    /// Whether this is a join of the same chain, or a condition on the rows of one.
+    fn goesOn(o: *const Orderer, id: c.RelationId) bool {
+        const relation = o.relationAt(id);
+        if (o.readers[id.index()] != 1) return false;
+        if (relation.does != .rows) return joins(relation);
+        const rows = relation.does.rows;
+        return rows.project == null and rows.filter != null and o.goesOn(relation.inputs[0]);
+    }
+
+    /// Settles the order. False if all is well as it is written.
+    fn place(o: *Orderer, chain: *Chain) !bool {
+        const members = chain.members.items;
+        // The rules count members in the bits of one number.
+        if (members.len > 64) return false;
+        for (chain.conditions.items) |condition| chain.wait = chain.wait or o.programs.canFail(condition);
+        var links: std.ArrayList(order.Link) = .empty;
+        var ends: std.ArrayList(Ends) = .empty;
+        const deps = try o.arena.alloc(u64, members.len);
+        const outer = try o.arena.alloc(bool, members.len);
+        const reads = try o.arena.alloc(u64, members.len);
+        @memset(deps, 0);
+        for (members, outer, reads, 0..) |member, *is_outer, *read, i| {
+            is_outer.* = member.join.kind == .left;
+            read.* = if (member.join.residual) |residual| o.membersOf(members, residual) else 0;
+            for (member.join.left_keys, member.join.right_keys) |key, right| {
+                const from = o.membersOf(members, key);
+                // Which rows a key can fail on goes by the order, unless its table works it out (`workOutKeys`). Two
+                // tables can't, and one that an outer join leaves out can't either: `coalesce(k, 1)` is no NULL there.
+                if (@popCount(from) != 1 or (outer[@ctz(from)] and o.programs.canFail(key))) return false;
+                const other = @ctz(from);
+                try links.append(o.arena, .{ .left_member = other, .right_member = i, .is_left = is_outer.* });
+                const values = .{ o.different(members[other], members[other].at, key), o.different(member, 0, right) };
+                try ends.append(o.arena, .{ .members = .{ other, i }, .different = values });
+            }
+        }
+        order.outerDeps(deps, outer, links.items, reads);
+        const plain = try o.arena.alloc(bool, members.len);
+        for (plain, deps, outer) |*one, waits, is_outer| one.* = !is_outer and waits == 0;
+        const eligible = try order.probeEligible(o.arena, plain, links.items);
+
+        chain.order = try o.arena.alloc(usize, members.len);
+        chain.order[0] = o.largest(members, eligible);
+        var there = bit(chain.order[0]);
+        for (chain.order[1..]) |*next| {
+            next.* = o.after(there, members, deps, ends.items);
+            there |= bit(next.*);
+        }
+        // Two tables test their pairs after the last join and work out their keys on every row, whichever is read.
+        const late = chain.wait and chain.links.len > 0;
+        const keys = members.len > 2 and try o.workOutKeys(chain);
+        return late or keys or for (chain.order, 0..) |member, i| {
+            if (member != i) break true;
+        } else false;
+    }
+
+    /// The member to read: the largest, and the first of equals. If one may turn out to be larger than all whose size
+    /// is settled, the first member stays the first.
+    fn largest(o: *const Orderer, members: []const Member, eligible: []const bool) usize {
+        var best: ?usize = null;
+        var most: u64 = 0;
+        var perhaps: u64 = 0;
+        for (members, eligible, 0..) |member, may, i| if (may) {
+            const size = o.sizes[member.relation.index()];
+            if (!size.settled()) {
+                perhaps = @max(perhaps, size.rows);
+            } else if (best == null or size.rows > most) {
+                best = i;
+                most = size.rows;
+            }
+        };
+        // A grouping has as many rows as what it reads only if no two of them have the same key. That is no reason to
+        // hold a file of that size.
+        return if (perhaps > most) 0 else best orelse 0;
+    }
+
+    /// What an equality connects, and at each end the most values the key can have there, NULL aside.
+    const Ends = struct { members: [2]usize, different: [2]u64 };
+
+    /// The member to join to those that are `there`: of the ones that wait for no other, one that something connects
+    /// with them. Then one that has few rows for each value of its keys. A table of customers that is joined by their
+    /// nation makes thousands of rows out of each, and once their orders are there it makes one. At last the smallest.
+    fn after(o: *const Orderer, there: u64, members: []const Member, deps: []const u64, ends: []const Ends) usize {
+        var best: ?struct { usize, [3]u64 } = null;
+        for (members, deps, 0..) |member, waits, i| {
+            if (there & bit(i) != 0 or waits & there != waits) continue;
+            const rows = o.sizes[member.relation.index()].rows;
+            var connected = false;
+            var keys: u64 = 1;
+            for (ends) |end| for (end.members, end.different, 0..) |one, values, side| {
+                if (one != i or there & bit(end.members[1 - side]) == 0) continue;
+                connected = true;
+                keys *|= @max(1, values);
+            };
+            const cost: [3]u64 = .{ @intFromBool(!connected), @max(1, rows / keys), rows };
+            if (best == null or std.mem.order(u64, &cost, &best.?[1]) == .lt) best = .{ i, cost };
+        }
+        return best.?[0];
+    }
+
+    /// The most values a key can have, by the footers. It is made of one member's columns, the first of which is `at`.
+    fn different(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) u64 {
+        const unknown = std.math.maxInt(u64);
+        var slot = switch (o.programs.of(key).does) {
+            .column => |slot| slot - at,
+            else => return unknown,
+        };
+        var id = member.relation;
+        while (true) {
+            const relation = o.relationAt(id);
+            switch (relation.does) {
+                .source => |source| {
+                    const facts = o.bound.sources[source.id.index()].facts orelse return unknown;
+                    const column = source.columns[slot].index();
+                    if (column >= facts.columns.len) return unknown;
+                    return facts.columns[column].distinct_upper orelse unknown;
+                },
+                .rows => |rows| if (rows.project) |project| switch (o.programs.of(project[slot]).does) {
+                    .column => |from| slot = from,
+                    else => return unknown,
+                },
+                .sort => {},
+                else => return unknown,
+            }
+            id = relation.inputs[0];
+        }
+    }
+
+    /// Whether a key can be worked out must not go by which rows are left when its turn comes, since that goes by the
+    /// sizes of the tables. So every key that can fail becomes a column of the member it is made from. False if there
+    /// is none.
+    fn workOutKeys(o: *Orderer, chain: *Chain) !bool {
+        const members = chain.members.items;
+        const more = try o.arena.alloc(std.ArrayList(c.ProgramId), members.len);
+        @memset(more, .empty);
+        // First each key, as a program over its member's own columns.
+        for (members, 0..) |member, i| for (member.join.left_keys, member.join.right_keys) |left, right| {
+            const from = @ctz(o.membersOf(members, left));
+            if (o.programs.canFail(left)) {
+                const own = try o.ownSlots(chain, members[from]);
+                try more[from].append(o.arena, try o.programs.remap(&o.cache, left, own));
+            }
+            if (o.programs.canFail(right)) try more[i].append(o.arena, right);
+        };
+        var any = false;
+        for (more) |list| any = any or list.items.len > 0;
+        if (!any) return false;
+
+        // Then the members with these columns, which moves all that come after.
+        const slots = try o.arena.alloc(?usize, chain.fields.len);
+        const before = try o.arena.dupe(Member, members);
+        var fields: std.ArrayList(c.Field) = .empty;
+        for (members, more) |*member, list| {
+            for (slots[member.at..][0..member.width], fields.items.len..) |*slot, now| slot.* = now;
+            const own = chain.fields[member.at..][0..member.width];
+            const at = fields.items.len;
+            try fields.appendSlice(o.arena, own);
+            if (list.items.len > 0) {
+                var schema: std.ArrayList(c.Field) = .empty;
+                var project: std.ArrayList(c.ProgramId) = .empty;
+                try schema.appendSlice(o.arena, member.schema);
+                for (0..member.width) |slot| try project.append(o.arena, try o.programs.column(member.schema, slot));
+                for (list.items) |key| {
+                    var field = o.programs.of(key).field;
+                    try schema.append(o.arena, field);
+                    field.nullable = field.nullable or member.join.kind == .left;
+                    try fields.append(o.arena, field);
+                }
+                try project.appendSlice(o.arena, list.items);
+                member.project = project.items;
+                member.schema = schema.items;
+            }
+            member.at = at;
+            member.width = member.schema.len;
+        }
+        // And then all that reads columns. The keys come in the order they were found in.
+        const used = try o.arena.alloc(usize, members.len);
+        @memset(used, 0);
+        for (members, 0..) |*member, i| {
+            const left_keys = try o.arena.dupe(c.ProgramId, member.join.left_keys);
+            const right_keys = try o.arena.dupe(c.ProgramId, member.join.right_keys);
+            for (left_keys, right_keys) |*left, *right| {
+                const from = @ctz(o.membersOf(before, left.*));
+                if (o.programs.canFail(left.*)) {
+                    left.* = try o.programs.column(fields.items, members[from].at + before[from].width + used[from]);
+                    used[from] += 1;
+                } else left.* = try o.programs.remap(&o.cache, left.*, slots);
+                if (o.programs.canFail(right.*)) {
+                    right.* = try o.programs.column(member.schema, before[i].width + used[i]);
+                    used[i] += 1;
+                }
+            }
+            member.join.left_keys = left_keys;
+            member.join.right_keys = right_keys;
+            if (member.join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, slots);
+        }
+        for (chain.conditions.items) |*condition| condition.* = try o.programs.remap(&o.cache, condition.*, slots);
+        chain.fields = fields.items;
+        chain.slots = slots;
+        return true;
+    }
+
+    /// By column of the chain's row: which of the member's own columns it is.
+    fn ownSlots(o: *const Orderer, chain: *const Chain, member: Member) ![]?usize {
+        const own = try o.arena.alloc(?usize, chain.fields.len);
+        @memset(own, null);
+        for (own[member.at..][0..member.width], 0..) |*slot, i| slot.* = i;
+        return own;
+    }
+
+    /// The members whose columns a program over the chain's row reads, as bits.
+    fn membersOf(o: *const Orderer, members: []const Member, program: c.ProgramId) u64 {
+        var all: u64 = 0;
+        for (o.programs.of(program).reads) |slot| for (members, 0..) |member, i| {
+            if (slot >= member.at and slot < member.at + member.width) all |= bit(i);
+        };
+        return all;
+    }
+
+    /// The joins of `chain` in its order, and then its columns as the last join had them.
+    fn make(o: *Orderer, chain: *const Chain, out: c.Schema) !c.RelationId {
+        const members = chain.members.items;
+        // By column of the chain's row: where it is by now.
+        const where = try o.arena.alloc(?usize, chain.fields.len);
+        @memset(where, null);
+        var fields: std.ArrayList(c.Field) = .empty;
+        var there: u64 = 0;
+        var now: c.RelationId = undefined;
+        for (chain.order, 0..) |next, step| {
+            const member = members[next];
+            const own = try o.ownSlots(chain, member);
+            var left_keys: std.ArrayList(c.ProgramId) = .empty;
+            var right_keys: std.ArrayList(c.ProgramId) = .empty;
+            for (members, 0..) |other, i| {
+                const is_there = there & bit(i) != 0;
+                for (other.join.left_keys, other.join.right_keys) |left, right| {
+                    const reads = o.membersOf(members, left);
+                    if (i == next and reads & there != 0) {
+                        try left_keys.append(o.arena, try o.programs.remap(&o.cache, left, where));
+                        try right_keys.append(o.arena, right);
+                    } else if (is_there and reads == bit(next)) {
+                        const others = where[other.at..][0..other.width];
+                        try left_keys.append(o.arena, try o.programs.remap(&o.cache, right, others));
+                        try right_keys.append(o.arena, try o.programs.remap(&o.cache, left, own));
+                    }
+                }
+            }
+            for (where[member.at..][0..member.width], fields.items.len..) |*slot, i| slot.* = i;
+            try fields.appendSlice(o.arena, chain.fields[member.at..][0..member.width]);
+            const before = there;
+            there |= bit(next);
+            var relation = o.now[member.relation.index()];
+            if (member.project) |project| {
+                const inputs = try o.arena.dupe(c.RelationId, &.{relation});
+                relation = try o.add(inputs, member.schema, .{ .rows = .{ .project = project } });
+            }
+            if (step == 0) {
+                now = relation;
+                continue;
+            }
+            const schema = try o.arena.dupe(c.Field, fields.items);
+            var join = member.join;
+            join.left_keys = left_keys.items;
+            join.right_keys = right_keys.items;
+            if (join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, where);
+            now = try o.add(try o.arena.dupe(c.RelationId, &.{ now, relation }), schema, .{ .join = join });
+            for (chain.conditions.items) |condition| {
+                const reads = o.membersOf(members, condition);
+                // Each once, as soon as all it reads is there.
+                if (chain.wait) {
+                    if (step + 1 < members.len) continue;
+                } else if (reads & there != reads or (step > 1 and reads & before == reads)) continue;
+                const filter = try o.programs.remap(&o.cache, condition, where);
+                now = try o.add(try o.arena.dupe(c.RelationId, &.{now}), schema, .{ .rows = .{ .filter = filter } });
+            }
+        }
+        const back = try o.arena.alloc(c.ProgramId, out.len);
+        for (back, 0..) |*program, i| {
+            const slot = if (chain.slots) |slots| slots[i].? else i;
+            program.* = try o.programs.column(fields.items, where[slot].?);
+        }
+        return o.add(try o.arena.dupe(c.RelationId, &.{now}), out, .{ .rows = .{ .project = back } });
+    }
+};
+
+fn bit(member: usize) u64 {
+    return @as(u64, 1) << @intCast(member);
+}

@@ -5,6 +5,7 @@ const c = @import("contract.zig");
 const lp = @import("liteparser_c");
 const Diag = @import("../core/diag.zig").Diag;
 const bind = @import("meaning/bind.zig");
+const joins = @import("meaning/joins.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const Explain = @import("explain.zig").Explain;
@@ -52,6 +53,57 @@ const tables = [_]c.Source{
     } },
 };
 
+/// TPC-H at scale factor 1, as far as three of its queries read it. The last number is how many values the footers
+/// leave room for: a key's range, or the rows of its table if there are fewer.
+const tpch = [_]c.Source{
+    keyed("lineitem", 6_001_215, &.{
+        .{ "l_orderkey", .int64, 6_000_000 },
+        .{ "l_partkey", .int64, 200_000 },
+        .{ "l_suppkey", .int64, 10_000 },
+        .{ "l_quantity", money, null },
+        .{ "l_extendedprice", money, null },
+        .{ "l_discount", money, null },
+    }),
+    keyed("orders", 1_500_000, &.{
+        .{ "o_orderkey", .int64, 1_500_000 },
+        .{ "o_custkey", .int64, 149_999 },
+        .{ "o_orderdate", .date, 2406 },
+    }),
+    keyed("partsupp", 800_000, &.{
+        .{ "ps_partkey", .int64, 200_000 },
+        .{ "ps_suppkey", .int64, 10_000 },
+        .{ "ps_supplycost", money, null },
+    }),
+    keyed("part", 200_000, &.{ .{ "p_partkey", .int64, 200_000 }, .{ "p_name", .text, null }, .{ "p_type", .text, null } }),
+    keyed("customer", 150_000, &.{ .{ "c_custkey", .int64, 150_000 }, .{ "c_nationkey", .int32, 25 } }),
+    keyed("supplier", 10_000, &.{ .{ "s_suppkey", .int64, 10_000 }, .{ "s_nationkey", .int32, 25 } }),
+    keyed("nation", 25, &.{ .{ "n_nationkey", .int32, 25 }, .{ "n_name", .text, null }, .{ "n_regionkey", .int32, 5 } }),
+    keyed("region", 5, &.{ .{ "r_regionkey", .int32, 5 }, .{ "r_name", .text, null } }),
+};
+const money: c.Meaning = .{ .decimal = .{ .precision = 15, .scale = 2 } };
+
+fn keyed(
+    comptime name: []const u8,
+    comptime rows: u64,
+    comptime list: []const struct { []const u8, c.Meaning, ?u64 },
+) c.Source {
+    comptime var schema: [list.len]c.Field = undefined;
+    comptime var facts: [list.len]c.ColumnFacts = undefined;
+    inline for (list, &schema, &facts) |one, *field, *known| {
+        field.* = .{ .name = one[0], .meaning = one[1] };
+        known.* = .{ .unpacked = rows * 8, .distinct_upper = one[2] };
+    }
+    const fields = schema;
+    const columns_ = facts;
+    return .{
+        .name = name,
+        .schema = &fields,
+        .versions = &.{"1"},
+        .replayable = true,
+        .facts = .{ .rows = rows, .segments = rows / 122_880 + 1, .columns = &columns_ },
+    };
+}
+
 /// Footers of files with three columns that take `unpacked` bytes each.
 fn sized(comptime rows: u64, comptime segments: u64, comptime unpacked: u64) c.Facts {
     const each: [3]c.ColumnFacts = @splat(.{ .unpacked = unpacked });
@@ -59,13 +111,14 @@ fn sized(comptime rows: u64, comptime segments: u64, comptime unpacked: u64) c.F
 }
 
 fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
-    for (tables) |table| if (std.mem.eql(u8, table.name, name)) return table;
+    for (tables ++ tpch) |table| if (std.mem.eql(u8, table.name, name)) return table;
     return error.NoFiles;
 }
 
 fn explained(arena: std.mem.Allocator, parse: *lp.arena_t, sql: []const u8, settings: choose.Settings) ![]const u8 {
     var programs: Programs = .{ .arena = arena, .parse = parse };
-    const bound = try bind.bind(arena, &programs, .{ .describe = describe }, sql, .{});
+    const written = try bind.bind(arena, &programs, .{ .describe = describe }, sql, .{});
+    const bound = try joins.ordered(arena, &programs, written);
     var out: std.Io.Writer.Allocating = .init(arena);
     const explain: Explain = .{ .out = &out.writer, .programs = &programs };
     try explain.meaning(bound);
@@ -79,6 +132,23 @@ fn expect(sql: []const u8, settings: choose.Settings, want: []const u8) !void {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     try t.expectEqualStrings(want, try explained(arena.allocator(), parse, sql, settings));
+}
+
+/// The joins of a query in the order they are made in, one to a line.
+fn expectJoins(sql: []const u8, want: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var found: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, try explained(arena.allocator(), parse, sql, .{}), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "attempt")) break;
+        if (std.mem.indexOf(u8, line, " join on ") == null) continue;
+        const at = std.mem.indexOf(u8, line, "-> ").? + 3;
+        try found.print(arena.allocator(), "{s}\n", .{line[at..]});
+    }
+    try t.expectEqualStrings(want, found.items);
 }
 
 /// What is said about a query that is refused with `want`.
@@ -231,6 +301,182 @@ test "plan: a left join keeps rows without a match, so the read gets only what t
         \\    =>    [7] in input order
         \\
         ,
+    );
+}
+
+test "plan: of the tables that inner joins connect the largest is read, and then the smallest connected ones are held" {
+    // As written, all pairs of x and y would be made before the first row of f is read.
+    try expect(
+        "SELECT x.name, f.rate FROM small AS x JOIN small AS y ON x.rate < y.rate JOIN large AS f ON x.k = f.k AND y.name = f.name",
+        .{},
+        \\0: small (k, name, rate)
+        \\1: small (name, rate)
+        \\2: large (k, name, rate)
+        \\3: 2, 0 -> inner join on k = k
+        \\4: 3, 1 -> inner join on name = name
+        \\5: 4 -> where rate < rate
+        \\6: 5 -> select k, name, rate, name, rate, k, name, rate
+        \\7: 6 -> select name, rate
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] small (name, rate)
+        \\    =>    [1] table of name
+        \\  phase 1
+        \\    from [2] small (k, name, rate)
+        \\    =>    [3] table of k
+        \\  phase 2
+        \\    from [4] large (k, name, rate), k only as found in [3], name only as found in [1]
+        \\    [5] inner join with [3] on k
+        \\    [6] inner join with [1] on name
+        \\    [7] where rate < rate
+        \\    [8] select k, name, rate, name, rate, k, name, rate
+        \\    [9] select name, rate
+        \\    =>    [10] in input order
+        \\
+        ,
+    );
+    // A grouping has no more rows than what it reads. So the file is at least as large, and it is read.
+    try expect(
+        "SELECT s.n, large.k FROM (SELECT k, count(*) AS n FROM large GROUP BY k) AS s JOIN large ON s.k = large.k",
+        .{},
+        \\0: large (k)
+        \\1: 0 -> group by k: count(*)
+        \\2: 1 -> select k, count(*)
+        \\3: large (k)
+        \\4: 3, 2 -> inner join on k = k
+        \\5: 4 -> select k, n, k
+        \\6: 5 -> select n, k
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] large (k)
+        \\    =>    [1] group by k: count(*), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select k, count(*)
+        \\    =>    [3] table of k
+        \\  phase 2
+        \\    from [4] large (k), k only as found in [3]
+        \\    [5] inner join with [3] on k
+        \\    [6] select k, n, k
+        \\    [7] select n, k
+        \\    =>    [8] in input order
+        \\
+        ,
+    );
+    // Beside a smaller file it may turn out to be the larger one, and all stays as it is written.
+    try expect(
+        "SELECT s.n, small.k FROM (SELECT k, count(*) AS n FROM large GROUP BY k) AS s JOIN small ON s.k = small.k",
+        .{},
+        \\0: large (k)
+        \\1: 0 -> group by k: count(*)
+        \\2: 1 -> select k, count(*)
+        \\3: small (k)
+        \\4: 2, 3 -> inner join on k = k
+        \\5: 4 -> select n, k
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] small (k)
+        \\    =>    [1] table of k
+        \\  phase 1
+        \\    from [2] large (k)
+        \\    =>    [3] group by k: count(*), general loop
+        \\  phase 2
+        \\    from [3] what it holds
+        \\    [4] select k, count(*)
+        \\    [5] inner join with [1] on k
+        \\    [6] select n, k
+        \\    =>    [7] in input order
+        \\
+        ,
+    );
+    // Without the rows of every table none is known to be the largest.
+    try expect(
+        "SELECT small.k FROM small JOIN dim ON small.k = dim.k JOIN large ON small.k = large.k",
+        .{},
+        \\0: small (k)
+        \\1: dim (k)
+        \\2: large (k)
+        \\3: 0, 2 -> inner join on k = k
+        \\4: 3, 1 -> inner join on k = k
+        \\5: 4 -> select k, k, k
+        \\6: 5 -> select k
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (k)
+        \\    =>    [1] table of k
+        \\  phase 1
+        \\    from [2] large (k)
+        \\    =>    [3] table of k
+        \\  phase 2
+        \\    from [4] small (k), k only as found in [3], k only as found in [1]
+        \\    [5] inner join with [3] on k
+        \\    [6] inner join with [1] on k
+        \\    [7] select k, k, k
+        \\    [8] select k
+        \\    =>    [9] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: a table that would multiply the rows waits until something else connects it" {
+    // TPC-H 5. Customers are fewer than orders, and the nation of a supplier connects them. But 6000 come from each.
+    try expectJoins(
+        \\SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue
+        \\FROM customer, orders, lineitem, supplier, nation, region
+        \\WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_suppkey = s_suppkey
+        \\  AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey
+        \\  AND r_name = 'ASIA' AND o_orderdate >= '1994-01-01' AND o_orderdate < '1995-01-01'
+        \\GROUP BY n_name ORDER BY revenue DESC
+    ,
+        \\inner join on l_suppkey = s_suppkey
+        \\inner join on s_nationkey = n_nationkey
+        \\inner join on n_regionkey = r_regionkey
+        \\inner join on l_orderkey = o_orderkey
+        \\inner join on o_custkey = c_custkey and s_nationkey = c_nationkey
+        \\
+    );
+    // TPC-H 8. One of the two nations is the supplier's, the other the customer's.
+    try expectJoins(
+        \\SELECT o_year, sum(CASE WHEN nation = 'BRAZIL' THEN volume ELSE 0 END) / sum(volume) AS mkt_share
+        \\FROM (
+        \\  SELECT extract(year FROM o_orderdate) AS o_year, l_extendedprice * (1 - l_discount) AS volume,
+        \\    n2.n_name AS nation
+        \\  FROM part, supplier, lineitem, orders, customer, nation AS n1, nation AS n2, region
+        \\  WHERE p_partkey = l_partkey AND s_suppkey = l_suppkey AND l_orderkey = o_orderkey
+        \\    AND o_custkey = c_custkey AND c_nationkey = n1.n_nationkey AND n1.n_regionkey = r_regionkey
+        \\    AND r_name = 'AMERICA' AND s_nationkey = n2.n_nationkey
+        \\    AND o_orderdate BETWEEN '1995-01-01' AND '1996-12-31' AND p_type = 'ECONOMY ANODIZED STEEL'
+        \\) AS all_nations
+        \\GROUP BY o_year ORDER BY o_year
+    ,
+        \\inner join on l_suppkey = s_suppkey
+        \\inner join on s_nationkey = n_nationkey
+        \\inner join on l_partkey = p_partkey
+        \\inner join on l_orderkey = o_orderkey
+        \\inner join on o_custkey = c_custkey
+        \\inner join on c_nationkey = n_nationkey
+        \\inner join on n_regionkey = r_regionkey
+        \\
+    );
+    // TPC-H 9. A part has four suppliers and a supplier eighty parts, and both together have one row.
+    try expectJoins(
+        \\SELECT nation, o_year, sum(amount) AS sum_profit
+        \\FROM (
+        \\  SELECT n_name AS nation, extract(year FROM o_orderdate) AS o_year,
+        \\    l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount
+        \\  FROM part, supplier, lineitem, partsupp, orders, nation
+        \\  WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey AND ps_partkey = l_partkey AND p_partkey = l_partkey
+        \\    AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey AND p_name LIKE '%green%'
+        \\) AS profit
+        \\GROUP BY nation, o_year ORDER BY nation, o_year DESC
+    ,
+        \\inner join on l_suppkey = s_suppkey
+        \\inner join on s_nationkey = n_nationkey
+        \\inner join on l_partkey = p_partkey
+        \\inner join on l_suppkey = ps_suppkey and l_partkey = ps_partkey
+        \\inner join on l_orderkey = o_orderkey
+        \\
     );
 }
 
@@ -801,6 +1047,7 @@ test "plan: a phase gets no more workers than its files are worth" {
         .{ "SELECT name, k FROM large", &.{13} },
         .{ "SELECT k FROM small UNION ALL SELECT k FROM large", &.{5} },
         .{ "SELECT large.k FROM large JOIN small ON large.k = small.k ORDER BY large.k", &.{ 1, 5, 1 } },
+        .{ "SELECT large.k FROM small JOIN large ON large.k = small.k ORDER BY large.k", &.{ 1, 5, 1 } },
         .{ "SELECT k FROM dim", &.{all} }, // nothing is known
         .{ "SELECT k FROM three", &.{3} }, // how many row groups, but not how large
         .{ "SELECT k FROM sizes", &.{5} }, // the other way round
@@ -811,7 +1058,8 @@ test "plan: a phase gets no more workers than its files are worth" {
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
         const settings: choose.Settings = .{ .workers = 32, .all_workers = all_workers };
         const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
         for (plan.attempts) |attempt| {

@@ -1,0 +1,242 @@
+//! In which order the rows of a join come when no ORDER BY says so, from Parquet files whose footers have their rows
+//! (docs/output-format.md, "Join order").
+
+const std = @import("std");
+const c = @import("contract.zig");
+const parquet = @import("output/parquet.zig");
+const query = @import("query.zig");
+const scratch = @import("../test_scratch.zig");
+const t = std.testing;
+
+/// Tables with a key and a value. A key of 0 stands for NULL.
+const Table = struct { name: []const u8, k: []const i64, v: []const i64 };
+const fields: c.Schema = &.{
+    .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+    .{ .name = "v", .meaning = .{ .int = .{} } },
+};
+
+fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
+    const valid = try a.alloc(u64, (table.k.len + 63) / 64);
+    @memset(valid, 0);
+    for (table.k, 0..) |key, i| if (key != 0) {
+        valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+    };
+    const out = try parquet.ParquetSink.init(a, fields);
+    defer out.deinit();
+    out.rg_rows_limit = 1000;
+    const sink = out.sink();
+    try sink.write(sink.ctx, .{ .tile = .{ .len = table.k.len, .columns = &.{
+        .{ .valid = valid, .data = .{ .int = @constCast(table.k) } },
+        .{ .data = .{ .int = @constCast(table.v) } },
+    } } });
+    try sink.commit(sink.ctx);
+    const name = try std.fmt.allocPrint(a, "{s}.parquet", .{table.name});
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
+}
+
+/// `sql` names a table's file as `$name`. The answer is the same at any number of workers and limit.
+fn expect(tables: []const Table, sql: []const u8, want: []const u8) !void {
+    return check(tables, sql, want);
+}
+
+fn expectFailure(tables: []const Table, sql: []const u8, want: anyerror) !void {
+    return check(tables, sql, want);
+}
+
+fn check(tables: []const Table, sql: []const u8, want: anyerror![]const u8) !void {
+    var tmp = scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text = sql;
+    for (tables) |table| {
+        try write(a, tmp.dir, table);
+        const path = try std.fmt.allocPrint(a, "'{s}/{s}.parquet' AS {s}", .{ tmp.path, table.name, table.name });
+        text = try std.mem.replaceOwned(u8, a, text, try std.fmt.allocPrint(a, "${s}", .{table.name}), path);
+    }
+    for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 8 << 20 }) |memory| {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, text, .{ .workers = workers, .all_workers = true, .memory = memory }, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        const ended = q.run(t.allocator, sink.sink());
+        if (want) |rows| {
+            _ = try ended;
+            try t.expectEqualStrings(rows, out.written());
+        } else |failure| try t.expectError(failure, ended);
+    };
+}
+
+const two: Table = .{ .name = "a", .k = &.{ 2, 1 }, .v = &.{ 10, 20 } };
+
+test "join order: the larger table is read, and the first of equals" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    // The columns stay where the FROM has them.
+    try expect(&.{ two, b }, "SELECT * FROM $a JOIN $b ON a.k = b.k",
+        \\{"k":1,"v":20,"k_1":1,"v_1":1}
+        \\{"k":2,"v":10,"k_1":2,"v_1":2}
+        \\
+    );
+    try expect(&.{ two, b }, "SELECT a.v FROM $b JOIN $a ON a.k = b.k LIMIT 1", "{\"v\":20}\n");
+    const same: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };
+    try expect(&.{ two, same }, "SELECT a.v FROM $a JOIN $b ON a.k = b.k", "{\"v\":10}\n{\"v\":20}\n");
+    try expect(&.{ two, same }, "SELECT a.v FROM $b JOIN $a ON a.k = b.k", "{\"v\":20}\n{\"v\":10}\n");
+}
+
+test "join order: a table that is worked out first counts as large as it is, if that is certain" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };
+    const a: Table = .{ .name = "a", .k = &.{ 1, 2, 2 }, .v = &.{ 5, 6, 7 } };
+    // Two rows, no matter what is in the file.
+    try expect(&.{ a, b }, "SELECT d.v FROM (SELECT v, k FROM $a ORDER BY v DESC LIMIT 2) AS d JOIN $b ON d.k = b.k",
+        \\{"v":7}
+        \\{"v":6}
+        \\
+    );
+    const three: Table = .{ .name = "b", .k = &.{ 2, 1, 2 }, .v = &.{ 1, 2, 3 } };
+    // Two rows as well, but that is known only afterwards. It can't have more than the file, so the file is read.
+    try expect(
+        &.{ a, three },
+        "SELECT d.n, b.v FROM (SELECT k, count(*) AS n FROM $a GROUP BY k) AS d JOIN $b ON d.k = b.k",
+        "{\"n\":2,\"v\":1}\n{\"n\":1,\"v\":2}\n{\"n\":2,\"v\":3}\n",
+    );
+    // OPEN: by the documentation the grouping is read here and 2 comes first, since it has as many rows as the file and
+    // stands before it. That it has as many is known only once it is worked out, too late for this plan.
+    try expect(&.{ two, b }, "SELECT d.k FROM (SELECT k, count(*) AS n FROM $a GROUP BY k) AS d JOIN $b ON d.k = b.k LIMIT 1",
+        \\{"k":1}
+        \\
+    );
+}
+
+test "join order: every match of a row comes in the order of the table that is held" {
+    const held: Table = .{ .name = "a", .k = &.{ 1, 2, 1 }, .v = &.{ 10, 20, 30 } };
+    const read: Table = .{ .name = "b", .k = &.{ 2, 1, 0, 1, 7 }, .v = &.{ 1, 2, 3, 4, 5 } };
+    try expect(&.{ held, read }, "SELECT a.v, b.v AS w FROM $a JOIN $b ON a.k = b.k",
+        \\{"v":20,"w":1}
+        \\{"v":10,"w":2}
+        \\{"v":30,"w":2}
+        \\{"v":10,"w":4}
+        \\{"v":30,"w":4}
+        \\
+    );
+    // A condition on both sides still finds the columns of each.
+    try expect(&.{ held, read }, "SELECT a.v, b.v AS w FROM $a JOIN $b ON a.k = b.k AND a.v > 10 * b.v AND a.v < 40 - b.v",
+        \\{"v":20,"w":1}
+        \\{"v":30,"w":2}
+        \\
+    );
+}
+
+test "join order: a table that only an outer join connects with the first one is never read" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };
+    const large: Table = .{ .name = "c", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    try expect(
+        &.{ two, b, large },
+        "SELECT a.k FROM $a LEFT JOIN $b ON a.k = b.k JOIN $c ON b.k = c.k",
+        "{\"k\":2}\n{\"k\":1}\n",
+    );
+    try expect(
+        &.{ two, b, large },
+        "SELECT a.k FROM $a LEFT JOIN $b ON a.k = b.k JOIN $c ON a.k = c.k",
+        "{\"k\":1}\n{\"k\":2}\n",
+    );
+    // However large it is, the side that a LEFT JOIN may leave out is held.
+    try expect(&.{ two, large }, "SELECT a.k, c.v FROM $a LEFT JOIN $c ON a.k = c.k AND c.v > 1",
+        \\{"k":2,"v":2}
+        \\{"k":1,"v":null}
+        \\
+    );
+}
+
+test "join order: a condition waits until all the tables it reads are there" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 2 }, .v = &.{ 5, 15, 25 } };
+    const large: Table = .{ .name = "c", .k = &.{ 1, 2, 3, 2 }, .v = &.{ 6, 16, 26, 36 } };
+    // The table of `c` is read, `a` comes next, and `b` last. Two conditions connect it, one is no equality.
+    try expect(
+        &.{ two, b, large },
+        "SELECT a.v, b.v AS w, c.v AS x FROM $a JOIN $b ON a.k = b.k AND a.v < b.v JOIN $c ON a.k = c.k AND b.k = c.k AND b.v < c.v",
+        \\{"v":10,"w":15,"x":16}
+        \\{"v":10,"w":15,"x":36}
+        \\{"v":10,"w":25,"x":36}
+        \\
+        ,
+    );
+    // The same after an outer join, whose rows without a match have NULL there.
+    try expect(
+        &.{ two, b, large },
+        "SELECT a.k, b.v AS w, c.v AS x FROM $a LEFT JOIN $b ON a.k = b.k AND b.v > 5 JOIN $c ON a.k = c.k AND (b.v < c.v OR b.v IS NULL)",
+        \\{"k":1,"w":null,"x":6}
+        \\{"k":2,"w":15,"x":16}
+        \\{"k":2,"w":15,"x":36}
+        \\{"k":2,"w":25,"x":36}
+        \\
+        ,
+    );
+}
+
+test "join order: a key made of two tables leaves everything as it is written" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    const large: Table = .{ .name = "c", .k = &.{ 4, 2, 3, 9 }, .v = &.{ 1, 2, 3, 4 } };
+    try expect(&.{ two, b, large }, "SELECT a.k, b.k AS b, c.v FROM $a JOIN $b ON a.k = b.k JOIN $c ON a.k + b.k = c.k",
+        \\{"k":2,"b":2,"v":1}
+        \\{"k":1,"b":1,"v":2}
+        \\
+    );
+}
+
+test "join order: the sizes of tables have no say in whether a query fails" {
+    const most = std.math.maxInt(i64);
+    const a: Table = .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ most, 1 } };
+    const large: Table = .{ .name = "c", .k = &.{ 1, 2, 3 }, .v = &.{ 2, 1, 1 } };
+    // Only the pair of the first keys is too much, and `b` decides whether there is one.
+    const pairs = "SELECT a.k FROM $a JOIN $b ON a.k = b.k JOIN $c ON a.k = c.k AND a.v * c.v > 0";
+    const swapped = "SELECT a.k FROM $a JOIN $c ON a.k = c.k AND a.v * c.v > 0 JOIN $b ON a.k = b.k";
+    for ([_][]const u8{ pairs, swapped }) |sql| {
+        const without: Table = .{ .name = "b", .k = &.{2}, .v = &.{0} };
+        try expect(&.{ a, without, large }, sql, "{\"k\":2}\n");
+        const with: Table = .{ .name = "b", .k = &.{ 2, 1 }, .v = &.{ 0, 0 } };
+        try expectFailure(&.{ a, with, large }, sql, error.IntegerOverflowMul);
+    }
+    // A computed key is worked out for every row of its table, whoever comes first.
+    const keys: Table = .{ .name = "a", .k = &.{ most, 1 }, .v = &.{ 1, 2 } };
+    const b: Table = .{ .name = "b", .k = &.{ 2, 2 }, .v = &.{ 7, 8 } };
+    const computed = "SELECT b.v FROM $a JOIN $c ON a.v = c.v JOIN $b ON a.k + 1 = b.k";
+    for ([_]Table{
+        .{ .name = "c", .k = &.{1}, .v = &.{2} },
+        .{ .name = "c", .k = &.{ 1, 2, 3 }, .v = &.{ 2, 5, 5 } },
+    }) |c_| {
+        try expectFailure(&.{ keys, b, c_ }, computed, error.IntegerOverflowAdd);
+        const fine: Table = .{ .name = "a", .k = &.{ 9, 1 }, .v = &.{ 1, 2 } };
+        try expect(&.{ fine, b, c_ }, computed, "{\"v\":7}\n{\"v\":8}\n");
+    }
+    // Where an outer join leaves out a row, a key computed from its columns need not be NULL.
+    try expect(
+        &.{ a, b, large },
+        "SELECT a.k, b.v AS w FROM $a LEFT JOIN $b ON a.k = b.k AND b.v > 7 JOIN $c ON coalesce(b.k, 3) = c.k",
+        "{\"k\":1,\"w\":null}\n{\"k\":2,\"w\":8}\n",
+    );
+}
+
+test "join order: more rows than a tile, in the order of the file at any number of workers" {
+    const n = 5000;
+    const k = try t.allocator.alloc(i64, n);
+    defer t.allocator.free(k);
+    const v = try t.allocator.alloc(i64, n);
+    defer t.allocator.free(v);
+    for (k, v, 0..) |*key, *value, i| {
+        key.* = @intCast(i % 7);
+        value.* = @intCast(i);
+    }
+    const some: Table = .{ .name = "a", .k = &.{ 5, 0, 2, 5 }, .v = &.{ 1, 2, 3, 4 } };
+    var want: std.Io.Writer.Allocating = .init(t.allocator);
+    defer want.deinit();
+    for (0..n) |i| switch (i % 7) {
+        2 => try want.writer.print("{{\"v\":3,\"w\":{d}}}\n", .{i}),
+        5 => try want.writer.print("{{\"v\":1,\"w\":{d}}}\n{{\"v\":4,\"w\":{d}}}\n", .{ i, i }),
+        else => {},
+    };
+    const large: Table = .{ .name = "b", .k = k, .v = v };
+    try expect(&.{ some, large }, "SELECT a.v, b.v AS w FROM $a JOIN $b ON a.k = b.k", want.written());
+}

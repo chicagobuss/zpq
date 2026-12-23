@@ -232,6 +232,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_code, .group_shared_by_code => said.data == .codes,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
             .group_counted => said.data == .codes and said.data.codes.named,
+            // Tiles this short never have so many values. `group_tests.zig` has some that do.
+            .distinct_shared,
             .limit_passes_on,
             .limit_cuts_lanes,
             .limit_cuts_kept,

@@ -11,6 +11,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
+const distinct = @import("distinct.zig");
 const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
 const totals_of = @import("totals.zig");
@@ -247,148 +248,6 @@ pub const Layout = struct {
     }
 };
 
-/// Per-part open-addressed hash set of `(group, value)` pairs for DISTINCT aggregates, with an intrusive
-/// singly-linked list per group so `Part.take` iterates only that group's values.
-const DistinctSet = struct {
-    const none = std.math.maxInt(u32);
-
-    /// Upper 32 bits of mixed `(group, val_hash)` | `(entry_idx + 1)`. Zero means empty.
-    slots: []u64 = &.{},
-    groups: std.ArrayList(u32) = .empty,
-    /// Unmixed value hash so merging into another part re-mixes with the target group id without rehashing.
-    val_hashes: std.ArrayList(u64) = .empty,
-    next: std.ArrayList(u32) = .empty,
-    heads: std.ArrayList(u32) = .empty,
-    words: std.ArrayList(u64) = .empty,
-    text: std.ArrayList(u8) = .empty,
-
-    fn deinit(ds: *DistinctSet, a: Allocator) void {
-        a.free(ds.slots);
-        ds.groups.deinit(a);
-        ds.val_hashes.deinit(a);
-        ds.next.deinit(a);
-        ds.heads.deinit(a);
-        ds.words.deinit(a);
-        ds.text.deinit(a);
-        ds.* = .{};
-    }
-
-    fn size(ds: *const DistinctSet) usize {
-        return ds.slots.len * @sizeOf(u64) +
-            ds.groups.items.len * (@sizeOf(u32) * 2 + @sizeOf(u64)) +
-            ds.heads.items.len * @sizeOf(u32) +
-            ds.words.items.len * @sizeOf(u64) +
-            ds.text.items.len;
-    }
-
-    inline fn wordWidth(comptime lane: c.Lane) usize {
-        return switch (lane) {
-            .boolean, .int, .double => 1,
-            .wide, .bytes => 2,
-        };
-    }
-
-    inline fn mixGroup(group: u32, val_hash: u64) u64 {
-        var z = val_hash ^ (@as(u64, group) *% 0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
-        z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
-        return z ^ (z >> 31);
-    }
-
-    inline fn holds(ds: *const DistinctSet, comptime lane: c.Lane, idx: usize, x: rows.Of(lane)) bool {
-        const cell = ds.words.items.ptr + idx * wordWidth(lane);
-        return switch (lane) {
-            .boolean => cell[0] == @intFromBool(x),
-            .int => cell[0] == @as(u64, @bitCast(x)),
-            .double => cell[0] == rows.canonDoubleBits(x),
-            .wide => @as(u128, cell[1]) << 64 | cell[0] == @as(u128, @bitCast(x)),
-            .bytes => cell[0] == x.len and bytes.keyEql(ds.text.items[@intCast(cell[1])..][0..x.len], x),
-        };
-    }
-
-    inline fn valueAt(ds: *const DistinctSet, comptime lane: c.Lane, idx: usize) rows.Of(lane) {
-        const cell = ds.words.items.ptr + idx * wordWidth(lane);
-        return switch (lane) {
-            .boolean => cell[0] != 0,
-            .int => @bitCast(cell[0]),
-            .double => @bitCast(cell[0]),
-            .wide => @bitCast(@as(u128, cell[1]) << 64 | cell[0]),
-            .bytes => ds.text.items[@intCast(cell[1])..][0..@intCast(cell[0])],
-        };
-    }
-
-    fn grow(ds: *DistinctSet, a: Allocator) !void {
-        const slots = try twiceAsMany(a, &ds.slots, ds.groups.items.len);
-        const mask = slots.len - 1;
-        for (ds.groups.items, ds.val_hashes.items, 1..) |group, vh, number| {
-            const h = mixGroup(group, vh);
-            var slot: usize = @truncate(h);
-            while (slots[slot & mask] != 0) slot +%= 1;
-            slots[slot & mask] = h >> 32 << 32 | number;
-        }
-    }
-
-    /// Insert `(group, x)` if absent. Returns true iff the value was not yet seen for `group`.
-    fn insert(
-        ds: *DistinctSet,
-        a: Allocator,
-        comptime lane: c.Lane,
-        group: u32,
-        x: rows.Of(lane),
-        val_hash: u64,
-    ) !bool {
-        if (ds.groups.items.len * 2 >= ds.slots.len) try ds.grow(a);
-        const h = mixGroup(group, val_hash);
-        const mask = ds.slots.len - 1;
-        var slot: usize = @truncate(h);
-        while (ds.slots[slot & mask] != 0) : (slot +%= 1) {
-            const entry = ds.slots[slot & mask];
-            const idx = @as(u32, @truncate(entry)) - 1;
-            if (entry >> 32 == h >> 32 and ds.groups.items[idx] == group and ds.holds(lane, idx, x)) {
-                return false;
-            }
-        }
-        const idx_usize = ds.groups.items.len;
-        if (idx_usize + 1 >= std.math.maxInt(u32)) return error.TooManyGroups;
-        const idx: u32 = @intCast(idx_usize);
-        const w = wordWidth(lane);
-        if (group >= ds.heads.items.len) {
-            try ds.heads.appendNTimes(a, none, @as(usize, group) + 1 - ds.heads.items.len);
-        }
-        try ds.groups.ensureUnusedCapacity(a, 1);
-        try ds.val_hashes.ensureUnusedCapacity(a, 1);
-        try ds.next.ensureUnusedCapacity(a, 1);
-        try ds.words.ensureUnusedCapacity(a, w);
-        if (lane == .bytes) try ds.text.ensureUnusedCapacity(a, x.len);
-        errdefer comptime unreachable;
-
-        ds.groups.appendAssumeCapacity(group);
-        ds.val_hashes.appendAssumeCapacity(val_hash);
-        ds.next.appendAssumeCapacity(ds.heads.items[group]);
-        ds.heads.items[group] = idx;
-        const off = ds.words.items.len;
-        ds.words.items.len += w;
-        const cell = ds.words.items.ptr + off;
-        switch (lane) {
-            .boolean => cell[0] = @intFromBool(x),
-            .int => cell[0] = @bitCast(x),
-            .double => cell[0] = rows.canonDoubleBits(x),
-            .wide => {
-                const u: u128 = @bitCast(x);
-                cell[0] = @truncate(u);
-                cell[1] = @truncate(u >> 64);
-            },
-            .bytes => {
-                cell[0] = x.len;
-                cell[1] = ds.text.items.len;
-                ds.text.appendSliceAssumeCapacity(x);
-            },
-        }
-        ds.slots[slot & mask] = h >> 32 << 32 | (@as(u64, idx) + 1);
-        return true;
-    }
-};
-
 /// Empty slots for `len` entries and as many more. The old ones go first: everything in them is known without them, and
 /// both together would be the most that a table ever holds. If there is no room for the new ones there are none, and
 /// the next entry tries again.
@@ -436,8 +295,6 @@ pub const Part = struct {
     latest: c.Position = .{ .segment = 0, .row = 0 },
     /// The groups in order of first appearance, after `finish`.
     sorted: []u32 = &.{},
-    /// Per-part distinct sets, lazily allocated to `layout.distinct.len` on first distinct insert.
-    distinct: []DistinctSet = &.{},
 
     pub fn init(a: Allocator, layout: *const Layout) Part {
         return .{ .a = a, .layout = layout };
@@ -450,7 +307,6 @@ pub const Part = struct {
                 for (0..part.len()) |group| part.total(keep, which, group).deinit(a);
             },
         };
-        part.freeDistinct();
         a.free(part.slots);
         for (&part.records) |*list| list.deinit(a);
         part.nulls.deinit(a);
@@ -461,19 +317,6 @@ pub const Part = struct {
         part.* = .init(a, part.layout);
     }
 
-    fn freeDistinct(part: *Part) void {
-        for (part.distinct) |*ds| ds.deinit(part.a);
-        part.a.free(part.distinct);
-        part.distinct = &.{};
-    }
-
-    fn ensureDistinct(part: *Part) !void {
-        if (part.distinct.len == 0 and part.layout.distinct.len > 0) {
-            part.distinct = try part.a.alloc(DistinctSet, part.layout.distinct.len);
-            @memset(part.distinct, .{});
-        }
-    }
-
     pub fn len(part: *const Part) usize {
         return part.hashes.items.len;
     }
@@ -481,9 +324,7 @@ pub const Part = struct {
     /// About how much memory the rows go to, all over it.
     pub fn size(part: *const Part) usize {
         const words = part.layout.words;
-        var bytes_used = part.slots.len * @sizeOf(u64) + part.len() * (words[0] + words[1]) * @sizeOf(u64);
-        for (part.distinct) |*ds| bytes_used += ds.size();
-        return bytes_used;
+        return part.slots.len * @sizeOf(u64) + part.len() * (words[0] + words[1]) * @sizeOf(u64);
     }
 
     /// A key that somebody lends: in a row, or of another part's group.
@@ -770,66 +611,27 @@ pub const Part = struct {
         }
     }
 
-    /// Fold a block of rows into every total sharing distinct set `ds_idx`.
-    /// `groups` may be null when all lanes belong to group 0 (`keys.len == 0`).
+    /// Values that their groups haven't had yet go to the totals of one DISTINCT argument.
     pub fn foldDistinct(
         part: *Part,
-        ds_idx: usize,
-        groups: ?[]const u32,
-        lanes: rows.Lanes,
-        arg: c.Column,
+        comptime lane: c.Lane,
+        spec: Layout.Distinct,
+        groups: []const u32,
+        hashes: []const u64,
+        rests: []const distinct.Rest(lane),
     ) !void {
-        var lane_buf: [rows.block]u32 = undefined;
-        var group_buf: [rows.block]u32 = undefined;
-        var eff_lanes = lanes;
-        var eff_groups: ?[]const u32 = groups;
-        if (arg.valid.len > 0) {
-            var m: usize = 0;
-            for (lanes.each, 0..) |lane, i| if (rows.valid(arg.valid, lane)) {
-                lane_buf[m] = lane;
-                if (groups) |gs| group_buf[m] = gs[i];
-                m += 1;
-            };
-            if (m == 0) return;
-            eff_lanes = .of(lane_buf[0..m]);
-            eff_groups = if (groups != null) group_buf[0..m] else null;
-        }
-        var hash_buf: [rows.block]u64 = undefined;
-        const val_hashes = hash_buf[0..eff_lanes.each.len];
-        const cols: [1]c.Column = .{arg};
-        rows.hash(.{ .columns = &cols }, eff_lanes.indices(), .equal, val_hashes, null);
-        try part.ensureDistinct();
-        const spec = part.layout.distinct[ds_idx];
-        const ds = &part.distinct[ds_idx];
-        switch (spec.lane) {
-            inline else => |lane| {
-                switch (Block(rows.Of(lane)).of(arg, eff_lanes)) {
-                    inline else => |from| for (val_hashes, 0..) |vh, i| {
-                        const group: u32 = if (eff_groups) |gs| gs[i] else 0;
-                        std.debug.assert(group < part.len());
-                        const x = from.at(i) orelse continue;
-                        if (try ds.insert(part.a, lane, group, x, vh)) {
-                            // Pass the canonicalized value that `DistinctSet` stored (e.g. +0.0 for -0.0) so
-                            // 1-worker swap and multi-worker `take` produce identical bits for SUM/AVG DISTINCT.
-                            const stored: rows.Of(lane) = if (lane == .double) @bitCast(rows.canonDoubleBits(x)) else x;
-                            for (spec.totals) |which| try part.addDistinctValue(lane, which, group, stored);
-                        }
-                    },
+        for (spec.totals) |which| switch (part.layout.totals[which].keep) {
+            inline else => |keep| {
+                const Arg = totals_of.Of(keep).Arg;
+                if (Arg != void and Arg != rows.Of(lane)) unreachable;
+                for (groups, hashes, rests, 0..) |group, hash, rest, i| {
+                    // They stand far apart, as in `takeAll`.
+                    if (i + 8 < groups.len) part.fetch(groups[i + 8]);
+                    const x = if (Arg != void) distinct.valueOf(lane, .{ .hash = hash, .rest = rest }, part.hashes.items[group]);
+                    try part.total(keep, which, group).add(part.a, x);
                 }
             },
-        }
-    }
-
-    fn addDistinctValue(part: *Part, comptime lane: c.Lane, which: usize, group: usize, x: rows.Of(lane)) !void {
-        switch (part.layout.totals[which].keep) {
-            .count => try part.total(.count, which, group).add(part.a, {}),
-            inline else => |keep| {
-                const Total = totals_of.Of(keep);
-                if (Total.Arg == rows.Of(lane)) {
-                    try part.total(keep, which, group).add(part.a, x);
-                } else unreachable;
-            },
-        }
+        };
     }
 
     /// Which of the `shares` a hash belongs to. Their number is a power of two.
@@ -861,13 +663,24 @@ pub const Part = struct {
         return .{ .first = first, .groups = groups };
     }
 
-    /// Add some of the groups of `other`.
-    pub fn takeAll(part: *Part, other: *const Part, groups: []const u32) !void {
+    /// Add some of the groups of `other`, and say what they are called here to those who ask.
+    pub fn takeAll(part: *Part, other: *const Part, groups: []const u32, names: ?Names) !void {
         for (groups, 0..) |group, i| {
             // They stand far apart, so by the time one is needed it had better be on its way.
             if (i + 8 < groups.len) other.fetch(groups[i + 8]);
-            try part.take(other, group);
+            const number = try part.take(other, group);
+            if (names) |to| to.by_group[group] = try nameOf(to.share, to.shares, number);
         }
+    }
+
+    /// By group of one part, what it is called among those of all shares.
+    pub const Names = struct { by_group: []u32, share: usize, shares: usize };
+
+    /// A group of share `n`, in one number that no group of another share has.
+    pub fn nameOf(n: usize, shares: usize, group: u32) !u32 {
+        const bits = std.math.log2_int(usize, shares);
+        if (@as(u64, group) >> @intCast(32 - bits) != 0) return error.TooManyGroups;
+        return group << @intCast(bits) | @as(u32, @intCast(n));
     }
 
     fn fetch(part: *const Part, group: usize) void {
@@ -878,35 +691,24 @@ pub const Part = struct {
         }
     }
 
-    /// Add one of them.
-    pub fn take(part: *Part, other: *const Part, group: usize) !void {
+    /// Add one of them, and say which it is here.
+    pub fn take(part: *Part, other: *const Part, group: usize) !u32 {
         const at = other.positions.items[group];
         const to = try part.find(.{ .group = .{ .of = other, .n = group } }, other.hashes.items[group], at);
         part.beginsBy(to, at);
-        for (part.layout.totals, 0..) |own, which| {
-            if (part.layout.isDistinct(which)) continue;
-            switch (own.keep) {
-                inline else => |keep| try part.total(keep, which, to).merge(part.a, other.total(keep, which, group)),
-            }
-        }
-        if (other.distinct.len > 0) {
-            try part.ensureDistinct();
-            for (part.layout.distinct, 0..) |spec, ds_idx| {
-                const src = &other.distinct[ds_idx];
-                if (group >= src.heads.items.len) continue;
-                var e = src.heads.items[group];
-                while (e != DistinctSet.none) : (e = src.next.items[e]) {
-                    switch (spec.lane) {
-                        inline else => |lane| {
-                            const x = src.valueAt(lane, e);
-                            if (try part.distinct[ds_idx].insert(part.a, lane, to, x, src.val_hashes.items[e])) {
-                                for (spec.totals) |which| try part.addDistinctValue(lane, which, to, x);
-                            }
-                        },
-                    }
-                }
-            }
-        }
+        // Those of DISTINCT calls are all empty until every pair is there once.
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| try part.total(keep, which, to).merge(part.a, other.total(keep, which, group)),
+        };
+        return to;
+    }
+
+    pub inline fn shareIn(name: u32, shares: usize) usize {
+        return name & (shares - 1);
+    }
+
+    pub inline fn groupIn(name: u32, shares: usize) u32 {
+        return name >> @intCast(std.math.log2_int(usize, shares));
     }
 
     /// `group` has a row at `at`, which may come before its first one so far.
@@ -917,7 +719,6 @@ pub const Part = struct {
 
     /// No more rows or groups come. Fails if an answer can't be handed out (e.g. decimal SUM/AVG overflow).
     pub fn finish(part: *Part) !void {
-        part.freeDistinct();
         part.sorted = try part.a.alloc(u32, part.len());
         for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
         std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);
@@ -999,8 +800,6 @@ test "groups: a table grows in the room of its old slots and as much again, and 
     defer layout.deinit(t.allocator);
     var part: Part = .init(a, &layout);
     defer part.deinit();
-    var ds: DistinctSet = .{};
-    defer ds.deinit(a);
     var keys: [1500]i64 = undefined;
     var hashes: [keys.len]u64 = undefined;
     var lanes: [keys.len]u32 = undefined;
@@ -1031,17 +830,8 @@ test "groups: a table grows in the room of its old slots and as much again, and 
             try t.expectEqual(0, room.left);
             room.left = full - more;
         }
-        if (ds.groups.items.len * 2 >= ds.slots.len) {
-            const more = @max(64, ds.slots.len) * @sizeOf(u64);
-            const before = room.left;
-            room.left = more;
-            try ds.grow(a);
-            try t.expectEqual(0, room.left);
-            room.left = before - more;
-        }
         try part.findAll(&columns, input, some, hashes[first .. i + 1], found);
         for (found, first..) |group, key| try t.expectEqual(key, group);
-        try t.expectEqual(n < keys.len, try ds.insert(a, .int, @intCast(i % 7), keys[i], hashes[i]));
     }
     try t.expectEqual(keys.len, part.len());
     try t.expect(refused > 5);

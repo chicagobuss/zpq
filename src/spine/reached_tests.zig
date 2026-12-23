@@ -89,6 +89,14 @@ fn reached(path: shapes.Path) Reached {
             .workers = 8,
             .memory = 64 << 20,
         } },
+        .distinct_shared => .{ .by = .{
+            .sql = "SELECT count(DISTINCT k) AS n, sum(DISTINCT k) AS s FROM " ++ F ++ "topn_descending.parquet'",
+            .answer =
+            \\{"n":100000,"s":4999950000}
+            ,
+            .rows = 100_000,
+            .workers = 8,
+        } },
         .limit_passes_on => .{ .by = .{
             .sql = "SELECT id, s FROM " ++ F ++ "many_tiny.parquet' LIMIT 4 OFFSET 4",
             .answer =

@@ -154,7 +154,7 @@ const Candidates = struct {
         for (s.workers) |*w| {
             std.debug.assert(w.counted == null); // every segment has ended
             missed += w.missed;
-            for (0..w.kept.len()) |group| try all.take(&w.kept, group);
+            for (0..w.kept.len()) |group| _ = try all.take(&w.kept, group);
         }
         if (missed > 0) {
             const wanted = s.plan.loop.candidates;

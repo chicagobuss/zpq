@@ -747,7 +747,7 @@ test "a group of two parts begins where its first row is, whichever part had it"
         defer other.deinit();
         part.total(.count, 0, try part.find(key, 7, .{ .segment = 1 - early, .row = 5 })).n = 3;
         other.total(.count, 0, try other.find(key, 7, .{ .segment = early, .row = 5 })).n = 4;
-        try part.take(&other, 0);
+        _ = try part.take(&other, 0);
         try t.expectEqual(1, part.len());
         try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.positions.items[0]);
         try expectValue(.{ .int = 7 }, .{ .data = .{ .int = &.{part.value(1, 0).?.int} } }, 0);
@@ -1326,4 +1326,96 @@ test "DISTINCT across all five lanes, shared sets, FILTER+DISTINCT, ungrouped ha
         }
     };
     try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+test "DISTINCT with more values than one worker keeps to itself" {
+    const a = t.allocator;
+    const shapes = @import("../shapes.zig");
+    const values = 26_000; // each twice, in tiles far apart
+    const per_tile = 4_000;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const brief = arena.allocator();
+    const texts = try brief.alloc(c.Text, values);
+    for (texts, 0..) |*text, i| text.* = try std.fmt.allocPrint(brief, "value {d}", .{i * 7});
+    // As many groups as that: one without a key, a few that every worker has for itself, and too many for that.
+    for ([_]usize{ 1, 10, 9_000 }) |groups| for ([_]usize{ 1, 3, 8 }) |workers| for ([_]usize{ 1 << 12, 1 << 40 }) |mem| {
+        errdefer std.debug.print("{d} groups, {d} workers, {d} bytes\n", .{ groups, workers, mem });
+        const no_keys = groups == 1;
+        const all: c.Schema = &.{
+            .{ .name = "k", .meaning = c.Meaning.int64 },
+            .{ .name = "texts", .meaning = c.Meaning.int64 },
+            .{ .name = "ints", .meaning = c.Meaning.int64 },
+            .{ .name = "sum", .meaning = c.Meaning.int128, .nullable = true },
+            .{ .name = "rows", .meaning = c.Meaning.int64 },
+        };
+        const st = try group.start(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = if (no_keys) all[1..] else all,
+            .op = .{ .group = .{
+                .keys = if (no_keys) &.{} else &.{.of(0)},
+                .totals = &.{
+                    .{ .keep = .count, .arg = .of(1), .distinct = .bytes },
+                    .{ .keep = .count, .arg = .of(2), .filter = .of(3), .distinct = .int },
+                    .{ .keep = .int, .arg = .of(2), .filter = .of(3), .distinct = .int },
+                    .{ .keep = .count },
+                },
+                .answers = &.{
+                    .{ .of = 0, .as = .itself }, .{ .of = 1, .as = .itself },
+                    .{ .of = 2, .as = .itself }, .{ .of = 3, .as = .itself },
+                },
+            } },
+        }, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
+        defer st.deinit(st.ctx);
+        shapes.forget();
+        var ints: [per_tile]i64 = undefined;
+        var keys: [per_tile]i64 = undefined;
+        var some: [per_tile]c.Text = undefined;
+        var wanted: [per_tile]bool = undefined;
+        for (0..2 * values / per_tile) |n| {
+            for (&ints, &keys, &some, &wanted, n * per_tile..) |*int, *key, *text, *want, row| {
+                const i = row % values;
+                key.* = @intCast(i % groups);
+                int.* = @as(i64, @intCast(i)) * 3 - 100;
+                text.* = texts[i];
+                want.* = i % 5 != 0;
+            }
+            const w = st.worker(st.ctx, n * 5 % workers);
+            _ = try w.tile(w.ctx, .{ .segment = n, .len = per_tile, .columns = &.{
+                .{ .data = .{ .int = &keys } },
+                .{ .data = .{ .bytes = &some } },
+                .{ .data = .{ .int = &ints } },
+                .{ .data = .{ .boolean = &wanted } },
+            } });
+        }
+        if (workers > 1 and mem < 1 << 20) try t.expectEqual(!no_keys, shapes.rowsBy(.group_hands_over) > 0);
+        if (workers == 1) try t.expect(shapes.rowsBy(.distinct_shared) > 0);
+        try drain(st, workers);
+        try t.expect(shapes.rowsBy(.distinct_shared) >= values);
+        const table = (try st.seal(st.ctx)).sealed.groups;
+        try t.expectEqual(groups, table.len);
+        const indices = try brief.alloc(usize, groups);
+        for (indices, 0..) |*index, i| index.* = i;
+        const got = try table.gather(table.ctx, indices, .{ .allocator = brief, .bytes = 0 });
+        const first = got.columns.len - 4;
+        for (0..groups) |g| {
+            var count: i64 = 0;
+            var picked: i64 = 0;
+            var sum: i128 = 0;
+            var i = g;
+            while (i < values) : (i += groups) {
+                count += 1;
+                if (i % 5 == 0) continue;
+                picked += 1;
+                sum += @as(i64, @intCast(i)) * 3 - 100;
+            }
+            // Groups come in the order of their first rows, which is that of their keys.
+            if (!no_keys) try expectValue(.{ .int = @intCast(g) }, got.columns[0], g);
+            try expectValue(.{ .int = count }, got.columns[first], g);
+            try expectValue(.{ .int = picked }, got.columns[first + 1], g);
+            try expectValue(if (picked > 0) .{ .wide = sum } else null, got.columns[first + 2], g);
+            try expectValue(.{ .int = 2 * count }, got.columns[first + 3], g);
+        }
+    };
 }

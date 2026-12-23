@@ -464,9 +464,9 @@ test "keys go by their codes only if all have some, and never where the places w
     try t.expect((try Codes.init(a, schema[0..1], 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
 }
 
-/// `n` rows with every pair of two keys, each of them with `side` values, in segments whose codes differ. All of a
-/// segment's tiles have the same dictionary, and `id` is its name in every segment.
-fn pairs(side: u32, memory: usize, tile: usize, id: ?u64) !void {
+/// `n` rows with every pair of two keys, each of them with `side` values, in three segments whose codes differ. All of
+/// a segment's tiles have the same dictionary, and `id` is its name in every segment.
+fn pairs(side: u32, memory: usize, tile: usize, id: ?u64, workers: usize) !void {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -476,11 +476,13 @@ fn pairs(side: u32, memory: usize, tile: usize, id: ?u64) !void {
         .totals = &.{.{ .keep = .count }},
         .loop = .coded,
     } } };
-    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = memory }, 1, evaluator);
+    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = memory }, workers, evaluator);
     defer store.deinit(store.ctx);
-    const worker = store.worker(store.ctx, 0);
     const n = side * side;
-    for (0..3) |segment| {
+    for (0..3) |nth| {
+        // With several workers the last segment's rows go in first.
+        const segment = if (workers == 1) nth else 2 - nth;
+        const worker = store.worker(store.ctx, segment % workers);
         const values = try a.alloc(c.Text, side);
         for (values, 0..) |*value, i| value.* = try std.fmt.allocPrint(a, "{d}", .{(i + segment) % side});
         const x = try a.alloc(u32, n);
@@ -502,7 +504,7 @@ fn pairs(side: u32, memory: usize, tile: usize, id: ?u64) !void {
         }
         _ = try worker.endSegment(worker.ctx, segment, null);
     }
-    try drain(store, 1);
+    try drain(store, workers);
     const table = (try store.seal(store.ctx)).sealed.groups;
     try t.expectEqual(n, table.len);
     const indices = try a.alloc(usize, n);
@@ -519,10 +521,27 @@ fn pairs(side: u32, memory: usize, tile: usize, id: ?u64) !void {
 
 test "pairs of codes find their groups in every tile, with a grid, with one that grows, and without" {
     for ([_]?u64{ null, 7 }) |id| for ([_]usize{ 2, 100, 4900 }) |tile| {
-        try pairs(3, std.math.maxInt(usize), tile, id);
+        try pairs(3, std.math.maxInt(usize), tile, id, 1);
         // The first block has 15 of the first key's values, the last one all.
-        try pairs(70, std.math.maxInt(usize), tile, id);
-        try pairs(70, 8 * 71 * @sizeOf(u32), tile, id); // room for the codes of each key, but not for the grid
+        try pairs(70, std.math.maxInt(usize), tile, id, 1);
+        try pairs(70, 8 * 71 * @sizeOf(u32), tile, id, 1); // room for the codes of each key, but not for the grid
+    };
+}
+
+test "a grid grows with the rows that come, past what one tile is worth, and what it counted goes along" {
+    const side = 300;
+    const n = side * side;
+    for ([_]?u64{ null, 7 }) |id| for ([_]usize{ 1, 3 }) |workers| {
+        errdefer std.debug.print("{d} workers, dictionaries called {?d}\n", .{ workers, id });
+        shapes.forget();
+        try pairs(side, std.math.maxInt(usize), 16 << 10, id, workers);
+        // One worker meets each pair three times, and in the first segment there may be no grid yet.
+        if (workers == 1) try t.expect(shapes.rowsBy(.group_counted_in_grid) > n);
+        try t.expectEqual(0, shapes.rowsBy(.group_hands_over));
+        if (workers == 1) continue;
+        // Room for the codes and a grid, but not for as many groups. So these go to all workers halfway through.
+        try pairs(side, 8 * workers * (2 * n * @sizeOf(u32)), 16 << 10, id, workers);
+        try t.expect(shapes.rowsBy(.group_hands_over) > 0);
     };
 }
 

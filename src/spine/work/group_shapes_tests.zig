@@ -41,6 +41,7 @@ const plans = [_]Plan{
     .{ .keys = by_name, .loop = .coded, .shared = true, .only_counts = true },
     .{ .keys = by_two, .loop = .general, .shared = false },
     .{ .keys = by_two, .loop = .coded, .shared = false },
+    .{ .keys = by_two, .loop = .coded, .shared = false, .only_counts = true },
 };
 /// So many that a worker with little memory soon has too many, and few enough that their codes still have room.
 const different = 300;
@@ -227,7 +228,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
         const wanted = switch (path) {
             .group_by_key, .group_hands_over, .group_shared_by_key => true,
             // Both keys have to come in codes, and the other one stands beside this one.
-            .group_by_grid => said.data == .codes and
+            .group_by_grid, .group_counted_in_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
             .group_by_code, .group_shared_by_code => said.data == .codes,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
@@ -291,7 +292,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             => false,
         };
         // It takes no tile before the second one with a dictionary, and with some `keep` there is only one.
-        const once = path == .group_counted and std.mem.indexOfScalar(bool, &seen.get(path)[form], true) != null;
+        const once = (path == .group_counted or path == .group_counted_in_grid) and
+            std.mem.indexOfScalar(bool, &seen.get(path)[form], true) != null;
         if (wanted and !once) for (seen.get(path)[form], std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
             std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
             return error.TestUnexpectedResult;

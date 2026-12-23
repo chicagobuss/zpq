@@ -139,7 +139,7 @@ fn startWith(
     }
     if (plan.loop == .coded) for (s.workers) |*w| {
         w.codes = try .init(a, step.schema[0..plan.keys.len], workers, lease.bytes);
-        w.codes.?.only_counts = plan.keys.len == 1 and for (plan.totals) |total| {
+        w.codes.?.only_counts = for (plan.totals) |total| {
             if (total.keep != .count or total.arg != null or total.filter != null) break false;
         } else true;
     };
@@ -372,11 +372,12 @@ const Group = struct {
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
         fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
             const s = w.shared;
+            if (w.codes) |*codes| codes.seen +|= @intCast(countBits(input.keep, &.{}, input.len));
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
             const counted = by_code and w.codes.?.only_counts;
             const left = if (counted)
-                try w.codes.?.countKnown(w.scratch.allocator(), input) orelse return .{}
+                try w.codes.?.countKnown(w.scratch.allocator(), &w.own, keys, input) orelse return .{}
             else
                 input;
 
@@ -394,8 +395,11 @@ const Group = struct {
                 try w.find(by_code, keys, by, left, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, brought);
                 try w.note(groups, null, lanes, brought);
-                const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
-                if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
+                // Pairs that a grid knows cost little here, and by their shares they would have to be looked up. But in
+                // the end each has to be found in its share for every worker, so not if nearly every row makes one.
+                const by_grid = if (w.codes) |*codes| codes.grid.len > 0 and w.own.len() / 3 < codes.seen / 4 else false;
+                const most = @min(if (by_grid) s.lease.bytes else most_apart, s.lease.bytes / 8) / s.workers.len;
+                if (s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
                     const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
                     return w.lend(still, keys, by, brought, left, from);
@@ -598,8 +602,10 @@ const Group = struct {
             if (by_code) if (w.codes) |*codes| {
                 if (try codes.findAll(&w.own, keys, input, lanes, groups))
                     return mark(if (keys.len == 1) .group_by_code else .group_by_grid, lanes.each.len);
-                codes.deinit();
-                w.codes = null;
+                if (codes.no_grid) {
+                    codes.deinit();
+                    w.codes = null;
+                }
             };
             mark(.group_by_key, lanes.each.len);
             var room: [rows.block]u64 = undefined;

@@ -88,6 +88,16 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 12_000,
         } },
+        // A worker's first tile makes the grid.
+        .group_counted_in_grid => .{ .by = .{
+            .sql = "SELECT k, i, count(*) AS n FROM " ++ F ++
+                "group_order.parquet' GROUP BY k, i ORDER BY n DESC, k, i LIMIT 2",
+            .answer =
+            \\{"k":"mu","i":199,"n":3233}
+            \\{"k":"zeta","i":400,"n":3233}
+            ,
+            .rows = 8000,
+        } },
         .group_hands_over, .group_shared_by_code => .{ .by = .{
             .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =

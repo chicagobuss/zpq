@@ -174,8 +174,8 @@ pub const SliceReader = struct {
         const len: usize = @intCast(cm.total_compressed_size);
         invariant.assert(start >= @as(usize, @intCast(src.byte_origin)));
         const buf_off = start - @as(usize, @intCast(src.byte_origin));
-        if (buf_off + len > src.bytes.len) return error.MissingChunkBytes;
-        const chunk = src.bytes[buf_off .. buf_off + len];
+        if (src.more == null and buf_off + len > src.bytes.len) return error.MissingChunkBytes;
+        const chunk = if (src.more == null) src.bytes[buf_off .. buf_off + len] else &.{};
         const slot = if (pool) |p| p.checkout() else null;
         const scratch = if (slot) |s| &s.scratch else blk: {
             const created = try a.create(DecodeScratch);
@@ -225,6 +225,9 @@ pub const SliceReader = struct {
                 break :blk .{ .bytes = r };
             },
         };
+        switch (raw.*) {
+            inline else => |*r| r.pages.more = src.more,
+        }
         return .{
             .raw = raw,
             .scratch = scratch,
@@ -275,6 +278,14 @@ pub const SliceReader = struct {
         }
         try self.skip(a, subgroup.rows.lo - first);
         self.left = subgroup.rows.hi - subgroup.rows.lo;
+    }
+
+    /// The reader was given the chunk without the pages that have its first `rows` rows.
+    pub fn startsAt(self: *SliceReader, rows: usize) void {
+        self.left -= rows;
+        switch (self.raw.*) {
+            inline else => |*r| r.value_budget -= rows,
+        }
     }
 
     pub fn retainPayloads(self: *SliceReader, owner: *retained_pages.Chunk) void {

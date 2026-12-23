@@ -48,6 +48,8 @@ pub const RGSrc = struct {
     file_offsets: bool = false,
     /// Add to rebased chunk offsets for file-copy placement; byte_origin still governs buffer slicing.
     file_offset_delta: usize = 0,
+    /// The pages of one chunk, where they come one at a time. Only a `SliceReader` takes them so; `bytes` is empty.
+    more: ?page_mod.PageReader.More = null,
 };
 
 /// Per-phase wall-clock counters in nanoseconds. Both consumers

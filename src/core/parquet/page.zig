@@ -33,6 +33,8 @@ pub const Error = error{
     ExceededMemoryBudget,
     /// A retained-page layout cannot own this encoding. The scan retries its established decoder.
     RetainedEncodingUnsupported,
+    /// `PageReader.more` could not get a page. It knows why.
+    PageNotFetched,
 } || compression.Error;
 
 pub const Page = struct {
@@ -487,6 +489,8 @@ pub fn checkV1LevelEncodings(header: schema.DataPageHeader, levels: schema.Level
 pub const PageReader = struct {
     /// The full column chunk bytes (compressed pages back-to-back).
     chunk: []const u8,
+    /// Set for a chunk whose pages come one at a time. `chunk` is empty then.
+    more: ?More = null,
     pos: usize,
     /// Pages begun so far, for `last_page`.
     ordinal: u32 = 0,
@@ -513,6 +517,15 @@ pub const PageReader = struct {
     /// A query-owned, prepaid payload region. Scratch reset and input release never invalidate these pages.
     retained: ?*retained_pages.Chunk = null,
 
+    pub const More = struct {
+        ctx: *anyopaque,
+        /// The size of the chunk.
+        len: usize,
+        /// The chunk from a page's first byte on: that page whole, or as much of it as there is. It stays until the
+        /// next page is asked for, a dictionary for good.
+        get: *const fn (*anyopaque, usize) error{ PageNotFetched, OutOfMemory }![]const u8,
+    };
+
     pub fn init(
         chunk: []const u8,
         codec: schema.CompressionCodec,
@@ -524,6 +537,12 @@ pub const PageReader = struct {
             .codec = codec,
             .arena = arena,
         };
+    }
+
+    /// The chunk from the next page on. Null at its end.
+    fn rest(self: *const PageReader) Error!?[]const u8 {
+        if (self.more) |m| return if (self.pos >= m.len) null else try m.get(m.ctx, self.pos);
+        return if (self.pos >= self.chunk.len) null else self.chunk[self.pos..];
     }
 
     /// Read the next page. Returns null at end of chunk.
@@ -547,14 +566,14 @@ pub const PageReader = struct {
     /// by the same level lengths and never need to know whether the
     /// source was compressed.
     pub fn next(self: *PageReader) Error!?Page {
-        if (self.pos >= self.chunk.len) return null;
+        const from = try self.rest() orelse return null;
         last_page = self.ordinal;
         last_encoding = null;
         self.ordinal +|= 1;
 
         // Parse the thrift-encoded header. Reader.pos tells us how
         // many bytes we consumed.
-        var rdr = thrift.Reader.init(self.chunk[self.pos..]);
+        var rdr = thrift.Reader.init(from);
         const header = schema.PageHeader.read(&rdr) catch return error.BadPageHeader;
         last_encoding = switch (header.type) {
             .DATA_PAGE => if (header.data_page_header) |h| h.encoding else null,
@@ -578,7 +597,7 @@ pub const PageReader = struct {
         const csize: usize = @intCast(header.compressed_page_size);
         const usize_: usize = @intCast(header.uncompressed_page_size);
 
-        if (self.pos + header_size + csize > self.chunk.len) {
+        if (header_size + csize > from.len) {
             return error.UnexpectedEndOfChunk;
         }
 
@@ -589,9 +608,8 @@ pub const PageReader = struct {
             self.drawn += usize_;
         };
 
-        const payload_start = self.pos + header_size;
-        const payload = self.chunk[payload_start..][0..csize];
-        self.pos = payload_start + csize;
+        const payload = from[header_size..][0..csize];
+        self.pos += header_size + csize;
 
         if (header.type == .DATA_PAGE_V2) {
             const v2 = header.data_page_header_v2 orelse return error.BadPageHeader;
@@ -662,13 +680,13 @@ pub const PageReader = struct {
 
     /// The next page's header, read without moving past it or decompressing anything. Null at the chunk's end.
     pub fn peek(self: *const PageReader) Error!?Peeked {
-        if (self.pos >= self.chunk.len) return null;
-        var rdr = thrift.Reader.init(self.chunk[self.pos..]);
+        const from = try self.rest() orelse return null;
+        var rdr = thrift.Reader.init(from);
         const header = schema.PageHeader.read(&rdr) catch return error.BadPageHeader;
         if (header.compressed_page_size < 0 or header.uncompressed_page_size < 0) return error.NegativeSize;
         try checkCounts(header);
         const size = rdr.pos + @as(usize, @intCast(header.compressed_page_size));
-        if (size > self.chunk.len - self.pos) return error.UnexpectedEndOfChunk;
+        if (size > from.len) return error.UnexpectedEndOfChunk;
         return .{ .header = header, .size = size };
     }
 

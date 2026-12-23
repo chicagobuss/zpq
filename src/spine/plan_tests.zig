@@ -3162,3 +3162,49 @@ test "plan: uncorrelated scalar subqueries bind typed slots, show in explain, an
         try t.expectError(error.SubqueryNotSupported, bind.bind(aa, &p5, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT k, name FROM dim LIMIT 1)", .{}));
     }
 }
+
+test "plan: --columns preserves user order for ordered_columns sources and file order otherwise" {
+    const flags = @import("meaning/flags.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(16 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const isOrdered = struct {
+        fn yes(_: ?*anyopaque, _: c.Source) bool {
+            return true;
+        }
+        fn no(_: ?*anyopaque, _: c.Source) bool {
+            return false;
+        }
+    };
+    const cases = [_]struct {
+        ordered: ?*const fn (?*anyopaque, c.Source) bool,
+        filter: ?[]const u8,
+        want: [2][]const u8,
+    }{
+        .{ .ordered = null, .filter = null, .want = .{ "a", "b" } },
+        .{ .ordered = null, .filter = "a > 0", .want = .{ "a", "b" } },
+        .{ .ordered = isOrdered.no, .filter = null, .want = .{ "a", "b" } },
+        .{ .ordered = isOrdered.no, .filter = "a > 0", .want = .{ "a", "b" } },
+        .{ .ordered = isOrdered.yes, .filter = null, .want = .{ "b", "a" } },
+        .{ .ordered = isOrdered.yes, .filter = "a > 0", .want = .{ "b", "a" } },
+    };
+    for (cases) |case| {
+        var programs: Programs = .{ .arena = aa, .parse = parse, .rules = Programs.Rules.flags };
+        const built = try flags.build(aa, parse, .{
+            .inputs = &.{"t"},
+            .columns = "b,a,b",
+            .filter = case.filter,
+        }, null);
+        const bound = try bind.bindNode(aa, &programs, .{
+            .describe = describe,
+            .ordered_columns = case.ordered,
+        }, built.node, built.column_set, false);
+        const schema = bound.relations[bound.root.index()].schema;
+        try t.expectEqual(@as(usize, 2), schema.len);
+        try t.expectEqualStrings(case.want[0], schema[0].name);
+        try t.expectEqualStrings(case.want[1], schema[1].name);
+    }
+}

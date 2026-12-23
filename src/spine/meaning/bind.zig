@@ -33,6 +33,8 @@ const unquoted = tree.unquoted;
 pub const Catalog = struct {
     ctx: ?*anyopaque = null,
     describe: *const fn (?*anyopaque, std.mem.Allocator, []const u8) anyerror!c.Source,
+    /// Whether `--columns` puts this source's columns in the order that it names them in, not in that of the file.
+    ordered_columns: ?*const fn (?*anyopaque, c.Source) bool = null,
 };
 
 pub const Error = error{
@@ -1770,35 +1772,45 @@ const Binder = struct {
         return items.items;
     }
 
-    /// Resolve `--columns` as a file-order, deduplicated mask over `input.columns`, calling `b.use` only on kept slots.
+    /// The columns that `--columns` names, each once: of CSV files in the order they are named in, of others in the
+    /// order of the file.
     fn selectColumnSet(b: *Binder, input: Table, wanted: []const []const u8) ![]Item {
         if (wanted.len == 0) return error.EmptyColumnList;
         const kept = try b.arena.alloc(bool, input.columns.len);
         @memset(kept, false);
+        var order: std.ArrayList(usize) = .empty;
         for (wanted) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             // The exact name of a column or of a whole group comes first, quotes in it included.
-            if (try b.topLevel(input.columns, trimmed, kept)) continue;
+            if (try b.topLevel(input.columns, trimmed, kept, &order)) continue;
             const bare = tree.unquoteIdent(trimmed);
-            if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, kept)) continue;
+            if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, kept, &order)) continue;
             const one = try tree.columnRef(b.programs.parse, b.arena, bare);
             const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
             if (try known.slotFor(one)) |slot| {
-                kept[slot] = true;
+                if (!kept[slot]) {
+                    kept[slot] = true;
+                    try order.append(b.arena, slot);
+                }
                 continue;
             }
             Diag.setColumn(b.programs.diag, trimmed);
             return error.UnknownColumn;
         }
+        const ordered = if (b.catalog.ordered_columns) |f|
+            b.sources.items.len > 0 and f(b.catalog.ctx, b.sources.items[0])
+        else
+            false;
+        if (!ordered) std.mem.sort(usize, order.items, {}, std.sort.asc(usize));
         var items: std.ArrayList(Item) = .empty;
         var groups: Groups = .{ .b = b, .input = input };
-        for (kept, 0..) |keep, slot| if (keep) try items.append(b.arena, try groups.item(slot, null, false));
+        for (order.items) |slot| try items.append(b.arena, try groups.item(slot, null, false));
         try groups.finish(&items);
         return items.items;
     }
 
     /// Keep the column that is called `name`, or all those in the group that is.
-    fn topLevel(b: *Binder, columns: []const Name, name: []const u8, kept: []bool) !bool {
+    fn topLevel(b: *Binder, columns: []const Name, name: []const u8, kept: []bool, order: *std.ArrayList(usize)) !bool {
         var found: ?Name = null;
         for (columns, 0..) |column, slot| if (!column.there) {
             const top = if (column.path.len > 0) column.path[0] else column.column;
@@ -1808,7 +1820,10 @@ const Binder = struct {
                 return error.AmbiguousColumn;
             };
             found = column;
-            kept[slot] = true;
+            if (!kept[slot]) {
+                kept[slot] = true;
+                try order.append(b.arena, slot);
+            }
         };
         return found != null;
     }

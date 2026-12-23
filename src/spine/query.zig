@@ -156,12 +156,15 @@ pub const Query = struct {
         inputs: ?[]const []const u8 = null,
 
         fn catalog(files: *Files) bind.Catalog {
-            return .{ .ctx = files, .describe = describe };
+            return .{ .ctx = files, .describe = describe, .ordered_columns = isCsv };
         }
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
             if (files.inputs) |all| return read.describeMany(files.transport, arena, files.brief, all);
             return read.describe(files.transport, arena, files.brief, name);
+        }
+        fn isCsv(_: ?*anyopaque, src: c.Source) bool {
+            return read.isCsv(src);
         }
     };
 

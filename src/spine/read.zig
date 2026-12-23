@@ -25,3 +25,7 @@ pub const describe = @import("read/describe.zig").describe;
 pub const describeMany = @import("read/describe.zig").describeMany;
 pub const learn = @import("read/learn.zig").learn;
 pub const sourceElements = @import("read/snapshot.zig").sourceElements;
+
+pub fn isCsv(src: C.Source) bool {
+    return (@import("read/snapshot.zig").file(src, 0) orelse return false).csv != null;
+}

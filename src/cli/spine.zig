@@ -752,12 +752,39 @@ test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semant
     defer a.free(pq_flags);
     try std.testing.expectEqualStrings(pq_sql, pq_flags);
 
-    // 4. Flags-only behaviors: --columns file-order dedup, bare-word filter, VARCHAR vs number, --limit 0 scalar agg,
-    //    and --group-by with empty --aggregate "".
+    // 4. Flags-only behaviors: --columns keeps user order (deduped) for CSV and file order (deduped) for Parquet,
+    //    bare-word filter, VARCHAR vs number, --limit 0 scalar agg, and --group-by with empty --aggregate "".
     try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "v,k,v", .filter = "s = hi" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
     const got_cols = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
     defer a.free(got_cols);
-    try std.testing.expectEqualStrings("{\"k\":1,\"v\":10}\n", got_cols);
+    try std.testing.expectEqualStrings("{\"v\":10,\"k\":1}\n", got_cols);
+
+    // CSV --columns written to Parquet keeps user-given order with and without --filter.
+    const out_csv_ord = try std.fs.path.join(a, &.{ dir_path, "csv_ord.parquet" });
+    defer a.free(out_csv_ord);
+    const read_csv_ord = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_csv_ord});
+    defer a.free(read_csv_ord);
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "s,k" }, .output = out_csv_ord, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .sql = read_csv_ord, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_csv_pq = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_csv_pq);
+    try std.testing.expectEqualStrings("{\"s\":\"hi\",\"k\":1}\n{\"s\":\"bye\",\"k\":2}\n", got_csv_pq);
+
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "s,k", .filter = "k > 1" }, .output = out_csv_ord, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .sql = read_csv_ord, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_csv_pq_filt = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_csv_pq_filt);
+    try std.testing.expectEqualStrings("{\"s\":\"bye\",\"k\":2}\n", got_csv_pq_filt);
+
+    // Parquet --columns keeps file order (u before t in census_topk.parquet), deduplicated.
+    const pq_cols_path = "ci/fixtures/parquet/census_topk.parquet";
+    try run(a, io, .{ .flags = .{ .inputs = &.{pq_cols_path}, .columns = "t,u,t" }, .limit = 1, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_pq_cols = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_pq_cols);
+    const u_pos = std.mem.indexOf(u8, got_pq_cols, "\"u\":").?;
+    const t_pos = std.mem.indexOf(u8, got_pq_cols, "\"t\":").?;
+    try std.testing.expect(u_pos < t_pos);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfPos(u8, got_pq_cols, t_pos + 1, "\"t\":"));
 
     // Make code explicitly text in a CSV so Rules.flags text comparison is exercised at runtime.
     const txt_path = try std.fs.path.join(a, &.{ dir_path, "txt.csv" });

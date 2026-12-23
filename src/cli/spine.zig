@@ -964,3 +964,222 @@ test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today'
         }));
     }
 }
+
+test "spine cli: IN and NOT IN coerce mixed keys and preserve NULL semantics across workers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeOne = struct {
+        fn go(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, schema: spine.contract.Schema, tile: ?spine.contract.Tile) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema);
+            defer ps.deinit();
+            const sink = ps.sink();
+            if (tile) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const s_i32 = [_]spine.contract.Field{.{ .name = "id", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = true }};
+    const s_i64 = [_]spine.contract.Field{.{ .name = "k", .meaning = spine.contract.Meaning.int64, .nullable = true }};
+    const s_dec = [_]spine.contract.Field{.{ .name = "k", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true }};
+
+    try writeOne(a, io, tmp.dir, "left_i32.parquet", &s_i32, .{
+        .len = 4,
+        .columns = &.{.{ .valid = &.{0b0111}, .data = .{ .int = &.{ 1, 2, 3, 0 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_no_null.parquet", &s_i64, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b11}, .data = .{ .int = &.{ 2, 4 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_with_null.parquet", &s_i64, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b01}, .data = .{ .int = &.{ 2, 0 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_empty.parquet", &s_i64, null);
+    try writeOne(a, io, tmp.dir, "right_dec_no_null.parquet", &s_dec, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b11}, .data = .{ .int = &.{ 200, 400 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_dec_with_null.parquet", &s_dec, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b01}, .data = .{ .int = &.{ 200, 0 } } }},
+    });
+
+    const cases = [_]struct { right: []const u8, want: []const u8 }{
+        .{ .right = "right_i64_no_null.parquet", .want = "{\"id\":1}\n{\"id\":3}\n" },
+        .{ .right = "right_i64_with_null.parquet", .want = "" },
+        .{ .right = "right_i64_empty.parquet", .want = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":null}\n" },
+        .{ .right = "right_dec_no_null.parquet", .want = "{\"id\":1}\n{\"id\":3}\n" },
+        .{ .right = "right_dec_with_null.parquet", .want = "" },
+    };
+
+    for (cases) |tc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}/left_i32.parquet' WHERE id NOT IN (SELECT k FROM '{s}/{s}') ORDER BY id", .{ dir_path, dir_path, tc.right });
+        defer a.free(sql);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            try q.initSource(a, .{ .sql = sql }, null, .{ .workers = workers }, &tr, &dg);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer);
+            _ = try q.run(a, sink.sink());
+            try std.testing.expectEqualStrings(tc.want, aw.written());
+        }
+    }
+}
+
+test "spine cli: 100,000 coded text groups across 8 workers with no filter preserve total row count and aggregates" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const num_files: usize = 10;
+    const priv_keys: usize = 10_000;
+    const shared_keys: usize = 2_000;
+    const keys_per_file: usize = priv_keys + shared_keys;
+    const reps: usize = 5;
+    const rows_per_file: usize = keys_per_file * reps; // 60,000 rows, 12,000 distinct (20% <= 25% -> RLE_DICTIONARY)
+    const total_groups: u64 = num_files * priv_keys; // 100,000 distinct groups
+    const total_rows: u64 = num_files * rows_per_file; // 600,000 rows (80k with count=5, 20k with count=10)
+
+    const schema = [_]spine.contract.Field{
+        .{ .name = "k", .meaning = .text, .nullable = false },
+        .{ .name = "v", .meaning = spine.contract.Meaning.int64, .nullable = false },
+    };
+
+    for (0..num_files) |fi| {
+        const key_buf = try a.alloc(u8, rows_per_file * 8);
+        defer a.free(key_buf);
+        const keys = try a.alloc(spine.contract.Text, rows_per_file);
+        defer a.free(keys);
+        const vals = try a.alloc(i64, rows_per_file);
+        defer a.free(vals);
+
+        var row_i: usize = 0;
+        for (0..keys_per_file) |ki| {
+            const key_id: usize = if (ki < priv_keys)
+                fi * priv_keys + ki
+            else
+                ((fi + 1) % num_files) * priv_keys + (ki - priv_keys);
+            for (0..reps) |rep| {
+                const slot = key_buf[row_i * 8 ..][0..8];
+                _ = try std.fmt.bufPrint(slot, "k_{d:0>6}", .{key_id});
+                keys[row_i] = slot;
+                vals[row_i] = @intCast(key_id * 10 + rep);
+                row_i += 1;
+            }
+        }
+        std.debug.assert(row_i == rows_per_file);
+
+        const ps = try spine.parquet.ParquetSink.init(a, &schema);
+        defer ps.deinit();
+        const sink = ps.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = rows_per_file,
+            .columns = &.{
+                .{ .data = .{ .bytes = keys } },
+                .{ .data = .{ .int = vals } },
+            },
+        } });
+        try sink.commit(sink.ctx);
+
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "coded_{d}.parquet", .{fi});
+        var f = try tmp.dir.createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS c, min(v) AS mn, max(v) AS mx, avg(v) AS av FROM '{s}/coded_*.parquet' GROUP BY k",
+        .{dir_path},
+    );
+    defer a.free(sql);
+
+    var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer tr.deinit();
+    var q: spine.Query = undefined;
+    var dg: zpq.core.diag.Diag = .{};
+    try q.initSource(a, .{ .sql = sql }, null, .{ .workers = 8 }, &tr, &dg);
+    defer q.deinit();
+
+    var saw_codes_read = false;
+    var saw_coded_group = false;
+    for (q.plan.attempts[0].steps) |step| switch (step.op) {
+        .read => |r| if (r.mode == .codes) {
+            saw_codes_read = true;
+        },
+        .group => |g| if (g.loop == .coded) {
+            saw_coded_group = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_codes_read);
+    try std.testing.expect(saw_coded_group);
+
+    const Checker = struct {
+        groups: u64 = 0,
+        sum_counts: u64 = 0,
+        bad: bool = false,
+
+        fn write(ctx: *anyopaque, offer: spine.contract.Offer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const tile = switch (offer) {
+                .tile => |tl| tl,
+                .frame => return error.UnexpectedFrame,
+            };
+            const counts = tile.columns[1].data.int;
+            const mins = tile.columns[2].data.int;
+            const maxs = tile.columns[3].data.int;
+            const avgs = tile.columns[4].data.double;
+            for (0..tile.len) |r| {
+                if (!spine.contract.isSet(tile.keep, r)) continue;
+                const cnt = counts[r];
+                const mn = mins[r];
+                const mx = maxs[r];
+                const av = avgs[r];
+                self.groups += 1;
+                self.sum_counts += @intCast(cnt);
+                if ((cnt != 5 and cnt != 10) or mx != mn + 4 or av != @as(f64, @floatFromInt(mn)) + 2.0) {
+                    self.bad = true;
+                }
+            }
+        }
+        fn commit(_: *anyopaque) anyerror!void {}
+        fn abort(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.groups = 0;
+            self.sum_counts = 0;
+            self.bad = false;
+        }
+    };
+
+    var checker: Checker = .{};
+    _ = try q.run(a, .{
+        .ctx = &checker,
+        .mode = .resumable,
+        .write = Checker.write,
+        .commit = Checker.commit,
+        .abort = Checker.abort,
+    });
+    try std.testing.expect(!checker.bad);
+    try std.testing.expectEqual(total_groups, checker.groups);
+    try std.testing.expectEqual(total_rows, checker.sum_counts);
+}

@@ -1745,3 +1745,109 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
     }
 }
+
+test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces keys, and unaliased aggs/exprs use exact error tags" {
+    const admit = @import("meaning/admit.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Capture = struct {
+        var bytes: [8192]u8 = undefined;
+        var len: usize = 0;
+        fn record(text: []const u8) void {
+            const n = @min(text.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], text[0..n]);
+            len += n;
+        }
+        fn get() []const u8 {
+            return bytes[0..len];
+        }
+    };
+
+    // 1. Parser error includes line:col and token like today's engine.
+    Capture.len = 0;
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = Capture.record }));
+    try t.expectEqualStrings("sql parse error: 1:1: near \"SELEC\": syntax error\n", Capture.get());
+
+    // 2. Quoted URL containing a comma-bearing SAS signature is redacted before reporting.
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    const sas_sql = "SELECT * 'https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http&sig=" ++ marker ++ "'";
+    var raw_msg: [*c]const u8 = null;
+    var raw_code: c_int = -1;
+    try t.expectEqual(@as([*c]lp.LpNodeList, null), lp.lp_parse_all_code(sas_sql, parse, &raw_msg, &raw_code));
+    try t.expect(raw_msg != null);
+    try t.expect(std.mem.indexOf(u8, std.mem.span(raw_msg), marker) != null);
+
+    Capture.len = 0;
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sas_sql, .{ .report = Capture.record }));
+    const redacted = Capture.get();
+    try t.expect(std.mem.startsWith(u8, redacted, "sql parse error: 1:10: "));
+    try t.expect(std.mem.indexOf(u8, redacted, "https://exampleaccount.blob.core.windows.net/c/a.parquet") != null);
+    try t.expect(std.mem.indexOf(u8, redacted, marker) == null);
+    try t.expect(std.mem.indexOf(u8, redacted, "sig=") == null);
+
+    // 3. Unaliased sum(<text>) and unaliased unnameable SELECT items report exact error tags (not Unnameable).
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = describe }, "SELECT sum(b) FROM t", .{}));
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END FROM t", .{}));
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT t.a + 1 FROM t", .{}));
+
+    // 4. IN / NOT IN (SELECT ...) coerces keys through shared alignKeys / commonMeaning.
+    const Sub = struct {
+        const s_narrow: c.Schema = &.{.{ .name = "a", .meaning = .{ .int = .{ .bits = 32, .signed = true } } }};
+        const s_wide: c.Schema = &.{.{ .name = "k", .meaning = c.Meaning.int64 }};
+        const s_i64: c.Schema = &.{.{ .name = "a", .meaning = c.Meaning.int64 }};
+        const s_u64: c.Schema = &.{.{ .name = "u", .meaning = c.Meaning.uint64 }};
+        const s_dec: c.Schema = &.{.{ .name = "d", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } }};
+        const s_date: c.Schema = &.{.{ .name = "dt", .meaning = .date }};
+        const s_ts: c.Schema = &.{.{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } }};
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "narrow")) return .{ .name = "narrow", .schema = s_narrow, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "wide")) return .{ .name = "wide", .schema = s_wide, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "signed64")) return .{ .name = "signed64", .schema = s_i64, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "wide_u64")) return .{ .name = "wide_u64", .schema = s_u64, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "dec9")) return .{ .name = "dec9", .schema = s_dec, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "dates")) return .{ .name = "dates", .schema = s_date, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "stamps")) return .{ .name = "stamps", .schema = s_ts, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+    var p_in: Programs = .{ .arena = a, .parse = parse };
+    const b_in = try bind.bind(a, &p_in, .{ .describe = Sub.desc }, "SELECT a FROM narrow WHERE a IN (SELECT k FROM wide)", .{});
+    var saw_semi = false;
+    for (b_in.relations) |rel| if (rel.does == .join and rel.does.join.kind == .semi) {
+        saw_semi = true;
+        try t.expect(p_in.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int64));
+        try t.expect(p_in.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int64));
+    };
+    try t.expect(saw_semi);
+
+    var p_nin: Programs = .{ .arena = a, .parse = parse };
+    const b_nin = try bind.bind(a, &p_nin, .{ .describe = Sub.desc }, "SELECT a FROM signed64 WHERE a NOT IN (SELECT u FROM wide_u64)", .{});
+    var saw_nin = false;
+    for (b_nin.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
+        saw_nin = true;
+        try t.expect(p_nin.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int128));
+        try t.expect(p_nin.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int128));
+    };
+    try t.expect(saw_nin);
+
+    // INT32 vs DECIMAL(9, 2) coerces both keys to DECIMAL(12, 2).
+    const want_dec: c.Meaning = .{ .decimal = .{ .precision = 12, .scale = 2 } };
+    var p_dec: Programs = .{ .arena = a, .parse = parse };
+    const b_dec = try bind.bind(a, &p_dec, .{ .describe = Sub.desc }, "SELECT a FROM narrow WHERE a NOT IN (SELECT d FROM dec9)", .{});
+    var saw_dec = false;
+    for (b_dec.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
+        saw_dec = true;
+        try t.expect(p_dec.of(rel.does.join.left_keys[0]).field.meaning.eql(want_dec));
+        try t.expect(p_dec.of(rel.does.join.right_keys[0]).field.meaning.eql(want_dec));
+    };
+    try t.expect(saw_dec);
+
+    // DATE vs TIMESTAMP has no commonMeaning and is refused cleanly at bind time.
+    var p_dt: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
+}

@@ -11,14 +11,22 @@ pub const Admit = parse_admit.Admit;
 pub const Knob = parse_admit.Admit.Knob;
 
 pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, admit: ?Admit) !*tree.Node {
+    const report = if (admit) |a| a.report else null;
     var message: [*c]const u8 = null;
     const statements = try parse_admit.parseAll(
         try arena.dupeSentinel(u8, sql, 0),
         memory,
         &message,
         admit,
-        if (admit) |a| a.report else null,
+        report,
     );
-    if (statements == null or statements.*.count != 1) return error.SqlParseError;
+    if (statements == null or statements.*.count == 0) {
+        if (message) |m| parse_admit.emitRedacted(report, "sql parse error: {s}\n", .{std.mem.span(m)});
+        return error.SqlParseError;
+    }
+    if (statements.*.count != 1) {
+        parse_admit.emitRedacted(report, "sql: only a single statement is supported (found {d})\n", .{statements.*.count});
+        return error.SqlParseError;
+    }
     return statements.*.items[0].?;
 }

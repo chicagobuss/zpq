@@ -12,7 +12,8 @@ const sql_names = @import("../../core/expr/sql_names.zig");
 const Programs = @import("programs.zig").Programs;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
-const Diag = @import("../../core/diag.zig").Diag;
+const diag_mod = @import("../../core/diag.zig");
+const Diag = diag_mod.Diag;
 
 pub const Admit = admit.Admit;
 
@@ -862,18 +863,9 @@ const Binder = struct {
                 },
                 .right => r = try b.filter(r, try b.shifted(node, width)),
                 .both => if (try b.equality(node, width)) |sides| {
-                    var lk = try b.value(l, sides[0]);
-                    var rk = try b.value(r, try b.shifted(sides[1], width));
-                    const lm = b.programs.of(lk).field.meaning;
-                    const rm = b.programs.of(rk).field.meaning;
-                    if (lm == .interval or rm == .interval) return b.unsupported("JOIN on INTERVAL");
-                    if (!lm.eql(rm)) {
-                        const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
-                        lk = try b.programs.coerce(lk, common);
-                        rk = try b.programs.coerce(rk, common);
-                    }
-                    try left_keys.append(b.arena, lk);
-                    try right_keys.append(b.arena, rk);
+                    const pair_keys = try b.alignKeys(try b.value(l, sides[0]), try b.value(r, try b.shifted(sides[1], width)));
+                    try left_keys.append(b.arena, pair_keys[0]);
+                    try right_keys.append(b.arena, pair_keys[1]);
                 } else {
                     residual = try tree.both(b.programs.parse, residual, node);
                 },
@@ -894,6 +886,20 @@ const Binder = struct {
             } }),
             .columns = if (keeps_right) pair else left.columns,
         };
+    }
+
+    fn alignKeys(b: *Binder, left: c.ProgramId, right: c.ProgramId) ![2]c.ProgramId {
+        var lk = left;
+        var rk = right;
+        const lm = b.programs.of(lk).field.meaning;
+        const rm = b.programs.of(rk).field.meaning;
+        if (lm == .interval or rm == .interval) return b.unsupported("JOIN on INTERVAL");
+        if (!lm.eql(rm)) {
+            const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
+            lk = try b.programs.coerce(lk, common);
+            rk = try b.programs.coerce(rk, common);
+        }
+        return .{ lk, rk };
     }
 
     /// `a = b` where one reads the left side only and the other the right side only, in that order.
@@ -969,15 +975,12 @@ const Binder = struct {
             const right = try b.query(inner.u.in.select);
             if (right.columns.len != 1) return b.unsupported("IN over several columns");
             try b.resolve(inner.u.in.expr, table.columns, &.{});
-            const lk = try b.value(table.relation, inner.u.in.expr);
-            const rk = try b.programs.column(b.schemaOf(right.relation), 0);
-            if (b.programs.of(lk).field.meaning == .interval or b.programs.of(rk).field.meaning == .interval)
-                return b.unsupported("JOIN on INTERVAL");
+            const pair_keys = try b.alignKeys(try b.value(table.relation, inner.u.in.expr), try b.programs.column(b.schemaOf(right.relation), 0));
             const kind: c.Join.Kind = if (negated != (inner.u.in.is_not != 0)) .not_in else .semi;
             return b.add(&.{ table.relation, right.relation }, b.schemaOf(table.relation), .{ .join = .{
                 .kind = kind,
-                .left_keys = try b.arena.dupe(c.ProgramId, &.{lk}),
-                .right_keys = try b.arena.dupe(c.ProgramId, &.{rk}),
+                .left_keys = try b.arena.dupe(c.ProgramId, &.{pair_keys[0]}),
+                .right_keys = try b.arena.dupe(c.ProgramId, &.{pair_keys[1]}),
             } });
         }
         try b.resolve(node, table.columns, &.{});
@@ -1338,7 +1341,7 @@ const Binder = struct {
                     error.Unnameable => if (has_group_by or try b.anyAggregate(&.{node}))
                         try b.textOf(node)
                     else
-                        return err,
+                        return error.SelectAliasRequired,
                     else => return err,
                 };
             }
@@ -1772,7 +1775,7 @@ fn meaningLabel(m: c.Meaning) []const u8 {
 
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
     const d = diag orelse return;
-    var what = Diag.Text.of(func_name);
+    var what = diag_mod.Text.of(func_name);
     what.append("(");
     what.append(meaningLabel(arg));
     what.append(")");
@@ -1819,7 +1822,7 @@ fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
         .float => c.Meaning.float64,
         .decimal => |d| blk: {
             const grow: u8 = @min(4, 38 - d.precision);
-            break :blk .{ .decimal = .{ .precision = d.precision + grow, .scale = d.scale + grow } };
+            break :blk .{ .decimal = .{ .precision = d.precision + grow, .scale = d.scale + @as(i8, @intCast(grow)) } };
         },
         .date, .time, .timestamp, .int96 => if (temporalAggRaw(.avg, rules))
             c.Meaning.float64

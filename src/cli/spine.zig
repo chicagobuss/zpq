@@ -153,12 +153,17 @@ fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format
 const FdTarget = struct {
     fd: zpq.local_fs.fd_t,
     seekable: bool,
+    share: bool = false,
 
     fn target(self: *FdTarget) spine.parquet.Target {
+        const can_share = self.share and zpq.local_fs.isRegular(self.fd);
         return .{
             .ctx = self,
             .write = write,
             .reset = if (self.seekable) reset else null,
+            .copy_range = if (can_share) copyRange else null,
+            .dup_fd = if (can_share) dupFd else null,
+            .close_fd = if (can_share) closeFd else null,
         };
     }
 
@@ -171,7 +176,90 @@ const FdTarget = struct {
         const self: *FdTarget = @ptrCast(@alignCast(ctx));
         try zpq.local_fs.truncateToStart(self.fd);
     }
+
+    fn copyRange(
+        ctx: *anyopaque,
+        in_fd: std.posix.fd_t,
+        offset: u64,
+        len: usize,
+        expected_stamp: ?spine.parquet.RawRowGroup.Stamp,
+    ) anyerror!usize {
+        const self: *FdTarget = @ptrCast(@alignCast(ctx));
+        if (expected_stamp) |want| {
+            const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
+            if (!sameStamp(cur, want)) return error.InputChanged;
+        }
+        const block = zpq.core.writer.fastpath.share_block;
+        const end = offset + len;
+        const first = @min(std.mem.alignForward(u64, offset, block), end);
+        const last = @max(std.mem.alignBackward(u64, end, block), first);
+        var done: usize = 0;
+        for ([_]u64{ first, last, end }) |stop| {
+            while (offset + done < stop) {
+                const want_bytes: usize = @intCast(stop - offset - done);
+                const n = zpq.local_fs.copyFileRange(in_fd, offset + done, self.fd, want_bytes) catch |e| switch (e) {
+                    error.Unsupported => break,
+                    else => return e,
+                };
+                if (n == 0) break;
+                done += n;
+            }
+            if (offset + done < stop) break;
+        }
+        if (done > 0) if (expected_stamp) |want| {
+            const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
+            if (!sameStamp(cur, want)) return error.InputChanged;
+        };
+        return done;
+    }
+
+    fn dupFd(_: *anyopaque, fd: std.posix.fd_t) ?std.posix.fd_t {
+        if (@import("builtin").os.tag != .linux) return null;
+        const linux = std.os.linux;
+        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return @intCast(rc);
+    }
+
+    fn closeFd(_: *anyopaque, fd: std.posix.fd_t) void {
+        if (@import("builtin").os.tag == .wasi) return;
+        zpq.local_fs.close(fd);
+    }
 };
+
+fn sameStamp(a: zpq.local_fs.Stamp, b: spine.parquet.RawRowGroup.Stamp) bool {
+    return a.dev == b.dev and a.ino == b.ino and a.size == b.size and
+        a.mtime_sec == b.mtime_sec and a.mtime_nsec == b.mtime_nsec;
+}
+
+/// Whether `out_fd` (still empty, freshly created by zpq) shares blocks with every local input file
+/// (`local_fs.sharesBlocks`, probed once via `FICLONERANGE`). Disabled when `ZPQ_SHARE_BLOCKS=0`.
+fn probeSharesBlocks(env: std.process.Environ, inputs: []const []const u8, out_fd: zpq.local_fs.fd_t) !bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    if (inputs.len == 0) return false;
+    if (zpq.core.system.winEnvValue(env, "ZPQ_SHARE_BLOCKS")) |v| if (std.mem.eql(u8, v, "0")) return false;
+    const out_stamp = zpq.local_fs.fdStamp(out_fd) catch return false;
+    var first_fd: ?zpq.local_fs.fd_t = null;
+    defer if (first_fd) |fd| zpq.local_fs.close(fd);
+    for (inputs) |in_path| {
+        if (zpq.core.remote_url.isRemoteUrl(in_path)) return false;
+        const in_fd = zpq.local_fs.openRead(in_path) catch return false;
+        const in_stamp = zpq.local_fs.fdStamp(in_fd) catch {
+            zpq.local_fs.close(in_fd);
+            return false;
+        };
+        if (in_stamp.dev != out_stamp.dev) {
+            zpq.local_fs.close(in_fd);
+            return false;
+        }
+        if (first_fd == null) {
+            first_fd = in_fd;
+        } else {
+            zpq.local_fs.close(in_fd);
+        }
+    }
+    return zpq.local_fs.sharesBlocks(first_fd.?, out_fd);
+}
 
 fn toStdout(
     gpa: std.mem.Allocator,
@@ -185,12 +273,19 @@ fn toStdout(
     if (format != .parquet) return textTo(gpa, q, format, fd, diag);
     // An empty file can be begun again when memory runs out, a pipe can't.
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
-    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty);
+    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty, false);
     return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io));
 }
 
-fn parquetTo(gpa: std.mem.Allocator, q: *const spine.Query, how: spine.parquet.Options, fd: zpq.local_fs.fd_t, seekable: bool) !usize {
-    var dst: FdTarget = .{ .fd = fd, .seekable = seekable };
+fn parquetTo(
+    gpa: std.mem.Allocator,
+    q: *const spine.Query,
+    how: spine.parquet.Options,
+    fd: zpq.local_fs.fd_t,
+    seekable: bool,
+    share: bool,
+) !usize {
+    var dst: FdTarget = .{ .fd = fd, .seekable = seekable, .share = share };
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
     file.options = how;
     defer file.deinit();
@@ -209,12 +304,12 @@ fn toPipe(
 ) !usize {
     if (place) |aside| {
         defer aside.close(io);
-        if (parquetTo(gpa, q, how, aside.out, true)) |attempt| {
+        if (parquetTo(gpa, q, how, aside.out, true, false)) |attempt| {
             try aside.copyTo(gpa, fd);
             return attempt;
         } else |err| if (err != error.NoSpaceLeft) return err;
     }
-    return parquetTo(gpa, q, how, fd, false);
+    return parquetTo(gpa, q, how, fd, false, false);
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
@@ -315,7 +410,11 @@ fn toFile(
     defer publication.abort();
     _ = try publication.prepare(io, path, inputs.items);
     const fd = publication.fd orelse return error.BadOutputUrl;
-    const attempt = if (format == .parquet) try parquetTo(gpa, q, how, fd, true) else try textTo(gpa, q, format, fd, diag);
+    const attempt = if (format == .parquet) blk: {
+        const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
+        const share = try probeSharesBlocks(env, inputs.items, fd);
+        break :blk try parquetTo(gpa, q, how, fd, true, share);
+    } else try textTo(gpa, q, format, fd, diag);
     try publication.commit(io);
     return attempt;
 }
@@ -1603,7 +1702,9 @@ test "spine cli: --codec writes all five codecs for raw copy, re-encode, mixed i
     defer a.free(unmixed_bytes);
     var um = try zpq.core.parquet.metadata.open(a, unmixed_bytes);
     defer um.deinit(a);
-    try std.testing.expectEqual(src_meta.row_groups.items.len * 2, um.row_groups.items.len);
+    try std.testing.expectEqual(src_meta.num_rows * 2, um.num_rows);
+    // `copy_SNAPPY` coalesced `tiny.parquet`'s small RGs into 1 RG; `copy_ZSTD` kept source RG boundaries.
+    try std.testing.expectEqual(@as(usize, 1) + src_meta.row_groups.items.len, um.row_groups.items.len);
     for (um.row_groups.items) |rg| for (rg.columns.items) |col| {
         try std.testing.expectEqual(zpq.core.schema.CompressionCodec.GZIP, col.meta_data.?.codec);
     };
@@ -1961,5 +2062,128 @@ test "spine cli: arg_max and arg_min match today across row groups, files, group
             .explain = false,
             .summary = false,
         }));
+    }
+}
+
+test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, sharing off, LIST, and remote Azure" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const fixtures = [_]struct {
+        path: []const u8,
+        name: []const u8,
+        expect_coalesced: bool,
+        expect_bloom: bool,
+        expect_index: bool,
+    }{
+        .{ .path = "ci/fixtures/parquet/bloom_keys.parquet", .name = "bloom_keys.parquet", .expect_coalesced = true, .expect_bloom = true, .expect_index = true },
+        .{ .path = "ci/fixtures/parquet/list_int64.parquet", .name = "list_int64.parquet", .expect_coalesced = false, .expect_bloom = false, .expect_index = false },
+        .{ .path = "ci/fixtures/parquet/writer_stats.parquet", .name = "writer_stats.parquet", .expect_coalesced = false, .expect_bloom = false, .expect_index = true },
+    };
+
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(a);
+    defer fake.deinit();
+    const sas = "sv=2023-11-03&ss=b&srt=o&sp=r&se=2099-01-01T00:00:00Z&spr=https,http&sig=COPYTESTSIG";
+    fake.expected_sas = sas;
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    defer a.free(ep);
+    const remote_env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+    const remote_env: std.process.Environ = .{ .block = .{ .slice = &remote_env_lines } };
+    const noshare_env_lines = [_:null]?[*:0]const u8{"ZPQ_SHARE_BLOCKS=0"};
+    const noshare_env: std.process.Environ = .{ .block = .{ .slice = &noshare_env_lines } };
+
+    for (fixtures) |fx| {
+        const src_bytes = std.Io.Dir.cwd().readFileAlloc(io, fx.path, a, .limited(16 << 20)) catch |err| {
+            if (err == error.FileNotFound) continue;
+            return err;
+        };
+        defer a.free(src_bytes);
+        var src_meta = try zpq.core.parquet.metadata.open(a, src_bytes);
+        defer src_meta.deinit(a);
+        try fake.putBlob("ctr", fx.name, src_bytes, null);
+
+        var baseline: []u8 = &.{};
+        defer a.free(baseline);
+
+        // Local copies at -j1, -j2, -j8 and with ZPQ_SHARE_BLOCKS=0 must all be byte-for-byte identical.
+        const local_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{fx.path});
+        defer a.free(local_sql);
+        const runs = [_]struct { workers: usize, env: std.process.Environ, sql: []const u8 }{
+            .{ .workers = 1, .env = .empty, .sql = local_sql },
+            .{ .workers = 2, .env = .empty, .sql = local_sql },
+            .{ .workers = 8, .env = .empty, .sql = local_sql },
+            .{ .workers = 4, .env = noshare_env, .sql = local_sql },
+        };
+        for (runs, 0..) |r, ri| {
+            var transport: spine.Transport = .{ .gpa = a, .io = io, .env = r.env };
+            defer transport.deinit();
+            var diag: zpq.core.diag.Diag = .{};
+            const out_name = try std.fmt.allocPrint(a, "out_{s}_{d}.parquet", .{ fx.name, ri });
+            defer a.free(out_name);
+            const out_path = try std.fs.path.join(a, &.{ dir_path, out_name });
+            defer a.free(out_path);
+            try run(a, io, .{
+                .sql = r.sql,
+                .output = out_path,
+                .format = .parquet,
+                .fsync = false,
+                .workers = r.workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &diag);
+            const got = try tmp.dir.readFileAlloc(io, out_name, a, .limited(16 << 20));
+            if (ri == 0) {
+                baseline = got;
+            } else {
+                defer a.free(got);
+                try t.expectEqualSlices(u8, baseline, got);
+            }
+        }
+
+        // Remote Azure copy (with external page indexes + Bloom fetched under pin) must match local byte-for-byte!
+        {
+            const remote_sql = try std.fmt.allocPrint(a, "SELECT * FROM 'az://ctr/{s}?{s}'", .{ fx.name, sas });
+            defer a.free(remote_sql);
+            var transport: spine.Transport = .{ .gpa = a, .io = io, .env = remote_env };
+            defer transport.deinit();
+            var diag: zpq.core.diag.Diag = .{};
+            const out_name = try std.fmt.allocPrint(a, "out_remote_{s}", .{fx.name});
+            defer a.free(out_name);
+            const out_path = try std.fs.path.join(a, &.{ dir_path, out_name });
+            defer a.free(out_path);
+            try run(a, io, .{
+                .sql = remote_sql,
+                .output = out_path,
+                .format = .parquet,
+                .fsync = false,
+                .workers = 4,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &diag);
+            const remote_got = try tmp.dir.readFileAlloc(io, out_name, a, .limited(16 << 20));
+            defer a.free(remote_got);
+            try t.expectEqualSlices(u8, baseline, remote_got);
+        }
+
+        var dm = try zpq.core.parquet.metadata.open(a, baseline);
+        defer dm.deinit(a);
+        try t.expectEqual(src_meta.num_rows, dm.num_rows);
+        try t.expectEqual(src_meta.schema.items.len, dm.schema.items.len);
+        if (fx.expect_coalesced) try t.expectEqual(@as(usize, 1), dm.row_groups.items.len);
+        if (fx.expect_bloom and src_meta.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null) {
+            try t.expect(dm.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null);
+        }
+        if (fx.expect_index and src_meta.row_groups.items[0].columns.items[0].offset_index_offset != null) {
+            try t.expect(dm.row_groups.items[0].columns.items[0].offset_index_offset != null);
+        }
     }
 }

@@ -1,0 +1,1552 @@
+//! Copied Parquet column chunks and row-group assembly for `ParquetSink`.
+//!
+//! Owns every chunk that comes from a source file range rather than the encoder:
+//! - Whole-group contiguous copies (one 4 KiB aligned `copyRun` + shared delta per RG)
+//! - Projected per-column copies (`--columns`, one 4 KiB aligned `copyRun` per kept chunk)
+//! - Untrusted-statistics header rewriting (`fastpath.copyPolicyChunk`)
+//! - Page-level codec recompression (`recompress.recompressChunkTo` + `OffsetIndex` remapping)
+//! - Consecutive small-group coalescing (`fastpath.coalesce.Plan`)
+//! - Carried page indexes (`ColumnIndex` / `OffsetIndex`) and Bloom filters
+//! - Per-attempt dup'd file descriptor cache keyed by `(source_id, file_id, stamp)` for block sharing
+
+const std = @import("std");
+const C = @import("../contract.zig");
+const typed = @import("parquet_rows.zig");
+const frame = @import("../../core/parquet/frame.zig");
+const withoutUnknown = @import("../../core/parquet/meaning.zig").withoutUnknown;
+const decimal = @import("../../core/parquet/decimal.zig");
+const schema = @import("../../core/schema.zig");
+const thrift = @import("../../core/thrift.zig");
+const fastpath = @import("../../core/writer/fastpath.zig");
+const recompress = @import("../../core/writer/recompress.zig");
+const compression = @import("../../core/parquet/compression.zig");
+const column_mod = @import("../../core/parquet/column.zig");
+const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
+const Allocator = std.mem.Allocator;
+
+/// Byte-copy accounting for future `--summary=json` reporting (`byte_copy`).
+pub const ByteCopyStats = struct {
+    copied: usize = 0,
+    kernel: usize = 0,
+    pad: usize = 0,
+};
+
+/// Descriptor duplication/close hooks provided by the output target so `spine/output/` stays free of OS I/O.
+pub const FdOps = struct {
+    ctx: *anyopaque,
+    dup: *const fn (*anyopaque, std.posix.fd_t) ?std.posix.fd_t,
+    close: *const fn (*anyopaque, std.posix.fd_t) void,
+};
+
+/// Per-attempt cache of duplicated source file descriptors for retained frames, scoped by
+/// `(source_id, file_id, stamp)`. Closed on both `commit` and `abort`.
+pub const FdCache = struct {
+    allocator: Allocator,
+    ops: ?FdOps,
+    map: std.AutoHashMapUnmanaged(Key, ?std.posix.fd_t) = .empty,
+
+    const Key = struct {
+        source_id: usize,
+        file_id: usize,
+        stamp: frame.RawRowGroup.Stamp,
+    };
+
+    pub fn init(a: Allocator, ops: ?FdOps) FdCache {
+        return .{ .allocator = a, .ops = ops };
+    }
+
+    pub fn deinit(self: *FdCache) void {
+        if (self.ops) |ops| {
+            var it = self.map.valueIterator();
+            while (it.next()) |slot| if (slot.*) |fd| ops.close(ops.ctx, fd);
+        }
+        self.map.deinit(self.allocator);
+        self.map = .empty;
+    }
+
+    /// Pin a borrowed descriptor before `Frame.retain` clears it. A failed dup caches `null` so the writer
+    /// falls back to owned bytes with identical 4 KiB placement without retrying `dup`.
+    pub fn pin(self: *FdCache, g: *const frame.RawRowGroup) Allocator.Error!void {
+        const ops = self.ops orelse return;
+        const fd = g.fd orelse return;
+        const stamp = g.stamp orelse return;
+        const key: Key = .{ .source_id = g.source_id, .file_id = g.file_id, .stamp = stamp };
+        const gop = try self.map.getOrPut(self.allocator, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = ops.dup(ops.ctx, fd);
+        }
+    }
+
+    /// Resolve the descriptor for `g`: uses the live borrowed `fd` during a synchronous loan without duping,
+    /// otherwise looks up a previously pinned descriptor for a retained frame.
+    pub fn lookup(self: *const FdCache, g: *const frame.RawRowGroup) ?std.posix.fd_t {
+        if (g.fd) |fd| return fd;
+        const stamp = g.stamp orelse return null;
+        return self.map.get(.{ .source_id = g.source_id, .file_id = g.file_id, .stamp = stamp }) orelse null;
+    }
+};
+
+/// One output row group ready for `ParquetSink.place`.
+pub const Emit = struct {
+    rows: usize,
+    /// Number of input raw row groups represented by this emitted row group (`1` for a single copy, `>= 2` when coalesced).
+    source_rgs: usize = 1,
+    chunks: []Chunk,
+    /// True if every source frame in this emitted group declared TYPE_DEFINED column orders for all output leaves.
+    type_ordered: bool,
+    /// `.source(created_by)` for a pure byte copy (no recompression, no coalescing), `.zpq` otherwise.
+    writer: Writer,
+
+    pub const Writer = union(enum) { source: ?[]const u8, zpq };
+};
+
+/// Resolved view of one source column chunk inside a `RawRowGroup` (supports both new `g.chunks` and legacy `Frame.bytes`).
+const SourceChunk = struct {
+    leaf: usize,
+    col: *const schema.ColumnChunk,
+    origin: u64,
+    bytes: []const u8,
+    column_index: ?[]const u8,
+    offset_index: ?[]const u8,
+    bloom: ?[]const u8,
+};
+
+const WholeRun = struct {
+    span_origin: usize,
+    span_bytes: []const u8,
+    fd: ?std.posix.fd_t,
+    stamp: ?frame.RawRowGroup.Stamp,
+    delta: i64 = 0,
+    written: bool = false,
+};
+
+const CoalesceRun = struct {
+    plan: fastpath.coalesce.Plan,
+    merged: ?schema.RowGroup = null,
+};
+
+/// One copied column chunk of an output row group on its way into the file.
+pub const Chunk = struct {
+    leaf: typed.Leaf,
+    mode: Mode,
+    /// Settled by `prepare` before the first byte of the row group is written.
+    prepared: ?schema.ColumnChunk = null,
+    policy: writer_statistics.Policy = .trust,
+    stats: *ByteCopyStats,
+    chunks_recompressed: *usize,
+
+    const Mode = union(enum) {
+        whole_run: struct {
+            run: *WholeRun,
+            src: SourceChunk,
+            meta: *const schema.FileMetaData,
+        },
+        chunk_run: struct {
+            src: SourceChunk,
+            meta: *const schema.FileMetaData,
+            fd: ?std.posix.fd_t,
+            stamp: ?frame.RawRowGroup.Stamp,
+        },
+        policy_rewrite: struct {
+            src: SourceChunk,
+            meta: *const schema.FileMetaData,
+        },
+        recompress: struct {
+            src: SourceChunk,
+            meta: *const schema.FileMetaData,
+            to: schema.CompressionCodec,
+            zstd: compression.ZstdPlan,
+            scratch: Allocator,
+        },
+        coalesced: struct {
+            run: *CoalesceRun,
+            col_index: usize,
+        },
+    };
+
+    /// Everything that can fail without output: pages checked, undecompressible codec refused,
+    /// statistics policy settled, and footer entry cloned into `kept`.
+    pub fn prepare(c: *Chunk, kept: Allocator) !void {
+        switch (c.mode) {
+            .whole_run => |w| try c.prepareSingle(kept, w.src, w.meta, null),
+            .chunk_run => |ch| try c.prepareSingle(kept, ch.src, ch.meta, null),
+            .policy_rewrite => |pr| try c.prepareSingle(kept, pr.src, pr.meta, null),
+            .recompress => |rc| try c.prepareSingle(kept, rc.src, rc.meta, rc.to),
+            .coalesced => {},
+        }
+    }
+
+    fn prepareSingle(
+        c: *Chunk,
+        kept: Allocator,
+        src: SourceChunk,
+        meta: *const schema.FileMetaData,
+        target_codec: ?schema.CompressionCodec,
+    ) !void {
+        try validateChunkPages(src.bytes);
+        const sm = src.col.meta_data orelse return error.InvalidColumnOffsets;
+        if (target_codec) |to| {
+            if (sm.codec != to and src.bytes.len > 0 and !recompress.canDecompress(sm.codec)) {
+                return recompress.reportError(error.UnsupportedCodec, sm, to);
+            }
+        }
+        c.policy = fastpath.writerPolicy(src.col, meta);
+
+        // Clone the single ColumnChunk's Thrift metadata onto `kept` so no footer allocation fails mid-write.
+        var one_list: [1]schema.ColumnChunk = .{src.col.*};
+        const tmp_rg: schema.RowGroup = .{
+            .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(&one_list),
+            .total_byte_size = sm.total_uncompressed_size,
+            .num_rows = 0,
+        };
+        const cloned_rg = try frame.cloneRowGroup(kept, &tmp_rg);
+        var dst = cloned_rg.columns.items[0];
+        if (dst.meta_data) |*dm| {
+            dm.writer_stats = c.policy;
+            if (c.policy != .trust) {
+                if (dm.statistics) |st| {
+                    const pair = if (st.min_value != null and st.max_value != null)
+                        [2]?[]const u8{ st.min_value, st.max_value }
+                    else
+                        [2]?[]const u8{ st.min, st.max };
+                    if (!c.policy.accepts(pair[0], pair[1])) dm.statistics = null;
+                }
+            }
+            const path = try kept.alloc([]const u8, c.leaf.path.len);
+            for (path, c.leaf.path) |*to_name, name| to_name.* = try kept.dupe(u8, name);
+            dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
+        }
+
+        // Pre-validate column_index against writer policy (propagating OutOfMemory!).
+        if (src.column_index) |ci_bytes| {
+            if (try columnIndexUsable(kept, ci_bytes, c.policy)) {
+                dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
+            } else {
+                dst.column_index_out = &.{};
+            }
+        } else {
+            dst.column_index_out = &.{};
+        }
+        dst.offset_index_out = &.{};
+        dst.bloom_out = if (src.bloom) |b| try kept.dupe(u8, b) else &.{};
+        dst.absent = &.{};
+        dst.column_index_offset = null;
+        dst.column_index_length = null;
+        dst.offset_index_offset = null;
+        dst.offset_index_length = null;
+        if (dst.meta_data) |*dm| {
+            dm.bloom_filter_offset = null;
+            dm.bloom_filter_length = null;
+        }
+        c.prepared = dst;
+    }
+
+    /// Write this chunk at `out.pos()`. Returns the settled footer entry with final offsets, rebased
+    /// `column_index_out` / `offset_index_out`, and `bloom_out`.
+    pub fn write(c: *Chunk, kept: Allocator, out: anytype) !schema.ColumnChunk {
+        switch (c.mode) {
+            .whole_run => |w| {
+                const run = w.run;
+                if (!run.written) {
+                    out.setStamp(run.stamp);
+                    defer out.setStamp(null);
+                    const placed = try fastpath.copyRun(out, run.fd, true, run.span_origin, run.span_bytes);
+                    c.stats.copied += run.span_bytes.len;
+                    c.stats.kernel += placed.kernel;
+                    c.stats.pad += placed.pad;
+                    run.delta = @as(i64, @intCast(placed.at)) - @as(i64, @intCast(run.span_origin));
+                    run.written = true;
+                }
+                return shiftPrepared(&c.prepared.?, kept, w.src.offset_index, run.delta);
+            },
+            .chunk_run => |ch| {
+                out.setStamp(ch.stamp);
+                defer out.setStamp(null);
+                const origin: usize = std.math.cast(usize, ch.src.origin) orelse return error.InvalidColumnOffsets;
+                const placed = try fastpath.copyRun(out, ch.fd, true, origin, ch.src.bytes);
+                c.stats.copied += ch.src.bytes.len;
+                c.stats.kernel += placed.kernel;
+                c.stats.pad += placed.pad;
+                const delta = @as(i64, @intCast(placed.at)) - @as(i64, @intCast(origin));
+                return shiftPrepared(&c.prepared.?, kept, ch.src.offset_index, delta);
+            },
+            .policy_rewrite => |pr| {
+                const origin: usize = std.math.cast(usize, pr.src.origin) orelse return error.InvalidColumnOffsets;
+                const start = out.pos();
+                const sm = pr.src.col.meta_data orelse return error.InvalidColumnOffsets;
+                var rel_src = fastpath.shiftChunk(pr.src.col, -@as(i64, @intCast(origin)));
+                rel_src.meta_data.?.writer_stats = c.policy;
+                const rewritten = try fastpath.copyPolicyChunk(kept, out, pr.src.bytes, &rel_src, false);
+                var dst = c.prepared.?;
+                dst.file_offset = rewritten.file_offset;
+                if (dst.meta_data) |*dm| {
+                    const rm = rewritten.meta_data.?;
+                    dm.data_page_offset = rm.data_page_offset;
+                    dm.dictionary_page_offset = rm.dictionary_page_offset;
+                    dm.index_page_offset = rm.index_page_offset;
+                    dm.total_compressed_size = rm.total_compressed_size;
+                    dm.total_uncompressed_size = rm.total_uncompressed_size;
+                }
+                // Stripping stats can only shorten headers: equal compressed size means page offsets did not shift.
+                const layout_changed = rewritten.meta_data.?.total_compressed_size != sm.total_compressed_size;
+                if (layout_changed) {
+                    dst.column_index_out = &.{};
+                    dst.offset_index_out = &.{};
+                } else if (pr.src.offset_index) |oi_bytes| {
+                    const delta = @as(i64, @intCast(start)) - @as(i64, @intCast(origin));
+                    dst.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(kept, oi_bytes, delta)) orelse &.{};
+                }
+                return dst;
+            },
+            .recompress => |rc| {
+                const sm = rc.src.col.meta_data orelse return error.InvalidColumnOffsets;
+                const new_start: i64 = @intCast(out.pos());
+                var re_arena = std.heap.ArenaAllocator.init(rc.scratch);
+                defer re_arena.deinit();
+                const limit = column_mod.inflateLimit(sm);
+                const re = recompress.recompressChunkTo(
+                    re_arena.allocator(),
+                    rc.scratch,
+                    rc.src.bytes,
+                    sm.codec,
+                    rc.to,
+                    rc.zstd,
+                    out,
+                    limit,
+                    c.policy,
+                ) catch |err| return recompress.reportError(err, sm, rc.to);
+                const written: usize = @intCast(@as(i64, @intCast(out.pos())) - new_start);
+                const src_base: i64 = @intCast(rc.src.origin);
+                var dst = c.prepared.?;
+                if (dst.meta_data) |*dm| {
+                    dm.codec = rc.to;
+                    dm.total_compressed_size = @intCast(written);
+                    dm.total_uncompressed_size += re.header_delta;
+                    dm.data_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, sm.data_page_offset - src_base)));
+                    if (sm.dictionary_page_offset) |d| {
+                        dm.dictionary_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, d - src_base)));
+                    }
+                    dm.index_page_offset = if (sm.index_page_offset) |ip| blk: {
+                        const rel = std.math.sub(i64, ip, src_base) catch break :blk null;
+                        break :blk if (recompress.movedPage(re.pages, rel)) |p| new_start + @as(i64, @intCast(p.dst_off)) else null;
+                    } else null;
+                    dst.file_offset = dm.data_page_offset;
+                }
+                // Remap OffsetIndex page locations to their post-recompression offsets; drop both indexes if any
+                // location fails to land on a page start.
+                if (rc.src.offset_index) |oi_bytes| {
+                    if (try remapOffsetIndex(kept, re_arena.allocator(), oi_bytes, src_base, new_start, re.pages)) |remapped| {
+                        dst.offset_index_out = remapped;
+                    } else {
+                        dst.column_index_out = &.{};
+                        dst.offset_index_out = &.{};
+                    }
+                } else {
+                    dst.column_index_out = &.{};
+                }
+                c.chunks_recompressed.* += 1;
+                return dst;
+            },
+            .coalesced => |co| {
+                const run = co.run;
+                if (run.merged == null) {
+                    const raw_merged = try run.plan.write(kept, out);
+                    const cloned = try frame.cloneRowGroup(kept, &raw_merged);
+                    for (cloned.columns.items, raw_merged.columns.items) |*dst_col, src_col| {
+                        dst_col.column_index_out = src_col.column_index_out;
+                        dst_col.offset_index_out = src_col.offset_index_out;
+                        dst_col.bloom_out = src_col.bloom_out;
+                    }
+                    run.merged = cloned;
+                }
+                var dst = run.merged.?.columns.items[co.col_index];
+                if (dst.meta_data) |*dm| {
+                    const path = try kept.alloc([]const u8, c.leaf.path.len);
+                    for (path, c.leaf.path) |*to_name, name| to_name.* = try kept.dupe(u8, name);
+                    dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
+                }
+                return dst;
+            },
+        }
+    }
+};
+
+fn shiftPrepared(
+    base: *const schema.ColumnChunk,
+    kept: Allocator,
+    src_oi: ?[]const u8,
+    delta: i64,
+) !schema.ColumnChunk {
+    var dst = fastpath.shiftChunk(base, delta);
+    dst.column_index_out = base.column_index_out;
+    dst.bloom_out = base.bloom_out;
+    if (src_oi) |oi_bytes| {
+        dst.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(kept, oi_bytes, delta)) orelse &.{};
+    }
+    return dst;
+}
+
+fn columnIndexUsable(a: Allocator, bytes: []const u8, policy: writer_statistics.Policy) Allocator.Error!bool {
+    switch (policy) {
+        .trust => return true,
+        .absent => return false,
+        .equal_only => {},
+    }
+    var r = thrift.Reader.init(bytes);
+    var ci = schema.ColumnIndex.read(a, &r) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer ci.null_pages.deinit(a);
+    defer ci.min_values.deinit(a);
+    defer ci.max_values.deinit(a);
+    defer if (ci.null_counts) |*nc| nc.deinit(a);
+    defer if (ci.nan_counts) |*nc| nc.deinit(a);
+    for (0..ci.null_pages.items.len) |i| {
+        const min = if (!ci.null_pages.items[i] and i < ci.min_values.items.len) ci.min_values.items[i] else null;
+        const max = if (!ci.null_pages.items[i] and i < ci.max_values.items.len) ci.max_values.items[i] else null;
+        if (!policy.accepts(min, max)) return false;
+    }
+    return true;
+}
+
+fn remapOffsetIndex(
+    kept: Allocator,
+    scratch: Allocator,
+    oi_bytes: []const u8,
+    src_base: i64,
+    new_start: i64,
+    pages: []const recompress.PageMove,
+) Allocator.Error!?[]const u8 {
+    var r = thrift.Reader.init(oi_bytes);
+    var oi = schema.OffsetIndex.read(scratch, &r) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    for (oi.page_locations.items) |*loc| {
+        const rel = std.math.sub(i64, loc.offset, src_base) catch return null;
+        const p = recompress.movedPage(pages, rel) orelse return null;
+        loc.offset = new_start + @as(i64, @intCast(p.dst_off));
+        loc.compressed_page_size = @intCast(p.dst_len);
+    }
+    var w = thrift.Writer.init(kept);
+    try oi.write(&w);
+    return w.bytes();
+}
+
+/// Source row groups collected toward one (or more, if coalescing splits a run) output row groups.
+pub const Group = struct {
+    allocator: Allocator,
+    out_schema: C.Schema,
+    elements: []const schema.SchemaElement,
+    leaves: []const typed.Leaf,
+    codec: ?schema.CompressionCodec,
+    zstd: compression.ZstdPlan,
+    cuts: typed.Cuts,
+    coalesce: bool,
+    fds: *FdCache,
+    stats: *ByteCopyStats,
+    chunks_recompressed: *usize,
+
+    arena: std.heap.ArenaAllocator,
+    emit_arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+    total_rows: usize = 0,
+    total_bytes: u64 = 0,
+    full: bool = false,
+    cursor: usize = 0,
+
+    const Entry = struct {
+        frame: C.Frame,
+        raw: *const frame.RawRowGroup,
+        rows: usize,
+        uncompressed_bytes: u64,
+        /// False when this frame is held synchronously within its loan (no `retain` performed).
+        retained: bool,
+    };
+
+    pub fn init(
+        a: Allocator,
+        out_schema: C.Schema,
+        elements: []const schema.SchemaElement,
+        leaves: []const typed.Leaf,
+        codec: ?schema.CompressionCodec,
+        zstd: compression.ZstdPlan,
+        cuts: typed.Cuts,
+        coalesce: bool,
+        fds: *FdCache,
+        stats: *ByteCopyStats,
+        chunks_recompressed: *usize,
+    ) Group {
+        return .{
+            .allocator = a,
+            .out_schema = out_schema,
+            .elements = elements,
+            .leaves = leaves,
+            .codec = codec,
+            .zstd = zstd,
+            .cuts = cuts,
+            .coalesce = coalesce,
+            .fds = fds,
+            .stats = stats,
+            .chunks_recompressed = chunks_recompressed,
+            .arena = std.heap.ArenaAllocator.init(a),
+            .emit_arena = std.heap.ArenaAllocator.init(a),
+        };
+    }
+
+    pub fn deinit(g: *Group) void {
+        g.entries.deinit(g.allocator);
+        g.emit_arena.deinit();
+        g.arena.deinit();
+    }
+
+    pub fn isEmpty(g: *const Group) bool {
+        return g.entries.items.len == 0;
+    }
+
+    /// Nothing more fits, whatever comes. Then the writer doesn't wait for the next frame, and nothing had to be retained.
+    pub fn isFull(g: *const Group) bool {
+        return g.full;
+    }
+
+    pub fn rows(g: *const Group) usize {
+        return g.total_rows;
+    }
+
+    /// Takes `f` in if it belongs to the same row group as the ones before, by encoded uncompressed sizes and
+    /// `cuts` alone. Returns `false` without changing `g` when `g` must be drained first; an empty group takes any frame.
+    pub fn add(g: *Group, f: C.Frame) !bool {
+        if (!std.mem.eql(u8, f.format, frame.format)) return error.UnsupportedFrameFormat;
+        const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.MissingFrameMetadata));
+        try checkFrameSchema(raw, g.out_schema, g.elements, g.leaves);
+        const f_rows: usize = std.math.cast(usize, f.rows) orelse return error.TooLarge;
+        const f_bytes = try frameUncompressedBytes(raw, g.leaves.len);
+
+        // Validate page framing up front and check whether `coalesce.Plan` could ever accept this frame.
+        // Filtered copies, `--row-group-size 1`, untrusted, repeated, FLOAT16, or codec-changing frames never buffer.
+        var eligible_for_coalesce = g.coalesce and g.cuts.rows > 1 and
+            f_rows < g.cuts.rows and f_bytes < g.cuts.bytes;
+        for (0..g.leaves.len) |i| {
+            const sc = try resolveSourceChunk(f, raw, i);
+            try validateChunkPages(sc.bytes);
+            if (!eligible_for_coalesce) continue;
+            const sm = sc.col.meta_data orelse return error.InvalidColumnOffsets;
+            const codec_ok = (g.codec == null or sm.codec == g.codec.?) and switch (sm.codec) {
+                .UNCOMPRESSED, .SNAPPY, .GZIP, .ZSTD, .LZ4_RAW => true,
+                else => false,
+            };
+            const elem = g.elements[g.leaves[i].element];
+            const levels = raw.meta.storedLevels(sm.path_in_schema.items);
+            if (sc.col.encrypted or sc.col.file_path != null or levels.max_rep != 0 or
+                sm.num_values != raw.rg.num_rows or !codec_ok or
+                fastpath.writerPolicy(sc.col, raw.meta) != .trust or schema.isFloat16(elem))
+            {
+                eligible_for_coalesce = false;
+            }
+        }
+        const cannot_coalesce = !eligible_for_coalesce;
+
+        if (g.entries.items.len > 0) {
+            if (g.full or cannot_coalesce or
+                g.total_rows +| f_rows > g.cuts.rows or
+                g.total_bytes +| f_bytes > g.cuts.bytes)
+            {
+                return false;
+            }
+            try g.fds.pin(raw);
+            const kept_f = try f.retain(f, g.arena.allocator());
+            const kept_raw: *const frame.RawRowGroup = @ptrCast(@alignCast(kept_f.metadata.?));
+            try g.entries.append(g.allocator, .{
+                .frame = kept_f,
+                .raw = kept_raw,
+                .rows = f_rows,
+                .uncompressed_bytes = f_bytes,
+                .retained = true,
+            });
+            g.total_rows += f_rows;
+            g.total_bytes += f_bytes;
+            if (g.total_rows >= g.cuts.rows or g.total_bytes >= g.cuts.bytes) g.full = true;
+            return true;
+        }
+
+        // Empty group takes any frame. If it is already full / cannot coalesce, borrow synchronously (no retain, no dup).
+        if (cannot_coalesce) {
+            try g.entries.append(g.allocator, .{
+                .frame = f,
+                .raw = raw,
+                .rows = f_rows,
+                .uncompressed_bytes = f_bytes,
+                .retained = false,
+            });
+            g.total_rows = f_rows;
+            g.total_bytes = f_bytes;
+            g.full = true;
+            return true;
+        }
+
+        // Small frame that may join with a following small frame: pin fd once, then retain into group arena.
+        try g.fds.pin(raw);
+        const kept_f = try f.retain(f, g.arena.allocator());
+        const kept_raw: *const frame.RawRowGroup = @ptrCast(@alignCast(kept_f.metadata.?));
+        try g.entries.append(g.allocator, .{
+            .frame = kept_f,
+            .raw = kept_raw,
+            .rows = f_rows,
+            .uncompressed_bytes = f_bytes,
+            .retained = true,
+        });
+        g.total_rows = f_rows;
+        g.total_bytes = f_bytes;
+        g.full = false;
+        return true;
+    }
+
+    /// Yield the next emitted row group when draining a closed `Group`, returning `null` once all entries
+    /// are emitted (and resetting the group for reuse). Out of memory propagates directly, never altering layout.
+    pub fn next(g: *Group) !?Emit {
+        _ = g.emit_arena.reset(.free_all);
+        if (g.cursor >= g.entries.items.len) {
+            g.reset();
+            return null;
+        }
+        const rem = g.entries.items[g.cursor..];
+        if (rem.len > 1) {
+            if (try g.tryCoalescePrefix(rem)) |res| {
+                g.cursor += res.used;
+                return res.emit;
+            }
+        }
+        const entry = rem[0];
+        g.cursor += 1;
+        return try g.buildSingleEmit(entry);
+    }
+
+    pub fn reset(g: *Group) void {
+        g.entries.clearRetainingCapacity();
+        g.total_rows = 0;
+        g.total_bytes = 0;
+        g.full = false;
+        g.cursor = 0;
+        _ = g.emit_arena.reset(.free_all);
+        _ = g.arena.reset(.free_all);
+    }
+
+    fn buildSingleEmit(g: *Group, entry: Entry) !Emit {
+        const ea = g.emit_arena.allocator();
+        const raw = entry.raw;
+        const n_cols = g.leaves.len;
+        const srcs = try ea.alloc(SourceChunk, n_cols);
+        for (0..n_cols) |i| srcs[i] = try resolveSourceChunk(entry.frame, raw, i);
+
+        var any_recompressed = false;
+        var all_trusted = true;
+        for (srcs) |sc| {
+            const sm = sc.col.meta_data orelse return error.InvalidColumnOffsets;
+            if (g.codec) |to| if (sm.codec != to) {
+                any_recompressed = true;
+            };
+            if (fastpath.writerPolicy(sc.col, raw.meta) != .trust) all_trusted = false;
+        }
+
+        // Whole contiguous RG copy: single `copyRun` when all source columns are kept in order inside `Frame.bytes`,
+        // no codec changes, and every chunk has trusted statistics.
+        const can_whole_run = all_trusted and !any_recompressed and entry.frame.bytes.len > 0 and isWholeContiguous(raw, srcs);
+        var whole_run: ?*WholeRun = null;
+        if (can_whole_run) {
+            const span = (try fastpath.rowGroupByteRange(raw.rg, raw.byte_origin +| entry.frame.bytes.len)) orelse
+                return error.InvalidColumnOffsets;
+            if (span.start < raw.byte_origin) return error.InvalidColumnOffsets;
+            const wr = try ea.create(WholeRun);
+            wr.* = .{
+                .span_origin = span.start,
+                .span_bytes = entry.frame.bytes[span.start - raw.byte_origin ..][0..span.len],
+                .fd = g.fds.lookup(raw),
+                .stamp = raw.stamp,
+            };
+            whole_run = wr;
+        }
+
+        const out_chunks = try ea.alloc(Chunk, n_cols);
+        const fd = g.fds.lookup(raw);
+        for (0..n_cols) |i| {
+            const sc = srcs[i];
+            const sm = sc.col.meta_data.?;
+            const policy = fastpath.writerPolicy(sc.col, raw.meta);
+            const mode: Chunk.Mode = if (g.codec != null and sm.codec != g.codec.?)
+                .{ .recompress = .{
+                    .src = sc,
+                    .meta = raw.meta,
+                    .to = g.codec.?,
+                    .zstd = g.zstd,
+                    .scratch = g.allocator,
+                } }
+            else if (whole_run) |wr|
+                .{ .whole_run = .{ .run = wr, .src = sc, .meta = raw.meta } }
+            else if (policy != .trust)
+                .{ .policy_rewrite = .{ .src = sc, .meta = raw.meta } }
+            else
+                .{ .chunk_run = .{ .src = sc, .meta = raw.meta, .fd = fd, .stamp = raw.stamp } };
+            out_chunks[i] = .{
+                .leaf = g.leaves[i],
+                .mode = mode,
+                .stats = g.stats,
+                .chunks_recompressed = g.chunks_recompressed,
+            };
+        }
+
+        return .{
+            .rows = entry.rows,
+            .chunks = out_chunks,
+            .type_ordered = frameIsTypeOrdered(raw, srcs),
+            .writer = if (!any_recompressed) .{ .source = raw.meta.created_by } else .zpq,
+        };
+    }
+
+    fn tryCoalescePrefix(g: *Group, rem: []const Entry) !?struct { used: usize, emit: Emit } {
+        const ea = g.emit_arena.allocator();
+        const n_cols = g.leaves.len;
+        const sources = try ea.alloc(fastpath.coalesce.Source, rem.len);
+        const kept_indices = try ea.alloc(usize, n_cols);
+        for (0..n_cols) |i| kept_indices[i] = i;
+
+        for (rem, sources) |entry, *dst_src| {
+            dst_src.* = try buildCoalesceSource(ea, entry.frame, entry.raw, n_cols);
+        }
+
+        var used = rem.len;
+        while (used > 1) : (used -= 1) {
+            // Propagate OutOfMemory directly so available memory never changes row-group boundaries.
+            if (try fastpath.coalesce.Plan.init(ea, sources[0..used], kept_indices, .{})) |plan| {
+                const run = try ea.create(CoalesceRun);
+                run.* = .{ .plan = plan };
+                const out_chunks = try ea.alloc(Chunk, n_cols);
+                for (0..n_cols) |i| {
+                    out_chunks[i] = .{
+                        .leaf = g.leaves[i],
+                        .mode = .{ .coalesced = .{ .run = run, .col_index = i } },
+                        .stats = g.stats,
+                        .chunks_recompressed = g.chunks_recompressed,
+                    };
+                }
+                var merged_rows: usize = 0;
+                var type_ordered = true;
+                for (rem[0..used]) |entry| {
+                    merged_rows += entry.rows;
+                    const srcs = try ea.alloc(SourceChunk, n_cols);
+                    for (0..n_cols) |i| srcs[i] = try resolveSourceChunk(entry.frame, entry.raw, i);
+                    if (!frameIsTypeOrdered(entry.raw, srcs)) type_ordered = false;
+                }
+                return .{
+                    .used = used,
+                    .emit = .{
+                        .rows = merged_rows,
+                        .source_rgs = used,
+                        .chunks = out_chunks,
+                        .type_ordered = type_ordered,
+                        .writer = .zpq,
+                    },
+                };
+            }
+        }
+        return null;
+    }
+};
+
+/// Build a self-contained `coalesce.Source` with 0-based chunk offsets in output column order `0..n_cols`
+/// (packing non-contiguous projected chunks if needed) and carried indexes/Bloom filters attached.
+fn buildCoalesceSource(a: Allocator, f: C.Frame, raw: *const frame.RawRowGroup, n_cols: usize) !fastpath.coalesce.Source {
+    var total_len: usize = 0;
+    const srcs = try a.alloc(SourceChunk, n_cols);
+    for (0..n_cols) |i| {
+        srcs[i] = try resolveSourceChunk(f, raw, i);
+        total_len = try std.math.add(usize, total_len, srcs[i].bytes.len);
+    }
+    const buf = try a.alloc(u8, total_len);
+    const rg = try a.create(schema.RowGroup);
+    rg.* = .{
+        .columns = .empty,
+        .total_byte_size = 0,
+        .num_rows = raw.rg.num_rows,
+    };
+    try rg.columns.ensureTotalCapacity(a, n_cols);
+    var pos: usize = 0;
+    for (srcs) |sc| {
+        @memcpy(buf[pos..][0..sc.bytes.len], sc.bytes);
+        const delta = @as(i64, @intCast(pos)) - @as(i64, @intCast(sc.origin));
+        var col = fastpath.shiftChunk(sc.col, delta);
+        col.bloom_out = sc.bloom orelse &.{};
+        if (sc.column_index) |ci| col.column_index_out = ci;
+        if (sc.offset_index) |oi| {
+            col.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(a, oi, delta)) orelse &.{};
+        }
+        rg.total_byte_size += if (col.meta_data) |m| m.total_uncompressed_size else 0;
+        rg.columns.appendAssumeCapacity(col);
+        pos += sc.bytes.len;
+    }
+    return .{
+        .bytes = buf,
+        .meta = raw.meta,
+        .rg = rg,
+    };
+}
+
+fn isWholeContiguous(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) bool {
+    if (srcs.len != raw.rg.columns.items.len) return false;
+    for (srcs, 0..) |sc, i| if (sc.leaf != i) return false;
+    return true;
+}
+
+fn frameIsTypeOrdered(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) bool {
+    const orders = if (raw.meta.column_orders) |co| co.items else return false;
+    for (srcs) |sc| {
+        if (sc.leaf >= orders.len or orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
+    }
+    return true;
+}
+
+fn frameUncompressedBytes(raw: *const frame.RawRowGroup, n_cols: usize) !u64 {
+    var total: u64 = 0;
+    if (raw.chunks.len > 0) {
+        if (raw.chunks.len != n_cols) return error.SchemaMismatch;
+        for (raw.chunks) |c| {
+            if (c.leaf >= raw.rg.columns.items.len) return error.SchemaMismatch;
+            const sm = raw.rg.columns.items[c.leaf].meta_data orelse return error.InvalidColumnOffsets;
+            total +|= std.math.cast(u64, sm.total_uncompressed_size) orelse 0;
+        }
+    } else {
+        if (raw.rg.columns.items.len != n_cols) return error.SchemaMismatch;
+        for (raw.rg.columns.items) |*col| {
+            const sm = col.meta_data orelse return error.InvalidColumnOffsets;
+            total +|= std.math.cast(u64, sm.total_uncompressed_size) orelse 0;
+        }
+    }
+    return total;
+}
+
+fn resolveSourceChunk(f: C.Frame, g: *const frame.RawRowGroup, out_i: usize) !SourceChunk {
+    if (g.chunks.len > 0) {
+        if (out_i >= g.chunks.len) return error.SchemaMismatch;
+        const c = g.chunks[out_i];
+        if (c.leaf >= g.rg.columns.items.len) return error.SchemaMismatch;
+        return .{
+            .leaf = c.leaf,
+            .col = &g.rg.columns.items[c.leaf],
+            .origin = c.origin,
+            .bytes = c.bytes,
+            .column_index = c.column_index,
+            .offset_index = c.offset_index,
+            .bloom = c.bloom,
+        };
+    }
+    if (out_i >= g.rg.columns.items.len) return error.SchemaMismatch;
+    const col = &g.rg.columns.items[out_i];
+    const from, const bytes = try chunkOf(f, g, col);
+    return .{
+        .leaf = out_i,
+        .col = col,
+        .origin = @intCast(from),
+        .bytes = bytes,
+        .column_index = if (col.column_index_out.len > 0) col.column_index_out else null,
+        .offset_index = if (col.offset_index_out.len > 0) col.offset_index_out else null,
+        .bloom = if (col.bloom_out.len > 0) col.bloom_out else null,
+    };
+}
+
+/// Where a chunk began in the file it comes from, and its bytes (legacy whole-RG `Frame.bytes` form).
+pub fn chunkOf(f: C.Frame, g: *const frame.RawRowGroup, col: *const schema.ColumnChunk) !struct { usize, []const u8 } {
+    const cm = col.meta_data orelse return error.InvalidColumnOffsets;
+    const at = fastpath.chunkRange(&cm, g.byte_origin +| f.bytes.len) orelse return error.InvalidColumnOffsets;
+    if (at.start < g.byte_origin) return error.InvalidColumnOffsets;
+    return .{ at.start, f.bytes[at.start - g.byte_origin ..][0..at.len] };
+}
+
+pub fn validateChunkPages(bytes: []const u8) !void {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        var reader = thrift.Reader.init(bytes[pos..]);
+        const h = try schema.PageHeader.read(&reader);
+        if (h.compressed_page_size < 0 or h.uncompressed_page_size < 0) return error.BadPageHeader;
+        const body_size: usize = @intCast(h.compressed_page_size);
+        if (body_size > bytes.len - pos - reader.pos) return error.TruncatedPage;
+        pos += reader.pos + body_size;
+    }
+}
+
+/// Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
+/// Supports both whole-file schemas (`g.chunks.len == 0`) and projected chunk lists (`g.chunks.len > 0`).
+pub fn checkFrameSchema(
+    g: *const frame.RawRowGroup,
+    out_schema: C.Schema,
+    elements: []const schema.SchemaElement,
+    leaves: []const typed.Leaf,
+) !void {
+    const frame_elems = g.meta.schema.items;
+    if (g.chunks.len == 0) {
+        if (elements.len != frame_elems.len) return error.SchemaMismatch;
+        for (elements[1..], frame_elems[1..]) |*a, *b| {
+            if ((a.num_children orelse 0) != (b.num_children orelse 0) or !samePhysicalAndLogical(a, b))
+                return error.SchemaMismatch;
+        }
+        for (leaves) |leaf| {
+            const e = &frame_elems[leaf.element];
+            // All there is to it are the file's own elements, compared above.
+            if (leaf.repeated) continue;
+            if ((e.repetition_type != .REQUIRED) != leaf.nullable) return error.SchemaMismatch;
+            if (!storageMatchesField(e, out_schema[leaf.slot])) return error.SchemaMismatch;
+        }
+        return;
+    }
+    if (g.chunks.len != leaves.len) return error.SchemaMismatch;
+    for (g.chunks, leaves) |ch, leaf| {
+        var walk: schema.LeafIterator = undefined;
+        const src_leaf = g.meta.leafAt(ch.leaf, &walk) orelse return error.SchemaMismatch;
+        const dst_elem = &elements[leaf.element];
+        if (!samePhysicalAndLogical(dst_elem, src_leaf.element)) return error.SchemaMismatch;
+        if (src_leaf.max_rep == 0 and !leaf.repeated) {
+            if ((src_leaf.element.repetition_type != .REQUIRED) != leaf.nullable) return error.SchemaMismatch;
+            if (src_leaf.max_def != leaf.maxLevel()) return error.SchemaMismatch;
+            if (!storageMatchesField(src_leaf.element, out_schema[leaf.slot])) return error.SchemaMismatch;
+        }
+    }
+}
+
+fn isPlainSignedInt(e: *const schema.SchemaElement, bits: i8) bool {
+    const lt = e.effectiveLogicalType() orelse return true;
+    return lt == .INTEGER and lt.INTEGER.isSigned and lt.INTEGER.bitWidth == bits;
+}
+
+pub fn samePhysicalAndLogical(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
+    if (a.type != b.type or a.repetition_type != b.repetition_type) return false;
+    if (!a.sameAnnotation(b)) {
+        // Plain INT32/INT64 (no annotation) and explicit INT_32/INT_64 are identical on disk.
+        const plain_int = (a.type == .INT32 and isPlainSignedInt(a, 32) and isPlainSignedInt(b, 32)) or
+            (a.type == .INT64 and isPlainSignedInt(a, 64) and isPlainSignedInt(b, 64));
+        if (!plain_int) return false;
+    }
+    if (decimal.kindFromSchema(a)) |da| {
+        const db = decimal.kindFromSchema(b) orelse return false;
+        return da.precision == db.precision and da.scale == db.scale and a.type_length == b.type_length;
+    }
+    if (a.type == .FIXED_LEN_BYTE_ARRAY and a.type_length != b.type_length) return false;
+    return true;
+}
+
+pub fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
+    // It is written with the annotation that it came with, though only its file's writer knows what that means.
+    if (withoutUnknown(e)) |plain| return storageMatchesField(&plain, f);
+    return switch (f.meaning) {
+        .boolean => e.type == .BOOLEAN,
+        .int => |i| blk: {
+            const phys = e.type orelse break :blk false;
+            if (decimal.kindFromSchema(e) != null) break :blk false;
+            if (e.effectiveLogicalType()) |lt| switch (lt) {
+                .INTEGER => |li| {
+                    const bits: u8 = if (phys == .INT64) 64 else @intCast(li.bitWidth);
+                    break :blk li.isSigned == i.signed and bits == i.bits;
+                },
+                else => break :blk false,
+            };
+            break :blk i.signed and ((i.bits == 32 and phys == .INT32) or (i.bits == 64 and phys == .INT64));
+        },
+        .float => |fl| switch (fl) {
+            .f16 => schema.isFloat16(e.*),
+            .f32 => e.type == .FLOAT,
+            .f64 => e.type == .DOUBLE,
+        },
+        .decimal => |d| if (decimal.kindFromSchema(e)) |k|
+            k.precision == d.precision and k.scale == d.scale
+        else
+            false,
+        .text => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .STRING, .ENUM => true,
+            else => false,
+        } else false,
+        .json => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| lt == .JSON else false,
+        .binary => |b| blk: {
+            if (b.fixed_len) |len| {
+                if (e.type != .FIXED_LEN_BYTE_ARRAY or e.type_length != @as(i32, @intCast(len))) break :blk false;
+            } else {
+                if (e.type != .BYTE_ARRAY) break :blk false;
+            }
+            if (b.always_base64) {
+                const lt = e.effectiveLogicalType() orelse break :blk false;
+                break :blk switch (lt) {
+                    .BSON => true,
+                    .UNKNOWN => if (e.rawLogicalType()) |raw| raw == .GEOMETRY or raw == .GEOGRAPHY else false,
+                    else => false,
+                };
+            }
+            break :blk e.effectiveLogicalType() == null and e.converted_type == null;
+        },
+        .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16 and
+            if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
+        .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12 and e.converted_type == .INTERVAL,
+        .date => e.type == .INT32 and if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
+        .time => |cl| if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .TIME => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
+                .millis => e.type == .INT32 and t.unit == .MILLIS,
+                .micros => e.type == .INT64 and t.unit == .MICROS,
+                .nanos => e.type == .INT64 and t.unit == .NANOS,
+            },
+            else => false,
+        } else false,
+        .timestamp => |cl| e.type == .INT64 and if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .TIMESTAMP => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
+                .millis => t.unit == .MILLIS,
+                .micros => t.unit == .MICROS,
+                .nanos => t.unit == .NANOS,
+            },
+            else => false,
+        } else false,
+        .int96 => e.type == .INT96,
+        .null_only => e.isNullType(),
+    };
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const parquet_sink = @import("parquet.zig");
+const metadata_mod = @import("../../core/parquet/metadata.zig");
+
+fn retainWithSpan(f: C.Frame, a: Allocator) !C.Frame {
+    const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.MissingFrameMetadata));
+    const kept_bytes = if (f.bytes.len > 0) try a.dupe(u8, f.bytes) else &.{};
+    const own = try a.create(frame.RawRowGroup);
+    own.* = try raw.cloneWithSpan(a, f.bytes, kept_bytes);
+    var kept = f;
+    kept.metadata = own;
+    kept.bytes = kept_bytes;
+    return kept;
+}
+
+/// Build a `RawRowGroup` with per-chunk slices + external `column_index`, `offset_index`, and `bloom` bytes
+/// from a complete in-memory Parquet file.
+fn buildChunksFrame(
+    a: Allocator,
+    file_bytes: []const u8,
+    meta: *const schema.FileMetaData,
+    rg_i: usize,
+    kept_leaves: ?[]const usize,
+    fd: ?std.posix.fd_t,
+    source_id: usize,
+    file_id: usize,
+    stamp: ?frame.RawRowGroup.Stamp,
+) !struct { desc: frame.RawRowGroup, frame: C.Frame } {
+    const rg = &meta.row_groups.items[rg_i];
+    const n = if (kept_leaves) |kl| kl.len else rg.columns.items.len;
+    const chunks = try a.alloc(frame.RawRowGroup.Chunk, n);
+    for (0..n) |i| {
+        const leaf = if (kept_leaves) |kl| kl[i] else i;
+        const col = &rg.columns.items[leaf];
+        const cm = col.meta_data.?;
+        const rng = fastpath.chunkRange(&cm, file_bytes.len).?;
+        const ci: ?[]const u8 = if (col.column_index_offset) |co| if (col.column_index_length) |cl|
+            fastpath.sliceInBounds(file_bytes, co, cl)
+        else
+            null else null;
+        const oi: ?[]const u8 = if (col.offset_index_offset) |oo| if (col.offset_index_length) |ol|
+            fastpath.sliceInBounds(file_bytes, oo, ol)
+        else
+            null else null;
+        const bl_slice = fastpath.carriedFilter(file_bytes, col);
+        chunks[i] = .{
+            .leaf = leaf,
+            .origin = @intCast(rng.start),
+            .bytes = file_bytes[rng.start..][0..rng.len],
+            .column_index = ci,
+            .offset_index = oi,
+            .bloom = if (bl_slice.len > 0) bl_slice else null,
+        };
+    }
+    const whole_span: struct { usize, []const u8 } = if (kept_leaves == null) blk: {
+        const span = (try fastpath.rowGroupByteRange(rg, file_bytes.len)).?;
+        break :blk .{ span.start, file_bytes[span.start..][0..span.len] };
+    } else .{ 0, &.{} };
+
+    return .{
+        .desc = .{
+            .meta = meta,
+            .rg = rg,
+            .byte_origin = whole_span[0],
+            .chunks = chunks,
+            .fd = fd,
+            .source_id = source_id,
+            .file_id = file_id,
+            .stamp = stamp,
+        },
+        .frame = .{
+            .rows = @intCast(rg.num_rows),
+            .format = frame.format,
+            .bytes = whole_span[1],
+            .retain = retainWithSpan,
+        },
+    };
+}
+
+test "copied: old writer (parquet-cpp 1.2.9) OOM propagates instead of dropping page index" {
+    const t = std.testing;
+    const a = t.allocator;
+    const path = "ci/fixtures/parquet/writer_stats.parquet";
+    const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer a.free(file_bytes);
+
+    var meta = try metadata_mod.open(a, file_bytes);
+    defer meta.deinit(a);
+    // Exercise the `equal_only` policy path where column 0 keeps its index and statistics.
+    meta.created_by = "parquet-cpp version 1.2.9";
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    // Project column 0 alone (the allowed equal-pair STRING column from fastpath's writerSafeChunk test).
+    const src_elem0 = meta.schema.items[1];
+    const out_schema = [_]C.Field{.{
+        .name = src_elem0.name,
+        .meaning = .text,
+        .nullable = src_elem0.repetition_type != .REQUIRED,
+    }};
+    var lay_elems = [_]schema.SchemaElement{
+        .{ .name = "schema", .type = null, .type_length = null, .repetition_type = null, .num_children = 1, .scale = null, .precision = null, .field_id = null },
+        src_elem0,
+    };
+    const lay_leaves = [_]typed.Leaf{.{
+        .slot = 0,
+        .element = 1,
+        .path = &.{src_elem0.name},
+        .nullable = src_elem0.repetition_type != .REQUIRED,
+    }};
+    const layout: parquet_sink.Layout = .{ .elements = &lay_elems, .leaves = &lay_leaves };
+
+    var built = try buildChunksFrame(sa, file_bytes, &meta, 0, &.{0}, null, 0, 0, null);
+    var offer_frame = built.frame;
+    offer_frame.metadata = &built.desc;
+
+    // 1. Baseline unbounded run: must keep ColumnIndex and OffsetIndex.
+    var baseline: []u8 = &.{};
+    defer a.free(baseline);
+    {
+        const ps = try parquet_sink.ParquetSink.init(a, &out_schema, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = offer_frame });
+        try s.commit(s.ctx);
+        baseline = try a.dupe(u8, ps.committed);
+
+        var dm = try metadata_mod.open(a, baseline);
+        defer dm.deinit(a);
+        const col0 = dm.row_groups.items[0].columns.items[0];
+        try t.expect(col0.column_index_offset != null);
+        try t.expect(col0.offset_index_offset != null);
+    }
+
+    // 2. Inject OutOfMemory at every allocation inside ParquetSink: every run must either return OutOfMemory
+    //    or produce the exact same bytes (never a file missing its index).
+    var fail_idx: usize = 0;
+    var oom_hits: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var fail = t.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        const Memory = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            fn write(ctx: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.bytes.appendSlice(t.allocator, bytes);
+            }
+            fn reset(ctx: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.bytes.clearRetainingCapacity();
+            }
+        };
+        var target: Memory = .{};
+        defer target.bytes.deinit(a);
+
+        var ps = parquet_sink.ParquetSink.initTarget(&out_schema, layout, .{
+            .ctx = &target,
+            .write = Memory.write,
+            .reset = Memory.reset,
+        });
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+
+        const run_res: ?anyerror = blk: {
+            s.begin.?(s.ctx, .{ .allocator = fail.allocator(), .bytes = 16 << 20 }) catch |e| break :blk e;
+            s.write(s.ctx, .{ .frame = offer_frame }) catch |e| {
+                s.abort(s.ctx);
+                break :blk e;
+            };
+            s.commit(s.ctx) catch |e| {
+                s.abort(s.ctx);
+                break :blk e;
+            };
+            break :blk null;
+        };
+        if (run_res) |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            oom_hits += 1;
+        } else {
+            try t.expectEqualSlices(u8, baseline, target.bytes.items);
+            break;
+        }
+    }
+    try t.expect(oom_hits > 0);
+}
+
+test "copied: forced retain, FdCache lifecycle, stamp check, retry, and sharing-on == sharing-off bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const path = "ci/fixtures/parquet/bloom_keys.parquet";
+    const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer a.free(file_bytes);
+
+    var meta = try metadata_mod.open(a, file_bytes);
+    defer meta.deinit(a);
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    // Project columns 0 (id: INT64) and 2 (cat: STRING) from bloom_keys.parquet — non-contiguous with empty Frame.bytes!
+    const kept = [_]usize{ 0, 2 };
+    const e0 = meta.schema.items[1];
+    const e2 = meta.schema.items[3];
+    const out_schema = [_]C.Field{
+        .{ .name = e0.name, .meaning = .{ .int = .{} }, .nullable = e0.repetition_type != .REQUIRED },
+        .{ .name = e2.name, .meaning = .text, .nullable = e2.repetition_type != .REQUIRED },
+    };
+    var lay_elems = [_]schema.SchemaElement{
+        .{ .name = "schema", .type = null, .type_length = null, .repetition_type = null, .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        e0,
+        e2,
+    };
+    const lay_leaves = [_]typed.Leaf{
+        .{ .slot = 0, .element = 1, .path = &.{e0.name}, .nullable = e0.repetition_type != .REQUIRED },
+        .{ .slot = 1, .element = 2, .path = &.{e2.name}, .nullable = e2.repetition_type != .REQUIRED },
+    };
+    const layout: parquet_sink.Layout = .{ .elements = &lay_elems, .leaves = &lay_leaves };
+
+    const fake_fd: std.posix.fd_t = if (@import("builtin").os.tag == .windows) @ptrFromInt(8) else 17;
+    const stamp: frame.RawRowGroup.Stamp = .{ .dev = 1, .ino = 2, .size = file_bytes.len, .mtime_sec = 100, .mtime_nsec = 200 };
+
+    // Build projected frames for all row groups (empty Frame.bytes, per-chunk slices + external indexes & Bloom).
+    const n_rgs = meta.row_groups.items.len;
+    const frames = try sa.alloc(C.Frame, n_rgs);
+    const descs = try sa.alloc(frame.RawRowGroup, n_rgs);
+    for (0..n_rgs) |rg_i| {
+        const b = try buildChunksFrame(sa, file_bytes, &meta, rg_i, &kept, fake_fd, 0, 0, stamp);
+        descs[rg_i] = b.desc;
+        frames[rg_i] = b.frame;
+        frames[rg_i].metadata = &descs[rg_i];
+    }
+
+    const ShareTarget = struct {
+        file_bytes: []const u8,
+        out: std.ArrayList(u8) = .empty,
+        share_enabled: bool = true,
+        dup_succeeds: bool = true,
+        fail_stamp: bool = false,
+        dups: usize = 0,
+        closes: usize = 0,
+        kernel_calls: usize = 0,
+
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.out.appendSlice(t.allocator, bytes);
+        }
+        fn reset(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.out.clearRetainingCapacity();
+        }
+        fn copyRange(ctx: *anyopaque, _: std.posix.fd_t, offset: u64, len: usize, st: ?frame.RawRowGroup.Stamp) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_stamp) return error.InputChanged;
+            if (st == null) return error.MissingStamp;
+            self.kernel_calls += 1;
+            const off: usize = @intCast(offset);
+            try self.out.appendSlice(t.allocator, self.file_bytes[off..][0..len]);
+            return len;
+        }
+        fn dupFd(ctx: *anyopaque, fd: std.posix.fd_t) ?std.posix.fd_t {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.dup_succeeds) return null;
+            self.dups += 1;
+            return fd;
+        }
+        fn closeFd(ctx: *anyopaque, _: std.posix.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.closes += 1;
+        }
+        fn target(self: *@This()) parquet_sink.Target {
+            return .{
+                .ctx = self,
+                .write = write,
+                .reset = reset,
+                .copy_range = if (self.share_enabled) copyRange else null,
+                .dup_fd = if (self.share_enabled) dupFd else null,
+                .close_fd = if (self.share_enabled) closeFd else null,
+            };
+        }
+    };
+
+    // 1. Run with sharing ON and cuts.rows = 1 (synchronous loan: no dup needed, kernel range copy runs)
+    //    AND run with cuts.rows = 10_000_000 (forces retain BEFORE first write, pins fd once, closes on commit).
+    for ([_]usize{ 1, 10_000_000 }) |cut_rows| {
+        var t_on: ShareTarget = .{ .file_bytes = file_bytes, .share_enabled = true };
+        defer t_on.out.deinit(a);
+        var ps_on = parquet_sink.ParquetSink.initTarget(&out_schema, layout, t_on.target());
+        defer ps_on.deinit();
+        ps_on.options.cuts.rows = cut_rows;
+        const s_on = ps_on.sink();
+        try s_on.begin.?(s_on.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        for (frames) |fr| try s_on.write(s_on.ctx, .{ .frame = fr });
+        try s_on.commit(s_on.ctx);
+
+        // Zero leaked dup'd fds!
+        try t.expectEqual(t_on.dups, t_on.closes);
+        if (cut_rows == 1) {
+            // Synchronous loan needs no dup.
+            try t.expectEqual(@as(usize, 0), t_on.dups);
+            try t.expect(t_on.kernel_calls > 0);
+        } else {
+            // Forced retain before first write pins fd at most once for the file.
+            try t.expectEqual(@as(usize, 1), t_on.dups);
+        }
+
+        // 2. Sharing OFF (ZPQ_SHARE_BLOCKS=0) -> byte-for-byte identical output!
+        var t_off: ShareTarget = .{ .file_bytes = file_bytes, .share_enabled = false };
+        defer t_off.out.deinit(a);
+        var ps_off = parquet_sink.ParquetSink.initTarget(&out_schema, layout, t_off.target());
+        defer ps_off.deinit();
+        ps_off.options.cuts.rows = cut_rows;
+        const s_off = ps_off.sink();
+        try s_off.begin.?(s_off.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        for (frames) |fr| try s_off.write(s_off.ctx, .{ .frame = fr });
+        try s_off.commit(s_off.ctx);
+        try t.expectEqualSlices(u8, t_on.out.items, t_off.out.items);
+
+        // 3. dup_fd failure -> still byte-for-byte identical output!
+        var t_nodup: ShareTarget = .{ .file_bytes = file_bytes, .share_enabled = true, .dup_succeeds = false };
+        defer t_nodup.out.deinit(a);
+        var ps_nd = parquet_sink.ParquetSink.initTarget(&out_schema, layout, t_nodup.target());
+        defer ps_nd.deinit();
+        ps_nd.options.cuts.rows = cut_rows;
+        const s_nd = ps_nd.sink();
+        try s_nd.begin.?(s_nd.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        for (frames) |fr| try s_nd.write(s_nd.ctx, .{ .frame = fr });
+        try s_nd.commit(s_nd.ctx);
+        try t.expectEqualSlices(u8, t_on.out.items, t_nodup.out.items);
+
+        // 4. Forced second attempt (abort -> begin -> commit) -> byte-for-byte identical + dup'd fds closed on abort!
+        var t_retry: ShareTarget = .{ .file_bytes = file_bytes, .share_enabled = true };
+        defer t_retry.out.deinit(a);
+        var ps_r = parquet_sink.ParquetSink.initTarget(&out_schema, layout, t_retry.target());
+        defer ps_r.deinit();
+        ps_r.options.cuts.rows = cut_rows;
+        const s_r = ps_r.sink();
+        try s_r.begin.?(s_r.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s_r.write(s_r.ctx, .{ .frame = frames[0] });
+        s_r.abort(s_r.ctx);
+        try t.expectEqual(t_retry.dups, t_retry.closes);
+        try s_r.begin.?(s_r.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        for (frames) |fr| try s_r.write(s_r.ctx, .{ .frame = fr });
+        try s_r.commit(s_r.ctx);
+        try t.expectEqual(t_retry.dups, t_retry.closes);
+        try t.expectEqualSlices(u8, t_on.out.items, t_retry.out.items);
+
+        // Verify output footer kept carried Bloom filters and page indexes where source had them.
+        var out_meta = try metadata_mod.open(a, t_on.out.items);
+        defer out_meta.deinit(a);
+        try t.expectEqual(meta.num_rows, out_meta.num_rows);
+        if (cut_rows == 1) {
+            try t.expectEqual(n_rgs, out_meta.row_groups.items.len);
+            // Source bloom_keys.parquet carries Bloom filters on column 0.
+            if (meta.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null) {
+                try t.expect(out_meta.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null);
+            }
+            if (meta.row_groups.items[0].columns.items[0].offset_index_offset != null) {
+                try t.expect(out_meta.row_groups.items[0].columns.items[0].offset_index_offset != null);
+            }
+        } else {
+            // All 8 small row groups coalesce into 1 row group with carried Bloom filter and page indexes.
+            try t.expectEqual(@as(usize, 1), out_meta.row_groups.items.len);
+            if (meta.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null) {
+                try t.expect(out_meta.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset != null);
+            }
+            if (meta.row_groups.items[0].columns.items[0].offset_index_offset != null) {
+                try t.expect(out_meta.row_groups.items[0].columns.items[0].offset_index_offset != null);
+            }
+        }
+    }
+
+    // 4b. Codec override (--codec zstd) with large cuts must NOT coalesce as SNAPPY; every chunk is recompressed to ZSTD.
+    {
+        const ps_z = try parquet_sink.ParquetSink.init(a, &out_schema, layout);
+        defer ps_z.deinit();
+        ps_z.options.codec = .ZSTD;
+        ps_z.options.cuts.rows = 10_000_000;
+        const s_z = ps_z.sink();
+        try s_z.begin.?(s_z.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        for (frames) |fr| try s_z.write(s_z.ctx, .{ .frame = fr });
+        try s_z.commit(s_z.ctx);
+
+        var zm = try metadata_mod.open(a, ps_z.committed);
+        defer zm.deinit(a);
+        try t.expectEqual(meta.num_rows, zm.num_rows);
+        try t.expectEqual(n_rgs, zm.row_groups.items.len);
+        for (zm.row_groups.items) |rg| {
+            for (rg.columns.items) |col| {
+                try t.expectEqual(schema.CompressionCodec.ZSTD, col.meta_data.?.codec);
+            }
+        }
+    }
+
+    // 5. Stamp mismatch during range copy returns error.InputChanged and closes all dup'd fds on abort.
+    {
+        var t_bad: ShareTarget = .{ .file_bytes = file_bytes, .share_enabled = true, .fail_stamp = true };
+        defer t_bad.out.deinit(a);
+        var ps_bad = parquet_sink.ParquetSink.initTarget(&out_schema, layout, t_bad.target());
+        defer ps_bad.deinit();
+        ps_bad.options.cuts.rows = 1;
+        const s_bad = ps_bad.sink();
+        try s_bad.begin.?(s_bad.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try t.expectError(error.InputChanged, s_bad.write(s_bad.ctx, .{ .frame = frames[0] }));
+        s_bad.abort(s_bad.ctx);
+        try t.expectEqual(t_bad.dups, t_bad.closes);
+    }
+}
+
+test "copied: INT96 (year 0001) and LIST columns pass through untouched as copied chunks" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. INT96 year 0001 (outside 1677..2262): must copy verbatim without Int96OutOfRange.
+    {
+        const path = "ci/fixtures/parquet/int96_year1.parquet";
+        const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+            if (err == error.FileNotFound) return error.SkipZigTest;
+            return err;
+        };
+        defer a.free(file_bytes);
+        var meta = try metadata_mod.open(a, file_bytes);
+        defer meta.deinit(a);
+
+        var setup = std.heap.ArenaAllocator.init(a);
+        defer setup.deinit();
+        const sa = setup.allocator();
+
+        var fields = try sa.alloc(C.Field, meta.row_groups.items[0].columns.items.len);
+        var leaves = try sa.alloc(typed.Leaf, fields.len);
+        var walk: schema.LeafIterator = .init(meta.schema.items);
+        var idx: usize = 0;
+        while (walk.next()) |lf| : (idx += 1) {
+            const elem_idx = walk.pos - 1;
+            const meaning: C.Meaning = if (decimal.kindFromSchema(lf.element)) |k|
+                .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } }
+            else if (lf.element.type == .INT96)
+                .int96
+            else if (lf.element.effectiveLogicalType()) |lt| switch (lt) {
+                .DATE => .date,
+                .STRING => .text,
+                else => .{ .int = .{} },
+            } else if (lf.element.type == .INT64)
+                .{ .int = .{} }
+            else
+                .text;
+            fields[idx] = .{
+                .name = lf.element.name,
+                .meaning = meaning,
+                .nullable = lf.element.repetition_type != .REQUIRED,
+            };
+            leaves[idx] = .{
+                .slot = idx,
+                .element = elem_idx,
+                .path = try sa.dupe([]const u8, lf.path),
+                .nullable = lf.element.repetition_type != .REQUIRED,
+            };
+        }
+        const layout: parquet_sink.Layout = .{ .elements = meta.schema.items, .leaves = leaves };
+        var built = try buildChunksFrame(sa, file_bytes, &meta, 0, null, null, 0, 0, null);
+        var fr = built.frame;
+        fr.metadata = &built.desc;
+
+        const ps = try parquet_sink.ParquetSink.init(a, fields, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = fr });
+        try s.commit(s.ctx);
+
+        var dm = try metadata_mod.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(meta.num_rows, dm.num_rows);
+        var saw_int96 = false;
+        for (dm.schema.items) |el| if (el.type == .INT96) {
+            saw_int96 = true;
+        };
+        try t.expect(saw_int96);
+    }
+
+    // 2. LIST column (REPEATED): passes through untouched via per-chunk copy.
+    {
+        const path = "ci/fixtures/parquet/list_int64.parquet";
+        const file_bytes = metadata_mod.readFileSlice(path, a) catch |err| {
+            if (err == error.FileNotFound) return error.SkipZigTest;
+            return err;
+        };
+        defer a.free(file_bytes);
+        var meta = try metadata_mod.open(a, file_bytes);
+        defer meta.deinit(a);
+
+        var setup = std.heap.ArenaAllocator.init(a);
+        defer setup.deinit();
+        const sa = setup.allocator();
+
+        var fields = try sa.alloc(C.Field, meta.row_groups.items[0].columns.items.len);
+        var leaves = try sa.alloc(typed.Leaf, fields.len);
+        var walk: schema.LeafIterator = .init(meta.schema.items);
+        var idx: usize = 0;
+        while (walk.next()) |lf| : (idx += 1) {
+            const elem_idx = walk.pos - 1;
+            fields[idx] = .{
+                .name = lf.element.name,
+                .meaning = .{ .int = .{} },
+                .nullable = lf.element.repetition_type != .REQUIRED,
+            };
+            leaves[idx] = .{
+                .slot = idx,
+                .element = elem_idx,
+                .path = try sa.dupe([]const u8, lf.path),
+                .nullable = lf.element.repetition_type != .REQUIRED,
+            };
+        }
+        const layout: parquet_sink.Layout = .{ .elements = meta.schema.items, .leaves = leaves };
+        var built = try buildChunksFrame(sa, file_bytes, &meta, 0, null, null, 0, 0, null);
+        var fr = built.frame;
+        fr.metadata = &built.desc;
+
+        const ps = try parquet_sink.ParquetSink.init(a, fields, layout);
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = fr });
+        try s.commit(s.ctx);
+
+        var dm = try metadata_mod.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(meta.num_rows, dm.num_rows);
+        try t.expectEqual(meta.schema.items.len, dm.schema.items.len);
+    }
+}

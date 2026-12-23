@@ -17,14 +17,12 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const typed = @import("parquet_rows.zig");
 const keeper = @import("parquet_keeper.zig");
+const copied = @import("parquet_copied.zig");
 const frame = @import("../../core/parquet/frame.zig");
-const withoutUnknown = @import("../../core/parquet/meaning.zig").withoutUnknown;
-const decimal = @import("../../core/parquet/decimal.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
 const encoder = @import("../../core/writer/encoder.zig");
-const recompress = @import("../../core/writer/recompress.zig");
 const page_index = @import("../../core/writer/page_index.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_mod = @import("../../core/parquet/column.zig");
@@ -33,6 +31,7 @@ const Allocator = std.mem.Allocator;
 
 pub const parquet_rg_format = frame.format;
 pub const RawRowGroup = frame.RawRowGroup;
+pub const ByteCopyStats = copied.ByteCopyStats;
 pub const Element = schema.SchemaElement;
 /// The file's schema, settled before the first row from the plan's names, types and nullability and from how the
 /// sources store what passes through.
@@ -41,6 +40,9 @@ pub const Layout = struct {
     elements: []const schema.SchemaElement,
     /// Its columns, in order.
     leaves: []const Leaf,
+    /// Plain copies coalesce consecutive small source row groups; filtered queries retain source grouping
+    /// for row groups proved fully matching.
+    coalesce: bool = true,
 
     pub const Leaf = typed.Leaf;
 };
@@ -54,6 +56,18 @@ pub const Target = struct {
     ctx: *anyopaque,
     write: *const fn (*anyopaque, []const u8) anyerror!void,
     reset: ?*const fn (*anyopaque) anyerror!void = null,
+    /// Optional kernel range copy for block sharing (`copy_file_range`). When `stamp` is non-null,
+    /// verifies the input file's stamp before and after copying (`error.InputChanged` on mismatch).
+    copy_range: ?*const fn (*anyopaque, std.posix.fd_t, u64, usize, ?frame.RawRowGroup.Stamp) anyerror!usize = null,
+    /// Optional descriptor duplication/close hooks for pinning borrowed fds of retained frames.
+    dup_fd: ?*const fn (*anyopaque, std.posix.fd_t) ?std.posix.fd_t = null,
+    close_fd: ?*const fn (*anyopaque, std.posix.fd_t) void = null,
+};
+
+/// One column of a row group on its way into the file.
+pub const Chunk = union(enum) {
+    built: encoder.EncodedColumn,
+    copied: *copied.Chunk,
 };
 
 pub const Options = typed.Options;
@@ -81,6 +95,10 @@ pub const ParquetSink = struct {
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
     /// The rows of the next row group.
     rows: ?typed.Rows = null,
+    /// Pending consecutive copied row groups (coalesced when small).
+    copied_group: ?copied.Group = null,
+    /// Per-attempt dup'd descriptor cache for retained copied frames; closed on both commit and abort.
+    fd_cache: ?copied.FdCache = null,
     /// Whether all bounds so far are in the order that their type defines. A copied row group has them as its file says.
     type_ordered: bool = true,
     /// Whose row groups these are. Readers judge bounds by who wrote a file, so one that has nothing but copies from one
@@ -105,6 +123,8 @@ pub const ParquetSink = struct {
     chunks_recompressed: usize = 0,
     /// Count of tile row groups encoded.
     tile_rgs_encoded: usize = 0,
+    /// Byte-copy accounting (copied/kernel/pad bytes) for future summary reporting.
+    byte_copy: ByteCopyStats = .{},
 
     /// Streaming sink writing directly to `target` (stack-allocatable; zero heap allocation for the struct).
     pub fn initTarget(out_schema: C.Schema, layout: ?Layout, target: Target) ParquetSink {
@@ -189,6 +209,10 @@ pub const ParquetSink = struct {
     }
 
     fn freeAttemptState(self: *ParquetSink) void {
+        if (self.copied_group) |*cg| cg.deinit();
+        self.copied_group = null;
+        if (self.fd_cache) |*fc| fc.deinit();
+        self.fd_cache = null;
         const a_opt: ?Allocator = if (self.lease) |l| l.allocator else self.fallback_alloc;
         if (a_opt) |a| {
             if (self.rows) |*r| r.deinit();
@@ -237,8 +261,10 @@ pub const ParquetSink = struct {
         self.raw_rgs_copied = 0;
         self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
+        self.byte_copy = .{};
         self.committed = &.{};
         self.type_ordered = true;
+        self.writer = .nobody;
 
         // Checked truncate+rewind before any write; failure stops publication. No external output here.
         try self.resetTarget();
@@ -268,18 +294,98 @@ pub const ParquetSink = struct {
                 if (keeper.Encoded.of(f)) |group| {
                     if (group.failure) |err| return err;
                     std.debug.assert(self.rows == null); // the keeper has them all
-                    return self.place(group.rows, group.columns);
+                    try self.flushCopied();
+                    return self.placeBuilt(group.rows, group.columns);
                 }
-                if (!std.mem.eql(u8, f.format, frame.format)) return error.UnsupportedFrameFormat;
-                const raw_ptr = f.metadata orelse return error.MissingFrameMetadata;
-                const g: *const frame.RawRowGroup = @ptrCast(@alignCast(raw_ptr));
-                try self.writeRowGroup(f, g);
+                try self.writeFrame(f);
             },
             .tile => |t| {
                 if (t.columns.len != self.out_schema.len) return error.SchemaMismatch;
                 if (self.layout) |all| for (all.leaves) |leaf| if (leaf.repeated) return error.SchemaMismatch;
+                try self.flushCopied();
                 try self.collect(t);
             },
+        }
+    }
+
+    fn noteWriter(self: *ParquetSink, w: copied.Emit.Writer) !void {
+        switch (w) {
+            .zpq => self.writer = .zpq,
+            .source => |created_by| switch (self.writer) {
+                .nobody => {
+                    const name = if (created_by) |n| try self.footerAllocator().dupe(u8, n) else null;
+                    self.writer = .{ .other = name };
+                },
+                .other => |name| {
+                    const same = if (name == null and created_by == null)
+                        true
+                    else if (name != null and created_by != null)
+                        std.mem.eql(u8, name.?, created_by.?)
+                    else
+                        false;
+                    if (!same) self.writer = .zpq;
+                },
+                .zpq => {},
+            },
+        }
+    }
+
+    fn ensureFdCache(self: *ParquetSink) *copied.FdCache {
+        if (self.fd_cache == null) {
+            const ops: ?copied.FdOps = if (self.ext_target) |t|
+                if (t.dup_fd != null and t.close_fd != null)
+                    .{ .ctx = t.ctx, .dup = t.dup_fd.?, .close = t.close_fd.? }
+                else
+                    null
+            else
+                null;
+            self.fd_cache = copied.FdCache.init(self.alloc(), ops);
+        }
+        return &self.fd_cache.?;
+    }
+
+    fn ensureCopiedGroup(self: *ParquetSink) !*copied.Group {
+        if (self.copied_group == null) {
+            const out_elems = try self.resolvedSchema();
+            const fds = self.ensureFdCache();
+            self.copied_group = copied.Group.init(
+                self.alloc(),
+                self.out_schema,
+                out_elems,
+                self.leaves,
+                self.options.codec,
+                self.options.zstd,
+                self.options.cuts,
+                if (self.layout) |l| l.coalesce else true,
+                fds,
+                &self.byte_copy,
+                &self.chunks_recompressed,
+            );
+        }
+        return &self.copied_group.?;
+    }
+
+    fn writeFrame(self: *ParquetSink, f: C.Frame) !void {
+        try self.endRowGroup();
+        const cg = try self.ensureCopiedGroup();
+        if (!try cg.add(f)) {
+            try self.flushCopied();
+            const accepted = try cg.add(f);
+            std.debug.assert(accepted);
+        }
+        if (cg.isFull()) try self.flushCopied();
+    }
+
+    fn flushCopied(self: *ParquetSink) !void {
+        const cg = if (self.copied_group) |*cg| cg else return;
+        if (cg.isEmpty()) return;
+        const a = self.alloc();
+        while (try cg.next()) |emit| {
+            const wrapped = try a.alloc(Chunk, emit.chunks.len);
+            defer a.free(wrapped);
+            for (emit.chunks, wrapped) |*ch, *dst| dst.* = .{ .copied = ch };
+            try self.place(emit.rows, wrapped, emit.type_ordered, emit.writer);
+            self.raw_rgs_copied += emit.source_rgs;
         }
     }
 
@@ -300,163 +406,6 @@ pub const ParquetSink = struct {
         self.rows = null;
     }
 
-    fn writeRowGroup(self: *ParquetSink, f: C.Frame, g: *const frame.RawRowGroup) !void {
-        const out_elems = try self.resolvedSchema();
-        // Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
-        try checkFrameSchema(g.meta.schema.items, self.out_schema, out_elems, self.leaves);
-        try self.endRowGroup();
-        const fa = self.footerAllocator();
-
-        // Pass 1: validate every column chunk's pages and prepare footer metadata BEFORE emitting any bytes.
-        const src_cols = g.rg.columns.items;
-        if (src_cols.len != self.leaves.len) return error.SchemaMismatch;
-        for (src_cols) |*src_col| {
-            _, const bytes = try chunkOf(f, g, src_col);
-            try validateChunkPages(bytes);
-            if (self.options.codec) |to| {
-                const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
-                if (sm.codec != to and bytes.len > 0 and !recompress.canDecompress(sm.codec)) {
-                    return recompress.reportError(error.UnsupportedCodec, sm, to);
-                }
-            }
-        }
-        try self.row_groups.ensureUnusedCapacity(self.alloc(), 1);
-        const rg_clone = try frame.cloneRowGroup(fa, g.rg);
-        for (src_cols, rg_clone.columns.items, self.leaves) |*src_col, *dst_col, leaf| {
-            const policy = fastpath.writerPolicy(src_col, g.meta);
-            if (dst_col.meta_data) |*dm| {
-                if (policy != .trust) {
-                    if (dm.statistics) |st| {
-                        const pair = if (st.min_value != null and st.max_value != null)
-                            [2]?[]const u8{ st.min_value, st.max_value }
-                        else
-                            [2]?[]const u8{ st.min, st.max };
-                        if (!policy.accepts(pair[0], pair[1])) dm.statistics = null;
-                    }
-                }
-                const path = try fa.alloc([]const u8, leaf.path.len);
-                for (path, leaf.path) |*to, name| to.* = try fa.dupe(u8, name);
-                dm.path_in_schema = std.ArrayList([]const u8).fromOwnedSlice(path);
-            }
-        }
-
-        switch (self.writer) {
-            .nobody => {
-                const name = if (g.meta.created_by) |name| try fa.dupe(u8, name) else null;
-                self.writer = .{ .other = name };
-            },
-            .other => |name| if (!std.mem.eql(u8, name orelse "", g.meta.created_by orelse "")) {
-                self.writer = .zpq;
-            },
-            .zpq => {},
-        }
-
-        // Pass 2: stream every chunk directly to the output target without buffering the row group in memory.
-        try self.ensureHeader();
-        for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| try self.copyChunk(f, g, src_col, dst_col);
-        const orders = if (g.meta.column_orders) |orders| orders.items else &.{};
-        if (orders.len != self.leaves.len) self.type_ordered = false;
-        for (orders) |order| if (order != schema.COLUMN_ORDER_TYPE_DEFINED) {
-            self.type_ordered = false;
-        };
-
-        self.row_groups.appendAssumeCapacity(.{
-            .columns = rg_clone.columns,
-            .total_byte_size = fastpath.uncompressedBytes(rg_clone.columns.items),
-            .num_rows = rg_clone.num_rows,
-        });
-        self.total_rows += rg_clone.num_rows;
-        self.raw_rgs_copied += 1;
-    }
-
-    /// Write one chunk of a row group that isn't decoded, and settle its entry in the footer.
-    fn copyChunk(
-        self: *ParquetSink,
-        f: C.Frame,
-        g: *const frame.RawRowGroup,
-        src_col: *const schema.ColumnChunk,
-        dst_col: *schema.ColumnChunk,
-    ) !void {
-        const fa = self.footerAllocator();
-        var sink_out: SinkOut = .{ .sink = self };
-        const from, const bytes = try chunkOf(f, g, src_col);
-        const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
-        const policy = fastpath.writerPolicy(src_col, g.meta);
-        if (self.options.codec) |to| if (sm.codec != to) {
-            const new_start: i64 = @intCast(self.bytes_written);
-            var re_arena = std.heap.ArenaAllocator.init(self.alloc());
-            defer re_arena.deinit();
-            const limit = column_mod.inflateLimit(sm);
-            const re = recompress.recompressChunkTo(
-                re_arena.allocator(),
-                self.alloc(),
-                bytes,
-                sm.codec,
-                to,
-                self.options.zstd,
-                &sink_out,
-                limit,
-                policy,
-            ) catch |err| return recompress.reportError(err, sm, to);
-            const written: usize = @intCast(@as(i64, @intCast(self.bytes_written)) - new_start);
-            const src_base: i64 = @intCast(from);
-            if (dst_col.meta_data) |*dm| {
-                dm.codec = to;
-                dm.total_compressed_size = @intCast(written);
-                dm.total_uncompressed_size += re.header_delta;
-                dm.data_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, sm.data_page_offset - src_base)));
-                if (sm.dictionary_page_offset) |d| {
-                    dm.dictionary_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, d - src_base)));
-                }
-                dm.index_page_offset = if (sm.index_page_offset) |ip| blk: {
-                    const rel = std.math.sub(i64, ip, src_base) catch break :blk null;
-                    break :blk if (recompress.movedPage(re.pages, rel)) |p| new_start + @as(i64, @intCast(p.dst_off)) else null;
-                } else null;
-                dm.bloom_filter_offset = null;
-                dm.bloom_filter_length = null;
-                dst_col.file_offset = dm.data_page_offset;
-            }
-            dst_col.absent = &.{};
-            dst_col.bloom_out = &.{};
-            dst_col.column_index_out = &.{};
-            dst_col.offset_index_out = &.{};
-            dst_col.offset_index_offset = null;
-            dst_col.offset_index_length = null;
-            dst_col.column_index_offset = null;
-            dst_col.column_index_length = null;
-            self.chunks_recompressed += 1;
-            return;
-        };
-        if (policy == .trust) {
-            const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
-            try self.emitBytes(bytes);
-            dst_col.* = fastpath.shiftChunk(dst_col, delta);
-        } else {
-            var rel_src = fastpath.shiftChunk(src_col, -@as(i64, @intCast(g.byte_origin)));
-            rel_src.meta_data.?.writer_stats = policy;
-            const rewritten = try fastpath.copyPolicyChunk(fa, &sink_out, f.bytes, &rel_src, false);
-            dst_col.file_offset = rewritten.file_offset;
-            if (dst_col.meta_data) |*dm| {
-                const rm = rewritten.meta_data.?;
-                dm.data_page_offset = rm.data_page_offset;
-                dm.dictionary_page_offset = rm.dictionary_page_offset;
-                dm.index_page_offset = rm.index_page_offset;
-                dm.total_compressed_size = rm.total_compressed_size;
-                dm.total_uncompressed_size = rm.total_uncompressed_size;
-                dm.bloom_filter_offset = null;
-                dm.bloom_filter_length = null;
-            }
-            dst_col.absent = &.{};
-            dst_col.bloom_out = &.{};
-            dst_col.column_index_out = &.{};
-            dst_col.offset_index_out = &.{};
-            dst_col.offset_index_offset = null;
-            dst_col.offset_index_length = null;
-            dst_col.column_index_offset = null;
-            dst_col.column_index_length = null;
-        }
-    }
-
     fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
         const a = self.alloc();
         const its = try self.file();
@@ -474,51 +423,72 @@ pub const ParquetSink = struct {
                 collected.done(i);
             }
         }
-        try self.place(n, encoded);
+        try self.placeBuilt(n, encoded);
     }
 
-    /// Write a row group whose columns are encoded. All that the footer needs is in place before the first byte goes
-    /// out, so whatever fails here leaves no part of it behind.
-    fn place(self: *ParquetSink, n: usize, encoded: []const encoder.EncodedColumn) !void {
+    fn placeBuilt(self: *ParquetSink, n: usize, encoded: []const encoder.EncodedColumn) !void {
+        const a = self.alloc();
+        const wrapped = try a.alloc(Chunk, encoded.len);
+        defer a.free(wrapped);
+        for (encoded, wrapped) |enc, *dst| dst.* = .{ .built = enc };
+        try self.place(n, wrapped, true, .zpq);
+        self.tile_rgs_encoded += 1;
+    }
+
+    /// Write a row group whose columns are built or copied. Everything that can fail without output is prepared
+    /// before the first byte goes out, so failures leave no partial row group behind.
+    fn place(self: *ParquetSink, n: usize, chunks: []Chunk, type_ordered: bool, writer: copied.Emit.Writer) !void {
         const a = self.alloc();
         const fa = self.footerAllocator();
         const out_elems = try self.resolvedSchema();
-        var kept: Scratch = .init(a, 0);
-        defer kept.deinit();
-        const ka = kept.allocator();
+        if (chunks.len != self.leaves.len) return error.SchemaMismatch;
 
+        // 1. Prepare all chunks before emitting any bytes.
+        for (chunks) |ch| switch (ch) {
+            .copied => |c| try c.prepare(fa),
+            .built => {},
+        };
         try self.row_groups.ensureUnusedCapacity(a, 1);
-        const chunks = try ka.alloc(schema.ColumnChunk, encoded.len);
-        var next_pos: usize = if (self.header_written) self.bytes_written else self.bytes_written + magic.len;
-        for (encoded, chunks) |enc, *dst_chunk| {
-            const dest_pos: i64 = @intCast(next_pos);
-            next_pos += enc.bytes.len;
-            var cm = enc.meta;
-            cm.data_page_offset += dest_pos;
-            if (cm.dictionary_page_offset) |*doff| doff.* += dest_pos;
-            dst_chunk.* = .{
-                .file_path = null,
-                .file_offset = dest_pos,
-                .meta_data = cm,
-            };
-        }
-        const group = try frame.cloneRowGroup(fa, &.{
-            .columns = .fromOwnedSlice(chunks),
-            .total_byte_size = fastpath.uncompressedBytes(chunks),
+        var cols = try std.ArrayList(schema.ColumnChunk).initCapacity(fa, chunks.len);
+
+        // 2. Ensure header and write every chunk in file order.
+        try self.ensureHeader();
+        var out: SinkOut = .{ .sink = self };
+        for (chunks, self.leaves) |ch, leaf| switch (ch) {
+            .copied => |c| {
+                cols.appendAssumeCapacity(try c.write(fa, &out));
+            },
+            .built => |enc| {
+                const dest_pos: i64 = @intCast(self.bytes_written);
+                try self.emitBytes(enc.bytes);
+                var cm = enc.meta;
+                cm.data_page_offset += dest_pos;
+                if (cm.dictionary_page_offset) |*doff| doff.* += dest_pos;
+                var tmp: [1]schema.ColumnChunk = .{.{
+                    .file_path = null,
+                    .file_offset = dest_pos,
+                    .meta_data = cm,
+                }};
+                const cloned = try frame.cloneRowGroup(fa, &.{
+                    .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(&tmp),
+                    .total_byte_size = cm.total_uncompressed_size,
+                    .num_rows = @intCast(n),
+                });
+                var own = cloned.columns.items[0];
+                try page_index.attach(fa, &own, enc.pages, &out_elems[leaf.element]);
+                if (enc.bloom.len > 0) own.bloom_out = try fa.dupe(u8, enc.bloom);
+                cols.appendAssumeCapacity(own);
+            },
+        };
+
+        if (!type_ordered) self.type_ordered = false;
+        try self.noteWriter(writer);
+        self.row_groups.appendAssumeCapacity(.{
+            .columns = cols,
+            .total_byte_size = fastpath.uncompressedBytes(cols.items),
             .num_rows = @intCast(n),
         });
-        for (self.leaves, encoded, chunks, group.columns.items) |leaf, enc, *chunk, *own| {
-            try page_index.attach(ka, chunk, enc.pages, &out_elems[leaf.element]);
-            own.column_index_out = try fa.dupe(u8, chunk.column_index_out);
-            own.offset_index_out = try fa.dupe(u8, chunk.offset_index_out);
-        }
-
-        try self.ensureHeader();
-        for (encoded) |enc| try self.emitBytes(enc.bytes);
-        self.row_groups.appendAssumeCapacity(group);
-        self.writer = .zpq;
         self.total_rows += @intCast(n);
-        self.tile_rgs_encoded += 1;
     }
 
     fn abortFn(ctx: *anyopaque) void {
@@ -534,6 +504,7 @@ pub const ParquetSink = struct {
         self.raw_rgs_copied = 0;
         self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
+        self.byte_copy = .{};
         self.committed = &.{};
         if (had_output) self.needs_reset = true;
     }
@@ -543,10 +514,12 @@ pub const ParquetSink = struct {
         self.write_lock.lockUncancelable(futex_io);
         defer self.write_lock.unlock(futex_io);
 
+        try self.flushCopied();
         try self.endRowGroup();
         try self.ensureHeader();
         var out: SinkOut = .{ .sink = self };
         try page_index.placeCarried(&out, self.row_groups.items);
+        try fastpath.placeFilters(&out, self.row_groups.items);
 
         const out_elems = try self.resolvedSchema();
         if (self.writer == .zpq) for (self.row_groups.items) |*group| {
@@ -586,28 +559,13 @@ pub const ParquetSink = struct {
     }
 };
 
-/// Where a chunk began in the file it comes from, and its bytes.
-fn chunkOf(f: C.Frame, g: *const frame.RawRowGroup, col: *const schema.ColumnChunk) !struct { usize, []const u8 } {
-    const cm = col.meta_data orelse return error.InvalidColumnOffsets;
-    const at = fastpath.chunkRange(&cm, g.byte_origin +| f.bytes.len) orelse return error.InvalidColumnOffsets;
-    if (at.start < g.byte_origin) return error.InvalidColumnOffsets;
-    return .{ at.start, f.bytes[at.start - g.byte_origin ..][0..at.len] };
-}
-
-fn validateChunkPages(bytes: []const u8) !void {
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        var reader = thrift.Reader.init(bytes[pos..]);
-        const h = try schema.PageHeader.read(&reader);
-        if (h.compressed_page_size < 0 or h.uncompressed_page_size < 0) return error.BadPageHeader;
-        const body_size: usize = @intCast(h.compressed_page_size);
-        if (body_size > bytes.len - pos - reader.pos) return error.TruncatedPage;
-        pos += reader.pos + body_size;
-    }
-}
-
-const SinkOut = struct {
+pub const SinkOut = struct {
     sink: *ParquetSink,
+    stamp: ?frame.RawRowGroup.Stamp = null,
+
+    pub fn setStamp(self: *SinkOut, s: ?frame.RawRowGroup.Stamp) void {
+        self.stamp = s;
+    }
 
     pub fn pos(self: *const SinkOut) usize {
         return self.sink.bytes_written;
@@ -627,123 +585,20 @@ const SinkOut = struct {
         }
     }
 
-    pub fn copyRange(self: *SinkOut, _: ?std.posix.fd_t, _: u64, data: []const u8) !usize {
-        try self.sink.emitBytes(data);
-        return 0;
+    pub fn copyRange(self: *SinkOut, fd: ?std.posix.fd_t, offset: u64, data: []const u8) !usize {
+        var taken: usize = 0;
+        if (fd) |f| if (self.sink.ext_target) |t| if (t.copy_range) |copy_fn| {
+            self.sink.dirty = true;
+            taken = try copy_fn(t.ctx, f, offset, data.len, self.stamp);
+            std.debug.assert(taken <= data.len);
+            self.sink.bytes_written += taken;
+        };
+        if (taken < data.len) try self.sink.emitBytes(data[taken..]);
+        return taken;
     }
 };
 
-fn checkFrameSchema(
-    frame_elems: []const schema.SchemaElement,
-    out_schema: C.Schema,
-    elements: []const schema.SchemaElement,
-    leaves: []const Layout.Leaf,
-) !void {
-    if (elements.len != frame_elems.len) return error.SchemaMismatch;
-    for (elements[1..], frame_elems[1..]) |*a, *b| {
-        if ((a.num_children orelse 0) != (b.num_children orelse 0) or !samePhysicalAndLogical(a, b)) return error.SchemaMismatch;
-    }
-    for (leaves) |leaf| {
-        const e = &frame_elems[leaf.element];
-        // All there is to it are the file's own elements, compared above.
-        if (leaf.repeated) continue;
-        if ((e.repetition_type != .REQUIRED) != leaf.nullable) return error.SchemaMismatch;
-        if (!storageMatchesField(e, out_schema[leaf.slot])) return error.SchemaMismatch;
-    }
-}
-
-fn isPlainSignedInt(e: *const schema.SchemaElement, bits: i8) bool {
-    const lt = e.effectiveLogicalType() orelse return true;
-    return lt == .INTEGER and lt.INTEGER.isSigned and lt.INTEGER.bitWidth == bits;
-}
-
-fn samePhysicalAndLogical(a: *const schema.SchemaElement, b: *const schema.SchemaElement) bool {
-    if (a.type != b.type or a.repetition_type != b.repetition_type) return false;
-    if (!a.sameAnnotation(b)) {
-        // Plain INT32/INT64 (no annotation) and explicit INT_32/INT_64 are identical on disk.
-        const plain_int = (a.type == .INT32 and isPlainSignedInt(a, 32) and isPlainSignedInt(b, 32)) or
-            (a.type == .INT64 and isPlainSignedInt(a, 64) and isPlainSignedInt(b, 64));
-        if (!plain_int) return false;
-    }
-    if (decimal.kindFromSchema(a)) |da| {
-        const db = decimal.kindFromSchema(b) orelse return false;
-        return da.precision == db.precision and da.scale == db.scale and a.type_length == b.type_length;
-    }
-    if (a.type == .FIXED_LEN_BYTE_ARRAY and a.type_length != b.type_length) return false;
-    return true;
-}
-
-fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
-    // It is written with the annotation that it came with, though only its file's writer knows what that means.
-    if (withoutUnknown(e)) |plain| return storageMatchesField(&plain, f);
-    return switch (f.meaning) {
-        .boolean => e.type == .BOOLEAN,
-        .int => |i| blk: {
-            const phys = e.type orelse break :blk false;
-            if (decimal.kindFromSchema(e) != null) break :blk false;
-            if (e.effectiveLogicalType()) |lt| switch (lt) {
-                .INTEGER => |li| {
-                    const bits: u8 = if (phys == .INT64) 64 else @intCast(li.bitWidth);
-                    break :blk li.isSigned == i.signed and bits == i.bits;
-                },
-                else => break :blk false,
-            };
-            break :blk i.signed and ((i.bits == 32 and phys == .INT32) or (i.bits == 64 and phys == .INT64));
-        },
-        .float => |fl| switch (fl) {
-            .f16 => schema.isFloat16(e.*),
-            .f32 => e.type == .FLOAT,
-            .f64 => e.type == .DOUBLE,
-        },
-        .decimal => |d| if (decimal.kindFromSchema(e)) |k|
-            k.precision == d.precision and k.scale == d.scale
-        else
-            false,
-        .text => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| switch (lt) {
-            .STRING, .ENUM => true,
-            else => false,
-        } else false,
-        .json => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| lt == .JSON else false,
-        .binary => |b| blk: {
-            if (b.fixed_len) |len| {
-                if (e.type != .FIXED_LEN_BYTE_ARRAY or e.type_length != @as(i32, @intCast(len))) break :blk false;
-            } else {
-                if (e.type != .BYTE_ARRAY) break :blk false;
-            }
-            if (b.always_base64) {
-                const lt = e.effectiveLogicalType() orelse break :blk false;
-                break :blk switch (lt) {
-                    .BSON => true,
-                    .UNKNOWN => if (e.rawLogicalType()) |raw| raw == .GEOMETRY or raw == .GEOGRAPHY else false,
-                    else => false,
-                };
-            }
-            break :blk e.effectiveLogicalType() == null and e.converted_type == null;
-        },
-        .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16 and
-            if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
-        .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12 and e.converted_type == .INTERVAL,
-        .date => e.type == .INT32 and if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
-        .time => |cl| if (e.effectiveLogicalType()) |lt| switch (lt) {
-            .TIME => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
-                .millis => e.type == .INT32 and t.unit == .MILLIS,
-                .micros => e.type == .INT64 and t.unit == .MICROS,
-                .nanos => e.type == .INT64 and t.unit == .NANOS,
-            },
-            else => false,
-        } else false,
-        .timestamp => |cl| e.type == .INT64 and if (e.effectiveLogicalType()) |lt| switch (lt) {
-            .TIMESTAMP => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
-                .millis => t.unit == .MILLIS,
-                .micros => t.unit == .MICROS,
-                .nanos => t.unit == .NANOS,
-            },
-            else => false,
-        } else false,
-        .int96 => e.type == .INT96,
-        .null_only => e.isNullType(),
-    };
-}
+const storageMatchesField = copied.storageMatchesField;
 
 fn canEncodeAs(e: *const schema.SchemaElement, f: C.Field) bool {
     return switch (f.meaning) {
@@ -779,9 +634,10 @@ pub fn buildLayout(
     out_schema: C.Schema,
     shape: ?[]const C.Bound.Shape,
     sources: []const []const Element,
+    plain_copy: bool,
 ) !Layout {
     std.debug.assert(sources.len == out_schema.len);
-    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources };
+    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources, .plain_copy = plain_copy };
     const all = shape orelse flat: {
         const all = try arena.alloc(C.Bound.Shape, out_schema.len);
         for (all, out_schema, 0..) |*one, field, slot|
@@ -790,20 +646,21 @@ pub fn buildLayout(
     };
     try build.elements.append(arena, groupElement("schema", null, all.len));
     for (all) |one| _ = try build.add(one);
-    return .{ .elements = build.elements.items, .leaves = build.leaves.items };
+    return .{ .elements = build.elements.items, .leaves = build.leaves.items, .coalesce = plain_copy };
 }
 
 /// For an answer none of whose columns come from a file.
 fn flatLayout(arena: Allocator, out_schema: C.Schema) !Layout {
     const none = try arena.alloc([]const Element, out_schema.len);
     @memset(none, &.{});
-    return buildLayout(arena, out_schema, null, none);
+    return buildLayout(arena, out_schema, null, none, true);
 }
 
 const Build = struct {
     arena: Allocator,
     out_schema: C.Schema,
     sources: []const []const Element,
+    plain_copy: bool = false,
     elements: std.ArrayList(schema.SchemaElement) = .empty,
     leaves: std.ArrayList(Layout.Leaf) = .empty,
     path: std.ArrayList([]const u8) = .empty,
@@ -829,7 +686,7 @@ const Build = struct {
                     .nullable = field.nullable or field.meaning == .null_only,
                     .repeated = repeated,
                 });
-                var element = if (repeated) own[own.len - 1] else try elementOf(b.arena, field, own);
+                var element = if (repeated) own[own.len - 1] else try elementOf(b.arena, field, own, b.plain_copy);
                 element.name = one.name;
                 try b.elements.append(b.arena, element);
                 return column.slot;
@@ -887,10 +744,11 @@ fn groupElement(name: []const u8, how: ?schema.FieldRepetitionType, fields: usiz
     };
 }
 
-fn elementOf(arena: Allocator, field: C.Field, own: []const Element) !schema.SchemaElement {
+fn elementOf(arena: Allocator, field: C.Field, own: []const Element, plain_copy: bool) !schema.SchemaElement {
     if (own.len == 0) return buildSchemaElement(field);
     const src = own[own.len - 1];
-    if (!storageMatchesField(&src, field) or !canEncodeAs(&src, field)) return buildSchemaElement(field);
+    if (!storageMatchesField(&src, field) or (!canEncodeAs(&src, field) and !(plain_copy and field.meaning == .int96)))
+        return buildSchemaElement(field);
     var e = src;
     e.name = field.name;
     e.repetition_type = if (field.nullable) .OPTIONAL else .REQUIRED;
@@ -1046,9 +904,20 @@ fn readInt64Chunk(a: Allocator, file_bytes: []const u8, meta: *const schema.File
     return out;
 }
 
-/// A sink never lets a frame wait.
+/// A full-size synchronous-loan frame is never retained.
 fn notRetained(_: C.Frame, _: Allocator) !C.Frame {
     return error.UnexpectedRetain;
+}
+
+fn retainTestFrame(f: C.Frame, a: Allocator) !C.Frame {
+    const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.MissingFrameMetadata));
+    const kept_bytes = if (f.bytes.len > 0) try a.dupe(u8, f.bytes) else &.{};
+    const own = try a.create(frame.RawRowGroup);
+    own.* = try raw.cloneWithSpan(a, f.bytes, kept_bytes);
+    var kept = f;
+    kept.metadata = own;
+    kept.bytes = kept_bytes;
+    return kept;
 }
 
 fn makeFrameForRg(
@@ -1066,7 +935,7 @@ fn makeFrameForRg(
             .rows = @intCast(rg.num_rows),
             .format = frame.format,
             .bytes = rg_buf,
-            .retain = notRetained,
+            .retain = retainTestFrame,
         } },
     };
 }
@@ -1154,6 +1023,7 @@ fn runParquetCopySink(
 ) !void {
     const ps = try ParquetSink.init(a, out_schema, null);
     defer ps.deinit();
+    ps.options.cuts.rows = 4;
     const s = ps.sink();
 
     var o2 = f2_offer;
@@ -1191,6 +1061,7 @@ test "parquet output: raw whole-RG copy owns bytes/meta past reader deinit + OOM
     // Also save expected compressed chunk bytes to verify zero-decode byte-for-byte identity.
     const ps = try ParquetSink.init(a, &out_schema, null);
     defer ps.deinit();
+    ps.options.cuts.rows = 4;
     const s = ps.sink();
 
     var saved_chunks: [2][2][]u8 = undefined;
@@ -1449,6 +1320,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
 
         var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
         defer ps.deinit();
+        ps.options.cuts.rows = 4;
         const s = ps.sink();
 
         try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
@@ -1456,6 +1328,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
 
         const f1 = try makeFrameForRg(src_bytes, &src_meta, 1);
         var o1 = f1.offer;
+        o1.frame.retain = notRetained;
         o1.frame.metadata = &f1.desc;
         try s.write(s.ctx, o1);
         try t.expectEqualStrings("PAR1", dst.buf.items[0..4]);
@@ -1857,6 +1730,7 @@ test "parquet output: a file of nothing but copies keeps the name of its writer,
     }) |case| {
         const ps = try ParquetSink.init(t.allocator, &out_schema, null);
         defer ps.deinit();
+        ps.options.cuts.rows = 4;
         const s = ps.sink();
         for (0..2) |_| { // the second time after an attempt that was given up
             s.abort(s.ctx);

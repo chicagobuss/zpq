@@ -168,7 +168,7 @@ pub const Query = struct {
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);
-        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources);
+        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, q.isPlainCopy());
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
     }
@@ -334,6 +334,24 @@ pub const Query = struct {
             field.meaning = c.Meaning.float64;
         };
         return columns;
+    }
+
+    /// Whether the query is an unfiltered plain copy that may coalesce consecutive small source row groups.
+    /// Filtered queries retain source grouping for row groups whose statistics prove all rows match.
+    fn isPlainCopy(q: *const Query) bool {
+        const attempts = q.plan.attempts;
+        if (attempts.len == 0) return false;
+        var saw_raw = false;
+        for (attempts[0].steps) |step| switch (step.op) {
+            .read => |plan| {
+                if (plan.mode != .raw or plan.filter != null or plan.cuts.len > 0) return false;
+                saw_raw = true;
+            },
+            .limit => |lim| if (lim.limit != null or lim.offset > 0) return false,
+            .rows => |r| if (r.filter != null) return false,
+            else => return false,
+        };
+        return saw_raw;
     }
 
     /// Whether it runs better where a Parquet file can be begun again. Where it can't, a query with a memory limit has

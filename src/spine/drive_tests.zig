@@ -17,7 +17,11 @@ fn noProgram(_: *const anyopaque, _: c.ProgramId, _: c.Tile, _: c.Lease) anyerro
 
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = noProgram };
 const schema: c.Schema = &.{.{ .name = "n", .ty = .int }};
-const sources = [_]c.Source{ .{ .name = "a", .schema = schema }, .{ .name = "b", .schema = schema } };
+const sources = [_]c.Source{
+    .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true },
+    .{ .name = "b", .schema = schema, .versions = &.{"1"}, .replayable = true },
+};
+const unpinned = [_]c.Source{ sources[0], .{ .name = "b", .schema = schema, .versions = &.{""}, .replayable = true } };
 const bound: c.Bound = .{ .sources = &sources, .relations = &.{}, .evaluator = evaluator, .root = .of(0) };
 
 /// Steps the plans below pick from. `rows` hands every row on `times` over, `sort` hands rows out in order up to a
@@ -276,6 +280,7 @@ const Input = struct {
 /// What the steps do in a test, and what the driver did with them.
 const Bench = struct {
     disk: Disk,
+    sources: []const c.Source = &sources,
     times: usize = 1,
     /// From this row on the group step holds most of the memory there is.
     tight_after: usize = none,
@@ -318,7 +323,9 @@ const Bench = struct {
         bench.attempts = .init(0);
         bench.last_steps = 0;
         bench.out.rows.clearRetainingCapacity();
-        const plan: c.Plan = .{ .bound = &bound, .attempts = attempts };
+        var of_these = bound;
+        of_these.sources = bench.sources;
+        const plan: c.Plan = .{ .bound = &of_these, .attempts = attempts };
         var r: c.Run = .{ .plan = &plan };
         const host: drive.Host = .{
             .allocator = std.testing.allocator,
@@ -762,6 +769,12 @@ test "rows that are out stay out, and the next attempt writes only what comes af
                 try std.testing.expectEqual(3, bench.last_steps);
             }
         };
+        // Without a known version nobody can say that the next attempt would read the same rows.
+        for ([_]usize{ 0, 4 }) |first| {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned, .runs_out_after = &.{first} };
+            bench.out.staged = staged;
+            try often(&bench, &attempts, if (first > 0 and !staged) error.OutOfMemory else all);
+        }
         // What fails in the middle of a write leaves nothing to go on from, unless all of it can be taken back.
         var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
         bench.out = .{ .staged = staged, .writes = 2, .failure = error.OutOfMemory };

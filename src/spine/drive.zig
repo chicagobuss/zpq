@@ -27,7 +27,8 @@ pub const Host = struct {
 
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
 /// the next one. All of them give the same rows in the same order, so where rows are out already that nobody can take
-/// back, the next one writes only what comes after them. Incorrect data is never a reason to try again.
+/// back, the next one writes only what comes after them. For that every source has to be the same as before, which only
+/// a known version tells. Incorrect data is never a reason to try again.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
@@ -36,10 +37,17 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
             return sink.commit(sink.ctx);
         } else |err| {
             sink.abort(sink.ctx);
-            if (sink.staged) r.written = 0 else if (r.torn) return err;
+            if (sink.staged) r.written = 0;
+            if (r.torn or r.written > 0 and !pinned(r.plan.bound.sources)) return err;
             r.attempt = next(r, spec, err) orelse return err;
         }
     }
+}
+
+fn pinned(sources: []const c.Source) bool {
+    return for (sources) |source| {
+        if (!source.canReplayPinned()) break false;
+    } else true;
 }
 
 fn next(r: *const c.Run, spec: *const c.Attempt, err: anyerror) ?usize {

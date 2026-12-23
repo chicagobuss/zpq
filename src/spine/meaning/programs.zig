@@ -42,8 +42,9 @@ comptime {
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 8);
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.KeysPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 2);
-    std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
 }
 
@@ -246,10 +247,11 @@ pub const Programs = struct {
                     try forEachOptId(.visit, total.filter, .{ .input = .first }, cb);
                 }
             },
+            .keys => |k| _ = try forEachIds(.visit, {}, k.keys, .first, cb),
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {
                 _ = try forEachIds(.visit, {}, pr.keys, .first, cb);
-                _ = try forEachOptId(.visit, pr.residual, .{ .input = .both }, cb);
+                _ = try forEachOptId(.visit, pr.also(), .{ .input = .both }, cb);
             },
             .sort => |s| _ = try forEachSortKeys(.visit, {}, s.keys, cb),
             .window => |w| {

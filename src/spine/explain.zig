@@ -10,7 +10,7 @@ pub fn doing(op: c.Step.Op) []const u8 {
         .read => "reading",
         .rows => "working out expressions",
         .group => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
-        .build => "making the table of a join",
+        .keys, .build => "making the table of a join",
         .probe => "joining",
         .sort => "sorting",
         .window => "computing window functions",
@@ -143,14 +143,28 @@ pub const Explain = struct {
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
                 },
+                .keys => |plan| {
+                    try e.out.writeAll("which ");
+                    try e.list(plan.keys);
+                    try e.out.writeAll(" there are");
+                    if (plan.span) |span| try e.out.print(", a bit for each from {d} to {d}", .{ span.lo, span.hi });
+                },
                 .build => |build| {
                     try e.out.writeAll("table of ");
                     try e.list(build.keys);
                 },
                 .probe => |probe| {
-                    try e.out.print("{s} join with [{d}] on ", .{ @tagName(probe.kind), probe.build.index() });
+                    const kind = switch (probe.does) {
+                        .pair => |pair| if (pair.unmatched == .nulls) "left" else "inner",
+                        inline .keep, .keep_if => |keep| switch (keep.when) {
+                            .there => "semi",
+                            .not_there => "anti",
+                            .not_in => "not_in",
+                        },
+                    };
+                    try e.out.print("{s} join with [{d}] on ", .{ kind, probe.held().index() });
                     try e.list(probe.keys);
-                    if (probe.residual) |residual| try e.out.print(" and {s}", .{e.text(residual)});
+                    if (probe.also()) |also| try e.out.print(" and {s}", .{e.text(also)});
                 },
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),

@@ -261,6 +261,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .join_by_hash,
             .join_passes_on,
             .join_pairs,
+            .join_sets_bits,
             => false,
         };
         // It takes no tile before the second one with a dictionary, and with some `keep` there is only one.

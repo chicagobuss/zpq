@@ -413,6 +413,7 @@ pub const Path = enum {
     join_by_hash,
     join_passes_on,
     join_pairs,
+    join_sets_bits,
 };
 
 var taken: [std.enums.values(Path).len]std.atomic.Value(u64) = @splat(.init(0));

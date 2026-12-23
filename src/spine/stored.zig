@@ -14,7 +14,7 @@ pub const Keys = struct { set: c.KeySet, with_null: bool, seen: bool };
 /// candidates. Lives as long as `lease` and `product`.
 pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     switch (product) {
-        .lookup => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
+        inline .keys, .matches => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
             switch (keys.data) {
@@ -60,11 +60,11 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
         .rows => |stored| for (stored.tiles) |tile| {
             rows += tile.len;
         },
-        .lookup => |table| for (table.rows.tiles) |tile| {
+        .matches => |table| for (table.rows.tiles) |tile| {
             rows += tile.len;
         },
         .groups => |groups| rows = groups.len,
-        .scalar => return 0,
+        .keys, .scalar => return 0,
     }
     var width: u64 = 0;
     for (schema) |field| width += field.lane().width();
@@ -74,9 +74,9 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
 fn segmentsOf(product: c.Product) usize {
     return switch (product) {
         .rows => |rows| rows.tiles.len,
-        .lookup => |table| table.rows.tiles.len,
+        .matches => |table| table.rows.tiles.len,
         .groups => |groups| (groups.len + groups_per_segment - 1) / groups_per_segment,
-        .scalar => 0,
+        .keys, .scalar => 0,
     };
 }
 
@@ -122,7 +122,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
     if (feedback.stop) return null;
     var tile = switch (s.product) {
         .rows => |rows| rows.tiles[n],
-        .lookup => |table| table.rows.tiles[n],
+        .matches => |table| table.rows.tiles[n],
         .groups => |groups| groups: {
             // Nothing is kept from one tile to the next: whether there is memory to keep depends on the limit, and what
             // the last attempts need must not.
@@ -131,7 +131,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
             const len = @min(groups_per_segment, groups.len - from);
             break :groups try gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = s.lease.bytes });
         },
-        .scalar => unreachable,
+        .keys, .scalar => unreachable,
     };
     tile.first = 0;
     return .{ .offer = .{ .tile = tile } };

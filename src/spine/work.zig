@@ -12,8 +12,12 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
             .candidates => @import("work/candidates.zig").start,
             .first => @import("work/first.zig").start,
         },
+        .keys => |keys| if (keys.span != null) @import("work/join_span.zig").start else @import("work/join.zig").startBuild,
         .build => @import("work/join.zig").startBuild,
-        .probe => @import("work/join.zig").startProbe,
+        .probe => |probe| switch (probe.does) {
+            .keep => @import("work/join_keep.zig").start,
+            .keep_if, .pair => @import("work/join.zig").startProbe,
+        },
         .sort => @import("work/sort.zig").start,
         .window => @import("work/window.zig").start,
         .limit => @import("work/limit.zig").start,

@@ -10,15 +10,22 @@ const Allocator = std.mem.Allocator;
 
 pub const Outline = struct {
     keys: C.Column,
-    of: union(enum) { numbers: Cells, texts: []Ends },
+    of: union(enum) { numbers: K.Set, texts: []Ends },
     list: C.Plain = .{ .int = &.{} },
 
     /// So many are sorted before other workers would have started.
     const few = 1 << 14;
 
+    /// Of more whole numbers it is told in bits which are there, each for as many values as it takes to need few of
+    /// them: two or more for each key, so that most stay empty, and never fewer than this.
+    const fewest = 1 << 16;
+
     /// Null if a reader can't be told anything about such keys. `bounds` are there if they are whole numbers.
     pub fn init(allocator: Allocator, keys: []const C.Column, bounds: ?K.Bounds, workers: usize) !?Outline {
-        if (bounds) |all| return .{ .keys = keys[0], .of = .{ .numbers = try .init(allocator, all) } };
+        if (bounds) |all| {
+            const most = std.math.ceilPowerOfTwoAssert(u64, @max(fewest, 2 * @as(u64, all.rows)));
+            return .{ .keys = keys[0], .of = .{ .numbers = try .initCoarse(allocator, all.lo, all.hi, most) } };
+        }
         if (keys.len != 1 or keys[0].data != .bytes) return null;
         const ends = try allocator.alloc(Ends, workers);
         @memset(ends, .{});
@@ -27,7 +34,7 @@ pub const Outline = struct {
 
     pub fn deinit(o: *Outline, allocator: Allocator) void {
         switch (o.of) {
-            .numbers => |cells| allocator.free(cells.words),
+            .numbers => |*set| set.deinit(allocator),
             .texts => |ends| allocator.free(ends),
         }
         switch (o.list) {
@@ -39,10 +46,7 @@ pub const Outline = struct {
     /// The first round.
     pub fn clear(o: *const Outline, share: K.Share) void {
         switch (o.of) {
-            .numbers => |cells| {
-                const from, const to = share.part(cells.words.len);
-                @memset(cells.words[from..to], 0);
-            },
+            .numbers => |set| set.clear(share),
             .texts => {},
         }
     }
@@ -50,7 +54,7 @@ pub const Outline = struct {
     /// The second round: each worker adds the keys of its share of the rows.
     pub fn add(o: *const Outline, share: K.Share) void {
         switch (o.of) {
-            .numbers => |cells| K.setBits(cells.words, cells.lo, cells.shift, o.keys, share),
+            .numbers => |set| set.addShare(o.keys, share),
             .texts => |ends| ends[share.n] = .of(o.keys, share),
         }
     }
@@ -59,8 +63,8 @@ pub const Outline = struct {
     pub fn finish(o: *Outline, allocator: Allocator, table: *const Table, rows: *const K.Rows) !C.KeySet {
         const different = table.different();
         switch (o.of) {
-            .numbers => |cells| {
-                if (different > few) return .{ .membership = .{ .dense = .{ .base = cells.lo, .bits = cells.words, .shift = cells.shift } } };
+            .numbers => |set| {
+                if (different > few) return .{ .membership = set.membership() };
                 const sorted = try o.inOrder(.int, std.sort.asc(i64), allocator, different, table, rows);
                 return .{ .membership = .{ .sorted = sorted } };
             },
@@ -92,23 +96,6 @@ pub const Outline = struct {
         std.debug.assert(held.next() == null);
         std.mem.sortUnstable(R.Of(lane), list, {}, before);
         return list;
-    }
-};
-
-/// Bits of which each stands for as many values as it takes to need few of them.
-const Cells = struct {
-    lo: i64,
-    shift: u6,
-    words: []u64,
-
-    /// There are two or more for each key, so that most stay empty, and never fewer than this.
-    const fewest = 1 << 16;
-
-    fn init(allocator: Allocator, bounds: K.Bounds) !Cells {
-        const last: u64 = @bitCast(bounds.hi -% bounds.lo);
-        const cells = std.math.ceilPowerOfTwoAssert(u64, @max(fewest, 2 * @as(u64, bounds.rows)));
-        const shift: u6 = @intCast((64 - @as(u7, @clz(last))) -| std.math.log2_int(u64, cells));
-        return .{ .lo = bounds.lo, .shift = shift, .words = try allocator.alloc(u64, @intCast((last >> shift) / 64 + 1)) };
     }
 };
 

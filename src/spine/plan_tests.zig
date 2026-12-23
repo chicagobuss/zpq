@@ -515,11 +515,11 @@ test "plan: NOT IN and EXISTS are joins, and only EXISTS can narrow the read" {
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] dim (name)
-        \\    =>    [1] table of name
+        \\    =>    [1] which name there are
         \\  phase 1
         \\    from [2] dim (k)
         \\    [3] select k
-        \\    =>    [4] table of k
+        \\    =>    [4] which k there are
         \\  phase 2
         \\    from [5] t (a, b), b only as found in [1]
         \\    [6] not_in join with [4] on a
@@ -529,6 +529,95 @@ test "plan: NOT IN and EXISTS are joins, and only EXISTS can narrow the read" {
         \\
         ,
     );
+}
+
+test "plan: a join holds the other side's rows only if it reads them or has to compare every part of a key" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, std.meta.Tag(c.ProbePlan.Does) }{
+        .{ "SELECT a FROM t WHERE a IN (SELECT k FROM dim)", .keep },
+        .{ "SELECT a FROM t WHERE a NOT IN (SELECT k FROM dim)", .keep },
+        .{ "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE k = t.a AND name = t.b)", .keep },
+        .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM dim WHERE k = t.a AND rate < t.d)", .keep_if },
+        .{ "SELECT a FROM t JOIN dim ON a = k", .pair },
+        .{ "SELECT a FROM t LEFT JOIN dim ON a = k", .pair },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{});
+        const steps = plan.attempts[0].steps;
+        const probe = for (steps) |step| {
+            if (step.op == .probe) break step;
+        } else return error.NoProbe;
+        try t.expectEqual(want, std.meta.activeTag(probe.op.probe.does));
+        const held = steps[probe.op.probe.held().index()];
+        try t.expectEqual(want == .keep, held.op == .keys);
+        try t.expect(std.mem.indexOfScalar(c.StepId, probe.inputs, probe.op.probe.held()) != null);
+    }
+}
+
+test "plan: keys get their bits while they are read only if the footers say they lie close together" {
+    const Case = struct { rows: u64, bounds: ?c.Range, meaning: c.Meaning = .int64, key: []const u8 = "k", scan_all: bool = false, want: ?c.KeysPlan.Span = null };
+    const least = std.math.minInt(i64);
+    const span = struct {
+        fn of(lo: i64, hi: i64) c.Range {
+            return .{ .int = .{ .lower = lo, .upper = hi } };
+        }
+    }.of;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]Case{
+        .{ .rows = 10, .bounds = span(-5, 90), .want = .{ .lo = -5, .hi = 90 } },
+        // A bit for each value takes 1 MiB, and one more value than that.
+        .{ .rows = 10, .bounds = span(least, least + (8 << 20)), .want = .{ .lo = least, .hi = least + (8 << 20) } },
+        .{ .rows = 10, .bounds = span(0, (8 << 20) + 8) },
+        // Or a byte for each row of the file.
+        .{ .rows = 4 << 20, .bounds = span(0, 32 << 20), .want = .{ .lo = 0, .hi = 32 << 20 } },
+        .{ .rows = 4 << 20, .bounds = span(0, (32 << 20) + 8) },
+        .{ .rows = 10, .bounds = span(least, std.math.maxInt(i64)) },
+        .{ .rows = 10, .bounds = null },
+        .{ .rows = 10, .bounds = .{ .int = .{ .lower = 1, .upper = null } } },
+        .{ .rows = 10, .bounds = .{ .double = .{ .lower = 1, .upper = 2 } }, .meaning = .float64 },
+        // What is worked out can lie anywhere, and with --scan-all no footer is believed.
+        .{ .rows = 10, .bounds = span(1, 2), .key = "k + 1" },
+        .{ .rows = 10, .bounds = span(1, 2), .scan_all = true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const facts: [1]c.ColumnFacts = .{.{ .bounds = case.bounds }};
+        const field: c.Schema = &.{.{ .name = "k", .meaning = case.meaning }};
+        const sources: []const c.Source = &.{
+            .{ .name = "big", .schema = field },
+            .{ .name = "list", .schema = field, .facts = .{ .rows = case.rows, .columns = &facts } },
+        };
+        const column = struct {
+            fn of(id: usize) c.Bound.Relation {
+                return .{ .inputs = &.{}, .schema = &.{}, .does = .{ .source = .{ .id = .of(id), .columns = &.{.of(0)} } } };
+            }
+        }.of;
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const key = try programs.column(field, 0);
+        const right = if (std.mem.eql(u8, case.key, "k")) key else try programs.coerce(key, .float64);
+        var relations = [_]c.Bound.Relation{ column(0), column(1), undefined };
+        for (relations[0..2]) |*relation| relation.schema = field;
+        relations[2] = .{ .inputs = &.{ .of(0), .of(1) }, .schema = field, .does = .{ .join = .{
+            .kind = .semi,
+            .left_keys = &.{key},
+            .right_keys = &.{right},
+        } } };
+        const bound: c.Bound = .{ .sources = sources, .relations = &relations, .evaluator = undefined, .root = .of(2) };
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .scan_all = case.scan_all });
+        const keys = for (plan.attempts[0].steps) |step| {
+            if (step.op == .keys) break step.op.keys;
+        } else return error.NoKeys;
+        try t.expectEqual(case.want, keys.span);
+    }
 }
 
 test "plan: the largest counts of a text column are looked for by dictionary code first" {

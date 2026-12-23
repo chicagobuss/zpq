@@ -39,7 +39,7 @@ const steps = [_]c.Step{
     step(.{ .group = .{ .keys = &.{}, .totals = &.{} } }, &.{}),
     step(.{ .sort = .{} }, &.{.of(6)}),
     // 8 is a table of keys, and 9 reads only where those are
-    step(.{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } }, &.{}),
+    step(.{ .keys = .{ .keys = &.{.of(0)} } }, &.{}),
     step(.{ .read = .{ .source = .of(1), .columns = &.{.of(0)}, .cuts = &.{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
         .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },
@@ -309,10 +309,10 @@ pub const Bench = struct {
                 const room = if (bench.last_steps < bench.runs_out_after.len) bench.runs_out_after[bench.last_steps] else none;
                 break :made try InOrder.create(lease.allocator, workers, sort.limit orelse none, room, bench.holds);
             },
-            .group, .build => made: {
+            .group, .keys => made: {
                 bench.workers_of[0] = workers;
                 bench.lent[@min(1, bench.attempts.load(.monotonic))] = lease;
-                break :made try Sum.create(lease.allocator, workers, bench, plan.op == .build);
+                break :made try Sum.create(lease.allocator, workers, bench, plan.op == .keys);
             },
             else => return error.Unsupported,
         };
@@ -583,7 +583,7 @@ const Sum = struct {
     pub fn seal(s: *Sum) !c.Outcome {
         s.column = .{.{ .data = .{ .int = &s.total } }};
         const keys: c.KeySet = .{ .keys = .{ .int = &s.total } };
-        if (s.table) return .{ .sealed = .{ .lookup = .{ .rows = .{ .tiles = &.{} }, .index = s, .key_set = keys } } };
+        if (s.table) return .{ .sealed = .{ .keys = .{ .index = s, .key_set = keys } } };
         return .{ .sealed = .{ .groups = .{ .ctx = s, .len = 1, .gather = gather } } };
     }
     fn gather(ctx: *const anyopaque, indices: []const usize, _: c.Lease) anyerror!c.Tile {

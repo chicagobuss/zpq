@@ -275,6 +275,7 @@ pub const Step = struct {
         read: ReadPlan,
         rows: RowsPlan,
         group: GroupPlan,
+        keys: KeysPlan,
         build: BuildPlan,
         probe: ProbePlan,
         /// Always holds and seals rows. Empty keys preserve logical input order.
@@ -407,15 +408,42 @@ pub const Join = struct {
     right_keys: []const ProgramId,
     residual: ?ProgramId = null,
 
-    /// `key_slots` as in the plan.
-    pub fn build(j: Join, key_slots: []const ?usize) BuildPlan {
-        return .{ .keys = j.right_keys, .key_slots = key_slots };
-    }
-
-    pub fn probe(j: Join, table: StepId) ProbePlan {
-        return .{ .build = table, .keys = j.left_keys, .kind = j.kind, .residual = j.residual };
+    /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
+    /// compare each of them if one is NULL.
+    pub fn asksOnlyForKeys(j: Join) bool {
+        return j.residual == null and switch (j.kind) {
+            .inner, .left => false,
+            .semi, .anti => true,
+            .not_in => j.right_keys.len == 1,
+        };
     }
 };
+/// An earlier step, by what it seals. So a step that reads held rows can't be given a set of keys. Only what plans such
+/// a step makes one.
+pub fn Sealed(comptime What: type) type {
+    return struct {
+        step: StepId,
+
+        /// `products` are those of `step.inputs`.
+        pub fn from(sealed: @This(), step: Step, products: []const Product) !What {
+            for (step.inputs, products) |input, product| if (input == sealed.step) return switch (product) {
+                inline else => |it| if (@TypeOf(it) == What) it else error.UnexpectedProduct,
+            };
+            return error.ProductMissing;
+        }
+    };
+}
+/// Seals `Keys`.
+pub const KeysPlan = struct {
+    keys: []const ProgramId,
+    /// Where all keys lie, by the footers, if it takes little to have a bit for each value in between. Then no key is
+    /// held, not even while the rows are read.
+    span: ?Span = null,
+
+    /// Whole numbers, both ends included.
+    pub const Span = struct { lo: i64, hi: i64 };
+};
+/// Seals `Matches`.
 pub const BuildPlan = struct {
     keys: []const ProgramId,
     /// For each key the column of the step's input that it is, as that input stands here. Null for a key that has to
@@ -424,12 +452,33 @@ pub const BuildPlan = struct {
     key_slots: []const ?usize,
 };
 pub const ProbePlan = struct {
-    /// Probe consumes the sealed table even when its reader started early.
-    build: StepId,
     keys: []const ProgramId,
-    kind: Join.Kind,
-    /// Evaluate on candidate pairs (probe columns then build columns) before padding.
-    residual: ?ProgramId = null,
+    does: Does,
+
+    pub const Does = union(enum) {
+        /// A row stays or goes, by whether its key is there.
+        keep: struct { table: Sealed(Keys), when: When },
+        /// The same, by whether `also` is true for the row with any that has its key.
+        keep_if: struct { table: Sealed(Matches), when: When, also: ?ProgramId = null },
+        /// A row goes out once with each that has its key and that `also` is true for.
+        pair: struct { table: Sealed(Matches), unmatched: enum { drop, nulls }, also: ?ProgramId = null },
+    };
+    /// `not_in` is SQL's: a NULL on either side leaves the answer open, and then the row goes.
+    pub const When = enum { there, not_there, not_in };
+
+    pub fn also(plan: ProbePlan) ?ProgramId {
+        return switch (plan.does) {
+            .keep => null,
+            inline .keep_if, .pair => |does| does.also,
+        };
+    }
+
+    /// The step that holds the other side.
+    pub fn held(plan: ProbePlan) StepId {
+        return switch (plan.does) {
+            inline else => |does| does.table.step,
+        };
+    }
 };
 /// A column of a source as a query uses it.
 pub const ReadSlot = struct {
@@ -832,16 +881,26 @@ pub const GroupTable = struct {
     len: usize,
     gather: *const fn (*const anyopaque, []const usize, Lease) anyerror!Tile,
 };
-pub const JoinTable = struct {
+/// Asks a join's other side for the keys of a tile's rows, and says exactly which rows the join lets through. Each worker
+/// has its own for each read or probe, since it remembers what it found for the codes of a dictionary.
+pub const Lookup = struct {
+    ctx: *anyopaque,
+    /// `keys` are the key columns of `len` rows, by lane. They may be codes: within one `segment` a dictionary's id has
+    /// to mean the same values. `keep` has the lanes to ask for, a bit for each of the `len`, and then those that stay.
+    /// A lane that isn't asked for can hold anything.
+    ask: *const fn (ctx: *anyopaque, keys: []const Column, len: usize, segment: u64, keep: []u64) anyerror!void,
+};
+/// Which keys a join's other side has.
+pub const Keys = struct {
+    index: *const anyopaque, // private to the steps that make and ask it
+    /// What a read can leave out where a row without a partner is of no use: none if there is no key, all if nothing is
+    /// known. It says too little for NOT IN, which has to know of NULLs and whether there were rows.
+    key_set: KeySet = .all,
+};
+/// Which rows of a join's other side have which key, and the rows.
+pub const Matches = struct {
     rows: StoredRows,
-    index: *const anyopaque, // private to build/probe
-    /// Scalar WHERE NOT IN needs both facts after build filters and before
-    /// removing NULLs. A set with one NULL and an empty set have no keys.
-    build_empty: bool = false,
-    build_has_null: bool = false,
-    /// Conservative set of possible equality matches for a single probe key.
-    /// Use none for no matchable keys and all when no safe restriction is known.
-    /// Neither describes SQL NOT IN on its own. Keep the two facts above.
+    index: *const anyopaque, // private to build and probe
     key_set: KeySet = .all,
 };
 pub const ScalarValue = union(enum) {
@@ -852,7 +911,7 @@ pub const ScalarValue = union(enum) {
     double: f64,
     bytes: Text,
 };
-pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable, scalar: ScalarValue };
+pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, keys: Keys, matches: Matches, scalar: ScalarValue };
 /// A result that needs all input seals a product for a later arm to read,
 /// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };
@@ -1009,21 +1068,30 @@ test "equal sort keys keep segment order across reversed arrivals and fanout" {
     try std.testing.expectError(error.Overflow, earlier.position(1));
 }
 
-test "a physical join keeps the bound sides and the residual" {
-    const relation: Bound.Relation = .{
-        .inputs = &.{ .of(1), .of(2) },
-        .schema = &.{},
-        .does = .{ .join = .{ .kind = .left, .left_keys = &.{.of(7)}, .right_keys = &.{.of(9)}, .residual = .of(11) } },
+test "a step takes from an earlier one what that has sealed, and nothing else" {
+    const step: Step = .{ .relation = .of(0), .inputs = &.{ .of(4), .of(5) }, .schema = &.{}, .op = .{ .limit = .{} } };
+    const products: []const Product = &.{
+        .{ .keys = .{ .index = "keys" } },
+        .{ .matches = .{ .rows = .{ .tiles = &.{} }, .index = "matches" } },
     };
-    const join = relation.does.join;
-    const build = join.build(&.{3});
-    const probe = join.probe(.of(5));
-    try std.testing.expectEqual(ProgramId.of(9), build.keys[0]);
-    try std.testing.expectEqual(3, build.key_slots[0]);
-    try std.testing.expectEqual(ProgramId.of(7), probe.keys[0]);
-    try std.testing.expectEqual(StepId.of(5), probe.build);
-    try std.testing.expectEqual(.left, probe.kind);
-    try std.testing.expectEqual(ProgramId.of(11), probe.residual.?);
+    const keys: Sealed(Keys) = .{ .step = .of(4) };
+    const matches: Sealed(Matches) = .{ .step = .of(5) };
+    try std.testing.expectEqual(products[0].keys.index, (try keys.from(step, products)).index);
+    try std.testing.expectEqual(products[1].matches.index, (try matches.from(step, products)).index);
+    const no_rows: Sealed(Matches) = .{ .step = .of(4) };
+    try std.testing.expectError(error.UnexpectedProduct, no_rows.from(step, products));
+    const not_there: Sealed(Keys) = .{ .step = .of(3) };
+    try std.testing.expectError(error.ProductMissing, not_there.from(step, products));
+}
+
+test "a join asks only for keys if no held row can matter" {
+    const Kind = Join.Kind;
+    for (std.enums.values(Kind)) |kind| for ([_]?ProgramId{ null, .of(9) }) |rest| for ([_]usize{ 1, 2 }) |n| {
+        const keys: []const ProgramId = &.{ .of(1), .of(2) };
+        const join: Join = .{ .kind = kind, .left_keys = keys[0..n], .right_keys = keys[0..n], .residual = rest };
+        const want = rest == null and (kind == .semi or kind == .anti or (kind == .not_in and n == 1));
+        try std.testing.expectEqual(want, join.asksOnlyForKeys());
+    };
 }
 
 test "a number into one list is no number into another" {
@@ -1114,14 +1182,13 @@ test "reader metadata travels with the bound source without granting replay" {
 
 test "a sealed text build lends its key set directly to a column cut" {
     comptime {
-        const table: JoinTable = .{
-            .rows = .{ .tiles = &.{} },
+        const table: Keys = .{
             .index = "stub",
             .key_set = .{ .keys = .{ .bytes = &.{ "", "tea" } } },
         };
         const cut: Cut = .{ .column = .{ .id = .of(7), .set = table.key_set, .keep_null = false } };
         std.debug.assert(cut.column.set.keys.bytes[0].len == 0 and !cut.column.keep_null);
-        const unknown: JoinTable = .{ .rows = table.rows, .index = table.index };
+        const unknown: Keys = .{ .index = table.index };
         std.debug.assert(unknown.key_set == .all);
     }
 }

@@ -6,8 +6,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const K = @import("keys.zig");
 const R = @import("rows.zig");
-const Outline = @import("key_outline.zig").Outline;
-const Table = @import("key_table.zig").Table;
+const KeyIndex = @import("key_index.zig").KeyIndex;
 const Allocator = std.mem.Allocator;
 
 /// Read-only index over build rows ordered by input `Position`.
@@ -15,101 +14,46 @@ const Allocator = std.mem.Allocator;
 pub const JoinIndex = struct {
     allocator: Allocator,
     schema: C.Schema,
-    key_count: usize,
     row_count: usize,
-    rows_with_key: usize = 0,
-    distinct_keys: usize = 0,
-    has_null_key: bool = false,
     /// Always carries `schema.len` typed columns (even at 0 rows) so LEFT JOIN
     /// can gather NULL-padded rows without a separate empty-build path.
     payload_tile: C.Tile,
-    key_tile: C.Tile,
     tile_storage: [1]C.Tile,
     /// Gives a key its number.
-    finder: union(enum) { nothing, bits: K.Bits, table: Table } = .nothing,
+    keys: KeyIndex,
     /// Says which rows a number stands for.
     rows: K.Rows = .{},
     sorting: ?K.Sorting = null,
-    bounds: K.Bounds = .{},
-    outline: ?Outline = null,
-    key_set: C.KeySet = .all,
     workers: usize,
 
     /// `bounds` are those of the only key, if it is a plain column of whole numbers.
-    pub fn create(
-        alloc: Allocator,
-        schema: C.Schema,
-        key_count: usize,
-        payload_tile: C.Tile,
-        key_tile: C.Tile,
-        bounds: ?K.Bounds,
-        workers: usize,
-    ) !*JoinIndex {
+    pub fn create(alloc: Allocator, schema: C.Schema, payload_tile: C.Tile, keys: []const C.Column, bounds: ?K.Bounds, workers: usize) !*JoinIndex {
         const row_count = payload_tile.len;
         if (row_count >= K.none) return error.TooManyBuildRows;
-        if (row_count > 0 and key_tile.columns.len != key_count) return error.KeyCountMismatch;
-
         const idx = try alloc.create(JoinIndex);
+        errdefer alloc.destroy(idx);
         idx.* = .{
             .allocator = alloc,
             .schema = schema,
-            .key_count = key_count,
             .row_count = row_count,
             .payload_tile = payload_tile,
-            .key_tile = key_tile,
             .tile_storage = .{payload_tile},
-            .workers = @max(workers, 1),
+            .keys = try .init(alloc, keys, row_count, bounds, .numbers, workers),
+            .workers = workers,
         };
-        errdefer idx.deinit();
-        if (row_count == 0) return idx;
-        if (bounds) |all| {
-            idx.bounds = all;
-            idx.has_null_key = all.nulls;
-            if (all.rows == 0) return idx;
-            if (K.Bits.suit(all, Table.bytesFor(row_count))) {
-                idx.finder = .{ .bits = try .init(alloc, all, idx.workers) };
-                return idx;
-            }
-        }
-        idx.outline = try .init(alloc, key_tile.columns, bounds, idx.workers);
-        idx.finder = .{ .table = try .init(alloc, key_tile.columns, row_count, idx.workers) };
         return idx;
     }
 
     /// A worker's part of a round. True if there is another round, which begins when all are through with this one.
     pub fn fill(self: *JoinIndex, round: usize, share: K.Share) !bool {
-        const last_before_sorting = 3;
-        if (round > last_before_sorting) return self.sorting.?.round(round - last_before_sorting - 1, share, &self.rows);
-        switch (self.finder) {
-            .nothing => return false,
-            .bits => |*bits| switch (round) {
-                0 => bits.clear(share),
-                1 => bits.set(self.key_tile.columns[0], share),
-                2 => bits.count(share),
-                else => {
-                    bits.number(share);
-                    if (share.n > 0) return true;
-                    bits.len = bits.total();
-                    self.sorting = try .byBits(self.allocator, bits, self.key_tile.columns[0], self.bounds, self.workers, &self.rows);
-                },
-            },
-            .table => |*t| switch (round) {
-                0 => {
-                    t.clear(share);
-                    if (self.outline) |*outline| outline.clear(share);
-                },
-                1 => {
-                    t.insert(share);
-                    if (self.outline) |*outline| outline.add(share);
-                },
-                // Where no key has come twice, its number is its row.
-                2 => if (t.twice.load(.monotonic)) t.count(share) else return false,
-                else => {
-                    t.number(share);
-                    if (share.n == 0) self.sorting = try .byTable(self.allocator, t, self.workers, &self.rows);
-                },
-            },
-        }
+        if (round >= KeyIndex.rounds) return self.sorting.?.round(round - KeyIndex.rounds, share, &self.rows);
+        if (self.keys.fill(round, share)) return true;
+        if (round + 1 < KeyIndex.rounds) return false; // a key's number is its row
+        if (share.n == 0) self.sorting = switch (self.keys.finder) {
+            .nothing, .set => unreachable, // neither takes so many rounds
+            .bits => |*bits| try .byBits(self.allocator, bits, self.keys.keys[0], self.keys.bounds, self.workers, &self.rows),
+            .table => |*found| try .byTable(self.allocator, found, self.workers, &self.rows),
+        };
         return true;
     }
 
@@ -117,31 +61,16 @@ pub const JoinIndex = struct {
     pub fn finish(self: *JoinIndex) !void {
         if (self.sorting) |*sorting| sorting.deinit(self.allocator);
         self.sorting = null;
-        switch (self.finder) {
-            .nothing => {},
-            .bits => |*bits| {
-                self.rows_with_key = self.bounds.rows;
-                self.distinct_keys = bits.len;
-                self.key_set = .{ .membership = bits.membership() };
-            },
-            .table => |*t| {
-                self.rows_with_key = t.rowsWithKey();
-                self.distinct_keys = t.different();
-                self.has_null_key = self.rows_with_key < self.row_count;
-                if (self.outline) |*outline| self.key_set = try outline.finish(self.allocator, t, &self.rows);
-                t.finish(self.allocator);
-            },
-        }
-        if (self.distinct_keys == 0) self.key_set = .none;
+        try self.keys.finish(&self.rows);
     }
 
     /// Whether no two rows have the same key, so that nobody finds more than one.
     pub fn alone(self: *const JoinIndex) bool {
-        return self.distinct_keys == self.rows_with_key;
+        return self.keys.different == self.keys.with_key;
     }
 
     pub fn tupleMayEqual(self: *const JoinIndex, probe_key_cols: []const C.Column, probe_row: usize, b_row: usize) bool {
-        for (probe_key_cols, self.key_tile.columns) |pc, bc| {
+        for (probe_key_cols, self.keys.keys) |pc, bc| {
             const pv = R.value(pc, probe_row) orelse continue;
             const bv = R.value(bc, b_row) orelse continue;
             if (!pv.equal(bv)) return false;
@@ -149,28 +78,22 @@ pub const JoinIndex = struct {
         return true;
     }
 
-    pub fn table(self: *const JoinIndex) C.JoinTable {
+    pub fn sealed(self: *const JoinIndex) C.Matches {
         return .{
             .rows = .{ .tiles = if (self.row_count > 0) self.tile_storage[0..1] else &.{} },
             .index = self,
-            .build_empty = self.row_count == 0,
-            .build_has_null = self.has_null_key,
-            .key_set = self.key_set,
+            .key_set = self.keys.key_set,
         };
     }
 
-    pub fn fromTable(t: C.JoinTable) *const JoinIndex {
-        return @ptrCast(@alignCast(t.index));
+    pub fn of(matches: C.Matches) *const JoinIndex {
+        return @ptrCast(@alignCast(matches.index));
     }
 
     pub fn deinit(self: *JoinIndex) void {
         const alloc = self.allocator;
         if (self.sorting) |*sorting| sorting.deinit(alloc);
-        if (self.outline) |*outline| outline.deinit(alloc);
-        switch (self.finder) {
-            .nothing => {},
-            inline else => |*finder| finder.deinit(alloc),
-        }
+        self.keys.deinit();
         self.rows.deinit(alloc);
         alloc.destroy(self);
     }
@@ -181,7 +104,7 @@ fn madeForTest(schema: C.Schema, keys: *const [1]C.Column, rows: usize, workers:
     const tile: C.Tile = .{ .columns = keys, .len = rows };
     const key = keys[0];
     const bounds: ?K.Bounds = if (key.data == .int) .of(key.data.int, key.valid, 0, rows) else null;
-    const index: *JoinIndex = try .create(std.testing.allocator, schema, 1, tile, tile, bounds, workers);
+    const index: *JoinIndex = try .create(std.testing.allocator, schema, tile, keys, bounds, workers);
     errdefer index.deinit();
     var again = true;
     var round: usize = 0;
@@ -210,7 +133,7 @@ test "join index: few keys and many workers leave every search an end" {
         const index = try madeForTest(schema, &held, n, 32);
         defer index.deinit();
         var numbers: [2 * n]u32 = undefined;
-        index.finder.table.find(&index.rows, &.{.{ .data = .{ .bytes = &texts } }}, .of(&every), &numbers);
+        index.keys.finder.table.find(&index.rows, &.{.{ .data = .{ .bytes = &texts } }}, .of(&every), &numbers);
         for (numbers, 0..) |number, row| {
             const found = index.rows.of(number);
             try t.expectEqual(@intFromBool(row < n), found.len);
@@ -230,9 +153,9 @@ test "join index: a key's rows come in order, also when it has very many" {
     for ([_]usize{ 1, 3 }) |workers| {
         const index = try madeForTest(&.{.{ .name = "k", .meaning = .text }}, &key, n, workers);
         defer index.deinit();
-        try t.expectEqual(2, index.distinct_keys);
+        try t.expectEqual(2, index.keys.different);
         var numbers: [2]u32 = undefined;
-        index.finder.table.find(&index.rows, &key, .of(&.{ 0, 7 }), &numbers);
+        index.keys.finder.table.find(&index.rows, &key, .of(&.{ 0, 7 }), &numbers);
         var seen: usize = 0;
         for ([_]usize{ 0, 7 }, numbers) |row, number| {
             const found = index.rows.of(number);
@@ -262,10 +185,10 @@ test "join index: bits if they are small or no larger than a table, by all rows 
                 const column: [1]C.Column = .{.{ .data = .{ .int = keys } }};
                 const index = try madeForTest(schema, &column, rows, workers);
                 defer index.deinit();
-                try t.expectEqual(far < most, index.finder == .bits);
-                try t.expectEqual(rows, index.distinct_keys);
-                for (keys) |key| try t.expect(index.key_set.membership.mayContain(key, key));
-                try t.expect(!index.key_set.membership.mayContain(lo + most - 2, lo + most - 2));
+                try t.expectEqual(far < most, index.keys.finder == .bits);
+                try t.expectEqual(rows, index.keys.different);
+                for (keys) |key| try t.expect(index.keys.key_set.membership.mayContain(key, key));
+                try t.expect(!index.keys.key_set.membership.mayContain(lo + most - 2, lo + most - 2));
             }
         };
     }

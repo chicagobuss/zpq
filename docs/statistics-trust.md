@@ -15,6 +15,8 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
   keys the filtered dimension kept. The top-K cut (`... JOIN ... ORDER BY f.id LIMIT n`) reads only the probe row groups
   whose bounds can still reach the n-th key. Internally consistent but false bounds can change the result, as for row-group pruning. `--scan-all`
   turns both off, and `ZPQ_JOIN_TOPK=0` turns off the top-K cut.
+- **`IN` and `EXISTS`** on one integer or DATE key keep a bit for each value between the footer's bounds, if those are
+  close enough together. A key outside them ends the query with an error that says so; `--scan-all` runs it without them.
 - **Row-group pruning** uses footer/page statistics that pass type/order and consistency checks. Internally
   consistent but false bounds can still skip matching rows and change the result; `--scan-all` ignores statistics.
   See the [validation contract](output-format.md#validation-and-skipped-data).

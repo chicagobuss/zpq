@@ -206,14 +206,16 @@ const Planner = struct {
                 return from;
             },
             .join => |join| {
-                const right = relation.inputs[1];
-                const table = try p.phase(try p.arms(right), right, &.{}, .{ .build = join.build(try p.slotsOf(join.right_keys)) });
+                // Its other side comes first, since the reads of this one can already keep to its keys.
+                const does = try p.otherSide(join, relation.inputs[1]);
+                const probe: c.ProbePlan = .{ .keys = join.left_keys, .does = does };
+                const held = probe.held();
                 const from = try p.arms(relation.inputs[0]);
                 if (!p.scan_all and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                     const key = p.programs.of(join.left_keys[0]);
-                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .keys_of = table });
+                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .keys_of = held });
                 }
-                for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{table}, .{ .probe = join.probe(table) }));
+                for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{held}, .{ .probe = probe }));
                 return from;
             },
             .union_all => {
@@ -234,6 +236,49 @@ const Planner = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// The phase that seals what `join` has to know of its other side, and what is done with that.
+    fn otherSide(p: *Planner, join: c.Join, id: c.RelationId) !c.ProbePlan.Does {
+        const from = try p.arms(id);
+        if (join.asksOnlyForKeys()) {
+            const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = p.spanOf(id, join.right_keys) };
+            const keys: c.Sealed(c.Keys) = .{ .step = try p.phase(from, id, &.{}, .{ .keys = plan }) };
+            return .{ .keep = .{ .table = keys, .when = whenOf(join.kind) } };
+        }
+        const plan: c.BuildPlan = .{ .keys = join.right_keys, .key_slots = try p.slotsOf(join.right_keys) };
+        const matches: c.Sealed(c.Matches) = .{ .step = try p.phase(from, id, &.{}, .{ .build = plan }) };
+        return switch (join.kind) {
+            .inner => .{ .pair = .{ .table = matches, .unmatched = .drop, .also = join.residual } },
+            .left => .{ .pair = .{ .table = matches, .unmatched = .nulls, .also = join.residual } },
+            .semi, .anti, .not_in => .{ .keep_if = .{ .table = matches, .when = whenOf(join.kind), .also = join.residual } },
+        };
+    }
+
+    fn whenOf(kind: c.Join.Kind) c.ProbePlan.When {
+        return switch (kind) {
+            .semi => .there,
+            .anti => .not_there,
+            .not_in => .not_in,
+            .inner, .left => unreachable,
+        };
+    }
+
+    /// Between which values the only key of `id` lies, if it is a source's whole number and a bit for each value in
+    /// between takes little next to reading that source: no more than a byte for each of its rows, or 1 MiB. How many
+    /// rows a condition leaves isn't known by now, so the keys themselves may well take less.
+    fn spanOf(p: *const Planner, id: c.RelationId, keys: []const c.ProgramId) ?c.KeysPlan.Span {
+        if (p.scan_all or keys.len != 1) return null;
+        const key = p.programs.of(keys[0]);
+        if (key.does != .column) return null;
+        const place = p.origin(id, key.does.column) orelse return null;
+        const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
+        const bounds = factsOf(source, place.column).bounds orelse return null;
+        if (bounds != .int) return null;
+        const span: c.KeysPlan.Span = .{ .lo = bounds.int.lower orelse return null, .hi = bounds.int.upper orelse return null };
+        if (span.lo > span.hi) return null;
+        const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
+        return if (bytes <= @max(1 << 20, source.facts.?.rows orelse 0)) span else null;
     }
 
     fn arm(p: *Planner, from: c.StepId) ![]Draft {
@@ -751,7 +796,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .build, .sort, .limit, .window, .scalar => return true,
+            .read, .group, .keys, .build, .sort, .limit, .window, .scalar => return true,
         }
         return check.fails;
     }

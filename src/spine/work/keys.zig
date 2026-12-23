@@ -7,6 +7,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
 const Table = @import("key_table.zig").Table;
+const Wants = @import("key_index.zig").KeyIndex.Wants;
 const Allocator = std.mem.Allocator;
 
 /// The number of a key that isn't there.
@@ -82,71 +83,140 @@ pub const Bounds = struct {
     }
 };
 
-/// One bit for each value from the smallest to the largest key, and for every 64 of them how many keys come before.
-pub const Bits = struct {
+/// One bit for each value from the smallest to the largest key, or for each `1 << shift` of them.
+pub const Set = struct {
     lo: i64,
     /// How far the largest key is from the smallest.
     last: u64,
+    shift: u6 = 0,
     words: []u64,
+
+    /// So many bytes stay near one core. Up to there bits find a key several times faster than a table, however little
+    /// the table takes. The number is fixed, so that the choice is the same on every machine.
+    pub const near = 1 << 20;
+
+    /// Whether bits are the way to find these keys, if a table takes `table_bytes`. By the rows of all workers together,
+    /// never by what one of them has seen or by the memory that is left.
+    pub fn suits(bounds: Bounds, wants: Wants, table_bytes: u64) bool {
+        const each: u64 = switch (wants) {
+            .keys => @sizeOf(u64),
+            .numbers => @sizeOf(u64) + @sizeOf(u32),
+        };
+        return wordsFor(@bitCast(bounds.hi -% bounds.lo), 0) * each <= @max(near, table_bytes);
+    }
+
+    fn wordsFor(last: u64, shift: u6) u64 {
+        return (last >> shift) / 64 + 1;
+    }
+
+    pub fn init(allocator: Allocator, lo: i64, hi: i64) !Set {
+        std.debug.assert(lo <= hi);
+        const last: u64 = @bitCast(hi -% lo);
+        return .{ .lo = lo, .last = last, .words = try allocator.alloc(u64, @intCast(wordsFor(last, 0))) };
+    }
+
+    /// With as many values to a bit as it takes to need no more than `most` bits, a power of two. So it says only that a
+    /// key may be there.
+    pub fn initCoarse(allocator: Allocator, lo: i64, hi: i64, most: u64) !Set {
+        const last: u64 = @bitCast(hi -% lo);
+        const shift: u6 = @intCast((64 - @as(u7, @clz(last))) -| std.math.log2_int(u64, most));
+        return .{ .lo = lo, .last = last, .shift = shift, .words = try allocator.alloc(u64, @intCast(wordsFor(last, shift))) };
+    }
+
+    pub fn deinit(s: *Set, allocator: Allocator) void {
+        allocator.free(s.words);
+        s.* = undefined;
+    }
+
+    pub fn clear(s: *const Set, share: Share) void {
+        const from, const to = share.part(s.words.len);
+        @memset(s.words[from..to], 0);
+    }
+
+    /// Adds the keys of a worker's share of the rows.
+    pub fn addShare(s: *const Set, keys: C.Column, share: Share) void {
+        const from, const to = share.part(keys.data.int.len);
+        const held: Held = .{ .keys = keys.data.int[from..], .valid = keys.valid, .from = from };
+        _ = s.add(held, to - from, share.of == 1) orelse unreachable; // the bounds are those of all these keys
+    }
+
+    const Held = struct {
+        keys: []const i64,
+        valid: []const u64,
+        from: usize,
+
+        inline fn at(h: Held, i: usize) ?i64 {
+            return if (R.valid(h.valid, h.from + i)) h.keys[i] else null;
+        }
+    };
+
+    /// Adds the `n` keys that `keys` has one after another, while other workers add theirs unless it is `alone`. A NULL is
+    /// left out. How many there were, or null if one lies outside.
+    pub fn add(s: *const Set, keys: anytype, n: usize, alone: bool) ?usize {
+        var at: usize = 0;
+        var new: u64 = 0;
+        var there: usize = 0;
+        for (0..n) |i| {
+            const key = keys.at(i) orelse continue;
+            const place: u64 = @bitCast(key -% s.lo);
+            if (place > s.last) return null;
+            there += 1;
+            const bit = place >> s.shift;
+            const word: usize = @intCast(bit / 64);
+            if (word != at) {
+                addBits(&s.words[at], new, alone);
+                at = word;
+                new = 0;
+            }
+            new |= @as(u64, 1) << @truncate(bit);
+        }
+        addBits(&s.words[at], new, alone);
+        return there;
+    }
+
+    pub inline fn has(s: *const Set, key: i64) bool {
+        // A key below the smallest one wraps around to beyond the largest.
+        const place: u64 = @bitCast(key -% s.lo);
+        const inside = place <= s.last;
+        const bit = (if (inside) place else 0) >> s.shift;
+        return inside and s.words[@intCast(bit / 64)] >> @truncate(bit) & 1 != 0;
+    }
+
+    /// For a reader, which may leave out what isn't in it.
+    pub fn membership(s: *const Set) C.Membership {
+        return .{ .dense = .{ .base = s.lo, .bits = s.words, .shift = s.shift } };
+    }
+};
+
+/// The same, and for every 64 values how many keys come before. That gives each key a number.
+pub const Bits = struct {
+    set: Set,
     before: []u32,
     /// By worker, how many keys are in its share.
     counts: []usize,
     /// Of all shares. Known once every worker has counted.
     len: usize = 0,
 
-    /// So many bytes stay near one core. Up to there bits find a key several times faster than a table, however little
-    /// the table takes. The number is fixed, so that the choice is the same on every machine.
-    const near = 1 << 20;
-
-    /// Whether they are the way to find these keys, if a table takes `table_bytes`. By the rows of all workers together,
-    /// never by what one of them has seen or by the memory that is left.
-    pub fn suit(bounds: Bounds, table_bytes: u64) bool {
-        return wordsFor(bounds) * (@sizeOf(u64) + @sizeOf(u32)) <= @max(near, table_bytes);
-    }
-
-    fn wordsFor(bounds: Bounds) u64 {
-        std.debug.assert(bounds.rows > 0);
-        return @as(u64, @bitCast(bounds.hi -% bounds.lo)) / 64 + 1;
-    }
-
     pub fn init(allocator: Allocator, bounds: Bounds, workers: usize) !Bits {
-        const n: usize = @intCast(wordsFor(bounds));
-        const words = try allocator.alloc(u64, n);
-        errdefer allocator.free(words);
-        const before = try allocator.alloc(u32, n);
+        var set: Set = try .init(allocator, bounds.lo, bounds.hi);
+        errdefer set.deinit(allocator);
+        const before = try allocator.alloc(u32, set.words.len);
         errdefer allocator.free(before);
-        return .{
-            .lo = bounds.lo,
-            .last = @bitCast(bounds.hi -% bounds.lo),
-            .words = words,
-            .before = before,
-            .counts = try allocator.alloc(usize, workers),
-        };
+        return .{ .set = set, .before = before, .counts = try allocator.alloc(usize, workers) };
     }
 
     pub fn deinit(b: *Bits, allocator: Allocator) void {
-        allocator.free(b.words);
+        b.set.deinit(allocator);
         allocator.free(b.before);
         allocator.free(b.counts);
         b.* = undefined;
     }
 
-    /// The first round.
-    pub fn clear(b: *const Bits, share: Share) void {
-        const from, const to = share.part(b.words.len);
-        @memset(b.words[from..to], 0);
-    }
-
-    /// The second round: each worker sets the keys of its share of the rows.
-    pub fn set(b: *const Bits, keys: C.Column, share: Share) void {
-        setBits(b.words, b.lo, 0, keys, share);
-    }
-
-    /// The third round.
+    /// The first round after all keys are in the set.
     pub fn count(b: *const Bits, share: Share) void {
-        const from, const to = share.part(b.words.len);
+        const from, const to = share.part(b.set.words.len);
         var n: usize = 0;
-        for (b.words[from..to]) |word| n += @popCount(word);
+        for (b.set.words[from..to]) |word| n += @popCount(word);
         b.counts[share.n] = n;
         for (b.counts[share.of..]) |*rest| rest.* = 0;
     }
@@ -157,67 +227,43 @@ pub const Bits = struct {
         return n;
     }
 
-    /// The fourth round, after which `find` may be asked.
+    /// The second one, after which `find` may be asked.
     pub fn number(b: *const Bits, share: Share) void {
-        const from, const to = share.part(b.words.len);
+        const from, const to = share.part(b.set.words.len);
         var n: usize = 0;
         for (b.counts[0..share.n]) |each| n += each;
-        for (b.words[from..to], b.before[from..to]) |word, *before| {
+        for (b.set.words[from..to], b.before[from..to]) |word, *before| {
             before.* = @intCast(n);
             n += @popCount(word);
         }
     }
 
-    pub inline fn find(b: *const Bits, key: i64) u32 {
-        // A key below the smallest one wraps around to beyond the largest.
-        const place: u64 = @bitCast(key -% b.lo);
-        if (place > b.last) return none;
+    /// Of a key that is there.
+    pub inline fn numberOf(b: *const Bits, key: i64) u32 {
+        const place: u64 = @bitCast(key -% b.set.lo);
         const at: usize = @intCast(place / 64);
-        const word = b.words[at];
-        const bit = @as(u64, 1) << @truncate(place);
-        const n = b.before[at] + @popCount(word & (bit - 1));
-        return if (word & bit != 0) n else none;
+        const lower = (@as(u64, 1) << @truncate(place)) - 1;
+        return b.before[at] + @popCount(b.set.words[at] & lower);
     }
 
-    /// Soon `find` will be asked for this one.
+    /// Soon `numberOf` will be asked for this one.
     pub inline fn fetch(b: *const Bits, key: i64) void {
-        const place: u64 = @bitCast(key -% b.lo);
-        if (place > b.last) return;
-        @prefetch(&b.words[@intCast(place / 64)], .{});
+        const place: u64 = @bitCast(key -% b.set.lo);
+        if (place > b.set.last) return;
+        @prefetch(&b.set.words[@intCast(place / 64)], .{});
         @prefetch(&b.before[@intCast(place / 64)], .{});
     }
 
-    /// For a reader, which may leave out what isn't in it.
+    /// As the set's, but of keys without a gap only the ends.
     pub fn membership(b: *const Bits) C.Membership {
-        const hi: i64 = b.lo +% @as(i64, @bitCast(b.last));
-        if (b.last == b.len - 1) return .{ .range = .{ .lo = b.lo, .hi = hi } };
-        return .{ .dense = .{ .base = b.lo, .bits = b.words } };
+        const hi: i64 = b.set.lo +% @as(i64, @bitCast(b.set.last));
+        return if (b.set.last == b.len - 1) .{ .range = .{ .lo = b.set.lo, .hi = hi } } else b.set.membership();
     }
 };
 
-/// Sets the bit of each key in a worker's share of the rows, one for `1 << shift` values from `lo` on.
-pub fn setBits(words: []u64, lo: i64, shift: u6, column: C.Column, share: Share) void {
-    const keys = column.data.int;
-    const from, const to = share.part(keys.len);
-    var at: usize = 0;
-    var new: u64 = 0;
-    for (keys[from..to], from..) |key, row| {
-        if (!R.valid(column.valid, row)) continue;
-        const place = @as(u64, @bitCast(key -% lo)) >> shift;
-        const word: usize = @intCast(place / 64);
-        if (word != at) {
-            addBits(&words[at], new, share);
-            at = word;
-            new = 0;
-        }
-        new |= @as(u64, 1) << @truncate(place);
-    }
-    addBits(&words[at], new, share);
-}
-
 /// Keys that come again and again are only read, or all workers would wait for the same few words.
-inline fn addBits(word: *u64, new: u64, share: Share) void {
-    if (share.of == 1) {
+inline fn addBits(word: *u64, new: u64, alone: bool) void {
+    if (alone) {
         word.* |= new;
     } else if (@atomicLoad(u64, word, .monotonic) & new != new) {
         _ = @atomicRmw(u64, word, .Or, new, .monotonic);
@@ -274,7 +320,7 @@ const From = union(enum) {
         valid: []const u64,
 
         inline fn numberOf(b: @This(), row: usize) u32 {
-            return if (R.valid(b.valid, row)) b.bits.find(b.keys[row]) else none;
+            return if (R.valid(b.valid, row)) b.bits.numberOf(b.keys[row]) else none;
         }
         inline fn fetch(b: @This(), row: usize) void {
             b.bits.fetch(b.keys[row]);
@@ -391,7 +437,7 @@ pub const Sorting = struct {
         var number: ?u32 = null;
         for (from..to) |row| {
             if (row > 0 and keys[row] == keys[row - 1]) continue;
-            number = if (number) |before| before + 1 else s.from.bits.bits.find(keys[row]);
+            number = if (number) |before| before + 1 else s.from.bits.bits.numberOf(keys[row]);
             rows.first[number.?] = @intCast(row);
         }
     }
@@ -480,8 +526,8 @@ fn fillForTest(allocator: Allocator, column: C.Column, workers: usize) !struct {
     for (0..4) |round| for (0..workers) |n| {
         const share: Share = .{ .n = n, .of = workers };
         switch (round) {
-            0 => bits.clear(share),
-            1 => bits.set(column, share),
+            0 => bits.set.clear(share),
+            1 => bits.set.addShare(column, share),
             2 => bits.count(share),
             else => bits.number(share),
         }
@@ -548,19 +594,46 @@ test "keys: every key finds its rows in the order of the input, whatever order t
             try t.expectEqual(shape.once or shape.rows == 1, rows.first.len == 0);
             var each = want.iterator();
             while (each.next()) |entry| {
-                const found = rows.of(bits.find(entry.key_ptr.*));
+                try t.expect(bits.set.has(entry.key_ptr.*));
+                const found = rows.of(bits.numberOf(entry.key_ptr.*));
                 try t.expectEqual(entry.value_ptr.items.len, found.len);
                 for (entry.value_ptr.items, found.first..) |row, place| try t.expectEqual(row, rows.at(place));
                 try t.expect(bits.membership().mayContain(entry.key_ptr.*, entry.key_ptr.*));
             }
             for ([_]i64{ lo -% 1, lo +% 200_000, std.math.minInt(i64), std.math.maxInt(i64), 0 }) |key| {
                 if (want.contains(key)) continue;
-                try t.expectEqual(none, bits.find(key));
-                try t.expectEqual(0, rows.of(bits.find(key)).len);
+                try t.expect(!bits.set.has(key));
                 try t.expect(!bits.membership().mayContain(key, key));
             }
         }
     };
+}
+
+test "keys: a set says exactly which keys are there, and no key outside gets in" {
+    const t = std.testing;
+    const All = struct {
+        keys: []const ?i64,
+        fn at(all: @This(), i: usize) ?i64 {
+            return all.keys[i];
+        }
+    };
+    const least = std.math.minInt(i64);
+    const most = std.math.maxInt(i64);
+    for ([_][2]i64{ .{ least, least + 200 }, .{ -100, 100 }, .{ most - 200, most } }) |ends| {
+        const lo, const hi = ends;
+        var set: Set = try .init(t.allocator, lo, hi);
+        defer set.deinit(t.allocator);
+        set.clear(.{ .n = 0, .of = 1 });
+        try t.expectEqual(4, set.add(All{ .keys = &.{ lo, null, lo + 64, lo + 65, hi } }, 5, false));
+        for (0..201) |i| {
+            const key = lo + @as(i64, @intCast(i));
+            try t.expectEqual(i == 0 or i == 64 or i == 65 or i == 200, set.has(key));
+        }
+        for ([_]i64{ lo -% 1, hi +% 1, least + 1000, most - 1000, 5000 }) |key| {
+            try t.expect(!set.has(key));
+            try t.expectEqual(null, set.add(All{ .keys = &.{ lo, key } }, 2, true));
+        }
+    }
 }
 
 test "keys: workers that set bits in the same words lose none" {
@@ -572,9 +645,9 @@ test "keys: workers that set bits in the same words lose none" {
     const bounds: Bounds = .of(keys, &.{}, 0, keys.len);
     var bits: Bits = try .init(t.allocator, bounds, 4);
     defer bits.deinit(t.allocator);
-    bits.clear(.{ .n = 0, .of = 1 });
+    bits.set.clear(.{ .n = 0, .of = 1 });
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Bits.set, .{ &bits, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
+    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Set.addShare, .{ &bits.set, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
     for (threads) |thread| thread.join();
-    for (bits.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
+    for (bits.set.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
 }

@@ -244,6 +244,14 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 18_610,
         } },
+        .join_sets_bits => .{ .by = .{
+            .sql = "SELECT count(*) AS n FROM " ++ T ++ "orders.parquet' o WHERE EXISTS (SELECT 1 FROM " ++ T ++
+                "lineitem.parquet' l WHERE l.l_orderkey = o.o_orderkey)",
+            .answer =
+            \\{"n":1500}
+            ,
+            .rows = 6000,
+        } },
     };
 }
 

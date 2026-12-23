@@ -6,6 +6,9 @@ const shapes = @import("../shapes.zig");
 const join = @import("join.zig");
 const rows = @import("rows.zig");
 const JoinIndex = @import("join_table.zig").JoinIndex;
+const KeyIndex = @import("key_index.zig").KeyIndex;
+const join_keep = @import("join_keep.zig");
+const join_span = @import("join_span.zig");
 const A = std.mem.Allocator;
 const t = std.testing;
 
@@ -47,7 +50,8 @@ fn isLess(a: ?rows.Value, b: ?rows.Value) ?bool {
     return (a orelse return null).int < (b orelse return null).int;
 }
 
-const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false };
+/// `span`: the keys that are asked for got their bits while they were read.
+const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false, span: bool = false };
 const plans = plans: {
     var out: []const Plan = &.{};
     for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } }) |keys| {
@@ -57,6 +61,9 @@ const plans = plans: {
     }
     for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| {
         out = out ++ [_]Plan{.{ .kind = how, .keys = &.{name}, .rest = true }};
+    }
+    for ([_]c.Join.Kind{ .semi, .anti, .not_in }) |how| {
+        out = out ++ [_]Plan{.{ .kind = how, .keys = &.{kind}, .span = true }};
     }
     break :plans out;
 };
@@ -138,18 +145,47 @@ fn idsOf(comptime keys: []const usize) []const c.ProgramId {
 
 const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
 
-fn startBuild(comptime keys: []const usize, workers: usize) !c.RunningStep {
-    comptime var slots: []const ?usize = &.{};
-    inline for (keys) |key| slots = slots ++ [_]?usize{key};
-    const op: c.BuildPlan = .{ .keys = comptime idsOf(keys), .key_slots = slots };
-    return join.startBuild(
-        .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = op } },
-        &.{},
-        lease,
-        workers,
-        evaluator,
-    );
-}
+/// What a join holds of its other side: the rows, or only the keys.
+const Held = struct {
+    rows: c.RunningStep,
+    keys: c.RunningStep,
+    /// The keys as if a footer had said where they lie, if they lie close together.
+    span: ?c.RunningStep,
+
+    fn start(comptime keys: []const usize, workers: usize) !Held {
+        comptime var slots: []const ?usize = &.{};
+        inline for (keys) |key| slots = slots ++ [_]?usize{key};
+        const ids = comptime idsOf(keys);
+        const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = .{ .keys = ids, .key_slots = slots } } };
+        const all = try join.startBuild(step, &.{}, lease, workers, evaluator);
+        errdefer all.deinit(all.ctx);
+        var only = step;
+        only.op = .{ .keys = .{ .keys = ids } };
+        const some = try join.startBuild(only, &.{}, lease, workers, evaluator);
+        errdefer some.deinit(some.ctx);
+        only.op.keys.span = .{ .lo = -5, .hi = 2000 };
+        const close = keys.len == 1 and keys[0] == kind;
+        return .{ .rows = all, .keys = some, .span = if (close) try join_span.start(only, &.{}, lease, workers, evaluator) else null };
+    }
+
+    fn deinit(h: Held) void {
+        h.rows.deinit(h.rows.ctx);
+        h.keys.deinit(h.keys.ctx);
+        if (h.span) |span| span.deinit(span.ctx);
+    }
+
+    fn take(h: Held, workers: usize, tile: c.Tile) !void {
+        try collect(h.rows, workers, tile);
+        try collect(h.keys, workers, tile);
+        if (h.span) |span| try collect(span, workers, tile);
+    }
+
+    /// The products of steps 0, 1 and 2. Without a span the last one is that of step 1 again.
+    fn sealed(h: Held, workers: usize) !Products {
+        const keys = try seal(h.keys, workers);
+        return .{ try seal(h.rows, workers), keys, if (h.span) |span| try seal(span, workers) else keys };
+    }
+};
 
 fn collect(step: c.RunningStep, workers: usize, tile: c.Tile) !void {
     const worker = step.worker(step.ctx, tile.segment % workers);
@@ -157,7 +193,7 @@ fn collect(step: c.RunningStep, workers: usize, tile: c.Tile) !void {
 }
 
 /// The workers take turns, each with its part of a round.
-fn seal(step: c.RunningStep, workers: usize) !c.JoinTable {
+fn seal(step: c.RunningStep, workers: usize) !c.Product {
     var again = true;
     while (again) {
         again = false;
@@ -166,8 +202,10 @@ fn seal(step: c.RunningStep, workers: usize) !c.JoinTable {
             again = try worker.drain(worker.ctx) == .again or again;
         }
     }
-    return (try step.seal(step.ctx)).sealed.lookup;
+    return (try step.seal(step.ctx)).sealed;
 }
+
+const Products = [3]c.Product;
 
 const Probe = struct {
     step: c.RunningStep,
@@ -178,21 +216,34 @@ const Probe = struct {
     done: usize = 0,
 
     /// It hands out few rows at once, so that it has to go on in the middle of a block and among one row's partners.
-    fn start(comptime plan: Plan, table: c.JoinTable, want: []const Pair, probe: c.Tile, build: c.Tile) !Probe {
+    fn start(comptime plan: Plan, held: Products, want: []const Pair, probe: c.Tile, build: c.Tile) !Probe {
         const both = plan.kind == .inner or plan.kind == .left;
-        const op: c.ProbePlan = .{
-            .build = .of(0),
-            .keys = comptime idsOf(plan.keys),
-            .kind = plan.kind,
-            .residual = if (plan.rest) rest else null,
+        const keys = comptime idsOf(plan.keys);
+        const also = if (plan.rest) rest else null;
+        const bound: c.Join = .{ .kind = plan.kind, .left_keys = keys, .right_keys = keys, .residual = also };
+        const rows_of: c.Sealed(c.Matches) = .{ .step = .of(0) };
+        const when: c.ProbePlan.When = switch (plan.kind) {
+            .anti => .not_there,
+            .not_in => .not_in,
+            else => .there,
         };
-        const step = try join.startProbeWith(.{
-            .relation = .of(1),
-            .inputs = &.{.of(0)},
+        const op: c.ProbePlan = .{ .keys = keys, .does = if (bound.asksOnlyForKeys())
+            .{ .keep = .{ .table = .{ .step = .of(if (plan.span) 2 else 1) }, .when = when } }
+        else if (both)
+            .{ .pair = .{ .table = rows_of, .unmatched = if (plan.kind == .left) .nulls else .drop, .also = also } }
+        else
+            .{ .keep_if = .{ .table = rows_of, .when = when, .also = also } } };
+        const step: c.Step = .{
+            .relation = .of(3),
+            .inputs = &.{ .of(0), .of(1), .of(2) },
             .schema = if (both) schema ++ schema else schema,
             .op = .{ .probe = op },
-        }, &.{.{ .lookup = table }}, lease, 1, evaluator, 700);
-        return .{ .step = step, .plan = plan, .want = want, .probe = probe, .build = build };
+        };
+        const running = if (op.does == .keep)
+            try join_keep.start(step, &held, lease, 1, evaluator)
+        else
+            try join.startProbeWith(step, &held, lease, 1, evaluator, 700);
+        return .{ .step = running, .plan = plan, .want = want, .probe = probe, .build = build };
     }
 
     fn take(p: *Probe, tile: c.Tile) !void {
@@ -236,9 +287,15 @@ const Probe = struct {
 
 const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } };
 
-fn tableOf(tables: [key_sets.len]c.JoinTable, keys: []const usize) c.JoinTable {
+fn tableOf(tables: [key_sets.len]Products, keys: []const usize) Products {
     return for (key_sets, tables) |some, table| {
         if (std.mem.eql(usize, some, keys)) break table;
+    } else unreachable;
+}
+
+fn formOf(said: shapes.Said) usize {
+    return for (shapes.Said.all, 0..) |form, i| {
+        if (std.meta.eql(form, said)) break i;
     } else unreachable;
 }
 
@@ -259,20 +316,21 @@ test "spine join: the same rows find each other in whatever way tiles say either
         var want: [plans.len][]const Pair = undefined;
         for (plans, &want) |plan, *pairs| pairs.* = try pairsOf(arena.allocator(), plan, probe, build);
 
-        var steps: [key_sets.len]c.RunningStep = undefined;
-        var tables: [key_sets.len]c.JoinTable = undefined;
+        var steps: [key_sets.len]Held = undefined;
+        var tables: [key_sets.len]Products = undefined;
         inline for (key_sets, &steps, &tables) |keys, *step, *table| {
-            step.* = try startBuild(keys, 1);
-            if (build.len > 0) try collect(step.*, 1, build);
-            table.* = try seal(step.*, 1);
+            step.* = try .start(keys, 1);
+            if (build.len > 0) try step.take(1, build);
+            table.* = try step.sealed(1);
             // A row that can find only one other goes on in its tile, and any other in a tile of pairs.
-            const index = JoinIndex.fromTable(table.*);
+            const index: *const JoinIndex = .of(table[0].matches);
             try t.expectEqual(other == .one_each or other == .empty, index.alone());
             // Whole numbers have to be close together to have a bit each.
             const close = keys.len == 1 and keys[0] == kind and build.len > 0;
-            try t.expectEqual(close, index.finder == .bits);
+            try t.expectEqual(close, index.keys.finder == .bits);
+            try t.expectEqual(close, KeyIndex.of(table[1].keys).finder == .set);
         }
-        defer for (steps) |step| step.deinit(step.ctx);
+        defer for (steps) |step| step.deinit();
 
         var ways: shapes.Ways = try .init(t.allocator, probe);
         defer ways.deinit();
@@ -288,9 +346,7 @@ test "spine join: the same rows find each other in whatever way tiles say either
                 shapes.forget();
                 try one.take(tile);
                 const said = way.said(tile_no, one.plan.keys[0]);
-                const form = for (shapes.Said.all, 0..) |form, i| {
-                    if (std.meta.eql(form, said)) break i;
-                } else unreachable;
+                const form = formOf(said);
                 for (paths, &seen) |path, *its| if (shapes.rowsBy(path) > 0) {
                     its[form][@backingInt(way.keep(tile_no))] = true;
                 };
@@ -301,15 +357,10 @@ test "spine join: the same rows find each other in whatever way tiles say either
             }
         }
     };
-    for (paths, seen) |path, its| for (shapes.Said.all, its) |said, by_keep| {
-        if (path == .join_by_code and said.data != .codes) continue;
-        for (by_keep, std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
-            std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
-            return error.TestUnexpectedResult;
-        };
-    };
+    for (paths, seen) |path, its| try expectAll(path, its);
 
     // Now the side that is collected.
+    var sets_bits: Seen = @splat(@splat(false));
     for (std.enums.values(Example)) |which| {
         errdefer std.debug.print("build {t}\n", .{which});
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -323,12 +374,17 @@ test "spine join: the same rows find each other in whatever way tiles say either
         var workers: usize = 1;
         while (ways.next()) |way| : (workers = 4 - workers) {
             errdefer way.print();
-            var steps: [key_sets.len]c.RunningStep = undefined;
-            var tables: [key_sets.len]c.JoinTable = undefined;
-            inline for (key_sets, &steps) |keys, *step| step.* = try startBuild(keys, workers);
-            defer for (steps) |step| step.deinit(step.ctx);
-            while (try way.next()) |tile| for (steps) |step| try collect(step, workers, tile);
-            for (steps, &tables) |step, *table| table.* = try seal(step, workers);
+            var steps: [key_sets.len]Held = undefined;
+            var tables: [key_sets.len]Products = undefined;
+            inline for (key_sets, &steps) |keys, *step| step.* = try .start(keys, workers);
+            defer for (steps) |step| step.deinit();
+            var tile_no: usize = 0;
+            while (try way.next()) |tile| : (tile_no += 1) {
+                shapes.forget();
+                for (steps) |step| try step.take(workers, tile);
+                if (shapes.rowsBy(.join_sets_bits) > 0) sets_bits[formOf(way.said(tile_no, kind))][@backingInt(way.keep(tile_no))] = true;
+            }
+            for (steps, &tables) |step, *table| table.* = try step.sealed(workers);
             inline for (plans, want) |plan, pairs| {
                 errdefer std.debug.print("plan {any}\n", .{plan});
                 var one: Probe = try .start(plan, tableOf(tables, plan.keys), pairs, probe, build);
@@ -337,5 +393,37 @@ test "spine join: the same rows find each other in whatever way tiles say either
                 try t.expectEqual(pairs.len, one.done);
             }
         }
+    }
+    try expectAll(.join_sets_bits, sets_bits);
+}
+
+fn expectAll(path: shapes.Path, seen: Seen) !void {
+    for (shapes.Said.all, seen) |said, by_keep| {
+        if (path == .join_by_code and said.data != .codes) continue;
+        for (by_keep, std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
+            std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
+            return error.TestUnexpectedResult;
+        };
+    }
+}
+
+test "spine join: a key outside of what the footers say is an error, whatever the join asks for" {
+    const step: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = schema[kind..][0..1],
+        .op = .{ .keys = .{ .keys = &.{.of(0)}, .span = .{ .lo = 10, .hi = 20 } } },
+    };
+    for ([_]i64{ 9, 21, std.math.minInt(i64) }) |outside| {
+        const span = try join_span.start(step, &.{}, lease, 1, evaluator);
+        defer span.deinit(span.ctx);
+        // In a lane that is left out, or where it is NULL, it is no key.
+        const tile: c.Tile = .{ .len = 3, .keep = &.{0b101}, .columns = &.{
+            .{ .valid = &.{0b011}, .data = .{ .int = &.{ 20, outside, outside } } },
+        } };
+        try collect(span, 1, tile);
+        var other = tile;
+        other.keep = &.{};
+        try t.expectError(error.StatisticsMismatch, collect(span, 1, other));
     }
 }

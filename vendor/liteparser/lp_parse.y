@@ -430,16 +430,16 @@ multiselect_op(A) ::= EXCEPT.            {A = LP_COMPOUND_EXCEPT;}
 multiselect_op(A) ::= INTERSECT.         {A = LP_COMPOUND_INTERSECT;}
 
 oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
-                 groupby_opt(P) having_opt(Q)
+                 groupby_opt(P) having_opt(Q) qualify_opt(U)
                  orderby_opt(Z) limit_opt(L). {
   A = lp_make_select(ctx, D, W, X, Y, P.list, Q, Z, L);
-  if(A) A->u.select.group_by_all = P.all;
+  if(A) { A->u.select.group_by_all = P.all; A->u.select.qualify = U; }
 }
 oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
-                 groupby_opt(P) having_opt(Q) window_clause(R)
+                 groupby_opt(P) having_opt(Q) window_clause(R) qualify_opt(U)
                  orderby_opt(Z) limit_opt(L). {
   A = lp_make_select_with_window(ctx, D, W, X, Y, P.list, Q, R, Z, L);
-  if(A) A->u.select.group_by_all = P.all;
+  if(A) { A->u.select.group_by_all = P.all; A->u.select.qualify = U; }
 }
 
 // VALUES clause
@@ -719,6 +719,11 @@ groupby_opt(A) ::= GROUP BY ALL.           {A.list = 0; A.all = 1;}
 %type having_opt {LpNode*}
 having_opt(A) ::= .                {A = 0;}
 having_opt(A) ::= HAVING expr(X).  {A = X;}
+
+// QUALIFY: which rows stay once the window functions are known
+%type qualify_opt {LpNode*}
+qualify_opt(A) ::= .                {A = 0;}
+qualify_opt(A) ::= QUALIFY expr(X). {A = X;}
 
 // LIMIT
 %type limit_opt {LpNode*}

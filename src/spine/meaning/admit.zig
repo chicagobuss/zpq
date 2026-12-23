@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const parse_admit = @import("../../core/expr/parse_admit.zig");
+const lp = @import("liteparser_c");
 const tree = @import("tree.zig");
 
 pub const Admit = parse_admit.Admit;
@@ -19,6 +20,7 @@ pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, 
         &message,
         admit,
         report,
+        lp.LP_CLAUSE_QUALIFY,
     );
     if (statements == null or statements.*.count == 0) {
         if (message) |m| parse_admit.emitRedacted(report, "sql parse error: {s}\n", .{std.mem.span(m)});

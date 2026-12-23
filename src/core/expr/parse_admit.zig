@@ -63,12 +63,16 @@ fn emit(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: an
 /// is refused as `QueryTooDeep` too, and one whose text and parse hold more than `admit.max_memory` as
 /// `ExceededMemoryBudget`, before anything reads the tree. The depth is measured after the parse, in one loop over the
 /// tree, so what it admits costs no stack however long a chain is.
+///
+/// `clauses` are the ones that the caller reads beyond what every caller does (`LP_CLAUSE_QUALIFY`). To the others their
+/// words are names.
 pub fn parseAll(
     sql: [*:0]const u8,
     lp_arena: *c.arena_t,
     error_msg: *[*c]const u8,
     admit: ?Admit,
     report: ?*const fn ([]const u8) void,
+    clauses: c_int,
 ) error{ QueryTooDeep, ExceededMemoryBudget, OutOfMemory }![*c]c.LpNodeList {
     const out = report orelse if (admit) |a| a.report else null;
     // Where the thread's stack is unknown (WASI, a host's fiber), the parse's fixed need is not checked.
@@ -93,7 +97,7 @@ pub fn parseAll(
         c.arena_set_limit(lp_arena, budget - text - held);
     };
     var code: c_int = -1;
-    const stmts = c.lp_parse_all_code(sql, lp_arena, error_msg, &code);
+    const stmts = c.lp_parse_all_clauses(sql, lp_arena, clauses, error_msg, &code);
     if (stmts == null and code == c.LP_ERR_STACK_OVERFLOW) {
         emit(out, "sql: the query nests deeper than the parser reads: its stack holds {d} entries, and each level of\n" ++
             "  parentheses, calls, CASE or subqueries takes at least one\n", .{c.LP_PARSER_STACK_LIMIT});

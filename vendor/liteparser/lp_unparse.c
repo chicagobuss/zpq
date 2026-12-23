@@ -779,6 +779,12 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
         }
     }
 
+    /* QUALIFY */
+    if (node->u.select.qualify) {
+        lp_buf_puts(out, " QUALIFY ");
+        sql_expr(node->u.select.qualify, out, 0);
+    }
+
     /* ORDER BY */
     if (node->u.select.order_by.count > 0) {
         lp_buf_puts(out, " ORDER BY ");

@@ -297,6 +297,7 @@ static const LpKeyword lp_keywords[] = {
     { "PRECEDING",         9,  TK_PRECEDING },
     { "PRECISION",         9,  TK_PRECISION },
     { "PRIMARY",           7,  TK_PRIMARY },
+    { "QUALIFY",           7,  TK_QUALIFY },
     { "QUARTER",           7,  TK_INTERVAL_UNIT },
     { "QUARTERS",          8,  TK_INTERVAL_UNIT },
     { "QUERY",             5,  TK_QUERY },
@@ -738,6 +739,7 @@ static int lp_getToken(const unsigned char **pz) {
      || t == TK_JOIN_KW
      || t == TK_WINDOW
      || t == TK_OVER
+     || t == TK_QUALIFY
      || lp_ParserFallback(t) == TK_ID
     ) {
         t = TK_ID;
@@ -807,6 +809,48 @@ static int lp_peekRawToken(const unsigned char **pz) {
     }
     *pz = z;
     return 0;
+}
+
+/* True for a token that can be a name or a value of its own. -1, for no token yet, is neither. */
+static int isNameOrValue(int t) {
+    switch (t) {
+        case TK_ID: case TK_STRING: case TK_INDEXED: case TK_OVER: case TK_FILTER: case TK_QUALIFY:
+        case TK_INTEGER: case TK_FLOAT: case TK_QNUMBER: case TK_BLOB: case TK_VARIABLE: case TK_NULL:
+            return 1;
+        default:
+            return t > 0 && lp_ParserFallback(t) == TK_ID;
+    }
+}
+
+/* True where a table, a condition or a list may be complete. The words that a name follows are none of its ends. */
+static int mayEndHere(int t) {
+    switch (t) {
+        case TK_BY: case TK_LIKE_KW: case TK_MATCH: case TK_WITH: case TK_RECURSIVE:
+            return 0;
+        case TK_RP: case TK_END: case TK_ISNULL: case TK_NOTNULL: case TK_ALL: case TK_JOIN_KW:
+            return 1;
+        default:
+            return isNameOrValue(t);
+    }
+}
+
+/*
+** QUALIFY is a clause where something may be complete before it and an expression can begin after it. Everywhere else
+** it is a name: a file's column may be called so, and so may an alias, even one without AS.
+**
+** The grammar can't decide this with %fallback. Behind a table, "no alias" is the parser's default there, and a
+** fallback is tried before a default. So the clause would always be read as the table's alias.
+*/
+static int analyzeQualifyKeyword(const unsigned char *z, int lastToken) {
+    int next;
+    if (!mayEndHere(lastToken)) return TK_ID;
+    next = lp_peekRawToken(&z);
+    switch (next) {
+        case TK_LP: case TK_NOT: case TK_CASE: case TK_EXISTS: case TK_PLUS: case TK_MINUS: case TK_BITNOT:
+            return TK_QUALIFY;
+        default:
+            return isNameOrValue(next) ? TK_QUALIFY : TK_ID;
+    }
 }
 
 /* True when a single-quoted string token's trimmed body is non-empty and
@@ -926,8 +970,9 @@ extern void  lp_Parser(void *, int, LpToken);
 
 /* Shared parse implementation — returns all statements via ctx.stmts */
 static int lp_parse_internal(const char *sql, arena_t *arena,
-                              LpParseContext *ctx, int tolerant) {
+                              LpParseContext *ctx, int tolerant, int clauses) {
     memset(ctx, 0, sizeof(*ctx));
+    ctx->clauses = clauses;
     ctx->error_code = -1;
     ctx->arena = arena;
     ctx->tolerant = tolerant;
@@ -1003,6 +1048,12 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
                 }
                 break;
             }
+        }
+
+        if (tokenType == TK_QUALIFY) {
+            tokenType = ctx->clauses & LP_CLAUSE_QUALIFY
+                ? analyzeQualifyKeyword((const unsigned char *)&z[n], lastTokenParsed)
+                : TK_ID;
         }
 
         if (expectIntervalUnit) {
@@ -1095,7 +1146,7 @@ recover:
 
 LpNode *lp_parse(const char *sql, arena_t *arena, const char **error_msg) {
     LpParseContext ctx;
-    if (lp_parse_internal(sql, arena, &ctx, 0) != 0) {
+    if (lp_parse_internal(sql, arena, &ctx, 0, 0) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
         return NULL;
     }
@@ -1114,9 +1165,14 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 }
 
 LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code) {
+    return lp_parse_all_clauses(sql, arena, 0, error_msg, error_code);
+}
+
+LpNodeList *lp_parse_all_clauses(const char *sql, arena_t *arena, int clauses, const char **error_msg,
+                                 int *error_code) {
     LpParseContext ctx;
     if (error_code) *error_code = -1;
-    if (lp_parse_internal(sql, arena, &ctx, 0) != 0) {
+    if (lp_parse_internal(sql, arena, &ctx, 0, clauses) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
         if (error_code) *error_code = ctx.error_code;
         return NULL;
@@ -1137,7 +1193,7 @@ LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **erro
 
 LpParseResult *lp_parse_tolerant(const char *sql, arena_t *arena) {
     LpParseContext ctx;
-    lp_parse_internal(sql, arena, &ctx, 1);
+    lp_parse_internal(sql, arena, &ctx, 1, 0);
 
     LpParseResult *r = (LpParseResult *)arena_zeroalloc(arena, sizeof(LpParseResult));
     if (!r) return NULL;

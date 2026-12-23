@@ -56,7 +56,7 @@ pub fn parseAll(
     error_msg: *[*c]const u8,
     admit: ?Admit,
 ) error{ QueryTooDeep, ExceededMemoryBudget, OutOfMemory }![*c]c.LpNodeList {
-    return parse_admit.parseAll(sql, lp_arena, error_msg, admit, emitDiagnostic);
+    return parse_admit.parseAll(sql, lp_arena, error_msg, admit, emitDiagnostic, 0);
 }
 
 /// A walk the thread's stack cannot follow deeper (`stack_guard.Guard`), refused by name.
@@ -4117,4 +4117,22 @@ test "sql_parser: diagnosticPrint prints what fits above 8 KiB and still scrubs 
     try std.testing.expect(out.len > 4096);
     try std.testing.expect(std.mem.startsWith(u8, out, "sql parse error: near 'https://exampleaccount.blob.core.windows.net/c/a.parquet' xxx"));
     try std.testing.expect(std.mem.indexOf(u8, out, marker) == null);
+}
+
+test "QUALIFY is a clause only for a caller who reads it" {
+    const lp_arena = c.arena_create(16 * 1024) orelse return error.OutOfMemory;
+    defer c.arena_destroy(lp_arena);
+    var message: [*c]const u8 = null;
+    const clause = "SELECT a FROM t QUALIFY a > 1";
+    try std.testing.expect((try parseAll(clause, lp_arena, &message, null)) == null);
+    const read = try parse_admit.parseAll(clause, lp_arena, &message, null, null, c.LP_CLAUSE_QUALIFY);
+    try std.testing.expect(read.*.items[0].*.u.select.qualify != null);
+    for ([_][:0]const u8{
+        "SELECT qualify FROM t WHERE qualify > 1 GROUP BY qualify ORDER BY qualify DESC",
+        "SELECT qualify.a, a qualify FROM t qualify",
+        "SELECT a FROM t AS qualify JOIN u ON qualify.a = u.a",
+    }) |names| for ([_]c_int{ 0, c.LP_CLAUSE_QUALIFY }) |clauses| {
+        const all = try parse_admit.parseAll(names, lp_arena, &message, null, null, clauses);
+        try std.testing.expect(all != null and all.*.items[0].*.u.select.qualify == null);
+    };
 }

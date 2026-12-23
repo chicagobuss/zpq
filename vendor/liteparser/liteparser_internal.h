@@ -109,6 +109,8 @@ typedef struct LpParseContext {
     /* Temporary: carries FILTER expr from filter_over grammar production */
     LpNode     *pending_filter;
 
+    int         clauses;       /* LP_CLAUSE_... that the caller asked for */
+
     /* Tolerant mode (error recovery) */
     int         tolerant;      /* if non-zero, continue past errors */
     LpErrorList all_errors;    /* accumulated errors in tolerant mode */

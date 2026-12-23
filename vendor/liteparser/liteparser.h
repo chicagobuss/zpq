@@ -313,6 +313,7 @@ struct LpNode {
             LpNodeList    group_by;
             int           group_by_all;
             LpNode       *having;
+            LpNode       *qualify;
             LpNodeList    order_by;
             LpNode       *limit;
             LpNodeList    window_defs;
@@ -773,6 +774,14 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 ** (-1 when the parse failed with none, as on out of memory, or succeeded).
 */
 LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code);
+
+/*
+** lp_parse_all_code() for a caller that also reads the clauses in `clauses`. Without its bit the word of such a clause
+** is always a name, so a caller that doesn't know the clause can't overlook one.
+*/
+#define LP_CLAUSE_QUALIFY 1 /* SELECT ... QUALIFY <condition>, in u.select.qualify */
+LpNodeList *lp_parse_all_clauses(const char *sql, arena_t *arena, int clauses, const char **error_msg,
+                                 int *error_code);
 
 /*
 ** Tolerant parse: continues past syntax errors for IDE/linter use.

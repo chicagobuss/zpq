@@ -1757,6 +1757,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             LE(a->u.select.group_by, b->u.select.group_by);
             IE(a->u.select.group_by_all, b->u.select.group_by_all);
             NE(a->u.select.having, b->u.select.having);
+            NE(a->u.select.qualify, b->u.select.qualify);
             LE(a->u.select.order_by, b->u.select.order_by);
             NE(a->u.select.limit, b->u.select.limit);
             LE(a->u.select.window_defs, b->u.select.window_defs);
@@ -2234,6 +2235,7 @@ static void fix_node(FixStack *s, LpNode *node) {
             FIX_LIST(node, node->u.select.group_by);
             FIX_NODE(node, node->u.select.having);
             FIX_LIST(node, node->u.select.window_defs);
+            FIX_NODE(node, node->u.select.qualify);
             FIX_LIST(node, node->u.select.order_by);
             FIX_NODE(node, node->u.select.limit);
             FIX_NODE(node, node->u.select.with);
@@ -2637,6 +2639,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.select.group_by = CL(node->u.select.group_by);
             n->u.select.group_by_all = node->u.select.group_by_all;
             n->u.select.having = CN(node->u.select.having);
+            n->u.select.qualify = CN(node->u.select.qualify);
             n->u.select.order_by = CL(node->u.select.order_by);
             n->u.select.limit = CN(node->u.select.limit);
             n->u.select.window_defs = CL(node->u.select.window_defs);
@@ -3101,6 +3104,7 @@ static void walk_children(LpNode *node, WalkStack *s) {
             WALK_LIST(node->u.select.group_by);
             WALK_NODE(node->u.select.having);
             WALK_LIST(node->u.select.window_defs);
+            WALK_NODE(node->u.select.qualify);
             WALK_LIST(node->u.select.order_by);
             WALK_NODE(node->u.select.limit);
             WALK_NODE(node->u.select.with);

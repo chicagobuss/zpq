@@ -608,7 +608,7 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
         for ([_]usize{ 2, 8 }) |workers| {
             try f.server.putBlob("ctr", "obj", f.bytes, null);
             var q: query.Query = undefined;
-            try q.init(t.allocator, "SELECT * FROM 'az://ctr/obj'", .{ .workers = workers, .memory = 64 << 20 }, &f.transport, null);
+            try q.init(t.allocator, "SELECT * FROM 'az://ctr/obj'", .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
             defer q.deinit();
             var out: Out = .{ .replace = replace, .server = &f.server, .next_bytes = f.bytes[1..] };
             defer out.rows.deinit(t.allocator);
@@ -692,7 +692,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
             const az_before_heads = f.server.heads;
             const az_before_gets = f.server.gets;
             var q_s3: query.Query = undefined;
-            try q_s3.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 's3://bkt/d/*.parquet' WHERE id < 200", .{ .workers = workers, .memory = 64 << 20 }, &s3_tr, null);
+            try q_s3.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 's3://bkt/d/*.parquet' WHERE id < 200", .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &s3_tr, null);
             defer q_s3.deinit();
             var s3_out: std.Io.Writer.Allocating = .init(t.allocator);
             defer s3_out.deinit();
@@ -700,7 +700,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
             _ = try q_s3.run(t.allocator, s3_sink.sink());
 
             var q_az: query.Query = undefined;
-            try q_az.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 'abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet' WHERE id < 200", .{ .workers = workers, .memory = 64 << 20 }, &f.transport, null);
+            try q_az.init(t.allocator, "SELECT count(*) AS n, sum(id) AS s FROM 'abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet' WHERE id < 200", .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
             defer q_az.deinit();
             var az_out: std.Io.Writer.Allocating = .init(t.allocator);
             defer az_out.deinit();
@@ -753,7 +753,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
         // Full query + Explain + JSONL answer over https:// glob with SAS.
         const sql_ok = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(id) AS s FROM '{s}' WHERE id < 100", .{glob_url});
         var q: query.Query = undefined;
-        try q.init(t.allocator, sql_ok, .{ .workers = 3, .memory = 64 << 20 }, &tr, null);
+        try q.init(t.allocator, sql_ok, .{ .workers = 3, .all_workers = true, .memory = 64 << 20 }, &tr, null);
         defer q.deinit();
 
         var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);

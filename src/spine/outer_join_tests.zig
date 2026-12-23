@@ -58,7 +58,7 @@ const CountingAllocator = struct {
 
 fn runJsonl(alloc: std.mem.Allocator, sql: []const u8, workers: usize, mem: ?usize) ![]u8 {
     var q: query.Query = undefined;
-    try q.init(alloc, sql, .{ .workers = workers, .memory = mem }, null, null);
+    try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .memory = mem }, null, null);
     defer q.deinit();
     var aw: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer aw.deinit();

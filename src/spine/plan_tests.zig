@@ -32,6 +32,9 @@ const tables = [_]c.Source{
         .{},
         .{},
     } } },
+    .{ .name = "small", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1000, 4, 9000) },
+    .{ .name = "large", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 40, 9 << 20) },
+    .{ .name = "one", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 1, 9 << 20) },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } },
         .{ .name = "price", .meaning = .text },
@@ -44,6 +47,12 @@ const tables = [_]c.Source{
         .{ .column = .of(4), .type = "STRUCT" },
     } },
 };
+
+/// Footers of files with three columns that take `unpacked` bytes each.
+fn sized(comptime rows: u64, comptime segments: u64, comptime unpacked: u64) c.Facts {
+    const each: [3]c.ColumnFacts = @splat(.{ .unpacked = unpacked });
+    return .{ .rows = rows, .segments = segments, .columns = &each };
+}
 
 fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
     for (tables) |table| if (std.mem.eql(u8, table.name, name)) return table;
@@ -722,6 +731,38 @@ test "plan: only the same reads can go on after rows that are out" {
         }
         try t.expectEqual(0, plan.attempts[case[1].len].edges.len);
     }
+}
+
+test "plan: a phase gets no more workers than its files are worth" {
+    const all = std.math.maxInt(usize);
+    for ([_]struct { []const u8, []const usize }{
+        .{ "SELECT k FROM small", &.{1} },
+        .{ "SELECT count(*) AS n FROM large", &.{ 1, 1 } }, // it reads no column
+        .{ "SELECT k FROM one", &.{1} },
+        // 9 MiB in the file. As values, 8 MiB of k would be less and 16 MiB of texts more.
+        .{ "SELECT k FROM large", &.{5} },
+        .{ "SELECT name FROM large", &.{8} },
+        .{ "SELECT name, k FROM large", &.{13} },
+        .{ "SELECT k FROM small UNION ALL SELECT k FROM large", &.{5} },
+        .{ "SELECT large.k FROM large JOIN small ON large.k = small.k ORDER BY large.k", &.{ 1, 5, 1 } },
+        .{ "SELECT k FROM dim", &.{all} }, // nothing is known
+        .{ "SELECT k FROM small UNION ALL SELECT k FROM dim", &.{all} },
+    }) |case| for ([_]bool{ false, true }) |all_workers| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const settings: choose.Settings = .{ .workers = 32, .all_workers = all_workers };
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+        for (plan.attempts) |attempt| {
+            try t.expectEqual(case[1].len, attempt.phases.len);
+            for (attempt.phases, case[1]) |phase, want| {
+                try t.expectEqual(if (all_workers) all else want, phase.workers);
+            }
+        }
+    };
 }
 
 test "plan: beside a star, a column whose name is taken gets one of its own" {

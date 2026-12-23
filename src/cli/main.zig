@@ -252,6 +252,9 @@ const QueryOptions = struct {
     explain: bool = false,
     /// Not in the help: answer through src/spine (cli/spine.zig).
     spine: bool = false,
+    /// Not in the help either: start every worker, however little there is to do, so that tests with small files see
+    /// what several do.
+    all_workers: bool = false,
     query: ?[]const u8 = null,
     fsync: bool = zpq.output_publication.default_fsync,
     codec: ?schema.CompressionCodec = null,
@@ -344,6 +347,8 @@ const QueryOptions = struct {
                 self.explain = true;
             } else if (std.mem.eql(u8, tok, "--spine")) {
                 self.spine = true;
+            } else if (std.mem.eql(u8, tok, "--all-workers")) {
+                self.all_workers = true;
             } else if (std.mem.eql(u8, tok, "--aggregate") or std.mem.eql(u8, tok, "-a")) {
                 self.aggregate = iter.next() orelse {
                     diagnosticPrint("zpq query: --aggregate requires a value\n", .{});
@@ -923,6 +928,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .fsync = options.fsync,
         .scan_all = options.scan_all,
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
+        .all_workers = options.all_workers,
         .memory = options.max_memory,
         .admit = admit,
         .explain = options.explain,

@@ -15,6 +15,7 @@ pub const Options = struct {
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
     workers: usize,
+    all_workers: bool = false,
     memory: ?usize,
     admit: ?spine.Admit = .{},
     /// Print what the query means and how it would run, and stop there.
@@ -39,6 +40,7 @@ pub fn run(
     var q: spine.Query = undefined;
     try q.init(gpa, options.sql, .{
         .workers = options.workers,
+        .all_workers = options.all_workers,
         .memory = options.memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,

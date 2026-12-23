@@ -79,7 +79,7 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
     const sql = try std.fmt.bufPrint(&buffer, "SELECT * FROM '{s}'", .{world.path});
     for ([_]usize{ 2, 8 }) |workers| {
         var q: query.Query = undefined;
-        try q.init(t.allocator, sql, .{ .workers = workers, .memory = 64 << 20 }, transport, null);
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, transport, null);
         defer q.deinit();
         var out: Out = .{ .world = world, .meanwhile = meanwhile };
         defer out.rows.deinit(t.allocator);

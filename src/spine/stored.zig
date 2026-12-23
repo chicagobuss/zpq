@@ -30,6 +30,31 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     }
 }
 
+/// How many workers it is worth to read `product` again, with rows of `schema`.
+pub fn workersFor(product: c.Product, schema: c.Schema) usize {
+    var rows: u64 = 0;
+    switch (product) {
+        .rows => |stored| for (stored.tiles) |tile| {
+            rows += tile.len;
+        },
+        .lookup => |table| for (table.rows.tiles) |tile| {
+            rows += tile.len;
+        },
+        .groups => |groups| rows = groups.len,
+    }
+    var width: u64 = 0;
+    for (schema) |field| width += field.lane().width();
+    return c.workersFor(segmentsOf(product), rows *| width);
+}
+
+fn segmentsOf(product: c.Product) usize {
+    return switch (product) {
+        .rows => |rows| rows.tiles.len,
+        .lookup => |table| table.rows.tiles.len,
+        .groups => |groups| (groups.len + groups_per_segment - 1) / groups_per_segment,
+    };
+}
+
 /// Groups come out by number, the one that appeared first in the input before the others. In that order they reach a
 /// sort too, which leaves equal rows as they came.
 pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
@@ -61,12 +86,7 @@ fn of(ctx: *anyopaque) *Stored {
 
 fn segment(ctx: *anyopaque, worker: usize, n: usize, from_row: u64) !bool {
     const s = of(ctx);
-    const count = switch (s.product) {
-        .rows => |rows| rows.tiles.len,
-        .lookup => |table| table.rows.tiles.len,
-        .groups => |groups| (groups.len + groups_per_segment - 1) / groups_per_segment,
-    };
-    if (n >= count) return false;
+    if (n >= segmentsOf(s.product)) return false;
     // A segment is one tile, so one that was begun has been read in full.
     s.at[worker].segment = if (from_row == 0) n else null;
     return true;

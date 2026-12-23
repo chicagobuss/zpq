@@ -6,6 +6,7 @@ const drive = @import("drive.zig");
 const spawn = @import("../core/spawn.zig");
 const blocking = @import("../core/blocking.zig");
 const stage = @import("stage.zig");
+const stored = @import("stored.zig");
 
 const none = std.math.maxInt(usize);
 
@@ -305,6 +306,8 @@ pub const Bench = struct {
     /// How many rows the last step can hold at once. A segment's rows stay with it until all of them are out.
     holds: usize = none,
     last_steps: usize = 0,
+    /// How many workers the group step had, and the last one.
+    workers_of: [2]usize = .{ 0, 0 },
     out: Out = .{},
     /// Where the rows go instead of `out`.
     sink: ?c.Sink = null,
@@ -320,10 +323,14 @@ pub const Bench = struct {
             .rows => try Repeat.create(lease.allocator, workers, bench.times),
             .sort => |sort| made: {
                 defer bench.last_steps += 1;
+                bench.workers_of[1] = workers;
                 const room = if (bench.last_steps < bench.runs_out_after.len) bench.runs_out_after[bench.last_steps] else none;
                 break :made try InOrder.create(lease.allocator, workers, sort.limit orelse none, room, bench.holds);
             },
-            .group, .build => try Sum.create(lease.allocator, workers, bench, plan.op == .build),
+            .group, .build => made: {
+                bench.workers_of[0] = workers;
+                break :made try Sum.create(lease.allocator, workers, bench, plan.op == .build);
+            },
             else => return error.Unsupported,
         };
         bench.most_live = @max(bench.most_live, bench.live.fetchAdd(1, .monotonic) + 1);
@@ -927,6 +934,26 @@ test "the answer is the same when only some threads start, or none" {
             try bench.run(&.{attemptOf(shape, 3, &.{})});
             try std.testing.expectEqualSlices(i64, want, bench.out.rows.items);
         }
+    };
+}
+
+test "a phase has as many workers as its files or what it reads of an earlier phase are worth" {
+    const wide = [_]c.Field{.{ .name = "x", .meaning = .int128 }};
+    const tile: c.Tile = .{ .columns = &.{}, .len = 1 << 16 }; // a MiB of these
+    for ([_]usize{ 0, 1, 2, 3, 7, 40 }, [_]usize{ 1, 1, 1, 2, 4, 20 }) |tiles, want| {
+        const product: c.Product = .{ .rows = .{ .tiles = &(@as([40]c.Tile, @splat(tile)))[0..tiles].* } };
+        try std.testing.expectEqual(want, stored.workersFor(product, &wide));
+    }
+    // What the group step seals is one row, so one worker reads it, however many there were before.
+    for ([_]usize{ 1, 3, none }) |worth| for (each_worker_count) |workers| {
+        var phases = summed[0..2].*;
+        phases[0].workers = worth;
+        phases[1].workers = 1;
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        try bench.run(&.{attemptOf(&phases, workers, &.{})});
+        try std.testing.expectEqualSlices(i64, &.{78}, bench.out.rows.items);
+        try std.testing.expectEqualSlices(usize, &.{ @min(worth, workers), 1 }, &bench.workers_of);
     };
 }
 

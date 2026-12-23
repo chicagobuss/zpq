@@ -16,6 +16,8 @@ pub const Settings = struct {
     memory: ?usize = null,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
+    /// Start every worker, however little there is to do.
+    all_workers: bool = false,
     /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
     scan_all: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
@@ -36,6 +38,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         .copies = settings.copies,
         .scan_all = settings.scan_all,
         .workers = @max(1, settings.workers),
+        .all_workers = settings.all_workers,
         .peak = settings.memory orelse std.math.maxInt(usize),
         .readers = try arena.alloc(usize, bound.relations.len),
     };
@@ -90,6 +93,7 @@ const Planner = struct {
     copies: bool,
     scan_all: bool,
     workers: usize,
+    all_workers: bool,
     peak: usize,
     top: ?Top = null,
     /// By relation: how many others read it, and the step that holds it in full, once there is one.
@@ -232,8 +236,32 @@ const Planner = struct {
         const keeper = try p.step(id, inputs, op);
         const list = try p.arena.alloc(c.Arm, from.len);
         for (list, from) |*one, draft| one.* = .{ .read = draft.read, .steps = draft.steps.items };
-        try p.phases.append(p.arena, .{ .arms = list, .into = keeper });
+        try p.phases.append(p.arena, .{ .arms = list, .into = keeper, .workers = p.worth(from) });
         return keeper;
+    }
+
+    /// How many workers a phase's reads of files are worth: as many as the arm with the most, since one arm follows
+    /// another. What the footers don't say limits nothing.
+    fn worth(p: *const Planner, from: []const Draft) usize {
+        if (p.all_workers) return std.math.maxInt(usize);
+        var most: usize = 1;
+        for (from) |one| {
+            const plan = switch (p.stepAt(one.read).op) {
+                .read => |plan| plan,
+                else => continue,
+            };
+            const source = p.sourceAt(plan.source);
+            const facts = source.facts orelse return std.math.maxInt(usize);
+            const segments = facts.segments orelse return std.math.maxInt(usize);
+            var bytes: u64 = 0;
+            for (plan.columns) |id| {
+                const lane = source.schema[id.index()].lane();
+                const unpacked = factsOf(source, id).unpacked orelse return std.math.maxInt(usize);
+                bytes +|= @max(unpacked, (facts.rows orelse 0) *| lane.width());
+            }
+            most = @max(most, c.workersFor(segments, bytes));
+        }
+        return most;
     }
 
     fn step(p: *Planner, id: c.RelationId, inputs: []const c.StepId, op: c.Step.Op) !c.StepId {

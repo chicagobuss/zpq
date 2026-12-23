@@ -119,7 +119,7 @@ test "spine read: a footer that promises the best rows falsely costs time and no
         const file = "ci/fixtures/parquet/bloom_keys.parquet";
         const sql = try std.fmt.bufPrint(&buffer, "SELECT id FROM '{s}' ORDER BY id LIMIT 3{s}", .{ file, offset });
         var q: query.Query = undefined;
-        try q.init(t.allocator, sql, .{ .workers = workers, .memory = 64 << 20 }, null, null);
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, null, null);
         defer q.deinit();
         claim(q.bound.sources[0], 0, &claims);
         for (q.plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .read) {

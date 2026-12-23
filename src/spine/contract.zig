@@ -37,7 +37,24 @@ fn Id(comptime list: []const u8) type {
 }
 
 /// Storage lane: all `work/` ever sees. Five physical layouts in tiles and row sets.
-pub const Lane = enum { boolean, int, wide, double, bytes };
+pub const Lane = enum {
+    boolean,
+    int,
+    wide,
+    double,
+    bytes,
+
+    /// How many bytes a decoded value takes, not counting a text itself.
+    pub fn width(lane: Lane) usize {
+        return switch (lane) {
+            .boolean => @sizeOf(bool),
+            .int => @sizeOf(i64),
+            .wide => @sizeOf(i128),
+            .double => @sizeOf(f64),
+            .bytes => @sizeOf(Text),
+        };
+    }
+};
 
 /// Logical SQL/Parquet meaning of a column, carried on `Field` for `read/`, `meaning/`, and `output/`.
 pub const Meaning = union(enum) {
@@ -143,11 +160,14 @@ pub const Source = struct {
 /// Missing means unknown. Column entries follow the full source schema.
 pub const Facts = struct {
     rows: ?u64 = null,
+    /// Row groups. A read has no more segments than that.
+    segments: ?u64 = null,
     bytes: ?u64 = null,
     columns: []const ColumnFacts = &.{},
 };
 pub const ColumnFacts = struct {
     bytes: ?u64 = null, // stored bytes
+    unpacked: ?u64 = null, // the same without compression
     null_count: ?u64 = null,
     distinct_upper: ?u64 = null, // non-NULL values
     bounds: ?Range = null, // enclosing bounds, possibly wider than the extrema
@@ -228,7 +248,20 @@ pub const Run = struct {
 
 /// Arms concatenate in plan order. The driver numbers their segments in that
 /// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.
-pub const Phase = struct { arms: []const Arm, into: StepId };
+pub const Phase = struct {
+    arms: []const Arm,
+    into: StepId,
+    /// What its reads of files are worth. The driver adds what its reads of
+    /// products are worth, once it knows how large they are.
+    workers: usize = std.math.maxInt(usize),
+};
+/// How many workers so much input is worth. Each costs a little: a thread, a
+/// state in every step, pages of memory that nobody has touched yet. For less
+/// than some decoded bytes that is more than it saves.
+pub fn workersFor(segments: u64, bytes: u64) usize {
+    const each = 2 << 20;
+    return @max(1, std.math.lossyCast(usize, @min(segments, bytes / each + @intFromBool(bytes % each > 0))));
+}
 /// read names a source step or a product sealed by an earlier phase.
 /// Arm-local projections perform bound coercions before the shared sink.
 pub const Arm = struct { read: StepId, steps: []const StepId };

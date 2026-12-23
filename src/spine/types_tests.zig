@@ -30,7 +30,7 @@ fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fie
 
 fn runJsonl(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]u8 {
     var q: Query = undefined;
-    try q.init(a, sql, .{ .workers = workers }, null, null);
+    try q.init(a, sql, .{ .workers = workers, .all_workers = true }, null, null);
     defer q.deinit();
     var aw: std.Io.Writer.Allocating = .init(a);
     errdefer aw.deinit();
@@ -45,7 +45,7 @@ fn runParquet(a: std.mem.Allocator, sql: []const u8, copies: bool, workers: usiz
     tile_rgs: usize,
 } {
     var q: Query = undefined;
-    try q.init(a, sql, .{ .workers = workers, .copies = copies }, null, null);
+    try q.init(a, sql, .{ .workers = workers, .all_workers = true, .copies = copies }, null, null);
     defer q.deinit();
     const ps = try parquet_out.ParquetSink.init(a, q.schema());
     defer ps.deinit();
@@ -307,7 +307,7 @@ test "spine types: whole row groups are copied between filtered ones, in order a
         // From far too little to more than enough.
         const limit: ?usize = if (step == 0) null else step * (24 << 10);
         var q: Query = undefined;
-        try q.init(a, sql, .{ .workers = workers, .copies = true, .memory = limit }, null, null);
+        try q.init(a, sql, .{ .workers = workers, .all_workers = true, .copies = true, .memory = limit }, null, null);
         defer q.deinit();
         const ps = try parquet_out.ParquetSink.init(a, q.schema());
         defer ps.deinit();

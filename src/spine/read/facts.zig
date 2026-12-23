@@ -19,21 +19,24 @@ pub fn from(
 ) !C.Facts {
     const columns = try a.alloc(C.ColumnFacts, fields.len);
     var rows: u64 = 0;
+    var segments: u64 = 0;
     var bytes: u64 = 0;
     for (metas) |*m| for (m.row_groups.items) |rg| {
+        segments += 1;
         rows = try std.math.add(u64, rows, std.math.cast(u64, rg.num_rows) orelse return error.BadMetadata);
         if (rg.columns.items.len != fields.len) return error.BadMetadata;
     };
     for (columns, fields, 0..) |*out, field, id| {
         out.* = try column(a, metas, field, id, rows);
-        if (unsupported[id] != null) out.* = .{ .bytes = out.bytes };
+        if (unsupported[id] != null) out.* = .{ .bytes = out.bytes, .unpacked = out.unpacked };
         bytes = try std.math.add(u64, bytes, out.bytes.?);
     }
-    return .{ .rows = rows, .bytes = bytes, .columns = columns };
+    return .{ .rows = rows, .segments = segments, .bytes = bytes, .columns = columns };
 }
 
 fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, rows: u64) !C.ColumnFacts {
     var bytes: u64 = 0;
+    var unpacked: ?u64 = 0;
     var nulls: ?u64 = 0;
     var bounds: Bounds = .none;
     var nan: enum { no, unknown, yes } = .no;
@@ -41,6 +44,8 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
         const cm = rg.columns.items[id].meta_data orelse return error.BadMetadata;
         const size = (chunkRange(&cm, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets).len;
         bytes = try std.math.add(u64, bytes, size);
+        const plain = std.math.cast(u64, cm.total_uncompressed_size);
+        unpacked = if (unpacked != null and plain != null) unpacked.? +| plain.? else null;
         if (rg.num_rows == 0) continue;
         const one = chunk(m, rg, id, field).?;
         const missing = one.nulls;
@@ -64,6 +69,7 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
     };
     return .{
         .bytes = bytes,
+        .unpacked = unpacked,
         .null_count = nulls,
         .distinct_upper = distinct(field.lane(), out, rows - (nulls orelse 0)),
         .bounds = out,

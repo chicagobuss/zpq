@@ -208,6 +208,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     const a = arena.allocator();
     const facts = (try read.describe(null, a, file)).facts.?;
     try t.expectEqual(6, facts.rows.?);
+    try t.expect(facts.segments.? > 0);
     try t.expectEqual(facts.bytes.?, facts.columns[0].bytes.? + facts.columns[1].bytes.?);
     const ints = facts.columns[1];
     try t.expectEqual(1, ints.bounds.?.int.lower.?);
@@ -238,7 +239,9 @@ test "spine read: facts cover all files, and what one row group leaves open stay
 
     const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles, &.{null});
     try t.expectEqual(30, all.rows.?);
+    try t.expectEqual(3, all.segments.?);
     const c = all.columns[0];
+    try t.expectEqual(3 * 100, c.unpacked.?);
     try t.expectEqual(14, c.null_count.?);
     try t.expectEqual(16, c.distinct_upper.?);
     try t.expectEqual(1, c.bounds.?.double.lower.?);

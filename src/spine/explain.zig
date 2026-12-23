@@ -43,7 +43,15 @@ pub const Explain = struct {
             } });
             try e.out.writeAll("\n");
             for (attempt.phases, 0..) |phase, i| {
-                try e.out.print("  phase {d}\n", .{i});
+                try e.out.print("  phase {d}", .{i});
+                if (phase.workers < attempt.workers) {
+                    try e.out.print(", {d} worker{s}", .{ phase.workers, if (phase.workers == 1) "" else "s" });
+                    for (phase.arms) |arm| if (attempt.steps[arm.read.index()].op != .read) {
+                        try e.out.writeAll(" or more, as what it reads is worth");
+                        break;
+                    };
+                }
+                try e.out.writeAll("\n");
                 for (phase.arms) |arm| {
                     try e.step(p, attempt, arm.read, true);
                     for (arm.steps) |id| try e.step(p, attempt, id, false);

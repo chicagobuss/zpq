@@ -113,6 +113,8 @@ const RunningAttempt = struct {
     products: []?c.Product = &.{},
     /// So many rows of the answer were written by earlier attempts and have yet to come by here again.
     skip: u64,
+    /// In the phase at hand.
+    workers: usize = 1,
 
     fn run(a: *RunningAttempt) !void {
         a.running = try a.arena.alloc(?c.RunningStep, a.spec.steps.len);
@@ -122,6 +124,7 @@ const RunningAttempt = struct {
         defer a.release(a.spec.phases.len);
 
         for (a.spec.phases, 1..) |spec, done| {
+            a.workers = a.worth(spec);
             const keeper = try a.start(spec.into);
             const last = done == a.spec.phases.len;
             const encoder = if (last) try a.encoding(spec.into) else null;
@@ -144,6 +147,14 @@ const RunningAttempt = struct {
         if (a.skip > 0) return error.SourceChanged; // or there would be as many rows as before
     }
 
+    fn worth(a: *const RunningAttempt, phase: c.Phase) usize {
+        var most = phase.workers;
+        for (phase.arms) |one| if (a.products[one.read.index()]) |product| {
+            most = @max(most, stored.workersFor(product, a.spec.steps[one.read.index()].schema));
+        };
+        return @min(most, a.spec.workers);
+    }
+
     /// The sink's own step, if it has one and several workers can use it. Rows that a LIMIT or an earlier attempt
     /// leaves out have to be counted one by one, which nobody can do in a finished text.
     fn encoding(a: *RunningAttempt, keeper: c.StepId) !?c.RunningStep {
@@ -153,8 +164,8 @@ const RunningAttempt = struct {
             else => return null,
         };
         if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
-        if (a.spec.workers == 1 or !a.recovers()) return null;
-        return try encode(a.sink.ctx, a.lease(), a.spec.workers);
+        if (a.workers == 1 or !a.recovers()) return null;
+        return try encode(a.sink.ctx, a.lease(), a.workers);
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
@@ -167,7 +178,7 @@ const RunningAttempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        const workers = try a.arena.alloc(Worker, if (phase.output == null or a.recovers()) a.spec.workers else 1);
+        const workers = try a.arena.alloc(Worker, if (phase.output == null or a.recovers()) a.workers else 1);
         var shared: RunningArm = .{
             .reader = reader,
             .phase = phase,
@@ -215,7 +226,7 @@ const RunningAttempt = struct {
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for
     /// another round, which starts when every worker has ended this one.
     fn drain(a: *RunningAttempt, keeper: c.RunningStep) !void {
-        const shares = try a.arena.alloc(Share, a.spec.workers);
+        const shares = try a.arena.alloc(Share, a.workers);
         for (shares, 0..) |*share, n| share.* = .{ .worker = keeper.worker(keeper.ctx, n) };
         var again = true;
         while (again) {
@@ -234,7 +245,7 @@ const RunningAttempt = struct {
         const products = try a.arena.alloc(c.Product, step.inputs.len);
         for (products, step.inputs) |*product, input| product.* = a.products[input.index()].?;
         const evaluator = a.query.plan.bound.evaluator;
-        const started = try a.host.start(step, products, a.lease(), a.spec.workers, evaluator);
+        const started = try a.host.start(step, products, a.lease(), a.workers, evaluator);
         a.running[id.index()] = started;
         return started;
     }
@@ -243,7 +254,7 @@ const RunningAttempt = struct {
     fn open(a: *RunningAttempt, id: c.StepId) !c.Reader {
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
-            else => return stored.open(a.products[id.index()].?, a.lease(), a.spec.workers),
+            else => return stored.open(a.products[id.index()].?, a.lease(), a.workers),
         };
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
         for (cuts, plan.cuts) |*cut, planned| if (planned == .keys_of) {
@@ -257,7 +268,7 @@ const RunningAttempt = struct {
             } };
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        return a.host.open(a.host.transport, a.lease(), source, plan, a.spec.workers, cuts);
+        return a.host.open(a.host.transport, a.lease(), source, plan, a.workers, cuts);
     }
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {

@@ -1,14 +1,18 @@
-//! Groups in memory: a hash table from key to number, and by that number the keys and what the calls have come to.
-//! Every loop of GROUP BY fills these.
+//! Groups in memory: a hash table from key to number, and for each number a record with the key and what the calls have
+//! come to. Every loop of GROUP BY fills these.
+//!
+//! What a row needs of its group lies side by side. In arrays by group, one per column and total, each of them would
+//! be a place of its own to fetch, and with many groups that is most of the work. For the same reason a record is as
+//! small as it can be, and has no keys in it if the rows don't look at them.
 //!
 //! A result can be in several parts, but it is numbered as a whole: the group whose first row comes first is number 0.
 //! So neither the answer's order nor what an ORDER BY does with ties depends on how many workers there were.
 
 const std = @import("std");
 const c = @import("../contract.zig");
-const dec_sum = @import("../../core/dec_sum.zig");
-const exact = @import("exact.zig");
+const bytes = @import("../../core/bytes.zig");
 const rows = @import("rows.zig");
+const totals_of = @import("totals.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Parts = struct {
@@ -19,25 +23,74 @@ pub const Parts = struct {
     /// By number in the result.
     order: []Place = &.{},
 
-    /// Number the groups and lend them, once every part has sorted its own. The parts must stay where they are.
-    pub fn table(parts: *Parts, a: Allocator) !c.GroupTable {
+    /// Make room for the numbers, once every part is finished.
+    pub fn count(parts: *Parts, a: Allocator) !void {
         var len: usize = 0;
         for (parts.list) |part| len += part.sorted.len;
         parts.order = try a.alloc(Place, len);
-        const taken = try a.alloc(usize, parts.list.len);
-        defer a.free(taken);
-        @memset(taken, 0);
-        for (parts.order) |*place| {
-            var next: ?usize = null;
-            for (parts.list, taken, 0..) |part, n, i| {
-                if (n == part.sorted.len) continue;
-                if (next) |other| if (!part.start(n).before(parts.list[other].start(taken[other]))) continue;
-                next = i;
-            }
-            place.* = .{ .part = @intCast(next.?), .group = parts.list[next.?].sorted[taken[next.?]] };
-            taken[next.?] += 1;
+    }
+
+    /// Number the groups that begin in one piece of the input. All pieces can be done side by side.
+    pub fn number(parts: *Parts, a: Allocator, piece: usize, pieces: usize) !void {
+        const from = parts.cut(piece, pieces);
+        const to = parts.cut(piece + 1, pieces);
+        var at: usize = 0;
+        var len: usize = 0;
+        // The parts with groups in this piece, as a heap: none comes before the one that is half as far from the start.
+        const heap = try a.alloc(Next, parts.list.len);
+        defer a.free(heap);
+        var n: usize = 0;
+        for (parts.list, 0..) |*part, i| {
+            const first = if (from) |position| part.startedBefore(position) else 0;
+            const end = if (to) |position| part.startedBefore(position) else part.sorted.len;
+            at += first;
+            len += end - first;
+            if (first == end) continue;
+            heap[n] = .{ .at = part.start(first), .part = @intCast(i), .group = @intCast(first), .end = @intCast(end) };
+            n += 1;
         }
-        return .{ .ctx = parts, .len = len, .gather = gather };
+        var i = n / 2;
+        while (i > 0) : (i -= 1) sink(heap[0..n], i - 1);
+        for (parts.order[at..][0..len]) |*place| {
+            const first = &heap[0];
+            const part = &parts.list[first.part];
+            place.* = .{ .part = first.part, .group = part.sorted[first.group] };
+            first.group += 1;
+            if (first.group < first.end) first.at = part.start(first.group) else {
+                n -= 1;
+                first.* = heap[n];
+            }
+            sink(heap[0..n], 0);
+        }
+    }
+
+    /// Where a piece begins, null for the first one's beginning and the last one's end. Which groups are in which part
+    /// is chance, so what cuts one part evenly does so with all of them.
+    fn cut(parts: *const Parts, piece: usize, pieces: usize) ?c.Position {
+        if (piece == 0 or piece == pieces) return null;
+        var most: *const Part = &parts.list[0];
+        for (parts.list) |*part| if (part.sorted.len > most.sorted.len) {
+            most = part;
+        };
+        return if (most.sorted.len == 0) null else most.start(most.sorted.len * piece / pieces);
+    }
+
+    /// Lend the numbered groups. The parts must stay where they are.
+    pub fn table(parts: *const Parts) c.GroupTable {
+        return .{ .ctx = parts, .len = parts.order.len, .gather = gather };
+    }
+
+    const Next = struct { at: c.Position, part: u32, group: u32, end: u32 };
+
+    fn sink(heap: []Next, from: usize) void {
+        var i = from;
+        while (2 * i + 1 < heap.len) {
+            var first = 2 * i + 1;
+            if (first + 1 < heap.len and heap[first + 1].at.before(heap[first].at)) first += 1;
+            if (!heap[first].at.before(heap[i].at)) return;
+            std.mem.swap(Next, &heap[i], &heap[first]);
+            i = first;
+        }
     }
 
     pub fn deinit(parts: *Parts, a: Allocator) void {
@@ -68,105 +121,461 @@ const Cells = struct {
 
     pub fn at(cells: Cells, i: usize) ?rows.Value {
         const place = cells.parts.order[cells.indices[i]];
-        const part = &cells.parts.list[place.part];
-        const keys = part.keys.cols.len;
-        return if (cells.column < keys)
-            part.keys.value(cells.column, place.group)
-        else
-            part.totals[cells.column - keys].at(place.group);
+        return cells.parts.list[place.part].value(cells.column, place.group);
     }
 };
 
-/// A hash table of groups. `slots` holds group numbers plus one; everything else goes by group number.
-pub const Part = struct {
-    slots: []u32 = &.{},
-    hashes: std.ArrayList(u64) = .empty,
-    /// With the position of each group's first row.
-    keys: rows.RowSet = undefined,
-    totals: []Totals = &.{},
-    /// The groups in order of first appearance, after `sort`.
-    sorted: []u32 = &.{},
-    a: ?Allocator = null,
+/// Where a group's keys and totals stand. They are made of whole words, in one record or in two.
+pub const Layout = struct {
+    keys: []const Key,
+    totals: []const Total,
+    /// How long a group's records are.
+    words: [2]usize,
 
-    pub fn init(a: Allocator, plan: c.GroupPlan, schema: c.Schema) !Part {
-        var part: Part = .{ .keys = try .initSchema(a, schema[0..plan.keys.len]), .a = a };
-        errdefer part.keys.deinit();
-        part.totals = try a.alloc(Totals, plan.calls.len);
-        for (part.totals, plan.calls, schema[plan.keys.len..]) |*totals, call, field| {
-            totals.* = .{ .is = switch (call.kind) {
-                .count => .count,
-                .sum => switch (field.lane()) {
-                    .int => .int,
-                    .wide => .wide,
-                    .double => .double,
-                    else => return error.UnsupportedAggregate,
-                },
-            } };
+    const Key = struct { lane: c.Lane, in: Words };
+    const Total = struct { keep: totals_of.Keep, in: Words };
+    const Words = struct { record: u1, at: usize };
+
+    /// `apart`: the totals have a record of their own, for a loop that knows a row's group without its key.
+    pub fn init(a: Allocator, keys: c.Schema, totals: []const c.Total, apart: bool) !Layout {
+        var words: [2]usize = .{ 0, 0 };
+        const key_list = try a.alloc(Key, keys.len);
+        errdefer a.free(key_list);
+        for (key_list, keys) |*key, field| {
+            key.* = .{ .lane = field.lane(), .in = .{ .record = 0, .at = words[0] } };
+            words[0] += switch (key.lane) {
+                .boolean, .int, .double => 1,
+                .wide => 2,
+                .bytes => 2, // its length, and where it begins in the part's text
+            };
         }
-        return part;
+        const total_list = try a.alloc(Total, totals.len);
+        const record: u1 = @intFromBool(apart);
+        for (total_list, totals) |*kept, total| {
+            kept.* = .{ .keep = total.keep, .in = .{ .record = record, .at = words[record] } };
+            words[record] += switch (total.keep) {
+                inline else => |keep| wordsOf(totals_of.Of(keep)),
+            };
+        }
+        return .{ .keys = key_list, .totals = total_list, .words = words };
+    }
+
+    pub fn deinit(layout: Layout, a: Allocator) void {
+        a.free(layout.keys);
+        a.free(layout.totals);
+    }
+
+    fn wordsOf(comptime T: type) usize {
+        comptime std.debug.assert(@alignOf(T) <= @alignOf(u64) and @sizeOf(T) % @sizeOf(u64) == 0);
+        return @sizeOf(T) / @sizeOf(u64);
+    }
+};
+
+/// A part's groups, share by share.
+pub const Shares = struct {
+    first: []u32 = &.{},
+    groups: []u32 = &.{},
+
+    pub fn of(shares: Shares, n: usize) []const u32 {
+        return shares.groups[shares.first[n]..shares.first[n + 1]];
+    }
+
+    pub fn deinit(shares: *Shares, a: Allocator) void {
+        a.free(shares.first);
+        a.free(shares.groups);
+        shares.* = .{};
+    }
+};
+
+/// A hash table of groups.
+pub const Part = struct {
+    a: Allocator,
+    /// The same for all parts of a step, and theirs to read only.
+    layout: *const Layout,
+    /// By hash: its upper half, and below it the number of the group plus one. Zero where there is none.
+    slots: []u64 = &.{},
+    /// By group: its records, as the layout has them.
+    records: [2]std.ArrayList(u64) = @splat(.empty),
+    /// By group: a bit for each key that is NULL. Empty as long as none is, and then nobody needs to look.
+    nulls: std.ArrayList(u64) = .empty,
+    /// The text keys, one behind the other.
+    text: std.ArrayList(u8) = .empty,
+    hashes: std.ArrayList(u64) = .empty,
+    /// Of each group's first row.
+    positions: std.ArrayList(c.Position) = .empty,
+    /// The last of them. Rows that come after it begin no group that is there.
+    latest: c.Position = .{ .segment = 0, .row = 0 },
+    /// The groups in order of first appearance, after `finish`.
+    sorted: []u32 = &.{},
+
+    pub fn init(a: Allocator, layout: *const Layout) Part {
+        return .{ .a = a, .layout = layout };
     }
 
     pub fn deinit(part: *Part) void {
-        const a = part.a orelse return;
+        const a = part.a;
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| if (@hasDecl(totals_of.Of(keep), "deinit")) {
+                for (0..part.len()) |group| part.total(keep, which, group).deinit(a);
+            },
+        };
         a.free(part.slots);
+        for (&part.records) |*list| list.deinit(a);
+        part.nulls.deinit(a);
+        part.text.deinit(a);
         part.hashes.deinit(a);
-        part.keys.deinit();
-        for (part.totals) |*totals| totals.deinit(a);
-        a.free(part.totals);
+        part.positions.deinit(a);
         a.free(part.sorted);
-        part.* = .{};
+        part.* = .init(a, part.layout);
     }
 
-    /// The number of the group with the key in `row` of `source`. A key not seen before gets the next number, and
-    /// `at` as its first position.
-    pub fn find(part: *Part, source: rows.Source, row: usize, hash: u64, at: c.Position) !u32 {
-        const match = rows.Source.Matcher.init(.{ .set = &part.keys }, source, .equal);
-        return part.findMatched(&match, row, hash, at);
+    pub fn len(part: *const Part) usize {
+        return part.hashes.items.len;
     }
 
-    /// Same as `find`, using a `Matcher` pre-resolved once for the whole tile or part.
-    pub fn findMatched(part: *Part, match: *const rows.Source.Matcher, row: usize, hash: u64, at: c.Position) !u32 {
-        if (part.hashes.items.len * 2 >= part.slots.len) try part.grow();
+    /// About how much memory the rows go to, all over it.
+    pub fn size(part: *const Part) usize {
+        const words = part.layout.words;
+        return part.slots.len * @sizeOf(u64) + part.len() * (words[0] + words[1]) * @sizeOf(u64);
+    }
+
+    /// A key that somebody lends: in a row, or of another part's group.
+    pub const Lent = union(enum) {
+        row: struct { columns: []const c.Column, lane: usize },
+        group: struct { of: *const Part, n: usize },
+
+        fn value(lent: Lent, key: usize) ?rows.Value {
+            return switch (lent) {
+                .row => |row| rows.value(row.columns[key], row.lane),
+                .group => |group| group.of.value(key, group.n),
+            };
+        }
+    };
+
+    /// The groups of some rows of `input`, in their order. A key not seen before gets the next number.
+    pub fn findAll(
+        part: *Part,
+        keys: []const c.Column,
+        input: c.Tile,
+        lanes: []const u32,
+        hashes: []const u64,
+        groups: []u32,
+    ) !void {
+        var buffer: [rows.block]bool = undefined;
+        const found = buffer[0..lanes.len];
+        @memset(found, false);
+        // Most rows have a group that is there, in the first place where their hash fits. So that is looked at for all
+        // of them, one step after the other, and only what is left goes the long way.
+        if (part.len() > 0) {
+            const mask = part.slots.len - 1;
+            for (hashes, groups, found) |hash, *group, *known| {
+                var slot: usize = @truncate(hash);
+                var entry = part.slots[slot & mask];
+                while (entry != 0 and entry >> 32 != hash >> 32) {
+                    slot +%= 1;
+                    entry = part.slots[slot & mask];
+                }
+                const number: u32 = @truncate(entry);
+                known.* = number != 0;
+                group.* = number -| 1;
+            }
+            for (part.layout.keys, keys, 0..) |key, column, i| switch (key.lane) {
+                inline else => |lane| if (part.nulls.items.len > 0 or column.valid.len > 0)
+                    part.compare(lane, true, i, column, lanes, groups, found)
+                else
+                    part.compare(lane, false, i, column, lanes, groups, found),
+            };
+        }
+        for (lanes, hashes, groups, found) |lane, hash, *group, known| if (!known) {
+            const row: Lent = .{ .row = .{ .columns = keys, .lane = lane } };
+            group.* = try part.find(row, hash, try input.position(lane));
+        };
+        if (lanes.len > 0 and (try input.position(lanes[0])).before(part.latest)) {
+            for (lanes, groups) |lane, group| part.beginsBy(group, try input.position(lane));
+        }
+    }
+
+    /// Take back what was `found` wherever one key is another in that group.
+    fn compare(
+        part: *const Part,
+        comptime lane: c.Lane,
+        comptime nulls: bool,
+        key: usize,
+        column: c.Column,
+        lanes: []const u32,
+        groups: []const u32,
+        found: []bool,
+    ) void {
+        const cells = part.field(part.layout.keys[key].in);
+        const values: rows.Values(rows.Of(lane)) = .of(column);
+        switch (values) {
+            inline else => |from| for (lanes, groups, found) |at, group, *known| {
+                const none = nulls and !rows.valid(column.valid, at);
+                const same = if (nulls and none != part.isNull(key, group))
+                    false
+                else
+                    none or part.holds(lane, cells.in(group), from.at(at));
+                known.* = known.* and same;
+            },
+        }
+    }
+
+    /// The group with this key. One not seen before gets the next number, and `at` as its first position.
+    pub fn find(part: *Part, key: Lent, hash: u64, at: c.Position) !u32 {
+        if (part.len() * 2 >= part.slots.len) try part.grow();
         const mask = part.slots.len - 1;
         var slot: usize = @truncate(hash);
-        while (true) : (slot +%= 1) {
-            const group = part.slots[slot & mask];
-            if (group == 0) break;
-            if (part.hashes.items[group - 1] == hash and match.equal(group - 1, row)) return group - 1;
+        while (part.slots[slot & mask] != 0) : (slot +%= 1) {
+            const entry = part.slots[slot & mask];
+            const group = @as(u32, @truncate(entry)) - 1;
+            if (entry >> 32 == hash >> 32 and part.has(group, key)) return group;
         }
-        const a = part.a.?;
-        const group: u32 = @intCast(part.hashes.items.len);
-        try part.hashes.ensureUnusedCapacity(a, 1);
-        try part.keys.positions.ensureUnusedCapacity(a, 1);
-        for (part.totals) |*totals| try totals.addGroup(a);
-        try part.keys.appendFrom(match.b, row);
-        part.keys.positions.appendAssumeCapacity(at);
-        // Zeros of both signs are one key, and so are all NaNs. Which one came first is not worth remembering.
-        for (part.keys.cols) |*column| if (column.data == .double) {
-            const key = &column.data.double.items[group];
-            if (key.* == 0) key.* = 0 else if (std.math.isNan(key.*)) key.* = std.math.nan(f64);
-        };
+        const number: u32 = @intCast(part.len() + 1);
+        if (number == std.math.maxInt(u32)) return error.TooManyGroups;
+        try part.add(key);
+        errdefer comptime unreachable;
         part.hashes.appendAssumeCapacity(hash);
-        part.slots[slot & mask] = group + 1;
-        return group;
+        part.positions.appendAssumeCapacity(at);
+        if (part.latest.before(at)) part.latest = at;
+        part.slots[slot & mask] = hash >> 32 << 32 | number;
+        return number - 1;
     }
 
-    /// Add the groups of `other` whose hash falls to share `n` of `of`.
-    pub fn take(part: *Part, other: *const Part, n: usize, of: usize) !void {
-        const match = rows.Source.Matcher.init(.{ .set = &part.keys }, .{ .set = &other.keys }, .equal);
-        for (other.hashes.items, other.keys.positions.items, 0..) |hash, at, group| {
-            if (@as(u128, hash) * of >> 64 != n) continue;
-            const to = try part.findMatched(&match, group, hash, at);
-            const first = &part.keys.positions.items[to];
-            if (at.before(first.*)) first.* = at;
-            for (part.totals, other.totals) |*totals, more| try totals.merge(part.a.?, to, more, group);
+    fn has(part: *const Part, group: u32, key: Lent) bool {
+        return for (part.layout.keys, 0..) |own, i| {
+            const x = key.value(i) orelse if (part.isNull(i, group)) continue else break false;
+            const same = !part.isNull(i, group) and switch (own.lane) {
+                inline else => |lane| part.holds(lane, part.field(own.in).in(group), @field(x, @tagName(lane))),
+            };
+            if (!same) break false;
+        } else true;
+    }
+
+    /// Whether a key that isn't NULL is this one. Zeros of both signs are one key, and so are all NaNs.
+    inline fn holds(part: *const Part, comptime lane: c.Lane, cell: [*]const u64, x: rows.Of(lane)) bool {
+        return switch (lane) {
+            .boolean => cell[0] == @intFromBool(x),
+            .int => cell[0] == @as(u64, @bitCast(x)),
+            .double => cell[0] == rows.canonDoubleBits(x),
+            .wide => @as(u128, cell[1]) << 64 | cell[0] == @as(u128, @bitCast(x)),
+            .bytes => cell[0] == x.len and bytes.keyEql(part.text.items[@intCast(cell[1])..][0..x.len], x),
+        };
+    }
+
+    inline fn isNull(part: *const Part, key: usize, group: usize) bool {
+        const bits = part.nulls.items;
+        return bits.len > 0 and bits[group * nullWords(part.layout.*) + key / 64] >> @intCast(key % 64) & 1 != 0;
+    }
+
+    inline fn nullWords(layout: Layout) usize {
+        return (layout.keys.len + 63) / 64;
+    }
+
+    /// The same words in the record of every group.
+    const Field = struct {
+        first: [*]u64,
+        words: usize,
+
+        inline fn in(f: Field, group: usize) [*]u64 {
+            return f.first + group * f.words;
+        }
+    };
+
+    inline fn field(part: *const Part, place: Layout.Words) Field {
+        return .{ .first = part.records[place.record].items.ptr + place.at, .words = part.layout.words[place.record] };
+    }
+
+    /// Room for one more group, and its records: the key, and totals of nothing.
+    fn add(part: *Part, key: Lent) !void {
+        const a = part.a;
+        const group = part.len();
+        var text: usize = 0;
+        var any_null = false;
+        for (part.layout.keys, 0..) |_, i| {
+            const x = key.value(i) orelse {
+                any_null = true;
+                continue;
+            };
+            if (x == .bytes) text += x.bytes.len;
+        }
+        try part.text.ensureUnusedCapacity(a, text);
+        try part.hashes.ensureUnusedCapacity(a, 1);
+        try part.positions.ensureUnusedCapacity(a, 1);
+        for (&part.records, part.layout.words) |*list, words| try list.ensureUnusedCapacity(a, words);
+        if (any_null or part.nulls.items.len > 0) {
+            // All groups before the first NULL have none.
+            const more = (group + 1) * nullWords(part.layout.*) - part.nulls.items.len;
+            try part.nulls.appendNTimes(a, 0, more);
+        }
+
+        for (&part.records, part.layout.words) |*list, words| list.items.len += words;
+        for (part.layout.keys, 0..) |own, i| {
+            const cell = part.field(own.in).in(group);
+            const x = key.value(i) orelse {
+                part.nulls.items[group * nullWords(part.layout.*) + i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                cell[0] = 0;
+                continue;
+            };
+            switch (x) {
+                .boolean => |v| cell[0] = @intFromBool(v),
+                .int => |v| cell[0] = @bitCast(v),
+                .double => |v| cell[0] = rows.canonDoubleBits(v),
+                .wide => |v| {
+                    cell[0] = @truncate(@as(u128, @bitCast(v)));
+                    cell[1] = @truncate(@as(u128, @bitCast(v)) >> 64);
+                },
+                .bytes => |v| {
+                    cell[0] = v.len;
+                    cell[1] = part.text.items.len;
+                    part.text.appendSliceAssumeCapacity(v);
+                },
+            }
+        }
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| part.total(keep, which, group).* = .{},
+        };
+    }
+
+    /// What `group` has in a column of the result: the keys, then the calls. Text is lent until the next `find`.
+    pub fn value(part: *const Part, column: usize, group: usize) ?rows.Value {
+        const keys = part.layout.keys;
+        if (column >= keys.len) return switch (part.layout.totals[column - keys.len].keep) {
+            // `finish` has seen that it can be handed out.
+            inline else => |keep| part.total(keep, column - keys.len, group).value() catch unreachable,
+        };
+        if (part.isNull(column, group)) return null;
+        const cell = part.field(keys[column].in).in(group);
+        return switch (keys[column].lane) {
+            .boolean => .{ .boolean = cell[0] != 0 },
+            .int => .{ .int = @bitCast(cell[0]) },
+            .double => .{ .double = @bitCast(cell[0]) },
+            .wide => .{ .wide = @bitCast(@as(u128, cell[1]) << 64 | cell[0]) },
+            .bytes => .{ .bytes = part.text.items[@intCast(cell[1])..][0..@intCast(cell[0])] },
+        };
+    }
+
+    pub inline fn total(
+        part: *const Part,
+        comptime keep: totals_of.Keep,
+        which: usize,
+        group: usize,
+    ) *totals_of.Of(keep) {
+        return @ptrCast(part.field(part.layout.totals[which].in).in(group));
+    }
+
+    /// Lane `lanes[i]` of `arg` goes to one total of group `groups[i]`. Without an argument every row counts.
+    pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: []const u32, arg: ?c.Column) !void {
+        const own = part.layout.totals[which];
+        const kept = part.field(own.in);
+        switch (own.keep) {
+            inline else => |keep| {
+                const Total = totals_of.Of(keep);
+                const values: rows.Values(Total.Arg) = .of(arg orelse .{ .data = .omitted });
+                switch (values) {
+                    inline else => |from| for (groups, lanes) |group, lane| if (rows.valid(from.valid, lane)) {
+                        const into: *Total = @ptrCast(kept.in(group));
+                        try into.add(part.a, from.at(lane));
+                    },
+                }
+            },
         }
     }
 
-    pub fn sort(part: *Part) !void {
-        part.sorted = try part.a.?.alloc(u32, part.hashes.items.len);
+    /// The same with one group for all lanes, of which there are some and at most a block.
+    pub fn foldInto(part: *Part, which: usize, group: usize, lanes: []const u32, arg: ?c.Column) !void {
+        switch (part.layout.totals[which].keep) {
+            inline else => |keep| {
+                const Arg = totals_of.Of(keep).Arg;
+                const values: rows.Values(Arg) = .of(arg orelse .{ .data = .omitted });
+                const kept = part.total(keep, which, group);
+                const first = lanes[0];
+                const together = lanes[lanes.len - 1] - first + 1 == lanes.len;
+                if (Arg != void and together and values == .plain and values.plain.valid.len == 0) {
+                    return kept.addAll(part.a, values.plain.values[first..][0..lanes.len]);
+                }
+                var buffer: [rows.block]Arg = undefined;
+                var n: usize = 0;
+                switch (values) {
+                    inline else => |from| for (lanes) |lane| if (rows.valid(from.valid, lane)) {
+                        buffer[n] = from.at(lane);
+                        n += 1;
+                    },
+                }
+                try kept.addAll(part.a, buffer[0..n]);
+            },
+        }
+    }
+
+    /// Which of the `shares` a hash belongs to. Their number is a power of two.
+    pub fn shareOf(hash: u64, shares: usize) usize {
+        const bits = std.math.log2_int(usize, shares);
+        return hash >> 1 >> @intCast(63 - bits);
+    }
+
+    /// The groups by share of their hash, for those who take them. Close by, they are taken in the order they stand in.
+    pub fn share(part: *const Part, a: Allocator, shares: usize) !Shares {
+        const first = try a.alloc(u32, shares + 1);
+        errdefer a.free(first);
+        const groups = try a.alloc(u32, part.len());
+        @memset(first, 0);
+        for (part.hashes.items) |hash| first[shareOf(hash, shares)] += 1;
+        var n: u32 = 0;
+        for (first) |*from| {
+            n += from.*;
+            from.* = n;
+        }
+        // From the last to the first, each share's end moves down to its beginning.
+        var group = part.len();
+        while (group > 0) {
+            group -= 1;
+            const from = &first[shareOf(part.hashes.items[group], shares)];
+            from.* -= 1;
+            groups[from.*] = @intCast(group);
+        }
+        return .{ .first = first, .groups = groups };
+    }
+
+    /// Add some of the groups of `other`.
+    pub fn takeAll(part: *Part, other: *const Part, groups: []const u32) !void {
+        for (groups, 0..) |group, i| {
+            // They stand far apart, so by the time one is needed it had better be on its way.
+            if (i + 8 < groups.len) other.fetch(groups[i + 8]);
+            try part.take(other, group);
+        }
+    }
+
+    fn fetch(part: *const Part, group: usize) void {
+        @prefetch(&part.hashes.items[group], .{});
+        @prefetch(&part.positions.items[group], .{});
+        for (&part.records, part.layout.words) |*list, words| {
+            if (words > 0) @prefetch(&list.items[group * words], .{});
+        }
+    }
+
+    /// Add one of them.
+    pub fn take(part: *Part, other: *const Part, group: usize) !void {
+        const at = other.positions.items[group];
+        const to = try part.find(.{ .group = .{ .of = other, .n = group } }, other.hashes.items[group], at);
+        part.beginsBy(to, at);
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| try part.total(keep, which, to).merge(part.a, other.total(keep, which, group)),
+        };
+    }
+
+    /// `group` has a row at `at`, which may come before its first one so far.
+    pub fn beginsBy(part: *Part, group: usize, at: c.Position) void {
+        const first = &part.positions.items[group];
+        if (at.before(first.*)) first.* = at;
+    }
+
+    /// No more rows or groups come. Fails if a total can't be handed out, which only sums of decimals may do.
+    pub fn finish(part: *Part) !void {
+        part.sorted = try part.a.alloc(u32, part.len());
         for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
-        std.mem.sortUnstable(u32, part.sorted, part.keys.positions.items, earlier);
+        std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);
+        for (part.layout.totals, 0..) |own, which| if (own.keep == .wide) {
+            for (0..part.len()) |group| _ = try part.total(.wide, which, group).value();
+        };
     }
 
     fn earlier(positions: []const c.Position, x: u32, y: u32) bool {
@@ -175,288 +584,32 @@ pub const Part = struct {
 
     /// Where the group that is number `n` after sorting began.
     fn start(part: Part, n: usize) c.Position {
-        return part.keys.positions.items[part.sorted[n]];
+        return part.positions.items[part.sorted[n]];
     }
+
+    /// How many of its groups began before `at`.
+    fn startedBefore(part: *const Part, at: c.Position) usize {
+        return std.sort.partitionPoint(u32, part.sorted, StartsBefore{ .part = part, .at = at }, StartsBefore.is);
+    }
+
+    const StartsBefore = struct {
+        part: *const Part,
+        at: c.Position,
+
+        fn is(ctx: StartsBefore, group: u32) bool {
+            return ctx.part.positions.items[group].before(ctx.at);
+        }
+    };
 
     fn grow(part: *Part) !void {
-        const a = part.a.?;
-        const slots = try a.alloc(u32, @max(64, part.slots.len * 2));
+        const slots = try part.a.alloc(u64, @max(64, part.slots.len * 2));
         @memset(slots, 0);
-        for (part.hashes.items, 1..) |hash, group| {
+        for (part.hashes.items, 1..) |hash, number| {
             var slot: usize = @truncate(hash);
             while (slots[slot & (slots.len - 1)] != 0) slot +%= 1;
-            slots[slot & (slots.len - 1)] = @intCast(group);
+            slots[slot & (slots.len - 1)] = hash >> 32 << 32 | number;
         }
-        a.free(part.slots);
+        part.a.free(part.slots);
         part.slots = slots;
-    }
-};
-
-/// What one call has come to over some rows. What a sum of NULLs is, when an integer sum is too large and how doubles are
-/// added up is decided here alone: `Totals` keeps the same by group, and a loop with totals of its own hands them over in
-/// this form (`Totals.mergePartial`).
-pub const Accum = union(enum) {
-    count: u64,
-    int: Int,
-    wide: dec_sum.DecSum,
-    double: Double,
-
-    pub const Int = struct { seen: u64 = 0, sum: i128 = 0 };
-    pub const Double = struct { seen: u64 = 0, sum: exact.Sum = .{} };
-
-    pub fn init(kind: @FieldType(c.Call, "kind"), lane: c.Lane) error{UnsupportedAggregate}!Accum {
-        return switch (kind) {
-            .count => .{ .count = 0 },
-            .sum => switch (lane) {
-                .int => .{ .int = .{} },
-                .wide => .{ .wide = .{} },
-                .double => .{ .double = .{} },
-                else => return error.UnsupportedAggregate,
-            },
-        };
-    }
-
-    pub fn deinit(acc: *Accum, a: Allocator) void {
-        if (acc.* == .double) acc.double.sum.deinit(a);
-        acc.* = .{ .count = 0 };
-    }
-
-    pub fn add(acc: *Accum, a: Allocator, val: ?rows.Value) !void {
-        const v = val orelse return;
-        switch (acc.*) {
-            .count => |*n| n.* += 1,
-            .int => |*s| {
-                s.seen += 1;
-                s.sum += v.int;
-            },
-            .wide => |*s| {
-                const x: i192 = switch (v) {
-                    .int => |i| i,
-                    .wide => |w| w,
-                    else => return error.UnsupportedAggregate,
-                };
-                s.add(x, 1);
-            },
-            .double => |*s| {
-                s.seen += 1;
-                const x: f64 = switch (v) {
-                    .double => |d| d,
-                    .int => |i| @floatFromInt(i),
-                    else => return error.UnsupportedAggregate,
-                };
-                try s.sum.add(a, x);
-            },
-        }
-    }
-
-    pub fn merge(acc: *Accum, a: Allocator, more: Accum) !void {
-        switch (acc.*) {
-            .count => |*n| n.* += more.count,
-            .int => |*s| {
-                s.seen += more.int.seen;
-                s.sum += more.int.sum;
-            },
-            .wide => |*s| {
-                if (more.wide.n > 0) s.add(more.wide.get(), more.wide.n);
-            },
-            .double => |*s| {
-                s.seen += more.double.seen;
-                if (more.double.seen > 0) try s.sum.merge(a, more.double.sum);
-            },
-        }
-    }
-
-    pub fn finish(acc: Accum) error{ SumOverflow, DecimalOverflow }!?rows.Value {
-        return switch (acc) {
-            .count => |n| .{ .int = @intCast(n) },
-            .int => |s| if (s.seen == 0) null else .{
-                .int = std.math.cast(i64, s.sum) orelse return error.SumOverflow,
-            },
-            .wide => |s| if (try s.result()) |v| .{ .wide = v } else null,
-            .double => |s| if (s.seen == 0) null else .{ .double = s.sum.value() },
-        };
-    }
-};
-
-/// What one call has come to, for every group.
-pub const Totals = struct {
-    is: enum { count, int, wide, double },
-    /// How many rows counted: all of them for COUNT(*), else those with a value.
-    seen: std.ArrayList(u64) = .empty,
-    /// Wide enough that no order of adding overflows on the way to a total that fits.
-    int: std.ArrayList(i128) = .empty,
-    wide: std.ArrayList(dec_sum.DecSum) = .empty,
-    double: std.ArrayList(exact.Sum) = .empty,
-
-    fn deinit(t: *Totals, a: Allocator) void {
-        t.seen.deinit(a);
-        t.int.deinit(a);
-        t.wide.deinit(a);
-        for (t.double.items) |*sum| sum.deinit(a);
-        t.double.deinit(a);
-    }
-
-    fn addGroup(t: *Totals, a: Allocator) !void {
-        try t.seen.ensureUnusedCapacity(a, 1);
-        switch (t.is) {
-            .count => {},
-            .int => try t.int.append(a, 0),
-            .wide => try t.wide.append(a, .{}),
-            .double => try t.double.append(a, .{}),
-        }
-        t.seen.appendAssumeCapacity(0);
-    }
-
-    /// Lane `lanes[i]` of `arg` goes to group `groups[i]`.
-    pub fn add(t: *Totals, a: Allocator, groups: []const u32, lanes: []const u32, arg: ?c.Column) !void {
-        const column = arg orelse {
-            for (groups) |group| t.seen.items[group] += 1;
-            return;
-        };
-        const seen = t.seen.items;
-        switch (t.is) {
-            .count => {
-                if (column.valid.len == 0) {
-                    for (groups) |group| seen[group] += 1;
-                } else {
-                    for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
-                        seen[group] += 1;
-                    };
-                }
-            },
-            .int => {
-                const sums = t.int.items;
-                if (column.data == .int) {
-                    const vals = column.data.int;
-                    if (column.valid.len == 0) {
-                        for (groups, lanes) |group, lane| {
-                            seen[group] += 1;
-                            sums[group] += vals[lane];
-                        }
-                    } else {
-                        for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
-                            seen[group] += 1;
-                            sums[group] += vals[lane];
-                        };
-                    }
-                    return;
-                }
-                for (groups, lanes) |group, lane| {
-                    const value = rows.value(column, lane) orelse continue;
-                    seen[group] += 1;
-                    sums[group] += value.int;
-                }
-            },
-            .wide => {
-                const sums = t.wide.items;
-                switch (column.data) {
-                    .int => |vals| {
-                        if (column.valid.len == 0) {
-                            for (groups, lanes) |group, lane| {
-                                seen[group] += 1;
-                                sums[group].add(vals[lane], 1);
-                            }
-                        } else {
-                            for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
-                                seen[group] += 1;
-                                sums[group].add(vals[lane], 1);
-                            };
-                        }
-                        return;
-                    },
-                    .wide => |vals| {
-                        if (column.valid.len == 0) {
-                            for (groups, lanes) |group, lane| {
-                                seen[group] += 1;
-                                sums[group].add(vals[lane], 1);
-                            }
-                        } else {
-                            for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
-                                seen[group] += 1;
-                                sums[group].add(vals[lane], 1);
-                            };
-                        }
-                        return;
-                    },
-                    else => {},
-                }
-                for (groups, lanes) |group, lane| {
-                    const value = rows.value(column, lane) orelse continue;
-                    const x: i192 = switch (value) {
-                        .int => |i| i,
-                        .wide => |w| w,
-                        else => return error.UnsupportedAggregate,
-                    };
-                    seen[group] += 1;
-                    sums[group].add(x, 1);
-                }
-            },
-            .double => {
-                const sums = t.double.items;
-                if (column.data == .double) {
-                    const vals = column.data.double;
-                    if (column.valid.len == 0) {
-                        for (groups, lanes) |group, lane| {
-                            seen[group] += 1;
-                            try sums[group].add(a, vals[lane]);
-                        }
-                    } else {
-                        for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
-                            seen[group] += 1;
-                            try sums[group].add(a, vals[lane]);
-                        };
-                    }
-                    return;
-                }
-                for (groups, lanes) |group, lane| {
-                    const value = rows.value(column, lane) orelse continue;
-                    seen[group] += 1;
-                    try sums[group].add(a, value.double);
-                }
-            },
-        }
-    }
-
-    /// Merge a finished partial aggregate (for many rows at once) into `group`.
-    pub fn mergePartial(t: *Totals, a: Allocator, group: usize, partial: Accum) !void {
-        switch (t.is) {
-            .count => t.seen.items[group] += partial.count,
-            .int => {
-                t.seen.items[group] += partial.int.seen;
-                t.int.items[group] += partial.int.sum;
-            },
-            .wide => {
-                t.seen.items[group] += partial.wide.n;
-                if (partial.wide.n > 0) t.wide.items[group].add(partial.wide.get(), partial.wide.n);
-            },
-            .double => {
-                t.seen.items[group] += partial.double.seen;
-                if (partial.double.seen > 0) try t.double.items[group].merge(a, partial.double.sum);
-            },
-        }
-    }
-
-    pub fn merge(t: *Totals, a: Allocator, to: usize, more: Totals, from: usize) !void {
-        return t.mergePartial(a, to, more.slot(from));
-    }
-
-    fn slot(t: Totals, group: usize) Accum {
-        return switch (t.is) {
-            .count => .{ .count = t.seen.items[group] },
-            .int => .{ .int = .{ .seen = t.seen.items[group], .sum = t.int.items[group] } },
-            .wide => .{ .wide = t.wide.items[group] },
-            .double => .{ .double = .{ .seen = t.seen.items[group], .sum = t.double.items[group] } },
-        };
-    }
-
-    /// Whether every total can be handed out. Only integer or decimal sums may not fit.
-    pub fn check(t: Totals) !void {
-        if (t.is == .int or t.is == .wide) for (0..t.seen.items.len) |group| {
-            _ = try t.slot(group).finish();
-        };
-    }
-
-    fn at(t: Totals, group: usize) ?rows.Value {
-        return t.slot(group).finish() catch unreachable;
     }
 };

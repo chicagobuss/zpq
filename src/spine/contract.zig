@@ -294,10 +294,13 @@ pub const Call = struct {
 pub const Grouping = struct {
     keys: []const ProgramId,
     calls: []const Call,
-
-    pub fn plan(g: Grouping, loop: GroupPlan.Loop) GroupPlan {
-        return .{ .keys = g.keys, .calls = g.calls, .loop = loop };
-    }
+};
+/// What a group keeps for one call, and the values that go into it.
+pub const Total = struct {
+    /// Integers are added up in 128 bits, so no number of rows is too many. Decimals can fill 128 bits themselves and
+    /// are added up in 192.
+    keep: enum { count, int, wide, double },
+    arg: ?ProgramId = null, // absent only for count(*)
 };
 pub const GroupPlan = struct {
     pub const Loop = union(enum) {
@@ -310,7 +313,8 @@ pub const GroupPlan = struct {
         candidates: usize,
     };
     keys: []const ProgramId,
-    calls: []const Call,
+    /// By call. The answer is in the call's own type.
+    totals: []const Total,
     loop: Loop = .general,
 };
 /// Key programs see their own input. The residual sees left then right
@@ -781,7 +785,7 @@ test "equal sort keys keep segment order across reversed arrivals and fanout" {
     try std.testing.expectError(error.Overflow, earlier.position(1));
 }
 
-test "choosing a loop preserves bound join sides, residual and aggregate arguments" {
+test "a physical join keeps the bound sides and the residual" {
     const relation: Bound.Relation = .{
         .inputs = &.{ .of(1), .of(2) },
         .schema = &.{},
@@ -795,20 +799,6 @@ test "choosing a loop preserves bound join sides, residual and aggregate argumen
     try std.testing.expectEqual(StepId.of(5), probe.build);
     try std.testing.expectEqual(.left, probe.kind);
     try std.testing.expectEqual(ProgramId.of(11), probe.residual.?);
-
-    const group: Grouping = .{ .keys = &.{.of(3)}, .calls = &.{.{ .kind = .sum, .arg = .of(4) }} };
-    const chosen = group.plan(.coded);
-    try std.testing.expect(chosen.loop == .coded);
-    try std.testing.expectEqual(ProgramId.of(3), chosen.keys[0]);
-    try std.testing.expectEqual(ProgramId.of(4), chosen.calls[0].arg.?);
-}
-
-test "the candidate count includes skipped ranks and the second fold is general" {
-    const group: Grouping = .{ .keys = &.{.of(1)}, .calls = &.{.{ .kind = .count }} };
-    const sort: SortPlan = .{ .limit = 10, .offset = 3 };
-    const first = group.plan(.{ .candidates = try std.math.add(usize, sort.limit.?, sort.offset) });
-    try std.testing.expectEqual(13, first.loop.candidates);
-    try std.testing.expect(group.plan(.general).loop == .general);
 }
 
 test "a number into one list is no number into another" {

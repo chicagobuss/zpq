@@ -6,7 +6,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
-const groups = @import("groups.zig");
+const totals = @import("totals.zig");
 const Allocator = std.mem.Allocator;
 
 const tile_rows: usize = 256;
@@ -216,7 +216,7 @@ pub const WindowStore = struct {
             const part = perm[p_start..p_end];
 
             var sum_arg_idx: usize = 0;
-            for (self.plan.calls, computed, 0..) |call, dst, ci| {
+            for (self.plan.calls, computed) |call, dst| {
                 switch (call) {
                     .rank => {
                         var cur_rank: i64 = 1;
@@ -233,8 +233,7 @@ pub const WindowStore = struct {
                         const col_idx = n_part + n_ord + sum_arg_idx;
                         sum_arg_idx += 1;
                         const ce = &combined_evals.?;
-                        const out_lane = self.output_schema[self.input_schema.len + ci].lane();
-                        var acc = try groups.Accum.init(.sum, out_lane);
+                        var acc = try totals.Sum.init(ce.cols[col_idx].ty);
                         defer acc.deinit(a);
                         for (part) |r| try acc.add(a, ce.value(col_idx, r));
                         const val = try acc.finish();
@@ -347,7 +346,7 @@ fn runWindowScenario(a: Allocator) !void {
         .{ .name = "dept", .meaning = .text, .nullable = true },
         .{ .name = "item", .meaning = .text },
         .{ .name = "rev", .meaning = .{ .int = .{} }, .nullable = true },
-        .{ .name = "dept_rev", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "dept_rev", .meaning = .int128, .nullable = true },
         .{ .name = "rk", .meaning = .{ .int = .{} } },
     };
     const part = [_]C.ProgramId{.of(0)};
@@ -406,12 +405,12 @@ fn runWindowScenario(a: Allocator) !void {
     try std.testing.expectEqualStrings("e1", t.columns[1].data.bytes[4]);
     try std.testing.expectEqualStrings("e2", t.columns[1].data.bytes[5]);
     try std.testing.expectEqualStrings("e3", t.columns[1].data.bytes[6]);
-    try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[0]);
-    try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[1]);
+    try std.testing.expectEqual(@as(i128, 250), t.columns[3].data.wide[0]);
+    try std.testing.expectEqual(@as(i128, 250), t.columns[3].data.wide[1]);
     try std.testing.expect(!rows.valid(t.columns[3].valid, 2));
-    try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[3]);
-    try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[4]);
-    try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[6]);
+    try std.testing.expectEqual(@as(i128, 250), t.columns[3].data.wide[3]);
+    try std.testing.expectEqual(@as(i128, 400), t.columns[3].data.wide[4]);
+    try std.testing.expectEqual(@as(i128, 400), t.columns[3].data.wide[6]);
     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 1, 1, 1, 1, 3 }, t.columns[4].data.int);
 }
 

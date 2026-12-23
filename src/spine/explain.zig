@@ -77,7 +77,7 @@ pub const Explain = struct {
                 .read => unreachable,
                 .rows => |rows_plan| try e.rows(rows_plan),
                 .group => |g| {
-                    try e.group(g.keys, g.calls);
+                    try e.group(g.keys, g.totals);
                     switch (g.loop) {
                         .candidates => |wanted| try e.out.print(", only candidates for the {d} largest", .{wanted}),
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
@@ -148,12 +148,14 @@ pub const Explain = struct {
         try e.list(p.project);
     }
 
-    fn group(e: Explain, by: []const c.ProgramId, calls: []const c.Call) !void {
+    /// `calls`: what a query asks for, or the totals that a plan keeps to answer it.
+    fn group(e: Explain, by: []const c.ProgramId, calls: anytype) !void {
         try e.out.writeAll("group");
         if (by.len > 0) try e.out.writeAll(" by ");
         try e.list(by);
         for (calls, 0..) |call, i| {
-            try e.out.print("{s}{s}({s})", .{ if (i > 0) ", " else ": ", @tagName(call.kind), if (call.arg) |arg| e.text(arg) else "*" });
+            const name = if (@TypeOf(call) == c.Call) @tagName(call.kind) else if (call.keep == .count) "count" else "sum";
+            try e.out.print("{s}{s}({s})", .{ if (i > 0) ", " else ": ", name, if (call.arg) |arg| e.text(arg) else "*" });
         }
     }
 

@@ -3,7 +3,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const candidates = @import("candidates.zig");
-const coded = @import("group_coded.zig");
+const Codes = @import("group_coded.zig").Codes;
 const group = @import("group.zig");
 const rows = @import("rows.zig");
 const t = std.testing;
@@ -18,16 +18,16 @@ const schema: c.Schema = &.{
     .{ .name = "size", .meaning = .{ .float = .f64 }, .nullable = true },
     .{ .name = "count(*)", .meaning = .{ .int = .{} } },
     .{ .name = "count(v)", .meaning = .{ .int = .{} } },
-    .{ .name = "sum(v)", .meaning = .{ .int = .{} }, .nullable = true },
+    .{ .name = "sum(v)", .meaning = .int128, .nullable = true },
     .{ .name = "sum(d)", .meaning = .{ .float = .f64 }, .nullable = true },
 };
 const by_two: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .group = .{
     .keys = &.{ .of(0), .of(1) },
-    .calls = &.{
-        .{ .kind = .count },
-        .{ .kind = .count, .arg = .of(2) },
-        .{ .kind = .sum, .arg = .of(2) },
-        .{ .kind = .sum, .arg = .of(3) },
+    .totals = &.{
+        .{ .keep = .count },
+        .{ .keep = .count, .arg = .of(2) },
+        .{ .keep = .int, .arg = .of(2) },
+        .{ .keep = .double, .arg = .of(3) },
     },
 } } };
 
@@ -106,10 +106,7 @@ fn feed(store: c.RunningStep, input: []const Row, per: usize, workers: usize, ra
             };
         };
     }
-    for (0..workers) |w| {
-        const worker = store.worker(store.ctx, w);
-        _ = try worker.drain(worker.ctx);
-    }
+    try drain(store, workers);
     return store.seal(store.ctx);
 }
 
@@ -141,14 +138,15 @@ test "groups come in order of first appearance with the same totals for any numb
     const random = prng.random();
     var input: [5000]Row = undefined;
     for (&input) |*row| row.* = randomRow(random, true);
-    const all = std.math.maxInt(usize);
     // The last size makes two tiles of three blocks each.
     const sizes = [_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 64, 1 }, .{ 600, 7 }, .{ 600, 100 }, .{ 5000, 5000 } };
     const all_steps = [_]c.Step{ by(2, .general), by(2, .coded), by(1, .general), by(1, .coded) };
-    for (all_steps) |step| for (sizes) |size| for ([_]usize{ 1, 2, 3, 8 }) |workers| {
+    // With little memory the workers have their groups in common after the first block of rows, else never.
+    const memory = [_]usize{ 0, std.math.maxInt(usize) };
+    for (all_steps) |step| for (sizes) |size| for ([_]usize{ 1, 2, 3, 8 }) |workers| for (memory) |bytes| {
         const n, const per = size;
         const keys = step.op.group.keys.len;
-        const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = all }, workers, evaluator);
+        const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = bytes }, workers, evaluator);
         defer store.deinit(store.ctx);
         const table = (try feed(store, input[0..n], per, workers, random)).sealed.groups;
 
@@ -166,7 +164,7 @@ test "groups come in order of first appearance with the same totals for any numb
             if (seen) continue;
             var count: i64 = 0;
             var with_v: i64 = 0;
-            var sum: i64 = 0;
+            var sum: i128 = 0;
             var doubles: @import("exact.zig").Sum = .{};
             defer doubles.deinit(t.allocator);
             for (input[i..n]) |other| if (other.kept and sameKey(other, row, keys)) {
@@ -182,8 +180,8 @@ test "groups come in order of first appearance with the same totals for any numb
             const calls = got.columns[keys..];
             try expectValue(.{ .int = count }, calls[0], next);
             try expectValue(.{ .int = with_v }, calls[1], next);
-            try expectValue(if (with_v > 0) .{ .int = sum } else null, calls[2], next);
-            try expectValue(.{ .double = doubles.value() }, calls[3], next);
+            try expectValue(if (with_v > 0) .{ .wide = sum } else null, calls[2], next);
+            try expectValue(.{ .double = doubles.value().? }, calls[3], next);
             next += 1;
         }
         try t.expectEqual(next, table.len);
@@ -193,6 +191,18 @@ test "groups come in order of first appearance with the same totals for any numb
 /// Zeros of both signs are one key, and so are all NaNs.
 fn asKey(x: f64) f64 {
     return if (x == 0) 0 else if (std.math.isNan(x)) std.math.nan(f64) else x;
+}
+
+/// Round after round, as the driver does it.
+fn drain(store: c.RunningStep, workers: usize) !void {
+    var more = true;
+    while (more) {
+        more = false;
+        for (0..workers) |w| {
+            const worker = store.worker(store.ctx, w);
+            if ((try worker.drain(worker.ctx)).flow == .more) more = true;
+        }
+    }
 }
 
 /// Not only equal: the same bits.
@@ -208,7 +218,7 @@ fn expectValue(want: ?rows.Value, from: c.Column, i: usize) !void {
 
 /// Some of the calls of `by_two`, over all rows.
 fn withoutKeys(comptime from: usize, comptime to: usize) c.Step {
-    const plan: c.GroupPlan = .{ .keys = &.{}, .calls = by_two.op.group.calls[from..to] };
+    const plan: c.GroupPlan = .{ .keys = &.{}, .totals = by_two.op.group.totals[from..to] };
     return .{ .relation = .of(0), .inputs = &.{}, .schema = schema[2 + from .. 2 + to], .op = .{ .group = plan } };
 }
 
@@ -221,33 +231,89 @@ fn by(comptime keys: usize, loop: c.GroupPlan.Loop) c.Step {
     return step;
 }
 
-test "keys go by their codes only if all have some, and never where the slots would take too much" {
+test "keys go by their codes only if all have some, and never where the places would take too much" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const all = std.math.maxInt(usize);
     const codes = [_]u32{ 0, 1 };
     const few: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{ "a", "b" } }, .codes = &codes } } };
     const plain: c.Column = .{ .data = .{ .int = &.{ 1, 2 } } };
-    const values = try a.alloc(i64, 40);
+    const values = try a.alloc(i64, 2000);
     const more: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes } } };
-    const all = std.math.maxInt(usize);
-    for ([_]struct { []const c.Column, usize, usize, ?usize }{
-        .{ &.{few}, 2, all, 3 }, // two values and NULL
-        .{ &.{ few, more }, 2, all, 3 * 41 },
-        .{ &.{plain}, 2, all, null },
-        .{ &.{ few, plain }, 2, all, null },
-        .{ &.{ few, more }, 2, 3 * 41, 3 * 41 },
-        .{ &.{ few, more }, 2, 3 * 41 - 1, null }, // memory for one less
-        .{ &.{ more, more }, 2, all, null }, // 1,681 slots to clear for two rows
-        .{ &.{ more, more }, 5000, all, 41 * 41 },
+    for ([_]struct { []const c.Column, usize, usize, bool }{
+        .{ &.{few}, 2, all, true },
+        .{ &.{ few, few }, 2, all, true },
+        .{ &.{plain}, 2, all, false },
+        .{ &.{ few, plain }, 2, all, false },
+        .{ &.{more}, 5000, all, true },
+        .{ &.{more}, 2, all, false }, // 2,001 codes to clear for two rows
+        .{ &.{ few, more }, 2, all, false },
+        .{ &.{few}, 2, 8 * 3 * @sizeOf(u32), true }, // two values and NULL
+        .{ &.{few}, 2, 8 * 3 * @sizeOf(u32) - 1, false }, // memory for one less
     }) |case| {
-        const keys, const len, const most, const want = case;
-        const slots = try coded.Slots.init(a, keys, &.{}, &.{}, len, most);
-        try t.expectEqual(want, if (slots) |some| some.counts.len else null);
+        const keys, const len, const memory, const want = case;
+        var by_code: Codes = try .init(a, schema[0..keys.len], 1, memory);
+        const known = try by_code.start(a, keys, len);
+        try t.expectEqual(want, known != null);
+        if (known) |some| for (keys, some[0..keys.len]) |key, places| switch (key.data.dictionary.values) {
+            inline else => |of_key| try t.expectEqual(1 + of_key.len, places.len),
+        };
     }
-    // All workers' slots together take an eighth of the memory at most.
-    try t.expectEqual(0, coded.mostSlots(3, 8, 0));
-    try t.expect(coded.mostSlots(3, 8, 4 << 20) * 8 * (12 + 3 * 24) <= 4 << 17);
+    // All workers' places together take an eighth of the memory at most.
+    try t.expectEqual(0, (try Codes.init(a, schema[0..1], 8, 0)).most);
+    try t.expect((try Codes.init(a, schema[0..1], 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
+}
+
+/// `n` rows with every pair of two keys, each of them with `side` values, in tiles whose codes differ.
+fn pairs(side: u32, memory: usize) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const both: c.Schema = &.{ by_name[0], by_name[0], by_name[1] };
+    const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = both, .op = .{ .group = .{
+        .keys = &.{ .of(0), .of(1) },
+        .totals = &.{.{ .keep = .count }},
+        .loop = .coded,
+    } } };
+    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = memory }, 1, evaluator);
+    defer store.deinit(store.ctx);
+    const worker = store.worker(store.ctx, 0);
+    const n = side * side;
+    for (0..3) |segment| {
+        const values = try a.alloc(c.Text, side);
+        for (values, 0..) |*value, i| value.* = try std.fmt.allocPrint(a, "{d}", .{(i + segment) % side});
+        const x = try a.alloc(u32, n);
+        const y = try a.alloc(u32, n);
+        for (x, y, 0..) |*one, *other, i| {
+            one.* = @intCast((i / side + side - segment) % side);
+            other.* = @intCast((i + side - segment) % side);
+        }
+        const columns = [_]c.Column{
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = x } } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = y } } },
+        };
+        _ = try worker.tile(worker.ctx, .{ .columns = &columns, .len = n, .segment = segment });
+    }
+    try drain(store, 1);
+    const table = (try store.seal(store.ctx)).sealed.groups;
+    try t.expectEqual(n, table.len);
+    const indices = try a.alloc(usize, n);
+    for (indices, 0..) |*index, i| index.* = i;
+    const got = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+    var text: [2][8]u8 = undefined;
+    for (0..n) |i| {
+        // The texts of the first segment, in its order.
+        try expectValue(.{ .bytes = try std.fmt.bufPrint(&text[0], "{d}", .{i / side}) }, got.columns[0], i);
+        try expectValue(.{ .bytes = try std.fmt.bufPrint(&text[1], "{d}", .{i % side}) }, got.columns[1], i);
+        try expectValue(.{ .int = 3 }, got.columns[2], i);
+    }
+}
+
+test "pairs of codes find their groups in every tile, with a grid, with one that grows, and without" {
+    try pairs(3, std.math.maxInt(usize));
+    try pairs(70, std.math.maxInt(usize)); // the first block has 15 of the first key's values, the last one all
+    try pairs(70, 8 * 71 * @sizeOf(u32)); // room for the codes of each key, but not for the grid
 }
 
 test "without keys there is one group, over no rows too" {
@@ -266,45 +332,52 @@ test "without keys there is one group, over no rows too" {
         defer arena.deinit();
         const got = try table.gather(table.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
         try expectValue(.{ .int = @intCast(input.len) }, got.columns[0], 0);
-        try expectValue(if (input.len > 0) .{ .int = 4 } else null, got.columns[2], 0);
+        try expectValue(if (input.len > 0) .{ .wide = 4 } else null, got.columns[2], 0);
     };
 }
 
-test "an integer sum past 64 bits is an error, but only once all of it is there" {
+test "integers add up past 64 bits" {
     const step = withoutKeys(2, 3);
     const big = std.math.maxInt(i64);
     var prng = std.Random.DefaultPrng.init(5);
-    for ([_]i64{ 0, -1 }) |last| for ([_]usize{ 1, 3 }) |workers| {
-        var input: [3]Row = @splat(.{ .name = 1, .size = null, .v = big, .d = 0, .kept = true });
-        input[1].v = 1;
-        input[2].v = last;
+    const input: [3]Row = @splat(.{ .name = 1, .size = null, .v = big, .d = 0, .kept = true });
+    for ([_]usize{ 1, 3 }) |workers| {
         const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = 0 }, workers, evaluator);
         defer store.deinit(store.ctx);
-        const got = feed(store, &input, 1, workers, prng.random());
-        if (last == 0) try t.expectError(error.SumOverflow, got) else try t.expectEqual(1, (try got).sealed.groups.len);
-    };
+        const table = (try feed(store, &input, 1, workers, prng.random())).sealed.groups;
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const got = try table.gather(table.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
+        try expectValue(.{ .wide = 3 * @as(i128, big) }, got.columns[0], 0);
+    }
 }
 
-fn small(a: std.mem.Allocator, step: c.Step, start: c.Start) !void {
+fn small(a: std.mem.Allocator, step: c.Step, start: c.Start, bytes: usize) !void {
     var prng = std.Random.DefaultPrng.init(6);
     const random = prng.random();
     var input: [40]Row = undefined;
     for (&input) |*row| row.* = randomRow(random, step.schema.len > 2);
-    const store = try start(step, &.{}, .{ .allocator = a, .bytes = std.math.maxInt(usize) }, 2, evaluator);
+    const store = try start(step, &.{}, .{ .allocator = a, .bytes = bytes }, 2, evaluator);
     defer store.deinit(store.ctx);
     _ = try feed(store, &input, 9, 2, random);
 }
 
 const by_name: c.Schema = &.{ schema[0], schema[2] };
 fn countOf(wanted: usize) c.Step {
-    const plan: c.GroupPlan = .{ .keys = &.{.of(0)}, .calls = &.{.{ .kind = .count }}, .loop = .{ .candidates = wanted } };
+    const plan: c.GroupPlan = .{
+        .keys = &.{.of(0)},
+        .totals = &.{.{ .keep = .count }},
+        .loop = .{ .candidates = wanted },
+    };
     return .{ .relation = .of(0), .inputs = &.{}, .schema = by_name, .op = .{ .group = plan } };
 }
 
 test "running out of memory anywhere in a grouping loses nothing" {
-    try t.checkAllAllocationFailures(t.allocator, small, .{ by_two, group.start });
-    try t.checkAllAllocationFailures(t.allocator, small, .{ by(2, .coded), group.start });
-    try t.checkAllAllocationFailures(t.allocator, small, .{ countOf(1), candidates.start });
+    const all = std.math.maxInt(usize);
+    try t.checkAllAllocationFailures(t.allocator, small, .{ by_two, group.start, all });
+    try t.checkAllAllocationFailures(t.allocator, small, .{ by_two, group.start, 0 }); // with groups in common
+    try t.checkAllAllocationFailures(t.allocator, small, .{ by(2, .coded), group.start, all });
+    try t.checkAllAllocationFailures(t.allocator, small, .{ countOf(1), candidates.start, all });
 }
 
 /// `texts[i]` stands `counts[i]` times in a segment of its own dictionary.
@@ -384,75 +457,41 @@ test "candidates need a dictionary that names each text once, and count NULL as 
     }
 }
 
-test "shared Accum owns NULL, overflow, exact double, and partial merges" {
+test "the sum of nothing is NULL, and one of integers goes past 64 bits" {
+    const totals = @import("totals.zig");
+    const a = t.allocator;
+    for ([_]c.Lane{ .int, .wide, .double }) |lane| {
+        var sum: totals.Sum = try .init(lane);
+        defer sum.deinit(a);
+        try sum.add(a, null);
+        try t.expectEqual(null, try sum.finish());
+    }
+    try t.expectError(error.UnsupportedAggregate, totals.Sum.init(.bytes));
+
+    var many: totals.Int = .{};
+    try many.add(a, std.math.maxInt(i64));
+    var one: totals.Int = .{};
+    try one.addAll(a, &.{ 3, -2 });
+    try many.merge(a, &one);
+    try t.expectEqual(1 << 63, (try many.value()).?.wide);
+}
+
+test "a group of two parts begins where its first row is, whichever part had it" {
     const groups = @import("groups.zig");
     const a = t.allocator;
-
-    // Empty sum -> NULL; non-empty -> exact value; overflow -> SumOverflow.
-    var isum = try groups.Accum.init(.sum, .int);
-    defer isum.deinit(a);
-    try t.expectEqual(@as(?rows.Value, null), try isum.finish());
-    try isum.add(a, null);
-    try t.expectEqual(@as(?rows.Value, null), try isum.finish());
-    try isum.add(a, .{ .int = std.math.maxInt(i64) });
-    try isum.add(a, .{ .int = 1 });
-    try t.expectError(error.SumOverflow, isum.finish());
-    try isum.merge(a, .{ .int = .{ .seen = 1, .sum = -1 } });
-    try t.expectEqual(@as(i64, std.math.maxInt(i64)), (try isum.finish()).?.int);
-
-    // Exact double sum across extreme magnitude swings, including int promotion and partial merge.
-    var d1 = try groups.Accum.init(.sum, .double);
-    defer d1.deinit(a);
-    var d2 = try groups.Accum.init(.sum, .double);
-    defer d2.deinit(a);
-    try d1.add(a, .{ .double = 1e16 });
-    try d1.add(a, .{ .int = 1 });
-    try d2.add(a, .{ .double = -1e16 });
-    try d2.add(a, .{ .double = 1e-16 });
-    try d1.merge(a, d2);
-    try t.expectEqual(@as(f64, 1.0 + 1e-16), (try d1.finish()).?.double);
-
-    // Totals.mergePartial feeds finished partials directly into a Part without per-row Value tagging.
-    const step_plan: c.GroupPlan = .{
-        .keys = &.{.of(0)},
-        .calls = &.{ .{ .kind = .count }, .{ .kind = .sum, .arg = .of(1) }, .{ .kind = .sum, .arg = .of(2) } },
-    };
-    const part_schema: c.Schema = &.{
-        .{ .name = "k", .meaning = .{ .int = .{} } },
-        .{ .name = "c", .meaning = .{ .int = .{} } },
-        .{ .name = "si", .meaning = .{ .int = .{} }, .nullable = true },
-        .{ .name = "sd", .meaning = .{ .float = .f64 }, .nullable = true },
-    };
-    var part = try groups.Part.init(a, step_plan, part_schema);
-    defer part.deinit();
-    const key_col = [_]c.Column{.{ .data = .{ .int = &.{42} } }};
-    const src: rows.Source = .{ .columns = &key_col };
-    var h: [1]u64 = undefined;
-    rows.hash(src, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
-    const g = try part.find(src, 0, h[0], .{ .segment = 2, .row = 0 });
-    // Another worker saw the same key earlier in the file, and that is where the group belongs.
-    var other = try groups.Part.init(a, step_plan, part_schema);
-    defer other.deinit();
-    _ = try other.find(src, 0, h[0], .{ .segment = 0, .row = 5 });
-    try part.take(&other, 0, 1);
-    try t.expectEqual(1, part.hashes.items.len);
-    try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.keys.positions.items[g]);
-
-    try part.totals[0].mergePartial(a, g, .{ .count = 7 });
-    try part.totals[1].mergePartial(a, g, .{ .int = .{ .seen = 2, .sum = 99 } });
-    try part.totals[2].mergePartial(a, g, d1);
-    try part.totals[2].mergePartial(a, g, .{ .double = .{ .seen = 0, .sum = .{} } });
-    try part.sort();
-    for (part.totals) |tot| try tot.check();
-
-    var parts: groups.Parts = .{ .list = try a.dupe(groups.Part, &.{part}), .schema = part_schema };
-    part = .{};
-    defer parts.deinit(a);
-    const tbl = try parts.table(a);
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
-    try expectValue(.{ .int = 7 }, got.columns[1], 0);
-    try expectValue(.{ .int = 99 }, got.columns[2], 0);
-    try expectValue(.{ .double = 1.0 + 1e-16 }, got.columns[3], 0);
+    const layout: groups.Layout = try .init(a, by_name[0..1], &.{.{ .keep = .count }}, false);
+    defer layout.deinit(a);
+    const key: groups.Part.Lent = .{ .row = .{ .columns = &.{.{ .data = .{ .bytes = &.{"a"} } }}, .lane = 0 } };
+    for ([_]u64{ 0, 1 }) |early| {
+        var part: groups.Part = .init(a, &layout);
+        defer part.deinit();
+        var other: groups.Part = .init(a, &layout);
+        defer other.deinit();
+        part.total(.count, 0, try part.find(key, 7, .{ .segment = 1 - early, .row = 5 })).n = 3;
+        other.total(.count, 0, try other.find(key, 7, .{ .segment = early, .row = 5 })).n = 4;
+        try part.take(&other, 0);
+        try t.expectEqual(1, part.len());
+        try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.positions.items[0]);
+        try expectValue(.{ .int = 7 }, .{ .data = .{ .int = &.{part.value(1, 0).?.int} } }, 0);
+    }
 }

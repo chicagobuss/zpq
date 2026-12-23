@@ -147,7 +147,7 @@ const Planner = struct {
                     }
                     break :blk .coded;
                 } else .general;
-                sealed.* = try p.phase(from, id, &.{}, .{ .group = grouping.plan(loop) });
+                sealed.* = try p.phase(from, id, &.{}, .{ .group = try p.grouped(grouping, loop) });
             },
             .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
             .sort => |sort| {
@@ -302,14 +302,26 @@ const Planner = struct {
 
     // ---- quicker ways ----
 
+    /// How wide a sum is kept goes by what is added, not by the type of the answer: SUM of an integer is an INT128.
+    fn grouped(p: *const Planner, grouping: c.Grouping, loop: c.GroupPlan.Loop) !c.GroupPlan {
+        const totals = try p.arena.alloc(c.Total, grouping.calls.len);
+        for (totals, grouping.calls) |*total, call| total.* = .{ .arg = call.arg, .keep = switch (call.kind) {
+            .count => .count,
+            .sum => switch (p.programs.of(call.arg.?).field.lane()) {
+                .int => .int,
+                .wide => .wide,
+                .double => .double,
+                .boolean, .bytes => return error.UnsupportedAggregate,
+            },
+        } };
+        return .{ .keys = grouping.keys, .totals = totals, .loop = loop };
+    }
+
     /// One or two direct column keys from `.read` arms whose source footer facts report `distinct_upper`
-    /// (ruling out CSV and unfacted sources), with aggregate types handled by the coded loop.
+    /// (ruling out CSV and unfacted sources).
     fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, grouping: c.Grouping) bool {
         if (grouping.keys.len == 0 or grouping.keys.len > 2 or from.len == 0) return false;
         const relation = p.relationAt(id);
-        for (grouping.calls, relation.schema[grouping.keys.len..]) |call, field| {
-            if (call.kind == .sum and field.lane() != .int and field.lane() != .double) return false;
-        }
         for (grouping.keys) |key_id| {
             const key = p.programs.of(key_id);
             if (key.does != .column) return false;
@@ -405,7 +417,7 @@ const Planner = struct {
         const grouping = group.does.group;
         const first = try p.arms(group.inputs[0]);
         for (first) |one| p.stepAt(one.read).op.read.mode = .codes;
-        const found = try p.phase(first, top.group, &.{}, .{ .group = grouping.plan(.{ .candidates = top.wanted }) });
+        const found = try p.phase(first, top.group, &.{}, .{ .group = try p.grouped(grouping, .{ .candidates = top.wanted }) });
         for (from) |one| p.stepAt(one.read).op.read.mode = .codes;
         try p.narrow(from, group.inputs[0], p.programs.of(grouping.keys[0]).does.column, .{ .keys_of = found });
     }

@@ -104,7 +104,7 @@ test "spine read: driver pauses S3 with one segment of credit, joins pumps and r
     for ([_]usize{ 1, 3, 8 }) |workers| {
         const steps = [_]C.Step{
             .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(1) } },
-            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .totals = &.{} } } },
         };
         const attempt: C.Attempt = .{
             .steps = &steps,
@@ -128,7 +128,7 @@ test "spine read: S3 workers without room to decode side by side take turns and 
     for ([_]usize{ 1, 3, 8 }) |workers| {
         const steps = [_]C.Step{
             .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .read = plan(8) } },
-            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+            .{ .relation = .of(0), .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .totals = &.{} } } },
         };
         var peak: usize = 256 << 10;
         var least = peak;

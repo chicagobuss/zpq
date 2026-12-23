@@ -203,10 +203,57 @@ pub fn value(col: C.Column, row: usize) ?Value {
 }
 
 /// Canonical bits matching DuckDB and zpq float rules: `NaN == NaN`, `-0.0 == +0.0`.
-inline fn canonDoubleBits(v: f64) u64 {
+pub inline fn canonDoubleBits(v: f64) u64 {
     if (std.math.isNan(v)) return 0x7ff8_0000_0000_0000;
     if (v == 0.0) return 0;
     return @bitCast(v);
+}
+
+/// What a lane's values are.
+pub fn Of(comptime lane: C.Lane) type {
+    return @FieldType(Value, @tagName(lane));
+}
+
+/// A column's values of type `T`, for loops over many rows: as they lie, or behind codes. `void` is for those who only
+/// want to know which rows have one.
+pub fn Values(comptime T: type) type {
+    const lane = switch (T) {
+        void => null,
+        bool => "boolean",
+        i64 => "int",
+        i128 => "wide",
+        f64 => "double",
+        C.Text => "bytes",
+        else => comptime unreachable,
+    };
+    return union(enum) {
+        const Own = @This();
+        plain: struct {
+            valid: []const u64,
+            values: if (T == void) void else []const T,
+
+            pub inline fn at(from: @This(), row: usize) T {
+                return if (T == void) {} else from.values[row];
+            }
+        },
+        coded: if (T == void) noreturn else struct {
+            valid: []const u64,
+            values: []const T,
+            codes: []const u32,
+
+            pub inline fn at(from: @This(), row: usize) T {
+                return from.values[from.codes[row]];
+            }
+        },
+
+        pub fn of(col: C.Column) Own {
+            if (T == void) return .{ .plain = .{ .valid = col.valid, .values = {} } };
+            return switch (col.data) {
+                .dictionary => |d| .{ .coded = .{ .valid = col.valid, .values = @field(d.values, lane), .codes = d.codes } },
+                else => .{ .plain = .{ .valid = col.valid, .values = @field(col.data, lane) } },
+            };
+        }
+    };
 }
 
 /// Total SQL/DuckDB ordering for doubles: `-0.0 == +0.0`, `NaN == NaN`, `NaN > +inf`.

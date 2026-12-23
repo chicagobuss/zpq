@@ -35,7 +35,7 @@ const steps = [_]c.Step{
     step(.{ .rows = .{} }, &.{}),
     step(.{ .sort = .{} }, &.{}),
     step(.{ .sort = .{ .limit = 5 } }, &.{}),
-    step(.{ .group = .{ .keys = &.{}, .calls = &.{} } }, &.{}),
+    step(.{ .group = .{ .keys = &.{}, .totals = &.{} } }, &.{}),
     step(.{ .sort = .{} }, &.{.of(6)}),
     // 8 is a table of keys, and 9 reads only where those are
     step(.{ .build = .{ .keys = &.{.of(0)} } }, &.{}),

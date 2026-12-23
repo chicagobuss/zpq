@@ -8,59 +8,108 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Sum = struct {
-    /// The exact sum is `high + low`, and `high` is what it rounds to. Starts at -0, so that only zeros below zero add
-    /// up to one.
-    high: f64 = -0.0,
-    low: f64 = 0,
-    /// Holds the whole sum once it is there.
-    wide: ?*Wide = null,
+    /// The exact sum is `high + low`, and `high` is what it rounds to.
+    high: f64 = 0,
+    /// Never NaN in such a sum. So adding to one that isn't, because it has no values yet or is in a `Wide`, is seen by
+    /// the check that every addition needs anyway.
+    low: f64 = nothing,
+
+    const nothing: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0001));
+    /// `high` is where the `Wide` is.
+    const in_wide: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0002));
 
     pub fn deinit(s: *Sum, a: Allocator) void {
-        if (s.wide) |wide| a.destroy(wide);
+        if (s.asWide()) |wide| a.destroy(wide);
         s.* = .{};
     }
 
     pub fn add(s: *Sum, a: Allocator, x: f64) !void {
-        if (s.wide == null) {
-            if (s.fits(x)) return;
-            try s.widen(a);
+        if (s.fits(x)) return;
+        if (s.empty() and std.math.isFinite(x)) {
+            s.* = .{ .high = x, .low = 0 };
+            return;
         }
-        s.wide.?.add(x);
+        try s.widen(a);
+        s.asWide().?.add(x);
     }
 
     pub fn merge(s: *Sum, a: Allocator, more: Sum) !void {
-        if (more.wide) |wide| {
-            if (s.wide == null) try s.widen(a);
-            return s.wide.?.merge(wide);
+        if (more.empty()) return;
+        if (more.asWide()) |wide| {
+            try s.widen(a);
+            return s.asWide().?.merge(wide);
         }
         try s.add(a, more.high);
         if (more.low != 0) try s.add(a, more.low);
     }
 
-    pub fn value(s: Sum) f64 {
-        return if (s.wide) |wide| wide.value() else s.high;
+    /// Null if nothing was added.
+    pub fn value(s: Sum) ?f64 {
+        if (s.empty()) return null;
+        return if (s.asWide()) |wide| wide.value() else s.high;
+    }
+
+    fn empty(s: Sum) bool {
+        return @as(u64, @bitCast(s.low)) == @as(u64, @bitCast(nothing));
+    }
+
+    fn asWide(s: Sum) ?*Wide {
+        if (@as(u64, @bitCast(s.low)) != @as(u64, @bitCast(in_wide))) return null;
+        return @ptrFromInt(@as(usize, @intCast(@as(u64, @bitCast(s.high)))));
     }
 
     /// Add `x` if the result still fits in two doubles, or change nothing.
-    fn fits(s: *Sum, x: f64) bool {
+    inline fn fits(s: *Sum, x: f64) bool {
         const high, const lost = both(s.high, x);
         const low, const too_much = both(s.low, lost);
-        if (too_much != 0 or !std.math.isFinite(high)) return false;
+        // Where something wasn't a finite number, it has left a NaN here.
+        if (too_much != 0) return false;
         s.high, s.low = if (low == 0) .{ high, 0 } else both(high, low);
         return true;
     }
 
     fn widen(s: *Sum, a: Allocator) !void {
+        if (s.asWide() != null) return;
         const wide = try a.create(Wide);
         wide.* = .{};
-        wide.add(s.high);
-        wide.add(s.low);
-        s.wide = wide;
+        if (!s.empty()) {
+            wide.add(s.high);
+            wide.add(s.low);
+        }
+        s.* = .{ .high = @bitCast(@as(u64, @intFromPtr(wide))), .low = in_wide };
+    }
+
+    /// Add many values. Each addition waits for the one before it, so this keeps several sums side by side, and because
+    /// they are exact it doesn't matter which value went to which.
+    pub fn addAll(s: *Sum, a: Allocator, values: []const f64) !void {
+        const n = 8;
+        var high: @Vector(n, f64) = @splat(-0.0);
+        var low: @Vector(n, f64) = @splat(0);
+        const whole = values.len - values.len % n;
+        var from: usize = 0;
+        while (from < whole) : (from += n) {
+            const sum, const lost = both(high, values[from..][0..n].*);
+            const rest, const too_much = both(low, lost);
+            // Also where something wasn't a finite number: it leaves a NaN here.
+            if (@reduce(.Or, too_much != @as(@TypeOf(too_much), @splat(0)))) {
+                for (values[from..][0..n]) |x| try s.add(a, x);
+                continue;
+            }
+            high = sum;
+            low = rest;
+        }
+        for (values[whole..]) |x| try s.add(a, x);
+        // A sum of nothing is minus zero here, which changes no other. But it would be a value where there was none.
+        if (whole > 0) for (@as([n]f64, high), @as([n]f64, low)) |x, rest| {
+            try s.add(a, x);
+            if (rest != 0) try s.add(a, rest);
+        };
     }
 };
 
-/// The sum as a double, and what it lost by rounding. The two add up to exactly `a + b`, unless that overflows.
-fn both(a: f64, b: f64) struct { f64, f64 } {
+/// The sum as a double, and what it lost by rounding. The two add up to exactly `a + b`, unless that overflows. For two
+/// vectors, the same for each pair.
+fn both(a: anytype, b: @TypeOf(a)) struct { @TypeOf(a), @TypeOf(a) } {
     const sum = a + b;
     const of_b = sum - a;
     return .{ sum, (a - (sum - of_b)) + (b - of_b) };
@@ -152,7 +201,7 @@ fn sumOf(values: []const f64) !f64 {
     var s: Sum = .{};
     defer s.deinit(std.testing.allocator);
     for (values) |x| try s.add(std.testing.allocator, x);
-    return s.value();
+    return s.value().?;
 }
 
 test "a sum is exact and rounded once" {
@@ -222,8 +271,37 @@ test "a sum doesn't depend on the order, nor on which parts were added up apart"
         for (values) |x| try parts[r.uintLessThan(usize, 3)].add(t.allocator, x);
         try parts[2].merge(t.allocator, parts[0]);
         try parts[2].merge(t.allocator, parts[1]);
-        try t.expectEqual(want, parts[2].value());
+        try t.expectEqual(want, parts[2].value().?);
+        // Many at once, some of them behind others.
+        var all: Sum = .{};
+        defer all.deinit(t.allocator);
+        const from = r.uintLessThan(usize, values.len);
+        try all.addAll(t.allocator, values[from..]);
+        try all.addAll(t.allocator, values[0..from]);
+        try t.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(all.value().?)));
     }
+}
+
+test "many values at once add up to what they do one by one, whatever they are" {
+    const t = std.testing;
+    const inf = std.math.inf(f64);
+    const max = std.math.floatMax(f64);
+    const nan = std.math.nan(f64);
+    // Every pair of these among sixteen values, at every pair of places.
+    const odd = [_]f64{ inf, -inf, nan, max, -max, -0.0, std.math.floatTrueMin(f64) };
+    for ([_]f64{ -0.0, 1, max }) |rest| for (odd) |x| for (odd) |y| for (0..16) |i| for (i + 1..16) |j| {
+        var values: [16]f64 = @splat(rest);
+        values[i] = x;
+        values[j] = y;
+        var all: Sum = .{};
+        defer all.deinit(t.allocator);
+        try all.addAll(t.allocator, &values);
+        const want = try sumOf(&values);
+        if (std.math.isNan(want))
+            try t.expect(std.math.isNan(all.value().?))
+        else
+            try t.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(all.value().?)));
+    };
 }
 
 fn units(x: f64) i2200 {

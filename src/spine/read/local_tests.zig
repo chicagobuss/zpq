@@ -1,6 +1,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
+const schema = @import("../../core/schema.zig");
 const t = std.testing;
 const lease = C.Lease{ .allocator = t.allocator, .bytes = 16 << 20 };
 const file = "ci/fixtures/parquet/column_order.parquet";
@@ -172,6 +173,7 @@ test "spine read: pin every path including a same-size replacement on the second
     const src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
     try t.expect(src.canReplayPinned());
     try t.expectEqual(2, src.versions.len);
+    try t.expect(src.facts == null); // CSV has no footer to establish any
     const plan = C.ReadPlan{ .source = 0, .columns = &.{0} };
     {
         const r = try read.open(null, lease, src, plan, 1, .{});
@@ -202,4 +204,101 @@ test "spine read: check the described Parquet file before parsing on the first o
     src.paths = &.{};
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
     try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = 0, .columns = &.{0} }, 1, .{}));
+}
+
+test "spine read: facts cover all files, and what one row group leaves open stays unknown" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const facts = (try read.describe(null, a, file)).facts.?;
+    try t.expectEqual(6, facts.rows.?);
+    try t.expectEqual(facts.bytes.?, facts.columns[0].bytes.? + facts.columns[1].bytes.?);
+    const ints = facts.columns[1];
+    try t.expectEqual(1, ints.bounds.?.int.lower.?);
+    try t.expectEqual(0, ints.null_count.?);
+    try t.expectEqual(false, ints.has_nan.?);
+    try t.expectEqual(103, ints.bounds.?.int.upper.?);
+    try t.expectEqual(6, ints.distinct_upper.?); // the rows, fewer than the bounds have room for
+
+    const Stats = schema.Statistics;
+    const one: f64 = 1;
+    const two: f64 = 2;
+    const three: f64 = 3;
+    const low: Stats = .{
+        .min_value = std.mem.asBytes(&one),
+        .max_value = std.mem.asBytes(&two),
+        .null_count = 4,
+        .nan_count = 0,
+    };
+    const high: Stats = .{
+        .min_value = std.mem.asBytes(&two),
+        .max_value = std.mem.asBytes(&three),
+        .null_count = 0,
+        .nan_count = 2,
+    };
+    const nulls: Stats = .{ .null_count = 10 };
+    const doubles: C.Schema = &.{.{ .name = "c", .ty = .double, .nullable = true }};
+    const from = @import("facts.zig").from;
+
+    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles);
+    try t.expectEqual(30, all.rows.?);
+    const c = all.columns[0];
+    try t.expectEqual(14, c.null_count.?);
+    try t.expectEqual(16, c.distinct_upper.?);
+    try t.expectEqual(1, c.bounds.?.double.lower.?);
+    try t.expectEqual(3, c.bounds.?.double.upper.?);
+    try t.expectEqual(true, c.has_nan.?);
+
+    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles)).columns[0];
+    try t.expectEqual(null, open.null_count);
+    try t.expectEqual(null, open.bounds);
+    try t.expectEqual(null, open.has_nan);
+    try t.expectEqual(20, open.distinct_upper.?);
+    try t.expectEqual(200, open.bytes.?);
+}
+
+/// One DOUBLE column, ten rows and a hundred bytes in each row group.
+fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileMetaData {
+    const leaf: schema.SchemaElement = .{
+        .type = .DOUBLE,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "c",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var root = leaf;
+    root.type = null;
+    root.repetition_type = null;
+    root.num_children = 1;
+    var m: schema.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 0,
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    try m.schema.appendSlice(a, &.{ root, leaf });
+    for (groups) |st| {
+        var path: std.ArrayList([]const u8) = .empty;
+        try path.append(a, "c");
+        var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 10 };
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+            .type = .DOUBLE,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 10,
+            .total_uncompressed_size = 100,
+            .total_compressed_size = 100,
+            .data_page_offset = 4,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = st,
+        } });
+        try m.row_groups.append(a, rg);
+    }
+    return m;
 }

@@ -30,6 +30,12 @@ const Store = union(enum) {
         if (s3.owns(path)) return .s3;
         return null;
     }
+    /// Settles the name and its credentials, and sends nothing.
+    fn open(t: *const Transport, path: []const u8) !Store {
+        return switch (Store.of(path) orelse return error.UnknownStore) {
+            .s3 => .{ .s3 = try .open(t, path) },
+        };
+    }
 };
 
 pub fn isRemote(path: []const u8) bool {
@@ -83,9 +89,7 @@ pub const Object = struct {
         meta: *schema.FileMetaData,
         expected: ?[]const u8,
     ) !Object {
-        const store: Store = switch (Store.of(path) orelse return error.UnknownStore) {
-            .s3 => .{ .s3 = try .open(t, path) },
-        };
+        const store: Store = try .open(t, path);
         const tail = switch (store) {
             inline else => |o| try o.get(a, .{ .last = 8 }, expected, null),
         };
@@ -99,6 +103,11 @@ pub const Object = struct {
         const obj: Object = .{ .store = store, .version = tail.version, .len = len };
         meta.* = try metadata.openFooter(a, try obj.fetch(a, len - 8 - n, try a.alloc(u8, n)));
         return obj;
+    }
+
+    /// An object whose footer was read before. It asks for nothing yet.
+    pub fn reopen(t: *const Transport, path: []const u8, version: []const u8, len: usize) !Object {
+        return .{ .store = try .open(t, path), .version = version, .len = len };
     }
 
     /// Fill `into` with the bytes from `start` on. The request itself lives in `a`.

@@ -1,10 +1,13 @@
-//! Binding keeps only names and logical types. A mapped footer may borrow its names.
+//! Bind a name to its files: their columns, versions and facts. The footers are kept for the reader (snapshot.zig).
 const std = @import("std");
 const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
 const csv = @import("../../engine/csv_write.zig");
 const store = @import("object.zig");
+const Snapshot = @import("snapshot.zig");
+const facts = @import("facts.zig");
+const parse = @import("../../core/scan/footers.zig").parseFooter;
 const A = std.mem.Allocator;
 
 pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
@@ -13,27 +16,58 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const paths = if (cloud) |t| try store.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
     if (paths.len == 0) return error.NoFiles;
     const versions = try arena.alloc([]const u8, paths.len);
+    const files = try arena.alloc(Snapshot.File, paths.len);
+    const metas = try arena.alloc(schema.FileMetaData, paths.len);
     var fields: []C.Field = &.{};
-    for (paths, 0..) |path, i| {
+    var footers = true;
+    for (paths, files, metas, 0..) |path, *kept, *meta, i| {
         const next = if (cloud) |t| blk: {
-            var meta: schema.FileMetaData = undefined;
-            const obj = try store.Object.open(t, arena, path, &meta, null);
+            const obj = try store.Object.open(t, arena, path, meta, null);
             versions[i] = obj.version;
-            break :blk try parquetFields(arena, meta);
+            kept.* = .{ .meta = meta, .len = obj.len };
+            break :blk try parquetFields(arena, meta.*);
         } else blk: {
             const file = try fs.mapFile(path);
             defer file.unmap();
             versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
-            const columns = if (std.ascii.endsWithIgnoreCase(path, ".csv"))
-                try csvFields(arena, file.bytes)
-            else
-                try parquetFields(arena, try @import("../../core/scan/footers.zig").parseFooter(arena, file.bytes));
+            kept.* = .{ .len = file.bytes.len };
+            const columns = if (std.ascii.endsWithIgnoreCase(path, ".csv")) csv: {
+                footers = false;
+                break :csv try csvFields(arena, file.bytes);
+            } else parquet: {
+                meta.* = try parse(arena, try footerOf(arena, file.bytes));
+                kept.meta = meta;
+                break :parquet try parquetFields(arena, meta.*);
+            };
             file.intact(path) catch return error.SourceChanged;
             break :blk columns;
         };
         if (i == 0) fields = next else try merge(fields, next);
     }
-    return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .versions = versions, .replayable = true, .remote = cloud != null };
+    const snapshot = try arena.create(Snapshot.Snapshot);
+    snapshot.* = .{ .files = files };
+    return .{
+        .name = try arena.dupe(u8, name),
+        .schema = fields,
+        .paths = paths,
+        .versions = versions,
+        .opened = snapshot,
+        // A footer can be too damaged for facts and still good for the columns a query reads.
+        .facts = if (footers) facts.from(arena, metas, fields) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        } else null,
+        .replayable = true,
+        .remote = cloud != null,
+    };
+}
+
+/// A file's magic, footer and trailer, copied: parsed metadata points into its bytes, and the mapping goes at once.
+fn footerOf(a: A, bytes: []const u8) ![]const u8 {
+    if (bytes.len < 12) return bytes;
+    const n = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+    if (n > bytes.len - 12) return bytes; // the parse refuses it
+    return std.mem.concat(a, u8, &.{ bytes[0..4], bytes[bytes.len - 8 - n ..] });
 }
 
 fn merge(fields: []C.Field, next: C.Schema) !void {

@@ -1,0 +1,22 @@
+//! What describe read once and every open of the same source uses again. It lives in the bound query's arena and holds
+//! no mapping, connection or credentials, so nothing has to be closed. Its footers belong to `Source.versions`: bytes
+//! read later must come from the same versions.
+const C = @import("../contract.zig");
+const schema = @import("../../core/schema.zig");
+
+/// One per path, in order.
+pub const Snapshot = struct { files: []const File };
+/// `meta` is null for CSV, which has no footer.
+pub const File = struct { meta: ?*const schema.FileMetaData = null, len: usize };
+
+/// What describe kept of path `i`; null for a source made in another way.
+pub fn file(src: C.Source, i: usize) ?File {
+    const s: *const Snapshot = @ptrCast(@alignCast(src.opened orelse return null));
+    return s.files[i];
+}
+
+/// The version of path `i` that describe saw; null when unknown.
+pub fn version(src: C.Source, i: usize) ?[]const u8 {
+    if (src.versions.len == 0 or src.versions[i].len == 0) return null;
+    return src.versions[i];
+}

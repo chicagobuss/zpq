@@ -215,9 +215,11 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    var src = try read.describe(&f.transport, arena.allocator(), url);
     try t.expect(src.remote and src.canReplayPinned());
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
+    // A source that comes without its footers reads them at the version it names.
+    src.opened = null;
     for (0..2) |_| {
         const r = try read.open(&f.transport, lease, src, plan(2), 1, .{});
         defer r.deinit();
@@ -235,4 +237,49 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     f.server.ignore_if_match = true;
     f.server.unlock();
     try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, .{}));
+}
+
+test "spine read: a described S3 source opens without a request and never mixes versions" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    try t.expectEqual(2, f.server.gets);
+    const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
+    var count = plan(8);
+    count.columns = &.{};
+    const rows = try read.open(&f.transport, lease, src, count, 1, .{});
+    defer rows.deinit();
+    defer rows.close();
+    const r = try read.open(&f.transport, lease, src, plan(8), 1, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expectEqual(2, f.server.gets);
+    try t.expect(try r.segment(0, 0, 0));
+    try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
+    try t.expectEqual(3, f.server.gets);
+    try t.expect(try r.nextTile(0, .{}) == null);
+
+    // The object is replaced between two ranges, and then between describe and the first range.
+    try f.server.serveBytes("obj", f.bytes[1..]);
+    try t.expect(try r.segment(0, 1, 0));
+    try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+    const late = try read.open(&f.transport, lease, src, plan(8), 1, .{});
+    defer late.deinit();
+    defer late.close();
+    try t.expect(try late.segment(0, 0, 0));
+    try t.expectError(error.SourceChanged, late.nextTile(0, .{}));
+
+    // The footer is one version whole: what it alone answers needs no request, before or after.
+    const before = f.server.gets;
+    var n: usize = 0;
+    for (0..8) |i| {
+        try t.expect(try rows.segment(0, i, 0));
+        n += (try rows.nextTile(0, .{})).?.tile.len;
+        try t.expect(try rows.nextTile(0, .{}) == null);
+    }
+    try t.expectEqual(4000, n);
+    try t.expectEqual(before, f.server.gets);
 }

@@ -5,6 +5,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
+const snapshot = @import("snapshot.zig");
 const Group = @import("parquet.zig").Group;
 const schema = @import("../../core/schema.zig");
 const Arena = std.heap.ArenaAllocator;
@@ -287,9 +288,15 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
     const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
     var pieces: std.ArrayList(Piece) = .empty;
     for (paths, 0..) |path, i| {
-        const meta = try a.create(schema.FileMetaData);
-        const tag = if (src.versions.len == 0 or src.versions[i].len == 0) null else src.versions[i];
-        const obj = try store.Object.open(t, a, path, meta, tag);
+        const pinned = snapshot.version(src, i);
+        const kept = if (pinned != null) snapshot.file(src, i) else null;
+        // With the footer at hand no request is due: each range asks for the footer's own version.
+        const obj, const meta = if (kept) |f|
+            .{ try store.Object.reopen(t, path, pinned.?, f.len), f.meta.? }
+        else blk: {
+            const meta = try a.create(schema.FileMetaData);
+            break :blk .{ try store.Object.open(t, a, path, meta, pinned), meta };
+        };
         for (meta.row_groups.items) |*rg| {
             const group = try Group.init(meta, pieces.items.len, rg, obj.len, plan);
             const skip = rg.num_rows == 0 or group.segment.judge(&.{initial.cuts}) == .none;

@@ -606,27 +606,14 @@ const BuildStore = struct {
     }
 };
 
-fn sameColumn(a: C.Column, b: C.Column) bool {
-    if (a.valid.ptr != b.valid.ptr or a.valid.len != b.valid.len) return false;
-    if (std.meta.activeTag(a.data) != std.meta.activeTag(b.data)) return false;
-    return switch (a.data) {
-        .boolean => |s| s.ptr == b.data.boolean.ptr and s.len == b.data.boolean.len,
-        .int => |s| s.ptr == b.data.int.ptr and s.len == b.data.int.len,
-        .wide => |s| s.ptr == b.data.wide.ptr and s.len == b.data.wide.len,
-        .double => |s| s.ptr == b.data.double.ptr and s.len == b.data.double.len,
-        .bytes => |s| s.ptr == b.data.bytes.ptr and s.len == b.data.bytes.len,
-        .dictionary => |d| d.codes.ptr == b.data.dictionary.codes.ptr and d.codes.len == b.data.dictionary.codes.len,
-        .omitted => true,
-    };
-}
-
 fn directKeySlots(tile: C.Tile, key_cols: []const C.Column) ?[8]usize {
     if (key_cols.len == 0 or key_cols.len > 8) return null;
     var slots: [8]usize = undefined;
     for (key_cols, 0..) |kc, ki| {
         var found: ?usize = null;
         for (tile.columns, 0..) |pc, pi| {
-            if (sameColumn(kc, pc)) {
+            // The very same memory. Other values under the same codes are another column.
+            if (std.meta.eql(kc, pc)) {
                 found = pi;
                 break;
             }
@@ -780,6 +767,17 @@ fn emptyTile(alloc: Allocator, schema: C.Schema) !C.Tile {
         };
     }
     return .{ .columns = cols, .len = 0 };
+}
+
+test "join: a key that keeps a column's codes but not its values is not that column" {
+    const t = std.testing;
+    const codes: []const u32 = &.{ 0, 1, 0 };
+    const stored: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 10, 20 } }, .codes = codes } } };
+    const scaled: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 100, 200 } }, .codes = codes } } };
+    const tile: C.Tile = .{ .columns = &.{stored}, .len = codes.len };
+    try t.expectEqual(0, directKeySlots(tile, &.{stored}).?[0]);
+    try t.expectEqual(null, directKeySlots(tile, &.{scaled}));
+    try t.expectEqual(null, directKeySlots(tile, &.{ stored, scaled }));
 }
 
 pub fn startBuild(

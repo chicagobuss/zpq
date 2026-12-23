@@ -6,14 +6,11 @@ pub const Wire = @import("core/wire.zig").Wire;
 pub const work = struct {
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join = @import("spine/work/join.zig");
+    pub const sort = @import("spine/work/sort.zig");
 };
 
-test "spine work join modules compile and pass tests" {
-    std.testing.refAllDecls(work.join_table);
-    std.testing.refAllDecls(work.join);
-}
-
 test {
+    std.testing.refAllDecls(work);
     _ = drive;
 }
 

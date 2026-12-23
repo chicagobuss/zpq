@@ -2,9 +2,10 @@
 //! A new store is a file like s3.zig and a line in `Store`: say which names are its own, list a pattern, open a name
 //! with the credentials that name needs, and answer a range with the version it came from.
 //!
-//! A secret that is part of an address, such as a signature, ends here. Outside, a source goes by its `publicName`,
-//! and `expand` returns only such names, so whoever prints one has nothing to cut. A store that takes signed addresses
-//! keeps the signature in `Transport`, where its `open` finds it by the public name.
+//! A secret that is part of an address, such as a signature, ends here. `expand` returns an `Address` carrying both
+//! its secret-free `public` name (for `Source.paths`, errors, plans and traces) and its full `open` address (for
+//! `Object.open`, `Object.reopen`, and `Transport`'s internal footer cache). Formatting an `Address` always writes
+//! `public`, so a secret cannot slip into a message by mistake.
 const std = @import("std");
 const s3 = @import("s3.zig");
 const azure = @import("azure.zig");
@@ -30,10 +31,8 @@ pub const Transport = struct {
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
-    secrets: std.StringHashMapUnmanaged([]const u8) = .empty,
-    queries: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// Footers between the look at a file's schema and the one at its row groups, by name and version. One that finds
-    /// no room here is asked for again.
+    /// Footers between the look at a file's schema and the one at its row groups, by full address and version. One that
+    /// finds no room here is asked for again.
     footers: std.StringHashMapUnmanaged([]const u8) = .empty,
     room: usize = 16 << 20,
 
@@ -62,31 +61,11 @@ pub const Transport = struct {
         return t.arena.?.allocator();
     }
 
-    /// Remember an address secret (such as a SAS query) under its secret-free `public_name`.
-    pub fn rememberSecret(t: *Transport, public_name: []const u8, secret: []const u8) !void {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        if (t.secrets.get(public_name)) |existing| {
-            if (std.mem.eql(u8, existing, secret)) return;
-        }
-        const a = t.storeAllocatorLocked();
-        const key = try a.dupe(u8, public_name);
-        const val = try a.dupe(u8, secret);
-        try t.secrets.put(a, key, val);
-    }
-
-    /// Look up the secret remembered for `public_name`, if any.
-    pub fn lookupSecret(t: *Transport, public_name: []const u8) ?[]const u8 {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        return t.secrets.get(public_name);
-    }
-
-    pub fn keepFooter(t: *Transport, path: []const u8, version: []const u8, footer: []const u8) !void {
+    pub fn keepFooter(t: *Transport, addr: Address, version: []const u8, footer: []const u8) !void {
         t.lock.lockUncancelable(t.io);
         defer t.lock.unlock(t.io);
         if (footer.len > t.room) return;
-        const key = try footerKey(t.gpa, path, version);
+        const key = try footerKey(t.gpa, addr.open, version);
         errdefer t.gpa.free(key);
         if (t.footers.contains(key)) return t.gpa.free(key);
         const own = try t.gpa.dupe(u8, footer);
@@ -96,18 +75,18 @@ pub const Transport = struct {
     }
 
     /// A copy, since another query may drop it at any time.
-    pub fn keptFooter(t: *Transport, a: A, path: []const u8, version: []const u8) !?[]const u8 {
+    pub fn keptFooter(t: *Transport, a: A, addr: Address, version: []const u8) !?[]const u8 {
         t.lock.lockUncancelable(t.io);
         defer t.lock.unlock(t.io);
-        const key = try footerKey(t.gpa, path, version);
+        const key = try footerKey(t.gpa, addr.open, version);
         defer t.gpa.free(key);
         return try a.dupe(u8, t.footers.get(key) orelse return null);
     }
 
-    pub fn dropFooter(t: *Transport, path: []const u8, version: []const u8) !void {
+    pub fn dropFooter(t: *Transport, addr: Address, version: []const u8) !void {
         t.lock.lockUncancelable(t.io);
         defer t.lock.unlock(t.io);
-        const key = try footerKey(t.gpa, path, version);
+        const key = try footerKey(t.gpa, addr.open, version);
         defer t.gpa.free(key);
         const gone = t.footers.fetchRemove(key) orelse return;
         t.room += gone.value.len;
@@ -115,30 +94,8 @@ pub const Transport = struct {
         t.gpa.free(gone.value);
     }
 
-    fn footerKey(a: A, path: []const u8, version: []const u8) ![]u8 {
-        return std.mem.concat(a, u8, &.{ path, &.{0}, version });
-    }
-
-    /// Remember non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) under `public_name`.
-    /// Refuses conflicting parameters on the same `public_name` so snapshots are never silently mixed.
-    pub fn rememberQuery(t: *Transport, public_name: []const u8, query: []const u8) !void {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        if (t.queries.get(public_name)) |existing| {
-            if (std.mem.eql(u8, existing, query)) return;
-            return error.BadS3Url;
-        }
-        const a = t.storeAllocatorLocked();
-        const key = try a.dupe(u8, public_name);
-        const val = try a.dupe(u8, query);
-        try t.queries.put(a, key, val);
-    }
-
-    /// Look up non-SAS query parameters remembered for `public_name`, if any.
-    pub fn lookupQuery(t: *Transport, public_name: []const u8) ?[]const u8 {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        return t.queries.get(public_name);
+    fn footerKey(a: A, full_open: []const u8, version: []const u8) ![]u8 {
+        return std.mem.concat(a, u8, &.{ full_open, &.{0}, version });
     }
 
     /// Connections are kept by host, so one pool serves every store and account.
@@ -155,15 +112,31 @@ pub const Transport = struct {
     }
 };
 
+/// A remote object's two faces: `public` has no secrets and is what `Source.paths`, errors, plans and traces see;
+/// `open` carries the full address (including any SAS or snapshot/version query) and stays inside `src/spine/read/`.
+/// Formatting always writes `public`, so a secret cannot get into a message by mistake.
+pub const Address = struct {
+    public: []const u8,
+    open: []const u8,
+
+    pub fn of(path: []const u8) Address {
+        return .{ .public = publicName(path), .open = path };
+    }
+
+    pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return w.writeAll(self.public);
+    }
+};
+
 /// One line for each store: its objects. The first store that owns a name gets it.
 const Store = union(enum) {
     s3: s3.Object,
     azure: azure.Object,
 
     /// Settles the name and its credentials, and sends nothing.
-    fn open(t: *Transport, path: []const u8) !Store {
+    fn open(t: *Transport, addr: Address) !Store {
         inline for (@typeInfo(Store).@"union".field_names, stores) |name, store| {
-            if (store.owns(path)) return @unionInit(Store, name, try store.open(t, path));
+            if (store.owns(addr.open)) return @unionInit(Store, name, try store.open(t, addr));
         }
         return error.UnknownStore;
     }
@@ -181,8 +154,8 @@ pub fn publicName(path: []const u8) []const u8 {
     return path;
 }
 
-/// The objects a name with at most one `*` stands for, in name order.
-pub fn expand(t: *Transport, a: A, path: []const u8) ![]const []const u8 {
+/// The objects a name with at most one `*` stands for, in public-name order.
+pub fn expand(t: *Transport, a: A, path: []const u8) ![]const Address {
     inline for (stores) |store| if (store.owns(path)) return store.expand(t, a, path);
     return error.UnknownStore;
 }
@@ -227,11 +200,11 @@ pub const Object = struct {
         t: *Transport,
         a: A,
         brief: A,
-        path: []const u8,
+        addr: Address,
         expected: ?[]const u8,
         keep: usize,
     ) !struct { Object, []const u8 } {
-        const store: Store = try .open(t, path);
+        const store: Store = try .open(t, addr);
         const tail = switch (store) {
             inline else => |o| try o.get(brief, .{ .last = @max(8, t.tail) }, expected, null),
         };
@@ -254,8 +227,8 @@ pub const Object = struct {
     }
 
     /// An object whose footer was read before. It asks for nothing yet.
-    pub fn reopen(t: *Transport, path: []const u8, version: []const u8, len: usize, whole: ?[]const u8) !Object {
-        return .{ .store = try .open(t, path), .version = version, .len = len, .whole = whole };
+    pub fn reopen(t: *Transport, addr: Address, version: []const u8, len: usize, whole: ?[]const u8) !Object {
+        return .{ .store = try .open(t, addr), .version = version, .len = len, .whole = whole };
     }
 
     /// Fill `into` with the bytes from `start` on. What the request itself needs beyond its usual size comes from `a`.

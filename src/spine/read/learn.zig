@@ -29,7 +29,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         };
         _ = file_arena.reset(.retain_capacity);
         f.footer = try footerOf(ctx, a, file_arena.allocator(), source, i, described, ids);
-        if (source.remote) try (try store.Transport.of(ctx)).dropFooter(source.paths[i], source.versions[i]);
+        if (source.remote) try (try store.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
         const footer = &f.footer.?;
         for (0..footer.kept.groups.len) |n| {
             if (sum == null) break;
@@ -88,14 +88,14 @@ fn readMapped(
 /// The footer of remote path `i`, without its trailer, from the version that describe saw. It lives in `brief`, or in
 /// what was kept of the file so far.
 pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]const u8 {
-    const path = source.paths[i];
+    const addr = snapshot.address(source, i);
     const version = source.versions[i];
     const seen = snapshot.file(source, i).?;
     const at = seen.len - 8 - seen.footer_len;
     if (seen.whole) |all| return all[at..][0..seen.footer_len];
     const t = try store.Transport.of(ctx);
-    if (try t.keptFooter(brief, path, version)) |bytes| return bytes;
-    const obj: store.Object = try .reopen(t, path, version, seen.len, null);
+    if (try t.keptFooter(brief, addr, version)) |bytes| return bytes;
+    const obj: store.Object = try .reopen(t, addr, version, seen.len, null);
     return obj.fetch(brief, at, try brief.alloc(u8, seen.footer_len));
 }
 

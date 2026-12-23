@@ -40,13 +40,18 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     }
     const cloud = if (first_remote) try store.Transport.of(transport) else null;
     var all_paths: std.ArrayList([]const u8) = .empty;
+    var all_addrs: std.ArrayList(store.Address) = .empty;
     for (inputs) |inp| {
-        const expanded = if (cloud) |t|
-            try store.expand(t, arena, inp)
-        else
-            try @import("../../frontend.zig").expandGlob(arena, io, inp, .empty, null);
-        if (expanded.len == 0) return error.NoFiles;
-        try all_paths.appendSlice(arena, expanded);
+        if (cloud) |t| {
+            const expanded = try store.expand(t, arena, inp);
+            if (expanded.len == 0) return error.NoFiles;
+            try all_addrs.appendSlice(arena, expanded);
+            for (expanded) |addr| try all_paths.append(arena, addr.public);
+        } else {
+            const expanded = try @import("../../frontend.zig").expandGlob(arena, io, inp, .empty, null);
+            if (expanded.len == 0) return error.NoFiles;
+            try all_paths.appendSlice(arena, expanded);
+        }
     }
     const paths = all_paths.items;
     const name = inputs[0];
@@ -63,11 +68,12 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
         _ = file_arena.reset(.free_all);
         const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
         if (cloud) |t| {
-            const obj, const bytes = try store.Object.open(t, arena, file_arena.allocator(), path, null, keep);
+            const addr = all_addrs.items[i];
+            const obj, const bytes = try store.Object.open(t, arena, file_arena.allocator(), addr, null, keep);
             versions[i] = obj.version;
             meta.* = try footer.schemaOf(arena, bytes, like);
-            kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole };
-            if (obj.whole) |all| keep -= all.len else try t.keepFooter(path, obj.version, bytes);
+            kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole, .address = addr };
+            if (obj.whole) |all| keep -= all.len else try t.keepFooter(addr, obj.version, bytes);
             continue;
         }
         const file = try fs.mapFile(path);

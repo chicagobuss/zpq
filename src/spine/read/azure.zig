@@ -29,15 +29,8 @@ pub const Object = struct {
         return remote_url.stripQuery(path);
     }
 
-    pub fn open(t: *store.Transport, path: []const u8) !Object {
-        var url = try s3.Url.parse(path);
-        const pub_name = publicName(path);
-        if (url.sas.len == 0) {
-            if (t.lookupSecret(pub_name)) |secret| url.sas = secret;
-        }
-        if (url.query.len == 0) {
-            if (t.lookupQuery(pub_name)) |q| url.query = q;
-        }
+    pub fn open(t: *store.Transport, addr: store.Address) !Object {
+        const url = try s3.Url.parse(addr.open);
         const creds = blk: {
             t.lock.lockUncancelable(t.io);
             defer t.lock.unlock(t.io);
@@ -172,9 +165,9 @@ pub const Object = struct {
         }
     }
 
-    /// Match the CLI's single star in the last part of the name, returning only secret-free public names and keeping
-    /// any inline SAS in `Transport` for `open` / `reopen`.
-    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
+    /// Match the CLI's single star in the last part of the name, returning an `Address` per blob whose `public` face
+    /// is secret-free and whose `open` face carries the full URL (including any inline SAS or snapshot/version query).
+    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
         const pat_path, const pat_query, const has_params = switch (remote_url.classifyAzureOpenQuery(path)) {
             .sas => |sp| .{ sp.path, if (sp.query.len > 0) path[sp.path.len..] else "", false },
             .params => |sp| .{ sp.path, "", true },
@@ -182,12 +175,12 @@ pub const Object = struct {
             .damaged_sas => return error.DamagedAzureSas,
         };
         const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
-            const url = try s3.Url.parse(path);
-            const pub_name = try a.dupe(u8, pat_path);
-            if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
-            if (url.query.len > 0) try t.rememberQuery(pub_name, url.query);
-            const one = try a.alloc([]const u8, 1);
-            one[0] = pub_name;
+            _ = try s3.Url.parse(path);
+            const one = try a.alloc(store.Address, 1);
+            one[0] = .{
+                .public = try a.dupe(u8, remote_url.stripQuery(pat_path)),
+                .open = try a.dupe(u8, path),
+            };
             return one;
         };
         if (has_params) return error.BadS3Url;
@@ -213,21 +206,27 @@ pub const Object = struct {
         const list_prefix = try std.fmt.allocPrint(a, "{s}{s}", .{ dir_key_prefix, name_prefix });
 
         const creds = try s3.Credentials.fromEnvForUrl(a, t.env, url);
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: std.ArrayList(store.Address) = .empty;
         for (try listBlobsViaPool(t.io, try t.connections(), a, creds, url.bucket, list_prefix)) |key| {
             if (key.len < list_prefix.len + tail.len or !std.mem.startsWith(u8, key, list_prefix)) continue;
             if (std.mem.indexOfScalar(u8, key[list_prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
             if (key.len == 0 or key[key.len - 1] == '/') continue;
             const rel = key[dir_key_prefix.len..];
             const formatted_rel = if (url_raw.percent_encoded) (try s3.buildEncodedPath(a, rel))[1..] else rel;
-            const pub_name = try std.fmt.allocPrint(a, "{s}{s}", .{ base_prefix, formatted_rel });
-            if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
-            try out.append(a, pub_name);
+            const raw_pub = try std.fmt.allocPrint(a, "{s}{s}", .{ base_prefix, formatted_rel });
+            const open_url = if (pat_query.len > 0)
+                try std.fmt.allocPrint(a, "{s}{s}", .{ raw_pub, pat_query })
+            else
+                raw_pub;
+            try out.append(a, .{
+                .public = remote_url.stripQuery(raw_pub),
+                .open = open_url,
+            });
         }
         if (out.items.len == 0) return error.NoFiles;
-        std.mem.sort([]const u8, out.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
+        std.mem.sort(store.Address, out.items, {}, struct {
+            fn less(_: void, left: store.Address, right: store.Address) bool {
+                return std.mem.lessThan(u8, left.public, right.public);
             }
         }.less);
         return out.items;

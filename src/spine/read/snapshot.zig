@@ -5,6 +5,7 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const Footer = @import("footer.zig").Footer;
 const csv_scan = @import("../../core/csv/scan.zig");
+const store = @import("object.zig");
 
 pub const InputFormat = enum { auto, parquet, csv };
 
@@ -28,6 +29,8 @@ pub const File = struct {
     /// The footer's bytes, without the trailer.
     footer_len: usize = 0,
     whole: ?[]const u8 = null,
+    /// Remote open address (may carry SAS or snapshot/version query); stays private to `src/spine/read/`.
+    address: ?store.Address = null,
 };
 
 /// Null for a source that describe didn't make.
@@ -44,4 +47,11 @@ pub fn file(src: C.Source, i: usize) ?File {
 pub fn version(src: C.Source, i: usize) ?[]const u8 {
     if (src.versions.len == 0 or src.versions[i].len == 0) return null;
     return src.versions[i];
+}
+
+/// The address of remote path `i` for opening/reopening; falls back to `Address.of(path)` when describe didn't set one.
+pub fn address(src: C.Source, i: usize) store.Address {
+    if (file(src, i)) |f| if (f.address) |addr| return addr;
+    const path = if (src.paths.len == 0) src.name else src.paths[i];
+    return .of(path);
 }

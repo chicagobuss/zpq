@@ -2856,6 +2856,251 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/fail.parquet") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "403 AccessDenied") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+
+        // Parser syntax error quoting `%3F` carrying `sig=` followed by `?snapshot=...` hides the signature.
+        StderrCap.len = 0;
+        const pct_sql = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=" ++ marker ++ "?snapshot=2024'";
+        try std.testing.expectError(error.SqlParseError, zpq.core.expr.sql_parser.parseSqlQuery(a, pct_sql));
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/a.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+    }
+}
+
+fn makeCliKvParquet(a: std.mem.Allocator, key: i64, val: i64, pad_bytes: usize) ![]u8 {
+    const schema_mod = zpq.core.schema;
+    const thrift = zpq.core.thrift;
+    const encoder = zpq.core.writer.encoder;
+
+    const k_elem: schema_mod.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "k",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const v_elem: schema_mod.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "v",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const pad_elem: schema_mod.SchemaElement = .{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "pad",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var root = k_elem;
+    root.type = null;
+    root.repetition_type = null;
+    root.name = "root";
+    root.num_children = if (pad_bytes > 0) 3 else 2;
+
+    var meta: schema_mod.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 1,
+        .row_groups = .empty,
+        .created_by = null,
+    };
+    try meta.schema.append(a, root);
+    try meta.schema.append(a, k_elem);
+    try meta.schema.append(a, v_elem);
+    if (pad_bytes > 0) try meta.schema.append(a, pad_elem);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "PAR1");
+
+    const ks = [_]i64{key};
+    const vs = [_]i64{val};
+    const k_enc = try encoder.encodeColumn(a, .{
+        .values = .{ .i64 = .{ .values = &ks } },
+        .schema_elem = &k_elem,
+        .path_in_schema = &.{"k"},
+        .codec = .UNCOMPRESSED,
+    });
+    const v_enc = try encoder.encodeColumn(a, .{
+        .values = .{ .i64 = .{ .values = &vs } },
+        .schema_elem = &v_elem,
+        .path_in_schema = &.{"v"},
+        .codec = .UNCOMPRESSED,
+    });
+
+    var rg: schema_mod.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 1 };
+
+    const k_off = out.items.len;
+    try out.appendSlice(a, k_enc.bytes);
+    var k_cm = k_enc.meta;
+    k_cm.path_in_schema = .empty;
+    try k_cm.path_in_schema.append(a, "k");
+    k_cm.data_page_offset += @intCast(k_off);
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = k_cm.data_page_offset, .meta_data = k_cm });
+    rg.total_byte_size += k_cm.total_uncompressed_size;
+
+    const v_off = out.items.len;
+    try out.appendSlice(a, v_enc.bytes);
+    var v_cm = v_enc.meta;
+    v_cm.path_in_schema = .empty;
+    try v_cm.path_in_schema.append(a, "v");
+    v_cm.data_page_offset += @intCast(v_off);
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = v_cm.data_page_offset, .meta_data = v_cm });
+    rg.total_byte_size += v_cm.total_uncompressed_size;
+
+    if (pad_bytes > 0) {
+        const pad = try a.alloc(u8, pad_bytes);
+        @memset(pad, 'p');
+        const pads = [_][]const u8{pad};
+        const p_enc = try encoder.encodeColumn(a, .{
+            .values = .{ .string = .{ .values = &pads } },
+            .schema_elem = &pad_elem,
+            .path_in_schema = &.{"pad"},
+            .codec = .UNCOMPRESSED,
+            .dictionary_bloom = false,
+        });
+        const p_off = out.items.len;
+        try out.appendSlice(a, p_enc.bytes);
+        var p_cm = p_enc.meta;
+        p_cm.path_in_schema = .empty;
+        try p_cm.path_in_schema.append(a, "pad");
+        p_cm.data_page_offset += @intCast(p_off);
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = p_cm.data_page_offset, .meta_data = p_cm });
+        rg.total_byte_size += p_cm.total_uncompressed_size;
+    }
+
+    try meta.row_groups.append(a, rg);
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    try out.appendSlice(a, footer.bytes());
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
+    try out.appendSlice(a, &len_buf);
+    try out.appendSlice(a, "PAR1");
+    return out.items;
+}
+
+test "CLI today's engine: same-blob snapshots and current version across JOIN and UNION ALL (small and >2 MiB)" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const out_path = try std.fs.path.join(a, &.{ tmp_path, "out.jsonl" });
+
+    const snap1_ts = "2026-01-01T00:00:00.0000000Z";
+    const snap2_ts = "2026-01-02T00:00:00.0000000Z";
+    const marker = "CLI_MULTI_SNAP_MARKER";
+    const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=" ++ marker;
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
+
+    for ([_]usize{ 0, 2_200_000 }) |pad_bytes| {
+        const cur_bytes = try makeCliKvParquet(a, 1, 1, pad_bytes);
+        const snap1_bytes = try makeCliKvParquet(a, 1, 7, pad_bytes);
+        const snap2_bytes = try makeCliKvParquet(a, 1, 13, pad_bytes);
+        if (pad_bytes > 0) try std.testing.expect(cur_bytes.len > (2 << 20));
+
+        var fake: zpq.io.fake_azure.FakeAzure = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.account = "exampleaccount";
+        try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap2_ts, snap2_bytes, null);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+
+        for ([_]bool{ true, false }) |use_sas| {
+            const cur_url = if (use_sas)
+                try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas })
+            else
+                base;
+            const snap1_url = if (use_sas)
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap1_ts, sas })
+            else
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap1_ts });
+            const snap2_url = if (use_sas)
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap2_ts, sas })
+            else
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap2_ts });
+
+            if (use_sas) {
+                fake.auth_mode = .sas;
+                fake.expected_sas = sas;
+            } else {
+                fake.auth_mode = .shared_key;
+                fake.expected_shared_key = "dGVzdGtleQ==";
+            }
+            const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+            const key_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
+            const env: std.process.Environ = .{ .block = .{ .slice = if (use_sas) &sas_env else &key_env } };
+
+            const cases = [_]struct { sql: []const u8, want: []const u8 }{
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url }),
+                    .want = "{\"a\":7,\"b\":1}\n",
+                },
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ cur_url, snap1_url }),
+                    .want = "{\"a\":1,\"b\":7}\n",
+                },
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, snap2_url }),
+                    .want = "{\"a\":7,\"b\":13}\n",
+                },
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap2_url, snap1_url }),
+                    .want = "{\"a\":13,\"b\":7}\n",
+                },
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, cur_url }),
+                    .want = "{\"s\":8}\n",
+                },
+                .{
+                    .sql = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, snap2_url }),
+                    .want = "{\"s\":20}\n",
+                },
+            };
+
+            for (cases) |c| {
+                var pool: QueryPool = .{ .gpa = gpa, .io = std.testing.io };
+                defer pool.deinit();
+                var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
+                var opts: QueryOptions = .{
+                    .query = c.sql,
+                    .output = out_path,
+                    .format = .jsonl,
+                    .pool_registry = &registry,
+                };
+                defer opts.deinit(gpa);
+                var diag: Diag = .{};
+                const init: std.process.Init = .{
+                    .gpa = gpa,
+                    .arena = &arena_state,
+                    .io = std.testing.io,
+                    .minimal = .{ .args = .{ .vector = &.{} }, .environ = env },
+                    .environ_map = undefined,
+                    .preopens = .empty,
+                };
+                try runParsed(init, &opts, &diag, a);
+                const got = try zpq.local_fs.readFile(gpa, out_path);
+                defer gpa.free(got);
+                try std.testing.expectEqualStrings(c.want, got);
+            }
+        }
     }
 }
 

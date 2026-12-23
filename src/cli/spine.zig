@@ -56,7 +56,7 @@ pub fn run(
         .admit = options.admit,
     }, transport, diag) catch |err| {
         if (err == error.LimitConflict) {
-            std.debug.print("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+            zpq.core.remote_url.stderrPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
             return error.BadArgs;
         }
         return err;

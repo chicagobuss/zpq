@@ -24,8 +24,8 @@ pub const Object = struct {
         return path;
     }
 
-    pub fn open(t: *store.Transport, path: []const u8) !Object {
-        const url = try s3.Url.parse(path);
+    pub fn open(t: *store.Transport, addr: store.Address) !Object {
+        const url = try s3.Url.parse(addr.open);
         return .{ .io = t.io, .pool = try t.connections(), .credentials = try credentialsFor(t, url), .url = url };
     }
 
@@ -47,10 +47,11 @@ pub const Object = struct {
     }
 
     /// Match the CLI's single star in the last part of the name.
-    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
+    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
         const star = std.mem.indexOfScalar(u8, path, '*') orelse {
-            const one = try a.alloc([]const u8, 1);
-            one[0] = try a.dupe(u8, path);
+            const one = try a.alloc(store.Address, 1);
+            const own = try a.dupe(u8, path);
+            one[0] = .{ .public = own, .open = own };
             return one;
         };
         const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;
@@ -58,18 +59,19 @@ pub const Object = struct {
         const url = try s3.Url.parse(path);
         const tail = path[star + 1 ..];
         const prefix = url.key[0 .. url.key.len - tail.len - 1];
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: std.ArrayList(store.Address) = .empty;
         for (try s3.listViaPool(t.io, try t.connections(), a, try credentialsFor(t, url), url.bucket, prefix)) |entry| {
             const key = entry.key;
             if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
             if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
             if (key.len == 0 or key[key.len - 1] == '/') continue;
-            try out.append(a, try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key }));
+            const own = try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key });
+            try out.append(a, .{ .public = own, .open = own });
         }
         if (out.items.len == 0) return error.NoFiles;
-        std.mem.sort([]const u8, out.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
+        std.mem.sort(store.Address, out.items, {}, struct {
+            fn less(_: void, left: store.Address, right: store.Address) bool {
+                return std.mem.lessThan(u8, left.public, right.public);
             }
         }.less);
         return out.items;

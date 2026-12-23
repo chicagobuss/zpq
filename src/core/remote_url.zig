@@ -231,10 +231,10 @@ pub fn stripQuery(path: []const u8) []const u8 {
 }
 
 /// Yields consecutive slices of `text` with secrets omitted:
-/// 1. Signature-driven: from any `?` (or JSON `\u003f`, or percent-encoded `%3f` with no later `?` in the token)
-///    up to the next whitespace, quote (`'`, `"`, `` ` ``), or backslash escape other than `\uXXXX`/`\/`, omit that
-///    query whenever `sig=` (`containsSigParam`) appears inside it. Works regardless of scheme or characters in the
-///    blob name before `?`, and preserves error details that follow the address.
+/// 1. Signature-driven: from any `?`, JSON `\u003f`, or percent-encoded `%3f` up to the next whitespace, quote
+///    (`'`, `"`, `` ` ``), or backslash escape other than `\uXXXX`/`\/`, omit that query whenever `sig=`
+///    (`containsSigParam`) appears inside it. Works regardless of scheme, characters in the blob name before `?`,
+///    or trailing query parameters, and preserves error details that follow the address.
 /// 2. HTTP(S) without `sig=`: keeps cutting `?query` from `https://` / `http://` URLs up to whitespace or quote.
 pub const RedactedSlices = struct {
     text: []const u8,
@@ -285,7 +285,7 @@ pub const RedactedSlices = struct {
             if (ql > 0) {
                 const end = scanTokenEnd(s, i + ql);
                 const query = s[i + ql .. end];
-                const is_sig = (ql != 3 or std.mem.indexOfScalar(u8, query, '?') == null) and containsSigParam(query);
+                const is_sig = containsSigParam(query);
                 const is_http = ql != 3 and precededByHttpScheme(s, i);
                 if (is_sig or is_http) {
                     self.pos = end;
@@ -699,6 +699,14 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         "https://exampleaccount.blob.core.windows.net/c/a%3Fv2.parquet",
         stripQuery("https://exampleaccount.blob.core.windows.net/c/a%3Fv2.parquet?sv=2023-11-03&sig=MARKER"),
     );
+    // Percent-encoded `%3F` carrying `sig=` followed by a later `?snapshot=...` hides everything from `%3F` onward.
+    {
+        var pct_buf: [256]u8 = undefined;
+        const pct_in = "SELECT * 'az://c/a.parquet%3Fsv=1&sig=MARKER?snapshot=2024' -- tail";
+        const pct_got = redactQueriesBuf(&pct_buf, pct_in);
+        try testing.expectEqualStrings("SELECT * 'az://c/a.parquet' -- tail", pct_got);
+        try testing.expect(std.mem.indexOf(u8, pct_got, "MARKER") == null);
+    }
 
     // 7. `https://` with `?` but without `sig=` (e.g. `?snapshot=...`) returns `.params` so it is forwarded and signed.
     switch (classifyAzureOpenQuery("https://exampleaccount.blob.core.windows.net/c/a.parquet?snapshot=2026-01-01T00:00:00.0000000Z")) {

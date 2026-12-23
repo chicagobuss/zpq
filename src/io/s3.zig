@@ -537,13 +537,22 @@ pub const Url = struct {
         return .{ .bucket = bucket, .key = key };
     }
 
-    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots never collide.
+    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots/queries never collide
+    /// (and raw SAS strings never enter cache keys or risk overflowing `buf`).
     pub fn cacheBucket(self: Url, buf: []u8) []const u8 {
         if (self.provider == .s3) return self.bucket;
         const scope = if (self.host.len > 0) self.host else self.account;
-        if (self.query.len > 0) {
-            if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}?{s}", .{ self.bucket, self.query }) catch self.bucket;
-            return std.fmt.bufPrint(buf, "az:{s}/{s}?{s}", .{ scope, self.bucket, self.query }) catch self.bucket;
+        if (self.query.len > 0 or self.sas.len > 0) {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(self.query);
+            h.update(&.{0});
+            h.update(self.sas);
+            var digest: [32]u8 = undefined;
+            h.final(&digest);
+            if (scope.len == 0) {
+                return std.fmt.bufPrint(buf, "az:{s}?{x}", .{ self.bucket, digest[0..16] }) catch self.bucket;
+            }
+            return std.fmt.bufPrint(buf, "az:{s}/{s}?{x}", .{ scope, self.bucket, digest[0..16] }) catch self.bucket;
         }
         if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}", .{self.bucket}) catch self.bucket;
         return std.fmt.bufPrint(buf, "az:{s}/{s}", .{ scope, self.bucket }) catch self.bucket;

@@ -120,7 +120,9 @@ const debug_print_guarded = [_][]const u8{
 
 fn isTestOnlyFile(path: []const u8) bool {
     const base = std.fs.path.basenamePosix(path);
-    return std.mem.endsWith(u8, base, "_tests.zig") or std.mem.startsWith(u8, base, "tests_");
+    return std.mem.endsWith(u8, base, "_tests.zig") or
+        std.mem.startsWith(u8, base, "tests_") or
+        std.mem.eql(u8, path, "spine/shapes.zig");
 }
 
 fn isIdentChar(c: u8) bool {

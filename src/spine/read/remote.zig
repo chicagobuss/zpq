@@ -493,19 +493,20 @@ pub fn open(
     const files = try a.alloc(File, paths.len);
     var pieces: std.ArrayList(Piece) = .empty;
     var looks: std.ArrayList(best.Look) = .empty;
-    for (files, paths, 0..) |*f, path, i| {
+    for (files, paths, 0..) |*f, _, i| {
         _ = brief_arena.reset(.free_all);
+        const addr = snapshot.address(src, i);
         const pinned = snapshot.version(src, i);
         const seen = if (pinned != null) snapshot.file(src, i) else null;
         // With the footer at hand no request is due: each range asks for the footer's own version.
         if (seen) |one| {
-            f.object = try .reopen(t, path, pinned.?, one.len, one.whole);
+            f.object = try .reopen(t, addr, pinned.?, one.len, one.whole);
             const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
             const ready = one.footer != null and one.footer.?.has(ids);
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, brief, src, i);
             f.footer = try footers.forOpen(a, lease.allocator, one, bytes, plan, cuts);
         } else {
-            f.object, const bytes = try store.Object.open(t, a, brief, path, pinned, 0);
+            f.object, const bytes = try store.Object.open(t, a, brief, addr, pinned, 0);
             f.footer = try footers.forOpen(a, lease.allocator, null, bytes, plan, cuts);
         }
         for (0..f.footer.kept.groups.len) |at| {

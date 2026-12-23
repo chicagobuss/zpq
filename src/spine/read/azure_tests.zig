@@ -468,7 +468,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         try t.expectEqual(@as(u32, 0), f.server.gets - before_gets);
 
         // Direct azure.Object.get(.last) on an empty blob returns an empty Part with total = 0, and .last = 0 is BadRange.
-        const obj = try azure.Object.open(&f.transport, "az://ctr/empty.parquet");
+        const obj = try azure.Object.open(&f.transport, .of("az://ctr/empty.parquet"));
         const part = try obj.get(a, .{ .last = 64 << 10 }, null, null);
         try t.expectEqual(@as(usize, 0), part.total);
         try t.expectEqual(@as(usize, 0), part.start);
@@ -974,17 +974,17 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         const https_signed = try std.fmt.allocPrint(a, "{s}?{s}", .{ https_clean, sas });
         const glob_signed = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/my%20dir/part%20*.parquet?{s}", .{sas});
 
-        const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
-        const far_single = try read.describe(&tr, a, https_signed);
+        const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        const far_single = try read.describe(&tr, a, t.allocator, https_signed);
         try t.expectEqualStrings(https_clean, far_single.name);
-        try t.expectEqual(near.facts.?.rows, far_single.facts.?.rows);
+        try t.expectEqual((try learned(null, a, near)).facts.?.rows, (try learned(&tr, a, far_single)).facts.?.rows);
 
-        const far_glob = try read.describe(&tr, a, glob_signed);
+        const far_glob = try read.describe(&tr, a, t.allocator, glob_signed);
         try t.expectEqual(@as(usize, 1), far_glob.paths.len);
         try t.expectEqualStrings(https_clean, far_glob.paths[0]);
         const p = plan(8);
-        const want: Dump = try .all(a, null, near, p, false);
-        const got: Dump = try .all(a, &tr, far_glob, p, false);
+        const want: Dump = try .all(a, null, near, p);
+        const got: Dump = try .all(a, &tr, far_glob, p);
         try t.expectEqualStrings(want.text.items, got.text.items);
         try t.expectEqual(@as(u32, 0), fake.suffix_rejections);
     }
@@ -1004,14 +1004,15 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         var anon_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &anon_lines } } };
         defer anon_tr.deinit();
 
-        const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
-        const want: Dump = try .all(a, null, near, plan(8), false);
+        const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        const near_rows = (try learned(null, a, near)).facts.?.rows;
+        const want: Dump = try .all(a, null, near, plan(8));
 
         for ([_][]const u8{ "az://ctr/report?v2.parquet", "az://ctr/report?version=2.parquet" }) |az_q| {
-            const far = try read.describe(&anon_tr, a, az_q);
+            const far = try read.describe(&anon_tr, a, t.allocator, az_q);
             try t.expectEqualStrings(az_q, far.name);
-            try t.expectEqual(near.facts.?.rows, far.facts.?.rows);
-            const got: Dump = try .all(a, &anon_tr, far, plan(8), false);
+            try t.expectEqual(near_rows, (try learned(&anon_tr, a, far)).facts.?.rows);
+            const got: Dump = try .all(a, &anon_tr, far, plan(8));
             try t.expectEqualStrings(want.text.items, got.text.items);
         }
 
@@ -1022,12 +1023,12 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         var sas_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &sas_lines } } };
         defer sas_tr.deinit();
         const az_both = try std.fmt.allocPrint(a, "az://ctr/report?v2.parquet?{s}", .{sas});
-        const far_sas = try read.describe(&sas_tr, a, az_both);
+        const far_sas = try read.describe(&sas_tr, a, t.allocator, az_both);
         // Generous hiding cuts `Source.name` at the first `?` when `sig=` follows; `paths[0]` keeps the clean blob path.
         try t.expectEqualStrings("az://ctr/report", far_sas.name);
         try t.expectEqualStrings("az://ctr/report?v2.parquet", far_sas.paths[0]);
-        try t.expectEqual(near.facts.?.rows, far_sas.facts.?.rows);
-        const got_sas: Dump = try .all(a, &sas_tr, far_sas, plan(8), false);
+        try t.expectEqual(near_rows, (try learned(&sas_tr, a, far_sas)).facts.?.rows);
+        const got_sas: Dump = try .all(a, &sas_tr, far_sas, plan(8));
         try t.expectEqualStrings(want.text.items, got_sas.text.items);
 
         // 2b. Damaged SAS queries (all five forms) are refused with DamagedAzureSas with zero requests to Azure,
@@ -1059,7 +1060,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         const lists0 = fake.lists;
         for (damaged_forms) |bad_url| {
             try t.expectEqualStrings(dmg_clean, azure.Object.publicName(bad_url));
-            try t.expectError(error.DamagedAzureSas, read.describe(&sas_tr, a, bad_url));
+            try t.expectError(error.DamagedAzureSas, read.describe(&sas_tr, a, t.allocator, bad_url));
 
             var q_bad: query.Query = undefined;
             const sql_open = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{bad_url});
@@ -1130,7 +1131,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
                 .etag = "\"0xREPLACED_AFTER_HEAD\"",
             };
 
-            try t.expectError(error.SourceChanged, read.describe(&f.transport, a, az_url));
+            try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, az_url));
             try t.expectEqual(@as(u32, 1), f.server.heads);
             try t.expectEqual(@as(u32, 1), f.server.gets);
             if (!ignore_im) try t.expectEqual(@as(u64, 0), f.server.get_bytes);
@@ -1153,8 +1154,8 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap_ts, decoy_bytes, null);
         try fake.putBlob("ctr", "dir/plain.parquet?versionid=" ++ ver_ts, decoy_bytes, null);
 
-        const near_snap = try read.describe(null, a, "ci/fixtures/parquet/dict_index_ok.parquet");
-        const near_cur = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const near_snap = try learned(null, a, try read.describe(null, a, t.allocator, "ci/fixtures/parquet/dict_index_ok.parquet"));
+        const near_cur = try learned(null, a, try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet"));
         try t.expect(near_snap.facts.?.rows != near_cur.facts.?.rows);
 
         const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
@@ -1168,12 +1169,12 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
-            const far_s = try read.describe(&tr_s, a, snap_url);
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
 
             var tr_v: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_v.deinit();
-            const far_v = try read.describe(&tr_v, a, ver_url);
+            const far_v = try learned(&tr_v, a, try read.describe(&tr_v, a, t.allocator, ver_url));
             try t.expectEqual(near_snap.facts.?.rows, far_v.facts.?.rows);
         }
 
@@ -1184,7 +1185,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ACCESS_TOKEN=spine-snap-bearer" };
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
-            const far_s = try read.describe(&tr_s, a, snap_url);
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
         }
 
@@ -1196,8 +1197,268 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
             const snap_sas_url = try std.fmt.allocPrint(a, "{s}&{s}", .{ snap_url, sas });
-            const far_s = try read.describe(&tr_s, a, snap_sas_url);
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_sas_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
+        }
+    }
+}
+
+fn makeKvParquet(a: std.mem.Allocator, key: i64, val: i64, pad_bytes: usize) ![]u8 {
+    const schema_mod = @import("../../core/schema.zig");
+    const thrift = @import("../../core/thrift.zig");
+    const encoder = @import("../../core/writer/encoder.zig");
+
+    const k_elem: schema_mod.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "k",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const v_elem: schema_mod.SchemaElement = .{
+        .type = .INT64,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "v",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const pad_elem: schema_mod.SchemaElement = .{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "pad",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    var root = k_elem;
+    root.type = null;
+    root.repetition_type = null;
+    root.name = "root";
+    root.num_children = if (pad_bytes > 0) 3 else 2;
+
+    var meta: schema_mod.FileMetaData = .{
+        .version = 1,
+        .schema = .empty,
+        .num_rows = 1,
+        .row_groups = .empty,
+        .created_by = null,
+    };
+    try meta.schema.append(a, root);
+    try meta.schema.append(a, k_elem);
+    try meta.schema.append(a, v_elem);
+    if (pad_bytes > 0) try meta.schema.append(a, pad_elem);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "PAR1");
+
+    const ks = [_]i64{key};
+    const vs = [_]i64{val};
+    const k_enc = try encoder.encodeColumn(a, .{
+        .values = .{ .i64 = .{ .values = &ks } },
+        .schema_elem = &k_elem,
+        .path_in_schema = &.{"k"},
+        .codec = .UNCOMPRESSED,
+    });
+    const v_enc = try encoder.encodeColumn(a, .{
+        .values = .{ .i64 = .{ .values = &vs } },
+        .schema_elem = &v_elem,
+        .path_in_schema = &.{"v"},
+        .codec = .UNCOMPRESSED,
+    });
+
+    var rg: schema_mod.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 1 };
+
+    const k_off = out.items.len;
+    try out.appendSlice(a, k_enc.bytes);
+    var k_cm = k_enc.meta;
+    k_cm.path_in_schema = .empty;
+    try k_cm.path_in_schema.append(a, "k");
+    k_cm.data_page_offset += @intCast(k_off);
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = k_cm.data_page_offset, .meta_data = k_cm });
+    rg.total_byte_size += k_cm.total_uncompressed_size;
+
+    const v_off = out.items.len;
+    try out.appendSlice(a, v_enc.bytes);
+    var v_cm = v_enc.meta;
+    v_cm.path_in_schema = .empty;
+    try v_cm.path_in_schema.append(a, "v");
+    v_cm.data_page_offset += @intCast(v_off);
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = v_cm.data_page_offset, .meta_data = v_cm });
+    rg.total_byte_size += v_cm.total_uncompressed_size;
+
+    if (pad_bytes > 0) {
+        const pad = try a.alloc(u8, pad_bytes);
+        @memset(pad, 'p');
+        const pads = [_][]const u8{pad};
+        const p_enc = try encoder.encodeColumn(a, .{
+            .values = .{ .string = .{ .values = &pads } },
+            .schema_elem = &pad_elem,
+            .path_in_schema = &.{"pad"},
+            .codec = .UNCOMPRESSED,
+            .dictionary_bloom = false,
+        });
+        const p_off = out.items.len;
+        try out.appendSlice(a, p_enc.bytes);
+        var p_cm = p_enc.meta;
+        p_cm.path_in_schema = .empty;
+        try p_cm.path_in_schema.append(a, "pad");
+        p_cm.data_page_offset += @intCast(p_off);
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = p_cm.data_page_offset, .meta_data = p_cm });
+        rg.total_byte_size += p_cm.total_uncompressed_size;
+    }
+
+    try meta.row_groups.append(a, rg);
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    try out.appendSlice(a, footer.bytes());
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
+    try out.appendSlice(a, &len_buf);
+    try out.appendSlice(a, "PAR1");
+    return out.items;
+}
+
+fn runSpineJsonl(a: std.mem.Allocator, tr: *read.Transport, sql: []const u8, leak_marker: ?[]const u8) ![]u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 2, .memory = 64 << 20 }, tr, null);
+    defer q.deinit();
+    if (leak_marker) |marker| {
+        var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);
+        defer exp_aw.deinit();
+        const explain: query.Explain = .{ .out = &exp_aw.writer, .programs = &q.programs };
+        try explain.meaning(q.bound);
+        try explain.planned(q.plan);
+        try t.expect(std.mem.indexOf(u8, exp_aw.written(), marker) == null);
+    }
+    var out_aw: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out_aw.deinit();
+    var sink = query.jsonl.Sink.init(q.schema(), &out_aw.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    if (leak_marker) |marker| try t.expect(std.mem.indexOf(u8, out_aw.written(), marker) == null);
+    return a.dupe(u8, out_aw.written());
+}
+
+test "spine azure: same-blob snapshots and current version do not collide across JOIN, UNION ALL, reopen, and footer cache" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const snap1_ts = "2026-01-01T00:00:00.0000000Z";
+    const snap2_ts = "2026-01-02T00:00:00.0000000Z";
+    const marker = "MULTI_SNAP_SAS_MARKER";
+    const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=" ++ marker;
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
+
+    // Test both small blobs (kept whole by describe) and >2 MiB blobs (obj.whole == null, forcing
+    // Transport.keepFooter/keptFooter/dropFooter in learn.zig and Object.reopen in remote.zig).
+    for ([_]usize{ 0, 2_200_000 }) |pad_bytes| {
+        const cur_bytes = try makeKvParquet(a, 1, 1, pad_bytes);
+        const snap1_bytes = try makeKvParquet(a, 1, 7, pad_bytes);
+        const snap2_bytes = try makeKvParquet(a, 1, 13, pad_bytes);
+        if (pad_bytes > 0) try t.expect(cur_bytes.len > (2 << 20));
+
+        var fake: FakeAzure = undefined;
+        try fake.start(t.allocator);
+        defer fake.deinit();
+        fake.account = "exampleaccount";
+        try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap2_ts, snap2_bytes, null);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+
+        const AuthCase = struct { use_sas: bool, room: usize };
+        for ([_]AuthCase{
+            .{ .use_sas = true, .room = 16 << 20 },
+            .{ .use_sas = false, .room = 16 << 20 },
+            // room = 0 forces learn.zig's remoteBytes() to call Object.reopen() when obj.whole == null.
+            .{ .use_sas = true, .room = 0 },
+            .{ .use_sas = false, .room = 0 },
+        }) |ac| {
+            const cur_url = if (ac.use_sas)
+                try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas })
+            else
+                base;
+            const snap1_url = if (ac.use_sas)
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap1_ts, sas })
+            else
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap1_ts });
+            const snap2_url = if (ac.use_sas)
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap2_ts, sas })
+            else
+                try std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ base, snap2_ts });
+
+            if (ac.use_sas) {
+                fake.auth_mode = .sas;
+                fake.expected_sas = sas;
+            } else {
+                fake.auth_mode = .shared_key;
+                fake.expected_shared_key = "dGVzdGtleQ==";
+            }
+            const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+            const key_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
+            var tr: read.Transport = .{
+                .gpa = t.allocator,
+                .io = t.io,
+                .env = .{ .block = .{ .slice = if (ac.use_sas) &sas_env else &key_env } },
+                .room = ac.room,
+            };
+            defer tr.deinit();
+
+            const check_marker: ?[]const u8 = if (ac.use_sas) marker else null;
+
+            // 1. snap1 JOIN cur (both FROM orders)
+            const q_s1_cur = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url });
+            try t.expectEqualStrings("{\"a\":7,\"b\":1}\n", try runSpineJsonl(a, &tr, q_s1_cur, check_marker));
+
+            const q_cur_s1 = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ cur_url, snap1_url });
+            try t.expectEqualStrings("{\"a\":1,\"b\":7}\n", try runSpineJsonl(a, &tr, q_cur_s1, check_marker));
+
+            // 2. snap1 JOIN snap2 (both FROM orders)
+            const q_s1_s2 = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, snap2_url });
+            try t.expectEqualStrings("{\"a\":7,\"b\":13}\n", try runSpineJsonl(a, &tr, q_s1_s2, check_marker));
+
+            const q_s2_s1 = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap2_url, snap1_url });
+            try t.expectEqualStrings("{\"a\":13,\"b\":7}\n", try runSpineJsonl(a, &tr, q_s2_s1, check_marker));
+
+            // 3. UNION ALL of snap1 + cur, and snap1 + snap2
+            const q_u_cur = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, cur_url });
+            try t.expectEqualStrings("{\"s\":8}\n", try runSpineJsonl(a, &tr, q_u_cur, check_marker));
+
+            const q_u_s2 = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM (SELECT v FROM '{s}' UNION ALL SELECT v FROM '{s}')", .{ snap1_url, snap2_url });
+            try t.expectEqualStrings("{\"s\":20}\n", try runSpineJsonl(a, &tr, q_u_s2, check_marker));
+        }
+
+        // 4. Footer cache isolation when two versions of the same blob happen to share an ETag:
+        //    keepFooter / keptFooter / dropFooter must key on the full open address, never the public path.
+        if (pad_bytes > 0) {
+            try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, "\"0xSHARED_ETAG\"");
+            try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, "\"0xSHARED_ETAG\"");
+            fake.auth_mode = .sas;
+            fake.expected_sas = sas;
+            const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+            var tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &sas_env } } };
+            defer tr.deinit();
+
+            const cur_url = try std.fmt.allocPrint(a, "{s}?{s}", .{ base, sas });
+            const snap1_url = try std.fmt.allocPrint(a, "{s}?snapshot={s}&{s}", .{ base, snap1_ts, sas });
+            const q_same_etag = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url });
+            try t.expectEqualStrings("{\"a\":7,\"b\":1}\n", try runSpineJsonl(a, &tr, q_same_etag, marker));
+
+            // Formatting a store.Address always writes only the secret-free public face.
+            const store_mod = @import("object.zig");
+            const formatted = try std.fmt.allocPrint(a, "{f}", .{store_mod.Address.of(snap1_url)});
+            try t.expectEqualStrings(base, formatted);
+            try t.expect(std.mem.indexOf(u8, formatted, marker) == null);
         }
     }
 }

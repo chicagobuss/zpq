@@ -909,3 +909,76 @@ test "azure https snapshot and versionid queries are forwarded and signed with k
         try testing.expect(std.mem.indexOf(u8, msg, marker) == null);
     }
 }
+
+test "Azure Blob: MetaCache isolates same-blob snapshots and current version even with identical ETag and SAS" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const snap1_ts = "2026-01-01T00:00:00.0000000Z";
+    const snap2_ts = "2026-01-02T00:00:00.0000000Z";
+    const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=METACACHE_SNAP_MARKER";
+    const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
+
+    // Build distinct blobs with different row counts (`cur`: 1 row id=1, `snap1`: 2 rows id=7..8,
+    // `snap2`: 3 rows id=13..15) sharing the exact same ETag — simulating a snapshot whose ETag matches
+    // the base blob so MetaCache footer lookup would return the wrong `count(*)` if keys collide.
+    const cur_bytes = try makeTestParquet(a, 1, 1, 1);
+    const snap1_bytes = try makeTestParquet(a, 1, 2, 7);
+    const snap2_bytes = try makeTestParquet(a, 1, 3, 13);
+
+    var fake: fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.account = "exampleaccount";
+    try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, "\"0xSAME_ETAG\"");
+    try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, "\"0xSAME_ETAG\"");
+    try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap2_ts, snap2_bytes, "\"0xSAME_ETAG\"");
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+
+    for ([_]bool{ true, false }) |use_sas| {
+        var cache: meta_cache_mod.MetaCache = undefined;
+        cache.init(gpa, 16);
+        defer cache.deinit();
+
+        const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+        const key_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
+        if (use_sas) {
+            fake.auth_mode = .sas;
+            fake.expected_sas = sas;
+        } else {
+            fake.auth_mode = .shared_key;
+            fake.expected_shared_key = "dGVzdGtleQ==";
+        }
+        const ctx: types.Context = .{
+            .gpa = gpa,
+            .env = .{ .block = .{ .slice = if (use_sas) &sas_env else &key_env } },
+            .io = testing.io,
+            .meta_cache = &cache,
+        };
+
+        const cur_url = if (use_sas) base ++ "?" ++ sas else base;
+        const snap1_url = if (use_sas) base ++ "?snapshot=" ++ snap1_ts ++ "&" ++ sas else base ++ "?snapshot=" ++ snap1_ts;
+        const snap2_url = if (use_sas) base ++ "?snapshot=" ++ snap2_ts ++ "&" ++ sas else base ++ "?snapshot=" ++ snap2_ts;
+
+        // Read snap1 -> cur -> snap2 -> snap1 on the SAME MetaCache; none may reuse another's footer/stats.
+        const seq = [_]struct { url: []const u8, rows: i128, sum: i128 }{
+            .{ .url = snap1_url, .rows = 2, .sum = 15 },
+            .{ .url = cur_url, .rows = 1, .sum = 1 },
+            .{ .url = snap2_url, .rows = 3, .sum = 42 },
+            .{ .url = snap1_url, .rows = 2, .sum = 15 },
+        };
+        for (seq) |step| {
+            var res = try engine.runQuery(ctx, try test_query.queryArgs(a, .{
+                .inputs = &.{step.url},
+                .aggregate = "count(*) AS n, sum(id) AS total",
+            }));
+            defer res.deinit(gpa);
+            try testing.expectEqual(step.rows, aggInt(res.aggregate.output.aggs[0].value));
+            try testing.expectEqual(step.sum, aggInt(res.aggregate.output.aggs[1].value));
+        }
+    }
+}

@@ -57,7 +57,7 @@ pub const Source = union(enum) {
         };
     }
 
-    fn valAt(self: Source, col_idx: usize, row: usize) ?Value {
+    pub fn value(self: Source, col_idx: usize, row: usize) ?Value {
         return switch (self) {
             .columns => |cols| rows.value(cols[col_idx], row),
             .set => |s| s.value(col_idx, row),
@@ -218,8 +218,8 @@ pub fn equal(a: Source, a_row: usize, b: Source, b_row: usize, nulls: Nulls) boo
     const n = a.colCount();
     if (n != b.colCount()) return false;
     for (0..n) |ci| {
-        const av = a.valAt(ci, a_row);
-        const bv = b.valAt(ci, b_row);
+        const av = a.value(ci, a_row);
+        const bv = b.value(ci, b_row);
         if (av == null or bv == null) {
             if (nulls == .distinct or av != null or bv != null) return false;
             continue;
@@ -663,15 +663,16 @@ pub const RowSet = struct {
     positions: std.ArrayList(C.Position) = .empty,
     len: usize = 0,
 
-    pub fn initTypes(alloc: Allocator, types: []const C.Type) !RowSet {
-        const cols = try alloc.alloc(OwnedCol, types.len);
-        for (types, cols) |ty, *c| c.* = .init(ty);
-        return .{ .allocator = alloc, .cols = cols };
-    }
-
     pub fn initSchema(alloc: Allocator, schema: C.Schema) !RowSet {
         const cols = try alloc.alloc(OwnedCol, schema.len);
         for (schema, cols) |f, *c| c.* = .init(f.ty);
+        return .{ .allocator = alloc, .cols = cols };
+    }
+
+    /// An empty set for rows like those of `other`.
+    pub fn initLike(alloc: Allocator, other: *const RowSet) !RowSet {
+        const cols = try alloc.alloc(OwnedCol, other.cols.len);
+        for (other.cols, cols) |src, *c| c.* = .init(src.ty);
         return .{ .allocator = alloc, .cols = cols };
     }
 
@@ -712,7 +713,7 @@ pub const RowSet = struct {
         const alloc = self.allocator;
         const dst_row = self.len;
         for (self.cols, 0..) |*dst, ci| {
-            const val = src.valAt(ci, row) orelse {
+            const val = src.value(ci, row) orelse {
                 try dst.markNull(alloc, dst_row);
                 switch (dst.data) {
                     .boolean => |*l| try l.append(alloc, false),
@@ -931,7 +932,7 @@ pub fn gather(alloc: Allocator, src: Source, indices: Indices, opts: Gather) !C.
             indices: Indices,
 
             fn at(g: @This(), i: usize) ?Value {
-                return g.src.valAt(g.col_idx, g.indices.at(i) orelse return null);
+                return g.src.value(g.col_idx, g.indices.at(i) orelse return null);
             }
         };
         cols[ci] = try columnFrom(alloc, src.colType(ci), n, Gathered{

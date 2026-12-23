@@ -63,6 +63,11 @@ pub const Explain = struct {
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
                 for (read.cuts) |cut| try e.leftOut(source, cut);
+                if (read.best_first) |by| try e.out.print("; {s} {s} first{s}", .{
+                    if (by.direction == .asc) "smallest" else "largest",
+                    source.schema[by.column.index()].name,
+                    if (by.nulls == .first) ", after null" else "",
+                });
                 if (read.filter != null) try e.out.writeAll("; the filter asks no more than this");
             },
             else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {

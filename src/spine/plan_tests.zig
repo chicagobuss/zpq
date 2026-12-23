@@ -537,3 +537,79 @@ test "plan: a column of a type that can't be read yet refuses only a query that 
     // A dot between names is not a dot in a name.
     _ = try refusal("SELECT tags.element FROM odd", error.UnknownColumn);
 }
+
+test "plan: the best row groups come first where the first key is a column and nothing can fail on a row" {
+    try expect(
+        "SELECT b, a FROM t WHERE a < 9 ORDER BY a DESC, b LIMIT 5 OFFSET 2",
+        .{},
+        \\0: t (a, b)
+        \\1: 0 -> where a < 9
+        \\2: 1 -> select b, a
+        \\3: 2 -> order by a desc nulls last, b asc nulls last, limit 5, offset 2
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b), a < 9; largest a first; the filter asks no more than this
+        \\    [1] where a < 9
+        \\    [2] select b, a
+        \\    =>    [3] order by a desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 1
+        \\    from [3] what it holds
+        \\    =>    [4] in input order
+        \\
+        ,
+    );
+    try expect("SELECT t.a, name FROM t JOIN dim ON t.a = dim.k ORDER BY d LIMIT 5", .{},
+        \\0: t (a, d)
+        \\1: dim (k, name)
+        \\2: 0, 1 -> inner join on a = k
+        \\3: 2 -> select a, name, d
+        \\4: 3 -> order by d asc nulls last, limit 5
+        \\5: 4 -> select a, name
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (k, name)
+        \\    =>    [1] table of k
+        \\  phase 1
+        \\    from [2] t (a, d), a only as found in [1]; smallest d first
+        \\    [3] inner join with [1] on a
+        \\    [4] select a, name, d
+        \\    =>    [5] order by d asc nulls last, limit 5
+        \\  phase 2
+        \\    from [5] what it holds
+        \\    [6] select a, name
+        \\    =>    [7] in input order
+        \\
+    );
+    // A second key that divides can fail on a row that would never be read.
+    try expect("SELECT a FROM t ORDER BY a, 7 / a LIMIT 5", .{},
+        \\0: t (a)
+        \\1: 0 -> select a, 7 / a
+        \\2: 1 -> order by a asc nulls last, 7 / a asc nulls last, limit 5
+        \\3: 2 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a)
+        \\    [1] select a, 7 / a
+        \\    =>    [2] order by a asc nulls last, 7 / a asc nulls last, limit 5
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    [3] select a
+        \\    =>    [4] in input order
+        \\
+    );
+    // As many rows as this would have to be held for every segment that is read at once.
+    try expect("SELECT a FROM t ORDER BY a LIMIT 4097", .{},
+        \\0: t (a)
+        \\1: 0 -> select a
+        \\2: 1 -> order by a asc nulls last, limit 4097
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a)
+        \\    [1] select a
+        \\    =>    [2] order by a asc nulls last, limit 4097
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    =>    [3] in input order
+        \\
+    );
+}

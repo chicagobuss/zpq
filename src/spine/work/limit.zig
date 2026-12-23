@@ -60,7 +60,7 @@ pub const LimitStore = struct {
             return s.handOut(w);
         }
 
-        pub fn endSegment(w: *Worker, segment: u64) !C.Reply {
+        pub fn endSegment(w: *Worker, segment: u64, _: ?C.Rest) !C.Reply {
             const s = w.parent;
             std.debug.assert(s.plan.limit != 0);
             s.lock.lockUncancelable(futex_io);
@@ -230,7 +230,7 @@ fn runStreamingLimitScenario(a: Allocator) !void {
     const s2_id = [_]i64{ 50, 60, 70 };
     const s2_tag = [_]C.Text{ "e", "f", "g" };
     try drainReplies(a, w2, try w2.tile(w2.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .text = &s2_tag } } }, .len = 3, .segment = 2 }), &got_ids, &enough);
-    try drainReplies(a, w2, try w2.endSegment(w2.ctx, 2), &got_ids, &enough);
+    try drainReplies(a, w2, try w2.endSegment(w2.ctx, 2, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
@@ -238,14 +238,14 @@ fn runStreamingLimitScenario(a: Allocator) !void {
     const s1_tag = [_]C.Text{ "c", "" };
     const s1_v = [_]u64{0b01};
     try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .text = &s1_tag } } }, .len = 2, .segment = 1 }), &got_ids, &enough);
-    try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
     const s0_id = [_]i64{ 10, 20 };
     const s0_tag = [_]C.Text{ "a", "b" };
     try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .text = &s0_tag } } }, .len = 2, .segment = 0 }), &got_ids, &enough);
-    try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0), &got_ids, &enough);
+    try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0, null), &got_ids, &enough);
 
     try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40 }, got_ids.items);
     try std.testing.expectEqual(@as(?u64, 1), enough);
@@ -274,9 +274,9 @@ test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
         const s1 = [_]i64{ 3, 4 };
         const s0 = [_]i64{ 1, 2 };
         try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 }), &got, &enough);
-        try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1), &got, &enough);
+        try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got, &enough);
         try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 }), &got, &enough);
-        try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0), &got, &enough);
+        try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0, null), &got, &enough);
         try std.testing.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, got.items);
         try std.testing.expectEqual(@as(?u64, null), enough);
         try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));

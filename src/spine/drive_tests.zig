@@ -403,7 +403,7 @@ const InOrder = struct {
             try mine.tiles.append(a, try a.dupe(i64, input.columns[0].data.int));
             return s.handOut(w);
         }
-        pub fn endSegment(w: *Worker, segment: u64) !c.Reply {
+        pub fn endSegment(w: *Worker, segment: u64, _: ?c.Rest) !c.Reply {
             const s = w.shared;
             s.lock.lockUncancelable(blocking.io);
             defer s.lock.unlock(blocking.io);

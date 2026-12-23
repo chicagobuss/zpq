@@ -80,6 +80,26 @@ pub const Programs = struct {
     };
     pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool };
 
+    /// Whether there can be a row it fails on, as a division by zero does. There is none if it only passes a column on,
+    /// or compares columns with constants.
+    pub fn canFail(p: *const Programs, id: c.ProgramId) bool {
+        return switch (p.of(id).does) {
+            .column => false,
+            .value => true,
+            .condition => |filter| computes(filter),
+        };
+    }
+
+    fn computes(filter: filter_ast.Filter) bool {
+        return switch (filter) {
+            .and_filter, .or_filter => |all| for (all.children) |one| {
+                if (computes(one)) break true;
+            } else false,
+            .int64, .double, .string, .boolean, .null_check, .like => false,
+            else => true,
+        };
+    }
+
     pub fn demands(p: *const Programs, a: std.mem.Allocator, id: c.ProgramId) !Demands {
         var all: Demands = .{};
         try collect(a, p.of(id).does.condition, &all);

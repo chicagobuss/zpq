@@ -21,6 +21,8 @@ pub const Settings = struct {
 /// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
 const requests = 8;
 const ahead_bytes = 64 << 20;
+/// Up to how many wanted rows a sort may ask for the best row groups first.
+const most_held = 4096;
 
 pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, settings: Settings) !c.Plan {
     var p: Planner = .{
@@ -130,7 +132,9 @@ const Planner = struct {
             .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
             .sort => |sort| {
                 if (sort.limit == 0) return &.{};
-                sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .sort = sort });
+                const from = try p.arms(relation.inputs[0]);
+                p.bestFirst(from, relation.inputs[0], sort);
+                sealed.* = try p.phase(from, id, &.{}, .{ .sort = sort });
             },
         };
         return p.arm(sealed.*.?);
@@ -312,6 +316,39 @@ const Planner = struct {
             return .{ .group = id, .wanted = wanted };
         }
         return null;
+    }
+
+    /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so
+    /// that the sort can tell early when nothing that is left can matter. What is never read can't fail either, so
+    /// this is only for a query none of whose steps can fail on a row.
+    fn bestFirst(p: *Planner, from: []const Draft, id: c.RelationId, sort: c.SortPlan) void {
+        const limit = sort.limit orelse return;
+        // The sort holds so many rows for each of the segments that are read at once.
+        if (from.len != 1 or sort.keys.len == 0 or limit +| sort.offset > most_held) return;
+        for (sort.keys) |key| if (p.programs.canFail(key.expr)) return;
+        const key = p.programs.of(sort.keys[0].expr);
+        if (key.does != .column) return;
+        const place = p.origin(id, key.does.column) orelse return;
+        const target = p.stepAt(from[0].read);
+        if (target.op != .read or target.relation != place.relation) return;
+        for (from[0].steps.items) |one| if (p.canFail(p.stepAt(one).op)) return;
+        target.op.read.best_first = .{
+            .column = place.column,
+            .direction = sort.keys[0].direction,
+            .nulls = sort.keys[0].nulls,
+        };
+    }
+
+    fn canFail(p: *const Planner, op: c.Step.Op) bool {
+        const programs: []const c.ProgramId, const filter: ?c.ProgramId = switch (op) {
+            .rows => |rows| .{ rows.project, rows.filter },
+            .probe => |probe| .{ probe.keys, probe.residual },
+            else => return true,
+        };
+        if (filter) |one| if (p.programs.canFail(one)) return true;
+        return for (programs) |one| {
+            if (p.programs.canFail(one)) break true;
+        } else false;
     }
 
     fn factsOf(source: c.Source, column: c.ColumnId) c.ColumnFacts {

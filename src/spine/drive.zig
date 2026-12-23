@@ -372,7 +372,7 @@ const Worker = struct {
         while (try w.enter()) |segment| {
             const n = arm.phase.before + segment;
             while (try w.next()) |offer| {
-                try w.push(0, stamp(offer, n));
+                try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
                 w.at.?.row = end(offer);
                 if (arm.budget.tight()) arm.pause();
                 w.stop = w.hasEnough() or !arm.needs(segment);
@@ -380,7 +380,8 @@ const Worker = struct {
             if (w.stop) return;
             // In a pause, null need not be the segment's end. Going back in finds out.
             if (arm.tight.load(.monotonic)) return;
-            for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n));
+            const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
+            for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
             w.at = null;
             arm.leave(w);
         }

@@ -6,7 +6,7 @@
 //!     Worker.tile(w, Tile) !Reply
 //!     Worker.frame(w, Frame) !Reply           only if the step takes undecoded chunks
 //!     Worker.more(w) !Reply                   only if it ever answers `more`
-//!     Worker.endSegment(w, segment) !Reply    if there is something to do then
+//!     Worker.endSegment(w, segment, ?Rest) !Reply    if there is something to do then
 //!     Worker.drain(w) !Reply                  the same
 
 const std = @import("std");
@@ -44,8 +44,8 @@ fn workerOf(comptime Worker: type, worker: *Worker) c.StepWorker {
         fn more(ctx: *anyopaque) anyerror!c.Reply {
             return if (@hasDecl(Worker, "more")) of(ctx).more() else error.NothingMore;
         }
-        fn endSegment(ctx: *anyopaque, segment: u64) anyerror!c.Reply {
-            return if (@hasDecl(Worker, "endSegment")) of(ctx).endSegment(segment) else .{};
+        fn endSegment(ctx: *anyopaque, segment: u64, rest: ?c.Rest) anyerror!c.Reply {
+            return if (@hasDecl(Worker, "endSegment")) of(ctx).endSegment(segment, rest) else .{};
         }
         fn drain(ctx: *anyopaque) anyerror!c.Reply {
             return if (@hasDecl(Worker, "drain")) of(ctx).drain() else .{};

@@ -137,17 +137,9 @@ pub const WindowStore = struct {
         var combined = try rows.RowSet.initSchema(a, self.input_schema);
         defer combined.deinit();
 
-        var eval_types: ?[]C.Type = null;
-        defer if (eval_types) |et| a.free(et);
-        for (self.workers) |*w| {
-            if (w.evals) |*et| {
-                const ts = try a.alloc(C.Type, et.cols.len);
-                for (et.cols, ts) |c, *t| t.* = c.ty;
-                eval_types = ts;
-                break;
-            }
-        }
-        var combined_evals: ?rows.RowSet = if (eval_types) |ts| try rows.RowSet.initTypes(a, ts) else null;
+        var combined_evals: ?rows.RowSet = for (self.workers) |*w| {
+            if (w.evals) |*evals| break try .initLike(a, evals);
+        } else null;
         defer if (combined_evals) |*ce| ce.deinit();
 
         for (self.workers) |*w| {

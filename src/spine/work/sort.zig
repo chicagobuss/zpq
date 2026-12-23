@@ -3,6 +3,10 @@
 //! With a limit, a worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops
 //! the rest, and from then on it compares every row with the last one it kept. Sealing sorts references to all workers'
 //! rows, not the rows. Rows that are equal in every key come out in the order of the input.
+//!
+//! Where the read goes best first, a point comes after which nothing better can follow, and the rest need not be read.
+//! What a footer promises need not be true, so where that point is must not depend on which worker was quick. Hence
+//! each segment's rows stay by themselves until all segments before it are in, and only those before it have a say.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
@@ -10,10 +14,103 @@ const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
 pub const tile_rows: usize = 256;
-const min_compact_slack: usize = 64;
+/// How many rows more than are wanted come together, at the least, before the worst of them are dropped.
+const min_slack: usize = 64;
+const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 comptime {
     _ = @as(C.Start, start);
+}
+
+/// Rows with their keys and their places in the input.
+const Held = struct {
+    rows: rows.RowSet,
+    /// By key. Null until a tile has shown which types they have, and if there are none.
+    keys: ?rows.RowSet = null,
+    /// The first `cap` rows are the best of all so far, in order. Whatever comes after the last of them can go.
+    best: bool = false,
+
+    fn init(s: *const SortStore) !Held {
+        return .{ .rows = try .initSchema(s.allocator, s.schema) };
+    }
+
+    fn deinit(h: *Held) void {
+        h.rows.deinit();
+        if (h.keys) |*keys| keys.deinit();
+    }
+
+    /// Give everything back. What is left can still be given back once more.
+    fn clear(h: *Held) void {
+        const a = h.rows.allocator;
+        h.deinit();
+        h.* = .{ .rows = .{ .allocator = a, .cols = &.{} } };
+    }
+
+    fn keySource(h: *const Held) rows.Source {
+        return if (h.keys) |*keys| .{ .set = keys } else .{ .columns = &.{} };
+    }
+
+    /// Take row `r` of `from`, which stands at `at` in the input, unless `cap` better ones are here.
+    fn offer(h: *Held, s: *const SortStore, from: rows.Source, keys: rows.Source, r: usize, at: C.Position) !void {
+        const cap = s.cap.?;
+        if (h.best) switch (order(s.plan.keys, keys, r, h.keySource(), cap - 1)) {
+            .lt => {},
+            .eq => if (!at.before(h.rows.positions.items[cap - 1])) return,
+            .gt => return,
+        };
+        try h.rows.appendFrom(from, r);
+        try h.rows.positions.append(s.allocator, at);
+        if (h.keys) |*all| try all.appendFrom(keys, r);
+        if (h.rows.len >= cap +| @max(cap, min_slack)) try h.keepBest(s);
+    }
+
+    /// Drop all but the best `cap`, and put those in order.
+    fn keepBest(h: *Held, s: *const SortStore) !void {
+        const a = s.allocator;
+        const cap = s.cap.?;
+        const refs = try a.alloc(Ref, h.rows.len);
+        defer a.free(refs);
+        for (refs, 0..) |*ref, r| ref.* = .{ .held = h, .row = r };
+        std.mem.sortUnstable(Ref, refs, s, Ref.before);
+
+        var kept: Held = try .init(s);
+        errdefer kept.deinit();
+        if (h.keys) |*keys| kept.keys = try .initLike(a, keys);
+        for (refs[0..@min(cap, refs.len)]) |ref| {
+            try kept.rows.appendFrom(.{ .set = &h.rows }, ref.row);
+            try kept.rows.positions.append(a, h.rows.positions.items[ref.row]);
+            if (kept.keys) |*keys| try keys.appendFrom(h.keySource(), ref.row);
+        }
+        kept.best = kept.rows.len == cap;
+        h.deinit();
+        h.* = kept;
+    }
+};
+
+/// One row, wherever it is held.
+const Ref = struct {
+    held: *const Held,
+    row: usize,
+
+    fn before(s: *const SortStore, a: Ref, b: Ref) bool {
+        return switch (order(s.plan.keys, a.held.keySource(), a.row, b.held.keySource(), b.row)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.held.rows.positions.items[a.row].before(b.held.rows.positions.items[b.row]),
+        };
+    }
+};
+
+fn order(by: []const C.SortKey, a: rows.Source, a_row: usize, b: rows.Source, b_row: usize) std.math.Order {
+    for (by, 0..) |key, i| {
+        const found = orderBy(key, a.value(i, a_row), b.value(i, b_row));
+        if (found != .eq) return found;
+    }
+    return .eq;
+}
+
+fn orderBy(key: C.SortKey, a: ?rows.Value, b: ?rows.Value) std.math.Order {
+    return rows.order(a, b, key.direction == .desc, key.nulls == .first);
 }
 
 fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!void {
@@ -23,336 +120,168 @@ fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!v
     }
 }
 
-fn checkRowSetCols(rs: *const rows.RowSet, cols: []const C.Column) error{SchemaMismatch}!void {
-    if (cols.len != rs.cols.len) return error.SchemaMismatch;
-    for (rs.cols, cols) |dst, src| {
-        if (dst.ty != rows.columnType(src)) return error.SchemaMismatch;
-    }
-}
-
 pub const SortStore = struct {
     allocator: Allocator,
     schema: C.Schema,
     plan: C.SortPlan,
-    /// `offset +| limit` when `plan.limit != null`, else `null` (unbounded).
+    /// How many rows are wanted, those that OFFSET skips included. Null for all.
     cap: ?usize,
     evaluator: C.Evaluator,
     workers: []Worker,
     out_arena: std.heap.ArenaAllocator,
-    sealed_tiles: []C.Tile = &.{},
+
+    // For a read that goes best first, under the lock:
+    lock: std.Io.Mutex = .init,
+    /// By segment, in the order they are visited: what each brought, until all before it are in.
+    visits: std.ArrayList(?Visit) = .empty,
+    /// The segments before this one are all in, and `first` holds the best rows of them together.
+    next: usize = 0,
+    first: Held,
+    enough: bool = false,
+
+    const Visit = struct { held: Held, rest: C.Rest };
 
     pub const Worker = struct {
-        parent: *SortStore,
-        rows: ?rows.RowSet,
-        /// Evaluated `plan.keys` values, lazily initialized when `plan.keys.len > 0`.
-        keys: ?rows.RowSet = null,
-        /// When true, `cap.?` is non-zero and index `cap.? - 1` holds an upper bound on the
-        /// `cap`-th best row seen by this worker so far.
-        has_cutoff: bool = false,
-        eval_arena: std.heap.ArenaAllocator,
-
-        fn compareIncomingToCutoff(
-            w: *const Worker,
-            eval_cols: []const C.Column,
-            row_idx: usize,
-            pos: C.Position,
-            cutoff: usize,
-        ) std.math.Order {
-            const s = w.parent;
-            if (w.keys) |*kt| {
-                for (s.plan.keys, 0..) |sk, ki| {
-                    const o = rows.order(
-                        rows.value(eval_cols[ki], row_idx),
-                        kt.value(ki, cutoff),
-                        sk.direction == .desc,
-                        sk.nulls == .first,
-                    );
-                    if (o != .eq) return o;
-                }
-            }
-            return if (pos.before(w.rows.?.positions.items[cutoff])) .lt else .gt;
-        }
-
-        fn compact(w: *Worker, cap: usize) !void {
-            const s = w.parent;
-            const a = s.allocator;
-            const rs = &(w.rows.?);
-            const n = rs.len;
-            if (n == 0) return;
-
-            const idx = try a.alloc(usize, n);
-            defer a.free(idx);
-            for (idx, 0..) |*slot, i| slot.* = i;
-
-            const Ctx = struct {
-                rs: *const rows.RowSet,
-                kt: ?*const rows.RowSet,
-                spec: []const C.SortKey,
-                idx: []usize,
-
-                pub fn lessThan(c: @This(), i: usize, j: usize) bool {
-                    const ra = c.idx[i];
-                    const rb = c.idx[j];
-                    if (c.kt) |kt| {
-                        for (c.spec, 0..) |sk, ki| {
-                            const o = rows.order(kt.value(ki, ra), kt.value(ki, rb), sk.direction == .desc, sk.nulls == .first);
-                            if (o != .eq) return o == .lt;
-                        }
-                    }
-                    return c.rs.positions.items[ra].before(c.rs.positions.items[rb]);
-                }
-                pub fn swap(c: @This(), i: usize, j: usize) void {
-                    std.mem.swap(usize, &c.idx[i], &c.idx[j]);
-                }
-            };
-            std.sort.pdqContext(0, n, Ctx{
-                .rs = rs,
-                .kt = if (w.keys) |*kt| kt else null,
-                .spec = s.plan.keys,
-                .idx = idx,
-            });
-
-            const keep = @min(cap, n);
-            var new_rows = try rows.RowSet.initSchema(a, s.schema);
-            errdefer new_rows.deinit();
-
-            var new_keys: ?rows.RowSet = if (w.keys) |*kt| blk: {
-                const ts = try a.alloc(C.Type, kt.cols.len);
-                defer a.free(ts);
-                for (kt.cols, ts) |col, *t| t.* = col.ty;
-                break :blk try rows.RowSet.initTypes(a, ts);
-            } else null;
-            errdefer if (new_keys) |*nk| nk.deinit();
-
-            for (idx[0..keep]) |r| {
-                try new_rows.appendFrom(.{ .set = rs }, r);
-                try new_rows.positions.append(a, rs.positions.items[r]);
-                if (new_keys) |*nk| {
-                    try nk.appendFrom(.{ .set = &w.keys.? }, r);
-                }
-            }
-
-            rs.deinit();
-            w.rows = new_rows;
-            if (w.keys) |*kt| {
-                kt.deinit();
-                kt.* = new_keys.?;
-            }
-            w.has_cutoff = keep == cap;
-        }
+        shared: *SortStore,
+        held: Held,
+        scratch: std.heap.ArenaAllocator,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
-            const s = w.parent;
+            const s = w.shared;
             if (input.len == 0 or s.cap == 0) return .{};
             try checkSchema(s.schema, input.columns);
 
-            const rs = &(w.rows.?);
+            _ = w.scratch.reset(.retain_capacity);
+            const lease: C.Lease = .{ .allocator = w.scratch.allocator(), .bytes = 0 };
+            const keys = try lease.allocator.alloc(C.Column, s.plan.keys.len);
+            for (s.plan.keys, keys) |key, *column| column.* = try s.evaluator.eval(key.expr, input, lease);
+            const held = &w.held;
+            if (held.keys == null and keys.len > 0) held.keys = try .initColumns(s.allocator, keys);
 
-            var eval_cols: []C.Column = &.{};
-            if (s.plan.keys.len > 0) {
-                _ = w.eval_arena.reset(.retain_capacity);
-                const scratch: C.Lease = .{ .allocator = w.eval_arena.allocator(), .bytes = 0 };
-                eval_cols = try scratch.allocator.alloc(C.Column, s.plan.keys.len);
-                for (s.plan.keys, eval_cols) |k, *dst| {
-                    dst.* = try s.evaluator.eval(k.expr, input, scratch);
-                }
-                if (w.keys == null) {
-                    w.keys = try rows.RowSet.initColumns(s.allocator, eval_cols);
-                } else {
-                    try checkRowSetCols(&w.keys.?, eval_cols);
-                }
-            }
-
-            // Unbounded sort (no LIMIT): append all kept rows directly.
             const cap = s.cap orelse {
-                const prev_len = rs.len;
-                const prev_bytes = rs.text_bytes.items.len;
-                _ = try rs.append(input);
-                if (w.keys) |*kt| {
-                    errdefer rs.rollback(prev_len, prev_bytes);
-                    _ = try kt.appendCols(eval_cols, input);
-                }
+                _ = try held.rows.append(input);
+                if (held.keys) |*all| _ = try all.appendCols(keys, input);
                 return .{};
             };
-
-            // Bounded top-N: reject rows worse than our cap-th best row and compact periodically.
-            const compact_at = cap +| @max(cap, min_compact_slack);
-            for (0..input.len) |r| {
-                if (!rows.valid(input.keep, r)) continue;
-                const pos: C.Position = .{
-                    .segment = input.segment,
-                    .row = try std.math.add(u64, input.first, r),
-                };
-                if (w.has_cutoff) {
-                    if (w.compareIncomingToCutoff(eval_cols, r, pos, cap - 1) != .lt) continue;
-                }
-
-                const cur_rs = &(w.rows.?);
-                const prev_len = cur_rs.len;
-                const prev_bytes = cur_rs.text_bytes.items.len;
-                {
-                    errdefer cur_rs.rollback(prev_len, prev_bytes);
-                    try cur_rs.appendFrom(.{ .columns = input.columns }, r);
-                    try cur_rs.positions.append(s.allocator, pos);
-                }
-                if (w.keys) |*kt| {
-                    errdefer cur_rs.rollback(prev_len, prev_bytes);
-                    const prev_k_len = kt.len;
-                    const prev_k_bytes = kt.text_bytes.items.len;
-                    errdefer kt.rollback(prev_k_len, prev_k_bytes);
-                    try kt.appendFrom(.{ .columns = eval_cols }, r);
-                }
-
-                if (cur_rs.len >= compact_at) {
-                    try w.compact(cap);
-                }
-            }
-
-            if (!w.has_cutoff and w.rows.?.len >= cap) {
-                try w.compact(cap);
-            }
+            for (0..input.len) |r| if (C.isSet(input.keep, r)) {
+                const at: C.Position = .{ .segment = input.segment, .row = try std.math.add(u64, input.first, r) };
+                try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+            };
+            if (!held.best and held.rows.len >= cap) try held.keepBest(s);
             return .{};
+        }
+
+        pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !C.Reply {
+            const s = w.shared;
+            const visit: Visit = .{ .held = w.held, .rest = rest orelse return .{} };
+            if (s.cap == null) return .{};
+            s.lock.lockUncancelable(futex_io);
+            defer s.lock.unlock(futex_io);
+            if (s.enough) return .{};
+            const n: usize = @intCast(segment);
+            while (s.visits.items.len <= n) try s.visits.append(s.allocator, null);
+            const fresh: Held = try .init(s);
+            s.visits.items[n] = visit;
+            w.held = fresh;
+            return .{ .enough = try s.settle() };
         }
     };
 
-    fn releaseWorkers(self: *SortStore) void {
-        for (self.workers) |*w| {
-            if (w.rows) |*r| {
-                r.deinit();
-                w.rows = null;
-            }
-            if (w.keys) |*kt| {
-                kt.deinit();
-                w.keys = null;
-            }
-            _ = w.eval_arena.reset(.free_all);
+    /// Put together what is in without a gap. The answer is the last segment that matters, once that is certain.
+    fn settle(s: *SortStore) !?u64 {
+        const cap = s.cap.?;
+        while (s.next < s.visits.items.len) : (s.next += 1) {
+            const visit = if (s.visits.items[s.next]) |*visit| visit else return null;
+            const first = &s.first;
+            const more = &visit.held;
+            if (first.keys == null) if (more.keys) |*keys| {
+                first.keys = try .initLike(s.allocator, keys);
+            };
+            for (0..more.rows.len) |r|
+                try first.offer(s, .{ .set = &more.rows }, more.keySource(), r, more.rows.positions.items[r]);
+            if (first.rows.len > cap or (first.rows.len == cap and !first.best)) try first.keepBest(s);
+            const best = visit.rest.best;
+            visit.held.deinit();
+            s.visits.items[s.next] = null;
+            // A row that is equal in the first key could still come first by another key, or by its place in the file.
+            if (best) |column| if (first.best) {
+                const last = first.keys.?.value(0, cap - 1);
+                s.enough = orderBy(s.plan.keys[0], last, rows.value(column, 0)) == .lt;
+                if (s.enough) return s.next;
+            };
         }
+        return null;
     }
 
-    pub fn seal(self: *SortStore) !C.Outcome {
-        const a = self.allocator;
-        if (self.plan.limit == 0) {
-            self.releaseWorkers();
-            return .{ .sealed = .{ .rows = .{ .tiles = &.{} } } };
-        }
-
-        var total: usize = 0;
-        for (self.workers) |*w| {
-            if (w.rows) |*r| total += r.len;
-        }
-        if (total == 0) {
-            self.releaseWorkers();
-            return .{ .sealed = .{ .rows = .{ .tiles = &.{} } } };
-        }
-
-        const Entry = struct { worker: usize, row: usize };
-        const entries = try a.alloc(Entry, total);
-        defer a.free(entries);
-        var off: usize = 0;
-        for (self.workers, 0..) |*w, wi| {
-            const n = if (w.rows) |*r| r.len else 0;
-            for (0..n) |r| {
-                entries[off] = .{ .worker = wi, .row = r };
-                off += 1;
+    pub fn seal(s: *SortStore) !C.Outcome {
+        const a = s.allocator;
+        // Once there was enough, what the workers still hold comes from segments that don't count.
+        if (s.enough) for (s.workers) |*w| w.held.clear();
+        var total = s.first.rows.len;
+        for (s.workers) |*w| total += w.held.rows.len;
+        const refs = try a.alloc(Ref, total);
+        defer a.free(refs);
+        var n: usize = 0;
+        for (0..s.workers.len + 1) |i| {
+            const held = if (i < s.workers.len) &s.workers[i].held else &s.first;
+            for (0..held.rows.len) |r| {
+                refs[n] = .{ .held = held, .row = r };
+                n += 1;
             }
         }
+        std.mem.sortUnstable(Ref, refs, @as(*const SortStore, s), Ref.before);
+        const from = @min(s.plan.offset, refs.len);
+        const wanted = refs[from..if (s.plan.limit) |limit| @min(refs.len, from +| limit) else refs.len];
 
-        const Ctx = struct {
-            workers: []const Worker,
-            spec: []const C.SortKey,
-            entries: []Entry,
-
-            pub fn lessThan(c: @This(), i: usize, j: usize) bool {
-                const ea = c.entries[i];
-                const eb = c.entries[j];
-                const wa = &c.workers[ea.worker];
-                const wb = &c.workers[eb.worker];
-                if (c.spec.len > 0) {
-                    const ka = &wa.keys.?;
-                    const kb = &wb.keys.?;
-                    for (c.spec, 0..) |sk, ki| {
-                        const o = rows.order(
-                            ka.value(ki, ea.row),
-                            kb.value(ki, eb.row),
-                            sk.direction == .desc,
-                            sk.nulls == .first,
-                        );
-                        if (o != .eq) return o == .lt;
-                    }
-                }
-                return wa.rows.?.positions.items[ea.row].before(wb.rows.?.positions.items[eb.row]);
-            }
-            pub fn swap(c: @This(), i: usize, j: usize) void {
-                std.mem.swap(Entry, &c.entries[i], &c.entries[j]);
-            }
-        };
-        std.sort.pdqContext(0, entries.len, Ctx{
-            .workers = self.workers,
-            .spec = self.plan.keys,
-            .entries = entries,
-        });
-
-        // Keys are no longer needed once entries are ordered; release them before allocating output tiles.
-        for (self.workers) |*w| {
-            if (w.keys) |*kt| {
-                kt.deinit();
-                w.keys = null;
-            }
-            _ = w.eval_arena.reset(.free_all);
+        // The keys have done their work, and the tiles need the room.
+        for (s.workers) |*w| {
+            dropKeys(&w.held);
+            _ = w.scratch.reset(.free_all);
         }
+        dropKeys(&s.first);
 
-        const start_i = @min(self.plan.offset, entries.len);
-        const end_i = if (self.plan.limit) |lim| @min(entries.len, start_i +| lim) else entries.len;
-        const kept = entries[start_i..end_i];
-        if (kept.len == 0) {
-            self.releaseWorkers();
-            return .{ .sealed = .{ .rows = .{ .tiles = &.{} } } };
-        }
-
-        const arena = self.out_arena.allocator();
-        const n_tiles = (kept.len + tile_rows - 1) / tile_rows;
-        const tiles = try arena.alloc(C.Tile, n_tiles);
-        var pos: usize = 0;
-        for (tiles, 0..) |*t, ti| {
-            const take = @min(tile_rows, kept.len - pos);
-            const slice = kept[pos .. pos + take];
-            const cols = try arena.alloc(C.Column, self.schema.len);
-            for (self.schema, cols, 0..) |f, *dst, ci| {
-                const Picker = struct {
-                    workers: []const Worker,
-                    col_idx: usize,
-                    slice: []const Entry,
-
-                    pub fn at(p: @This(), i: usize) ?rows.Value {
-                        const e = p.slice[i];
-                        return p.workers[e.worker].rows.?.value(p.col_idx, e.row);
-                    }
-                };
-                dst.* = try rows.columnFrom(arena, f.ty, take, Picker{
-                    .workers = self.workers,
-                    .col_idx = ci,
-                    .slice = slice,
-                }, true);
+        const arena = s.out_arena.allocator();
+        const tiles = try arena.alloc(C.Tile, std.math.divCeil(usize, wanted.len, tile_rows) catch unreachable);
+        for (tiles, 0..) |*tile, i| {
+            const at = i * tile_rows;
+            const slice = wanted[at..@min(at + tile_rows, wanted.len)];
+            const columns = try arena.alloc(C.Column, s.schema.len);
+            for (s.schema, columns, 0..) |field, *column, slot| {
+                column.* = try rows.columnFrom(arena, field.ty, slice.len, Picked{ .refs = slice, .slot = slot }, true);
             }
-            t.* = .{ .columns = cols, .len = take, .segment = 0, .first = ti * tile_rows };
-            pos += take;
+            tile.* = .{ .columns = columns, .len = slice.len, .first = at };
         }
-
-        self.sealed_tiles = tiles;
-        self.releaseWorkers();
-        return .{ .sealed = .{ .rows = .{ .tiles = self.sealed_tiles } } };
+        for (s.workers) |*w| w.held.clear();
+        s.first.clear();
+        return .{ .sealed = .{ .rows = .{ .tiles = tiles } } };
     }
 
-    pub fn deinit(self: *SortStore) void {
-        const a = self.allocator;
-        for (self.workers) |*w| {
-            if (w.rows) |*r| r.deinit();
-            if (w.keys) |*kt| kt.deinit();
-            w.eval_arena.deinit();
+    const Picked = struct {
+        refs: []const Ref,
+        slot: usize,
+
+        pub fn at(p: Picked, i: usize) ?rows.Value {
+            return p.refs[i].held.rows.value(p.slot, p.refs[i].row);
         }
-        a.free(self.workers);
-        self.out_arena.deinit();
-        a.destroy(self);
+    };
+
+    fn dropKeys(held: *Held) void {
+        if (held.keys) |*keys| keys.deinit();
+        held.keys = null;
+    }
+
+    pub fn deinit(s: *SortStore) void {
+        const a = s.allocator;
+        for (s.workers) |*w| {
+            w.held.deinit();
+            w.scratch.deinit();
+        }
+        for (s.visits.items) |*visit| if (visit.*) |*one| one.held.deinit();
+        s.visits.deinit(a);
+        s.first.deinit();
+        a.free(s.workers);
+        s.out_arena.deinit();
+        a.destroy(s);
     }
 };
 
@@ -369,38 +298,30 @@ pub fn start(
     };
     if (workers == 0) return error.InvalidWorkers;
     const a = lease.allocator;
-
-    const self = try a.create(SortStore);
-    errdefer a.destroy(self);
-
-    const ws = try a.alloc(SortStore.Worker, workers);
-    var inited: usize = 0;
-    errdefer {
-        for (ws[0..inited]) |*w| {
-            if (w.rows) |*r| r.deinit();
-            w.eval_arena.deinit();
-        }
-        a.free(ws);
-    }
-    for (ws) |*w| {
-        w.* = .{
-            .parent = self,
-            .rows = try rows.RowSet.initSchema(a, step.schema),
-            .eval_arena = std.heap.ArenaAllocator.init(a),
-        };
-        inited += 1;
-    }
-
-    self.* = .{
+    const s = try a.create(SortStore);
+    errdefer a.destroy(s);
+    s.* = .{
         .allocator = a,
         .schema = step.schema,
         .plan = plan,
-        .cap = if (plan.limit) |lim| plan.offset +| lim else null,
+        .cap = if (plan.limit) |limit| plan.offset +| limit else null,
         .evaluator = evaluator,
-        .workers = ws,
-        .out_arena = std.heap.ArenaAllocator.init(a),
+        .workers = &.{},
+        .out_arena = .init(a),
+        .first = undefined,
     };
-    return stage.running(SortStore, self);
+    s.first = try .init(s);
+    errdefer s.first.deinit();
+    const list = try a.alloc(SortStore.Worker, workers);
+    errdefer a.free(list);
+    var made: usize = 0;
+    errdefer for (list[0..made]) |*w| w.held.deinit();
+    for (list) |*w| {
+        w.* = .{ .shared = s, .held = try .init(s), .scratch = .init(a) };
+        made += 1;
+    }
+    s.workers = list;
+    return stage.running(SortStore, s);
 }
 
 // ---------------------------------------------------------------------------
@@ -707,4 +628,142 @@ test "sort: computed key via Evaluator, limit 0, offset past end, and empty inpu
         _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 2 });
         try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
     }
+}
+
+// ---- reading best first ----
+
+/// A segment as a reader that goes best first hands it over: `place` is where it stands in the file, `rest` the best
+/// value that its footers promise for all segments after it.
+const Stop = struct { place: u64, values: []const ?i64, rest: ?i64 };
+
+const Early = struct { rows: []const i64, enough: ?u64 };
+
+/// The first rows by value, and by place where that is equal. The segments end in the order `ends`, each at the worker
+/// that comes with it. A row's second column says where it was in the file: its segment times 100, and its row.
+fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const usize, workers: usize) !Early {
+    const schema: C.Schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } };
+    const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .sort = plan } };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
+    defer st.deinit(st.ctx);
+    var enough: ?u64 = null;
+    var promised: [16][1]i64 = undefined;
+    for (ends) |n| {
+        const visit = visits[n];
+        const w = st.worker(st.ctx, n % workers);
+        for (visit.values, 0..) |value, r| {
+            const v = [1]i64{value orelse 0};
+            const at = [1]i64{@intCast(visit.place * 100 + r)};
+            const columns = [_]C.Column{
+                .{ .valid = if (value == null) &.{0} else &.{}, .data = .{ .int = &v } },
+                .{ .data = .{ .int = &at } },
+            };
+            _ = try w.tile(w.ctx, .{ .columns = &columns, .len = 1, .segment = visit.place, .first = r });
+        }
+        promised[n] = .{visit.rest orelse 0};
+        const best: ?C.Column = if (visit.rest == null) null else .{ .data = .{ .int = &promised[n] } };
+        const reply = try w.endSegment(w.ctx, n, .{ .best = best });
+        if (reply.enough) |last| {
+            try std.testing.expectEqual(null, enough);
+            enough = last;
+        }
+    }
+    const tiles = (try st.seal(st.ctx)).sealed.rows.tiles;
+    const found = if (tiles.len == 0) &.{} else tiles[0].columns[1].data.int;
+    return .{ .rows = try std.testing.allocator.dupe(i64, found), .enough = enough };
+}
+
+const smallest: []const C.SortKey = &.{.{ .expr = .of(0), .direction = .asc, .nulls = .last }};
+
+fn expectFirst(plan: C.SortPlan, visits: []const Stop, ends: []const usize, want: []const i64, enough: ?u64) !void {
+    for ([_]usize{ 1, 2, 3 }) |workers| {
+        const got = try firstOf(std.testing.allocator, plan, visits, ends, workers);
+        defer std.testing.allocator.free(got.rows);
+        try std.testing.expectEqualSlices(i64, want, got.rows);
+        try std.testing.expectEqual(enough, got.enough);
+    }
+}
+
+test "sort: a footer that promises too little gives the same rows whichever worker was quick" {
+    // The second segment holds a 1, though its footer says that nothing is under 10.
+    const visits = [_]Stop{ .{ .place = 0, .values = &.{5}, .rest = 10 }, .{ .place = 1, .values = &.{1}, .rest = null } };
+    const one: C.SortPlan = .{ .keys = smallest, .limit = 1 };
+    try expectFirst(one, &visits, &.{ 0, 1 }, &.{0}, 0);
+    try expectFirst(one, &visits, &.{ 1, 0 }, &.{0}, 0);
+    // Two rows are wanted, so both count, and then what is there is what is true.
+    const two: C.SortPlan = .{ .keys = smallest, .limit = 1, .offset = 1 };
+    try expectFirst(two, &visits, &.{ 0, 1 }, &.{0}, null);
+    try expectFirst(two, &visits, &.{ 1, 0 }, &.{0}, null);
+}
+
+test "sort: an equal value further on in the visits but earlier in the file comes first" {
+    const visits = [_]Stop{
+        .{ .place = 3, .values = &.{ 1, 7 }, .rest = 1 },
+        .{ .place = 0, .values = &.{ 4, 1 }, .rest = 2 },
+        .{ .place = 1, .values = &.{ 2, null }, .rest = null },
+    };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |ends| {
+        try expectFirst(.{ .keys = smallest, .limit = 1 }, &visits, &ends, &.{1}, 1);
+        try expectFirst(.{ .keys = smallest, .limit = 2 }, &visits, &ends, &.{ 1, 300 }, 1);
+        try expectFirst(.{ .keys = smallest, .limit = 9 }, &visits, &ends, &.{ 1, 300, 100, 0, 301, 101 }, null);
+    }
+}
+
+test "sort: with true footers, reading best first gives the rows that reading everything gives" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..400) |_| {
+        const key: C.SortKey = .{
+            .expr = .of(0),
+            .direction = if (random.boolean()) .asc else .desc,
+            .nulls = if (random.boolean()) .first else .last,
+        };
+        const plan: C.SortPlan = .{
+            .keys = &.{key},
+            .limit = random.intRangeAtMost(usize, 1, 6),
+            .offset = random.uintLessThan(usize, 3),
+        };
+        var values: [8][5]?i64 = undefined;
+        var visits: [8]Stop = undefined;
+        const n = random.intRangeAtMost(usize, 1, visits.len);
+        for (visits[0..n], values[0..n], 0..) |*visit, *some, place| {
+            for (some) |*v| v.* = if (random.uintLessThan(u8, 6) == 0) null else random.intRangeAtMost(i64, 0, 12);
+            visit.* = .{ .place = place, .values = some[0..random.uintAtMost(usize, some.len)], .rest = null };
+        }
+        random.shuffle(Stop, visits[0..n]);
+        // The best value after each, where the footers say. A NULL there is as good as not knowing.
+        var best: ?rows.Value = null;
+        var known = false;
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            visits[i].rest = if (known and best != null) best.?.int else null;
+            for (visits[i].values) |v| {
+                const one: ?rows.Value = if (v) |x| .{ .int = x } else null;
+                if (!known or orderBy(key, one, best) == .lt) best = one;
+                known = true;
+            }
+        }
+        var ends: [8]usize = undefined;
+        for (ends[0..n], 0..) |*end, at| end.* = at;
+        const serial = try firstOf(std.testing.allocator, plan, visits[0..n], ends[0..n], 1);
+        defer std.testing.allocator.free(serial.rows);
+        random.shuffle(usize, ends[0..n]);
+        try expectFirst(plan, visits[0..n], ends[0..n], serial.rows, serial.enough);
+        for (visits[0..n]) |*visit| visit.rest = null;
+        try expectFirst(plan, visits[0..n], ends[0..n], serial.rows, null);
+    }
+}
+
+fn runEarly(a: Allocator) !void {
+    const visits = [_]Stop{
+        .{ .place = 1, .values = &.{ 3, 1, null }, .rest = 2 },
+        .{ .place = 0, .values = &.{ 2, 5 }, .rest = 6 },
+        .{ .place = 2, .values = &.{ 6, 7 }, .rest = null },
+    };
+    const got = try firstOf(a, .{ .keys = smallest, .limit = 2 }, &visits, &.{ 1, 2, 0 }, 2);
+    std.testing.allocator.free(got.rows);
+}
+
+test "sort: running out of memory while segments wait for those before them leaves nothing behind" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, runEarly, .{});
 }

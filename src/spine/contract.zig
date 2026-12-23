@@ -265,7 +265,18 @@ pub const ReadPlan = struct {
     /// Raw is for identity copies. Forward a filtered frame only with proof
     /// of the whole predicate, including NULLs. Otherwise send tiles.
     mode: enum { decoded, codes, raw } = .decoded,
+    /// Read first the segments that can hold the best values of this column,
+    /// and tell the keeper what is still to come. Only for a sort with a limit
+    /// that is fed by this read alone, and only where no step can fail on a
+    /// row: which segments are never read must not decide whether a query
+    /// fails. A reader that knows no bounds may ignore it.
+    best_first: ?BestFirst = null,
     window: Window = .{},
+};
+pub const BestFirst = struct {
+    column: ColumnId,
+    direction: @FieldType(SortKey, "direction"),
+    nulls: @FieldType(SortKey, "nulls"),
 };
 pub const Window = struct {
     bytes: usize = 0,
@@ -436,6 +447,11 @@ pub const Cut = union(enum) {
     keys_of: struct { producer: StepId, column: ColumnId },
 };
 
+/// What a read that goes best first has not read yet can hold at best, by its
+/// footers: a column of one row. Null says nothing is known. A footer can be
+/// incorrect, so it only counts together with every segment before it.
+pub const Rest = struct { best: ?Column = null };
+
 pub const Feedback = struct {
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
@@ -465,6 +481,11 @@ pub const Reader = struct {
         pause: *const fn (*anyopaque, bool) void,
         close: *const fn (*anyopaque) void,
         deinit: *const fn (*anyopaque) void,
+        /// Only from a reader that goes best first. Then segment n is the nth
+        /// to visit, and its tiles say in Tile.segment where it stands in the
+        /// file, which decides between equal rows. The answer is about every
+        /// segment after n and lives as long as the reader.
+        rest: ?*const fn (*anyopaque, usize) Rest = null,
     };
     /// Assign consecutive segments from zero, keeping the head active.
     /// False means past EOF. A skipped segment succeeds with zero tiles.
@@ -598,7 +619,8 @@ pub const StepWorker = struct {
     /// Asked for as long as the last reply said more.
     more: *const fn (*anyopaque) anyerror!Reply,
     /// The worker has given this step all of the segment.
-    endSegment: *const fn (*anyopaque, u64) anyerror!Reply,
+    /// With what is still to come, if the read goes best first.
+    endSegment: *const fn (*anyopaque, u64, ?Rest) anyerror!Reply,
     /// Drain only coordinates keeper state. Return next,
     /// more for another round, or not_proven. Worker order cannot define row
     /// order. The driver must reject output with error.UnexpectedDrainOutput.

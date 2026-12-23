@@ -334,7 +334,7 @@ const ProbeStore = struct {
             return w.step();
         }
 
-        pub fn endSegment(w: *Worker, _: u64) !C.Reply {
+        pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !C.Reply {
             w.current_segment = null;
             w.out_ordinal = 0;
             return .{};

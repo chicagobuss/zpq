@@ -1,0 +1,175 @@
+//! Rows that a file's page index rules out. The same conditions written so that no reader sees through them say what has
+//! to come out.
+const std = @import("std");
+const t = std.testing;
+const query = @import("../query.zig");
+const counts = @import("counts.zig");
+const metadata = @import("../../core/parquet/metadata.zig");
+const schema = @import("../../core/schema.zig");
+const thrift = @import("../../core/thrift.zig");
+
+const dir = "ci/fixtures/parquet/";
+
+fn answer(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var q: query.Query = undefined;
+    q.init(t.allocator, sql, .{ .workers = 1 }, null, null) catch |err| return @errorName(err);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+    _ = q.run(t.allocator, sink.sink()) catch |err| return @errorName(err);
+    return out.written();
+}
+
+test "spine read: pages that the index rules out change no answer" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { file: []const u8, all: []const u8, conditions: []const []const u8 };
+    for ([_]Case{
+        .{ .file = "decimal_int96_page_index", .all = "count(*) AS n, sum(id) AS s, min(d9o) AS a, max(d18) AS b", .conditions = &.{
+            "id BETWEEN 700 AND 720",
+            "id < 40",
+            "id >= 1490",
+            "id IN (3, 1100, 2900)",
+            "d9 > 54.0",
+            "d9o > 54.0",
+            "d9o IS NULL AND id > 1000",
+            "id > 200 AND d18 < 0.1",
+            "id <> 5",
+        } },
+        .{
+            .file = "null_pages",
+            .all = "count(*) AS n, sum(id) AS s, count(v) AS c",
+            .conditions = &.{
+                "v > 300",
+                "v IS NOT NULL",
+                "v IS NULL",
+                "v IS NULL AND id < 900",
+                // Where a page of nothing but NULLs has rows that pass.
+                "v IS NOT DISTINCT FROM NULL",
+                "coalesce(v, 0) = 0",
+                "v >= 900 OR v IS NULL",
+                "NOT (v IS NOT NULL)",
+                "NOT (v IS NOT NULL AND v < 900)",
+                "v = 300 OR v IS NOT DISTINCT FROM NULL",
+                // And where it has none.
+                "NOT (v < 300)",
+                "NOT (v IS NULL OR v < 900)",
+                "s.a = 500",
+                "s.b < 10",
+                "id BETWEEN 250 AND 260 OR id = 900",
+            },
+        },
+        // Pages of doubles: one with a NaN among its values, which no bound tells, and one of NULLs.
+        .{ .file = "nan_pages", .all = "count(*) AS n, sum(id) AS s, count(d) AS c", .conditions = &.{
+            "d > 50",
+            "NOT (d <= 50)",
+            "d < 2",
+            "d = 101",
+            "d <> 1",
+            "d BETWEEN -6 AND -5",
+            "d >= 100 OR d IS NULL",
+        } },
+        .{ .file = "filtered_records_indexed", .all = "count(*) AS n, sum(f) AS s, max(b) AS m, count(k) AS c", .conditions = &.{
+            "f = 700",
+            "f < 100",
+            "b > 'k'",
+            "k = 9223372036854775807",
+            "f BETWEEN 100 AND 110 AND k IS NOT NULL",
+        } },
+    }) |case| {
+        _ = counts.take(.ruled_out_by_page);
+        for (case.conditions) |condition| {
+            errdefer std.debug.print("{s} WHERE {s}\n", .{ case.file, condition });
+            const from = try std.fmt.allocPrint(a, "FROM '" ++ dir ++ "{s}.parquet' WHERE", .{case.file});
+            for ([_][]const u8{ case.all, "*" }) |select| {
+                if (select.len == 1 and case.file[0] == 'n') continue;
+                const quick = try std.fmt.allocPrint(a, "SELECT {s} {s} {s}", .{ select, from, condition });
+                const hidden = "SELECT {s} {s} CASE WHEN {s} THEN 1 ELSE 0 END = 1";
+                const slow = try std.fmt.allocPrint(a, hidden, .{ select, from, condition });
+                const got = try answer(a, quick);
+                try t.expect(got.len == 0 or got[0] == '{');
+                try t.expectEqualStrings(try answer(a, slow), got);
+            }
+        }
+        try t.expect(counts.take(.ruled_out_by_page) > 0);
+    }
+}
+
+test "spine read: a damaged page index rules nothing out" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = dir ++ "decimal_int96_page_index.parquet";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+    const meta = try metadata.open(a, bytes);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const want = try answer(a, "SELECT count(*) AS n, sum(d9) AS s FROM '" ++ path ++ "' WHERE id BETWEEN 700 AND 720");
+    for ([_]u8{ 0x00, 0xff, 0x19 }) |with| for ([_]bool{ true, false }) |values| {
+        const damaged = try a.dupe(u8, bytes);
+        for (meta.row_groups.items) |rg| {
+            const chunk = rg.columns.items[0];
+            const from: usize = @intCast(if (values) chunk.column_index_offset.? else chunk.offset_index_offset.?);
+            const len: usize = @intCast(if (values) chunk.column_index_length.? else chunk.offset_index_length.?);
+            @memset(damaged[from..][0..len], with);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = damaged });
+        const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+        _ = counts.take(.ruled_out_by_page);
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(d9) AS s FROM '{s}' WHERE id BETWEEN 700 AND 720", .{file});
+        try t.expectEqualStrings(want, try answer(a, sql));
+        try t.expectEqual(0, counts.take(.ruled_out_by_page));
+    };
+}
+
+test "spine read: a page without bounds, or with NaN for one, may have any value" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const nan: [8]u8 = @bitCast(std.math.nan(f64));
+    const Case = struct { file: []const u8 = "filtered_records_indexed", column: []const u8, condition: []const u8, bound: []const u8 };
+    for ([_]Case{
+        .{ .column = "f", .condition = "f = 700", .bound = "" },
+        .{ .file = "nan_pages", .column = "d", .condition = "d > 50", .bound = "" },
+        .{ .file = "nan_pages", .column = "d", .condition = "d > 50", .bound = &nan },
+        .{ .file = "nan_pages", .column = "d", .condition = "d < -5", .bound = &nan },
+        .{ .column = "b", .condition = "b > 'k'", .bound = "" },
+        .{ .column = "k", .condition = "k = 9223372036854775807", .bound = "" },
+    }) |case| {
+        errdefer std.debug.print("{s}, {d} bytes\n", .{ case.condition, case.bound.len });
+        const path = try std.fmt.allocPrint(a, dir ++ "{s}.parquet", .{case.file});
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        const meta = try metadata.open(a, bytes);
+        const all = "SELECT count(*) AS n FROM '{s}' WHERE {s}";
+        const want = try answer(a, try std.fmt.allocPrint(a, all, .{ path, case.condition }));
+        const changed = try a.dupe(u8, bytes);
+        var pages: usize = 0;
+        for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| {
+            if (!std.mem.eql(u8, chunk.meta_data.?.path_in_schema.items[0], case.column)) continue;
+            const place = changed[@intCast(chunk.column_index_offset.?)..][0..@intCast(chunk.column_index_length.?)];
+            var reader: thrift.Reader = .init(try a.dupe(u8, place));
+            var index: schema.ColumnIndex = try .read(a, &reader);
+            for (index.null_pages.items, index.min_values.items, index.max_values.items) |nothing, *min, *max| {
+                if (nothing) continue;
+                min.* = case.bound;
+                max.* = case.bound;
+                pages += 1;
+            }
+            var writer: thrift.Writer = .init(a);
+            try index.write(&writer);
+            // What is left of the old index comes after the end of the new one.
+            @memcpy(place[0..writer.bytes().len], writer.bytes());
+        };
+        try t.expect(pages > 1);
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = changed });
+        const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+        _ = counts.take(.ruled_out_by_page);
+        try t.expectEqualStrings(want, try answer(a, try std.fmt.allocPrint(a, all, .{ file, case.condition })));
+        try t.expectEqual(0, counts.take(.ruled_out_by_page));
+    }
+}

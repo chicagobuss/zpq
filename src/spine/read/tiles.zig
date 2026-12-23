@@ -2,7 +2,8 @@
 //! holds one page and the dictionary of each column, and the values of one tile, however large the row group is.
 //!
 //! Where tiles end depends on the file, on the most rows a lease allows and on whether the pages are all here or come
-//! one at a time. It never depends on how many workers there are. The rows and their order are always the same.
+//! one at a time. It never depends on how many workers there are. The rows and their order are always the same. Rows
+//! that the file's page index rules out are in no tile.
 const std = @import("std");
 const C = @import("../contract.zig");
 const Cast = @import("cast.zig").Cast;
@@ -11,6 +12,7 @@ const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const judging = @import("cuts.zig");
+const page_index = @import("pages.zig");
 const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
 const counts = @import("counts.zig");
 const passing = @import("../passing.zig").passing;
@@ -32,7 +34,7 @@ pub const Parts = struct {
     bytes: []const u8,
 
     /// The bytes of the part that has `want`, and where in the file they begin.
-    fn with(p: Parts, want: parquet.Span) !RGSrc {
+    pub fn with(p: Parts, want: parquet.Span) !RGSrc {
         var at: usize = 0;
         for (p.spans) |span| {
             if (span.start <= want.start and want.start - span.start + want.len <= span.len)
@@ -72,6 +74,8 @@ pub const Tiles = struct {
     before: u64 = 0,
     /// The tile that was looked for last, undivided.
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
+    /// Rows still to come that no cut leaves anything of.
+    out: []const page_index.Range = &.{},
 
     pub fn init(
         lease: C.Lease,
@@ -115,6 +119,7 @@ pub const Tiles = struct {
         t.columns = &.{};
         t.at = null;
         t.cut = .{};
+        t.out = &.{};
         t.group.clear();
         t.pages.trimAbove(t.group.most);
     }
@@ -151,7 +156,16 @@ pub const Tiles = struct {
                 counts.add(.ruled_out_by_dictionary);
                 return .{ .next = .passed, .rows = g.segment.rows - from };
             }
-            const n = @min(g.segment.rows, try t.end(from), from - from % t.rows + t.rows) - from;
+            while (t.out.len > 0 and t.out[0].to <= from) t.out = t.out[1..];
+            const wanted = if (t.out.len > 0) t.out[0].from else g.segment.rows;
+            if (wanted <= from) {
+                const passed = t.out[0].to - from;
+                for (t.columns) |*col| col.behind += passed;
+                t.at = from + passed;
+                counts.add(.ruled_out_by_page);
+                return .{ .next = .passed, .rows = passed };
+            }
+            const n = @min(wanted, try t.end(from), from - from % t.rows + t.rows) - from;
             const out = t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
                 // Some of the readers may have gone on, and others not.
                 t.drop();
@@ -294,6 +308,10 @@ pub const Tiles = struct {
         if (from == 0) for (columns, plan.columns) |*col, slot| {
             if (col.turn <= t.lookups.len and try ruledOut(scratch, col, slot.column, g, cuts)) return false;
         };
+        if (file == .parts and g.passed == null) {
+            defer scratch.clear();
+            t.out = try page_index.ruledOut(a, scratch.allocator(), g, file.parts, cuts);
+        }
         try t.openThose(false, g, file, plan, from);
         return true;
     }

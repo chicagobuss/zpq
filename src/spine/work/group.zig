@@ -17,6 +17,7 @@ const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
 const Codes = @import("group_coded.zig").Codes;
 const Part = groups_of.Part;
+const mark = @import("../shapes.zig").mark;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -168,7 +169,9 @@ const Group = struct {
 
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
-            const left = if (by_code and w.codes.?.only_counts)
+            const counted = by_code and w.codes.?.only_counts;
+            if (counted) mark(.group_counted);
+            const left = if (counted)
                 try w.codes.?.countKnown(a, keys[0], input) orelse return .{}
             else
                 input;
@@ -203,6 +206,7 @@ const Group = struct {
         /// From here on this worker's rows go to the shares.
         fn handOver(w: *Worker) !void {
             const s = w.shared;
+            mark(.group_hands_over);
             if (w.codes) |*codes| codes.settle(&w.own);
             var shares = try w.own.share(s.lease.allocator, s.locks.len);
             defer shares.deinit(s.lease.allocator);
@@ -309,10 +313,12 @@ const Group = struct {
             groups: []u32,
         ) !void {
             if (by_code) if (w.codes) |*codes| {
-                if (try codes.findAll(&w.own, keys, input, lanes, groups)) return;
+                if (try codes.findAll(&w.own, keys, input, lanes, groups))
+                    return mark(if (keys.len == 1) .group_by_code else .group_by_grid);
                 codes.deinit();
                 w.codes = null;
             };
+            mark(.group_by_key);
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
             rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes, null);
@@ -389,6 +395,9 @@ const Group = struct {
             var room: [rows.block]u32 = undefined;
             const groups = room[0 .. to - from];
             const some: rows.Lanes = .of(lanes[from..to]);
+            mark(if (codes == null)
+                .group_shared_by_key
+            else if (some.run) .group_shared_by_code else .group_shared_by_code_apart);
             // With one key there is no grid that could become too large.
             if (codes) |known|
                 std.debug.assert(try known.findAll(part, keys, input, some, groups))

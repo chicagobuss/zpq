@@ -1152,7 +1152,8 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
         return error.BadArgs;
     }
 
-    const names = local_fs.listFiles(arena, io, dir_path) catch {
+    const names = local_fs.listFiles(arena, io, dir_path) catch |err| {
+        if (err == error.OutOfMemory) return err;
         diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir_path)});
         return error.OpenFailed;
     };
@@ -1181,7 +1182,8 @@ fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) 
         diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
         return error.BadArgs;
     }
-    const names = local_fs.listFiles(arena, io, dir) catch {
+    const names = local_fs.listFiles(arena, io, dir) catch |err| {
+        if (err == error.OutOfMemory) return err;
         diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
         return error.OpenFailed;
     };

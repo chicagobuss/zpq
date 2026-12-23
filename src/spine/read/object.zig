@@ -123,6 +123,12 @@ pub const Address = struct {
         return .{ .public = publicName(path), .open = path };
     }
 
+    pub fn dupe(own: Address, a: A) !Address {
+        const open = try a.dupe(u8, own.open);
+        const same = own.public.ptr == own.open.ptr;
+        return .{ .public = if (same) open[0..own.public.len] else try a.dupe(u8, own.public), .open = open };
+    }
+
     pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
         return w.writeAll(self.public);
     }
@@ -158,7 +164,8 @@ pub fn publicName(path: []const u8) []const u8 {
     return path;
 }
 
-/// The objects a name with at most one `*` stands for, in public-name order.
+/// The objects a name with at most one `*` stands for, in public-name order. `a` also takes the whole listing, which
+/// can have many more.
 pub fn expand(t: *Transport, a: A, path: []const u8) ![]const Address {
     inline for (stores) |store| if (store.owns(path)) return store.expand(t, a, path);
     return error.UnknownStore;

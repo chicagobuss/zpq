@@ -42,15 +42,21 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
     for (inputs) |inp| {
+        // The folder may have many files that don't match, and their names are of no use after this.
+        var listing: std.heap.ArenaAllocator = .init(brief);
+        defer listing.deinit();
         if (cloud) |t| {
-            const expanded = try store.expand(t, arena, inp);
+            const expanded = try store.expand(t, listing.allocator(), inp);
             if (expanded.len == 0) return error.NoFiles;
-            try all_addrs.appendSlice(arena, expanded);
-            for (expanded) |addr| try all_paths.append(arena, addr.public);
+            for (expanded) |found| {
+                const addr = try found.dupe(arena);
+                try all_addrs.append(arena, addr);
+                try all_paths.append(arena, addr.public);
+            }
         } else {
-            const expanded = try @import("../../frontend.zig").expandGlob(arena, io, inp, .empty, null);
+            const expanded = try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);
             if (expanded.len == 0) return error.NoFiles;
-            try all_paths.appendSlice(arena, expanded);
+            for (expanded) |path| try all_paths.append(arena, try arena.dupe(u8, path));
         }
     }
     const paths = all_paths.items;

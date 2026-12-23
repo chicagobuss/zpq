@@ -221,6 +221,42 @@ test "spine limits: a query is planned within the most that planning holds, and 
     }
 }
 
+test "spine limits: files beside those that a query names count only while their folder is listed" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const twin = "ci/fixtures/parquet/dotted_twin.parquet";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, twin, a, .unlimited);
+    var held: [2]usize = undefined;
+    var peak: [2]usize = undefined;
+    for ([_][]const u8{ "few", "all" }, [_]usize{ 0, 2000 }, &held, &peak) |name, others, *keeps, *most| {
+        try tmp.dir.createDir(t.io, name, .default_dir);
+        var dir = try tmp.dir.openDir(t.io, name, .{});
+        defer dir.close(t.io);
+        for ([_][]const u8{ "x1.parquet", "x2.parquet" }) |one| try dir.writeFile(t.io, .{ .sub_path = one, .data = bytes });
+        for (0..others) |i| {
+            const one = try std.fmt.allocPrint(a, "another file that nobody asked for {d}.parquet", .{i});
+            try dir.writeFile(t.io, .{ .sub_path = one, .data = "" });
+        }
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}/{s}/x*.parquet'", .{ tmp.path, name });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, null, null);
+        defer q.deinit();
+        keeps.* = q.held.used.load(.monotonic);
+        most.* = q.held.peak.load(.monotonic);
+        if (others == 0) continue;
+        var diag: Diag = .{};
+        var refused: query.Query = undefined;
+        const planned = refused.init(t.allocator, sql, .{ .workers = 1, .memory = peak[0] }, null, &diag);
+        try t.expectError(error.ExceededMemoryBudget, planned);
+        try t.expectEqualStrings("planning", diag.detail.memory.doing);
+    }
+    try t.expectEqual(held[0], held[1]);
+    try t.expect(peak[1] > peak[0]);
+}
+
 test "spine limits: a fixed attempt needs the same at every limit, and succeeds from there on" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

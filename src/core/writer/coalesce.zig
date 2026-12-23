@@ -46,7 +46,7 @@ pub const Source = struct {
                 try rg.columns.append(a, c.*);
                 continue;
             };
-            var moved = fast.rebaseChunk(a, s.bytes, c, -@as(i64, @intCast(start)));
+            var moved = try fast.rebaseChunk(a, s.bytes, c, -@as(i64, @intCast(start)));
             moved.bloom_out = try a.dupe(u8, moved.bloom_out);
             try rg.columns.append(a, moved);
         }
@@ -733,7 +733,7 @@ test "coalesce owned window sources retain runtime filters and decode after the 
     source.rg.columns.items[0].bloom_out = filter;
     const owned = try source.ownProjected(a, null);
     try std.testing.expectEqualSlices(u8, filter, owned.rg.columns.items[0].bloom_out);
-    const relocated = fast.rebaseChunk(a, owned.bytes, &owned.rg.columns.items[0], 17);
+    const relocated = try fast.rebaseChunk(a, owned.bytes, &owned.rg.columns.items[0], 17);
     try std.testing.expectEqualSlices(u8, filter, relocated.bloom_out);
     @memset(@constCast(source.bytes), 0);
     const pair = [_]Source{ owned, owned };
@@ -809,7 +809,7 @@ test "coalesce staged copy fallback keeps original file alignment across ownersh
         @memset(prefix, 0xa5);
         const original = source.bytes;
         source.bytes = try std.mem.concat(a, u8, &.{ prefix, original });
-        source.rg.columns.items[0] = fast.rebaseChunk(a, original, &source.rg.columns.items[0], @intCast(prefix.len));
+        source.rg.columns.items[0] = try fast.rebaseChunk(a, original, &source.rg.columns.items[0], @intCast(prefix.len));
         source.file_offsets = true;
         // The final source can fall back after earlier groups have merged to an unrelated output position.
         const owned = try source.ownProjected(a, null);

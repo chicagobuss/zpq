@@ -296,7 +296,7 @@ fn copyRowGroup(
     // indexes follow the group's data.
     for (src.columns.items) |*chunk| {
         const safe = writerSafeChunk(arena, input, chunk, meta);
-        cols.appendAssumeCapacity(rebaseChunk(arena, input, &safe, delta));
+        cols.appendAssumeCapacity(try rebaseChunk(arena, input, &safe, delta));
     }
     return .{
         .columns = cols,
@@ -368,7 +368,7 @@ pub fn copyPolicyChunk(
     if (cm.writer_stats == .trust) {
         const placed = try copyRun(out, null, true, range.start, input[range.start..][0..range.len]);
         const moved = offsetDelta(placed.at, range.start);
-        return if (emit_index) rebaseChunk(a, input, src, moved) else copiedChunk(input, src, moved);
+        return if (emit_index) try rebaseChunk(a, input, src, moved) else copiedChunk(input, src, moved);
     }
     // Rewritten headers change the chunk's bytes: it is written, never shared, so it is not aligned either.
     const start = out.pos();
@@ -411,7 +411,7 @@ pub fn copyPolicyChunk(
     const raw = std.math.add(i64, cm.total_uncompressed_size, header_delta) catch return error.InvalidColumnOffsets;
     if (raw < 0) return error.InvalidColumnOffsets;
     chunk.meta_data.?.total_uncompressed_size = raw;
-    if (emit_index and !layout_changed) carryPageIndex(a, input, src, delta, &chunk);
+    if (emit_index and !layout_changed) try carryPageIndex(a, input, src, delta, &chunk);
     return chunk;
 }
 
@@ -476,9 +476,9 @@ pub fn rebaseChunk(
     input: []const u8,
     src: *const schema.ColumnChunk,
     delta: i64,
-) schema.ColumnChunk {
+) std.mem.Allocator.Error!schema.ColumnChunk {
     var chunk = copiedChunk(input, src, delta);
-    carryPageIndex(arena, input, src, delta, &chunk);
+    try carryPageIndex(arena, input, src, delta, &chunk);
     return chunk;
 }
 
@@ -629,27 +629,28 @@ pub fn chunkRange(m: *const schema.ColumnMetaData, input_len: usize) ?ByteRange 
 /// groups. ColumnIndex holds only per-page values (no file offsets) so it copies through unchanged; OffsetIndex
 /// page-location offsets are absolute, so each is rebased by `delta`, the exact shift applied to that chunk's data.
 ///
-/// Best-effort: holds nothing when the source carries no index, when the index bytes weren't fetched (the S3 fast
-/// path may hold only column-chunk + footer ranges, leaving index blocks outside `input`), or when the source index
-/// fails to parse. Dropping the index is always safe: readers fall back to row-group-level pruning.
+/// Best-effort for missing or unparseable source indexes: holds nothing when the source carries no index, when the
+/// index bytes weren't fetched (the S3 fast path may hold only column-chunk + footer ranges, leaving index blocks
+/// outside `input`), or when the source index fails to parse. Allocation failure (`error.OutOfMemory`) is always
+/// returned so the output bytes never depend on available memory.
 fn carryPageIndex(
     arena: std.mem.Allocator,
     input: []const u8,
     src: *const schema.ColumnChunk,
     delta: i64,
     chunk: *schema.ColumnChunk,
-) void {
-    if (src.column_index_out.len > 0) chunk.column_index_out = arena.dupe(u8, src.column_index_out) catch &.{};
+) std.mem.Allocator.Error!void {
+    if (src.column_index_out.len > 0) chunk.column_index_out = try arena.dupe(u8, src.column_index_out);
     if (src.offset_index_out.len > 0)
-        chunk.offset_index_out = reserializeOffsetIndexShifted(arena, src.offset_index_out, delta) orelse &.{};
+        chunk.offset_index_out = (try reserializeOffsetIndexShifted(arena, src.offset_index_out, delta)) orelse &.{};
     if (src.column_index_offset) |co| if (src.column_index_length) |cl| {
         if (sliceInBounds(input, co, cl)) |bytes| {
-            if (reserializeColumnIndex(arena, bytes)) |ser| chunk.column_index_out = ser;
+            if (try reserializeColumnIndex(arena, bytes)) |ser| chunk.column_index_out = ser;
         }
     };
     if (src.offset_index_offset) |oo| if (src.offset_index_length) |ol| {
         if (sliceInBounds(input, oo, ol)) |bytes| {
-            if (reserializeOffsetIndexShifted(arena, bytes, delta)) |ser| chunk.offset_index_out = ser;
+            if (try reserializeOffsetIndexShifted(arena, bytes, delta)) |ser| chunk.offset_index_out = ser;
         }
     };
 }
@@ -667,25 +668,32 @@ pub fn sliceInBounds(input: []const u8, offset: i64, length: i32) ?[]const u8 {
 
 /// Re-serialize a ColumnIndex verbatim onto `arena` (the re-parse drops
 /// only fields we don't model — the level histograms, which are
-/// advisory). Null on any parse/encode failure. Shared with the
-/// consumer's copy path so every writer carries an identical index forward.
-pub fn reserializeColumnIndex(arena: std.mem.Allocator, bytes: []const u8) ?[]const u8 {
+/// advisory). Null on parse failure; `error.OutOfMemory` propagates.
+/// Shared with the consumer's copy path so every writer carries an identical index forward.
+pub fn reserializeColumnIndex(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!?[]const u8 {
     var r = thrift.Reader.init(bytes);
-    var ci = schema.ColumnIndex.read(arena, &r) catch return null;
+    var ci = schema.ColumnIndex.read(arena, &r) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     var w = thrift.Writer.init(arena); // arena-backed; bytes outlive `w`
-    ci.write(&w) catch return null;
+    try ci.write(&w);
     return w.bytes();
 }
 
 /// Re-serialize an OffsetIndex onto `arena` with every page-location
-/// offset shifted by `delta`. Null on any parse/encode failure.
-pub fn reserializeOffsetIndexShifted(arena: std.mem.Allocator, bytes: []const u8, delta: i64) ?[]const u8 {
+/// offset shifted by `delta`. Null on parse failure or offset overflow;
+/// `error.OutOfMemory` propagates.
+pub fn reserializeOffsetIndexShifted(arena: std.mem.Allocator, bytes: []const u8, delta: i64) std.mem.Allocator.Error!?[]const u8 {
     var r = thrift.Reader.init(bytes);
-    var oi = schema.OffsetIndex.read(arena, &r) catch return null;
+    var oi = schema.OffsetIndex.read(arena, &r) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     // Offsets come from the source file; a hostile one must drop the index, not overflow.
     for (oi.page_locations.items) |*pl| pl.offset = std.math.add(i64, pl.offset, delta) catch return null;
     var w = thrift.Writer.init(arena);
-    oi.write(&w) catch return null;
+    try oi.write(&w);
     return w.bytes();
 }
 
@@ -1300,4 +1308,113 @@ test "writer page headers: copied V1/V2 chunks preserve payloads and relocate di
             try testing.expectEqual(raw_total, copied.row_groups.items[0].total_byte_size);
         }
     }
+}
+
+test "fastpath page index carry propagates OutOfMemory instead of dropping indexes" {
+    const a = testing.allocator;
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    // Build valid serialized ColumnIndex and OffsetIndex payloads.
+    var ci_src: schema.ColumnIndex = .{ .boundary_order = .ASCENDING };
+    try ci_src.null_pages.append(sa, false);
+    try ci_src.min_values.append(sa, "aaa");
+    try ci_src.max_values.append(sa, "zzz");
+    var ci_w = thrift.Writer.init(sa);
+    try ci_src.write(&ci_w);
+    const ci_bytes = ci_w.bytes();
+
+    var oi_src: schema.OffsetIndex = .{};
+    try oi_src.page_locations.append(sa, .{ .offset = 100, .compressed_page_size = 64, .first_row_index = 0 });
+    try oi_src.page_locations.append(sa, .{ .offset = 164, .compressed_page_size = 80, .first_row_index = 10 });
+    var oi_w = thrift.Writer.init(sa);
+    try oi_src.write(&oi_w);
+    const oi_bytes = oi_w.bytes();
+
+    // Build a synthetic input buffer holding both indexes at known offsets.
+    const ci_off: i64 = 16;
+    const oi_off: i64 = @intCast(16 + ci_bytes.len);
+    const input = try sa.alloc(u8, @as(usize, @intCast(oi_off)) + oi_bytes.len);
+    @memset(input, 0);
+    @memcpy(input[@intCast(ci_off)..][0..ci_bytes.len], ci_bytes);
+    @memcpy(input[@intCast(oi_off)..][0..oi_bytes.len], oi_bytes);
+
+    // 1. reserializeColumnIndex returns OutOfMemory at every failing allocation.
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fail = testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            var aa = std.heap.ArenaAllocator.init(fail.allocator());
+            defer aa.deinit();
+            const res = reserializeColumnIndex(aa.allocator(), ci_bytes);
+            if (res) |out| {
+                try testing.expect(out != null);
+                try testing.expect(out.?.len > 0);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try testing.expect(fail_idx > 0);
+    }
+
+    // 2. reserializeOffsetIndexShifted returns OutOfMemory at every failing allocation.
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fail = testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            var aa = std.heap.ArenaAllocator.init(fail.allocator());
+            defer aa.deinit();
+            const res = reserializeOffsetIndexShifted(aa.allocator(), oi_bytes, 32);
+            if (res) |out| {
+                try testing.expect(out != null);
+                try testing.expect(out.?.len > 0);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try testing.expect(fail_idx > 0);
+    }
+
+    // 3. rebaseChunk propagates OutOfMemory both for input-offset indexes and pre-carried *_out buffers.
+    const chunk_from_file: schema.ColumnChunk = .{
+        .file_path = null,
+        .file_offset = 0,
+        .meta_data = null,
+        .column_index_offset = ci_off,
+        .column_index_length = @intCast(ci_bytes.len),
+        .offset_index_offset = oi_off,
+        .offset_index_length = @intCast(oi_bytes.len),
+    };
+    const chunk_from_out: schema.ColumnChunk = .{
+        .file_path = null,
+        .file_offset = 0,
+        .meta_data = null,
+        .column_index_out = ci_bytes,
+        .offset_index_out = oi_bytes,
+    };
+    for ([_]schema.ColumnChunk{ chunk_from_file, chunk_from_out }) |src_chunk| {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fail = testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            var aa = std.heap.ArenaAllocator.init(fail.allocator());
+            defer aa.deinit();
+            const res = rebaseChunk(aa.allocator(), input, &src_chunk, 16);
+            if (res) |out| {
+                try testing.expect(out.column_index_out.len > 0);
+                try testing.expect(out.offset_index_out.len > 0);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try testing.expect(fail_idx > 0);
+    }
+
+    // 4. Corrupt Thrift bytes and overflowing delta still return null (not an error).
+    try testing.expectEqual(@as(?[]const u8, null), try reserializeColumnIndex(sa, &.{ 0xFF, 0xFF }));
+    try testing.expectEqual(@as(?[]const u8, null), try reserializeOffsetIndexShifted(sa, &.{ 0xFF, 0xFF }, 0));
+    try testing.expectEqual(@as(?[]const u8, null), try reserializeOffsetIndexShifted(sa, oi_bytes, std.math.maxInt(i64)));
 }

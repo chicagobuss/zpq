@@ -36,7 +36,7 @@ pub fn prepareCoalesceSource(a: std.mem.Allocator, scratch: std.mem.Allocator, s
     rg.* = source.rg.*;
     rg.columns = .empty;
     for (source.rg.columns.items, 0..) |*chunk, ci| {
-        var copied = fastpath.rebaseChunk(a, source.bytes, chunk, 0);
+        var copied = try fastpath.rebaseChunk(a, source.bytes, chunk, 0);
         try requestedFilter(a, &copied, source.rg, ci, .{ .bytes = source.bytes, .byte_origin = 0 }, .{ .fpp = fpp, .meta = source.meta, .scratch = scratch, .dictionary_bloom = false }, ci);
         try rg.columns.append(a, copied);
     }
@@ -134,7 +134,7 @@ pub fn copyRG(
             const at = try timedRun(&out, src, range.start, slice, timings);
             const delta = offsetDelta(at, range.start);
             // Carry the page index forward, written right after this chunk's data.
-            var copied = carryChunk(out_arena, src, src_chunk, delta, emit_page_index);
+            var copied = try carryChunk(out_arena, src, src_chunk, delta, emit_page_index);
             try requestedFilter(out_arena, &copied, rg, ci, src, bloom_write, new_cols.items.len);
             try new_cols.append(out_arena, copied);
             rg_total += m.total_uncompressed_size;
@@ -171,7 +171,7 @@ pub fn copyRG(
     // chunk are appended after the RG data block, in column order.
     for (rg.columns.items, 0..) |*chunk, ci| {
         const safe = fastpath.writerSafeChunk(out_arena, src.bytes, chunk, bloom_write.meta);
-        var copied = carryChunk(out_arena, src, &safe, delta, emit_page_index);
+        var copied = try carryChunk(out_arena, src, &safe, delta, emit_page_index);
         try requestedFilter(out_arena, &copied, rg, ci, src, bloom_write, cols.items.len);
         try cols.append(out_arena, copied);
     }
@@ -451,9 +451,9 @@ fn carryChunk(
     chunk: *const schema.ColumnChunk,
     delta: i64,
     emit_page_index: bool,
-) schema.ColumnChunk {
+) std.mem.Allocator.Error!schema.ColumnChunk {
     return if (emit_page_index)
-        fastpath.rebaseChunk(out_arena, src.bytes, chunk, delta)
+        try fastpath.rebaseChunk(out_arena, src.bytes, chunk, delta)
     else
         fastpath.copiedChunk(src.bytes, chunk, delta);
 }
@@ -798,7 +798,10 @@ fn copyChunkRecompressed(
     const ol = src_chunk.offset_index_length orelse return chunk;
     const oi_bytes = originSlice(src, oo, ol) orelse return chunk;
     var oi_reader = thrift.Reader.init(oi_bytes);
-    var oi = schema.OffsetIndex.read(scratch, &oi_reader) catch return chunk;
+    var oi = schema.OffsetIndex.read(scratch, &oi_reader) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return chunk,
+    };
     for (oi.page_locations.items) |*loc| {
         const rel = std.math.sub(i64, loc.offset, src_base) catch return chunk;
         const p = movedPage(re.pages, rel) orelse return chunk;
@@ -806,10 +809,10 @@ fn copyChunkRecompressed(
         loc.compressed_page_size = @intCast(p.dst_len);
     }
     var oi_w = thrift.Writer.init(keep);
-    oi.write(&oi_w) catch return chunk;
+    try oi.write(&oi_w);
 
     if (src_chunk.column_index_offset) |co| if (src_chunk.column_index_length) |cl| {
-        if (originSlice(src, co, cl)) |ci_bytes| if (fastpath.reserializeColumnIndex(keep, ci_bytes)) |ci_ser| {
+        if (originSlice(src, co, cl)) |ci_bytes| if (try fastpath.reserializeColumnIndex(keep, ci_bytes)) |ci_ser| {
             chunk.column_index_out = ci_ser;
         };
     };

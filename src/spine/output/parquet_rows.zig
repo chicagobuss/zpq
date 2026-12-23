@@ -1,0 +1,413 @@
+//! Rows on their way into a Parquet file, in the form its encoder takes. Tiles are taken in one column at a time, and
+//! after that nobody looks at a single value again before it is encoded.
+const std = @import("std");
+const C = @import("../contract.zig");
+const work = @import("../work/rows.zig");
+const schema = @import("../../core/schema.zig");
+const encoder = @import("../../core/writer/encoder.zig");
+const Encoded = @import("../../core/filter/eval.zig").Batch.Column;
+const Allocator = std.mem.Allocator;
+const Lanes = work.Lanes;
+
+/// Where rows that are encoded are cut into row groups: a group ends with the row that makes it so many rows, or so many
+/// bytes of values as PLAIN would store them. Both come from what the caller asks for alone. So a file is the same for
+/// every number of workers, in every attempt, and on every machine.
+pub const Cuts = struct {
+    rows: usize = 131_072,
+    bytes: u64 = 64 << 20,
+
+    /// With a memory limit that somebody set, not one that zpq found out: a row group takes a sixteenth of it at most.
+    pub fn under(cuts: Cuts, max_memory: ?usize) Cuts {
+        const most = max_memory orelse return cuts;
+        return .{ .rows = cuts.rows, .bytes = @max(1, @min(cuts.bytes, most / 16)) };
+    }
+};
+
+/// A column of the file, and where its values come from.
+pub const Leaf = struct {
+    /// Which slot of the answer it is, and which element of the file's schema.
+    slot: usize,
+    element: usize,
+    path: []const []const u8,
+    /// The slots that say whether the groups around it are there, from the outermost, for those that may not be.
+    around: []const usize = &.{},
+    nullable: bool,
+
+    pub fn maxLevel(leaf: Leaf) u32 {
+        return @intCast(leaf.around.len + @intFromBool(leaf.nullable));
+    }
+
+    /// The definition level in each of these lanes, and whether any is below the highest. A group that isn't there ends
+    /// it, whatever is said of those inside.
+    fn levels(leaf: Leaf, tile: C.Tile, lanes: Lanes, buffer: *[work.block]u32) !struct { []const u32, bool } {
+        const most = leaf.maxLevel();
+        const out = buffer[0..lanes.each.len];
+        @memset(out, most);
+        const own = tile.columns[leaf.slot].valid;
+        if (own.len > 0) {
+            // One too many stands for a NULL that must not be, unless a group around it isn't there.
+            const absent = if (leaf.nullable) most - 1 else most + 1;
+            for (out, lanes.each) |*level, lane| level.* = if (C.isSet(own, lane)) most else absent;
+        }
+        var n = leaf.around.len;
+        while (n > 0) {
+            n -= 1;
+            const there = tile.columns[leaf.around[n]].valid;
+            if (there.len > 0) for (out, lanes.each) |*level, lane| {
+                level.* = if (C.isSet(there, lane)) level.* else @intCast(n);
+            };
+        }
+        var low = most;
+        var high = most;
+        for (out) |level| {
+            low = @min(low, level);
+            high = @max(high, level);
+        }
+        if (high > most) return error.SchemaMismatch;
+        return .{ out, low < most };
+    }
+};
+
+/// How the encoder takes a column's values.
+const Form = enum {
+    boolean,
+    nothing,
+    decimal,
+    int32,
+    uint32,
+    int64,
+    uint64,
+    int64_from_wide,
+    instant96,
+    half,
+    float,
+    double,
+    text,
+
+    fn of(field: C.Field, elem: *const schema.SchemaElement) !Form {
+        return switch (field.meaning) {
+            .boolean => .boolean,
+            .null_only => .nothing,
+            .decimal => .decimal,
+            .int => |int| if (elem.type == .INT32)
+                (if (int.signed) .int32 else .uint32)
+            else if (int.bits > 64)
+                .int64_from_wide
+            else if (!int.signed and int.bits == 64)
+                .uint64
+            else
+                .int64,
+            .float => if (elem.type == .FIXED_LEN_BYTE_ARRAY) .half else if (elem.type == .FLOAT) .float else .double,
+            .date, .time, .timestamp => if (elem.type == .INT32) .int32 else .int64,
+            .int96 => if (elem.type == .INT96) error.INT96ReencodeNotSupported else .instant96,
+            .text, .json, .binary, .uuid, .interval => .text,
+        };
+    }
+
+    fn stored(form: Form) std.meta.Tag(Encoded) {
+        return switch (form) {
+            .boolean => .boolean,
+            .decimal => .i128,
+            .nothing, .int32, .uint32 => .i32,
+            .int64, .uint64, .int64_from_wide, .instant96 => .i64,
+            .float => .f32,
+            .double => .f64,
+            .half, .text => .string,
+        };
+    }
+};
+
+/// One column of some rows.
+const Column = struct {
+    form: Form,
+    /// What a value takes as PLAIN stores it, in bits. Null for text of any length, which takes four bytes more than it has.
+    width: ?u64,
+    most: u32,
+    values: Lists,
+    /// The definition level of each row, or nothing as long as each has the highest.
+    levels: std.ArrayList(u32) = .empty,
+
+    const Lists = union(std.meta.Tag(Encoded)) {
+        i32: std.ArrayList(i32),
+        i64: std.ArrayList(i64),
+        f32: std.ArrayList(f32),
+        f64: std.ArrayList(f64),
+        string: std.ArrayList([]const u8),
+        boolean: std.ArrayList(bool),
+        i128: std.ArrayList(i128),
+    };
+
+    fn init(form: Form, most: u32, elem: *const schema.SchemaElement) Column {
+        return .{
+            .form = form,
+            .most = most,
+            .width = switch (elem.type orelse .BYTE_ARRAY) {
+                .BOOLEAN => 1,
+                .INT32, .FLOAT => 32,
+                .INT64, .DOUBLE => 64,
+                .INT96 => 96,
+                .FIXED_LEN_BYTE_ARRAY => 8 * @as(u64, @intCast(@max(0, elem.type_length orelse 0))),
+                .BYTE_ARRAY => null,
+            },
+            .values = switch (form.stored()) {
+                inline else => |tag| @unionInit(Lists, @tagName(tag), .empty),
+            },
+        };
+    }
+
+    fn deinit(c: *Column, a: Allocator) void {
+        switch (c.values) {
+            inline else => |*list| list.clearAndFree(a),
+        }
+        c.levels.clearAndFree(a);
+    }
+
+    fn present(c: *const Column, row: usize) bool {
+        return c.levels.items.len == 0 or c.levels.items[row] == c.most;
+    }
+
+    /// What the values of these rows take, in bits.
+    fn bits(c: *const Column, from: usize, to: usize) u64 {
+        if (c.width) |width| {
+            var n: u64 = to - from;
+            if (c.levels.items.len > 0) {
+                n = 0;
+                for (c.levels.items[from..to]) |level| n += @intFromBool(level == c.most);
+            }
+            return n * width;
+        }
+        var sum: u64 = 0;
+        for (c.values.string.items[from..to], from..) |text, row| {
+            if (c.present(row)) sum += 8 * (4 + @as(u64, text.len));
+        }
+        return sum;
+    }
+};
+
+/// Some rows, at most as many as one row group has.
+pub const Rows = struct {
+    allocator: Allocator,
+    leaves: []const Leaf,
+    cuts: Cuts,
+    columns: []Column,
+    /// The bytes of all text in there.
+    text: std.heap.ArenaAllocator,
+    len: usize = 0,
+    /// What all values take, as `Cuts` counts them.
+    bits: u64 = 0,
+
+    pub fn init(
+        a: Allocator,
+        out_schema: C.Schema,
+        elements: []const schema.SchemaElement,
+        leaves: []const Leaf,
+        cuts: Cuts,
+    ) !Rows {
+        const columns = try a.alloc(Column, leaves.len);
+        errdefer a.free(columns);
+        for (columns, leaves) |*column, leaf| {
+            const elem = &elements[leaf.element];
+            column.* = .init(try .of(out_schema[leaf.slot], elem), leaf.maxLevel(), elem);
+        }
+        return .{ .allocator = a, .leaves = leaves, .cuts = cuts, .columns = columns, .text = .init(a) };
+    }
+
+    pub fn deinit(r: *Rows) void {
+        for (r.columns) |*column| column.deinit(r.allocator);
+        r.allocator.free(r.columns);
+        r.text.deinit();
+        r.* = undefined;
+    }
+
+    pub const Filled = enum { all_in, full };
+
+    /// Take in the kept rows of a tile from lane `from` on, until all are in or these make a full row group. Then `from`
+    /// is where the rest begins.
+    pub fn fill(r: *Rows, tile: C.Tile, from: *usize) !Filled {
+        var buffer: [work.block]u32 = undefined;
+        while (true) {
+            std.debug.assert(!r.full());
+            var next = from.*;
+            const lanes = work.nextBlock(tile, &next, buffer[0..@min(work.block, r.cuts.rows - r.len)]) orelse return .all_in;
+            const before = r.len;
+            const bits_before = r.bits;
+            errdefer r.shrink(before, bits_before);
+            try r.append(tile, lanes);
+            if (r.bits >= 8 *| r.cuts.bytes) {
+                const wanted = r.reached(before, bits_before);
+                if (wanted < r.len) next = lanes.each[wanted - before];
+                r.shrink(wanted, 0);
+                r.bits = 0;
+                for (r.columns) |*column| r.bits += column.bits(0, r.len);
+            }
+            from.* = next;
+            if (r.full()) return .full;
+        }
+    }
+
+    fn full(r: *const Rows) bool {
+        return r.len >= r.cuts.rows or r.bits >= 8 *| r.cuts.bytes;
+    }
+
+    /// How many rows there are with the one that makes the row group full, which is one after the first `from`.
+    fn reached(r: *const Rows, from: usize, bits_before: u64) usize {
+        var bits = bits_before;
+        for (from..r.len) |row| {
+            for (r.columns) |*column| bits += column.bits(row, row + 1);
+            if (bits >= 8 *| r.cuts.bytes) return row + 1;
+        }
+        return r.len;
+    }
+
+    fn shrink(r: *Rows, len: usize, bits: u64) void {
+        for (r.columns) |*column| {
+            switch (column.values) {
+                inline else => |*list| list.items.len = @min(list.items.len, len),
+            }
+            column.levels.items.len = @min(column.levels.items.len, len);
+        }
+        r.len = len;
+        r.bits = bits;
+    }
+
+    fn append(r: *Rows, tile: C.Tile, lanes: Lanes) !void {
+        const n = lanes.each.len;
+        var levels: [work.block]u32 = undefined;
+        for (r.columns, r.leaves) |*column, leaf| {
+            const own, const below = try leaf.levels(tile, lanes, &levels);
+            if (below or column.levels.items.len > 0) {
+                const had = column.levels.items.len;
+                try r.room(&column.levels, r.len + n - had);
+                column.levels.appendNTimesAssumeCapacity(column.most, r.len - had);
+                column.levels.appendSliceAssumeCapacity(own);
+            }
+            try r.take(column, tile.columns[leaf.slot], lanes);
+            r.bits += column.bits(r.len, r.len + n);
+        }
+        r.len += n;
+    }
+
+    /// Where a row has no value, the encoder gets a zero.
+    fn take(r: *Rows, column: *Column, from: C.Column, lanes: Lanes) !void {
+        switch (column.form) {
+            .nothing => {
+                try r.room(&column.values.i32, lanes.each.len);
+                column.values.i32.appendNTimesAssumeCapacity(0, lanes.each.len);
+            },
+            .boolean => try r.each(&column.values.boolean, .boolean, from, lanes, exactly(bool)),
+            .decimal => switch (from.lane()) {
+                .int => try r.each(&column.values.i128, .int, from, lanes, exactly(i128)),
+                .wide => try r.each(&column.values.i128, .wide, from, lanes, exactly(i128)),
+                else => return error.SchemaMismatch,
+            },
+            .int32 => try r.each(&column.values.i32, .int, from, lanes, within(i32, i32, error.Overflow)),
+            .uint32 => try r.each(&column.values.i32, .int, from, lanes, within(u32, i32, error.Overflow)),
+            .int64 => try r.each(&column.values.i64, .int, from, lanes, exactly(i64)),
+            .uint64 => try r.each(&column.values.i64, .wide, from, lanes, within(u64, i64, error.Overflow)),
+            .int64_from_wide => try r.each(&column.values.i64, .wide, from, lanes, within(i64, i64, error.AggIntTooWide)),
+            .instant96 => try r.each(&column.values.i64, .wide, from, lanes, within(i64, i64, error.Int96OutOfRange)),
+            .float => try r.each(&column.values.f32, .double, from, lanes, struct {
+                const failure: ?anyerror = null;
+                fn as(value: f64) f32 {
+                    return @floatCast(value);
+                }
+            }),
+            .double => try r.each(&column.values.f64, .double, from, lanes, exactly(f64)),
+            .half => {
+                var buffer: [work.block]f64 = undefined;
+                const values = try valuesOf(.double, from, lanes, &buffer);
+                try r.room(&column.values.string, values.len);
+                const own = try r.text.allocator().alloc([2]u8, values.len);
+                for (values, own) |value, *to| {
+                    std.mem.writeInt(u16, to, @bitCast(@as(f16, @floatCast(value))), .little);
+                    column.values.string.appendAssumeCapacity(to);
+                }
+            },
+            .text => {
+                var buffer: [work.block]C.Text = undefined;
+                const values = try valuesOf(.bytes, from, lanes, &buffer);
+                try r.room(&column.values.string, values.len);
+                var bytes: usize = 0;
+                for (values) |value| bytes += value.len;
+                const own = try r.text.allocator().alloc(u8, bytes);
+                var at: usize = 0;
+                for (values) |value| {
+                    @memcpy(own[at..][0..value.len], value);
+                    column.values.string.appendAssumeCapacity(own[at..][0..value.len]);
+                    at += value.len;
+                }
+            },
+        }
+    }
+
+    fn each(r: *Rows, list: anytype, comptime lane: C.Lane, from: C.Column, lanes: Lanes, comptime store: type) !void {
+        var buffer: [work.block]work.Of(lane) = undefined;
+        const values = try valuesOf(lane, from, lanes, &buffer);
+        try r.room(list, values.len);
+        const out = list.addManyAsSliceAssumeCapacity(values.len);
+        if (store.failure) |failure| {
+            errdefer list.items.len -= values.len;
+            var fits = true;
+            for (values) |value| fits = fits and store.fits(value);
+            if (!fits) return failure;
+        }
+        for (out, values) |*to, value| to.* = store.as(value);
+    }
+
+    /// Room for `n` more. How large a list gets depends on its rows alone, not on how many come at once.
+    fn room(r: *const Rows, list: anytype, n: usize) !void {
+        const need = list.items.len + n;
+        if (need <= list.capacity) return;
+        var capacity: usize = work.block;
+        while (capacity < need) capacity *= 2;
+        try list.ensureTotalCapacityPrecise(r.allocator, @max(need, @min(capacity, r.cuts.rows)));
+    }
+
+    /// Column `n` as the encoder takes it, still in the memory of these rows.
+    pub fn encodable(r: *const Rows, n: usize) Encoded {
+        const one = &r.columns[n];
+        const below = for (one.levels.items) |level| {
+            if (level < one.most) break true;
+        } else false;
+        return switch (one.values) {
+            inline else => |list, tag| @unionInit(Encoded, @tagName(tag), .{
+                .values = list.items,
+                .def_levels = if (below) one.levels.items else null,
+                .max_def = one.most,
+                .has_nulls = below,
+            }),
+        };
+    }
+
+    /// Column `n` is encoded, so its values are no longer needed. The text stays until all are.
+    pub fn done(r: *Rows, n: usize) void {
+        r.columns[n].deinit(r.allocator);
+    }
+};
+
+fn valuesOf(comptime lane: C.Lane, from: C.Column, lanes: Lanes, buffer: *[work.block]work.Of(lane)) ![]const work.Of(lane) {
+    if (from.data == .omitted or from.lane() != lane) return error.SchemaMismatch;
+    return work.flat(lane, from, lanes, buffer);
+}
+
+fn exactly(comptime To: type) type {
+    return struct {
+        const failure: ?anyerror = null;
+        fn as(value: anytype) To {
+            return value;
+        }
+    };
+}
+
+/// A value that has to be a `Fits`, and is stored with the bits of a `To`.
+fn within(comptime Fits: type, comptime To: type, comptime err: anyerror) type {
+    return struct {
+        const failure: ?anyerror = err;
+        fn fits(value: anytype) bool {
+            return value >= std.math.minInt(Fits) and value <= std.math.maxInt(Fits);
+        }
+        fn as(value: anytype) To {
+            return @bitCast(@as(Fits, @intCast(value)));
+        }
+    };
+}

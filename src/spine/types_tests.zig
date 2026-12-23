@@ -4268,7 +4268,7 @@ test "spine types: scalar subquery cut skips row groups and tiles identically to
     {
         const ps = try parquet_out.ParquetSink.init(a, a_schema, null);
         defer ps.deinit();
-        ps.rg_rows_limit = rg_rows;
+        ps.options.cuts.rows = rg_rows;
         const s = ps.sink();
         const ds = try a.alloc(i64, rg_rows);
         defer a.free(ds);
@@ -4463,7 +4463,7 @@ test "spine types: scalar subquery shares memory budget and releases inner memor
         fn write(alloc: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![:0]u8 {
             const ps = try parquet_out.ParquetSink.init(alloc, tbl_schema, null);
             defer ps.deinit();
-            ps.rg_rows_limit = rg_rows;
+            ps.options.cuts.rows = rg_rows;
             const s = ps.sink();
             const ks = try alloc.alloc(C.Text, rg_rows);
             defer alloc.free(ks);

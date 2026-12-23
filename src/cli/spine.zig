@@ -76,10 +76,12 @@ pub fn run(
         try explain.json(gpa, q.plan);
         return out.interface.flush();
     }
+    // Only a limit that somebody asks for may change what is written.
+    const how: spine.parquet.Options = .{ .codec = options.codec, .cuts = .under(.{}, options.memory) };
     const attempt = if (to_stdout)
-        try toStdout(gpa, &q, options.format, options.codec, diag)
+        try toStdout(gpa, &q, options.format, how, diag)
     else
-        try toFile(gpa, io, &q, options.output.?, options.format, options.codec, options.fsync, diag);
+        try toFile(gpa, io, &q, options.output.?, options.format, how, options.fsync, diag);
     if (options.summary) zpq.core.remote_url.stderrPrint("{{\"attempt\":{d}}}\n", .{attempt});
 }
 
@@ -176,7 +178,7 @@ fn toStdout(
     gpa: std.mem.Allocator,
     q: *const spine.Query,
     format: Format,
-    codec: ?zpq.core.schema.CompressionCodec,
+    how: spine.parquet.Options,
     diag: *zpq.core.diag.Diag,
 ) !usize {
     const fd = std.Io.File.stdout().handle;
@@ -185,7 +187,7 @@ fn toStdout(
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
     var dst: FdTarget = .{ .fd = fd, .seekable = empty };
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
-    file.options.codec = codec;
+    file.options = how;
     defer file.deinit();
     return q.run(gpa, file.sink());
 }
@@ -217,7 +219,7 @@ fn toFile(
     q: *const spine.Query,
     path: []const u8,
     format: Format,
-    codec: ?zpq.core.schema.CompressionCodec,
+    how: spine.parquet.Options,
     fsync: bool,
     diag: *zpq.core.diag.Diag,
 ) !usize {
@@ -230,7 +232,7 @@ fn toFile(
     const attempt = if (format == .parquet) blk: {
         var dst: FdTarget = .{ .fd = fd, .seekable = true };
         var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
-        file.options.codec = codec;
+        file.options = how;
         defer file.deinit();
         break :blk try q.run(gpa, file.sink());
     } else try textTo(gpa, q, format, fd, diag);

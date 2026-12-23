@@ -724,6 +724,43 @@ fn pickEach(comptime T: type, alloc: Allocator, from: []const T, lanes: []const 
     return out;
 }
 
+/// The values of these lanes side by side, each as itself and a NULL as zero or no text. They are the column's own where
+/// it has them like that, and in `buffer` otherwise.
+pub fn flat(comptime lane: C.Lane, column: C.Column, lanes: Lanes, buffer: *[block]Of(lane)) []const Of(lane) {
+    const none: Of(lane) = switch (lane) {
+        .boolean => false,
+        .int, .wide, .double => 0,
+        .bytes => "",
+    };
+    const n = lanes.each.len;
+    const out = buffer[0..n];
+    if (column.data == .dictionary) {
+        shapes.mark(.flat_by_code, n);
+        const its = column.data.dictionary;
+        const values = @field(its.values, @tagName(lane));
+        if (column.valid.len == 0) {
+            for (out, lanes.each) |*to, one| to.* = values[its.codes[one]];
+        } else for (out, lanes.each) |*to, one| {
+            to.* = if (valid(column.valid, one)) values[its.codes[one]] else none;
+        }
+        return out;
+    }
+    const values = @field(column.data, @tagName(lane));
+    if (lanes.run) {
+        shapes.mark(.flat_run, n);
+        const run = values[lanes.each[0]..][0..n];
+        if (column.valid.len == 0) return run;
+        @memcpy(out, run);
+    } else {
+        shapes.mark(.flat_picked, n);
+        for (out, lanes.each) |*to, one| to.* = values[one];
+    }
+    if (column.valid.len > 0) for (out, lanes.each) |*to, one| {
+        if (!valid(column.valid, one)) to.* = none;
+    };
+    return out;
+}
+
 /// What a key of one column has as its hash where it is NULL.
 pub fn hashOfNull() u64 {
     const absent: [1]C.Column = .{.{ .valid = &.{0}, .data = .{ .int = &.{0} } }};

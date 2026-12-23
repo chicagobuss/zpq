@@ -23,7 +23,7 @@ fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
     };
     const out = try parquet.ParquetSink.init(a, fields, null);
     defer out.deinit();
-    out.rg_rows_limit = 1000;
+    out.options.cuts.rows = 1000;
     const sink = out.sink();
     try sink.write(sink.ctx, .{ .tile = .{ .len = table.k.len, .columns = &.{
         .{ .valid = valid, .data = .{ .int = @constCast(table.k) } },

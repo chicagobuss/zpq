@@ -4,17 +4,18 @@
 //! are ready, and all buffered tiles, footer metadata, and encoder scratch are charged to the attempt's
 //! `Lease` (and freed on both `commit` and `abort`).
 //!
-//! - Tiles accumulate up to the target row-group size (clamped to the attempt's memory budget), encode
-//!   directly to `Target`, and free their tile buffers immediately. See `Ends` for where a row group ends.
-//! - A raw row group goes straight to `Target` without a copy of its compressed bytes. Tiles collected
+//! - The rows of tiles are collected in the form the encoder takes them (`parquet_rows.zig`). `Cuts` says where a row
+//!   group ends, from the rows alone. It is encoded and written as soon as it's full.
+//! - A raw row group goes straight to `Target` without a copy of its compressed bytes. Rows collected
 //!   before it are written first, as a row group of their own.
+//! - The page indexes of all encoded chunks follow the row groups.
 //! - Seekable targets (`Target.reset != null`, e.g. a temp file) are `.staged`: `abort` frees buffers
 //!   and the next `begin` performs a checked truncate+rewind to byte 0 before any write. Non-seekable
 //!   targets (`Target.reset == null`, e.g. stdout) are `.irreversible`: `PAR1` is delayed until the first
 //!   real write or empty `commit`, and retries close permanently before any external byte can escape.
 const std = @import("std");
 const C = @import("../contract.zig");
-const rows = @import("../work/rows.zig");
+const typed = @import("parquet_rows.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const schema = @import("../../core/schema.zig");
@@ -23,9 +24,10 @@ const fastpath = @import("../../core/writer/fastpath.zig");
 const encoder = @import("../../core/writer/encoder.zig");
 const recompress = @import("../../core/writer/recompress.zig");
 const compression = @import("../../core/parquet/compression.zig");
-const filter_eval = @import("../../core/filter/eval.zig");
+const page_index = @import("../../core/writer/page_index.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_mod = @import("../../core/parquet/column.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
 pub const parquet_rg_format = frame.format;
@@ -39,35 +41,9 @@ pub const Layout = struct {
     /// Its columns, in order.
     leaves: []const Leaf,
 
-    pub const Leaf = struct {
-        /// Which slot of the answer it is, and which element.
-        slot: usize,
-        element: usize,
-        path: []const []const u8,
-        /// The slots that say whether the groups around it are there, from the outermost, for those that may not be.
-        around: []const usize = &.{},
-        nullable: bool,
-
-        fn maxLevel(leaf: Leaf) u32 {
-            return @intCast(leaf.around.len + @intFromBool(leaf.nullable));
-        }
-
-        /// The definition level in row `row`. A group that isn't there ends it, whatever is said of those inside.
-        fn level(leaf: Leaf, tiles: *const rows.RowSet, row: usize) !u32 {
-            for (leaf.around, 0..) |slot, n| if (tiles.value(slot, row) == null) return @intCast(n);
-            if (tiles.value(leaf.slot, row) != null) return leaf.maxLevel();
-            if (!leaf.nullable) return error.SchemaMismatch;
-            return @intCast(leaf.around.len);
-        }
-    };
+    pub const Leaf = typed.Leaf;
 };
-pub const default_rg_rows: usize = 122_880;
-pub const default_rg_bytes: usize = 64 * 1024 * 1024;
-const min_rg_bytes: usize = 64 * 1024;
-/// About what a column's chunk leaves in memory for the footer.
-const footer_bytes: usize = 1024;
-/// How many rows are taken in between two looks at whether a row group may end.
-const step = C.Lease.least_rows;
+pub const Cuts = typed.Cuts;
 const magic: [4]u8 = .{ 'P', 'A', 'R', '1' };
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -83,6 +59,8 @@ pub const Options = struct {
     /// Requested output codec. Null keeps each raw-copied chunk's source codec and encodes tiles with SNAPPY.
     codec: ?schema.CompressionCodec = null,
     zstd: compression.ZstdPlan = .{},
+    /// Where rows that are encoded are cut. `Cuts.under` puts in what the caller allows to be held.
+    cuts: Cuts = .{},
 };
 
 pub const ParquetSink = struct {
@@ -91,7 +69,7 @@ pub const ParquetSink = struct {
     out_schema: C.Schema,
     /// Fixed Parquet schema settled before the first row (immutable across attempts).
     layout: ?Layout = null,
-    /// Writer options (`--codec`, etc.).
+    /// Settled before the first attempt and the same in each.
     options: Options = .{},
     /// External byte target when constructed via `initTarget`; null means use internal `mem_buf`.
     ext_target: ?Target = null,
@@ -99,10 +77,6 @@ pub const ParquetSink = struct {
 
     /// Attempt-scoped lease installed by `begin()` (null only in standalone unit tests that skip `drive.run`).
     lease: ?C.Lease = null,
-    /// Configurable row-group flush thresholds (clamped by `lease.bytes` in `begin()`).
-    rg_rows_limit: usize = default_rg_rows,
-    rg_bytes_limit: usize = default_rg_bytes,
-    effective_rg_bytes: usize = default_rg_bytes,
 
     /// Attempt-scoped allocations (all backed by `self.alloc()`, freed on BOTH `commit` and `abort`).
     footer_arena: ?std.heap.ArenaAllocator = null,
@@ -110,8 +84,10 @@ pub const ParquetSink = struct {
     /// Settled along with them.
     leaves: []const Layout.Leaf = &.{},
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
-    cur_tiles: ?rows.RowSet = null,
-    ends: Ends = .{},
+    /// The rows of the next row group.
+    rows: ?typed.Rows = null,
+    /// Whether all bounds so far are in the order that their type defines. A copied row group has them as its file says.
+    type_ordered: bool = true,
 
     /// Per-attempt streaming state.
     bytes_written: usize = 0,
@@ -216,9 +192,8 @@ pub const ParquetSink = struct {
     fn freeAttemptState(self: *ParquetSink) void {
         const a_opt: ?Allocator = if (self.lease) |l| l.allocator else self.fallback_alloc;
         if (a_opt) |a| {
-            if (self.cur_tiles) |*t| t.deinit();
-            self.cur_tiles = null;
-            self.ends = .{};
+            if (self.rows) |*r| r.deinit();
+            self.rows = null;
 
             self.row_groups.deinit(a);
             self.row_groups = .empty;
@@ -258,10 +233,7 @@ pub const ParquetSink = struct {
         self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
         self.committed = &.{};
-        self.effective_rg_bytes = if (lease.bytes > 0 and lease.bytes < std.math.maxInt(usize))
-            @min(self.rg_bytes_limit, @max(min_rg_bytes, lease.bytes / 4))
-        else
-            self.rg_bytes_limit;
+        self.type_ordered = true;
 
         // Checked truncate+rewind before any write; failure stops publication. No external output here.
         try self.resetTarget();
@@ -288,33 +260,30 @@ pub const ParquetSink = struct {
     }
 
     fn collect(self: *ParquetSink, t: C.Tile) !void {
-        var lane: usize = 0;
+        var from: usize = 0;
         while (true) {
-            if (self.cur_tiles == null) self.cur_tiles = try rows.RowSet.initSchema(self.alloc(), self.out_schema);
-            const cur = &self.cur_tiles.?;
-            const most = self.ends.look(cur.len, self.rg_rows_limit);
-            if (try cur.appendSome(t.columns, t, &lane, most) < most) return;
-            const bytes = estimatedRowSetBytes(cur, self.out_schema);
-            const may = self.ends.pass(cur.len, bytes, self.rg_rows_limit, self.rg_bytes_limit, self.out_schema.len);
-            if (may and (cur.len >= self.rg_rows_limit or bytes >= self.effective_rg_bytes)) try self.flushTiles();
+            if (self.rows == null) {
+                const elements = try self.resolvedSchema();
+                self.rows = try .init(self.alloc(), self.out_schema, elements, self.leaves, self.options.cuts);
+            }
+            if (try self.rows.?.fill(t, &from) == .all_in) return;
+            try self.endRowGroup();
         }
     }
 
     /// Write the rows collected so far as a row group.
-    fn flushTiles(self: *ParquetSink) !void {
-        const tiles = if (self.cur_tiles) |*tiles| tiles else return;
-        try self.flushTileSet(tiles);
-        tiles.deinit();
-        self.cur_tiles = null;
-        self.ends.rows = 0;
-        self.ends.bytes = 0;
+    fn endRowGroup(self: *ParquetSink) !void {
+        const collected = if (self.rows) |*r| r else return;
+        if (collected.len > 0) try self.encodeRows(collected);
+        collected.deinit();
+        self.rows = null;
     }
 
     fn writeRowGroup(self: *ParquetSink, f: C.Frame, g: *const frame.RawRowGroup) !void {
         const out_elems = try self.resolvedSchema();
         // Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
         try checkFrameSchema(g.meta.schema.items, self.out_schema, out_elems, self.leaves);
-        try self.flushTiles();
+        try self.endRowGroup();
         const fa = self.footerAllocator();
 
         // Pass 1: validate every column chunk's pages and prepare footer metadata BEFORE emitting any bytes.
@@ -352,85 +321,16 @@ pub const ParquetSink = struct {
 
         // Pass 2: stream every chunk directly to the output target without buffering the row group in memory.
         try self.ensureHeader();
-        var sink_out: SinkOut = .{ .sink = self };
         for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| {
-            const from, const bytes = try chunkOf(f, g, src_col);
-            const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
-            const policy = fastpath.writerPolicy(src_col, g.meta);
-            if (self.options.codec) |to| if (sm.codec != to) {
-                const new_start: i64 = @intCast(self.bytes_written);
-                var re_arena = std.heap.ArenaAllocator.init(self.alloc());
-                defer re_arena.deinit();
-                const limit = column_mod.inflateLimit(sm);
-                const re = recompress.recompressChunkTo(
-                    re_arena.allocator(),
-                    self.alloc(),
-                    bytes,
-                    sm.codec,
-                    to,
-                    self.options.zstd,
-                    &sink_out,
-                    limit,
-                    policy,
-                ) catch |err| return recompress.reportError(err, sm, to);
-                const written: usize = @intCast(@as(i64, @intCast(self.bytes_written)) - new_start);
-                const src_base: i64 = @intCast(from);
-                if (dst_col.meta_data) |*dm| {
-                    dm.codec = to;
-                    dm.total_compressed_size = @intCast(written);
-                    dm.total_uncompressed_size += re.header_delta;
-                    dm.data_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, sm.data_page_offset - src_base)));
-                    if (sm.dictionary_page_offset) |d| {
-                        dm.dictionary_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, d - src_base)));
-                    }
-                    dm.index_page_offset = if (sm.index_page_offset) |ip| blk: {
-                        const rel = std.math.sub(i64, ip, src_base) catch break :blk null;
-                        break :blk if (recompress.movedPage(re.pages, rel)) |p| new_start + @as(i64, @intCast(p.dst_off)) else null;
-                    } else null;
-                    dm.bloom_filter_offset = null;
-                    dm.bloom_filter_length = null;
-                    dst_col.file_offset = dm.data_page_offset;
-                }
-                dst_col.absent = &.{};
-                dst_col.bloom_out = &.{};
-                dst_col.column_index_out = &.{};
-                dst_col.offset_index_out = &.{};
-                dst_col.offset_index_offset = null;
-                dst_col.offset_index_length = null;
-                dst_col.column_index_offset = null;
-                dst_col.column_index_length = null;
-                self.chunks_recompressed += 1;
-                continue;
-            };
-            if (policy == .trust) {
-                const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
-                try self.emitBytes(bytes);
-                dst_col.* = fastpath.shiftChunk(dst_col, delta);
-            } else {
-                var rel_src = fastpath.shiftChunk(src_col, -@as(i64, @intCast(g.byte_origin)));
-                rel_src.meta_data.?.writer_stats = policy;
-                const rewritten = try fastpath.copyPolicyChunk(fa, &sink_out, f.bytes, &rel_src, false);
-                dst_col.file_offset = rewritten.file_offset;
-                if (dst_col.meta_data) |*dm| {
-                    const rm = rewritten.meta_data.?;
-                    dm.data_page_offset = rm.data_page_offset;
-                    dm.dictionary_page_offset = rm.dictionary_page_offset;
-                    dm.index_page_offset = rm.index_page_offset;
-                    dm.total_compressed_size = rm.total_compressed_size;
-                    dm.total_uncompressed_size = rm.total_uncompressed_size;
-                    dm.bloom_filter_offset = null;
-                    dm.bloom_filter_length = null;
-                }
-                dst_col.absent = &.{};
-                dst_col.bloom_out = &.{};
-                dst_col.column_index_out = &.{};
-                dst_col.offset_index_out = &.{};
-                dst_col.offset_index_offset = null;
-                dst_col.offset_index_length = null;
-                dst_col.column_index_offset = null;
-                dst_col.column_index_length = null;
-            }
+            try self.copyChunk(f, g, src_col, dst_col);
+            // The file will say that zpq wrote it, and that is what readers judge the old kind of bounds by.
+            schema.dropForeignDeprecatedBounds(dst_col);
         }
+        const orders = if (g.meta.column_orders) |orders| orders.items else &.{};
+        if (orders.len != self.leaves.len) self.type_ordered = false;
+        for (orders) |order| if (order != schema.COLUMN_ORDER_TYPE_DEFINED) {
+            self.type_ordered = false;
+        };
 
         self.row_groups.appendAssumeCapacity(.{
             .columns = rg_clone.columns,
@@ -441,152 +341,132 @@ pub const ParquetSink = struct {
         self.raw_rgs_copied += 1;
     }
 
-    fn flushTileSet(self: *ParquetSink, tiles: *const rows.RowSet) !void {
-        const n = tiles.len;
-        if (n == 0) return;
+    /// Write one chunk of a row group that isn't decoded, and settle its entry in the footer.
+    fn copyChunk(
+        self: *ParquetSink,
+        f: C.Frame,
+        g: *const frame.RawRowGroup,
+        src_col: *const schema.ColumnChunk,
+        dst_col: *schema.ColumnChunk,
+    ) !void {
+        const fa = self.footerAllocator();
+        var sink_out: SinkOut = .{ .sink = self };
+        const from, const bytes = try chunkOf(f, g, src_col);
+        const sm = src_col.meta_data orelse return error.InvalidColumnOffsets;
+        const policy = fastpath.writerPolicy(src_col, g.meta);
+        if (self.options.codec) |to| if (sm.codec != to) {
+            const new_start: i64 = @intCast(self.bytes_written);
+            var re_arena = std.heap.ArenaAllocator.init(self.alloc());
+            defer re_arena.deinit();
+            const limit = column_mod.inflateLimit(sm);
+            const re = recompress.recompressChunkTo(
+                re_arena.allocator(),
+                self.alloc(),
+                bytes,
+                sm.codec,
+                to,
+                self.options.zstd,
+                &sink_out,
+                limit,
+                policy,
+            ) catch |err| return recompress.reportError(err, sm, to);
+            const written: usize = @intCast(@as(i64, @intCast(self.bytes_written)) - new_start);
+            const src_base: i64 = @intCast(from);
+            if (dst_col.meta_data) |*dm| {
+                dm.codec = to;
+                dm.total_compressed_size = @intCast(written);
+                dm.total_uncompressed_size += re.header_delta;
+                dm.data_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, sm.data_page_offset - src_base)));
+                if (sm.dictionary_page_offset) |d| {
+                    dm.dictionary_page_offset = new_start + @as(i64, @intCast(recompress.relocated(re, d - src_base)));
+                }
+                dm.index_page_offset = if (sm.index_page_offset) |ip| blk: {
+                    const rel = std.math.sub(i64, ip, src_base) catch break :blk null;
+                    break :blk if (recompress.movedPage(re.pages, rel)) |p| new_start + @as(i64, @intCast(p.dst_off)) else null;
+                } else null;
+                dm.bloom_filter_offset = null;
+                dm.bloom_filter_length = null;
+                dst_col.file_offset = dm.data_page_offset;
+            }
+            dst_col.absent = &.{};
+            dst_col.bloom_out = &.{};
+            dst_col.column_index_out = &.{};
+            dst_col.offset_index_out = &.{};
+            dst_col.offset_index_offset = null;
+            dst_col.offset_index_length = null;
+            dst_col.column_index_offset = null;
+            dst_col.column_index_length = null;
+            self.chunks_recompressed += 1;
+            return;
+        };
+        if (policy == .trust) {
+            const delta = @as(i64, @intCast(self.bytes_written)) - @as(i64, @intCast(from));
+            try self.emitBytes(bytes);
+            dst_col.* = fastpath.shiftChunk(dst_col, delta);
+        } else {
+            var rel_src = fastpath.shiftChunk(src_col, -@as(i64, @intCast(g.byte_origin)));
+            rel_src.meta_data.?.writer_stats = policy;
+            const rewritten = try fastpath.copyPolicyChunk(fa, &sink_out, f.bytes, &rel_src, false);
+            dst_col.file_offset = rewritten.file_offset;
+            if (dst_col.meta_data) |*dm| {
+                const rm = rewritten.meta_data.?;
+                dm.data_page_offset = rm.data_page_offset;
+                dm.dictionary_page_offset = rm.dictionary_page_offset;
+                dm.index_page_offset = rm.index_page_offset;
+                dm.total_compressed_size = rm.total_compressed_size;
+                dm.total_uncompressed_size = rm.total_uncompressed_size;
+                dm.bloom_filter_offset = null;
+                dm.bloom_filter_length = null;
+            }
+            dst_col.absent = &.{};
+            dst_col.bloom_out = &.{};
+            dst_col.column_index_out = &.{};
+            dst_col.offset_index_out = &.{};
+            dst_col.offset_index_offset = null;
+            dst_col.offset_index_length = null;
+            dst_col.column_index_offset = null;
+            dst_col.column_index_length = null;
+        }
+    }
 
+    /// Every column is encoded, and all that the footer needs is in place, before the first byte goes out. So whatever
+    /// fails here leaves no part of a row group behind.
+    fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
         const a = self.alloc();
         const fa = self.footerAllocator();
         const out_elems = try self.resolvedSchema();
+        const n = collected.len;
 
-        var encode_arena = std.heap.ArenaAllocator.init(a);
-        defer encode_arena.deinit();
-        const aa = encode_arena.allocator();
-
-        // Encode all columns first (charged to Lease) so validation/overflow errors fail before writing bytes.
-        const encoded_cols = try aa.alloc(encoder.EncodedColumn, self.leaves.len);
-        for (self.leaves, encoded_cols) |leaf, *dst_enc| {
-            const ci = leaf.slot;
-            const field = self.out_schema[ci];
-            const elem = &out_elems[leaf.element];
-            const max_def = leaf.maxLevel();
-            const any_null = for (0..n) |r| {
-                if (try leaf.level(tiles, r) < max_def) break true;
-            } else false;
-            const defs: ?[]const u32 = if (any_null) blk: {
-                const d = try aa.alloc(u32, n);
-                for (d, 0..) |*o, r| o.* = try leaf.level(tiles, r);
-                break :blk d;
-            } else null;
-
-            const batch_col: filter_eval.Batch.Column = switch (field.meaning) {
-                .decimal => blk: {
-                    const vals = try aa.alloc(i128, n);
-                    for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| switch (v) {
-                        .int => |x| x,
-                        .wide => |x| x,
-                        else => return error.SchemaMismatch,
-                    } else 0;
-                    break :blk .{ .i128 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .boolean => blk: {
-                    const vals = try aa.alloc(bool, n);
-                    for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.boolean else false;
-                    break :blk .{ .boolean = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .null_only => blk: {
-                    const vals = try aa.alloc(i32, n);
-                    @memset(vals, 0);
-                    break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .int => |int_spec| blk: {
-                    if (elem.type == .INT32) {
-                        const vals = try aa.alloc(i32, n);
-                        for (vals, 0..) |*o, r| {
-                            const v = tiles.value(ci, r) orelse {
-                                o.* = 0;
-                                continue;
-                            };
-                            if (int_spec.signed) {
-                                o.* = std.math.cast(i32, v.int) orelse return error.Overflow;
-                            } else {
-                                const u = std.math.cast(u32, v.int) orelse return error.Overflow;
-                                o.* = @bitCast(u);
-                            }
-                        }
-                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                    }
-                    const vals = try aa.alloc(i64, n);
-                    for (vals, 0..) |*o, r| {
-                        const v = tiles.value(ci, r) orelse {
-                            o.* = 0;
-                            continue;
-                        };
-                        if (int_spec.bits > 64) {
-                            o.* = std.math.cast(i64, v.wide) orelse return error.AggIntTooWide;
-                        } else if (!int_spec.signed and int_spec.bits == 64) {
-                            const u = std.math.cast(u64, v.wide) orelse return error.Overflow;
-                            o.* = @bitCast(u);
-                        } else {
-                            o.* = v.int;
-                        }
-                    }
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .float => blk: {
-                    if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
-                        const raw = try aa.alloc([2]u8, n);
-                        const slices = try aa.alloc([]const u8, n);
-                        for (raw, slices, 0..) |*buf, *o, r| {
-                            const half: f16 = if (tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
-                            std.mem.writeInt(u16, buf, @bitCast(half), .little);
-                            o.* = buf;
-                        }
-                        break :blk .{ .string = .{ .values = slices, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                    }
-                    if (elem.type == .FLOAT) {
-                        const vals = try aa.alloc(f32, n);
-                        for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
-                        break :blk .{ .f32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                    }
-                    const vals = try aa.alloc(f64, n);
-                    for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.double else 0;
-                    break :blk .{ .f64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .date, .time, .timestamp => blk: {
-                    if (elem.type == .INT32) {
-                        const vals = try aa.alloc(i32, n);
-                        for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| std.math.cast(i32, v.int) orelse return error.Overflow else 0;
-                        break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                    }
-                    const vals = try aa.alloc(i64, n);
-                    for (vals, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.int else 0;
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .int96 => blk: {
-                    if (elem.type == .INT96) return error.INT96ReencodeNotSupported;
-                    const vals = try aa.alloc(i64, n);
-                    for (vals, 0..) |*o, r| {
-                        o.* = if (tiles.value(ci, r)) |v|
-                            std.math.cast(i64, v.wide) orelse return error.Int96OutOfRange
-                        else
-                            0;
-                    }
-                    break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-                .text, .json, .binary, .uuid, .interval => blk: {
-                    const strs = try aa.alloc([]const u8, n);
-                    for (strs, 0..) |*o, r| o.* = if (tiles.value(ci, r)) |v| v.bytes else "";
-                    break :blk .{ .string = .{ .values = strs, .def_levels = defs, .max_def = max_def, .has_nulls = any_null } };
-                },
-            };
-            dst_enc.* = try encoder.encodeColumn(aa, .{
-                .values = batch_col,
-                .schema_elem = elem,
-                .path_in_schema = leaf.path,
-                .in_optional_group = leaf.around.len > 0,
-                .codec = self.options.codec orelse .SNAPPY,
-                .zstd = self.options.zstd,
-                .dictionary_bloom = false,
-            });
+        var kept: Scratch = .init(a, 0);
+        defer kept.deinit();
+        const ka = kept.allocator();
+        const encoded = try ka.alloc(encoder.EncodedColumn, self.leaves.len);
+        {
+            var scratch: Scratch = .of(a, if (self.lease) |lease| lease.bytes else 0, 1);
+            defer scratch.deinit();
+            const sa = scratch.allocator();
+            for (self.leaves, encoded, 0..) |leaf, *to, i| {
+                defer scratch.clear();
+                const plan = try encoder.plan(sa, .{
+                    .values = collected.encodable(i),
+                    .schema_elem = &out_elems[leaf.element],
+                    .path_in_schema = leaf.path,
+                    .in_optional_group = leaf.around.len > 0,
+                    .codec = self.options.codec orelse .SNAPPY,
+                    .zstd = self.options.zstd,
+                    .dictionary_bloom = false,
+                });
+                const pages = try sa.alloc(encoder.BuiltPage, plan.pageCount());
+                for (pages, 0..) |*page, at| page.* = try plan.page(sa, at);
+                to.* = try plan.finish(ka, pages);
+                collected.done(i);
+            }
         }
 
-        // Compute final chunk offsets and clone footer metadata BEFORE writing external bytes so
-        // an OOM here cannot leave half-written bytes without a RowGroup entry.
         try self.row_groups.ensureUnusedCapacity(a, 1);
-        const chunks = try aa.alloc(schema.ColumnChunk, encoded_cols.len);
+        const chunks = try ka.alloc(schema.ColumnChunk, encoded.len);
         var next_pos: usize = if (self.header_written) self.bytes_written else self.bytes_written + magic.len;
-        for (encoded_cols, chunks) |enc, *dst_chunk| {
+        for (encoded, chunks) |enc, *dst_chunk| {
             const dest_pos: i64 = @intCast(next_pos);
             next_pos += enc.bytes.len;
             var cm = enc.meta;
@@ -598,17 +478,20 @@ pub const ParquetSink = struct {
                 .meta_data = cm,
             };
         }
-
-        const rg_tmp: schema.RowGroup = .{
-            .columns = std.ArrayList(schema.ColumnChunk).fromOwnedSlice(chunks),
+        const group = try frame.cloneRowGroup(fa, &.{
+            .columns = .fromOwnedSlice(chunks),
             .total_byte_size = fastpath.uncompressedBytes(chunks),
             .num_rows = @intCast(n),
-        };
-        const rg_owned = try frame.cloneRowGroup(fa, &rg_tmp);
+        });
+        for (self.leaves, encoded, chunks, group.columns.items) |leaf, enc, *chunk, *own| {
+            try page_index.attach(ka, chunk, enc.pages, &out_elems[leaf.element]);
+            own.column_index_out = try fa.dupe(u8, chunk.column_index_out);
+            own.offset_index_out = try fa.dupe(u8, chunk.offset_index_out);
+        }
 
         try self.ensureHeader();
-        for (encoded_cols) |enc| try self.emitBytes(enc.bytes);
-        self.row_groups.appendAssumeCapacity(rg_owned);
+        for (encoded) |enc| try self.emitBytes(enc.bytes);
+        self.row_groups.appendAssumeCapacity(group);
         self.total_rows += @intCast(n);
         self.tile_rgs_encoded += 1;
     }
@@ -635,8 +518,10 @@ pub const ParquetSink = struct {
         self.write_lock.lockUncancelable(futex_io);
         defer self.write_lock.unlock(futex_io);
 
-        try self.flushTiles();
+        try self.endRowGroup();
         try self.ensureHeader();
+        var out: SinkOut = .{ .sink = self };
+        try page_index.placeCarried(&out, self.row_groups.items);
 
         const out_elems = try self.resolvedSchema();
 
@@ -648,6 +533,10 @@ pub const ParquetSink = struct {
             .num_rows = self.total_rows,
             .created_by = schema.ZPQ_CREATED_BY,
             .row_groups = self.row_groups,
+            .column_orders = if (self.type_ordered)
+                try schema.FileMetaData.outputColumnOrders(footer_buf_arena.allocator(), self.leaves.len, null, &.{})
+            else
+                null,
         };
         var tw = thrift.Writer.init(footer_buf_arena.allocator());
         defer tw.deinit();
@@ -663,31 +552,6 @@ pub const ParquetSink = struct {
         }
         // Release all attempt-charged memory so `budget.used == 0` on normal exit.
         self.freeAttemptState();
-    }
-};
-
-/// Where a row group may end. That depends on the rows alone, not on how they come in tiles or on the memory there is.
-/// With little memory a row group ends wherever it may, and with more it goes on past some of these places. So it is
-/// made of whole small ones, and never takes less memory than they do.
-const Ends = struct {
-    /// So many there have been, and the last one is so many rows and bytes into the current row group.
-    n: usize = 0,
-    rows: usize = 0,
-    bytes: usize = 0,
-
-    /// How many rows may follow the `len` there are before `pass` has to be asked.
-    fn look(e: Ends, len: usize, most_rows: usize) usize {
-        const since = len - e.rows;
-        return @min(step - since % step, most_rows - since);
-    }
-
-    /// Whether the row group may end here. Every one leaves something in memory until the footer is written, so the
-    /// more there are, the more has to be in the next. Then all footers together stay as small as one row group.
-    fn pass(e: *Ends, len: usize, bytes: usize, most_rows: usize, most_bytes: usize, columns: usize) bool {
-        const least = @min(@max(min_rg_bytes, e.n *| columns *| footer_bytes), most_bytes);
-        if (len - e.rows < most_rows and bytes - e.bytes < least) return false;
-        e.* = .{ .n = e.n + 1, .rows = len, .bytes = bytes };
-        return true;
     }
 };
 
@@ -737,17 +601,6 @@ const SinkOut = struct {
         return 0;
     }
 };
-
-fn estimatedRowSetBytes(tiles: *const rows.RowSet, out_schema: C.Schema) usize {
-    var row_width: usize = 8; // Position
-    for (out_schema) |f| row_width += switch (f.lane()) {
-        .boolean => 1,
-        .int, .double => 8,
-        .wide => @sizeOf(i128),
-        .bytes => @sizeOf(C.Text),
-    };
-    return tiles.len *| row_width +| tiles.text_bytes.items.len;
-}
 
 fn checkFrameSchema(
     frame_elems: []const schema.SchemaElement,
@@ -1487,11 +1340,10 @@ test "parquet output: NULL in a REQUIRED column fails with SchemaMismatch" {
     defer ps.deinit();
     const s = ps.sink();
     const vals = [_]i64{0};
-    try s.write(s.ctx, .{ .tile = .{
+    try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{
         .columns = &.{.{ .valid = &.{0}, .data = .{ .int = &vals } }},
         .len = 1,
-    } });
-    try std.testing.expectError(error.SchemaMismatch, s.commit(s.ctx));
+    } }));
     try std.testing.expectEqual(@as(usize, 0), ps.bytes_written);
     try std.testing.expect(!ps.dirty);
 }
@@ -1581,7 +1433,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         defer dst.deinit();
 
         var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
-        ps.rg_rows_limit = 2; // force flush every 2 rows
+        ps.options.cuts.rows = 2; // force flush every 2 rows
         defer ps.deinit();
         const s = ps.sink();
 
@@ -1616,7 +1468,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
         defer dst.deinit();
 
         var ps = ParquetSink.initTarget(&out_schema, null, dst.target());
-        ps.rg_rows_limit = 2;
+        ps.options.cuts.rows = 2;
         defer ps.deinit();
         const s = ps.sink();
         try t.expectEqual(C.Sink.Mode.staged, s.mode);
@@ -1678,7 +1530,7 @@ test "parquet output: a raw row group goes straight out, respects ledger, retrie
     }
 }
 
-test "parquet output: where row groups end depends on the rows alone, and with more memory some go on" {
+test "parquet output: a file is the same however its rows come and however much memory there is" {
     const t = std.testing;
     const ledger = @import("../../core/ledger.zig");
     const Memory = struct {
@@ -1688,63 +1540,121 @@ test "parquet output: where row groups end depends on the rows alone, and with m
             try self.bytes.appendSlice(t.allocator, bytes);
         }
     };
-    const Written = struct { peak: usize, ends: []const usize };
-    const columns = 8;
-    const out_schema: [columns]C.Field = @splat(.{ .name = "n", .meaning = .{ .int = .{} } });
+    const count = 20_000;
+    const out_schema = [_]C.Field{
+        .{ .name = "n", .meaning = .{ .int = .{ .bits = 32 } }, .nullable = false },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 30, .scale = 2 } }, .nullable = true },
+    };
     const Way = struct {
-        fn all(a: Allocator, lease: usize, tile_rows: usize) !Written {
+        const Form = enum { plain, codes };
+
+        /// Every other row, of `rows` in each tile.
+        fn file(a: Allocator, cuts: Cuts, lease: usize, rows: usize, form: Form) !struct { bytes: []const u8, peak: usize } {
             var budget: ledger.SharedBudget = .{ .limit = std.math.maxInt(usize) };
             var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
             var target: Memory = .{};
             defer target.bytes.deinit(t.allocator);
             var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
             defer ps.deinit();
+            ps.options.cuts = cuts;
             const s = ps.sink();
             try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = lease });
 
-            const values = try a.alloc(i64, tile_rows);
-            const keep = try a.alloc(u64, (tile_rows + 63) / 64);
-            @memset(keep, 0xdddddddddddddddd);
             var from: usize = 0;
-            while (from < 80_000) : (from += tile_rows) {
-                const len = @min(tile_rows, 80_000 - from);
-                for (values[0..len], from..) |*value, i| value.* = @intCast(i * 7919);
-                const cols: [columns]C.Column = @splat(.{ .data = .{ .int = values[0..len] } });
-                try s.write(s.ctx, .{ .tile = .{ .columns = &cols, .len = len, .keep = keep } });
+            while (from < count) : (from += rows) {
+                const len = @min(rows, count - from);
+                const words = (len + 63) / 64;
+                const keep = try a.alloc(u64, words);
+                @memset(keep, 0);
+                const valid = try a.alloc(u64, words);
+                @memset(valid, 0);
+                const n = try a.alloc(i64, len);
+                const text = try a.alloc(C.Text, len);
+                const codes = try a.alloc(u32, len);
+                const flags = try a.alloc(bool, len);
+                const wide = try a.alloc(i128, len);
+                for (0..len) |lane| {
+                    const row = from + lane;
+                    const bit = @as(u64, 1) << @intCast(lane % 64);
+                    if (row % 2 == 0) keep[lane / 64] |= bit;
+                    if (row % 5 != 0) valid[lane / 64] |= bit;
+                    // What is left out may be anything.
+                    n[lane] = if (row % 2 == 0) @intCast(row * 7919) else std.math.maxInt(i64);
+                    text[lane] = words_[row % words_.len];
+                    codes[lane] = if (row % 2 == 0 and row % 5 != 0) @intCast(row % words_.len) else 999;
+                    flags[lane] = row % 3 == 0;
+                    wide[lane] = @as(i128, @intCast(row)) << 60;
+                }
+                const texts: C.Column = .{ .valid = valid, .data = switch (form) {
+                    .plain => .{ .bytes = text },
+                    .codes => .{ .dictionary = .{ .values = .{ .bytes = &words_ }, .codes = codes } },
+                } };
+                try s.write(s.ctx, .{ .tile = .{ .len = len, .keep = keep, .columns = &.{
+                    .{ .data = .{ .int = n } },
+                    texts,
+                    .{ .valid = valid, .data = .{ .boolean = flags } },
+                    .{ .valid = valid, .data = .{ .wide = wide } },
+                } } });
             }
             try s.commit(s.ctx);
+            try t.expectEqual(0, budget.used.load(.monotonic));
+            return .{ .bytes = try a.dupe(u8, target.bytes.items), .peak = budget.peak.load(.monotonic) };
+        }
 
-            var meta = try metadata.open(t.allocator, target.bytes.items);
-            defer meta.deinit(t.allocator);
-            const ends = try a.alloc(usize, meta.row_groups.items.len);
-            var rows_in: usize = 0;
-            for (ends, meta.row_groups.items) |*end, g| {
-                rows_in += @intCast(g.num_rows);
-                end.* = rows_in;
+        const words_ = [_]C.Text{ "a", "", "and a longer one", "bc", "déjà", "x", "yy" };
+
+        /// Where the row groups should end: with the row that makes them full.
+        fn ends(a: Allocator, cuts: Cuts) ![]const i64 {
+            var groups: std.ArrayList(i64) = .empty;
+            var rows: usize = 0;
+            var bits: u64 = 0;
+            for (0..count) |row| {
+                if (row % 2 != 0) continue;
+                rows += 1;
+                bits += 32;
+                if (row % 5 != 0) bits += 8 * (4 + words_[row % words_.len].len) + 1 + 8 * 16;
+                if (rows < cuts.rows and bits < 8 * cuts.bytes) continue;
+                try groups.append(a, @intCast(rows));
+                rows = 0;
+                bits = 0;
             }
-            try t.expectEqual(60_000, rows_in);
-            return .{ .peak = budget.peak.load(.monotonic), .ends = ends };
+            if (rows > 0) try groups.append(a, @intCast(rows));
+            return groups.items;
         }
     };
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-
-    const small = try Way.all(a, min_rg_bytes, C.Lease.least_rows);
-    // The keep mask has the same bits everywhere only if a tile ends with one of its words.
-    for ([_]usize{ 64, 704, C.Lease.most_rows }) |tile_rows| {
-        const same = try Way.all(a, min_rg_bytes, tile_rows);
-        try t.expectEqualSlices(usize, small.ends, same.ends);
-        try t.expectEqual(small.peak, same.peak);
-    }
-    // They get larger, or what is kept for the footer would.
-    try t.expectEqual(C.Lease.least_rows, small.ends[0]);
-    try t.expect(small.ends.len > 2 * columns and small.ends.len < 60_000 / C.Lease.least_rows * 3 / 4);
-    for ([_]usize{ 1 << 20, 2 << 20, 8 << 20 }) |lease| {
-        const large = try Way.all(a, lease, C.Lease.most_rows);
-        try t.expect(large.ends.len < small.ends.len);
-        try t.expect(large.peak > small.peak);
-        for (large.ends) |end| try t.expect(std.mem.indexOfScalar(usize, small.ends, end) != null);
+    for ([_]Cuts{
+        .{},
+        .{ .rows = 1500 },
+        .{ .rows = 1024, .bytes = 1 << 20 },
+        .{ .bytes = 40_000 },
+        .{ .rows = 700, .bytes = 20_000 },
+        .{ .rows = 1 },
+        .{ .bytes = 1 },
+    }) |cuts| {
+        const small = cuts.rows == 1 or cuts.bytes == 1;
+        const first = try Way.file(a, cuts, 64 << 10, 1024, .plain);
+        var meta = try metadata.open(t.allocator, first.bytes);
+        defer meta.deinit(t.allocator);
+        const ends = try Way.ends(a, cuts);
+        try t.expectEqual(ends.len, meta.row_groups.items.len);
+        for (ends, meta.row_groups.items) |rows, group| {
+            try t.expectEqual(rows, group.num_rows);
+            // Whoever reads it finds its pages, and may go by its bounds.
+            for (group.columns.items) |chunk| {
+                try t.expect(chunk.offset_index_offset.? > 0 and chunk.offset_index_length.? > 0);
+                if (chunk.meta_data.?.statistics.?.min_value != null) try t.expect(chunk.column_index_length.? > 0);
+            }
+        }
+        try t.expectEqualSlices(i16, &@as([4]i16, @splat(schema.COLUMN_ORDER_TYPE_DEFINED)), meta.column_orders.?.items);
+        for (if (small) &[_]usize{4096} else &[_]usize{ 1, 3, 64, 704, 4096, count }) |rows| for ([_]Way.Form{ .plain, .codes }) |form| {
+            const again = try Way.file(a, cuts, 1 << 30, rows, form);
+            try t.expectEqualSlices(u8, first.bytes, again.bytes);
+        };
     }
 }
 

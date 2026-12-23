@@ -133,6 +133,7 @@ fn runRequest(request: []const u8) ![]u8 {
         var bt: BufTarget = .{ .buf = &pq_buf };
         var s = spine.parquet.ParquetSink.initTarget(out_schema, q.parquetLayout(), .{ .ctx = &bt, .write = BufTarget.write });
         defer s.deinit();
+        s.options.cuts = s.options.cuts.under(req.max_memory);
         _ = try q.run(gpa, s.sink());
         return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"bytes\":{d}}}", .{pq_buf.items.len});
     }

@@ -5,6 +5,7 @@ const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
 const shapes = @import("shapes.zig");
+const Settings = @import("choose.zig").Settings;
 
 const Case = struct {
     sql: []const u8,
@@ -16,6 +17,8 @@ const Case = struct {
     also: ?shapes.Path = null,
     workers: usize = 1,
     memory: ?usize = null,
+    /// The answer goes into a Parquet file, and this query says what is in there. It names the file `$`.
+    written: ?[]const u8 = null,
     /// How often it's tried where the loop is only needed if one worker is ahead of another.
     tries: usize = 1,
 };
@@ -104,6 +107,16 @@ fn reached(path: shapes.Path) Reached {
             .rows = 100_000,
             .workers = 8,
         } },
+        .flat_run, .flat_picked => .{ .by = .{
+            .sql = switch (path) {
+                .flat_run => "SELECT i + 1 AS j FROM " ++ F ++ "group_order.parquet'",
+                else => "SELECT i + 1 AS j FROM " ++ F ++ "group_order.parquet' WHERE i % 2 = 0",
+            },
+            .written = "SELECT count(*) AS n, sum(j) AS s FROM $",
+            .answer = if (path == .flat_run) "{\"n\":12000,\"s\":4592095}" else "{\"n\":6533,\"s\":2834299}",
+            .rows = if (path == .flat_run) 12_000 else 5000,
+        } },
+        .flat_by_code => .{ .not_yet = "no plan hands on codes to whoever writes the answer" },
         .limit_passes_on => .{ .by = .{
             .sql = "SELECT id, s FROM " ++ F ++ "many_tiny.parquet' LIMIT 4 OFFSET 4",
             .answer =
@@ -332,13 +345,36 @@ fn reached(path: shapes.Path) Reached {
 }
 
 fn answer(a: std.mem.Allocator, case: Case) ![]const u8 {
+    const settings: Settings = .{ .workers = case.workers, .memory = case.memory, .all_workers = true };
+    const what = case.written orelse return lines(a, case.sql, settings);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = try file(a, case.sql, settings) });
+    const path = try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    const got = try lines(a, try std.mem.replaceOwned(u8, a, what, "$", path), .{});
+    _ = try file(a, case.sql, settings); // the loops of the last query are the ones that count
+    return got;
+}
+
+fn lines(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
     var q: query.Query = undefined;
-    try q.init(t.allocator, case.sql, .{ .workers = case.workers, .memory = case.memory, .all_workers = true }, null, null);
+    try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
     var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
     _ = try q.run(t.allocator, sink.sink());
     return std.mem.trimEnd(u8, out.written(), "\n");
+}
+
+fn file(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, settings, null, null);
+    defer q.deinit();
+    const sink = try query.parquet.ParquetSink.init(t.allocator, q.schema(), q.parquetLayout());
+    defer sink.deinit();
+    _ = try q.run(t.allocator, sink.sink());
+    return a.dupe(u8, sink.committed);
 }
 
 test "every fast loop is one that some query gets to, and the answer is right" {

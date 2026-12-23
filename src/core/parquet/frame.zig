@@ -23,6 +23,7 @@ pub const RawRowGroup = struct {
             .num_rows = g.meta.num_rows,
             .created_by = if (g.meta.created_by) |by| try a.dupe(u8, by) else null,
             .row_groups = .empty,
+            .column_orders = if (g.meta.column_orders) |orders| .fromOwnedSlice(try a.dupe(i16, orders.items)) else null,
             .stored = if (g.meta.stored) |own| try cloneSchema(a, own) else null,
         };
         const rg = try a.create(schema.RowGroup);

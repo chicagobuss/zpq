@@ -24,7 +24,7 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
     const r = prng.random();
     const out = try parquet.ParquetSink.init(a, fields, null);
     defer out.deinit();
-    out.rg_rows_limit = rows;
+    out.options.cuts.rows = rows;
     const sink = out.sink();
     for (0..groups) |group| {
         const from: i64 = @intCast(group * 5 % groups * 200);

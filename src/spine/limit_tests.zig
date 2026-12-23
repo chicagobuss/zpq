@@ -42,7 +42,7 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
     }
     const out = try parquet.ParquetSink.init(a, fields, null);
     defer out.deinit();
-    out.rg_rows_limit = rows_per_group;
+    out.options.cuts.rows = rows_per_group;
     const sink = out.sink();
     var from: usize = 0;
     while (from < rows_in_all) : (from += rows_per_group) {

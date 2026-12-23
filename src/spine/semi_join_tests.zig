@@ -88,6 +88,15 @@ test "semi join: whether a query fails doesn't go by where it is asked" {
     try files.expectFailure(&.{ l, o }, key, error.DivisionByZero);
 }
 
+test "semi join: an EXISTS under NOT and OR is asked in its turn" {
+    const l: files.Table = .{ .name = "l", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };
+    const o: files.Table = .{ .name = "o", .k = &.{ 1, 2 }, .v = &.{ 1, 0 } };
+    const missing = "NOT EXISTS (SELECT 1 FROM $o WHERE o.k = l.k AND o.v = 1)";
+    // The division fails where `l.k` is 2, and `missing` is true there.
+    try files.expect(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT (" ++ missing ++ " OR 6 // (l.k - 2) > 9)", "{\"v\":1}\n");
+    try files.expectFailure(&.{ l, o }, "SELECT l.v FROM $l WHERE NOT (6 // (l.k - 2) > 9 OR " ++ missing ++ ")", error.DivisionByZero);
+}
+
 test "semi join: the order of the rows goes by the files, wherever it is asked" {
     // `b` has more rows, so it is read. That stays so if a condition or an IN leaves fewer of them.
     const a: files.Table = .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };

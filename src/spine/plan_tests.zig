@@ -1495,8 +1495,6 @@ test "plan: a form of SQL that says something in another way means the same" {
         .{ "SELECT a FROM t ORDER BY a OFFSET 2 LIMIT 3", "SELECT a FROM t ORDER BY a LIMIT 3 OFFSET 2" },
         .{ "SELECT a offset FROM t offset OFFSET 1", "SELECT a AS \"offset\" FROM t AS \"offset\" OFFSET 1" },
         .{ "SELECT sum(a,) AS s FROM t WHERE a IN (1, 2,)", "SELECT sum(a) AS s FROM t WHERE a IN (1, 2)" },
-        .{ "SELECT a FROM t WHERE NOT (a = 1 OR b = 'x')", "SELECT a FROM t WHERE NOT a = 1 AND NOT b = 'x'" },
-        .{ "SELECT a FROM t WHERE NOT (a = 1 AND b = 'x' OR NOT (a < 9 AND d > 0))", "SELECT a FROM t WHERE NOT (a = 1 AND b = 'x') AND a < 9 AND d > 0" },
         .{
             "SELECT a FROM t WHERE NOT (EXISTS (SELECT 1 FROM dim WHERE k = t.a) OR b = 'x')",
             "SELECT a FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE k = t.a) AND NOT b = 'x'",
@@ -1505,7 +1503,6 @@ test "plan: a form of SQL that says something in another way means the same" {
             "SELECT a FROM t WHERE NOT (a NOT IN (SELECT k FROM dim) OR NOT EXISTS (SELECT 1 FROM far WHERE far.a = t.a))",
             "SELECT a FROM t WHERE NOT a NOT IN (SELECT k FROM dim) AND EXISTS (SELECT 1 FROM far WHERE far.a = t.a)",
         },
-        .{ "SELECT t.a FROM t JOIN far ON NOT (t.a <> far.a OR t.b = 'x')", "SELECT t.a FROM t JOIN far ON NOT t.a <> far.a AND NOT t.b = 'x'" },
         // Stars
         .{ "SELECT * EXCLUDE (A, d,) FROM t", "SELECT b, f FROM t" },
         .{ "SELECT a, * EXCLUDE a FROM t", "SELECT a, b, d, f FROM t" },

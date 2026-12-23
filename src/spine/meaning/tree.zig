@@ -111,7 +111,8 @@ pub fn conditions(arena: std.mem.Allocator, memory: Memory, node: *Node) ![]cons
     return out.items;
 }
 
-fn negatedBy(node: *Node) ?*Node {
+/// `x` of `NOT x`.
+pub fn negatedBy(node: *Node) ?*Node {
     return if (node.kind == lp.LP_EXPR_UNARY_OP and node.u.unary.op == lp.LP_UOP_NOT) node.u.unary.operand else null;
 }
 

@@ -271,6 +271,21 @@ test "spine outer: RIGHT JOIN duplicates, NULL/NaN/-0.0 keys, residuals, WHERE, 
     }
 }
 
+test "spine outer: NOT (x OR y) in ON is asked of pairs, so a row without a match can't fail in y" {
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "l.csv", .data = "k\n1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "r.csv", .data = "k,d\n2,0\n" });
+    const l = try std.fs.path.join(a, &.{ tmp.path, "l.csv" });
+    const r = try std.fs.path.join(a, &.{ tmp.path, "r.csv" });
+    const on = "l.k = r.k AND NOT (l.k = 9 OR 1 // r.d > 0)";
+    try expectAtWorkers(try std.fmt.allocPrint(a, "SELECT l.k FROM '{s}' AS l LEFT JOIN '{s}' AS r ON {s}", .{ l, r, on }), "{\"k\":1}\n");
+    try expectAtWorkers(try std.fmt.allocPrint(a, "SELECT l.k FROM '{s}' AS r RIGHT JOIN '{s}' AS l ON {s}", .{ r, l, on }), "{\"k\":1}\n");
+}
+
 test "spine outer: UNION ALL left side into INNER and LEFT JOIN at 1 and 8 workers under counting allocator" {
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();

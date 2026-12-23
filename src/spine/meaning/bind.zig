@@ -1515,11 +1515,8 @@ const Binder = struct {
     fn whereList(b: *Binder, table: Table, all: []const *Node) !c.RelationId {
         // Subqueries may put more columns beside those of `table`. Nobody can name them.
         var now = table;
-        for (all) |one| {
-            const negated = one.kind == lp.LP_EXPR_UNARY_OP and one.u.unary.op == lp.LP_UOP_NOT;
-            const inner: *Node = if (negated) one.u.unary.operand else one;
-            const is_subquery = inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
-            if (is_subquery) {
+        for (all) |each| for (try b.apart(each)) |one| {
+            if (asksTable(one)) {
                 now.relation = try b.whereOne(now, one);
             } else {
                 for (try b.subqueries(one)) |node| {
@@ -1532,12 +1529,26 @@ const Binder = struct {
                 try b.resolve(one, now.columns, &.{});
                 now.relation = try b.filter(now.relation, one);
             }
-        }
+        };
         if (now.columns.len == table.columns.len) return now.relation;
         const fields = b.schemaOf(now.relation)[0..table.columns.len];
         const project = try b.arena.alloc(c.ProgramId, fields.len);
         for (project, 0..) |*program, slot| program.* = try b.programs.column(fields, slot);
         return b.add(&.{now.relation}, fields, .{ .rows = .{ .project = project } });
+    }
+
+    /// An EXISTS or IN (SELECT ...), or NOT with one. It is a join, so it has to be a condition by itself.
+    fn asksTable(node: *Node) bool {
+        const inner: *Node = tree.negatedBy(node) orelse node;
+        return inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
+    }
+
+    /// The parts of a condition in a WHERE, if one of them asks another table. `NOT (EXISTS (...) OR x)` is two conditions.
+    /// Everything else stays whole. By itself a part of it could be asked of more rows, and fail on one of them.
+    fn apart(b: *Binder, node: *Node) ![]const *Node {
+        const split = try tree.conditions(b.arena, b.programs.parse, node);
+        for (split) |part| if (asksTable(part)) return split;
+        return b.arena.dupe(*Node, &.{node});
     }
 
     /// The subqueries in `node` that stand for a value.
@@ -3341,7 +3352,7 @@ const Binder = struct {
 
     /// The conditions that all have to hold for `node` to hold.
     fn conjuncts(b: *Binder, node: *Node, out: *Nodes) anyerror!void {
-        for (try tree.conditions(b.arena, b.programs.parse, node)) |one| {
+        for (try tree.operands(b.arena, lp.LP_OP_AND, node)) |one| {
             if (!try b.factored(one, out)) try out.append(b.arena, one);
         }
     }

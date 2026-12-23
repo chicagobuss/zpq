@@ -159,3 +159,47 @@ test "spine read: local count uses only footer or CSV record boundaries" {
         try t.expectEqual(expected, x.len);
     }
 }
+
+test "spine read: pin every path including a same-size replacement on the second pass" {
+    const fs = @import("../../local_fs.zig");
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.csv", .data = "k\n1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.csv", .data = "k\n2\n" });
+    const src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
+    try t.expect(src.canReplayPinned());
+    try t.expectEqual(2, src.versions.len);
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{0} };
+    {
+        const r = try read.open(null, lease, src, plan, 1, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, 1, 0));
+        try t.expectEqual(2, (try r.nextTile(0, .{})).?.tile.columns[0].data.int[0]);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = "k\n3\n" });
+    try fs.rename(try std.fs.path.join(a, &.{ tmp.path, "new" }), src.paths[1]);
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, .{}));
+    var mixed = src;
+    mixed.versions = &.{ "", src.versions[1] };
+    try t.expectError(error.SourceChanged, read.open(null, lease, mixed, plan, 1, .{}));
+    mixed.versions = src.versions[0..1];
+    try t.expectError(error.InvalidSourceVersions, read.open(null, lease, mixed, plan, 1, .{}));
+}
+
+test "spine read: check the described Parquet file before parsing on the first open" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try @import("../../local_fs.zig").readFile(a, file);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+    var src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
+    src.paths = &.{};
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
+    try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = 0, .columns = &.{0} }, 1, .{}));
+}

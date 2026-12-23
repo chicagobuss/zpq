@@ -208,3 +208,31 @@ fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = 0, .set = .{ .range = range }, .keep_null = false } };
 }
+
+test "spine read: every S3 open sends the described ETag on the trailer GET" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    try t.expect(src.remote and src.canReplayPinned());
+    const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
+    for (0..2) |_| {
+        const r = try read.open(&f.transport, lease, src, plan(2), 1, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, 0, 0));
+        try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
+    }
+    // The fake server uses object length as its ETag. A 412 must cost no payload.
+    try f.server.serveBytes("obj", f.bytes[1..]);
+    const before = f.server.get_bytes;
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, .{}));
+    try t.expectEqual(before, f.server.get_bytes);
+    // An endpoint that ignores If-Match must still return the same validator.
+    f.server.lock();
+    f.server.ignore_if_match = true;
+    f.server.unlock();
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, .{}));
+}

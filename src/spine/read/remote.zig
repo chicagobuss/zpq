@@ -12,8 +12,13 @@ pub const Transport = struct {
     credentials: s3.Credentials,
 
     fn get(t: *const Transport, a: A, url: s3.Url, r: s3.Range, tag: ?[]const u8, into: ?[]u8) !http.Response {
-        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, t.credentials, url, .{ .range = r, .if_match = tag, .into = into });
-        if (tag) |etag| try (s3.ReadPin{ .etag = etag }).verify(resp);
+        const opts: s3.GetOpts = .{ .range = r, .if_match = tag, .into = into };
+        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, t.credentials, url, opts);
+        if (tag) |etag| {
+            if (resp.status == 404) return error.SourceChanged;
+            // It fails for another version alone: any other status passes here and is refused below.
+            (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
+        }
         if (resp.status != 206) return error.BadResponse;
         return resp;
     }
@@ -25,9 +30,9 @@ pub const Object = struct {
     etag: []const u8,
     len: usize,
 
-    pub fn open(t: *const Transport, a: A, path: []const u8, meta: *schema.FileMetaData) !Object {
+    pub fn open(t: *const Transport, a: A, path: []const u8, meta: *schema.FileMetaData, expected: ?[]const u8) !Object {
         const url = try s3.Url.parse(path);
-        const suffix = try t.get(a, url, .suffix(8), null, null);
+        const suffix = try t.get(a, url, .suffix(8), expected, null);
         const tag = suffix.header("ETag") orelse return error.MissingETag;
         if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
         const range = suffix.header("Content-Range") orelse return error.BadResponse;

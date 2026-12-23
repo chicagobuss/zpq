@@ -7,6 +7,13 @@ const P = @import("parquet.zig");
 const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
 const Arena = std.heap.ArenaAllocator;
+
+// Capture the identity of the mapping itself. Encoding fields as words avoids
+// comparing struct padding or racing a second lookup of the path.
+pub fn version(s: fs.Stamp) [40]u8 {
+    return std.mem.toBytes([5]u64{ s.dev, s.ino, s.size, @bitCast(s.mtime_sec), s.mtime_nsec });
+}
+
 const File = struct { path: []const u8, map: fs.Mapped, meta: schema.FileMetaData, batches: ?[]const Batch = null };
 const Piece = struct { file: *const File, segment: Segment, group: P.Group = undefined, csv: ?Batch = null };
 const Worker = struct {
@@ -89,8 +96,16 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
     for (files, paths, 0..) |*f, path, i| {
         f.batches = null;
         f.path = path;
-        f.map = try fs.mapFile(path);
+        const expected = if (source.versions.len == 0) "" else source.versions[i];
+        f.map = fs.mapFile(path) catch |err| {
+            if (expected.len != 0) switch (err) {
+                error.FileNotFound, error.EmptyFile, error.InputChanged, error.NotAFile, error.NotDir => return error.SourceChanged,
+                else => {},
+            };
+            return err;
+        };
         r.files = files[0 .. i + 1];
+        if (expected.len != 0 and !std.mem.eql(u8, expected, &version(f.map.stamp))) return error.SourceChanged;
         if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
             f.batches = try Batch.split(a, f.map.bytes, source.schema);
             total += f.batches.?.len;

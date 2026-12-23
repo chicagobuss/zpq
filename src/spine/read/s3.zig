@@ -285,9 +285,10 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
     const a = r.arena.allocator();
     const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
     var pieces: std.ArrayList(Piece) = .empty;
-    for (paths) |path| {
+    for (paths, 0..) |path, i| {
         const meta = try a.create(schema.FileMetaData);
-        const obj = try remote.Object.open(t, a, path, meta);
+        const tag = if (src.versions.len == 0 or src.versions[i].len == 0) null else src.versions[i];
+        const obj = try remote.Object.open(t, a, path, meta, tag);
         for (meta.row_groups.items) |*rg| {
             const group = try Group.init(meta, pieces.items.len, rg, obj.len, plan);
             const skip = rg.num_rows == 0 or group.segment.judge(&.{initial.cuts}) == .none;

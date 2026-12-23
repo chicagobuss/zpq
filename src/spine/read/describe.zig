@@ -15,23 +15,28 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
         null;
     const paths = if (cloud) |t| try remote.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
     if (paths.len == 0) return error.NoFiles;
+    const versions = try arena.alloc([]const u8, paths.len);
     var fields: []C.Field = &.{};
     for (paths, 0..) |path, i| {
         const next = if (cloud) |t| blk: {
             var meta: schema.FileMetaData = undefined;
-            _ = try remote.Object.open(t, arena, path, &meta);
+            const obj = try remote.Object.open(t, arena, path, &meta, null);
+            versions[i] = obj.etag;
             break :blk try parquetFields(arena, meta);
         } else blk: {
             const file = try fs.mapFile(path);
             defer file.unmap();
-            break :blk if (std.ascii.endsWithIgnoreCase(path, ".csv"))
+            versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
+            const columns = if (std.ascii.endsWithIgnoreCase(path, ".csv"))
                 try csvFields(arena, file.bytes)
             else
                 try parquetFields(arena, try @import("../../core/scan/footers.zig").parseFooter(arena, file.bytes));
+            file.intact(path) catch return error.SourceChanged;
+            break :blk columns;
         };
         if (i == 0) fields = next else try merge(fields, next);
     }
-    return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .replayable = true, .remote = cloud != null };
+    return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .versions = versions, .replayable = true, .remote = cloud != null };
 }
 
 fn merge(fields: []C.Field, next: C.Schema) !void {

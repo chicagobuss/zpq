@@ -219,7 +219,8 @@ pub fn open(
             total += f.batches.?.len;
             continue;
         }
-        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(f.map.bytes), plan, cuts);
+        const bytes = f.map.bytes;
+        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
         total += f.footer.kept.groups.len;
     }
     r.pieces = try a.alloc(Piece, total);
@@ -240,11 +241,11 @@ pub fn open(
             continue;
         }
         for (0..f.footer.kept.groups.len) |at| {
-            // Whoever reads it parses it again. What is wrong with any that is read is said before the first row.
+            // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const g = try f.footer.groupLeft(group_arena.allocator(), at, i, f.map.bytes.len, plan, cuts);
-            r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = g == null };
-            if (by) |one| looks[i] = if (g) |left| try .at(a, one, source.schema, left.segment, cuts) else .nothing;
+            const left = try f.footer.ahead(group_arena.allocator(), at, i, f.map.bytes.len, plan, cuts);
+            r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
+            if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
         }
     }

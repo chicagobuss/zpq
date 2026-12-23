@@ -357,16 +357,16 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
     const a = arena.allocator();
     // 24 row groups of 1,500 rows and three columns, all in dictionaries. In each `k` goes from 0 to about 1.1e12.
     const Spared = struct { where: []const u8, spared: usize, entries: usize };
-    // The plan takes all entries once, for what it can expect. Opening takes that of `k` for each row group, and then
-    // all three for each whose footer leaves rows. A worker reads those again.
+    // The plan takes all entries once, for what it can expect. Opening takes that of `k` for each row group if there is
+    // a cut, and a worker all three of each row group it reads.
     for ([_]Spared{
-        .{ .where = "k = 553607021793", .spared = 23, .entries = 24 + 6 * 24 },
-        .{ .where = "k BETWEEN 10 AND 100", .spared = 24, .entries = 24 + 6 * 24 },
-        .{ .where = "k IN (11, 12, 553607021793)", .spared = 23, .entries = 24 + 6 * 24 },
-        .{ .where = "k = 3", .spared = 0, .entries = 24 + 6 * 24 },
-        .{ .where = "k = 12 OR k IS NULL", .spared = 0, .entries = 6 * 24 }, // no cut says so
+        .{ .where = "k = 553607021793", .spared = 23, .entries = 24 + 3 * 24 },
+        .{ .where = "k BETWEEN 10 AND 100", .spared = 24, .entries = 24 + 3 * 24 },
+        .{ .where = "k IN (11, 12, 553607021793)", .spared = 23, .entries = 24 + 3 * 24 },
+        .{ .where = "k = 3", .spared = 0, .entries = 24 + 3 * 24 },
+        .{ .where = "k = 12 OR k IS NULL", .spared = 0, .entries = 3 * 24 }, // no cut says so
         .{ .where = "k = -5", .spared = 0, .entries = 24 },
-        .{ .where = "k > 1099139536872", .spared = 0, .entries = 24 + 6 * 3 },
+        .{ .where = "k > 1099139536872", .spared = 0, .entries = 24 + 3 * 3 },
     }) |case| for ([_]usize{ 1, 8 }) |workers| {
         const sql = try std.fmt.allocPrint(a, "SELECT * FROM 'ci/fixtures/parquet/skew_filter.parquet' WHERE {s}", .{case.where});
         errdefer std.debug.print("{s}\n", .{sql});
@@ -432,4 +432,48 @@ test "spine read: what a cut leaves of a dictionary is what a row by row compari
     const most: C.KeySet = .{ .range = .{ .int = .{ .upper = 8 } } };
     try t.expect(!leavesAny(&.{ least, most }, .{ .int = &.{ 1, 9 } }));
     try t.expect(leavesAny(&.{ least, most }, .{ .int = &.{ 1, 5, 9 } }));
+}
+
+test "spine read: a chunk outside of its file is refused before the first row, and only if the query needs it" {
+    const metadata = @import("../../core/parquet/metadata.zig");
+    const thrift = @import("../../core/thrift.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Rows 0 to 2,999 are in the first row group, and `k` of the second lies behind the end.
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/dictionary_fallback.parquet");
+    const old = try metadata.footerOf(bytes);
+    const meta = try metadata.openFooter(a, old);
+    const cm = &meta.row_groups.items[1].columns.items[1].meta_data.?;
+    cm.data_page_offset += 1 << 30;
+    if (cm.dictionary_page_offset) |*at| at.* += 1 << 30;
+    var out: thrift.Writer = .init(a);
+    try meta.write(&out);
+    var trailer: [8]u8 = "0000PAR1".*;
+    std.mem.writeInt(u32, trailer[0..4], @intCast(out.bytes().len), .little);
+    const file = try std.mem.concat(a, u8, &.{ bytes[0 .. bytes.len - 8 - old.len], out.bytes(), &trailer });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.parquet", .data = file });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "f.parquet", a);
+    // With one worker and LIMIT 1 the second row group is never reached.
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "k", "LIMIT 1", null },
+        .{ "k", "WHERE id > 10 LIMIT 1", null },
+        .{ "id", "WHERE k = 4", null },
+        .{ "id", "LIMIT 1", "{\"id\":0}\n" },
+        .{ "k", "WHERE id = 1", "{\"k\":2}\n" },
+        .{ "k", "WHERE id < 100 ORDER BY id LIMIT 1", "{\"k\":null}\n" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' {s}", .{ case[0], path, case[1] });
+        errdefer std.debug.print("{s}\n", .{sql});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        var to: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &to.writer, null);
+        const ran = q.run(t.allocator, sink.sink());
+        if (case[2] == null) try t.expectError(error.InvalidColumnOffsets, ran) else _ = try ran;
+        try t.expectEqualStrings(case[2] orelse "", to.written());
+    }
 }

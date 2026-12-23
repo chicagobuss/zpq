@@ -13,6 +13,7 @@ const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 const writers = @import("../../core/parquet/writer_statistics.zig");
 const Segment = @import("cuts.zig").Segment;
 const counts = @import("counts.zig");
+const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
 /// The schema at the front of a footer, checked, with its index: no row groups, and nothing that follows them. The
@@ -79,15 +80,16 @@ pub const Footer = struct {
     meta: *const schema.FileMetaData,
     kept: Kept,
 
-    /// `bytes` as for `Kept.read`. `described` is the file's schema.
+    /// `bytes` and `len` as for `Kept.read`. `described` is the file's schema.
     pub fn read(
         a: A,
         brief: A,
         described: *const schema.FileMetaData,
         bytes: []const u8,
+        len: usize,
         columns: []const u32,
     ) !Footer {
-        const kept: Kept = try .read(a, brief, bytes, columns);
+        const kept: Kept = try .read(a, brief, bytes, len, columns);
         const meta = try a.create(schema.FileMetaData);
         meta.* = described.*;
         // Statistics are only as good as whoever wrote them.
@@ -119,18 +121,48 @@ pub const Footer = struct {
         plan: C.ReadPlan,
         cuts: []const C.Cut,
     ) !?P.RowGroup {
-        var on: std.ArrayList(u32) = .empty;
-        for (f.kept.columns) |id| for (cuts) |cut| if (cut == .column and cut.column.id.index() == id) {
-            try on.append(a, id);
-            break;
-        };
-        if (on.items.len < f.kept.columns.len and cuts.len > 0) {
-            const rg = try f.kept.group(a, f.meta, at, on.items);
-            const segment: Segment = .{ .n = n, .rows = try f.kept.groups[at].count(), .footer = .{ .meta = f.meta, .rg = &rg } };
-            if (segment.judge(cuts) == .none) return null;
+        if (cuts.len > 0) {
+            const some = try f.judged(a, at, n, null, cuts);
+            if (some.judge(cuts) == .none) return null;
         }
-        const g = try f.group(a, at, n, len, plan);
-        return if (g.segment.judge(cuts) == .none) null else g;
+        return try f.group(a, at, n, len, plan);
+    }
+
+    /// For whoever parses the row group once more when its turn comes: null if the cuts leave none of its rows, or else
+    /// what the footer says of the cut columns and of `plan.best_first`. If an entry that the plan needs is
+    /// damaged, this is an error, whichever row group it is in.
+    pub fn ahead(
+        f: *const Footer,
+        a: A,
+        at: usize,
+        n: usize,
+        len: usize,
+        plan: C.ReadPlan,
+        cuts: []const C.Cut,
+    ) !?Segment {
+        const kept = f.kept.groups[at];
+        if (!kept.sound or plan.mode == .raw) {
+            const g = try f.groupLeft(a, at, n, len, plan, cuts) orelse return null;
+            return g.segment;
+        }
+        const also: ?u32 = if (plan.best_first) |by| @intCast(by.column.index()) else null;
+        if (also == null and cuts.len == 0) return .{ .n = n, .rows = try kept.count() };
+        const some = try f.judged(a, at, n, also, cuts);
+        return if (some.judge(cuts) == .none) null else some;
+    }
+
+    /// Row group `at` with no more entries than it takes to judge it by `cuts`, and to look at column `also`.
+    pub fn judged(f: *const Footer, a: A, at: usize, n: usize, also: ?u32, cuts: []const C.Cut) !Segment {
+        var on: std.ArrayList(u32) = .empty;
+        for (f.kept.columns) |id| {
+            const asked = also == id or for (cuts) |cut| {
+                if (cut == .column and cut.column.id.index() == id) break true;
+            } else false;
+            if (asked) try on.append(a, id);
+        }
+        const rg = try a.create(schema.RowGroup);
+        rg.* = try f.kept.group(a, f.meta, at, on.items);
+        return .{ .n = n, .rows = try f.kept.groups[at].count(), .footer = .{ .meta = f.meta, .rg = rg } };
     }
 };
 
@@ -140,6 +172,7 @@ pub fn forOpen(
     brief: A,
     seen: ?@import("snapshot.zig").File,
     bytes: anyerror![]const u8,
+    len: usize,
     plan: C.ReadPlan,
     cuts: []const C.Cut,
 ) !Footer {
@@ -150,7 +183,7 @@ pub fn forOpen(
     };
     const ids = try wanted(a, plan, cuts, described);
     if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
-    return .read(a, brief, described, try bytes, ids);
+    return .read(a, brief, described, try bytes, len, ids);
 }
 
 /// The columns whose footer entries a read asks for, ascending. A raw copy takes them all.
@@ -179,6 +212,10 @@ pub const Group = struct {
     bytes: i64,
     /// One after another, by column.
     entries: []const u8,
+    /// Where each of them ends.
+    ends: []const u32,
+    /// All of them say where their chunk is, and it is inside the file.
+    sound: bool,
 
     pub fn count(g: Group) error{BadMetadata}!usize {
         return std.math.cast(usize, g.rows) orelse error.BadMetadata;
@@ -193,9 +230,9 @@ pub const Kept = struct {
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
 
-    /// Read `bytes`, a footer without its trailer. What stays comes from `a`, also the copies of entries, so `bytes`
-    /// may go. A row group is parsed in memory from `brief`, which gets all of it back.
-    pub fn read(a: A, brief: A, bytes: []const u8, columns: []const u32) !Kept {
+    /// Read `bytes`, the footer of a file of `len` bytes, without its trailer. What stays comes from `a`, also the
+    /// copies of entries, so `bytes` may go. A row group is parsed in memory from `brief`, which gets all of it back.
+    pub fn read(a: A, brief: A, bytes: []const u8, len: usize, columns: []const u32) !Kept {
         var file_arena: std.heap.ArenaAllocator = .init(brief);
         defer file_arena.deinit();
         const file = file_arena.allocator();
@@ -203,7 +240,7 @@ pub const Kept = struct {
         defer group_arena.deinit();
 
         var meta = empty;
-        var pass: Pass = .{ .a = a, .arena = &group_arena, .columns = columns };
+        var pass: Pass = .{ .a = a, .arena = &group_arena, .len = len, .columns = columns };
         var reader: thrift.Reader = .init(bytes);
         reader.readStructBegin();
         // Lists that come before the schema, which writers don't do, have to wait for it.
@@ -240,16 +277,13 @@ pub const Kept = struct {
         const leaves = own.leaf_index.?.leaves.items;
         const all = try a.alloc(schema.ColumnChunk, leaves.len);
         @memset(all, .{ .file_path = null, .file_offset = 0, .meta_data = null });
-        var reader: thrift.Reader = .init(kept.entries);
         var left = columns;
-        for (k.columns) |id| {
+        for (k.columns, 0..) |id, i| {
             if (left.len == 0) break;
-            if (left[0] != id) {
-                reader.skip(.Struct) catch |err| return damaged(err);
-                continue;
-            }
+            if (left[0] != id) continue;
             left = left[1..];
             counts.add(.footer_entries);
+            var reader: thrift.Reader = .init(kept.entries[if (i == 0) 0 else kept.ends[i - 1]..kept.ends[i]]);
             const chunk = &all[id];
             schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
             const cm = if (chunk.meta_data) |*cm| cm else continue;
@@ -273,6 +307,7 @@ pub const Kept = struct {
 const Pass = struct {
     a: A,
     arena: *std.heap.ArenaAllocator,
+    len: usize,
     columns: []const u32,
     leaves: ?metadata.LeafPaths = null,
     groups: std.ArrayList(Group) = .empty,
@@ -298,11 +333,27 @@ const Pass = struct {
         try metadata.checkRowGroupFields(&rg, &p.rows);
         try p.leaves.?.reconcile(brief, &rg);
         const parts = try brief.alloc([]const u8, p.columns.len);
-        for (parts, p.columns) |*to, id| {
+        const ends = try p.a.alloc(u32, p.columns.len);
+        var end: usize = 0;
+        var sound = true;
+        for (parts, ends, p.columns) |*to, *at, id| {
             if (id >= entries.items.len) return error.BadColumn;
             to.* = entries.items[id];
+            end += to.len;
+            at.* = std.math.cast(u32, end) orelse return error.BadMetadata;
+            const cm = if (rg.columns.items[id].meta_data) |*cm| cm else {
+                sound = false;
+                continue;
+            };
+            if (chunkRange(cm, p.len) == null) sound = false;
         }
-        return .{ .rows = rg.num_rows, .bytes = rg.total_byte_size, .entries = try std.mem.concat(p.a, u8, parts) };
+        return .{
+            .rows = rg.num_rows,
+            .bytes = rg.total_byte_size,
+            .entries = try std.mem.concat(p.a, u8, parts),
+            .ends = ends,
+            .sound = sound,
+        };
     }
 };
 
@@ -321,7 +372,7 @@ const footerOf = metadata.footerOf;
 
 fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     const whole = metadata.openFooter(a, footer) catch |err| {
-        const got = Kept.read(a, t.allocator, footer, &.{});
+        const got = Kept.read(a, t.allocator, footer, 1 << 40, &.{});
         if (err == error.OutOfMemory) return err;
         try t.expectError(err, got);
         return false;
@@ -332,7 +383,7 @@ fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     }
     // A copy that goes at once: nothing kept may point into it.
     const brief = try t.allocator.dupe(u8, footer);
-    const kept = Kept.read(a, t.allocator, brief, ids.items) catch |err| {
+    const kept = Kept.read(a, t.allocator, brief, 1 << 40, ids.items) catch |err| {
         t.allocator.free(brief);
         return err;
     };
@@ -417,7 +468,7 @@ test "spine read: a damaged footer is refused with the columns nobody reads" {
         if (harm == .encrypted) footer = try std.mem.concat(a, u8, &.{ footer[0 .. footer.len - 1], secret });
         const want = if (metadata.openFooter(a, footer)) |_| return error.TestUnexpectedResult else |err| err;
         for ([_][]const u32{ &.{}, &.{0} }) |columns| {
-            try t.expectError(want, Kept.read(a, t.allocator, footer, columns));
+            try t.expectError(want, Kept.read(a, t.allocator, footer, 1 << 40, columns));
         }
     }
 }
@@ -430,6 +481,6 @@ test "spine read: a footer cut short anywhere is refused, and gives back all it 
     const footer = try footerOf(bytes);
     for (0..footer.len) |n| {
         const want = if (metadata.openFooter(a, footer[0..n])) |_| return error.TestUnexpectedResult else |err| err;
-        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], &.{0}));
+        try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}));
     }
 }

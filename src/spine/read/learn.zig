@@ -65,7 +65,7 @@ pub fn footerOf(
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);
         defer brief.free(bytes);
-        return .read(a, brief, described, bytes, columns);
+        return .read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns);
     }
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
@@ -85,7 +85,7 @@ fn readMapped(
     file: []const u8,
     columns: []const u32,
 ) !Footer {
-    return .read(a, brief, described, try metadata.footerOf(file), columns);
+    return .read(a, brief, described, try metadata.footerOf(file), file.len, columns);
 }
 
 /// The footer of remote path `i`, without its trailer, from the version that describe saw. It is a block of its own from

@@ -35,8 +35,13 @@ pub fn restate(ctx: ?*anyopaque, a: A, src: C.Source, id: usize, how: anytype) !
         const rg = try footer.kept.group(a, footer.meta, n, footer.kept.columns);
         if (rg.columns.items[id].meta_data) |*cm| if (cm.statistics) |*st| how.change(n, st);
         var out: thrift.Writer = .init(a);
-        for (footer.kept.columns) |one| try rg.columns.items[one].write(&out);
+        const ends = try a.alloc(u32, footer.kept.columns.len);
+        for (footer.kept.columns, ends) |one, *end| {
+            try rg.columns.items[one].write(&out);
+            end.* = @intCast(out.bytes().len);
+        }
         group.entries = out.bytes();
+        group.ends = ends;
     }
     footer.kept.groups = groups;
 }

@@ -508,11 +508,11 @@ pub fn open(
             const ready = one.footer != null and one.footer.?.has(ids);
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
             defer lease.allocator.free(bytes);
-            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, plan, cuts);
+            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts);
         } else {
             f.object, const bytes = try store.Object.open(t, a, lease.allocator, addr, pinned, 0);
             defer lease.allocator.free(bytes);
-            f.footer = try footers.forOpen(a, lease.allocator, null, bytes, plan, cuts);
+            f.footer = try footers.forOpen(a, lease.allocator, null, bytes, f.object.len, plan, cuts);
         }
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);

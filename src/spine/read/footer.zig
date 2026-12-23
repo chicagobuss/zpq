@@ -9,6 +9,7 @@ const P = @import("parquet.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 const writers = @import("../../core/parquet/writer_statistics.zig");
 const A = std.mem.Allocator;
 
@@ -19,7 +20,7 @@ pub fn schemaOf(a: A, bytes: []const u8, like: ?*const schema.FileMetaData) !sch
     reader.readStructBegin();
     var spelled: ?[]const u8 = null;
     const end = while (true) {
-        const at = reader.pos;
+        const at = reader;
         const field = reader.readFieldBegin() catch |err| return damaged(err);
         if (field.type == .Stop or field.id == 4 and spelled != null) break at;
         const from = reader.pos;
@@ -29,17 +30,37 @@ pub fn schemaOf(a: A, bytes: []const u8, like: ?*const schema.FileMetaData) !sch
         spelled = if (spelled == null and field.type == .List) bytes[from..reader.pos] else "";
     };
     if (like) |other| if (spelled) |text| {
-        if (text.len > 0 and std.mem.eql(u8, text, other.schema_bytes)) return other.*;
+        if (text.len > 0 and std.mem.eql(u8, text, other.schema_bytes)) {
+            try encryptedFirst(other, end);
+            return other.*;
+        }
     };
     // What is parsed points into its text, which ends here.
-    var own: thrift.Reader = .init(try std.mem.concat(a, u8, &.{ bytes[0..end], &.{0} }));
+    var own: thrift.Reader = .init(try std.mem.concat(a, u8, &.{ bytes[0..end.pos], &.{0} }));
     own.readStructBegin();
     var meta = empty;
     while (meta.readFields(a, &own) catch |err| return damaged(err)) own.skip(.List) catch |err| return damaged(err);
     if (meta.encrypted) return error.EncryptedFile;
     try metadata.checkFileFields(&meta);
     try meta.indexLeaves(a);
+    try encryptedFirst(&meta, end);
     return meta;
+}
+
+/// That a file is encrypted is said before anything about its types. It comes behind the row groups, too far to look for
+/// it always, and `Kept.read` does see it. But a query that uses a type we can't handle doesn't get that far.
+fn encryptedFirst(meta: *const schema.FileMetaData, rest: thrift.Reader) !void {
+    var leaves: schema.LeafIterator = .init(meta.schema.items);
+    while (leaves.next()) |leaf| {
+        if (leaf.max_rep > 0 or meaningOf(leaf.element) == null) break;
+    } else return;
+    var reader = rest;
+    while (true) {
+        const field = reader.readFieldBegin() catch |err| return damaged(err);
+        if (field.type == .Stop) return;
+        if (field.id == 8 or field.id == 9) return error.EncryptedFile;
+        reader.skip(field.type) catch |err| return damaged(err);
+    }
 }
 
 const empty: schema.FileMetaData = .{
@@ -109,7 +130,8 @@ pub fn forOpen(
 pub fn wanted(a: A, plan: C.ReadPlan, cuts: []const C.Cut, meta: *const schema.FileMetaData) ![]const u32 {
     const need = try a.alloc(bool, metadata.leafCount(meta));
     @memset(need, plan.mode == .raw);
-    for (plan.columns) |id| {
+    for (plan.columns) |slot| {
+        const id = slot.column;
         if (id.index() >= need.len) return error.BadColumn;
         need[id.index()] = true;
     }

@@ -370,3 +370,19 @@ test "spine read: conflicting column types across files are marked as mismatch" 
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Unsupported.Reason.mismatch, src.unsupported[0].reason);
 }
+
+test "spine read: that a file is encrypted is said before anything about its types" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "columns", "footer", "plaintext" }) |name| {
+        const file = try std.fmt.allocPrint(arena.allocator(), "ci/fixtures/parquet/format_encrypted_{s}.parquet", .{name});
+        const src = describe(null, arena.allocator(), t.allocator, file) catch |err| {
+            try t.expectEqual(error.EncryptedFile, err);
+            continue;
+        };
+        // One whose types are all known to us is looked at in full once a query reads it.
+        try t.expectEqual(0, src.unsupported.len);
+        try t.expectError(error.EncryptedFile, learn.learn(null, arena.allocator(), t.allocator, src, &.{}));
+    }
+}

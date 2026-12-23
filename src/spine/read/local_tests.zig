@@ -4,6 +4,10 @@ const read = @import("../read.zig");
 const t = std.testing;
 const lease = C.Lease{ .allocator = t.allocator, .bytes = 16 << 20 };
 const file = "ci/fixtures/parquet/column_order.parquet";
+fn between(id: C.Id, lower: i64, upper: ?i64) C.Cut {
+    const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
+    return .{ .column = .{ .id = id, .set = .{ .range = range }, .keep_null = false } };
+}
 test "spine read: local projection, resume, pause, independent workers and repeated files" {
     const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = 0, .columns = &.{ 1, 0 } }, 2, .{});
     defer r.deinit();
@@ -54,7 +58,10 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
 }
 
 test "spine read: text candidate holes preserve the physical cursor" {
-    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, .{ .source = 0, .columns = &.{ 1, 0 }, .key = 0 }, 1, .{ .text_keys = &.{"a"} });
+    const wait: C.Cut = .{ .after_seal = .{ .producer = 0, .target = .{ .column = 0 } } };
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{ 1, 0 }, .cuts = &.{wait} };
+    const key = [_]C.Cut{.{ .column = .{ .id = 0, .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } }};
+    const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, .{ .cuts = &key });
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -95,8 +102,8 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const frame = @import("../../core/parquet/frame.zig");
     const fast = @import("../../core/writer/fastpath.zig");
     const src = C.Source{ .name = file, .schema = &.{} };
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{1}, .key = 1, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, .{ .lower = 1, .upper = 3 });
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{1}, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(1, 1, 3)} });
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));
@@ -115,7 +122,7 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     try t.expect(try r.segment(0, 1, 0));
     try t.expect(try r.nextTile(0, .{}) == null);
 
-    const boundary = try read.open(null, lease, src, plan, 1, .{ .lower = 2 });
+    const boundary = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(1, 2, null)} });
     defer boundary.deinit();
     defer boundary.close();
     try t.expect(try boundary.segment(0, 0, 0));
@@ -126,8 +133,8 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
 
 test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
-    const plan = C.ReadPlan{ .source = 0, .columns = &.{0}, .key = 0, .mode = .raw };
-    const r = try read.open(null, lease, src, plan, 1, .{ .lower = std.math.minInt(i64) });
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{0}, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, .{ .cuts = &.{between(0, std.math.minInt(i64), null)} });
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0, 0));

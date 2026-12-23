@@ -3,6 +3,8 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const scan = @import("../../core/csv/scan.zig");
 const types = @import("../../core/csv/types.zig");
+const Segment = @import("cuts.zig").Segment;
+const Cuts = @import("cuts.zig").Cuts;
 const A = std.mem.Allocator;
 
 pub const Batch = struct {
@@ -38,11 +40,14 @@ pub const Batch = struct {
         if (rows > 0) try list.append(a, .{ .bytes = bytes[start..], .rows = rows, .schema = schema });
         return list.items;
     }
-    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, from: usize) !C.Offer {
+    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, segment: Segment, from: usize, cuts: Cuts) !C.Offer {
         if (plan.mode == .raw) return error.UnsupportedFormat;
         const n = b.rows - from;
         // split already framed and counted every record, including quoted newlines.
-        if (plan.columns.len == 0) return .{ .tile = .{ .columns = &.{}, .first = from, .len = n } };
+        if (plan.columns.len == 0) {
+            const keep = try segment.lanes(a, plan, &.{}, from, n, cuts);
+            return .{ .tile = .{ .columns = &.{}, .first = from, .len = n, .keep = keep } };
+        }
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (plan.columns, cols) |id, *col| {
             if (id >= b.schema.len) return error.BadColumn;
@@ -72,7 +77,7 @@ pub const Batch = struct {
                         .boolean => |x| @constCast(x)[i] = types.parseBool(v.bytes) orelse return error.BadBool,
                         .double => |x| @constCast(x)[i] = types.parseFloat(v.bytes) orelse return error.BadDouble,
                         .text => |x| @constCast(x)[i] = if (v.quoted) try a.dupe(u8, v.bytes) else v.bytes,
-                        .dictionary => unreachable,
+                        .dictionary, .omitted => unreachable,
                     }
                 };
             }
@@ -83,6 +88,7 @@ pub const Batch = struct {
             }
         }
         if (row != b.rows) return error.CsvWidth;
-        return .{ .tile = .{ .columns = cols, .len = n, .first = from } };
+        const keep = try segment.lanes(a, plan, cols, from, n, cuts);
+        return .{ .tile = .{ .columns = cols, .len = n, .first = from, .keep = keep } };
     }
 };

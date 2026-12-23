@@ -127,10 +127,10 @@ const State = struct {
         return any;
     }
     fn narrow(r: *State, fb: C.Feedback) void {
-        if (fb.lower == null and fb.upper == null and fb.membership == null) return;
+        if (fb.cuts.len == 0) return;
         for (r.pieces) |*p| {
             if (p.state == .borrowed or p.state == .done or p.skip) continue;
-            if (!p.group.skip(r.plan.key, fb)) continue;
+            if (p.group.segment.judge(&.{fb.cuts}) != .none) continue;
             p.skip = true;
             if (p.active == 0) r.release(p);
         }
@@ -250,7 +250,8 @@ const State = struct {
                 p.state = .borrowed;
                 w.borrowed = true;
                 r.lock.unlock(io);
-                const offer = p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, r.initial, fb);
+                const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
+                const offer = p.group.offer(w.scratch.allocator(), r.plan, p.bytes, w.from, &cuts);
                 r.lock.lockUncancelable(io);
                 return offer catch |err| {
                     // Nothing was handed out, so the piece can be decoded again.
@@ -288,8 +289,8 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
         const meta = try a.create(schema.FileMetaData);
         const obj = try remote.Object.open(t, a, path, meta);
         for (meta.row_groups.items) |*rg| {
-            const group = try Group.init(meta, rg, obj.len, plan);
-            const skip = rg.num_rows == 0 or group.skip(plan.key, initial);
+            const group = try Group.init(meta, pieces.items.len, rg, obj.len, plan);
+            const skip = rg.num_rows == 0 or group.segment.judge(&.{initial.cuts}) == .none;
             try pieces.append(a, .{ .object = obj, .group = group, .state = if (skip) .done else .pending });
         }
     }

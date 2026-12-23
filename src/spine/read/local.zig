@@ -5,9 +5,10 @@ const parse = @import("../../core/scan/footers.zig").parseFooter;
 const schema = @import("../../core/schema.zig");
 const P = @import("parquet.zig");
 const Batch = @import("csv.zig").Batch;
+const Segment = @import("cuts.zig").Segment;
 const Arena = std.heap.ArenaAllocator;
 const File = struct { path: []const u8, map: fs.Mapped, meta: schema.FileMetaData, batches: ?[]const Batch = null };
-const Piece = struct { file: *const File, group: P.Group = undefined, csv: ?Batch = null };
+const Piece = struct { file: *const File, segment: Segment, group: P.Group = undefined, csv: ?Batch = null };
 const Worker = struct {
     scratch: Arena,
     n: usize = 0,
@@ -37,9 +38,7 @@ const Local = struct {
         if (n >= r.pieces.len or r.closed.load(.acquire)) return false;
         const w = &r.workers[id];
         const p = &r.pieces[n];
-        if (p.csv) |b| {
-            if (row > b.rows) return error.BadCursor;
-        } else if (row > p.group.rg.num_rows) return error.BadCursor;
+        if (row > p.segment.rows) return error.BadCursor;
         w.n = n;
         w.from = @intCast(row);
         w.offered = false;
@@ -53,16 +52,15 @@ const Local = struct {
         w.offered = true;
         if (fb.stop or done or r.closed.load(.acquire) or r.paused.load(.acquire)) return null;
         const p = &r.pieces[w.n];
-        if (p.csv) |b| {
-            if (w.from == b.rows) return null;
-            try p.file.map.intact(p.file.path);
-            return try b.offer(w.scratch.allocator(), r.plan, w.from);
-        }
-        const g = p.group;
-        if (w.from == g.rg.num_rows or g.skip(r.plan.key, r.initial) or g.skip(r.plan.key, fb)) return null;
+        if (w.from == p.segment.rows) return null;
+        const cuts = [_][]const C.Cut{ r.initial.cuts, fb.cuts };
+        if (p.segment.judge(&cuts) == .none) return null;
         try p.file.map.intact(p.file.path);
+        const a = w.scratch.allocator();
+        if (p.csv) |b| return try b.offer(a, r.plan, p.segment, w.from, &cuts);
+        const g = p.group;
         const bytes = p.file.map.bytes[g.bytes.start..][0..g.bytes.len];
-        return try g.offer(w.scratch.allocator(), r.plan, bytes, w.n, w.from, r.initial, fb);
+        return try g.offer(a, r.plan, bytes, w.from, &cuts);
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         get(ctx).paused.store(on, .release);
@@ -106,13 +104,14 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
     for (files) |*f| {
         if (f.batches) |bs| {
             for (bs) |b| {
-                r.pieces[i] = .{ .file = f, .csv = b };
+                r.pieces[i] = .{ .file = f, .csv = b, .segment = .{ .n = i, .rows = b.rows } };
                 i += 1;
             }
             continue;
         }
         for (f.meta.row_groups.items) |*rg| {
-            r.pieces[i] = .{ .file = f, .group = try P.Group.init(&f.meta, rg, f.map.bytes.len, plan) };
+            const g = try P.Group.init(&f.meta, i, rg, f.map.bytes.len, plan);
+            r.pieces[i] = .{ .file = f, .group = g, .segment = g.segment };
             i += 1;
         }
     }

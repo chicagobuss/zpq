@@ -1,0 +1,271 @@
+//! What is known about a segment's rows and the plan's cuts before reading them, and the lanes a cut keeps after. The
+//! trust, NULL and NaN rules are `prune.zig`'s: each cut becomes the comparisons it stands for, so a rule fixed there
+//! holds here too.
+const std = @import("std");
+const C = @import("../contract.zig");
+const schema = @import("../../core/schema.zig");
+const stats = @import("../../core/parquet/statistics.zig");
+const prune = @import("../../core/filter/prune.zig");
+const ast = @import("../../core/filter/ast.zig");
+const A = std.mem.Allocator;
+
+/// `none`: no row passes. `every`: all rows do. `some`: only the rows can tell.
+pub const Verdict = enum {
+    none,
+    some,
+    every,
+
+    pub fn both(a: Verdict, b: Verdict) Verdict {
+        return @fromBackingInt(@min(@backingInt(a), @backingInt(b)));
+    }
+    fn either(a: Verdict, b: Verdict) Verdict {
+        return @fromBackingInt(@max(@backingInt(a), @backingInt(b)));
+    }
+};
+
+/// What `open` was given, and what later feedback adds. All of them hold together.
+pub const Cuts = []const []const C.Cut;
+
+/// One segment before it is read. CSV has no footer, so there only positions and empty sets decide.
+pub const Segment = struct {
+    n: usize,
+    rows: usize,
+    footer: ?Footer = null,
+
+    /// All cuts together. The driver resolves `after_seal`; until then it restricts nothing.
+    pub fn judge(s: Segment, cuts: Cuts) Verdict {
+        var out: Verdict = .every;
+        for (cuts) |list| for (list) |cut| {
+            out = out.both(switch (cut) {
+                .column => |c| if (s.footer) |f| f.column(c) else if (c.set == .none and !c.keep_null) .none else .some,
+                .positions => |all| blk: {
+                    const here = within(all, s.n).len;
+                    break :blk if (here == 0) .none else if (here == s.rows) .every else .some;
+                },
+                .after_seal => .some,
+            });
+            if (out == .none) return .none;
+        };
+        return out;
+    }
+
+    /// Which of the `len` lanes from row `from` on the cuts keep; empty for all. Positions keep exactly their rows.
+    /// Keys the plan waited for (a second read's candidates) are applied here too, since no filter after the reader
+    /// knows them. Any other column cut repeats a predicate that is evaluated later.
+    pub fn lanes(
+        s: Segment,
+        a: A,
+        plan: C.ReadPlan,
+        cols: []const C.Column,
+        from: usize,
+        len: usize,
+        cuts: Cuts,
+    ) ![]const u64 {
+        var keep: []u64 = &.{};
+        for (cuts) |list| for (list) |cut| switch (cut) {
+            .positions => |all| {
+                const bits = try a.alloc(u64, (len + 63) / 64);
+                @memset(bits, 0);
+                for (within(all, s.n)) |p| {
+                    if (p.row >= s.rows) return error.BadPosition;
+                    if (p.row >= from and p.row - from < len) set(bits, @intCast(p.row - from));
+                }
+                keep = both(keep, bits);
+            },
+            .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
+                const col = cols[std.mem.indexOfScalar(C.Id, plan.columns, c.id) orelse continue];
+                if (col.data == .omitted) continue;
+                keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
+            },
+            .after_seal => {},
+        };
+        return keep;
+    }
+};
+
+fn within(all: []const C.Position, n: usize) []const C.Position {
+    const S = struct {
+        fn order(segment: usize, p: C.Position) std.math.Order {
+            return std.math.order(segment, p.segment);
+        }
+    };
+    const lo, const hi = std.sort.equalRange(C.Position, all, n, S.order);
+    return all[lo..hi];
+}
+
+fn awaited(plan: C.ReadPlan, id: C.Id) bool {
+    for (plan.cuts) |cut| switch (cut) {
+        .after_seal => |s| if (s.target == .column and s.target.column == id) return true,
+        else => {},
+    };
+    return false;
+}
+
+fn set(bits: []u64, i: usize) void {
+    bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+}
+fn has(bits: []const u64, i: usize) bool {
+    return bits.len == 0 or bits[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0;
+}
+fn both(keep: []u64, more: []u64) []u64 {
+    if (keep.len == 0) return more;
+    for (keep, more) |*k, m| k.* &= m;
+    return keep;
+}
+
+fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64 {
+    const bits = try a.alloc(u64, (len + 63) / 64);
+    @memset(bits, 0);
+    // A dictionary's entries are tested once each, not once per row.
+    const entries: ?[]const u64 = switch (col.data) {
+        .dictionary => |d| try match(a, d.values, &.{}, keys),
+        inline .boolean, .int, .double, .text => |v, tag| blk: {
+            const hits = try match(a, @unionInit(C.Plain, @tagName(tag), v), col.valid, keys);
+            @memcpy(bits, hits);
+            break :blk null;
+        },
+        .omitted => return error.BadColumn,
+    };
+    for (0..len) |i| if (!has(col.valid, i)) {
+        if (keep_null) set(bits, i);
+    } else if (entries) |hits| {
+        if (has(hits, col.data.dictionary.codes[i])) set(bits, i);
+    };
+    return bits;
+}
+
+fn match(a: A, values: C.Plain, valid: []const u64, keys: C.Plain) ![]const u64 {
+    if (std.meta.activeTag(values) != std.meta.activeTag(keys)) return error.BadColumn;
+    switch (values) {
+        inline else => |list, tag| {
+            const wanted = @field(keys, @tagName(tag));
+            // At least one word: `has` reads no words as all set.
+            const bits = try a.alloc(u64, @max(1, (list.len + 63) / 64));
+            @memset(bits, 0);
+            for (list, 0..) |v, i| if (has(valid, i)) for (wanted) |key| if (same(v, key)) {
+                set(bits, i);
+                break;
+            };
+            return bits;
+        },
+    }
+}
+
+/// Equal as group keys are: NaN is one value.
+fn same(x: anytype, y: @TypeOf(x)) bool {
+    return switch (@TypeOf(x)) {
+        C.Text => std.mem.eql(u8, x, y),
+        f64 => x == y or (std.math.isNan(x) and std.math.isNan(y)),
+        else => x == y,
+    };
+}
+
+pub const Footer = struct {
+    meta: *const schema.FileMetaData,
+    rg: *const schema.RowGroup,
+
+    fn column(g: Footer, c: @FieldType(C.Cut, "column")) Verdict {
+        const id: usize = c.id;
+        const values: Verdict = switch (c.set) {
+            .all => g.present(id),
+            .none => .none,
+            .range => |r| switch (r) {
+                inline else => |span| g.end(id, if (span.lower_inclusive) .GtEq else .Gt, span.lower)
+                    .both(g.end(id, if (span.upper_inclusive) .LtEq else .Lt, span.upper)),
+            },
+            .keys => |keys| switch (keys) {
+                inline else => |list| blk: {
+                    var any: Verdict = .none;
+                    for (list) |key| {
+                        any = any.either(g.compare(id, .Eq, key));
+                        if (any != .none) break;
+                    }
+                    break :blk any;
+                },
+            },
+            .membership => |m| g.member(id, m),
+        };
+        // A chunk of nothing but NULLs has no bounds to compare. `every` already rules NULLs out.
+        if (!c.keep_null) return if (g.present(id) == .none) .none else values;
+        if (c.set == .all) return .every;
+        // The values' verdict covers the row group only when it is known to hold no NULL.
+        return switch (g.ask(.{ .null_check = .{ .col_idx = id, .is_not = false } })) {
+            .every => .every,
+            .none => values,
+            .some => .some,
+        };
+    }
+
+    fn present(g: Footer, id: usize) Verdict {
+        return g.ask(.{ .null_check = .{ .col_idx = id, .is_not = true } });
+    }
+
+    fn end(g: Footer, id: usize, op: ast.Operator, value: anytype) Verdict {
+        return if (value) |v| g.compare(id, op, v) else g.present(id);
+    }
+
+    fn compare(g: Footer, id: usize, op: ast.Operator, value: anytype) Verdict {
+        const ty = g.physical(id) orelse return .some;
+        return switch (@TypeOf(value)) {
+            bool => if (ty != .BOOLEAN) .some else g.ask(.{ .boolean = .{ .col_idx = id, .op = op, .value = value } }),
+            C.Text => if (ty != .BYTE_ARRAY)
+                .some
+            else
+                g.ask(.{ .string = .{ .col_idx = id, .op = op, .value = value } }),
+            i64 => switch (ty) {
+                .INT64 => g.ask(.{ .int64 = .{ .col_idx = id, .op = op, .value = value } }),
+                .INT32 => if (std.math.cast(i32, value)) |v|
+                    g.ask(.{ .int32 = .{ .col_idx = id, .op = op, .value = v } })
+                else switch (op) {
+                    // Every INT32 lies on one side of it.
+                    .Eq => .none,
+                    .NotEq => g.present(id),
+                    .Gt, .GtEq => if (value < 0) g.present(id) else .none,
+                    .Lt, .LtEq => if (value > 0) g.present(id) else .none,
+                },
+                else => .some,
+            },
+            f64 => switch (ty) {
+                .DOUBLE => g.ask(.{ .double = .{ .col_idx = id, .op = op, .value = value } }),
+                .FLOAT => g.single(id, op, value),
+                else => .some,
+            },
+            else => comptime unreachable,
+        };
+    }
+
+    /// A tile holds a FLOAT widened, and compares it with the DOUBLE as it is. One that no FLOAT equals lies between
+    /// two, so comparing with the nearer one takes in or leaves out that one by the side it is on.
+    fn single(g: Footer, id: usize, op: ast.Operator, value: f64) Verdict {
+        const near: f32 = @floatCast(value);
+        const o: ast.Operator = if (near == value or std.math.isNan(value)) op else switch (op) {
+            .Eq => return .none,
+            .NotEq => return .some,
+            .Gt, .GtEq => if (near > value) .GtEq else .Gt,
+            .Lt, .LtEq => if (near < value) .LtEq else .Lt,
+        };
+        return g.ask(.{ .float = .{ .col_idx = id, .op = o, .value = near } });
+    }
+
+    fn member(g: Footer, id: usize, m: C.Membership) Verdict {
+        if (g.physical(id) == null) return .some;
+        const path = g.rg.columns.items[id].meta_data.?.path_in_schema.items;
+        const elem = g.meta.storedSchema(path) orelse return .some;
+        if (!stats.signedIntOrder(elem.element)) return .some;
+        const r = prune.integerRange(g.rg, id, g.meta) orelse return .some;
+        return if (m.mayContain(r[0], r[1])) .some else .none;
+    }
+
+    fn physical(g: Footer, id: usize) ?schema.Type {
+        if (id >= g.rg.columns.items.len) return null;
+        return (g.rg.columns.items[id].meta_data orelse return null).type;
+    }
+
+    fn ask(g: Footer, leaf: ast.Filter) Verdict {
+        return switch (prune.pruneRowGroup(g.rg, leaf, g.meta)) {
+            .skip => .none,
+            .always_match => .every,
+            .keep, .unknown => .some,
+        };
+    }
+};

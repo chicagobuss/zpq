@@ -38,7 +38,7 @@ const Fixture = struct {
 const fields: C.Schema = &.{.{ .name = "id", .ty = .int }};
 const source = C.Source{ .name = url, .schema = fields, .replayable = true };
 fn plan(segments: usize) C.ReadPlan {
-    return .{ .source = 0, .columns = &.{0}, .key = 0, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 }, .pressure = .serial_once };
+    return .{ .source = 0, .columns = &.{0}, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 } };
 }
 
 // The file has eight groups. In group g, row j holds 16*j + 2*g.
@@ -63,12 +63,10 @@ const Count = struct {
             _ = s.count.fetchAdd(@intCast(x.len), .monotonic);
             const seen = s.seen.fetchOr(bit, .acq_rel);
             if (seen & bit != 0) return error.Replayed;
-            var reply = C.Reply{ .tight = x.segment == 0 };
-            if (seen | bit != 255) return reply;
+            if (seen | bit != 255) return .{};
             s.result[0] = s.count.load(.monotonic);
             s.columns[0] = .{ .data = .{ .int = &s.result } };
-            reply.output = .{ .tile = .{ .len = 1, .columns = &s.columns } };
-            return reply;
+            return .{ .output = .{ .tile = .{ .len = 1, .columns = &s.columns } } };
         }
     };
     fn start(_: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) !C.Store {
@@ -183,4 +181,30 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     }
     try t.expectEqual(4000, rows);
     try t.expectEqual(before, f.server.gets);
+}
+
+test "spine read: S3 fetches only the row groups that every cut, first or later, leaves" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    // Group g holds 2g to 7984 + 2g: the first cut leaves 1 to 7, the second 0 to 5, and the later one not 1.
+    const first = [_]C.Cut{ within(7986, null), within(null, 11) };
+    const later = [_]C.Cut{within(7988, null)};
+    const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
+    const r = try read.open(&f.transport, lease, source, plan(8), 1, .{ .cuts = &first });
+    defer r.deinit();
+    defer r.close();
+    const before = f.server.gets;
+    for (0..8) |i| {
+        try t.expect(try r.segment(0, i, 0));
+        const got = try r.nextTile(0, .{ .cuts = &later });
+        try t.expectEqual(i >= 2 and i <= 5, got != null);
+        if (got) |x| try t.expectEqual(@as(i64, @intCast(2 * i)), x.tile.columns[0].data.int[0]);
+        try t.expect(try r.nextTile(0, .{}) == null);
+    }
+    try t.expectEqual(4, f.server.gets - before);
+}
+fn within(lower: ?i64, upper: ?i64) C.Cut {
+    const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
+    return .{ .column = .{ .id = 0, .set = .{ .range = range }, .keep_null = false } };
 }

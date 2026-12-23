@@ -7,13 +7,33 @@ const C = @import("../contract.zig");
 const R = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
+const NONE: u32 = std.math.maxInt(u32);
+const dense_span_max: u64 = 1 << 24;
+const bits_span_max: u64 = 1 << 24;
+
 pub const Bucket = struct {
     hash: u64 = 0,
     first_pos: u32 = 0,
     count: u32 = 0,
 };
 
-/// Read-only hash index over build rows ordered by input `Position`.
+const Slot = struct {
+    head: u32 = NONE,
+    count: u32 = 0,
+};
+
+const Dense = struct {
+    lo: i64,
+    span: u64,
+    slots: []Slot,
+    bits: []u64,
+};
+
+const HashPart = struct {
+    buckets: []Bucket,
+};
+
+/// Read-only index over build rows ordered by input `Position`.
 /// Borrows `schema` from the plan (which outlives every step) and owns all
 /// materialized storage inside `arena`.
 pub const JoinIndex = struct {
@@ -24,25 +44,30 @@ pub const JoinIndex = struct {
     key_count: usize,
     row_count: usize,
     non_null_key_rows: usize,
+    distinct_keys: usize,
     has_null_key: bool,
     /// Always carries `schema.len` typed columns (even at 0 rows) so LEFT JOIN
     /// can gather NULL-padded rows without a separate empty-build path.
     payload_tile: C.Tile,
     key_tile: C.Tile,
     tile_storage: [1]C.Tile,
-    buckets: []Bucket,
+    next: []u32,
     order: []u32,
+    dense: ?Dense = null,
+    parts: []HashPart = &.{},
     key_set: C.KeySet = .all,
+    filled: std.atomic.Value(usize) = .init(0),
+    workers: usize = 1,
 
-    pub fn build(
+    pub fn create(
         alloc: Allocator,
         schema: C.Schema,
         key_count: usize,
-        payload: *const R.RowSet,
-        keys: ?*const R.RowSet,
-        perm: []const usize,
+        payload_tile: C.Tile,
+        key_tile: C.Tile,
+        workers: usize,
     ) !*JoinIndex {
-        const row_count = perm.len;
+        const row_count = payload_tile.len;
         if (row_count > std.math.maxInt(u32)) return error.TooManyBuildRows;
 
         const idx = try alloc.create(JoinIndex);
@@ -55,147 +80,282 @@ pub const JoinIndex = struct {
             .key_count = key_count,
             .row_count = row_count,
             .non_null_key_rows = 0,
+            .distinct_keys = 0,
             .has_null_key = false,
-            .payload_tile = .{ .columns = &.{}, .len = 0 },
-            .key_tile = .{ .columns = &.{}, .len = 0 },
-            .tile_storage = .{.{ .columns = &.{}, .len = 0 }},
-            .buckets = &.{},
+            .payload_tile = payload_tile,
+            .key_tile = key_tile,
+            .tile_storage = .{payload_tile},
+            .next = &.{},
             .order = &.{},
+            .workers = @max(workers, 1),
         };
         errdefer idx.arena.deinit();
 
-        const a = idx.arena.allocator();
-        idx.payload_tile = try R.gather(a, .{ .set = payload }, .{ .rows = perm }, .{});
-        idx.tile_storage = .{idx.payload_tile};
         if (row_count == 0) {
             idx.key_set = .none;
             return idx;
         }
+        if (key_tile.columns.len != key_count) return error.KeyCountMismatch;
 
-        const kset = keys orelse return error.KeyCountMismatch;
-        idx.key_tile = try R.gather(a, .{ .set = kset }, .{ .rows = perm }, .{});
-        idx.key_types = try a.alloc(C.Lane, idx.key_tile.columns.len);
-        for (idx.key_tile.columns, idx.key_types) |kc, *dst| dst.* = R.columnType(kc);
+        const a = idx.arena.allocator();
+        idx.key_types = try a.alloc(C.Lane, key_tile.columns.len);
+        for (key_tile.columns, idx.key_types) |kc, *dst| dst.* = R.columnType(kc);
 
-        // Group non-NULL keys preserving ascending build input order.
-        const Group = struct {
-            hash: u64 = 0,
-            rep: u32 = 0,
-            tail: u32 = 0,
-            count: u32 = 0,
-            used: bool = false,
+        idx.next = try a.alloc(u32, row_count);
+        @memset(idx.next, NONE);
+
+        if (idx.wantDense()) {
+            try idx.allocDense();
+        } else {
+            try idx.allocHash();
+        }
+        return idx;
+    }
+
+    fn wantDense(self: *const JoinIndex) bool {
+        if (!self.isSingleIntKey()) return false;
+        const bounds = keyBounds(self.key_tile.columns[0], self.row_count) orelse return false;
+        const span = bounds.span;
+        if (span == 0 or span > dense_span_max) return false;
+        return span <= @as(u64, self.row_count) * 4 or span <= 65536;
+    }
+
+    fn allocDense(self: *JoinIndex) !void {
+        const a = self.arena.allocator();
+        const bounds = keyBounds(self.key_tile.columns[0], self.row_count).?;
+        const nslots: usize = @intCast(bounds.span);
+        const slots = try a.alloc(Slot, nslots);
+        @memset(slots, .{});
+        const nwords = (nslots + 63) / 64;
+        const bits = try a.alloc(u64, nwords);
+        @memset(bits, 0);
+        self.dense = .{ .lo = bounds.lo, .span = bounds.span, .slots = slots, .bits = bits };
+        self.has_null_key = bounds.has_null;
+        self.non_null_key_rows = bounds.non_null;
+    }
+
+    fn allocHash(self: *JoinIndex) !void {
+        const a = self.arena.allocator();
+        const p = std.math.ceilPowerOfTwo(usize, self.workers) catch return error.OutOfMemory;
+        self.parts = try a.alloc(HashPart, p);
+        const per = @max(8, (self.row_count * 2 + p - 1) / p);
+        const bcap = std.math.ceilPowerOfTwo(usize, per) catch return error.OutOfMemory;
+        for (self.parts) |*part| {
+            part.buckets = try a.alloc(Bucket, bcap);
+            @memset(part.buckets, .{});
+        }
+        const ksrc: R.Source = .{ .columns = self.key_tile.columns };
+        var hashes: R.Hashes = .{ .source = ksrc, .len = self.row_count };
+        for (0..self.row_count) |r| {
+            if (hashes.at(r) == null) self.has_null_key = true else self.non_null_key_rows += 1;
+        }
+    }
+
+    /// Fill this worker's share. Dense slices are 64-key aligned; hash workers own `part % workers`.
+    pub fn fill(self: *JoinIndex, worker: usize, workers: usize) void {
+        if (self.row_count != 0) {
+            if (self.dense) |*d| {
+                self.fillDense(d, worker, workers);
+            } else {
+                self.fillHash(worker, workers);
+            }
+        }
+        _ = self.filled.fetchAdd(1, .monotonic);
+    }
+
+    fn fillDense(self: *JoinIndex, d: *Dense, worker: usize, workers: usize) void {
+        const keys = self.key_tile.columns[0];
+        const n = if (workers == 0) 1 else workers;
+        // Own whole 64-key words so two workers never share a slot cache line
+        // or a `.dense` bit word.
+        const nwords = (d.span + 63) / 64;
+        const per = (nwords + n - 1) / n;
+        const w0 = @as(u64, worker) * per;
+        const w1 = @min(nwords, w0 + per);
+        const begin: u64 = w0 * 64;
+        const end: u64 = @min(d.span, w1 * 64);
+        if (begin >= end) return;
+
+        const plain: ?[]const i64 = switch (keys.data) {
+            .int => |s| s,
+            else => null,
         };
-        const grp_cap = std.math.ceilPowerOfTwo(usize, @max(8, row_count * 2)) catch return error.OutOfMemory;
-        const groups = try alloc.alloc(Group, grp_cap);
-        defer alloc.free(groups);
-        @memset(groups, .{});
+        for (0..self.row_count) |r| {
+            const k = if (plain) |ids| blk: {
+                if (!R.valid(keys.valid, r)) continue;
+                break :blk ids[r];
+            } else (R.value(keys, r) orelse continue).int;
+            if (k < d.lo) continue;
+            const off: u64 = @bitCast(k -% d.lo);
+            if (off < begin or off >= end) continue;
+            const slot = &d.slots[@intCast(off)];
+            d.bits[@intCast(off >> 6)] |= @as(u64, 1) << @truncate(off);
+            if (slot.count == 0) {
+                slot.head = @intCast(r);
+                slot.count = 1;
+            } else {
+                var cur = slot.head;
+                while (self.next[cur] != NONE) cur = self.next[cur];
+                self.next[cur] = @intCast(r);
+                slot.count += 1;
+            }
+        }
+    }
 
-        const next = try alloc.alloc(u32, row_count);
-        defer alloc.free(next);
-        const NONE: u32 = std.math.maxInt(u32);
-        @memset(next, NONE);
-
-        const ksrc: R.Source = .{ .columns = idx.key_tile.columns };
+    fn fillHash(self: *JoinIndex, worker: usize, workers: usize) void {
+        const ksrc: R.Source = .{ .columns = self.key_tile.columns };
         const match = R.Source.Matcher.init(ksrc, ksrc, .distinct);
-
-        var num_groups: usize = 0;
-        const mask = grp_cap - 1;
-        var hashes: R.Hashes = .{ .source = ksrc, .len = row_count };
-        for (0..row_count) |r| {
-            const h = hashes.at(r) orelse {
-                idx.has_null_key = true;
-                continue;
-            };
-            idx.non_null_key_rows += 1;
+        var hashes: R.Hashes = .{ .source = ksrc, .len = self.row_count };
+        const n = if (workers == 0) 1 else workers;
+        const p = self.parts.len;
+        for (0..self.row_count) |r| {
+            const h = hashes.at(r) orelse continue;
+            const pi: usize = @intCast(h & (p - 1));
+            if (pi % n != worker) continue;
+            const part = &self.parts[pi];
+            const mask = part.buckets.len - 1;
             var slot: usize = @intCast(h & mask);
             while (true) {
-                const g = &groups[slot];
-                if (!g.used) {
-                    g.* = .{
-                        .hash = h,
-                        .rep = @intCast(r),
-                        .tail = @intCast(r),
-                        .count = 1,
-                        .used = true,
-                    };
-                    num_groups += 1;
+                const b = &part.buckets[slot];
+                if (b.count == 0) {
+                    b.* = .{ .hash = h, .first_pos = @intCast(r), .count = 1 };
                     break;
                 }
-                if (g.hash == h and match.equal(r, g.rep)) {
-                    next[g.tail] = @intCast(r);
-                    g.tail = @intCast(r);
-                    g.count += 1;
+                if (b.hash == h and match.equal(r, b.first_pos)) {
+                    var cur = b.first_pos;
+                    while (self.next[cur] != NONE) cur = self.next[cur];
+                    self.next[cur] = @intCast(r);
+                    b.count += 1;
                     break;
                 }
                 slot = (slot + 1) & mask;
             }
         }
+    }
 
-        // Flatten CSR match lists and compact open-addressed buckets.
-        if (idx.non_null_key_rows > 0) {
-            idx.order = try a.alloc(u32, idx.non_null_key_rows);
-            const bcap = std.math.ceilPowerOfTwo(usize, @max(8, num_groups * 2)) catch return error.OutOfMemory;
-            idx.buckets = try a.alloc(Bucket, bcap);
-            @memset(idx.buckets, .{});
-            const bmask = bcap - 1;
-            var cursor: u32 = 0;
-            for (groups) |g| {
-                if (!g.used) continue;
-                const first_pos = cursor;
-                var cur: u32 = g.rep;
-                while (cur != NONE) : (cur = next[cur]) {
-                    idx.order[cursor] = cur;
-                    cursor += 1;
+    pub fn finish(self: *JoinIndex) !void {
+        if (self.row_count == 0) return;
+        const a = self.arena.allocator();
+        if (self.non_null_key_rows > 0) {
+            if (self.dense) |*d| {
+                var distinct: usize = 0;
+                var dups = false;
+                for (d.slots) |slot| {
+                    if (slot.count == 0) continue;
+                    distinct += 1;
+                    if (slot.count > 1) dups = true;
                 }
-                var slot: usize = @intCast(g.hash & bmask);
-                while (idx.buckets[slot].count != 0) slot = (slot + 1) & bmask;
-                idx.buckets[slot] = .{ .hash = g.hash, .first_pos = first_pos, .count = g.count };
-            }
-        }
-
-        // What a reader of the other side can leave rows out by.
-        if (num_groups == 0) {
-            idx.key_set = .none;
-        } else if (idx.isSingleIntKey()) {
-            const sorted = try alloc.alloc(i64, num_groups);
-            defer alloc.free(sorted);
-            var si: usize = 0;
-            for (groups) |g| {
-                if (!g.used) continue;
-                sorted[si] = idx.key_tile.columns[0].data.int[g.rep];
-                si += 1;
-            }
-            std.mem.sort(i64, sorted, {}, std.sort.asc(i64));
-            const lo = sorted[0];
-            const hi = sorted[sorted.len - 1];
-            const span: u64 = @bitCast(hi -% lo);
-            if (span < std.math.maxInt(u64) and span + 1 == sorted.len) {
-                idx.key_set = .{ .membership = .{ .range = .{ .lo = lo, .hi = hi } } };
-            } else if (span < 65536 and (span / 64 + 1) <= sorted.len) {
-                const n_words: usize = @intCast(span / 64 + 1);
-                const bits = try a.alloc(u64, n_words);
-                @memset(bits, 0);
-                for (sorted) |k| {
-                    const off: usize = @intCast(@as(u64, @bitCast(k -% lo)));
-                    bits[off >> 6] |= @as(u64, 1) << @truncate(off);
+                self.distinct_keys = distinct;
+                // Unique keys keep the build row in `head`. Duplicates still
+                // pack into `order` so a probe can walk one slice.
+                if (dups) {
+                    self.order = try a.alloc(u32, self.non_null_key_rows);
+                    var cursor: u32 = 0;
+                    for (d.slots) |*slot| {
+                        if (slot.count == 0) continue;
+                        const first = cursor;
+                        var cur = slot.head;
+                        while (cur != NONE) : (cur = self.next[cur]) {
+                            self.order[cursor] = cur;
+                            cursor += 1;
+                        }
+                        slot.head = first;
+                    }
                 }
-                idx.key_set = .{ .membership = .{ .dense = .{ .base = lo, .bits = bits } } };
             } else {
-                idx.key_set = .{ .membership = .{ .sorted = try a.dupe(i64, sorted) } };
+                self.order = try a.alloc(u32, self.non_null_key_rows);
+                var cursor: u32 = 0;
+                var distinct: usize = 0;
+                for (self.parts) |*part| {
+                    for (part.buckets) |*b| {
+                        if (b.count == 0) continue;
+                        distinct += 1;
+                        const first = cursor;
+                        var cur = b.first_pos;
+                        while (cur != NONE) : (cur = self.next[cur]) {
+                            self.order[cursor] = cur;
+                            cursor += 1;
+                        }
+                        b.first_pos = first;
+                    }
+                }
+                self.distinct_keys = distinct;
             }
-        } else if (idx.isSingleTextKey()) {
-            const sorted = try a.alloc(C.Text, num_groups);
-            var ti: usize = 0;
-            for (groups) |g| {
-                if (!g.used) continue;
-                sorted[ti] = idx.key_tile.columns[0].data.bytes[g.rep];
-                ti += 1;
-            }
-            std.mem.sortUnstable(C.Text, sorted, {}, C.textBefore);
-            idx.key_set = .{ .keys = .{ .bytes = sorted } };
         }
+        try self.publishKeySet();
+    }
 
-        return idx;
+    fn publishKeySet(self: *JoinIndex) !void {
+        if (self.distinct_keys == 0) {
+            self.key_set = .none;
+            return;
+        }
+        if (self.dense) |d| {
+            if (d.span == self.distinct_keys) {
+                const hi: i64 = @intCast(@as(i128, d.lo) + @as(i128, d.span) - 1);
+                self.key_set = .{ .membership = .{ .range = .{ .lo = d.lo, .hi = hi } } };
+                return;
+            }
+            self.key_set = .{ .membership = .{ .dense = .{ .base = d.lo, .bits = d.bits } } };
+            return;
+        }
+        if (self.isSingleIntKey()) {
+            const bounds = keyBounds(self.key_tile.columns[0], self.row_count) orelse {
+                self.key_set = .all;
+                return;
+            };
+            if (bounds.span > 0 and bounds.span <= bits_span_max) {
+                const a = self.arena.allocator();
+                const nwords: usize = @intCast((bounds.span + 63) / 64);
+                const bits = try a.alloc(u64, nwords);
+                @memset(bits, 0);
+                const keys = self.key_tile.columns[0];
+                for (0..self.row_count) |r| {
+                    const key = R.value(keys, r) orelse continue;
+                    const off: u64 = @bitCast(key.int -% bounds.lo);
+                    bits[@intCast(off >> 6)] |= @as(u64, 1) << @truncate(off);
+                }
+                if (bounds.span == self.distinct_keys) {
+                    const hi: i64 = @intCast(@as(i128, bounds.lo) + @as(i128, bounds.span) - 1);
+                    self.key_set = .{ .membership = .{ .range = .{ .lo = bounds.lo, .hi = hi } } };
+                } else {
+                    self.key_set = .{ .membership = .{ .dense = .{ .base = bounds.lo, .bits = bits } } };
+                }
+                return;
+            }
+            const a = self.arena.allocator();
+            const sorted = try a.alloc(i64, self.distinct_keys);
+            var n: usize = 0;
+            const keys = self.key_tile.columns[0];
+            // Distinct keys in first-seen order, then sort. Probe never reads this list.
+            var seen = std.AutoHashMap(i64, void).init(self.allocator);
+            defer seen.deinit();
+            for (0..self.row_count) |r| {
+                const key = R.value(keys, r) orelse continue;
+                const gop = try seen.getOrPut(key.int);
+                if (!gop.found_existing) {
+                    sorted[n] = key.int;
+                    n += 1;
+                }
+            }
+            std.mem.sort(i64, sorted[0..n], {}, std.sort.asc(i64));
+            self.key_set = .{ .membership = .{ .sorted = sorted[0..n] } };
+            return;
+        }
+        if (self.isSingleTextKey()) {
+            const a = self.arena.allocator();
+            const sorted = try a.alloc(C.Text, self.distinct_keys);
+            var n: usize = 0;
+            for (self.parts) |part| {
+                for (part.buckets) |b| {
+                    if (b.count == 0) continue;
+                    sorted[n] = self.key_tile.columns[0].data.bytes[self.order[b.first_pos]];
+                    n += 1;
+                }
+            }
+            std.mem.sortUnstable(C.Text, sorted[0..n], {}, C.textBefore);
+            self.key_set = .{ .keys = .{ .bytes = sorted[0..n] } };
+        }
     }
 
     pub fn isSingleIntKey(self: *const JoinIndex) bool {
@@ -206,8 +366,20 @@ pub const JoinIndex = struct {
         return self.key_count == 1 and self.key_types.len == 1 and self.key_types[0] == .bytes;
     }
 
-    /// The build rows whose key equals that of `probe_row`, in the order of the input. `hash` is null for a key with a
-    /// NULL, which equals none. `match` compares the probe's keys with those of the build.
+    pub inline fn findDenseKey(self: *const JoinIndex, k: i64) []const u32 {
+        const d = self.dense orelse return &.{};
+        if (k < d.lo) return &.{};
+        const off: u64 = @bitCast(k -% d.lo);
+        if (off >= d.span) return &.{};
+        const slot = &d.slots[@intCast(off)];
+        if (slot.count == 0) return &.{};
+        if (self.order.len == 0) {
+            const one: *const [1]u32 = @ptrCast(&slot.head);
+            return one;
+        }
+        return self.order[slot.head..][0..slot.count];
+    }
+
     pub fn findMatches(
         self: *const JoinIndex,
         match: *const R.Source.Matcher,
@@ -215,11 +387,18 @@ pub const JoinIndex = struct {
         probe_row: usize,
     ) []const u32 {
         const h = hash orelse return &.{};
-        if (self.buckets.len == 0) return &.{};
-        const mask = self.buckets.len - 1;
+        if (self.dense != null) {
+            const pv = match.a.value(0, probe_row) orelse return &.{};
+            return self.findDenseKey(pv.int);
+        }
+        if (self.parts.len == 0) return &.{};
+        const pi: usize = @intCast(h & (self.parts.len - 1));
+        const buckets = self.parts[pi].buckets;
+        if (buckets.len == 0) return &.{};
+        const mask = buckets.len - 1;
         var slot: usize = @intCast(h & mask);
         while (true) {
-            const b = self.buckets[slot];
+            const b = buckets[slot];
             if (b.count == 0) return &.{};
             if (b.hash == h and match.equal(probe_row, self.order[b.first_pos])) {
                 return self.order[b.first_pos..][0..b.count];
@@ -228,8 +407,6 @@ pub const JoinIndex = struct {
         }
     }
 
-    /// True if build row `b_row` could equal `probe_row` under SQL tuple `NOT IN`
-    /// (every key column is NULL on either side or compares equal).
     pub fn tupleMayEqual(self: *const JoinIndex, probe_key_cols: []const C.Column, probe_row: usize, b_row: usize) bool {
         for (probe_key_cols, self.key_tile.columns) |pc, bc| {
             const pv = R.value(pc, probe_row) orelse continue;
@@ -259,3 +436,25 @@ pub const JoinIndex = struct {
         alloc.destroy(self);
     }
 };
+
+const Bounds = struct { lo: i64, span: u64, non_null: usize, has_null: bool };
+
+fn keyBounds(col: C.Column, n: usize) ?Bounds {
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    var non_null: usize = 0;
+    var has_null = false;
+    for (0..n) |r| {
+        const v = R.value(col, r) orelse {
+            has_null = true;
+            continue;
+        };
+        non_null += 1;
+        lo = @min(lo, v.int);
+        hi = @max(hi, v.int);
+    }
+    if (non_null == 0) return null;
+    const span_i = @as(i128, hi) - @as(i128, lo) + 1;
+    if (span_i <= 0 or span_i > std.math.maxInt(u64)) return null;
+    return .{ .lo = lo, .span = @intCast(span_i), .non_null = non_null, .has_null = has_null };
+}

@@ -160,6 +160,107 @@ inline fn clearBit(bits: []u64, row: usize) void {
 
 pub const valid = C.isSet;
 
+/// Packed NULL bits for one column. Empty `bits` with `has_null == false`
+/// means every row is present. New words are appended as 0. A NULL's bit is
+/// cleared explicitly.
+pub const NullBits = struct {
+    bits: std.ArrayList(u64) = .empty,
+    has_null: bool = false,
+
+    pub fn deinit(self: *NullBits, alloc: Allocator) void {
+        self.bits.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub inline fn isValidAt(self: *const NullBits, row: usize) bool {
+        if (!self.has_null) return true;
+        return valid(self.bits.items, row);
+    }
+
+    fn growZero(self: *NullBits, alloc: Allocator, words: usize) !void {
+        if (self.bits.items.len >= words) return;
+        try self.bits.ensureTotalCapacity(alloc, words);
+        while (self.bits.items.len < words) self.bits.appendAssumeCapacity(0);
+    }
+
+    pub fn markNull(self: *NullBits, alloc: Allocator, row_idx: usize) !void {
+        const needed = wordCount(row_idx + 1);
+        try self.bits.ensureTotalCapacity(alloc, needed);
+        if (!self.has_null) {
+            const full_words = row_idx >> 6;
+            const rem: u6 = @truncate(row_idx);
+            for (0..full_words) |_| self.bits.appendAssumeCapacity(std.math.maxInt(u64));
+            const last: u64 = if (rem == 0) 0 else (@as(u64, 1) << rem) - 1;
+            self.bits.appendAssumeCapacity(last);
+            self.has_null = true;
+            return;
+        }
+        try self.growZero(alloc, needed);
+        clearBit(self.bits.items, row_idx);
+    }
+
+    pub fn markPresent(self: *NullBits, alloc: Allocator, row_idx: usize) !void {
+        if (!self.has_null) return;
+        try self.growZero(alloc, wordCount(row_idx + 1));
+        setBit(self.bits.items, row_idx);
+    }
+
+    pub fn shrink(self: *NullBits, prev_len: usize) void {
+        if (!self.has_null) return;
+        if (prev_len == 0) {
+            self.bits.items.len = 0;
+            self.has_null = false;
+            return;
+        }
+        const nw = wordCount(prev_len);
+        if (self.bits.items.len > nw) self.bits.items.len = nw;
+        const rem: u6 = @truncate(prev_len);
+        if (rem != 0 and self.bits.items.len == nw) {
+            self.bits.items[nw - 1] &= (@as(u64, 1) << rem) - 1;
+        }
+    }
+
+    fn beginFromPresent(self: *NullBits, alloc: Allocator, prev_len: usize, total: usize) !void {
+        const needed = wordCount(total);
+        try self.bits.ensureTotalCapacity(alloc, needed);
+        if (!self.has_null) {
+            const full_words = prev_len >> 6;
+            const rem: u6 = @truncate(prev_len);
+            for (0..full_words) |_| self.bits.appendAssumeCapacity(std.math.maxInt(u64));
+            if (rem != 0) self.bits.appendAssumeCapacity((@as(u64, 1) << rem) - 1);
+            self.has_null = true;
+        }
+        try self.growZero(alloc, needed);
+    }
+
+    /// Append `n` rows whose validity is `src_valid` (empty means all present).
+    pub fn appendValid(self: *NullBits, alloc: Allocator, dest_len: usize, src_valid: []const u64, n: usize) !void {
+        const src_has_null = src_valid.len > 0;
+        if (!self.has_null and !src_has_null) return;
+        try self.beginFromPresent(alloc, dest_len, dest_len + n);
+        for (0..n) |i| {
+            if (!src_has_null or valid(src_valid, i)) {
+                setBit(self.bits.items, dest_len + i);
+            } else {
+                clearBit(self.bits.items, dest_len + i);
+            }
+        }
+    }
+
+    /// Append `n` rows from another column's NULL bits.
+    pub fn appendFrom(self: *NullBits, alloc: Allocator, dest_len: usize, other: *const NullBits, n: usize) !void {
+        if (!self.has_null and !other.has_null) return;
+        try self.beginFromPresent(alloc, dest_len, dest_len + n);
+        for (0..n) |i| {
+            if (other.isValidAt(i)) {
+                setBit(self.bits.items, dest_len + i);
+            } else {
+                clearBit(self.bits.items, dest_len + i);
+            }
+        }
+    }
+};
+
 pub fn columnType(col: C.Column) C.Lane {
     return switch (col.data) {
         .boolean => .boolean,
@@ -536,7 +637,7 @@ fn hashSetCol(
         set: *const RowSet,
         ci: usize,
         inline fn hasNulls(r: @This()) bool {
-            return r.set.cols[r.ci].has_null;
+            return r.set.cols[r.ci].nulls.has_null;
         }
         inline fn isValid(r: @This(), row: usize) bool {
             return r.set.cols[r.ci].isValidAt(row);
@@ -721,8 +822,7 @@ const ColumnBuf = union(C.Lane) {
 
 const OwnedCol = struct {
     ty: C.Lane,
-    valid_bits: std.ArrayList(u64) = .empty,
-    has_null: bool = false,
+    nulls: NullBits = .{},
     data: ColumnBuf,
 
     fn init(ty: C.Lane) OwnedCol {
@@ -730,53 +830,25 @@ const OwnedCol = struct {
     }
 
     fn deinit(self: *OwnedCol, alloc: Allocator) void {
-        self.valid_bits.deinit(alloc);
+        self.nulls.deinit(alloc);
         self.data.deinit(alloc);
     }
 
     inline fn isValidAt(self: *const OwnedCol, row: usize) bool {
-        if (!self.has_null) return true;
-        return valid(self.valid_bits.items, row);
+        return self.nulls.isValidAt(row);
     }
 
     fn markNull(self: *OwnedCol, alloc: Allocator, row_idx: usize) !void {
-        const needed = wordCount(row_idx + 1);
-        try self.valid_bits.ensureTotalCapacity(alloc, needed);
-        if (!self.has_null) {
-            const full_words = row_idx >> 6;
-            const rem: u6 = @truncate(row_idx);
-            for (0..full_words) |_| self.valid_bits.appendAssumeCapacity(std.math.maxInt(u64));
-            const last: u64 = if (rem == 0) 0 else (@as(u64, 1) << rem) - 1;
-            self.valid_bits.appendAssumeCapacity(last);
-            self.has_null = true;
-            return;
-        }
-        while (self.valid_bits.items.len < needed) self.valid_bits.appendAssumeCapacity(0);
-        clearBit(self.valid_bits.items, row_idx);
+        try self.nulls.markNull(alloc, row_idx);
     }
 
     fn markPresent(self: *OwnedCol, alloc: Allocator, row_idx: usize) !void {
-        if (!self.has_null) return;
-        const needed = wordCount(row_idx + 1);
-        try self.valid_bits.ensureTotalCapacity(alloc, needed);
-        while (self.valid_bits.items.len < needed) self.valid_bits.appendAssumeCapacity(0);
-        setBit(self.valid_bits.items, row_idx);
+        try self.nulls.markPresent(alloc, row_idx);
     }
 
     fn shrink(self: *OwnedCol, prev_len: usize) void {
         self.data.shrink(prev_len);
-        if (!self.has_null) return;
-        if (prev_len == 0) {
-            self.valid_bits.items.len = 0;
-            self.has_null = false;
-            return;
-        }
-        const nw = wordCount(prev_len);
-        if (self.valid_bits.items.len > nw) self.valid_bits.items.len = nw;
-        const rem: u6 = @truncate(prev_len);
-        if (rem != 0 and self.valid_bits.items.len == nw) {
-            self.valid_bits.items[nw - 1] &= (@as(u64, 1) << rem) - 1;
-        }
+        self.nulls.shrink(prev_len);
     }
 };
 
@@ -916,25 +988,7 @@ pub const RowSet = struct {
         try self.text_bytes.appendSlice(alloc, other.text_bytes.items);
         try self.positions.appendSlice(alloc, other.positions.items);
         for (self.cols, other.cols) |*dst, src| {
-            if (dst.has_null or src.has_null) {
-                const needed = wordCount(prev_len + other.len);
-                try dst.valid_bits.ensureTotalCapacity(alloc, needed);
-                if (!dst.has_null) {
-                    const full_words = prev_len >> 6;
-                    const rem: u6 = @truncate(prev_len);
-                    for (0..full_words) |_| dst.valid_bits.appendAssumeCapacity(std.math.maxInt(u64));
-                    if (rem != 0) dst.valid_bits.appendAssumeCapacity((@as(u64, 1) << rem) - 1);
-                    dst.has_null = true;
-                }
-                while (dst.valid_bits.items.len < needed) dst.valid_bits.appendAssumeCapacity(0);
-                for (0..other.len) |i| {
-                    if (src.isValidAt(i)) {
-                        setBit(dst.valid_bits.items, prev_len + i);
-                    } else {
-                        clearBit(dst.valid_bits.items, prev_len + i);
-                    }
-                }
-            }
+            try dst.nulls.appendFrom(alloc, prev_len, &src.nulls, other.len);
             switch (dst.data) {
                 .boolean => |*l| try l.appendSlice(alloc, src.data.boolean.items),
                 .int => |*l| try l.appendSlice(alloc, src.data.int.items),
@@ -1260,7 +1314,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
         .len = 70,
         .columns = &.{ .{ .data = .{ .int = &a_ints } }, .{ .data = .{ .bytes = &a_strs } } },
     }));
-    try t.expect(!set_a.cols[0].has_null);
+    try t.expect(!set_a.cols[0].nulls.has_null);
     try t.expectEqual(@as(u64, 2), set_a.positions.items[0].segment);
     try t.expectEqual(@as(u64, 79), set_a.positions.items[69].row);
 
@@ -1274,7 +1328,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
             .{ .valid = &.{0b00010}, .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"kept"} }, .codes = &.{ 9999, 0, 9999, 9999, 9999 } } } },
         },
     }));
-    try t.expect(set_b.cols[0].has_null and set_b.cols[1].has_null);
+    try t.expect(set_b.cols[0].nulls.has_null and set_b.cols[1].nulls.has_null);
 
     try set_a.appendSet(&set_b);
     try t.expectEqual(@as(usize, 73), set_a.len);
@@ -1298,9 +1352,9 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
     set_c.rollback(saved_len, saved_bytes);
     try t.expectEqual(saved_len, set_c.len);
     try t.expectEqual(saved_bytes, set_c.text_bytes.items.len);
-    try t.expectEqual(@as(u64, 0), set_c.cols[0].valid_bits.items[1] >> 12);
+    try t.expectEqual(@as(u64, 0), set_c.cols[0].nulls.bits.items[1] >> 12);
     set_c.rollback(0, 0);
-    try t.expect(!set_c.cols[0].has_null);
+    try t.expect(!set_c.cols[0].nulls.has_null);
 
     // appendFrom leaves positions untouched.
     try set_c.appendFrom(.{ .set = &set_b }, 0);
@@ -1428,6 +1482,71 @@ test "wide (i128) lane equality, ordering, hashing, dictionaries, RowSet, and ga
     try t.expectEqual(big_pos, g.columns[0].data.wide[0]);
     try t.expect(!valid(g.columns[0].valid, 1));
     try t.expectEqual(u64_max, g.columns[0].data.wide[2]);
+}
+
+test "NullBits: new words start at 0 past 64 rows on a dirty allocator" {
+    const t = std.testing;
+    const Fill = struct {
+        backing: Allocator,
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.backing.rawAlloc(len, alignment, ret) orelse return null;
+            @memset(p[0..len], 0xFF);
+            return p;
+        }
+        fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(buf, alignment, new_len, ret)) return false;
+            if (new_len > buf.len) @memset(buf.ptr[buf.len..new_len], 0xFF);
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.backing.rawRemap(buf, alignment, new_len, ret) orelse return null;
+            if (new_len > buf.len) @memset(p[buf.len..new_len], 0xFF);
+            return p;
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            @memset(buf, 0xFF);
+            self.backing.rawFree(buf, alignment, ret);
+        }
+    };
+
+    var fill: Fill = .{ .backing = t.allocator };
+    const alloc = fill.allocator();
+    var bits: NullBits = .{};
+    defer bits.deinit(alloc);
+
+    for (0..70) |i| try bits.markPresent(alloc, i);
+    try t.expect(!bits.has_null);
+
+    try bits.markNull(alloc, 70);
+    try t.expect(bits.has_null);
+    for (0..70) |i| try t.expect(bits.isValidAt(i));
+    try t.expect(!bits.isValidAt(70));
+
+    try bits.markPresent(alloc, 71);
+    try bits.markNull(alloc, 72);
+    try t.expect(bits.isValidAt(71));
+    try t.expect(!bits.isValidAt(72));
+
+    var src_valid = [_]u64{0};
+    src_valid[0] |= 0b0101; // rows 0 and 2 present, 1 and 3 null
+    try bits.appendValid(alloc, 73, src_valid[0..], 4);
+    try t.expect(bits.isValidAt(73));
+    try t.expect(!bits.isValidAt(74));
+    try t.expect(bits.isValidAt(75));
+    try t.expect(!bits.isValidAt(76));
 }
 
 test "hashes of the kept rows are the same with and without the others" {

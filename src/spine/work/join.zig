@@ -11,7 +11,7 @@ const R = @import("rows.zig");
 const JT = @import("join_table.zig");
 const Allocator = std.mem.Allocator;
 
-const default_out_cap: usize = 256;
+const default_out_cap: usize = R.block;
 
 comptime {
     _ = @as(C.Start, startBuild);
@@ -24,6 +24,143 @@ fn hasKept(t: C.Tile) bool {
     return false;
 }
 
+fn plainInts(col: C.Column) ?[]const i64 {
+    return switch (col.data) {
+        .int => |s| s,
+        else => null,
+    };
+}
+
+fn gatherRows(alloc: Allocator, src: []const C.Column, idx: []const usize, dst: []C.Column) !void {
+    const n = idx.len;
+    var any_null = false;
+    for (src) |col| if (col.valid.len > 0) {
+        any_null = true;
+        break;
+    };
+    for (src, dst) |col, *out| {
+        const valid_bits: []u64 = if (any_null) try alloc.alloc(u64, (n + 63) / 64) else &.{};
+        if (any_null) @memset(valid_bits, 0);
+        switch (col.data) {
+            .int => {
+                const buf = try alloc.alloc(i64, n);
+                const vals = col.data.int;
+                for (idx, 0..) |r, i| {
+                    if (!any_null or R.valid(col.valid, r)) {
+                        buf[i] = vals[r];
+                        if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                    } else buf[i] = 0;
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .int = buf } };
+            },
+            else => {
+                const opt = try alloc.alloc(?usize, n);
+                defer alloc.free(opt);
+                for (idx, opt) |r, *o| o.* = r;
+                var one = [_]C.Column{undefined};
+                try gatherOpt(alloc, &.{col}, opt, one[0..]);
+                out.* = one[0];
+            },
+        }
+    }
+}
+
+fn gatherOpt(alloc: Allocator, src: []const C.Column, idx: []const ?usize, dst: []C.Column) !void {
+    var plain = true;
+    for (src) |col| {
+        switch (col.data) {
+            .boolean, .int, .wide, .double, .bytes => {},
+            else => plain = false,
+        }
+    }
+    if (!plain) {
+        const tile = try R.gather(alloc, .{ .columns = src }, .{ .opt = idx }, .{ .copy_text = false });
+        @memcpy(dst, tile.columns);
+        return;
+    }
+    const n = idx.len;
+    var any_null = false;
+    for (idx) |row| {
+        if (row == null) {
+            any_null = true;
+            break;
+        }
+    }
+    if (!any_null) {
+        for (src) |col| if (col.valid.len > 0) {
+            any_null = true;
+            break;
+        };
+    }
+    for (src, dst) |col, *out| {
+        const valid_bits: []u64 = if (any_null) try alloc.alloc(u64, (n + 63) / 64) else &.{};
+        if (any_null) @memset(valid_bits, 0);
+        switch (col.data) {
+            .boolean => {
+                const buf = try alloc.alloc(bool, n);
+                for (idx, 0..) |row, i| {
+                    if (row) |r| {
+                        if (R.valid(col.valid, r)) {
+                            buf[i] = col.data.boolean[r];
+                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                        } else buf[i] = false;
+                    } else buf[i] = false;
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .boolean = buf } };
+            },
+            .int => {
+                const buf = try alloc.alloc(i64, n);
+                for (idx, 0..) |row, i| {
+                    if (row) |r| {
+                        if (R.valid(col.valid, r)) {
+                            buf[i] = col.data.int[r];
+                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                        } else buf[i] = 0;
+                    } else buf[i] = 0;
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .int = buf } };
+            },
+            .wide => {
+                const buf = try alloc.alloc(i128, n);
+                for (idx, 0..) |row, i| {
+                    if (row) |r| {
+                        if (R.valid(col.valid, r)) {
+                            buf[i] = col.data.wide[r];
+                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                        } else buf[i] = 0;
+                    } else buf[i] = 0;
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .wide = buf } };
+            },
+            .double => {
+                const buf = try alloc.alloc(f64, n);
+                for (idx, 0..) |row, i| {
+                    if (row) |r| {
+                        if (R.valid(col.valid, r)) {
+                            buf[i] = col.data.double[r];
+                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                        } else buf[i] = 0;
+                    } else buf[i] = 0;
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .double = buf } };
+            },
+            .bytes => {
+                const buf = try alloc.alloc(C.Text, n);
+                for (idx, 0..) |row, i| {
+                    if (row) |r| {
+                        if (R.valid(col.valid, r)) {
+                            buf[i] = col.data.bytes[r];
+                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
+                        } else buf[i] = "";
+                    } else buf[i] = "";
+                }
+                out.* = .{ .valid = valid_bits, .data = .{ .bytes = buf } };
+            },
+            else => unreachable,
+        }
+    }
+}
+
 fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
     if (R.columnType(col) != .boolean) return error.ExpectedBooleanColumn;
     const v = R.value(col, row) orelse return false;
@@ -34,6 +171,200 @@ fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
 // Build step
 // ---------------------------------------------------------------------------
 
+const Run = struct {
+    worker: usize,
+    start: usize,
+    len: usize,
+    first: C.Position,
+};
+
+const ConcatFrom = enum { payload, keys };
+
+/// Output buffers for one concatenated tile. Filled on worker 0, then copied
+/// by every drain worker over disjoint 64-row ranges.
+const ConcatHold = struct {
+    bools: [][]bool = &.{},
+    ints: [][]i64 = &.{},
+    wides: [][]i128 = &.{},
+    doubles: [][]f64 = &.{},
+    texts: [][]C.Text = &.{},
+    valid_mut: [][]u64 = &.{},
+    text_blobs: [][]u8 = &.{},
+    any_null: []bool = &.{},
+    run_out: []usize = &.{},
+    run_text: []usize = &.{},
+    ncols: usize = 0,
+};
+
+/// Column store for collected join rows. Plain tiles are copied a column at a
+/// time; kept, dictionary, and text tiles still decode row by row.
+const HeldCols = struct {
+    allocator: Allocator,
+    cols: []HeldCol,
+    text_bytes: std.ArrayList(u8) = .empty,
+    len: usize = 0,
+
+    const HeldCol = struct {
+        ty: C.Lane,
+        nulls: R.NullBits = .{},
+        boolean: std.ArrayList(bool) = .empty,
+        int: std.ArrayList(i64) = .empty,
+        wide: std.ArrayList(i128) = .empty,
+        double: std.ArrayList(f64) = .empty,
+        bytes: std.ArrayList(Span) = .empty,
+
+        const Span = struct { start: usize, len: usize };
+    };
+
+    fn initSchema(alloc: Allocator, schema: C.Schema) !HeldCols {
+        const cols = try alloc.alloc(HeldCol, schema.len);
+        for (schema, cols) |f, *c| c.* = .{ .ty = f.lane() };
+        return .{ .allocator = alloc, .cols = cols };
+    }
+
+    fn initColumns(alloc: Allocator, columns: []const C.Column) !HeldCols {
+        const cols = try alloc.alloc(HeldCol, columns.len);
+        for (columns, cols) |src, *c| c.* = .{ .ty = R.columnType(src) };
+        return .{ .allocator = alloc, .cols = cols };
+    }
+
+    fn deinit(self: *HeldCols) void {
+        for (self.cols) |*c| {
+            c.nulls.deinit(self.allocator);
+            c.boolean.deinit(self.allocator);
+            c.int.deinit(self.allocator);
+            c.wide.deinit(self.allocator);
+            c.double.deinit(self.allocator);
+            c.bytes.deinit(self.allocator);
+        }
+        if (self.cols.len > 0) self.allocator.free(self.cols);
+        self.text_bytes.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn value(self: *const HeldCols, col_idx: usize, row: usize) ?R.Value {
+        const col = &self.cols[col_idx];
+        if (!col.nulls.isValidAt(row)) return null;
+        return switch (col.ty) {
+            .boolean => .{ .boolean = col.boolean.items[row] },
+            .int => .{ .int = col.int.items[row] },
+            .wide => .{ .wide = col.wide.items[row] },
+            .double => .{ .double = col.double.items[row] },
+            .bytes => blk: {
+                const sp = col.bytes.items[row];
+                break :blk .{ .bytes = self.text_bytes.items[sp.start .. sp.start + sp.len] };
+            },
+        };
+    }
+
+    fn appendTile(self: *HeldCols, columns: []const C.Column, tile: C.Tile) !usize {
+        if (columns.len != self.cols.len) return error.SchemaMismatch;
+        for (self.cols, columns) |dst, src| {
+            if (dst.ty != R.columnType(src)) return error.SchemaMismatch;
+        }
+        var kept: usize = 0;
+        if (tile.keep.len == 0) {
+            kept = tile.len;
+        } else {
+            for (0..tile.len) |r| if (R.valid(tile.keep, r)) {
+                kept += 1;
+            };
+        }
+        if (kept == 0) return 0;
+
+        const start = self.len;
+        errdefer self.shrink(start);
+
+        const plain = tile.keep.len == 0 and allPlain(columns);
+        if (plain) {
+            try self.appendPlain(columns, kept);
+        } else {
+            try self.appendDecoded(columns, tile);
+        }
+        self.len += kept;
+        return kept;
+    }
+
+    fn allPlain(columns: []const C.Column) bool {
+        for (columns) |col| switch (col.data) {
+            .boolean, .int, .wide, .double => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    fn appendPlain(self: *HeldCols, columns: []const C.Column, kept: usize) !void {
+        const alloc = self.allocator;
+        for (self.cols, columns) |*dst, src| {
+            switch (dst.ty) {
+                .boolean => try dst.boolean.appendSlice(alloc, src.data.boolean[0..kept]),
+                .int => try dst.int.appendSlice(alloc, src.data.int[0..kept]),
+                .wide => try dst.wide.appendSlice(alloc, src.data.wide[0..kept]),
+                .double => try dst.double.appendSlice(alloc, src.data.double[0..kept]),
+                .bytes => unreachable,
+            }
+            try dst.nulls.appendValid(alloc, self.len, src.valid, kept);
+        }
+    }
+
+    fn appendDecoded(self: *HeldCols, columns: []const C.Column, tile: C.Tile) !void {
+        const alloc = self.allocator;
+        for (0..tile.len) |r| {
+            if (!R.valid(tile.keep, r)) continue;
+            const dst_row = self.len;
+            for (self.cols, columns) |*dst, src| {
+                if (R.value(src, r)) |v| {
+                    try dst.nulls.markPresent(alloc, dst_row);
+                    switch (v) {
+                        .boolean => |b| try dst.boolean.append(alloc, b),
+                        .int => |x| try dst.int.append(alloc, x),
+                        .wide => |x| try dst.wide.append(alloc, x),
+                        .double => |x| try dst.double.append(alloc, x),
+                        .bytes => |s| {
+                            const off = self.text_bytes.items.len;
+                            try self.text_bytes.appendSlice(alloc, s);
+                            try dst.bytes.append(alloc, .{ .start = off, .len = s.len });
+                        },
+                    }
+                } else {
+                    try dst.nulls.markNull(alloc, dst_row);
+                    switch (dst.ty) {
+                        .boolean => try dst.boolean.append(alloc, false),
+                        .int => try dst.int.append(alloc, 0),
+                        .wide => try dst.wide.append(alloc, 0),
+                        .double => try dst.double.append(alloc, 0),
+                        .bytes => try dst.bytes.append(alloc, .{ .start = 0, .len = 0 }),
+                    }
+                }
+            }
+            self.len += 1;
+        }
+        // appendDecoded updates len per row; caller also adds kept. Undo that.
+        self.len -= keptCount(tile);
+    }
+
+    fn keptCount(tile: C.Tile) usize {
+        if (tile.keep.len == 0) return tile.len;
+        var n: usize = 0;
+        for (0..tile.len) |r| if (R.valid(tile.keep, r)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn shrink(self: *HeldCols, n: usize) void {
+        self.len = n;
+        for (self.cols) |*c| {
+            c.boolean.items.len = @min(c.boolean.items.len, n);
+            c.int.items.len = @min(c.int.items.len, n);
+            c.wide.items.len = @min(c.wide.items.len, n);
+            c.double.items.len = @min(c.double.items.len, n);
+            c.bytes.items.len = @min(c.bytes.items.len, n);
+            c.nulls.shrink(n);
+        }
+    }
+};
+
 const BuildStore = struct {
     const Reply = stage.Reply(@This());
     alloc: Allocator,
@@ -43,17 +374,36 @@ const BuildStore = struct {
     key_ids: []const C.ProgramId,
     workers: []Worker,
     sealed_index: ?*JT.JoinIndex = null,
+    prepared: bool = false,
+    filled: bool = false,
+    concat_alloced: bool = false,
+    drain_round: std.atomic.Value(usize) = .init(0),
+    index_ready: std.atomic.Value(bool) = .init(false),
+    tile_arena: std.heap.ArenaAllocator,
+    payload_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
+    key_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
+    runs: []Run = &.{},
+    nrows: usize = 0,
+    keys_direct: bool = true,
+    key_slots: []const usize = &.{},
+    payload_hold: ConcatHold = .{},
+    keys_hold: ConcatHold = .{},
 
     pub const Worker = struct {
         store: *BuildStore,
-        payload: R.RowSet,
-        keys: ?R.RowSet = null,
+        n: usize,
+        payload: HeldCols,
+        keys: ?HeldCols = null,
+        key_slots: []usize = &.{},
+        runs: std.ArrayList(Run) = .empty,
+        drains: usize = 0,
         eval_arena: std.heap.ArenaAllocator,
 
-        fn init(store: *BuildStore) !Worker {
+        fn init(store: *BuildStore, n: usize) !Worker {
             return .{
                 .store = store,
-                .payload = try R.RowSet.initSchema(store.alloc, store.schema),
+                .n = n,
+                .payload = try HeldCols.initSchema(store.alloc, store.schema),
                 .eval_arena = .init(store.alloc),
             };
         }
@@ -61,6 +411,8 @@ const BuildStore = struct {
         fn deinit(w: *Worker) void {
             w.payload.deinit();
             if (w.keys) |*k| k.deinit();
+            if (w.key_slots.len > 0) w.store.alloc.free(w.key_slots);
+            w.runs.deinit(w.store.alloc);
             w.eval_arena.deinit();
         }
 
@@ -81,87 +433,354 @@ const BuildStore = struct {
             for (store.key_ids, key_cols) |kid, *dst| {
                 dst.* = try store.evaluator.eval(kid, t, scratch);
             }
-            if (w.keys == null) {
-                w.keys = try R.RowSet.initColumns(store.alloc, key_cols);
+            if (w.keys == null and w.key_slots.len == 0) {
+                if (directKeySlots(t, key_cols)) |slots| {
+                    w.key_slots = try store.alloc.dupe(usize, slots[0..key_cols.len]);
+                } else {
+                    w.keys = try HeldCols.initColumns(store.alloc, key_cols);
+                }
             }
 
             const prev_len = w.payload.len;
-            const prev_bytes = w.payload.text_bytes.items.len;
-            _ = try w.payload.append(t);
-            errdefer w.payload.rollback(prev_len, prev_bytes);
-            _ = w.keys.?.appendCols(key_cols, t) catch |err| {
-                return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
-            };
+            const added = try w.payload.appendTile(t.columns, t);
+            if (w.keys) |*ks| {
+                _ = ks.appendTile(key_cols, t) catch |err| {
+                    return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
+                };
+            }
+            if (added > 0) {
+                var first_lane: usize = 0;
+                if (t.keep.len > 0) {
+                    while (first_lane < t.len and !R.valid(t.keep, first_lane)) first_lane += 1;
+                }
+                try w.runs.append(store.alloc, .{
+                    .worker = w.n,
+                    .start = prev_len,
+                    .len = added,
+                    .first = try t.position(first_lane),
+                });
+            }
             return .{};
+        }
+
+        pub fn drain(w: *Worker) !C.Drained {
+            const s = w.store;
+            w.drains += 1;
+            // Count this worker's drain calls. A shared round flag can flip
+            // while other workers are still in the first round, which would
+            // fill twice and scramble duplicate chains.
+            if (w.drains == 1) {
+                if (w.n == 0) try s.allocBuild();
+                return .again;
+            }
+            if (w.drains == 2) {
+                s.copyBuild(w.n);
+                return .again;
+            }
+            if (w.drains == 3) {
+                if (w.n == 0) try s.makeIndex();
+                return .again;
+            }
+            if (s.sealed_index) |idx| idx.fill(w.n, s.workers.len);
+            return .done;
         }
     };
 
-    pub fn seal(s: *BuildStore) !C.Outcome {
-        if (s.sealed_index) |existing| return .{ .sealed = .{ .lookup = existing.table() } };
+    fn prepare(s: *BuildStore) !void {
+        if (s.prepared) return;
+        try s.allocBuild();
+        for (0..s.workers.len) |n| s.copyBuild(n);
+        try s.makeIndex();
+    }
 
+    fn allocBuild(s: *BuildStore) !void {
+        if (s.concat_alloced) return;
         const alloc = s.alloc;
-        var merged_payload: R.RowSet = .{ .allocator = alloc, .cols = &.{} };
-        defer merged_payload.deinit();
-        var merged_keys: ?R.RowSet = null;
-        defer if (merged_keys) |*k| k.deinit();
+        const tiles = s.tile_arena.allocator();
 
-        var have_merged = false;
+        var nruns: usize = 0;
+        var nrows: usize = 0;
+        for (s.workers) |*w| {
+            nruns += w.runs.items.len;
+            nrows += w.payload.len;
+        }
+        const runs = try alloc.alloc(Run, nruns);
+        var ri: usize = 0;
+        for (s.workers) |*w| {
+            for (w.runs.items) |run| {
+                runs[ri] = run;
+                ri += 1;
+            }
+        }
+        std.mem.sort(Run, runs, {}, struct {
+            fn lessThan(_: void, a: Run, b: Run) bool {
+                return a.first.before(b.first);
+            }
+        }.lessThan);
+
+        s.keys_direct = true;
+        s.key_slots = &.{};
         for (s.workers) |*w| {
             if (w.payload.len == 0) continue;
-            if (!have_merged) {
-                merged_payload = w.payload;
-                w.payload = .{ .allocator = alloc, .cols = &.{} };
-                merged_keys = w.keys;
-                w.keys = null;
-                have_merged = true;
-                continue;
+            if (w.keys != null) s.keys_direct = false;
+            if (w.key_slots.len > 0) s.key_slots = w.key_slots;
+        }
+        s.runs = runs;
+        s.nrows = nrows;
+        if (nrows == 0) {
+            s.payload_tile = try emptyTile(tiles, s.schema);
+            s.key_tile = .{ .columns = &.{}, .len = 0 };
+        } else {
+            s.payload_tile = try allocConcat(tiles, s.workers, runs, nrows, .payload, &s.payload_hold);
+            if (s.keys_direct) {
+                const kcols = try tiles.alloc(C.Column, s.key_slots.len);
+                for (s.key_slots, kcols) |slot, *dst| dst.* = s.payload_tile.columns[slot];
+                s.key_tile = .{ .columns = kcols, .len = nrows };
+            } else {
+                s.key_tile = try allocConcat(tiles, s.workers, runs, nrows, .keys, &s.keys_hold);
             }
-            merged_keys.?.appendSet(&w.keys.?) catch |err| {
-                return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
-            };
-            try merged_payload.appendSet(&w.payload);
-            w.payload.deinit();
-            w.payload = .{ .allocator = alloc, .cols = &.{} };
-            w.keys.?.deinit();
-            w.keys = null;
         }
-        if (!have_merged) {
-            merged_payload = try R.RowSet.initSchema(alloc, s.schema);
-        }
+        s.concat_alloced = true;
         for (s.workers) |*w| _ = w.eval_arena.reset(.free_all);
+    }
 
-        const perm = try alloc.alloc(usize, merged_payload.len);
-        defer alloc.free(perm);
-        for (perm, 0..) |*slot, i| slot.* = i;
-        if (perm.len > 1) {
-            const Ctx = struct {
-                positions: []const C.Position,
-                fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-                    return ctx.positions[a].before(ctx.positions[b]);
-                }
-            };
-            std.mem.sort(usize, perm, Ctx{ .positions = merged_payload.positions.items }, Ctx.lessThan);
+    fn copyBuild(s: *BuildStore, worker: usize) void {
+        if (s.nrows == 0) return;
+        const n = if (s.workers.len == 0) 1 else s.workers.len;
+        const nwords = (s.nrows + 63) / 64;
+        const per = (nwords + n - 1) / n;
+        const begin = @min(s.nrows, worker * per * 64);
+        const end = @min(s.nrows, (worker + 1) * per * 64);
+        if (begin < end) {
+            copyConcatRange(s.workers, s.runs, &s.payload_hold, begin, end, .payload);
+            if (!s.keys_direct) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
         }
+    }
 
-        const index = try JT.JoinIndex.build(
-            alloc,
+    fn makeIndex(s: *BuildStore) !void {
+        if (s.prepared) return;
+        s.sealed_index = try JT.JoinIndex.create(
+            s.alloc,
             s.schema,
             s.key_ids.len,
-            &merged_payload,
-            if (merged_keys) |*k| k else null,
-            perm,
+            s.payload_tile,
+            s.key_tile,
+            s.workers.len,
         );
-        s.sealed_index = index;
-        return .{ .sealed = .{ .lookup = index.table() } };
+        s.prepared = true;
+        s.drain_round.store(1, .release);
+        s.index_ready.store(true, .release);
+    }
+
+    fn fillAll(s: *BuildStore) !void {
+        if (s.filled) return;
+        const idx = s.sealed_index orelse return error.JoinIndexMissing;
+        for (0..s.workers.len) |n| idx.fill(n, s.workers.len);
+        try idx.finish();
+        s.filled = true;
+    }
+
+    pub fn seal(s: *BuildStore) !C.Outcome {
+        if (s.sealed_index) |existing| {
+            if (s.filled) return .{ .sealed = .{ .lookup = existing.table() } };
+        }
+        if (!s.prepared) try s.prepare();
+        if (!s.filled) {
+            if (s.drain_round.load(.acquire) == 1 and s.sealed_index.?.filled.load(.monotonic) == s.workers.len) {
+                try s.sealed_index.?.finish();
+                s.filled = true;
+            } else {
+                try s.fillAll();
+            }
+        }
+        return .{ .sealed = .{ .lookup = s.sealed_index.?.table() } };
     }
 
     pub fn deinit(s: *BuildStore) void {
         if (s.sealed_index) |idx| idx.deinit();
+        if (s.runs.len > 0) s.alloc.free(s.runs);
+        s.tile_arena.deinit();
         for (s.workers) |*w| w.deinit();
         if (s.workers.len > 0) s.alloc.free(s.workers);
         s.alloc.destroy(s);
     }
 };
+
+fn sameColumn(a: C.Column, b: C.Column) bool {
+    if (a.valid.ptr != b.valid.ptr or a.valid.len != b.valid.len) return false;
+    if (std.meta.activeTag(a.data) != std.meta.activeTag(b.data)) return false;
+    return switch (a.data) {
+        .boolean => |s| s.ptr == b.data.boolean.ptr and s.len == b.data.boolean.len,
+        .int => |s| s.ptr == b.data.int.ptr and s.len == b.data.int.len,
+        .wide => |s| s.ptr == b.data.wide.ptr and s.len == b.data.wide.len,
+        .double => |s| s.ptr == b.data.double.ptr and s.len == b.data.double.len,
+        .bytes => |s| s.ptr == b.data.bytes.ptr and s.len == b.data.bytes.len,
+        .dictionary => |d| d.codes.ptr == b.data.dictionary.codes.ptr and d.codes.len == b.data.dictionary.codes.len,
+        .omitted => true,
+    };
+}
+
+fn directKeySlots(tile: C.Tile, key_cols: []const C.Column) ?[8]usize {
+    if (key_cols.len == 0 or key_cols.len > 8) return null;
+    var slots: [8]usize = undefined;
+    for (key_cols, 0..) |kc, ki| {
+        var found: ?usize = null;
+        for (tile.columns, 0..) |pc, pi| {
+            if (sameColumn(kc, pc)) {
+                found = pi;
+                break;
+            }
+        }
+        slots[ki] = found orelse return null;
+    }
+    return slots;
+}
+
+fn heldOf(workers: []BuildStore.Worker, run: Run, from: ConcatFrom) !*const HeldCols {
+    return switch (from) {
+        .payload => &workers[run.worker].payload,
+        .keys => &(workers[run.worker].keys orelse return error.KeyCountMismatch),
+    };
+}
+
+fn allocConcat(alloc: Allocator, workers: []BuildStore.Worker, runs: []const Run, nrows: usize, from: ConcatFrom, hold: *ConcatHold) !C.Tile {
+    const sample = try heldOf(workers, runs[0], from);
+    const ncols = sample.cols.len;
+    const cols = try alloc.alloc(C.Column, ncols);
+    hold.ncols = ncols;
+    hold.valid_mut = try alloc.alloc([]u64, ncols);
+    hold.any_null = try alloc.alloc(bool, ncols);
+    @memset(hold.any_null, false);
+    var text_lens = try alloc.alloc(usize, ncols);
+    @memset(text_lens, 0);
+
+    hold.run_out = try alloc.alloc(usize, runs.len + 1);
+    hold.run_text = try alloc.alloc(usize, runs.len * ncols);
+    var out_row: usize = 0;
+    var text_used = try alloc.alloc(usize, ncols);
+    @memset(text_used, 0);
+    for (runs, 0..) |run, ri| {
+        hold.run_out[ri] = out_row;
+        const set = try heldOf(workers, run, from);
+        for (set.cols, 0..) |*col, ci| {
+            hold.run_text[ri * ncols + ci] = text_used[ci];
+            if (col.nulls.has_null) hold.any_null[ci] = true;
+            if (col.ty == .bytes) {
+                for (col.bytes.items[run.start..][0..run.len]) |sp| {
+                    text_lens[ci] += sp.len;
+                    text_used[ci] += sp.len;
+                }
+            }
+        }
+        out_row += run.len;
+    }
+    hold.run_out[runs.len] = out_row;
+
+    hold.bools = try alloc.alloc([]bool, ncols);
+    hold.ints = try alloc.alloc([]i64, ncols);
+    hold.wides = try alloc.alloc([]i128, ncols);
+    hold.doubles = try alloc.alloc([]f64, ncols);
+    hold.texts = try alloc.alloc([]C.Text, ncols);
+    hold.text_blobs = try alloc.alloc([]u8, ncols);
+
+    for (sample.cols, cols, 0..) |*src, *dst, ci| {
+        hold.valid_mut[ci] = if (hold.any_null[ci]) try alloc.alloc(u64, (nrows + 63) / 64) else &.{};
+        if (hold.any_null[ci]) @memset(hold.valid_mut[ci], 0);
+        hold.bools[ci] = &.{};
+        hold.ints[ci] = &.{};
+        hold.wides[ci] = &.{};
+        hold.doubles[ci] = &.{};
+        hold.texts[ci] = &.{};
+        dst.valid = hold.valid_mut[ci];
+        dst.data = switch (src.ty) {
+            .boolean => blk: {
+                hold.bools[ci] = try alloc.alloc(bool, nrows);
+                break :blk .{ .boolean = hold.bools[ci] };
+            },
+            .int => blk: {
+                hold.ints[ci] = try alloc.alloc(i64, nrows);
+                break :blk .{ .int = hold.ints[ci] };
+            },
+            .wide => blk: {
+                hold.wides[ci] = try alloc.alloc(i128, nrows);
+                break :blk .{ .wide = hold.wides[ci] };
+            },
+            .double => blk: {
+                hold.doubles[ci] = try alloc.alloc(f64, nrows);
+                break :blk .{ .double = hold.doubles[ci] };
+            },
+            .bytes => blk: {
+                hold.texts[ci] = try alloc.alloc(C.Text, nrows);
+                break :blk .{ .bytes = hold.texts[ci] };
+            },
+        };
+        hold.text_blobs[ci] = if (src.ty == .bytes and text_lens[ci] > 0) try alloc.alloc(u8, text_lens[ci]) else &.{};
+    }
+    return .{ .columns = cols, .len = nrows };
+}
+
+fn copyConcatRange(workers: []BuildStore.Worker, runs: []const Run, hold: *const ConcatHold, begin: usize, end: usize, from: ConcatFrom) void {
+    const ncols = hold.ncols;
+    for (runs, 0..) |run, ri| {
+        const run_begin = hold.run_out[ri];
+        const run_end = hold.run_out[ri + 1];
+        if (run_end <= begin) continue;
+        if (run_begin >= end) break;
+        const set = heldOf(workers, run, from) catch return;
+        const skip = if (begin > run_begin) begin - run_begin else 0;
+        const stop = if (end < run_end) end - run_begin else run.len;
+        const n = stop - skip;
+        const out_row = run_begin + skip;
+        const s0 = run.start + skip;
+        for (set.cols, 0..) |*src, ci| {
+            switch (src.ty) {
+                .boolean => @memcpy(hold.bools[ci][out_row..][0..n], src.boolean.items[s0..][0..n]),
+                .int => @memcpy(hold.ints[ci][out_row..][0..n], src.int.items[s0..][0..n]),
+                .wide => @memcpy(hold.wides[ci][out_row..][0..n], src.wide.items[s0..][0..n]),
+                .double => @memcpy(hold.doubles[ci][out_row..][0..n], src.double.items[s0..][0..n]),
+                .bytes => {
+                    var text_at = hold.run_text[ri * ncols + ci];
+                    for (src.bytes.items[run.start..][0..skip]) |sp| text_at += sp.len;
+                    for (src.bytes.items[s0..][0..n], 0..) |sp, i| {
+                        if (sp.len == 0) {
+                            hold.texts[ci][out_row + i] = "";
+                        } else {
+                            const slice = set.text_bytes.items[sp.start .. sp.start + sp.len];
+                            const dst_bytes = hold.text_blobs[ci][text_at..][0..sp.len];
+                            @memcpy(dst_bytes, slice);
+                            hold.texts[ci][out_row + i] = dst_bytes;
+                            text_at += sp.len;
+                        }
+                    }
+                },
+            }
+            if (hold.any_null[ci]) {
+                for (0..n) |i| {
+                    if (set.value(ci, s0 + i) != null) {
+                        const bit = out_row + i;
+                        hold.valid_mut[ci][bit >> 6] |= @as(u64, 1) << @truncate(bit);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emptyTile(alloc: Allocator, schema: C.Schema) !C.Tile {
+    const cols = try alloc.alloc(C.Column, schema.len);
+    for (schema, cols) |field, *col| {
+        col.* = .{
+            .data = switch (field.lane()) {
+                .boolean => .{ .boolean = &.{} },
+                .int => .{ .int = &.{} },
+                .wide => .{ .wide = &.{} },
+                .double => .{ .double = &.{} },
+                .bytes => .{ .bytes = &.{} },
+            },
+        };
+    }
+    return .{ .columns = cols, .len = 0 };
+}
 
 pub fn startBuild(
     step: C.Step,
@@ -187,15 +806,17 @@ pub fn startBuild(
         .schema = step.schema,
         .key_ids = plan.keys,
         .workers = &.{},
+        .tile_arena = .init(alloc),
     };
+    errdefer store.tile_arena.deinit();
     store.workers = try alloc.alloc(BuildStore.Worker, workers);
     var built: usize = 0;
     errdefer {
         for (store.workers[0..built]) |*w| w.deinit();
         alloc.free(store.workers);
     }
-    for (store.workers) |*w| {
-        w.* = try BuildStore.Worker.init(store);
+    for (store.workers, 0..) |*w, n| {
+        w.* = try BuildStore.Worker.init(store, n);
         built += 1;
     }
     return stage.running(BuildStore, store);
@@ -381,6 +1002,10 @@ const ProbeStore = struct {
 
         /// The build rows with the key of probe row `p_row`.
         fn matchesOf(w: *Worker, p_row: usize) []const u32 {
+            if (w.store.index.dense != null) {
+                const pv = R.value(w.probe_key_cols[0], p_row) orelse return &.{};
+                return w.store.index.findDenseKey(pv.int);
+            }
             return w.store.index.findMatches(&w.probe_matcher, w.probe_hashes.at(p_row), p_row);
         }
 
@@ -426,11 +1051,28 @@ const ProbeStore = struct {
             _ = w.out_arena.reset(.retain_capacity);
             const a = w.out_arena.allocator();
             const p_len = store.probe_col_count;
-            const pt = try R.gather(a, .{ .columns = t.columns }, .{ .opt = w.out_probe[0..out_len] }, .{ .copy_text = false });
-            @memcpy(w.out_cols[0..p_len], pt.columns);
-            if (store.out_schema.len > p_len) {
-                const bt = try R.gather(a, .{ .columns = store.index.payload_tile.columns }, .{ .opt = w.out_build[0..out_len] }, .{ .copy_text = false });
-                @memcpy(w.out_cols[p_len..], bt.columns);
+            var all_present = store.plan.kind != .left;
+            if (!all_present and w.out_build.len > 0) {
+                all_present = true;
+                for (w.out_build[0..out_len]) |b| if (b == null) {
+                    all_present = false;
+                    break;
+                };
+            }
+            if (all_present) {
+                const pidx = try a.alloc(usize, out_len);
+                for (w.out_probe[0..out_len], pidx) |p, *dst| dst.* = p.?;
+                try gatherRows(a, t.columns, pidx, w.out_cols[0..p_len]);
+                if (store.out_schema.len > p_len) {
+                    const bidx = try a.alloc(usize, out_len);
+                    for (w.out_build[0..out_len], bidx) |b, *dst| dst.* = b.?;
+                    try gatherRows(a, store.index.payload_tile.columns, bidx, w.out_cols[p_len..]);
+                }
+            } else {
+                try gatherOpt(a, t.columns, w.out_probe[0..out_len], w.out_cols[0..p_len]);
+                if (store.out_schema.len > p_len) {
+                    try gatherOpt(a, store.index.payload_tile.columns, w.out_build[0..out_len], w.out_cols[p_len..]);
+                }
             }
             const first = w.out_ordinal;
             w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
@@ -465,6 +1107,49 @@ const ProbeStore = struct {
             const cap = store.out_cap;
             var out_len: usize = 0;
 
+            const dense_ids: ?[]const i64 = if (store.index.dense != null and store.plan.residual == null)
+                plainInts(w.probe_key_cols[0])
+            else
+                null;
+            const dense_ok = dense_ids != null and w.probe_key_cols[0].valid.len == 0 and t.keep.len == 0;
+
+            if (dense_ok and store.plan.kind == .inner and store.plan.residual == null and store.out_schema.len > store.probe_col_count) {
+                const ids = dense_ids.?;
+                const d = store.index.dense.?;
+                const order = store.index.order;
+                while (w.probe_row < t.len) {
+                    if (out_len == cap) return w.emit(t, out_len, true);
+                    const p_row = w.probe_row;
+                    if (p_row + 16 < t.len) {
+                        const pk = ids[p_row + 16];
+                        if (pk >= d.lo) {
+                            const poff: u64 = @bitCast(pk -% d.lo);
+                            if (poff < d.span) @prefetch(&d.slots[@intCast(poff)], .{});
+                        }
+                    }
+                    const k = ids[p_row];
+                    if (k >= d.lo) {
+                        const off: u64 = @bitCast(k -% d.lo);
+                        if (off < d.span) {
+                            const slot = d.slots[@intCast(off)];
+                            var i = w.match_idx;
+                            while (i < slot.count) : (i += 1) {
+                                if (out_len == cap) {
+                                    w.match_idx = i;
+                                    return w.emit(t, out_len, true);
+                                }
+                                w.out_probe[out_len] = p_row;
+                                w.out_build[out_len] = if (order.len == 0) slot.head else order[slot.head + i];
+                                out_len += 1;
+                            }
+                        }
+                    }
+                    w.probe_row += 1;
+                    w.match_idx = 0;
+                }
+                return w.finishTile(t, out_len);
+            }
+
             while (w.probe_row < t.len) {
                 if (!R.valid(t.keep, w.probe_row)) {
                     w.advanceRow();
@@ -475,7 +1160,19 @@ const ProbeStore = struct {
                 const p_row = w.probe_row;
                 switch (store.plan.kind) {
                     .inner, .left => {
-                        const matches = w.matchesOf(p_row);
+                        if (dense_ok and p_row + 8 < t.len) {
+                            const pk = dense_ids.?[p_row + 8];
+                            if (store.index.dense) |d| {
+                                if (pk >= d.lo) {
+                                    const off: u64 = @bitCast(pk -% d.lo);
+                                    if (off < d.span) @prefetch(&d.slots[@intCast(off)], .{});
+                                }
+                            }
+                        }
+                        const matches = if (dense_ok)
+                            store.index.findDenseKey(dense_ids.?[p_row])
+                        else
+                            w.matchesOf(p_row);
                         while (w.match_idx < matches.len) {
                             const room = cap - out_len;
                             if (room == 0) return w.emit(t, out_len, true);
@@ -684,6 +1381,50 @@ const BudgetLease = struct {
     }
 };
 
+/// Fresh and grown heap bytes are 0xFF, so a validity bitmap that forgets to
+/// clear new words cannot pass by luck.
+const FillAllocator = struct {
+    backing: Allocator,
+
+    fn allocator(self: *FillAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *FillAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.backing.rawAlloc(len, alignment, ret) orelse return null;
+        @memset(p[0..len], 0xFF);
+        return p;
+    }
+
+    fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const self: *FillAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.backing.rawResize(buf, alignment, new_len, ret)) return false;
+        if (new_len > buf.len) @memset(buf.ptr[buf.len..new_len], 0xFF);
+        return true;
+    }
+
+    fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const self: *FillAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.backing.rawRemap(buf, alignment, new_len, ret) orelse return null;
+        if (new_len > buf.len) @memset(p[buf.len..new_len], 0xFF);
+        return p;
+    }
+
+    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *FillAllocator = @ptrCast(@alignCast(ctx));
+        @memset(buf, 0xFF);
+        self.backing.rawFree(buf, alignment, ret);
+    }
+};
+
 const TestEval = struct {
     /// Program ids:
     /// 0..99   -> direct column passthrough (`tile.columns[id]`)
@@ -794,7 +1535,8 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
     const cases = [_]MemCase{
         .{ .keys = &.{ 10, 12, 11 }, .valid = &.{}, .tag = .range },
         .{ .keys = &.{ 100, 102, 105, 110 }, .valid = &.{}, .tag = .dense },
-        .{ .keys = &.{ -1_000_000, 0, 1_000_000 }, .valid = &.{}, .tag = .sorted },
+        .{ .keys = &.{ 10, 10, 12 }, .valid = &.{}, .tag = .dense },
+        .{ .keys = &.{ -1_000_000, 0, 1_000_000 }, .valid = &.{}, .tag = .dense },
         .{ .keys = &.{ 99, 100 }, .valid = &.{0}, .tag = null },
     };
     for (cases) |mc| {
@@ -891,6 +1633,16 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
             for (0..nw) |wi| threads[wi] = try std.Thread.spawn(.{}, Runner.run, .{ bs, wi, &dim_tiles, &next_idx, &err_slot });
             for (0..nw) |wi| threads[wi].?.join();
             try t.expect(!err_slot.load(.acquire));
+        }
+        {
+            var again = true;
+            while (again) {
+                again = false;
+                for (0..nw) |wi| {
+                    const w = bs.worker(bs.ctx, wi);
+                    if (try w.drain(w.ctx) == .again) again = true;
+                }
+            }
         }
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         const ps = try startProbeWith(probe_step, &.{.{ .lookup = jt }}, bl.lease(), nw, eval, 2);
@@ -1360,5 +2112,97 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .rows = 0, .format = "", .retain = undefined }));
+    }
+}
+
+test "join: nullable keys stay null past 64 rows, 1 and 3 workers, dirty allocator" {
+    const t = std.testing;
+    const eval = TestEval.evaluator();
+    const schema: C.Schema = &.{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
+    };
+    const n: usize = 80;
+    const tile_len: usize = 16;
+    var keys: [n]i64 = undefined;
+    var vals: [n]i64 = undefined;
+    var valid_words: [(n + 63) / 64]u64 = @splat(0);
+    var present: usize = 0;
+    for (0..n) |i| {
+        vals[i] = @intCast(i);
+        if (i % 3 == 0) {
+            keys[i] = 0;
+        } else {
+            keys[i] = @intCast(i + 100);
+            valid_words[i >> 6] |= @as(u64, 1) << @truncate(i);
+            present += 1;
+        }
+    }
+
+    var tiles: [n / tile_len]C.Tile = undefined;
+    var tile_cols: [n / tile_len][2]C.Column = undefined;
+    var tile_valid: [n / tile_len][1]u64 = undefined;
+    for (0..tiles.len) |ti| {
+        tile_valid[ti][0] = 0;
+        const start = ti * tile_len;
+        for (0..tile_len) |r| {
+            if (R.valid(valid_words[0..], start + r)) {
+                tile_valid[ti][0] |= @as(u64, 1) << @truncate(r);
+            }
+        }
+        tile_cols[ti] = .{
+            .{ .valid = tile_valid[ti][0..], .data = .{ .int = keys[start..][0..tile_len] } },
+            .{ .data = .{ .int = vals[start..][0..tile_len] } },
+        };
+        tiles[ti] = .{
+            .segment = ti,
+            .len = tile_len,
+            .columns = tile_cols[ti][0..],
+        };
+    }
+
+    for ([_]usize{ 1, 3 }) |nw| {
+        var fill: FillAllocator = .{ .backing = t.allocator };
+        var bl: BudgetLease = .{ .backing = fill.allocator(), .limit = 1 << 20 };
+        const bs = try startBuild(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = schema,
+            .op = .{ .build = .{ .keys = &.{.of(0)} } },
+        }, &.{}, bl.lease(), nw, eval);
+        defer {
+            bs.deinit(bs.ctx);
+            t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
+        }
+        for (tiles, 0..) |tile, ti| {
+            const wi = ti % nw;
+            _ = try bs.worker(bs.ctx, wi).tile(bs.worker(bs.ctx, wi).ctx, tile);
+        }
+        var again = true;
+        while (again) {
+            again = false;
+            for (0..nw) |wi| {
+                const w = bs.worker(bs.ctx, wi);
+                if (try w.drain(w.ctx) == .again) again = true;
+            }
+        }
+        const jt = (try bs.seal(bs.ctx)).sealed.lookup;
+        try t.expect(jt.build_has_null);
+        const idx = JT.JoinIndex.fromTable(jt);
+        try t.expectEqual(n, idx.row_count);
+        var seen_present: usize = 0;
+        // Rows are concatenated in Position order, which is segment then row.
+        for (0..n) |i| {
+            const got = R.value(idx.payload_tile.columns[0], i);
+            if (i % 3 == 0) {
+                try t.expect(got == null);
+            } else {
+                try t.expect(got != null);
+                try t.expectEqual(@as(i64, @intCast(i + 100)), got.?.int);
+                seen_present += 1;
+            }
+        }
+        try t.expectEqual(present, seen_present);
+        try t.expectEqual(present, idx.non_null_key_rows);
     }
 }

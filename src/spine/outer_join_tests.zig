@@ -62,7 +62,7 @@ fn runJsonl(alloc: std.mem.Allocator, sql: []const u8, workers: usize, mem: ?usi
     defer q.deinit();
     var aw: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer aw.deinit();
-    var sink = query.jsonl.Sink.init(q.schema(), &aw.writer);
+    var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
     _ = try q.run(alloc, sink.sink());
     return aw.toOwnedSlice();
 }

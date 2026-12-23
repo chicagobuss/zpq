@@ -167,9 +167,9 @@ const Input = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn segment(ctx: *anyopaque, worker: usize, n: usize, from_row: u64) anyerror!bool {
+    fn segment(ctx: *anyopaque, worker: usize, n: usize) anyerror!bool {
         const in = of(ctx);
-        std.debug.assert(!in.over.load(.acquire) and from_row == 0);
+        std.debug.assert(!in.over.load(.acquire));
         if (n >= in.file.len) return false;
         if (in.disk.promising) |mark| if (n >= mark and in.oldest() < mark) {
             _ = in.disk.too_soon.fetchAdd(1, .monotonic);

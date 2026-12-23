@@ -275,7 +275,7 @@ test "spine read: a page is found wherever a read ended in its header" {
             .page = first,
         };
         defer f.deinit();
-        for (0..10) |row| try t.expectEqual(if (row < 5) 5 else 10, try f.begin(row));
+        for (0..10) |row| try t.expectEqual(row - row % 5 + 5, try f.begin(row));
         try t.expectEqual(0, try f.open(3)); // back to the first
         try t.expectEqual(5, try f.open(9));
         try t.expectEqual(null, try f.begin(10));

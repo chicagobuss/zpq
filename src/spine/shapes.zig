@@ -56,9 +56,11 @@ pub const cuts = [_][]const usize{
 
 /// The rows of `plain`, in one way after another.
 pub const Ways = struct {
-    /// Every form of a column with every `keep`, all tiles alike. Then some in which each tile is said another way.
+    /// Every form of a column with every `keep`, all tiles alike. Then some in which each tile is said another way,
+    /// plus one dedicated oversized-dictionary way (more dictionary entries and more codes than rows, with a poisoned
+    /// unused entry and bad trailing codes).
     pub const uniform = Said.all.len * std.enums.values(Keep).len;
-    pub const count = uniform + 6;
+    pub const count = uniform + 7;
     /// How far apart in `Said.all` the forms of two columns that stand side by side are.
     pub const apart = 5;
 
@@ -141,22 +143,32 @@ pub const Way = struct {
     /// Tiles are lent from these. In some ways each is where the last one was, in others the two take turns.
     rooms: [2][]align(16) u8 = .{ &.{}, &.{} },
 
+    fn oversized(w: *const Way) bool {
+        return w.n == Ways.uniform + 6;
+    }
     /// How a tile says a column. In the last ways it changes from one tile to the next.
     pub fn said(w: *const Way, tile: usize, column: usize) Said {
+        if (w.oversized()) return .{
+            .bits = tile % 2 == 1,
+            .data = .{ .codes = .{ .named = false, .unused = true, .twice = false } },
+        };
         // Columns differ within a tile, and each comes in every form with every `keep`.
         return Said.all[(w.entry(tile) + Ways.apart * column) % Said.all.len];
     }
     pub fn keep(w: *const Way, tile: usize) Keep {
+        if (w.oversized()) return if (tile % 2 == 0) .absent else .drops_values;
         return @fromBackingInt(@intCast(w.entry(tile) / Said.all.len));
     }
     fn entry(w: *const Way, tile: usize) usize {
         return if (w.n < Ways.uniform) w.n else (w.n * 13 + tile * 31) % Ways.uniform;
     }
     pub fn cut(w: *const Way) usize {
+        if (w.oversized()) return 0;
         return (w.n % Said.all.len + 2 * (w.n / Said.all.len)) % cuts.len;
     }
     /// Whether arrays go on behind the last lane, and bits are set there.
     pub fn longer(w: *const Way) bool {
+        if (w.oversized()) return true;
         return (w.n % Said.all.len / 2 + w.n / Said.all.len) % 2 != 0;
     }
     fn takesTurns(w: *const Way) bool {
@@ -264,7 +276,11 @@ pub const Way = struct {
     ) error{OutOfMemory}!c.Column {
         const lanes = w.lanes.items;
         const len = if (w.longer()) lanes.len + 70 else lanes.len;
-        var bits = try a.alloc(u64, std.math.divCeil(usize, len, 64) catch unreachable);
+        // When arrays extend past `tile.len`, alternate between a `valid` bitmap sized to `tile.len`
+        // (shorter than `codes.len`/`values.len`) and one sized to `len`, catching loops that index `valid`
+        // past `tile.len` as well as ones that assume `valid.len` matches `tile.len`.
+        const bits_len = if (w.oversized() or (w.longer() and w.n % 2 == 0)) lanes.len else len;
+        var bits = try a.alloc(u64, std.math.divCeil(usize, bits_len, 64) catch unreachable);
         // Behind the last lane they mean nothing.
         @memset(bits, if (w.longer()) std.math.maxInt(u64) else 0);
         var full = true;
@@ -290,11 +306,13 @@ pub const Way = struct {
                     },
                     .codes => |codes| {
                         // Tiles of a segment have the same dictionary, and other segments have the values elsewhere.
-                        const before: usize = if (codes.unused) 2 else 0;
+                        // On the dedicated oversized-dictionary way, pad past a 65-row tile with unused entries
+                        // including one poisoned value so dictionaries larger than the tile hit every step.
+                        const before: usize = if (!codes.unused) 0 else if (w.oversized()) 70 else 2;
                         const times: usize = if (codes.twice) 2 else 1;
                         const turned = if (list.len == 0) 0 else w.segment / 2 % list.len;
                         const dictionary = try a.alloc(T, before + times * list.len);
-                        for (dictionary[0..before]) |*x| x.* = unused(T);
+                        for (dictionary[0..before], 0..) |*x, bi| x.* = if (w.oversized() and bi + 1 == before) poison(T, 0) else unused(T);
                         for (0..times) |time| for (0..list.len) |i| {
                             dictionary[before + time * list.len + (i + turned) % list.len] = try own(a, list[i]);
                         };

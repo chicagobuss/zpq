@@ -433,6 +433,10 @@ pub fn rule(
     const is_fallible = @typeInfo(ret_type) == .error_union;
     const payload = if (is_fallible) @typeInfo(ret_type).error_union.payload else ret_type;
     const is_optional = @typeInfo(payload) == .optional;
+    comptime {
+        std.debug.assert(!(mode_val == .vector and is_optional));
+        std.debug.assert(!(mode_val == .vector and arity_val == 3));
+    }
     const OutT = if (is_optional) @typeInfo(payload).optional.child else payload;
 
     const A0T = k_info.param_types[1].?;

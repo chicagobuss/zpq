@@ -2201,10 +2201,10 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL / BIGINT stay on fallback.
     for (0..7) |i| {
         const prog = p.of(proj[i]);
-        try t.expect(prog.does.value.isNative());
+        try t.expect(prog.does.value.isNative(prog.read_meanings));
     }
-    try t.expect(!p.of(proj[7]).does.value.isNative());
-    try t.expect(!p.of(proj[8]).does.value.isNative());
+    try t.expect(!p.of(proj[7]).does.value.isNative(p.of(proj[7]).read_meanings));
+    try t.expect(!p.of(proj[8]).does.value.isNative(p.of(proj[8]).read_meanings));
 
     // Cross-lane check: DECIMAL(18,2) + BIGINT -> DECIMAL(22,2) in `.wide` while both inputs are `.int`.
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, p.of(proj[0]).field.meaning);
@@ -2248,7 +2248,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe }, "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
     const ov_proj = b_ov.relations[1].does.rows.project.?;
-    for (0..3) |i| try t.expect(p_ov.of(ov_proj[i]).does.value.isNative());
+    for (0..3) |i| try t.expect(p_ov.of(ov_proj[i]).does.value.isNative(p_ov.of(ov_proj[i]).read_meanings));
 
     const ten37: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
     const max38: i128 = ten37 * 10 - 1; // 10^38 - 1
@@ -2299,7 +2299,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_sub: Programs = .{ .arena = aa, .parse = parse };
     const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe }, "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
     const sub_proj = b_sub.relations[1].does.rows.project.?;
-    for (sub_proj) |id| try t.expect(p_sub.of(id).does.value.isNative());
+    for (sub_proj) |id| try t.expect(p_sub.of(id).does.value.isNative(p_sub.of(id).read_meanings));
     const ev_sub = p_sub.evaluator();
     try t.expectEqual(@as(i64, 0), (try ev_sub.eval(sub_proj[0], tile, scratch)).data.int[0]);
     const lr = (try ev_sub.eval(sub_proj[1], tile, scratch)).data.wide[1];
@@ -2335,7 +2335,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul: Programs = .{ .arena = aa, .parse = parse };
     const b_mul = try bind.bind(aa, &p_mul, .{ .describe = opened1.describe }, "SELECT d9 * d9 AS narrow, d18 * bi AS cross_lane, d20 * bi AS wl, bi * d20 AS wr, d20 * d20 AS ww FROM t", .{});
     const mul_proj = b_mul.relations[1].does.rows.project.?;
-    for (mul_proj) |id| try t.expect(p_mul.of(id).does.value.isNative());
+    for (mul_proj) |id| try t.expect(p_mul.of(id).does.value.isNative(p_mul.of(id).read_meanings));
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 18, .scale = 4 } }, p_mul.of(mul_proj[0]).field.meaning);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 37, .scale = 2 } }, p_mul.of(mul_proj[1]).field.meaning);
     try t.expectEqual(C.Lane.wide, p_mul.of(mul_proj[1]).field.meaning.lane());
@@ -2359,7 +2359,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_mul_ov = try bind.bind(aa, &p_mul_ov, .{ .describe = opened_mul.describe }, "SELECT d38 * 2.0 AS a, hi * 0.0 AS b FROM t", .{});
     const mul_ov_proj = b_mul_ov.relations[1].does.rows.project.?;
-    for (mul_ov_proj) |id| try t.expect(p_mul_ov.of(id).does.value.isNative());
+    for (mul_ov_proj) |id| try t.expect(p_mul_ov.of(id).does.value.isNative(p_mul_ov.of(id).read_meanings));
     const ten38: i128 = ten37 * 10;
     const tile_mul_bad: C.Tile = .{
         .len = 4,
@@ -3005,13 +3005,13 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     const proj = b.relations[1].does.rows.project.?;
 
     // First 8 and last 2 are 100% native; indices 8,9 wrap a `.legacy` CAST leaf inside native CASE/COALESCE.
-    for (0..8) |i| try t.expect(p.of(proj[i]).does.value.isNative());
-    try t.expect(!p.of(proj[8]).does.value.isNative());
+    for (0..8) |i| try t.expect(p.of(proj[i]).does.value.isNative(p.of(proj[i]).read_meanings));
+    try t.expect(!p.of(proj[8]).does.value.isNative(p.of(proj[8]).read_meanings));
     try t.expect(p.of(proj[8]).does.value == .case_);
-    try t.expect(!p.of(proj[9]).does.value.isNative());
+    try t.expect(!p.of(proj[9]).does.value.isNative(p.of(proj[9]).read_meanings));
     try t.expect(p.of(proj[9]).does.value == .coalesce);
-    try t.expect(p.of(proj[10]).does.value.isNative());
-    try t.expect(p.of(proj[11]).does.value.isNative());
+    try t.expect(p.of(proj[10]).does.value.isNative(p.of(proj[10]).read_meanings));
+    try t.expect(p.of(proj[11]).does.value.isNative(p.of(proj[11]).read_meanings));
 
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 9, .scale = 2 } }, p.of(proj[0]).field.meaning);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 5, .scale = 2 } }, p.of(proj[1]).field.meaning);
@@ -3183,4 +3183,306 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     const cmp_out = try p_cmp.evaluator().eval(cmp_flt, tile_f32, scratch);
     try t.expectEqual(true, cmp_out.data.boolean[0]);
     try t.expectEqual(false, cmp_out.data.boolean[1]);
+}
+
+test "spine types: integer width edges across all widths, operators, and legacy boundaries match legacy engine" {
+    const t = std.testing;
+    const expr_eval = @import("../core/expr/eval.zig");
+    const expr_parser = @import("../core/expr/parser.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const admit_mod = @import("meaning/admit.zig");
+    const resolver_mod = @import("../core/resolver.zig");
+    const filter_eval = @import("../core/filter/eval.zig");
+    const rows_mod = @import("work/rows.zig");
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const fields: C.Schema = &.{
+        .{ .name = "i8_max", .meaning = C.Meaning.int8, .nullable = true },
+        .{ .name = "i8_min", .meaning = C.Meaning.int8, .nullable = true },
+        .{ .name = "i16_max", .meaning = C.Meaning.int16, .nullable = true },
+        .{ .name = "i16_min", .meaning = C.Meaning.int16, .nullable = true },
+        .{ .name = "i32_max", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i32_min", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i64_max", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "i64_min", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "u8_max", .meaning = C.Meaning.uint8, .nullable = true },
+        .{ .name = "u8_zero", .meaning = C.Meaning.uint8, .nullable = true },
+        .{ .name = "u16_max", .meaning = C.Meaning.uint16, .nullable = true },
+        .{ .name = "u16_zero", .meaning = C.Meaning.uint16, .nullable = true },
+        .{ .name = "u32_max", .meaning = C.Meaning.uint32, .nullable = true },
+        .{ .name = "u32_zero", .meaning = C.Meaning.uint32, .nullable = true },
+        .{ .name = "z", .meaning = C.Meaning.int32, .nullable = true },
+    };
+    const vals = [_]i64{
+        std.math.maxInt(i8),
+        std.math.minInt(i8),
+        std.math.maxInt(i16),
+        std.math.minInt(i16),
+        std.math.maxInt(i32),
+        std.math.minInt(i32),
+        std.math.maxInt(i64),
+        std.math.minInt(i64),
+        std.math.maxInt(u8),
+        0,
+        std.math.maxInt(u16),
+        0,
+        std.math.maxInt(u32),
+        0,
+        0,
+    };
+
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
+        }
+    };
+
+    // Build legacy 1-row Batch matching `fields` + `vals`.
+    var legacy_cols: [fields.len]filter_eval.Batch.Column = undefined;
+    var i32_cells: [fields.len][1]i32 = undefined;
+    var i64_cells: [fields.len][1]i64 = undefined;
+    var lookup: [fields.len]?usize = undefined;
+    for (fields, vals, 0..) |f, v, idx| {
+        lookup[idx] = idx;
+        if (f.meaning.int.bits <= 32) {
+            i32_cells[idx][0] = if (f.meaning.int.signed) @intCast(v) else @bitCast(@as(u32, @intCast(v)));
+            legacy_cols[idx] = .{ .i32 = .{ .values = &i32_cells[idx] } };
+        } else {
+            i64_cells[idx][0] = v;
+            legacy_cols[idx] = .{ .i64 = .{ .values = &i64_cells[idx] } };
+        }
+    }
+    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
+    const sr = resolver_mod.SchemaResolver.init(fields);
+
+    // Table covering every integer width's edge across +, -, *, //, %, unary -,
+    // plus bare and nested ABS, CAST, TRY_CAST, COALESCE, CASE.
+    const exprs = [_][]const u8{
+        // All 7 integer widths across +, -, *, //, %, unary -
+        "i8_max + 1",
+        "i8_min - 1",
+        "i8_max * 2",
+        "i8_min // -1",
+        "i8_min % -1",
+        "-i8_min",
+        "i16_max + 1",
+        "i16_min - 1",
+        "i16_max * 2",
+        "i16_min // -1",
+        "i16_min % -1",
+        "-i16_min",
+        "i32_max + 1",
+        "i32_min - 1",
+        "i32_max * 2",
+        "i32_min // -1",
+        "i32_min % -1",
+        "-i32_min",
+        "i64_max + 1",
+        "i64_min - 1",
+        "i64_max * 2",
+        "i64_min // -1",
+        "i64_min % -1",
+        "-i64_min",
+        "u8_max + 1",
+        "u8_zero - 1",
+        "u8_max * 2",
+        "u8_max // 1",
+        "u8_max % 2",
+        "u16_max + 1",
+        "u16_zero - 1",
+        "u16_max * 2",
+        "u16_max // 1",
+        "u16_max % 2",
+        "u32_max + 1",
+        "u32_zero - 1",
+        "u32_max * 2",
+        "u32_max // 1",
+        "u32_max % 2",
+        // Bare and nested ABS, CAST, TRY_CAST across the legacy boundary
+        "ABS(i8_max)",
+        "ABS(i8_min)",
+        "ABS(i8_max) + 1",
+        "ABS(i16_max) + 1",
+        "ABS(i32_max) + 1",
+        "CAST(127 AS TINYINT)",
+        "CAST(127 AS TINYINT) + 1",
+        "TRY_CAST(127 AS TINYINT)",
+        "TRY_CAST(127 AS TINYINT) + 1",
+        "TRY_CAST('bad' AS TINYINT) + 1",
+        "CAST(32767 AS SMALLINT) + 1",
+        "CAST(2147483647 AS INTEGER) + 1",
+        "COALESCE(CAST(i8_max AS TINYINT), 0) + 1",
+        "COALESCE(TRY_CAST(i8_max AS TINYINT), 0) + 1",
+        "CASE WHEN z = 0 THEN CAST(i8_max AS TINYINT) ELSE 0 END + 1",
+        "CASE WHEN z = 0 THEN TRY_CAST(i8_max AS TINYINT) ELSE 0 END + 1",
+        "CASE WHEN z = 0 THEN ABS(i8_max) ELSE 0 END + 1",
+    };
+
+    for (exprs) |expr_sql| {
+        errdefer std.debug.print("integer width edge failed for: {s}\n", .{expr_sql});
+        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
+
+        // 1. Bind & evaluate with spine (`BoundExpr`).
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| {
+            const cell = try aa.dupe(i64, &.{vals[cid.index()]});
+            dst.* = .{ .data = .{ .int = cell } };
+        }
+        const tile: C.Tile = .{ .len = 1, .columns = tile_cols };
+        const pid = b.relations[1].does.rows.project.?[0];
+        const spine_res = p.evaluator().eval(pid, tile, scratch);
+
+        // 2. Bind & evaluate with legacy `core/expr` through the same SQL lowering path.
+        const root = try admit_mod.parseOne(aa, parse, sql, .{});
+        const col_node = root.u.select.result_columns.items[0];
+        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
+        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
+        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
+        try t.expectEqual(try leg_ast.meaning(), p.of(pid).field.meaning);
+        const leg_res = expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
+
+        if (leg_res) |lcol| {
+            const scol = try spine_res;
+            const sv = rows_mod.value(scol, 0);
+            const l_null = switch (lcol) {
+                inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
+            };
+            if (l_null) {
+                try t.expectEqual(@as(?rows_mod.Value, null), sv);
+            } else {
+                const lv: i64 = switch (lcol) {
+                    .i64 => |fl| fl.values[0],
+                    .i32 => |fl| fl.values[0],
+                    else => return error.TestUnexpectedResult,
+                };
+                try t.expectEqual(lv, sv.?.int);
+            }
+        } else |lerr| {
+            try t.expectError(lerr, spine_res);
+        }
+    }
+}
+
+test "spine types: strict NULL propagation evaluates faulting siblings, pins row 64, and LIMIT 64 succeeds" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "x", .meaning = C.Meaning.int32, .nullable = true },
+                .{ .name = "i", .meaning = C.Meaning.int32, .nullable = true },
+            } };
+        }
+    };
+
+    // 1. Both addend orders inside COALESCE with typed NULL sibling must still raise DivisionByZero.
+    const strict_cases = [_][]const u8{
+        "SELECT COALESCE((i + NULL) + (1 // i), 77) AS z FROM t",
+        "SELECT COALESCE((1 // i) + (i + NULL), 77) AS z FROM t",
+        "SELECT COALESCE(NULL + (1 // i), 77) AS z FROM t",
+        "SELECT COALESCE((1 // i) + NULL, 77) AS z FROM t",
+    };
+    const one_zero: C.Tile = .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .int = &.{0} } }},
+    };
+    for (strict_cases) |sql| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expectError(error.DivisionByZero, p.evaluator().eval(pid, one_zero, scratch));
+        const fail = (try p.firstFailure(pid, one_zero, scratch)).?;
+        try t.expectEqual(@as(usize, 0), fail.row);
+        try t.expectEqual(error.DivisionByZero, fail.err);
+    }
+
+    // 2. 65-row tile: rows 0..63 safe (`x = 1, i = 1`), row 64 has `x = NULL, i = 0`.
+    //    `x + (1 // i)` must fail with DivisionByZero, `firstFailure` pins row 64, and `LIMIT 64` succeeds!
+    var xs: [65]i64 = undefined;
+    var is: [65]i64 = undefined;
+    for (0..64) |r| {
+        xs[r] = 1;
+        is[r] = 1;
+    }
+    xs[64] = 0;
+    is[64] = 0;
+    const valid_x = [_]u64{ ~@as(u64, 0), 0 }; // rows 0..63 valid, row 64 NULL
+    const tile65: C.Tile = .{
+        .len = 65,
+        .columns = &.{
+            .{ .valid = &valid_x, .data = .{ .int = &xs } },
+            .{ .data = .{ .int = &is } },
+        },
+    };
+    var p65: Programs = .{ .arena = aa, .parse = parse };
+    const b65 = try bind.bind(aa, &p65, .{ .describe = opened.describe }, "SELECT x + (1 // i) AS z FROM t", .{});
+    const pid65 = b65.relations[1].does.rows.project.?[0];
+    try t.expectError(error.DivisionByZero, p65.evaluator().eval(pid65, tile65, scratch));
+    const fail65 = (try p65.firstFailure(pid65, tile65, scratch)).?;
+    try t.expectEqual(@as(usize, 64), fail65.row);
+    try t.expectEqual(error.DivisionByZero, fail65.err);
+
+    // End-to-end Parquet test: full query fails with DivisionByZero, `LIMIT 64` succeeds!
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file_schema: C.Schema = &.{
+        .{ .name = "x", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i", .meaning = C.Meaning.int32, .nullable = true },
+    };
+    try writeParquetFile(aa, tmp.dir, "null_div.parquet", file_schema, tile65);
+    const dir_path = try tmp.dir.realPathFileAlloc(futex_io, ".", aa);
+    const path = try std.fs.path.join(aa, &.{ dir_path, "null_div.parquet" });
+    const q_all = try std.fmt.allocPrint(aa, "SELECT x + (1 // i) AS z FROM '{s}'", .{path});
+    const q_lim = try std.fmt.allocPrint(aa, "SELECT x + (1 // i) AS z FROM '{s}' LIMIT 64", .{path});
+    try t.expectError(error.DivisionByZero, runJsonl(aa, q_all, 1));
+    const out_lim = try runJsonl(aa, q_lim, 1);
+    try t.expectEqual(@as(usize, 64), std.mem.count(u8, out_lim, "{\"z\":2}\n"));
+}
+
+test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
+    const t = std.testing;
+    const rows_mod = @import("work/rows.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "i", .meaning = C.Meaning.int32, .nullable = true },
+            } };
+        }
+    };
+    var p: Programs = .{ .arena = aa, .parse = parse };
+    const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN i >= 0 THEN abs(i) ELSE 0 END AS z FROM t", .{});
+    const pid = b.relations[1].does.rows.project.?[0];
+
+    const dict_vals = [_]i64{1};
+    var codes: [129]u32 = @splat(0);
+    // Unused trailing codes past tile.len = 65 carry out-of-range indices; keep is absent so `taken` has 2 words.
+    for (codes[65..]) |*cd| cd.* = std.math.maxInt(u32);
+    const tile: C.Tile = .{
+        .len = 65,
+        .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_vals }, .codes = &codes } } }},
+    };
+    const out = try p.evaluator().eval(pid, tile, scratch);
+    for (0..65) |row| try t.expectEqual(@as(i64, 1), rows_mod.value(out, row).?.int);
 }

@@ -14,6 +14,7 @@ const filter_ast = @import("../../core/filter/ast.zig");
 const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const eval_table = @import("eval_table.zig");
+const eval_tile = @import("eval_tile.zig");
 
 const Operand = eval_table.Operand;
 const Val = eval_table.Val;
@@ -89,7 +90,6 @@ pub const BoundExpr = union(enum) {
     pub fn resultMeaning(self: BoundExpr) c.Meaning {
         const m = self.meaning();
         if (m == .null_only) return c.Meaning.int64;
-        if (self == .legacy) return m;
         if (m == .int and m.lane() == .int) return c.Meaning.int64;
         return m;
     }
@@ -101,25 +101,26 @@ pub const BoundExpr = union(enum) {
         };
     }
 
-    /// True iff no `.legacy` fallback node exists anywhere in this tree.
-    pub fn isNative(self: BoundExpr) bool {
+    /// True iff no `.legacy` fallback node or non-tile `CASE WHEN` filter exists anywhere in this tree.
+    pub fn isNative(self: BoundExpr, read_meanings: []const c.Meaning) bool {
         return switch (self) {
             .literal, .col => true,
             .call => |cl| for (cl.args) |arg| {
-                if (!arg.isNative()) break false;
+                if (!arg.isNative(read_meanings)) break false;
             } else true,
             .case_ => |cs| blk: {
                 for (cs.whens) |w| {
-                    if (w.then) |th| if (!th.isNative()) break :blk false;
+                    if (!eval_tile.canEvaluateFilter(w.cond, read_meanings)) break :blk false;
+                    if (w.then) |th| if (!th.isNative(read_meanings)) break :blk false;
                 }
-                if (cs.else_) |el| if (!el.isNative()) break :blk false;
+                if (cs.else_) |el| if (!el.isNative(read_meanings)) break :blk false;
                 break :blk true;
             },
             .coalesce => |co| for (co.args) |arg| {
-                if (!arg.isNative()) break false;
+                if (!arg.isNative(read_meanings)) break false;
             } else true,
             .least_greatest => |lg| for (lg.args) |arg| {
-                if (!arg.isNative()) break false;
+                if (!arg.isNative(read_meanings)) break false;
             } else true,
             .legacy => false,
         };
@@ -135,7 +136,14 @@ const BindCtx = struct {
 
     fn legacy(self: BindCtx, syn: syntax.Expr) anyerror!BoundExpr {
         const bound = try expressions.bindSyntaxWith(self.arena, syn, self.sr.resolver(), self.rules, self.diag);
-        const m = try bound.meaning();
+        var m = try bound.meaning();
+        // Carry the binder's exact internal integer width across the legacy boundary so outer checked
+        // arithmetic / CASE / COALESCE keep TINYINT/SMALLINT/INTEGER overflow checks intact.
+        if (m == .int and m.lane() == .int) {
+            if (expressions.intTypeOf(null, bound)) |it| {
+                m = eval_table.meaningOfIntType(it);
+            }
+        }
         return .{ .legacy = .{ .expr = bound, .meaning = m } };
     }
 };
@@ -205,13 +213,26 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             const lm = lhs.meaning();
             const rm = rhs.meaning();
 
-            // Typed NULL propagation when either operand is a bare SQL NULL literal and the other cannot fault.
+            // Typed NULL propagation when either operand is a bare SQL NULL literal.
+            // Only fold when the sibling cannot fault (`.literal`/`.col`); otherwise keep a `.call` node
+            // so strict evaluation evaluates every child before NULL propagation.
             if (lm == .null_only or rm == .null_only) {
                 const other = if (lm == .null_only) rhs else lhs;
+                const res_m = bindNullBinOp(b.op, lhs, rhs) orelse return ctx.legacy(syn);
                 if (other == .literal or other == .col) {
-                    if (bindNullBinOp(b.op, lhs, rhs)) |res_m| {
-                        return .{ .literal = .{ .meaning = res_m, .val = .null_const } };
-                    }
+                    return .{ .literal = .{ .meaning = res_m, .val = .null_const } };
+                }
+                const l_op: Operand = if (lm == .null_only) .{ .meaning = c.Meaning.int32 } else decCompatOperand(lhs, rm == .decimal);
+                const r_op: Operand = if (rm == .null_only) .{ .meaning = c.Meaning.int32 } else decCompatOperand(rhs, lm == .decimal);
+                if (eval_table.bindBinOp(b.op, l_op, r_op)) |bound_rule| {
+                    var br = bound_rule;
+                    br.meaning = res_m;
+                    const lp = try ctx.arena.create(BoundExpr);
+                    const rp = try ctx.arena.create(BoundExpr);
+                    lp.* = lhs;
+                    rp.* = rhs;
+                    const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
+                    return .{ .call = .{ .bound = br, .args = args } };
                 }
                 return ctx.legacy(syn);
             }

@@ -102,10 +102,14 @@ fn evalBoundVal(
         .call => |cl| {
             if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
             var args: [3]Val = .{ .null_const, .null_const, .null_const };
+            var any_null_const = false;
+            // Strict evaluation: evaluate every child on `keep` before propagating a constant NULL,
+            // so a faulting sibling (e.g. `(i + NULL) + (1 // i)`) still raises.
             for (cl.args, 0..) |arg, i| {
                 args[i] = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep, bridge);
-                if (args[i] == .null_const) return .null_const;
+                if (args[i] == .null_const) any_null_const = true;
             }
+            if (any_null_const) return .null_const;
             return eval_table.evalTileRule(cl.bound, a, args, tile.len, keep);
         },
         .case_ => |cs| return .{ .column = try evalCase(a, cs, reads, read_meanings, tile, keep, bridge) },
@@ -138,10 +142,14 @@ fn evalScalarBound(
         },
         .call => |cl| {
             var args: [3]ScalarRow = .{ .null_, .null_, .null_ };
+            var any_null = false;
+            // Strict evaluation: evaluate every child on this row before propagating NULL so
+            // `firstBoundFailure` matches bulk faults on `x + (1 // i)` when `x` is NULL and `i = 0`.
             for (cl.args, 0..) |arg, i| {
                 args[i] = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
-                if (args[i] == .null_) return .null_;
+                if (args[i] == .null_) any_null = true;
             }
+            if (any_null) return .null_;
             return eval_table.evalScalarRule(cl.bound, args, row_a);
         },
         .case_ => |cs| {

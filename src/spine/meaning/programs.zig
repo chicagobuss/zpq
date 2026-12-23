@@ -1042,22 +1042,25 @@ fn batchColumn(
     n: usize,
     keep: []const u64,
 ) !filter_eval.Batch.Column {
-    const readable = if (keep.len == 0) column.valid else if (column.valid.len == 0) keep else blk: {
-        const both = try a.alloc(u64, keep.len);
-        for (both, keep, column.valid[0..keep.len]) |*word, kept, valid| word.* = kept & valid;
+    const words = (n + 63) / 64;
+    const valid = if (column.valid.len > words) column.valid[0..words] else column.valid;
+    const keep_slice = if (keep.len > words) keep[0..words] else keep;
+    const readable = if (keep_slice.len == 0) valid else if (valid.len == 0) keep_slice else blk: {
+        const both = try a.alloc(u64, words);
+        for (both, keep_slice, valid) |*word, kept, v| word.* = kept & v;
         break :blk both;
     };
-    const levels: ?[]u32 = if (column.valid.len == 0) null else try a.alloc(u32, n);
+    const levels: ?[]u32 = if (valid.len == 0) null else try a.alloc(u32, n);
     if (levels) |all| for (all, 0..) |*level, i| {
-        level.* = @intFromBool(c.isSet(column.valid, i));
+        level.* = @intFromBool(c.isSet(valid, i));
     };
     return switch (column.data) {
         .dictionary => |dictionary| switch (dictionary.values) {
-            inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, try spread(a, values, dictionary.codes, readable), readable, levels),
+            inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, try spread(a, values, dictionary.codes[0..n], readable), readable, levels),
         },
         // The reader left it out because no one but a filter it has settled reads it.
         .omitted => error.ColumnNotRead,
-        inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, values, readable, levels),
+        inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, values[0..n], readable, levels),
     };
 }
 

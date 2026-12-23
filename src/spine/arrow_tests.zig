@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const arrow = @import("output/arrow.zig");
 const shapes = @import("shapes.zig");
+const dec_sum = @import("../core/dec_sum.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const drive_tests = @import("drive_tests.zig");
 const FailsOnce = @import("text_tests.zig").FailsOnce;
@@ -331,6 +332,50 @@ test "arrow: a value that has no room is an error with the column's name, and th
         try s.commit(s.ctx);
         try t.expectEqual(3, compared.rows);
     }
+}
+
+test "arrow: the state of an average is two columns, wherever a tile has its sum and its count" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const slots = [_]c.Field{
+        .{ .name = "", .meaning = .int64 },
+        .{ .name = "", .meaning = .{ .binary = .{ .fixed_len = 24 } }, .nullable = true },
+        .{ .name = "g", .meaning = .int64 },
+        .{ .name = "", .meaning = .float64, .nullable = true },
+    };
+    const columns: arrow.Columns = try .of(arena.allocator(), &slots, &.{
+        .{ .name = "d", .is = .{ .avg_state = .{ .sum = 1, .count = 0, .decimal_scale = 2 } } },
+        .{ .name = "g", .is = .{ .column = .{ .slot = 2, .nullable = false } } },
+        .{ .name = "f", .is = .{ .avg_state = .{ .sum = 3, .count = 0, .decimal_scale = null } } },
+    });
+    const wanted = [_]c.Field{
+        .{ .name = "d__sum", .meaning = .{ .decimal = .{ .precision = 38, .scale = 2 } }, .nullable = true },
+        .{ .name = "d__count", .meaning = .int64 },
+        .{ .name = "g", .meaning = .int64 },
+        .{ .name = "f__sum", .meaning = .float64, .nullable = true },
+        .{ .name = "f__count", .meaning = .int64 },
+    };
+    try t.expectEqualDeep(@as(c.Schema, &wanted), columns.fields);
+
+    const most = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+    var sums: [4][24]u8 = undefined;
+    for (&sums, [_]i192{ 12_345, 0, -most, most + 1 }) |*to, sum| dec_sum.writeI192Le(to, sum);
+    const counts: c.Column = .{ .data = .{ .int = &.{ 2, 0, 3, 4 } } };
+    const groups: c.Column = .{ .data = .{ .int = &.{ 7, 8, 9, 10 } } };
+    const doubles: c.Column = .{ .valid = &.{0b1101}, .data = .{ .double = &.{ 0.5, 0, -1.5, 2 } } };
+    const tile = [_]c.Column{ counts, .{ .valid = &.{0b1101}, .data = .{ .bytes = &.{ &sums[0], "", &sums[2], &sums[3] } } }, groups, doubles };
+    const decimals: c.Column = .{ .valid = &.{0b101}, .data = .{ .wide = &.{ 12_345, 0, -most } } };
+    var compared: Compared = .{ .schema = columns.fields, .want = .{ .columns = &.{ decimals, counts, groups, doubles, counts }, .len = 3 } };
+    var diag: Diag = .{};
+    var sink: arrow.Sink = .init(t.allocator, columns, null, compared.out(), &diag);
+    defer sink.deinit();
+    const s = sink.sink();
+    // The last sum has 39 digits. It's an error only if somebody wants its row.
+    try s.write(s.ctx, .{ .tile = .{ .columns = &tile, .len = 4, .keep = &.{0b0111} } });
+    try t.expectError(error.DecimalOverflow, s.write(s.ctx, .{ .tile = .{ .columns = &tile, .len = 4, .keep = &.{0b1000} } }));
+    try t.expectEqualStrings("d__sum", diag.column.get());
+    try s.commit(s.ctx);
+    try t.expectEqual(3, compared.rows);
 }
 
 test "arrow: a column ends before its texts have more bytes than an i32 can say" {

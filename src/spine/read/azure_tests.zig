@@ -1504,3 +1504,16 @@ test "spine azure: same-blob snapshots and current version do not collide across
         }
     }
 }
+
+test "spine azure: a copy is the same file with little memory, with its Bloom filters" {
+    const same = @import("copies_tests.zig").sameWithFixedSizes;
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    try t.expectEqual(16, try same(&f.transport, az_url, f.bytes));
+    // INT96 is only ever copied. INT64 has no room for the nanoseconds up to year 9999, which this has.
+    var times: Fixture = undefined;
+    try times.serve("ci/fixtures/parquet/int96_from_spark.parquet");
+    defer times.deinit();
+    try t.expectEqual(0, try same(&times.transport, az_url, times.bytes));
+}

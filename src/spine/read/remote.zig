@@ -42,6 +42,9 @@ const Piece = struct {
     /// See `RowGroup.spans`. `size` is that of the bytes the plan wants, without what is read along between them.
     spans: []const parquet.Span,
     size: usize,
+    /// Whether it goes out as it is stored. That is settled by the row group and the plan's cuts alone. If the window had
+    /// a say in it, a file written with less memory would be another one.
+    raw: bool,
     /// About how much its tile takes while it is lent.
     decoded: usize,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
@@ -189,7 +192,7 @@ const Remote = struct {
     }
     /// Whether to fetch only the pages that are due.
     fn tooLarge(r: *const Remote, p: *const Piece) bool {
-        return !r.copies and p.size > r.plan.window.bytes;
+        return !r.copies and !p.raw and p.size > r.plan.window.bytes;
     }
     fn pay(r: *Remote, p: *Piece, n: usize) void {
         p.paid = n;
@@ -243,6 +246,7 @@ const Remote = struct {
             .rows = p.rows,
             .spans = p.spans,
             .size = p.size,
+            .raw = p.raw,
             .decoded = p.decoded,
             .state = .gone,
         };
@@ -346,7 +350,7 @@ const Remote = struct {
             w.group = try r.parse(w.group_arena.allocator(), p);
         }
         const g = w.group.?;
-        if (r.plan.mode == .raw and p.feeds == null)
+        if (p.raw)
             if (try g.whole(w.scratch.allocator(), r.plan, .{ .spans = p.spans, .bytes = p.bytes }, r.cuts, .{
                 .file = p.path,
                 .len = p.file.object.len,
@@ -569,6 +573,7 @@ pub fn open(
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
+            const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
             const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
             try pieces.append(a, .{
                 .file = f,
@@ -578,8 +583,9 @@ pub fn open(
                 .rows = try f.footer.kept.groups[at].count(),
                 .spans = spans,
                 .size = sizeOf(spans),
+                .raw = raw,
                 // Copying a row group whole decodes nothing.
-                .decoded = if (left) |g| if (plan.mode == .raw) 0 else g.held(plan, lease.rows) else 0,
+                .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,
             });
             if (plan.best_first) |by|

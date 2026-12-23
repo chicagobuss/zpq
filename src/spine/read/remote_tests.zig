@@ -1325,17 +1325,34 @@ test "spine read: a list leaves S3 only in its whole row group, also one larger 
     try t.expect(try got.run(a, &q, .{ .segments = 1, .bytes = 100 }, 4 << 10) > 0);
     try t.expectEqualSlices(u8, want.bytes.items, got.bytes.items);
 
-    // Where nothing has to stay whole, a large row group still comes in tiles.
+    // A flat row group leaves whole too, however small the window. One that a cut goes through comes in tiles.
     var flat: Fixture = undefined;
     try flat.start();
     defer flat.deinit();
     const other = try read.describe(&flat.transport, a, t.allocator, &flat.endings, url);
     const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .raw, .window = .{ .bytes = 100 } };
-    const r = try read.open(&flat.transport, .{ .allocator = t.allocator, .bytes = 64 << 20 }, other, p, 1, &.{}, none, .{});
-    defer r.deinit();
-    defer r.close();
-    try t.expect(try r.segment(0, 0));
-    try t.expect((try r.nextTile(0, .{})).?.offer == .tile);
+    const some: C.KeySet = .{ .range = .{ .int = .{ .lower = 16 } } };
+    for ([_][]const C.Cut{ &.{}, &.{.{ .column = .{ .id = .of(0), .set = some, .keep_null = false } }} }, 0..) |cuts, cut| {
+        const r = try read.open(&flat.transport, .{ .allocator = t.allocator, .bytes = 64 << 20 }, other, p, 1, cuts, none, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, 0));
+        const offer = (try r.nextTile(0, .{})).?.offer;
+        try t.expect(if (cut == 0) offer == .frame else offer == .tile);
+    }
+}
+
+test "spine read: a copy from S3 is the same file with little memory, with its Bloom filters" {
+    const same = @import("copies_tests.zig").sameWithFixedSizes;
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    try t.expectEqual(16, try same(&f.transport, url, f.bytes));
+    // INT96 is only ever copied. INT64 has no room for the nanoseconds up to year 9999, which this has.
+    var times: Fixture = undefined;
+    try times.serve("ci/fixtures/parquet/int96_from_spark.parquet");
+    defer times.deinit();
+    try t.expectEqual(0, try same(&times.transport, url, times.bytes));
 }
 
 test "spine read: a raw copy from S3 has the same chunks, indexes and filters as one from a local file" {

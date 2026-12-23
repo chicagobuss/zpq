@@ -225,8 +225,9 @@ pub const RowGroup = struct {
         return n == g.rg.columns.items.len;
     }
 
-    /// Nobody filters a copy, so the footer has to prove that every row passes the whole filter.
-    fn copyable(g: RowGroup, plan: C.ReadPlan, cuts: []const C.Cut) bool {
+    /// Whether `whole` copies it. Nobody filters a copy, so the footer has to prove that every row passes the whole
+    /// filter.
+    pub fn copyable(g: RowGroup, plan: C.ReadPlan, cuts: []const C.Cut) bool {
         if (plan.filter != null and g.passed == null) return false;
         return g.segment.judge(cuts) == .every and canCopyMeta(g.meta);
     }

@@ -731,7 +731,8 @@ static int token_ci_eq(LpToken *tok, const char *s) {
 LpNode *lp_make_like(LpParseContext *ctx, LpNode *expr, LpNode *pattern,
                       LpNode *escape, LpToken *op, int is_not) {
     LpBinOp binop = LP_OP_LIKE;
-    if (token_ci_eq(op, "GLOB")) binop = LP_OP_GLOB;
+    if (token_ci_eq(op, "ILIKE")) binop = LP_OP_ILIKE;
+    else if (token_ci_eq(op, "GLOB")) binop = LP_OP_GLOB;
     else if (token_ci_eq(op, "MATCH")) binop = LP_OP_MATCH;
     else if (token_ci_eq(op, "REGEXP")) binop = LP_OP_REGEXP;
 
@@ -1659,6 +1660,7 @@ const char *lp_binop_name(LpBinOp op) {
         case LP_OP_IS:      return "IS";
         case LP_OP_ISNOT:   return "IS NOT";
         case LP_OP_LIKE:    return "LIKE";
+        case LP_OP_ILIKE:   return "ILIKE";
         case LP_OP_GLOB:    return "GLOB";
         case LP_OP_MATCH:   return "MATCH";
         case LP_OP_REGEXP:  return "REGEXP";

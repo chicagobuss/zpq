@@ -933,17 +933,27 @@ pub const Lower = struct {
                     lhs_expr.* = try self.side(left, depth + 1);
                     break :blk .{ .expr_null_check = .{ .expr = lhs_expr, .is_not = b.op == c.LP_OP_ISNOT } };
                 }
-                if (b.op == c.LP_OP_LIKE) {
-                    // ILIKE reaches here as `LIKE .. ESCAPE '<marker>'` (`sql_literals`); any other ESCAPE is refused.
-                    var fold = false;
+                if (b.op == c.LP_OP_LIKE or b.op == c.LP_OP_ILIKE) {
+                    // ILIKE arrives natively as `LP_OP_ILIKE` or, from today's `sql_literals` rewrite, as
+                    // `LIKE .. ESCAPE '<marker>'`; any other ESCAPE is refused.
+                    var fold = b.op == c.LP_OP_ILIKE;
                     if (b.escape != null) {
+                        if (fold) return error.BadValue;
                         const esc: *const c.LpNode = b.escape;
                         if (self.ilike_escape.len == 0 or esc.kind != c.LP_EXPR_LITERAL_STRING or
                             !std.mem.eql(u8, std.mem.span(esc.u.literal.value), self.ilike_escape))
                             return error.BadValue;
                         fold = true;
                     }
-                    const pattern = try self.literal(right);
+                    const pattern = self.literal(right) catch |err| {
+                        if (err == error.BadValue and fold)
+                            parser_text.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                        return err;
+                    };
+                    if (fold and pattern != .sql_string) {
+                        parser_text.diagnosticPrint("sql: ILIKE takes a string literal pattern\n", .{});
+                        return error.BadValue;
+                    }
                     if (pattern == .sql_typed) return error.BadValue;
                     if (left.kind == c.LP_EXPR_COLUMN_REF)
                         break :blk .{ .like = .{ .column = try self.name(left), .pattern = pattern, .negate = false, .fold = fold } };

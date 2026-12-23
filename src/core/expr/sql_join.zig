@@ -988,7 +988,7 @@ fn mustBeNull(node_opt: ?*c.LpNode, ctx: anytype, comptime is_target: fn (@TypeO
     if (is_target(ctx, nd)) return true;
     return switch (nd.kind) {
         c.LP_EXPR_BINARY_OP => switch (nd.u.binary.op) {
-            c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD, c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_LIKE => mustBeNull(nd.u.binary.left, ctx, is_target) or mustBeNull(nd.u.binary.right, ctx, is_target),
+            c.LP_OP_ADD, c.LP_OP_SUB, c.LP_OP_MUL, c.LP_OP_DIV, c.LP_OP_MOD, c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_LIKE, c.LP_OP_ILIKE => mustBeNull(nd.u.binary.left, ctx, is_target) or mustBeNull(nd.u.binary.right, ctx, is_target),
             else => false,
         },
         c.LP_EXPR_UNARY_OP => switch (nd.u.unary.op) {

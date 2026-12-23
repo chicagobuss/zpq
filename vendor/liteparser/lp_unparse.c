@@ -125,7 +125,7 @@ static int binop_prec(LpBinOp op) {
         case LP_OP_OR:                          return 1;
         case LP_OP_AND:                         return 2;
         case LP_OP_IS: case LP_OP_ISNOT:
-        case LP_OP_LIKE: case LP_OP_GLOB:
+        case LP_OP_LIKE: case LP_OP_ILIKE: case LP_OP_GLOB:
         case LP_OP_MATCH: case LP_OP_REGEXP:    return 3;
         case LP_OP_EQ: case LP_OP_NE:
         case LP_OP_LT: case LP_OP_LE:
@@ -165,6 +165,7 @@ static const char *binop_sql(LpBinOp op) {
         case LP_OP_IS:      return " IS ";
         case LP_OP_ISNOT:   return " IS NOT ";
         case LP_OP_LIKE:    return " LIKE ";
+        case LP_OP_ILIKE:   return " ILIKE ";
         case LP_OP_GLOB:    return " GLOB ";
         case LP_OP_MATCH:   return " MATCH ";
         case LP_OP_REGEXP:  return " REGEXP ";

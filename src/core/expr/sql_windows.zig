@@ -309,7 +309,7 @@ const Builder = struct {
         if (!self.guard.ok()) return sql_parser.stackRefusal();
         switch (node.kind) {
             c.LP_EXPR_BINARY_OP => switch (node.u.binary.op) {
-                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_IS, c.LP_OP_ISNOT, c.LP_OP_LIKE => {
+                c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE, c.LP_OP_IS, c.LP_OP_ISNOT, c.LP_OP_LIKE, c.LP_OP_ILIKE => {
                     try self.operand(node.u.binary.left orelse return error.SqlParseError);
                     try self.operand(node.u.binary.right orelse return error.SqlParseError);
                 },

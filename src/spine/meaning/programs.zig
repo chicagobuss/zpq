@@ -460,7 +460,7 @@ pub const Programs = struct {
                 lp.LP_EXPR_BINARY_OP => {
                     const b = cur.u.binary;
                     switch (b.op) {
-                        lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE, lp.LP_OP_LIKE => {
+                        lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE, lp.LP_OP_LIKE, lp.LP_OP_ILIKE => {
                             try checkPair(fields, b.left, b.right, diag);
                         },
                         lp.LP_OP_AND, lp.LP_OP_OR => {

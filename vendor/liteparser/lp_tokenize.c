@@ -243,6 +243,7 @@ static const LpKeyword lp_keywords[] = {
     { "HOURS",             5,  TK_INTERVAL_UNIT },
     { "IF",                2,  TK_IF },
     { "IGNORE",            6,  TK_IGNORE },
+    { "ILIKE",             5,  TK_LIKE_KW },
     { "IMMEDIATE",         9,  TK_IMMEDIATE },
     { "IN",                2,  TK_IN },
     { "INDEX",             5,  TK_INDEX },

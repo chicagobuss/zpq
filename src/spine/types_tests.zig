@@ -2007,3 +2007,39 @@ test "spine types: native DATE, TIMESTAMP, and INTERVAL literals filter and proj
     const q6 = try std.fmt.allocPrint(a, "SELECT DATE '1994-01-01' + INTERVAL '1' YEAR AS next_yr FROM '{s}' LIMIT 1", .{path});
     try t.expectEqualStrings("{\"next_yr\":788918400000000}\n", try runJsonl(a, q6, 1));
 }
+
+test "spine types: native ILIKE and NOT ILIKE filter Parquet rows without text rewrite" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cols: C.Schema = &.{
+        .{ .name = "s", .meaning = .text },
+    };
+    try writeParquetFile(a, tmp.dir, "ilike.parquet", cols, .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .bytes = &.{ "Alice", "ab", "A_B", "bz" } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "ilike.parquet", a);
+    defer a.free(path);
+
+    const q1 = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s ILIKE 'a%' ORDER BY s", .{path});
+    try t.expectEqualStrings("{\"s\":\"A_B\"}\n{\"s\":\"Alice\"}\n{\"s\":\"ab\"}\n", try runJsonl(a, q1, 2));
+
+    const q2 = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s NOT ILIKE '%z' ORDER BY s", .{path});
+    try t.expectEqualStrings("{\"s\":\"A_B\"}\n{\"s\":\"Alice\"}\n{\"s\":\"ab\"}\n", try runJsonl(a, q2, 2));
+
+    const q3 = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s ILIKE 'a_b'", .{path});
+    try t.expectEqualStrings("{\"s\":\"A_B\"}\n", try runJsonl(a, q3, 2));
+
+    const q3_lit = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s ILIKE 'a\\_b'", .{path});
+    try t.expectEqualStrings("", try runJsonl(a, q3_lit, 2));
+
+    const q4 = try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE lower(s) || '!' ILIKE 'ab!'", .{path});
+    try t.expectEqualStrings("{\"s\":\"ab\"}\n", try runJsonl(a, q4, 2));
+}

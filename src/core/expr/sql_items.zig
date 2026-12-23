@@ -272,7 +272,7 @@ fn havingNeedsOuter(s: *State, items: []const Item, node: *c.LpNode, depth: u32)
             switch (node.u.binary.op) {
                 c.LP_OP_AND, c.LP_OP_OR => break :blk (try havingNeedsOuter(s, items, left, depth + 1)) or
                     (try havingNeedsOuter(s, items, right, depth + 1)),
-                c.LP_OP_LIKE => break :blk try havingReadsResult(left),
+                c.LP_OP_LIKE, c.LP_OP_ILIKE => break :blk try havingReadsResult(left),
                 c.LP_OP_IS, c.LP_OP_ISNOT => break :blk right.*.kind == c.LP_EXPR_LITERAL_NULL and
                     try havingOperandNeedsOuter(s, items, left),
                 c.LP_OP_EQ, c.LP_OP_NE, c.LP_OP_LT, c.LP_OP_LE, c.LP_OP_GT, c.LP_OP_GE => {

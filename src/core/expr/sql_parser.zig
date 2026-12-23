@@ -564,6 +564,7 @@ fn rejectColumnComparisons(root: *c.LpNode, where_expressions: bool) error{ BadV
                     c.LP_OP_GE,
                     => !self.where and self.readsColumn(node.*.u.binary.right),
                     c.LP_OP_LIKE,
+                    c.LP_OP_ILIKE,
                     c.LP_OP_GLOB,
                     c.LP_OP_IS,
                     c.LP_OP_ISNOT,

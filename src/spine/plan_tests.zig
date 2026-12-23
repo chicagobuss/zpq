@@ -2418,3 +2418,69 @@ test "plan: unaliased join expressions use sql_names.ofJoin while single-table q
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &p, .{ .describe = J.desc }, "SELECT f.id + 1 FROM f", .{}));
     try t.expectError(error.SelectAliasRequired, bind.bind(a, &p, .{ .describe = J.desc }, "SELECT CASE WHEN f.id > 1 THEN 1 ELSE 0 END FROM f JOIN d ON f.fk = d.pk", .{}));
 }
+
+test "plan: native ILIKE and NOT ILIKE parse, bind, keep ilike usable as name, and refuse bad forms" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const admit = @import("meaning/admit.zig");
+    // 1. AST + unparse for ILIKE and NOT ILIKE.
+    const r1 = try admit.parseOne(a, parse, "SELECT s FROM t WHERE s ILIKE 'foo%'", .{});
+    const w1: *const lp.LpNode = r1.u.select.where orelse return error.TestUnexpectedResult;
+    try t.expect(w1.kind == lp.LP_EXPR_BINARY_OP);
+    try t.expect(w1.u.binary.op == lp.LP_OP_ILIKE);
+    try t.expectEqualStrings("ILIKE", std.mem.span(lp.lp_binop_name(lp.LP_OP_ILIKE)));
+    try t.expectEqualStrings("SELECT s FROM t WHERE s ILIKE 'foo%'", std.mem.span(lp.lp_ast_to_sql(r1, parse)));
+
+    const r2 = try admit.parseOne(a, parse, "SELECT s FROM t WHERE s NOT ILIKE 'bar_'", .{});
+    const w2: *const lp.LpNode = r2.u.select.where orelse return error.TestUnexpectedResult;
+    try t.expect(w2.kind == lp.LP_EXPR_UNARY_OP);
+    try t.expect(w2.u.unary.op == lp.LP_UOP_NOT);
+    const inner2: *const lp.LpNode = w2.u.unary.operand orelse return error.TestUnexpectedResult;
+    try t.expect(inner2.u.binary.op == lp.LP_OP_ILIKE);
+    try t.expectEqualStrings("SELECT s FROM t WHERE NOT s ILIKE 'bar_'", std.mem.span(lp.lp_ast_to_sql(r2, parse)));
+
+    // 2. Bind through spine, plus `ilike` / `ILIKE` as column name, table alias, and column alias.
+    const Il = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "s", .meaning = .text },
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "n", .meaning = c.Meaning.int64 },
+            .{ .name = "ilike", .meaning = .text },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    for ([_][]const u8{
+        "SELECT s FROM t WHERE s ILIKE 'a%'",
+        "SELECT s FROM t WHERE s NOT ILIKE 'b%'",
+        "SELECT s FROM t WHERE upper(s) ILIKE 'a%'",
+        "SELECT s FROM t WHERE CASE WHEN s ILIKE 'a%' THEN 1 ELSE 0 END = 1",
+        "SELECT ilike AS ILIKE FROM t ilike WHERE ilike = 'x'",
+        "SELECT s AS ilike FROM t",
+    }) |sql| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        _ = try bind.bind(a, &p, .{ .describe = Il.desc }, sql, .{});
+    }
+
+    // 3. Refusals: non-string-literal RHS, non-ASCII pattern, non-string LHS, ESCAPE clauses.
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT s FROM t WHERE s ILIKE g", .err = error.BadValue },
+        .{ .sql = "SELECT s FROM t WHERE s ILIKE 123", .err = error.BadValue },
+        .{ .sql = "SELECT s FROM t WHERE s ILIKE NULL", .err = error.BadValue },
+        .{ .sql = "SELECT s FROM t WHERE s ILIKE 'é%'", .err = error.IlikePatternNotAscii },
+        .{ .sql = "SELECT s FROM t WHERE n ILIKE '1%'", .err = error.UnsupportedType },
+        .{ .sql = "SELECT s FROM t WHERE s ILIKE 'a%' ESCAPE '!'", .err = error.BadValue },
+        .{ .sql = "SELECT s FROM t WHERE s LIKE 'a%' ESCAPE 'zpq:ilike'", .err = error.BadValue },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(case.err, bind.bind(a, &p, .{ .describe = Il.desc }, case.sql, .{}));
+    }
+}

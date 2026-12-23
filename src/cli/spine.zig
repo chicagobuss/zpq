@@ -4616,3 +4616,133 @@ test "spine cli: post-agg round(int, neg) matches today, checks overflow, and pr
         try std.testing.expectError(tc.err, Helpers.runSpineJsonl(a, io, sql, 1));
     }
 }
+
+test "spine cli: post-agg UINT64 arithmetic matches today, checks overflow, and preserves refusals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+            rg_rows: usize,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            ps.options.cuts.rows = rg_rows;
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const schema: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "u", .meaning = spine.contract.Meaning.uint64, .nullable = false },
+        .{ .name = "i", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = false },
+    };
+    const max_u: i128 = std.math.maxInt(u64);
+    const gs = [_]i64{ 0, 0, 0, 1, 1, 1 };
+    const us = [_]i128{ max_u, max_u - 19, max_u - 10, max_u - 1, max_u - 5, max_u - 2 };
+    const is_ = [_]i64{ 3, 19, 10, 1, 2, 5 };
+    const ds = [_]i64{ 1900, 100, 200, 50, 25, 10 };
+    try writeRg(a, io, tmp.dir, "u64.parquet", schema, &.{.{
+        .len = gs.len,
+        .columns = &.{
+            .{ .data = .{ .int = @constCast(&gs) } },
+            .{ .data = .{ .wide = @constCast(&us) } },
+            .{ .data = .{ .int = @constCast(&is_) } },
+            .{ .data = .{ .int = @constCast(&ds) } },
+        },
+    }}, 3);
+    const p = try std.fmt.allocPrint(a, "{s}/u64.parquet", .{dir_path});
+    defer a.free(p);
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, sql: []const u8, workers: usize) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            try q.initSource(alloc, .{ .sql = sql }, null, .{ .workers = workers }, &tr, &dg);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodaySql(alloc: std.mem.Allocator, io_: std.Io, path: []const u8, sql: []const u8) ![]u8 {
+            var arena_ = std.heap.ArenaAllocator.init(alloc);
+            defer arena_.deinit();
+            const aa_ = arena_.allocator();
+            const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa_, sql);
+            defer pq.deinit(aa_);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = &.{path},
+                .plan_source = try zpq.engine.meaning_plan.sqlSource(aa_, pq.syntax.?, pq.result_order),
+                .select_cols = pq.select_cols,
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const sql_cases = [_][]u8{
+        try std.fmt.allocPrint(a, "SELECT max(u) - 1 AS a, max(u) - min(u) AS b, max(u) - max(i) AS c, max(u) + max(i) AS d, max(u) + (-1) AS e, max(u) - 1.5 AS f, max(u) + max(d) AS gd, max(u) / 2 AS h, max(u) * 1 AS m1, max(u) * 0 AS m0, abs(max(u)) AS ab, round(min(u), -1) AS rn, nullif(max(u), 0) AS nf FROM '{s}'", .{p}),
+        try std.fmt.allocPrint(a, "SELECT g, max(u) - 1 AS a, max(u) - min(u) AS b, max(u) + max(i) AS c FROM '{s}' GROUP BY g ORDER BY g", .{p}),
+    };
+    defer for (sql_cases) |sql| a.free(sql);
+
+    for (sql_cases) |sql| {
+        const want = try Helpers.runTodaySql(a, io, p, sql);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, sql, workers);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // Overflows and preserved Unsigned64Operand refusals.
+    for ([_]struct { tmpl: []const u8, err: anyerror }{
+        .{ .tmpl = "SELECT max(u) + 1 AS r FROM '{s}'", .err = error.IntegerOverflowAdd },
+        .{ .tmpl = "SELECT max(u) + max(u) AS r FROM '{s}'", .err = error.IntegerOverflowAdd },
+        .{ .tmpl = "SELECT min(u) - max(u) AS r FROM '{s}'", .err = error.IntegerOverflowSub },
+        .{ .tmpl = "SELECT -max(u) AS r FROM '{s}'", .err = error.IntegerOverflowSub },
+        .{ .tmpl = "SELECT max(u) * 2 AS r FROM '{s}'", .err = error.IntegerOverflowMul },
+        .{ .tmpl = "SELECT round(max(u), -1) AS r FROM '{s}'", .err = error.IntegerOverflowRound },
+        .{ .tmpl = "SELECT u - 1 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT u - 1.5 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT u + 1 AS r FROM '{s}' GROUP BY u", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT m - 1 AS r FROM (SELECT max(u) AS m FROM '{s}')", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT max(u) // 2 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT max(u) % 10 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT CAST(max(u) AS DOUBLE) AS r FROM '{s}'", .err = error.Unsigned64Operand },
+    }) |tc| {
+        const sql = try std.mem.replaceOwned(u8, a, tc.tmpl, "{s}", p);
+        defer a.free(sql);
+        try std.testing.expectError(tc.err, Helpers.runSpineJsonl(a, io, sql, 1));
+    }
+}

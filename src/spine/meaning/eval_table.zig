@@ -698,6 +698,10 @@ fn isUnsigned64(m: c.Meaning) bool {
     return m == .int and m.int.bits == 64 and !m.int.signed;
 }
 
+inline fn allowedU64(op: Operand) bool {
+    return !isUnsigned64(op.meaning) or op.from_agg;
+}
+
 pub fn meaningOfIntType(t: ast.IntType) c.Meaning {
     return switch (t) {
         .i8 => c.Meaning.int8,
@@ -715,7 +719,7 @@ pub fn meaningOfIntType(t: ast.IntType) c.Meaning {
 fn resolveArithInt(l: Operand, r: Operand) ?ast.IntType {
     const lt = ast.IntType.ofMeaning(l.meaning) orelse return null;
     const rt = ast.IntType.ofMeaning(r.meaning) orelse return null;
-    if (lt == .u64 or rt == .u64) return null;
+    if (!allowedU64(l) or !allowedU64(r)) return null;
     if (l.int_lit == null or r.int_lit == null) {
         if (r.int_lit) |v| return if (lt.holds(v)) lt else ast.IntType.combine(lt, ast.IntType.ofValue(v));
         if (l.int_lit) |v| return if (rt.holds(v)) rt else ast.IntType.combine(ast.IntType.ofValue(v), rt);
@@ -761,12 +765,13 @@ const VecIntNeg = struct {
     }
 };
 
-fn bindWideNeg(a: Operand) ?BindResult(void) {
-    if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != .wide) return null;
-    return .{ .meaning = c.Meaning.int128, .ctx = {} };
+fn bindWideNeg(a: Operand) ?BindResult(bool) {
+    if (a.meaning != .int or !allowedU64(a) or a.meaning.lane() != .wide) return null;
+    return .{ .meaning = if (isUnsigned64(a.meaning)) a.meaning else c.Meaning.int128, .ctx = isUnsigned64(a.meaning) };
 }
 
-fn wideNegKernel(_: void, x: i128) anyerror!i128 {
+fn wideNegKernel(is_u64: bool, x: i128) anyerror!i128 {
+    if (is_u64) return if (x == 0) 0 else error.IntegerOverflowSub;
     return std.math.sub(i128, 0, x) catch error.IntegerOverflowSub;
 }
 
@@ -815,10 +820,10 @@ const IntNegFamily = struct {
 
 const WideNegFamily = struct {
     pub const tag: FamilyTag = .wide;
-    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type) fn (Operand) ?BindResult(void) {
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type) fn (Operand) ?BindResult(bool) {
         return bindWideNeg;
     }
-    pub fn kernel(comptime _: OpId, comptime _: type, comptime _: type) fn (void, i128) anyerror!i128 {
+    pub fn kernel(comptime _: OpId, comptime _: type, comptime _: type) fn (bool, i128) anyerror!i128 {
         return wideNegKernel;
     }
 };
@@ -891,7 +896,10 @@ fn vecIntChecked(comptime op: ast.Op) type {
 fn bindDouble(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(void) {
     return struct {
         fn f(l: Operand, r: Operand) ?BindResult(void) {
-            if (isUnsigned64(l.meaning) or isUnsigned64(r.meaning)) return null;
+            if (isUnsigned64(l.meaning) or isUnsigned64(r.meaning)) {
+                if (op == .intdiv or op == .mod) return null;
+                if (!allowedU64(l) or !allowedU64(r)) return null;
+            }
             const l_ok = l.meaning == .int or l.meaning == .float;
             const r_ok = r.meaning == .int or r.meaning == .float;
             if (!l_ok or !r_ok) return null;
@@ -945,22 +953,42 @@ fn vecDouble(comptime op: ast.Op, comptime L: type, comptime R: type) type {
     };
 }
 
-fn bindWide(l: Operand, r: Operand) ?BindResult(void) {
-    if (l.meaning != .int or r.meaning != .int) return null;
-    if (isUnsigned64(l.meaning) or isUnsigned64(r.meaning)) return null;
-    if (l.meaning.lane() != .wide and r.meaning.lane() != .wide) return null;
-    return .{ .meaning = c.Meaning.int128, .ctx = {} };
+fn bindWide(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(bool) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(bool) {
+            if (l.meaning != .int or r.meaning != .int) return null;
+            if (isUnsigned64(l.meaning) or isUnsigned64(r.meaning)) {
+                if (op == .intdiv or op == .mod) return null;
+                if (!allowedU64(l) or !allowedU64(r)) return null;
+            }
+            if (l.meaning.lane() != .wide and r.meaning.lane() != .wide) return null;
+            const res_t = resolveArithInt(l, r) orelse return null;
+            return .{ .meaning = meaningOfIntType(res_t), .ctx = res_t == .u64 };
+        }
+    }.f;
 }
 
-fn wideKernel(comptime op: ast.Op, comptime L: type, comptime R: type) fn (void, L, R) anyerror!i128 {
+fn wideKernel(comptime op: ast.Op, comptime L: type, comptime R: type) fn (bool, L, R) anyerror!i128 {
     return struct {
-        fn f(_: void, a_in: L, b_in: R) anyerror!i128 {
+        fn f(is_u64: bool, a_in: L, b_in: R) anyerror!i128 {
             const a: i128 = a_in;
             const b: i128 = b_in;
             return switch (op) {
-                .add => std.math.add(i128, a, b) catch error.IntegerOverflowAdd,
-                .sub => std.math.sub(i128, a, b) catch error.IntegerOverflowSub,
-                .mul => std.math.mul(i128, a, b) catch error.IntegerOverflowMul,
+                .add => blk: {
+                    const res = std.math.add(i128, a, b) catch return error.IntegerOverflowAdd;
+                    if (is_u64 and (res < 0 or res > std.math.maxInt(u64))) return error.IntegerOverflowAdd;
+                    break :blk res;
+                },
+                .sub => blk: {
+                    const res = std.math.sub(i128, a, b) catch return error.IntegerOverflowSub;
+                    if (is_u64 and (res < 0 or res > std.math.maxInt(u64))) return error.IntegerOverflowSub;
+                    break :blk res;
+                },
+                .mul => blk: {
+                    const res = std.math.mul(i128, a, b) catch return error.IntegerOverflowMul;
+                    if (is_u64 and (res < 0 or res > std.math.maxInt(u64))) return error.IntegerOverflowMul;
+                    break :blk res;
+                },
                 .intdiv => blk: {
                     if (b == 0) return error.DivisionByZero;
                     if (a == std.math.minInt(i128) and b == -1) return error.IntegerOverflowDiv;
@@ -992,7 +1020,9 @@ fn decSpecOf(op: Operand) ?struct { spec: ast.Dec, check_38: bool } {
             break :blk .{ .spec = .{ .precision = d.precision, .scale = @intCast(d.scale) }, .check_38 = false };
         },
         .int => |i| blk: {
-            if (i.bits == 64 and !i.signed) break :blk null;
+            if (i.bits == 64 and !i.signed) {
+                break :blk if (op.from_agg) .{ .spec = ast.Dec.ofInt(20), .check_38 = false } else null;
+            }
             if (i.bits <= 32) break :blk .{ .spec = ast.Dec.ofInt(10), .check_38 = false };
             if (i.bits == 64) break :blk .{ .spec = ast.Dec.ofInt(19), .check_38 = false };
             if (i.bits == 128) break :blk .{ .spec = ast.Dec.ofInt(38), .check_38 = true };
@@ -1118,10 +1148,10 @@ const DoubleFamily = struct {
 
 const WideFamily = struct {
     pub const tag: FamilyTag = .wide;
-    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(void) {
-        return bindWide;
+    pub fn bind(comptime op: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(bool) {
+        return bindWide(op);
     }
-    pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime _: type) fn (void, L, R) anyerror!i128 {
+    pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime _: type) fn (bool, L, R) anyerror!i128 {
         return wideKernel(op, L, R);
     }
 };
@@ -1152,6 +1182,7 @@ fn bindDecMod(comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
     return struct {
         fn f(l: Operand, r: Operand) ?BindResult(DecAddCtx) {
             if (l.meaning != .decimal and r.meaning != .decimal) return null;
+            if (isUnsigned64(l.meaning) or isUnsigned64(r.meaning)) return null;
             const ls = decSpecOf(l) orelse return null;
             const rs = decSpecOf(r) orelse return null;
             const res = ast.Dec.mod(ls.spec, rs.spec) orelse return null;
@@ -1212,12 +1243,20 @@ fn isPlainNum(m: c.Meaning) bool {
 }
 
 fn bindDecFloat(l: Operand, r: Operand, extra: CallExtra) ?BindResult(DecFloatCtx) {
-    if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) return null;
     if (l.meaning != .decimal and r.meaning != .decimal) return null;
     const op = switch (extra) {
         .bin_op => |o| o,
         else => return null,
     };
+    const has_u64 = isUnsigned64(l.meaning) or isUnsigned64(r.meaning);
+    if (has_u64) {
+        if (op == .intdiv or op == .mod) return null;
+        if (!allowedU64(l) or !allowedU64(r)) return null;
+    } else if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) {
+        return null;
+    }
+    if (l.meaning != .int and l.meaning != .float and l.meaning != .decimal) return null;
+    if (r.meaning != .int and r.meaning != .float and r.meaning != .decimal) return null;
     const valid = switch (op) {
         .div, .intdiv => true,
         .add, .sub, .mul => l.meaning == .float or r.meaning == .float,
@@ -1293,8 +1332,8 @@ fn absIntKernel(kind: NarrowKind, x: i64) anyerror!i64 {
 }
 
 fn bindAbsWide(a: Operand) ?BindResult(void) {
-    if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != .wide) return null;
-    return .{ .meaning = c.Meaning.int128, .ctx = {} };
+    if (a.meaning != .int or !allowedU64(a) or a.meaning.lane() != .wide) return null;
+    return .{ .meaning = if (isUnsigned64(a.meaning)) a.meaning else c.Meaning.int128, .ctx = {} };
 }
 
 fn absWideKernel(_: void, x: i128) anyerror!i128 {

@@ -312,7 +312,7 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             while (cur == .plus) cur = cur.plus.*;
             const child = try bindNode(ctx, cur, depth);
             const m = child.meaning();
-            if (m == .null_only or m == .float or m == .decimal or (m == .int and !isUnsigned64(m))) {
+            if (m == .null_only or m == .float or m == .decimal or (m == .int and (!isUnsigned64(m) or child.fromAgg()))) {
                 return child;
             }
             return ctx.legacy(syn, depth);
@@ -1392,7 +1392,15 @@ fn bindNullBinOp(op: ast.Op, lhs: BoundExpr, rhs: BoundExpr) ?c.Meaning {
         return null;
     }
     if (other != .int and other != .float and other != .decimal) return null;
-    if (isUnsigned64(other)) return null;
+    const other_expr = if (lm == .null_only) rhs else lhs;
+    if (isUnsigned64(other)) {
+        if (!other_expr.fromAgg()) return null;
+        return switch (op) {
+            .div => c.Meaning.float64,
+            .add, .sub, .mul => c.Meaning.uint64,
+            else => null,
+        };
+    }
     if (op == .div) return c.Meaning.float64;
     if (other == .float) return c.Meaning.float64;
     if (other == .decimal) {
@@ -1415,7 +1423,9 @@ fn decSpecForCommon(e: BoundExpr) ?ast.Dec {
     return switch (e.meaning()) {
         .decimal => |d| .{ .precision = d.precision, .scale = @intCast(d.scale) },
         .int => |i| blk: {
-            if (i.bits == 64 and !i.signed) break :blk null;
+            if (i.bits == 64 and !i.signed) {
+                break :blk if (e.fromAgg()) ast.Dec.ofInt(20) else null;
+            }
             if (e != .col and e != .literal and i.bits <= 64) break :blk ast.Dec.ofInt(19);
             if (i.bits <= 32) break :blk ast.Dec.ofInt(10);
             if (i.bits == 64) break :blk ast.Dec.ofInt(19);
@@ -1437,6 +1447,7 @@ fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meani
     var all_f32 = true;
     var has_dec = false;
     var has_wide_int = false;
+    var has_u64 = false;
     var first_temporal: ?c.Meaning = null;
 
     var has_uuid = false;
@@ -1448,7 +1459,7 @@ fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meani
         const m = b.meaning();
         if (m == .null_only) continue;
         has_any = true;
-        if (m == .interval or m == .int96 or isUnsigned64(m)) return null;
+        if (m == .interval or m == .int96 or (isUnsigned64(m) and !b.fromAgg())) return null;
         switch (m) {
             .boolean => {
                 if (reject_bool) return null;
@@ -1479,7 +1490,11 @@ fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meani
             .int => |i| {
                 has_num = true;
                 all_f32 = false;
-                if (i.bits > 64) has_wide_int = true;
+                if (i.bits == 64 and !i.signed) {
+                    has_u64 = true;
+                } else if (i.bits > 64) {
+                    has_wide_int = true;
+                }
             },
             .decimal => {
                 has_num = true;
@@ -1535,6 +1550,19 @@ fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meani
         return .{ .decimal = .{ .precision = final.precision, .scale = @intCast(final.scale) } };
     }
     if (has_wide_int) return c.Meaning.int128;
+    if (has_u64) {
+        var common_u: ast.IntType = .u64;
+        for (branches) |b| {
+            if (b.meaning() == .null_only) continue;
+            if (b == .literal and b.literal.int_lit != null) {
+                const v = b.literal.int_lit.?;
+                if (!common_u.holds(v)) common_u = ast.IntType.combine(common_u, ast.IntType.ofValue(v));
+            } else if (ast.IntType.ofMeaning(b.meaning())) |it| {
+                common_u = ast.IntType.combine(common_u, it);
+            } else return null;
+        }
+        return eval_table.meaningOfIntType(common_u);
+    }
 
     // Narrow / 64-bit integer common type (same literal-fitting rule as `parser.zig:IntBranches`).
     var common_ty: ?ast.IntType = null;

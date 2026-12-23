@@ -71,7 +71,7 @@ pub fn run(
         const explain: spine.Explain = .{
             .out = &out.interface,
             .programs = &q.programs,
-            .held = q.held.used.load(.monotonic),
+            .held = q.keeps(),
         };
         try explain.json(gpa, q.plan);
         return out.interface.flush();

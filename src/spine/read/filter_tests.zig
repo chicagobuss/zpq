@@ -292,7 +292,7 @@ test "spine read: a reader comes back after each tile without a wanted row, and 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20, .rows = 64 };
     var f: Rejects = .{};
     const r = try read.open(null, lease, src, Rejects.plan, 1, &.{}, f.evaluator(), .{});

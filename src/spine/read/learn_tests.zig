@@ -121,7 +121,7 @@ test "spine read: columns settle as they would with every footer parsed whole" {
             meta.* = (try @import("footer_tools.zig").whole(a, path)).*;
         }
         const want = try column_types.settle(a, metas);
-        const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
+        const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
         const known = try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1) }, null);
         for (want, 0..) |*meta, i| {
             for ([_]C.Source{ src, known }) |one| {
@@ -147,7 +147,7 @@ test "spine read: files that spell their schema alike have it once" {
         try write(a, tmp.dir, try std.fmt.bufPrint(&name, "{d}.parquet", .{i}), .signed, &.{ 1, 2 });
     }
     const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
+    const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
     const first = snapshot.file(src, 0).?.meta.?;
     for (1..4) |i| {
         const meta = snapshot.file(src, i).?.meta.?;
@@ -178,7 +178,7 @@ test "spine read: what a column's values are like is worked out for whoever asks
     }) |case| {
         const kind, const groups, const want = case;
         try write(a, tmp.dir, "x.parquet", kind, groups);
-        const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "x.parquet" }));
+        const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ folder, "x.parquet" }));
         var brief: t.FailingAllocator = .init(t.allocator, .{});
         const facts = (try read.learn(null, a, brief.allocator(), src, &.{.of(0)}, null)).facts.?;
         _ = counts.take(.columns_asked_about);
@@ -206,7 +206,7 @@ test "spine read: learning from a local file takes far less memory than its foot
     const groups: [2000]Most = @splat(1);
     try write(a, tmp.dir, "0.parquet", .signed, &groups);
     const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "0.parquet" });
-    const src = try read.describe(null, a, t.allocator, path);
+    const src = try read.describe(null, a, t.allocator, null, path);
     const footer = snapshot.file(src, 0).?.footer_len;
     const room = try a.alloc(u8, footer / 4);
     var brief: std.heap.FixedBufferAllocator = .init(room);
@@ -233,7 +233,7 @@ test "spine read: a footer that can't be trusted is refused before the query is 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "0.parquet", .data = bad });
 
     // Its columns are known, and nothing else is.
-    const src = try read.describe(null, a, t.allocator, path);
+    const src = try read.describe(null, a, t.allocator, null, path);
     try t.expectEqual(2, src.schema.len);
     for ([_][]const C.ColumnId{ &.{}, &.{.of(0)}, &.{.of(1)} }) |columns| {
         var diag: Diag = .{};
@@ -254,7 +254,10 @@ test "spine read: a small footer is read once, and for a large one the file has 
         const groups = try a.alloc(Most, count);
         @memset(groups, 1);
         try write(a, tmp.dir, "0.parquet", .signed, groups);
-        const src = try read.describe(null, a, t.allocator, path);
+        var budget: @import("../../core/ledger.zig").SharedBudget = .{ .limit = 1 << 30 };
+        var endings: read.Endings = .init(t.allocator, &budget, read.Endings.usual);
+        defer endings.deinit();
+        const src = try read.describe(null, a, t.allocator, &endings, path);
         try tmp.dir.writeFile(t.io, .{ .sub_path = "0.parquet", .data = "PAR1" });
         const known = read.learn(null, a, t.allocator, src, &.{.of(0)}, null);
         if (count == 2) {

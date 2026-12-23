@@ -25,18 +25,31 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     for (ids) |id| unpacked[id] = 0;
     var rows: ?u64 = 0;
     var segments: u64 = 0;
+    const kept = if (source.remote) files[0].kept else null;
+    const wanted = if (kept != null) try missing(brief, source, files) else &.{};
+    defer brief.free(wanted);
+    var ahead: host.Ahead = .{ .brief = brief };
+    defer ahead.deinit();
+    if (wanted.len > 0) try ahead.start(try .of(ctx), kept.?.endings, wanted);
     for (files, 0..) |*f, i| {
         const described = f.meta orelse {
             rows = null; // a CSV file says nothing about itself
             continue;
         };
-        f.footer = try footerOf(ctx, a, brief, source, i, described, ids, diag);
-        if (source.remote) try (try host.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
-        const kept = f.footer.?.kept;
-        for (ids, kept.unpacked) |id, more|
+        errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, source.paths[i], null);
+        const end = if (wanted.len > 0) try ahead.take(i) else null;
+        defer if (end) |one| one.deinit();
+        f.footer = if (end) |one|
+            Footer.read(a, brief, described, one.footer(), one.len(), ids) catch |err|
+                return invalid(diag, source.paths[i], err)
+        else
+            try footerOf(ctx, a, brief, source, i, described, ids, diag);
+        if (f.kept) |own| own.endings.footerRead(own.ending);
+        const entries = f.footer.?.kept;
+        for (ids, entries.unpacked) |id, more|
             unpacked[id] = if (unpacked[id] != null and more != null) unpacked[id].? +| more.? else null;
-        for (kept.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
-        segments += kept.groups.len;
+        for (entries.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
+        segments += entries.groups.len;
     }
     const own = try a.create(snapshot.Snapshot);
     own.* = .{ .files = files };
@@ -49,6 +62,21 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         .about = try facts.About.of(a, brief, source, files, all),
     } else null;
     return out;
+}
+
+/// What to ask for if the footers aren't all here any more. Nothing if they are, or if nothing was ever kept.
+fn missing(brief: A, source: C.Source, files: []const snapshot.File) ![]const host.Ahead.Wanted {
+    const all_here = for (files) |f| {
+        if (!f.kept.?.endings.has(f.kept.?.ending)) break false;
+    } else true;
+    if (all_here) return &.{};
+    const wanted = try brief.alloc(host.Ahead.Wanted, files.len);
+    for (wanted, files, source.versions, 0..) |*one, f, version, i| one.* = .{
+        .address = snapshot.address(source, i),
+        .known = .{ .version = version, .len = f.len, .footer_len = f.footer_len },
+        .here = f.kept.?.endings.has(f.kept.?.ending),
+    };
+    return wanted;
 }
 
 /// What path `i` says of the row groups of `columns`, in the version that describe saw. `described` is its schema. All
@@ -71,10 +99,16 @@ pub fn footerOf(
         return Footer.read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns) catch |err|
             invalid(diag, path, err);
     }
-    if (snapshot.file(source, i)) |seen| if (seen.whole) |bytes| {
-        return readMapped(a, brief, described, bytes, columns) catch |err| invalid(diag, path, err);
-    } else if (seen.ending) |bytes|
-        return Footer.read(a, brief, described, bytes, seen.len, columns) catch |err| invalid(diag, path, err);
+    if (snapshot.file(source, i)) |seen| {
+        if (seen.whole) |bytes|
+            return readMapped(a, brief, described, bytes, columns) catch |err| invalid(diag, path, err);
+        if (seen.kept) |kept| {
+            const bytes = kept.endings.take(kept.ending);
+            defer kept.endings.free(bytes);
+            if (bytes.len > 0)
+                return Footer.read(a, brief, described, bytes, seen.len, columns) catch |err| invalid(diag, path, err);
+        }
+    }
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const map = try @import("local.zig").map(path, source.versions[i]);
@@ -101,16 +135,12 @@ pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]co
     const addr = snapshot.address(source, i);
     const version = source.versions[i];
     const seen = snapshot.file(source, i).?;
-    const at = seen.len - 8 - seen.footer_len;
-    if (seen.whole) |all| return brief.dupe(u8, all[at..][0..seen.footer_len]);
-    const t = try host.Transport.of(ctx);
-    if (try t.keptFooter(brief, addr, version)) |bytes| return bytes;
-    const obj: host.Object = try .reopen(t, addr, version, seen.len, null);
+    const obj: host.Object = try .open(try .of(ctx), addr, version, seen.len, seen.kept);
     const bytes = try brief.alloc(u8, seen.footer_len);
     errdefer brief.free(bytes);
     var arena: std.heap.ArenaAllocator = .init(brief);
     defer arena.deinit();
-    return obj.fetch(arena.allocator(), at, bytes);
+    return obj.fetch(arena.allocator(), seen.len - 8 - seen.footer_len, bytes);
 }
 
 fn idsOf(a: A, columns: []const C.ColumnId, len: usize) ![]const u32 {

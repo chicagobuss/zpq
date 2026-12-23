@@ -121,6 +121,9 @@ pub const FakeS3 = struct {
     max_waiting: std.atomic.Value(u32) = .init(0),
     release_gets: std.atomic.Value(bool) = .init(false),
     release_one_get: std.atomic.Value(bool) = .init(false),
+    /// While it isn't zero, requests for the ends of objects are answered from the last of so many objects to the
+    /// first. Each waits until those behind it have their answer.
+    backwards: std.atomic.Value(u32) = .init(0),
 
     pub const StallAt = enum {
         /// No byte of the response.
@@ -401,6 +404,9 @@ pub const FakeS3 = struct {
 
         var status: u16 = 200;
         var extra: []const u8 = "";
+        // The object's place among all, and whether its answer waits for those behind it.
+        var place: u32 = 0;
+        var waits = false;
         var resp_body: []const u8 = "";
         var advertised_len: ?usize = null;
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, query, "session")) {
@@ -524,8 +530,9 @@ pub const FakeS3 = struct {
             resp_body = out.items;
         } else if (std.mem.eql(u8, method, "GET")) {
             var found: ?Object = null;
-            for (self.objects.items) |o| if (std.mem.eql(u8, o.key, key)) {
+            for (self.objects.items, 0..) |o, n| if (std.mem.eql(u8, o.key, key)) {
                 found = o;
+                place = @intCast(n);
             };
             const o = found orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchKey</Code></Error>", null);
             self.gets += 1;
@@ -555,6 +562,7 @@ pub const FakeS3 = struct {
                 const spec = r["bytes=".len..];
                 const dash = std.mem.indexOfScalar(u8, spec, '-') orelse return false;
                 if (dash == 0) {
+                    waits = self.backwards.load(.acquire) > 0;
                     const n = try std.fmt.parseInt(usize, spec[1..], 10);
                     lo = data.len -| n;
                 } else {
@@ -609,6 +617,9 @@ pub const FakeS3 = struct {
                 sleepMs(5);
             }
         }
+        if (!waits) return self.reply(fd, lose, status, extra, resp_body, advertised_len);
+        while (self.backwards.load(.acquire) > place + 1 and !self.stopping.load(.acquire)) sleepMs(1);
+        defer self.backwards.store(place, .release);
         return self.reply(fd, lose, status, extra, resp_body, advertised_len);
     }
 

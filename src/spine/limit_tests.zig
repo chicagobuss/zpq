@@ -105,7 +105,7 @@ fn answer(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
-    return whole(a, &q, &q.plan, q.held.used.load(.monotonic)).text;
+    return whole(a, &q, &q.plan, q.keeps()).text;
 }
 
 /// A reader that makes it hard for the steps: its workers wait for each other, so that most of the time each of them
@@ -196,9 +196,12 @@ test "spine limits: a query is planned within the most that planning holds, and 
     for (usual ++ .{long.written()}) |sql| {
         errdefer std.debug.print("in {s}\n", .{sql[0..@min(sql.len, 100)]});
         // Footers are held for a moment while they are read, so planning can hold more than the query keeps of it.
+        // What it needs is what it holds without the bytes that it can do without.
         const keeps, const most = blk: {
+            var bare: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty, .room = 0 };
+            defer bare.deinit();
             var q: query.Query = undefined;
-            try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, null, null);
+            try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, &bare, null);
             defer q.deinit();
             break :blk .{ q.held.used.load(.monotonic), q.held.peak.load(.monotonic) };
         };
@@ -218,7 +221,7 @@ test "spine limits: a query is planned within the most that planning holds, and 
             } else {
                 try planned;
                 defer q.deinit();
-                try t.expectEqual(keeps, q.held.used.load(.monotonic));
+                try t.expectEqual(keeps, q.keeps());
             }
         }
     }
@@ -358,7 +361,7 @@ test "spine limits: a query succeeds from one limit on, the same for any number 
             for (q.plan.attempts, 0..) |attempt, n| if (attempt.budget.fixed) {
                 const all = alone(arena.allocator(), &q, n, none);
                 want = all.text catch continue; // not proven
-                need = @min(need, q.held.used.load(.monotonic) + all.peak);
+                need = @min(need, q.keeps() + all.peak);
             };
         }
         var limits: [26]usize = undefined;

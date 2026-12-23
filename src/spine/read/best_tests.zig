@@ -57,7 +57,7 @@ test "spine read: best first, no later segment holds more than the reader said" 
         // Damaged on purpose, and its footer isn't true of the timestamps either.
         if (std.mem.eql(u8, file.name, "uint8_out_of_range.parquet")) continue;
         const name = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{file.name});
-        const src = tools.learned(null, a, read.describe(null, a, t.allocator, name) catch continue) catch continue;
+        const src = tools.learned(null, a, read.describe(null, a, t.allocator, null, name) catch continue) catch continue;
         const facts = src.facts orelse continue;
         if (facts.rows.? > 100_000) continue;
         for (src.schema, 0..) |_, id| {

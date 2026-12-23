@@ -15,25 +15,44 @@ pub const Address = if (has_host) @import("object.zig").Address else struct {
 };
 pub const Transport = if (has_host) @import("object.zig").Transport else struct {
     input_format: @import("snapshot.zig").InputFormat = .auto,
+    room: usize = 0,
 
     pub fn of(_: ?*anyopaque) !*@This() {
-        return error.UnsupportedSource;
-    }
-    pub fn keptFooter(_: *@This(), _: std.mem.Allocator, _: Address, _: []const u8) !?[]const u8 {
-        return error.UnsupportedSource;
-    }
-    pub fn dropFooter(_: *@This(), _: Address, _: []const u8) !void {
         return error.UnsupportedSource;
     }
 };
 pub const Object = if (has_host) @import("object.zig").Object else struct {
     len: usize = 0,
-    pub fn reopen(_: *Transport, _: Address, _: []const u8, _: usize, _: ?[]const u8) !@This() {
+    pub fn open(_: *Transport, _: Address, _: []const u8, _: usize, _: ?@import("endings.zig").Endings.Kept) !@This() {
         return error.UnsupportedSource;
     }
     pub fn fetch(_: @This(), _: std.mem.Allocator, _: usize, _: []u8) ![]const u8 {
         return error.UnsupportedSource;
     }
+};
+pub const Ahead = if (has_host) @import("ahead.zig").Ahead else struct {
+    brief: std.mem.Allocator,
+    pub const Wanted = struct {
+        address: Address,
+        known: ?struct { version: []const u8, len: usize, footer_len: usize },
+        here: bool,
+    };
+    pub const End = struct {
+        pub fn footer(_: End) []const u8 {
+            return &.{};
+        }
+        pub fn len(_: End) usize {
+            return 0;
+        }
+        pub fn deinit(_: End) void {}
+    };
+    pub fn start(_: *@This(), _: *Transport, _: ?*@import("endings.zig").Endings, _: []const Wanted) !void {
+        return error.UnsupportedSource;
+    }
+    pub fn take(_: *@This(), _: usize) !?End {
+        return error.UnsupportedSource;
+    }
+    pub fn deinit(_: *@This()) void {}
 };
 pub const Fs = if (has_host) @import("../../local_fs.zig") else struct {
     pub const Stamp = struct {

@@ -4498,7 +4498,7 @@ test "spine types: scalar subquery cut skips row groups and tiles identically to
             var state: C.Run = .{ .plan = &q.plan };
             const host: drive.Host = .{
                 .allocator = alloc,
-                .held = q.held.used.load(.monotonic),
+                .held = q.keeps(),
                 .open = CountingOpen.open,
                 .transport = &counter,
                 .start = work.start,
@@ -4610,7 +4610,7 @@ test "spine types: scalar subquery shares memory budget and releases inner memor
             var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
             const host: drive.Host = .{
                 .allocator = alloc,
-                .held = q.held.used.load(.monotonic),
+                .held = q.keeps(),
                 .open = read.open,
                 .start = work.start,
             };

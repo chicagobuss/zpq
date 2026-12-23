@@ -1,6 +1,7 @@
 const std = @import("std");
 const learned = @import("footer_tools.zig").learned;
 const t = std.testing;
+const ledger = @import("../../core/ledger.zig");
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const none = @import("tiles_tests.zig").none;
@@ -23,6 +24,8 @@ const Fixture = struct {
     endpoint: [64]u8,
     env: [3:null]?[*:0]const u8,
     transport: read.Transport,
+    budget: ledger.SharedBudget,
+    endings: read.Endings,
 
     fn start(f: *Fixture) !void {
         return f.serve("ci/fixtures/parquet/bloom_keys.parquet");
@@ -43,6 +46,8 @@ const Fixture = struct {
             try std.fmt.bufPrintSentinel(&f.endpoint, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{f.server.port}, 0),
         };
         f.transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &f.env } } };
+        f.budget = .{ .limit = std.math.maxInt(usize) };
+        f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
         f.transport.tail = 8; // most tests count what comes after the footers, matching remote_tests.zig
     }
 
@@ -51,6 +56,7 @@ const Fixture = struct {
     }
 
     fn deinit(f: *Fixture) void {
+        f.endings.deinit();
         f.transport.deinit();
         f.server.deinit();
         t.allocator.free(f.bytes);
@@ -260,11 +266,11 @@ test "spine azure: workers short of memory make the requests of S3 and one HEAD"
 test "spine azure: empty projection, cuts, best_first, coalescing, and filter-only omission match S3" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     const parquet = @import("parquet.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
     const a = arena.allocator();
 
     // Empty projection: 1 HEAD + 2 GETs on open (tail = 8), 0 data GETs.
@@ -310,8 +316,8 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     }
 
     // best_first reads one segment at a time in descending bound order, leaving pruned segments last.
-    const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
-    const src = try read.describe(&f.transport, a, t.allocator, az_url);
+    const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
     {
         const cuts = [_]C.Cut{within(null, 11)};
         var p = plan(1);
@@ -393,27 +399,27 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
 test "spine azure: tail read, small object kept whole (< t.tail), and empty blob" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
 
-    // 1. Mirror remote_tests.zig: footer takes 1 HEAD + 1 GET, short tail takes 1 HEAD + 2 GETs,
-    // and an object smaller than t.tail comes whole with 0 data GETs after open.
+    // 1. Mirror remote_tests.zig: footer takes 1 HEAD + 1 GET and brings the last six row groups along, short tail
+    // takes 1 HEAD + 2 GETs, and an object smaller than t.tail comes whole with 0 data GETs after open.
     const Case = struct { tail: usize, open_heads: u32, open_gets: u32, all_gets: u32 };
     for ([_]Case{
-        .{ .tail = 64 << 10, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 8 },
+        .{ .tail = 64 << 10, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 2 },
         .{ .tail = 100, .open_heads = 1, .open_gets = 2, .all_gets = 2 + 8 },
         .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 },
     }) |case| {
-        var f: Fixture = undefined;
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
+        var f: Fixture = undefined;
         const a = arena.allocator();
         try f.start();
         defer f.deinit();
         f.transport.tail = case.tail;
-        const src = try read.describe(&f.transport, a, t.allocator, az_url);
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         try t.expectEqual(case.open_heads, f.server.heads);
         try t.expectEqual(case.open_gets, f.server.gets);
         var p = plan(8);
         p.window.jobs = 1;
-        const file = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        const file = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
         const near: Dump = try .all(a, null, file, p);
         const far: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(near.text.items, far.text.items);
@@ -425,22 +431,22 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
     // 2. Object strictly smaller than default Transport.tail (64 KiB): dict_index_ok.parquet (217 bytes).
     {
         const small_path = "ci/fixtures/parquet/dict_index_ok.parquet";
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
         var f: Fixture = undefined;
         try f.serve(small_path);
         defer f.deinit();
         f.transport.tail = (read.Transport{ .gpa = t.allocator, .io = t.io, .env = .empty }).tail;
         try t.expect(f.bytes.len < f.transport.tail);
 
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
         const a = arena.allocator();
-        const near = try read.describe(null, a, t.allocator, small_path);
-        const far = try read.describe(&f.transport, a, t.allocator, az_url);
+        const near = try read.describe(null, a, t.allocator, null, small_path);
+        const far = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         try t.expectEqual(@as(u32, 1), f.server.heads);
         try t.expectEqual(@as(u32, 1), f.server.gets);
         try t.expectEqual(@as(u64, f.bytes.len), f.server.get_bytes);
         const snap = @import("snapshot.zig").file(far, 0).?;
-        try t.expect(snap.whole != null and snap.whole.?.len == f.bytes.len);
+        try t.expectEqual(f.bytes.len, snap.kept.?.ending.bytes.len);
 
         const cols = try a.alloc(C.ReadSlot, near.schema.len);
         for (cols, 0..) |*id, i| id.* = .of(i);
@@ -448,7 +454,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         const want: Dump = try .all(a, null, near, p);
         const got: Dump = try .all(a, &f.transport, far, p);
         try t.expectEqualStrings(want.text.items, got.text.items);
-        // Zero additional requests: served straight from obj.whole.
+        // Zero additional requests: all of it came with the footer.
         try t.expectEqual(@as(u32, 1), f.server.heads);
         try t.expectEqual(@as(u32, 1), f.server.gets);
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
@@ -456,19 +462,19 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
 
     // 3. Empty blob (0 bytes): no underflow, no doomed 416 GET, clean NotParquet on describe and SourceChanged when pinned.
     {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
         var f: Fixture = undefined;
         try f.start();
         defer f.deinit();
         f.transport.tail = 64 << 10;
         try f.server.putBlob("ctr", "empty.parquet", "", null);
 
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
         const a = arena.allocator();
 
         const before_heads = f.server.heads;
         const before_gets = f.server.gets;
-        try t.expectError(error.NotParquet, read.describe(&f.transport, a, t.allocator, "az://ctr/empty.parquet"));
+        try t.expectError(error.NotParquet, read.describe(&f.transport, a, t.allocator, &f.endings, "az://ctr/empty.parquet"));
         try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
         try t.expectEqual(@as(u32, 0), f.server.gets - before_gets);
 
@@ -482,7 +488,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         try t.expectError(error.BadRange, obj.get(a, .{ .span = .{ .start = 0, .len = 0 } }, null, null));
 
         // Replacing a described blob with an empty blob triggers SourceChanged on pinned reopen without footer snapshot.
-        var src = try read.describe(&f.transport, a, t.allocator, az_url);
+        var src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         src.opened = null;
         try f.server.putBlob("ctr", "obj", "", null);
         try t.expectError(error.SourceChanged, read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(2), 1, &.{}, none, .{}));
@@ -507,8 +513,8 @@ test "spine azure: row groups page by page match local output across codecs and 
         var f: Fixture = undefined;
         try f.serve(path);
         defer f.deinit();
-        const near = try read.describe(null, a, t.allocator, path);
-        const far = try read.describe(&f.transport, a, t.allocator, az_url);
+        const near = try read.describe(null, a, t.allocator, null, path);
+        const far = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         const columns = try a.alloc(C.ReadSlot, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
         const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
@@ -524,15 +530,15 @@ test "spine azure: row groups page by page match local output across codecs and 
 
 test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_if_match, and query attempts" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
     const a = arena.allocator();
 
     // With tail = 8: describe takes 1 HEAD + 2 GETs = 3 requests; open with snapshot takes 0.
-    var src = try read.describe(&f.transport, a, t.allocator, az_url);
+    var src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
     try t.expect(src.remote and src.canReplayPinned());
     try t.expectEqual(@as(u32, 1), f.server.heads);
     try t.expectEqual(@as(u32, 2), f.server.gets);
@@ -663,9 +669,9 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
     {
         var empty_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
         defer empty_tr.deinit();
-        _ = try read.describe(&empty_tr, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        _ = try read.describe(&empty_tr, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
         try t.expect(empty_tr.pool == null);
-        try t.expectError(error.BadS3Url, read.describe(&empty_tr, a, t.allocator, az_url));
+        try t.expectError(error.BadS3Url, read.describe(&empty_tr, a, t.allocator, null, az_url));
         try t.expect(empty_tr.pool == null);
     }
 
@@ -680,15 +686,16 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
         for ([_][]const u8{ "d/y b.parquet", "d/x.parquet", "d/x.csv", "d/below/x.parquet", "e/x.parquet" }) |key|
             try f.server.putBlob("ctr", key, f.bytes, null);
 
-        const src_az = try read.describe(&f.transport, a, t.allocator, "az://ctr/d/*.parquet");
+        // Without anything kept they are asked for one after another.
+        const src_az = try read.describe(&f.transport, a, t.allocator, null, "az://ctr/d/*.parquet");
         try t.expectEqual(@as(usize, 2), src_az.paths.len);
         try t.expectEqualStrings("az://ctr/d/x.parquet", src_az.paths[0]);
         try t.expectEqualStrings("az://ctr/d/y b.parquet", src_az.paths[1]);
         try t.expectEqual(@as(u64, 8000), (try learned(&f.transport, a, src_az)).facts.?.rows.?);
         try t.expectEqual(@as(usize, 1), f.server.conns);
-        try t.expectError(error.NoFiles, read.describe(&f.transport, a, t.allocator, "az://ctr/q/*.parquet"));
+        try t.expectError(error.NoFiles, read.describe(&f.transport, a, t.allocator, &f.endings, "az://ctr/q/*.parquet"));
 
-        const src_abfs = try read.describe(&f.transport, a, t.allocator, "abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet");
+        const src_abfs = try read.describe(&f.transport, a, t.allocator, &f.endings, "abfss://ctr@exampleaccount.dfs.core.windows.net/d/*.parquet");
         try t.expectEqual(@as(usize, 2), src_abfs.paths.len);
         try t.expectEqualStrings("abfss://ctr@exampleaccount.dfs.core.windows.net/d/x.parquet", src_abfs.paths[0]);
         try t.expectEqualStrings("abfss://ctr@exampleaccount.dfs.core.windows.net/d/y b.parquet", src_abfs.paths[1]);
@@ -766,7 +773,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
         defer tr.deinit();
 
         // Source name and paths are secret-free for both single URL and * glob.
-        const src_glob = try read.describe(&tr, a, t.allocator, glob_url);
+        const src_glob = try read.describe(&tr, a, t.allocator, null, glob_url);
         try t.expectEqualStrings(glob_clean, src_glob.name);
         try t.expectEqual(@as(usize, 2), src_glob.paths.len);
         try t.expectEqualStrings(base ++ "d/x.parquet", src_glob.paths[0]);
@@ -831,17 +838,16 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
 
 test "spine azure: running out of memory, what a read needs, and tile lending backpressure match S3" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
-    const ledger = @import("../../core/ledger.zig");
 
     // 1. Memory that runs out at any point.
     {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
         defer f.deinit();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
         const a = arena.allocator();
-        const src = try read.describe(&f.transport, a, t.allocator, az_url);
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         // Page by page, and whole.
         for ([_]usize{ 5000, 64 << 20 }) |bytes| {
             const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = bytes } };
@@ -864,13 +870,13 @@ test "spine azure: running out of memory, what a read needs, and tile lending ba
 
     // 2. What a read needs with fixed sizes, at every limit.
     {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/topn_descending.parquet");
         defer f.deinit();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
         const a = arena.allocator();
-        const src = try read.describe(&f.transport, a, t.allocator, az_url);
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, az_url);
         var peaks: [2]usize = undefined;
         // Whole, and page by page.
         for ([_]usize{ 64 << 20, 100 << 10 }, &peaks) |bytes, *peak| {
@@ -908,12 +914,12 @@ test "spine azure: running out of memory, what a read needs, and tile lending ba
 
     // 3. Tile lending backpressure between 2 workers.
     {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
         var f: Fixture = undefined;
         try f.start();
         defer f.deinit();
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const src = try read.describe(&f.transport, arena.allocator(), t.allocator, az_url);
+        const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, az_url);
         const p = plan(8);
         const meta = try @import("footer_tools.zig").whole(arena.allocator(), "ci/fixtures/parquet/bloom_keys.parquet");
         const rg = &meta.row_groups.items[0];
@@ -979,12 +985,12 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         const https_signed = try std.fmt.allocPrint(a, "{s}?{s}", .{ https_clean, sas });
         const glob_signed = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/my%20dir/part%20*.parquet?{s}", .{sas});
 
-        const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
-        const far_single = try read.describe(&tr, a, t.allocator, https_signed);
+        const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
+        const far_single = try read.describe(&tr, a, t.allocator, null, https_signed);
         try t.expectEqualStrings(https_clean, far_single.name);
         try t.expectEqual((try learned(null, a, near)).facts.?.rows, (try learned(&tr, a, far_single)).facts.?.rows);
 
-        const far_glob = try read.describe(&tr, a, t.allocator, glob_signed);
+        const far_glob = try read.describe(&tr, a, t.allocator, null, glob_signed);
         try t.expectEqual(@as(usize, 1), far_glob.paths.len);
         try t.expectEqualStrings(https_clean, far_glob.paths[0]);
         const p = plan(8);
@@ -1009,12 +1015,12 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         var anon_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &anon_lines } } };
         defer anon_tr.deinit();
 
-        const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        const near = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet");
         const near_rows = (try learned(null, a, near)).facts.?.rows;
         const want: Dump = try .all(a, null, near, plan(8));
 
         for ([_][]const u8{ "az://ctr/report?v2.parquet", "az://ctr/report?version=2.parquet" }) |az_q| {
-            const far = try read.describe(&anon_tr, a, t.allocator, az_q);
+            const far = try read.describe(&anon_tr, a, t.allocator, null, az_q);
             try t.expectEqualStrings(az_q, far.name);
             try t.expectEqual(near_rows, (try learned(&anon_tr, a, far)).facts.?.rows);
             const got: Dump = try .all(a, &anon_tr, far, plan(8));
@@ -1028,7 +1034,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         var sas_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &sas_lines } } };
         defer sas_tr.deinit();
         const az_both = try std.fmt.allocPrint(a, "az://ctr/report?v2.parquet?{s}", .{sas});
-        const far_sas = try read.describe(&sas_tr, a, t.allocator, az_both);
+        const far_sas = try read.describe(&sas_tr, a, t.allocator, null, az_both);
         // Generous hiding cuts `Source.name` at the first `?` when `sig=` follows; `paths[0]` keeps the clean blob path.
         try t.expectEqualStrings("az://ctr/report", far_sas.name);
         try t.expectEqualStrings("az://ctr/report?v2.parquet", far_sas.paths[0]);
@@ -1065,7 +1071,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         const lists0 = fake.lists;
         for (damaged_forms) |bad_url| {
             try t.expectEqualStrings(dmg_clean, azure.Object.publicName(bad_url));
-            try t.expectError(error.DamagedAzureSas, read.describe(&sas_tr, a, t.allocator, bad_url));
+            try t.expectError(error.DamagedAzureSas, read.describe(&sas_tr, a, t.allocator, null, bad_url));
 
             var q_bad: query.Query = undefined;
             const sql_open = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{bad_url});
@@ -1136,7 +1142,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
                 .etag = "\"0xREPLACED_AFTER_HEAD\"",
             };
 
-            try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, az_url));
+            try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, &f.endings, az_url));
             try t.expectEqual(@as(u32, 1), f.server.heads);
             try t.expectEqual(@as(u32, 1), f.server.gets);
             if (!ignore_im) try t.expectEqual(@as(u64, 0), f.server.get_bytes);
@@ -1159,8 +1165,8 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap_ts, decoy_bytes, null);
         try fake.putBlob("ctr", "dir/plain.parquet?versionid=" ++ ver_ts, decoy_bytes, null);
 
-        const near_snap = try learned(null, a, try read.describe(null, a, t.allocator, "ci/fixtures/parquet/dict_index_ok.parquet"));
-        const near_cur = try learned(null, a, try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet"));
+        const near_snap = try learned(null, a, try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/dict_index_ok.parquet"));
+        const near_cur = try learned(null, a, try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet"));
         try t.expect(near_snap.facts.?.rows != near_cur.facts.?.rows);
 
         const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
@@ -1174,12 +1180,12 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
-            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_url));
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, null, snap_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
 
             var tr_v: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_v.deinit();
-            const far_v = try learned(&tr_v, a, try read.describe(&tr_v, a, t.allocator, ver_url));
+            const far_v = try learned(&tr_v, a, try read.describe(&tr_v, a, t.allocator, null, ver_url));
             try t.expectEqual(near_snap.facts.?.rows, far_v.facts.?.rows);
         }
 
@@ -1190,7 +1196,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ACCESS_TOKEN=spine-snap-bearer" };
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
-            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_url));
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, null, snap_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
         }
 
@@ -1202,7 +1208,7 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
             defer tr_s.deinit();
             const snap_sas_url = try std.fmt.allocPrint(a, "{s}&{s}", .{ snap_url, sas });
-            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, snap_sas_url));
+            const far_s = try learned(&tr_s, a, try read.describe(&tr_s, a, t.allocator, null, snap_sas_url));
             try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
         }
     }
@@ -1363,8 +1369,7 @@ test "spine azure: same-blob snapshots and current version do not collide across
     const sas = "sv=2023-11-03&sp=rl&spr=https,http&sig=" ++ marker;
     const base = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
 
-    // Test both small blobs (kept whole by describe) and >2 MiB blobs (obj.whole == null, forcing
-    // Transport.keepFooter/keptFooter/dropFooter in learn.zig and Object.reopen in remote.zig).
+    // Small blobs, which come whole with their footers, and some of more than 2 MiB.
     for ([_]usize{ 0, 2_200_000 }) |pad_bytes| {
         const cur_bytes = try makeKvParquet(a, 1, 1, pad_bytes);
         const snap1_bytes = try makeKvParquet(a, 1, 7, pad_bytes);
@@ -1385,7 +1390,7 @@ test "spine azure: same-blob snapshots and current version do not collide across
         for ([_]AuthCase{
             .{ .use_sas = true, .room = 16 << 20 },
             .{ .use_sas = false, .room = 16 << 20 },
-            // room = 0 forces learn.zig's remoteBytes() to call Object.reopen() when obj.whole == null.
+            // Nothing is kept, so every footer is asked for twice.
             .{ .use_sas = true, .room = 0 },
             .{ .use_sas = false, .room = 0 },
         }) |ac| {
@@ -1443,8 +1448,7 @@ test "spine azure: same-blob snapshots and current version do not collide across
             try t.expectEqualStrings("{\"s\":20}\n", try runSpineJsonl(a, &tr, q_u_s2, check_marker));
         }
 
-        // 4. Footer cache isolation when two versions of the same blob happen to share an ETag:
-        //    keepFooter / keptFooter / dropFooter must key on the full open address, never the public path.
+        // 4. Two versions of the same blob happen to share an ETag. What is kept of one isn't the other's.
         if (pad_bytes > 0) {
             try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, "\"0xSHARED_ETAG\"");
             try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap1_ts, snap1_bytes, "\"0xSHARED_ETAG\"");

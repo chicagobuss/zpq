@@ -52,6 +52,8 @@ pub const Query = struct {
     charged: ledger.Charged,
     /// What planning last asked for and didn't get.
     refused: ledger.Refusal,
+    /// Bytes of the files that several looks at them want. They count too, and go when memory is needed.
+    endings: read.Endings,
     arena: std.heap.ArenaAllocator,
     parse: *lp.arena_t,
     programs: Programs,
@@ -101,6 +103,9 @@ pub const Query = struct {
         q.arena = .init(q.charged.allocator());
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();
+        q.endings = .init(allocator, &q.held, if (transport) |t| t.room else read.Endings.usual);
+        errdefer q.endings.deinit();
+        q.held.spare = q.endings.spare();
         q.parse = lp.arena_create_counted(16 * 1024, countBlock, &q.charged) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
@@ -121,7 +126,12 @@ pub const Query = struct {
         const arena = q.arena.allocator();
         // What is given back before planning goes on counts too while it is there.
         const brief = q.charged.allocator();
-        var files: Files = .{ .transport = q.transport, .brief = brief, .diag = q.programs.diag };
+        var files: Files = .{
+            .transport = q.transport,
+            .brief = brief,
+            .endings = &q.endings,
+            .diag = q.programs.diag,
+        };
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
@@ -174,6 +184,7 @@ pub const Query = struct {
     const Files = struct {
         transport: ?*Transport,
         brief: std.mem.Allocator,
+        endings: *read.Endings,
         diag: ?*Diag,
         /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
         inputs: ?[]const []const u8 = null,
@@ -186,7 +197,14 @@ pub const Query = struct {
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name);
-            return read.describeMany(files.transport, arena, files.brief, files.inputs orelse &.{name}, files.diag);
+            return read.describeMany(
+                files.transport,
+                arena,
+                files.brief,
+                files.endings,
+                files.inputs orelse &.{name},
+                files.diag,
+            );
         }
         fn isCsv(_: ?*anyopaque, src: c.Source) bool {
             return read.isCsv(src);
@@ -213,8 +231,18 @@ pub const Query = struct {
 
     pub fn deinit(q: *Query) void {
         lp.arena_destroy(q.parse);
+        q.endings.deinit();
         q.arena.deinit();
         std.debug.assert(q.held.used.load(.monotonic) == 0);
+    }
+
+    /// How much memory it holds from first to last, without what goes when others need it.
+    pub fn keeps(q: *const Query) usize {
+        const more = q.spare();
+        return q.held.used.load(.monotonic) - more.bytes(more.ctx);
+    }
+    fn spare(q: *const Query) ledger.Spare {
+        return @constCast(&q.endings).spare();
     }
 
     /// The names and types of the answer's columns.
@@ -288,7 +316,8 @@ pub const Query = struct {
         var state: c.Run = .{ .plan = &q.plan };
         const host: drive.Host = .{
             .allocator = allocator,
-            .held = q.held.used.load(.monotonic),
+            .held = q.keeps(),
+            .spare = q.spare(),
             .open = read.open,
             .transport = q.transport,
             .start = work.start,

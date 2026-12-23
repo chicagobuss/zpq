@@ -25,6 +25,8 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     /// What the query holds already and keeps to the end. It is part of every attempt's budget.
     held: usize = 0,
+    /// What it holds beside that and can do without. It goes before any attempt is refused memory.
+    spare: ?ledger.Spare = null,
     open: c.Open,
     transport: ?*anyopaque = null,
     start: c.Start,
@@ -103,6 +105,10 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     shapes.forget();
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     budget.force(host.held);
+    var loan: ?ledger.Loan = if (host.spare) |spare| .{ .spare = spare, .budget = &budget } else null;
+    defer std.debug.assert(budget.used.load(.monotonic) == host.held);
+    if (loan) |*l| l.begin();
+    defer if (loan) |*l| l.end();
     var refusal: ledger.Refusal = .{};
     var own: ledger.Charged = .{
         .child = host.allocator,
@@ -110,7 +116,6 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
         .refusal_note = &refusal,
         .maps_large = true,
     };
-    defer std.debug.assert(budget.used.load(.monotonic) == host.held);
     defer r.peak = budget.peak.load(.monotonic);
     var arena: std.heap.ArenaAllocator = .init(own.allocator());
     defer arena.deinit();

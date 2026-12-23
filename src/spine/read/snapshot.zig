@@ -7,6 +7,7 @@ const schema = @import("../../core/schema.zig");
 const Footer = @import("footer.zig").Footer;
 const csv_scan = @import("../../core/csv/scan.zig");
 const Address = @import("host.zig").Address;
+const Endings = @import("endings.zig").Endings;
 
 pub const InputFormat = enum { auto, parquet, csv };
 
@@ -23,10 +24,9 @@ pub const CsvConfig = struct {
 
 /// One per path, in order.
 pub const Snapshot = struct { files: []const File };
-/// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What a
-/// query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV files
-/// only. `whole` is all of a small remote file, which came with its footer, and `ending` a small footer of a local file, so
-/// that nobody has to open that once more to look at it.
+/// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What
+/// a query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV
+/// files only. `whole` is a file that the caller holds in memory.
 pub const File = struct {
     meta: ?*const schema.FileMetaData = null,
     footer: ?Footer = null,
@@ -35,7 +35,8 @@ pub const File = struct {
     /// The footer's bytes, without the trailer.
     footer_len: usize = 0,
     whole: ?[]const u8 = null,
-    ending: ?[]const u8 = null,
+    /// Its end, for as long as there is room for that.
+    kept: ?Endings.Kept = null,
     /// Remote open address (may carry SAS or snapshot/version query); stays private to `src/spine/read/`.
     address: ?Address = null,
 };

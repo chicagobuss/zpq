@@ -84,16 +84,16 @@ test "spine read: describe sorted files and reject incompatible schemas" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/count_certificate_*.parquet");
+    const src = try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/count_certificate_*.parquet");
     try t.expectEqual(2, src.paths.len);
     try t.expect(std.mem.lessThan(u8, src.paths[0], src.paths[1]));
     try t.expectEqual(C.Lane.int, src.schema[0].lane());
     try t.expect(src.schema[1].nullable);
-    const single = try read.describe(null, a, t.allocator, file);
+    const single = try read.describe(null, a, t.allocator, null, file);
     try t.expectEqualStrings("s", single.schema[0].name);
     try t.expectEqual(C.Lane.bytes, single.schema[0].lane());
-    try t.expectError(error.SchemaMismatch, read.describe(null, a, t.allocator, "ci/fixtures/parquet/c*.parquet"));
-    try t.expectError(error.NoFiles, read.describe(null, a, t.allocator, "ci/fixtures/parquet/missing*.parquet"));
+    try t.expectError(error.SchemaMismatch, read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/c*.parquet"));
+    try t.expectError(error.NoFiles, read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/missing*.parquet"));
 }
 
 test "spine read: raw bounds prove the full group, decode a boundary, skip a miss" {
@@ -165,7 +165,7 @@ test "spine read: pin every path including a same-size replacement on the second
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "a.csv", .data = "k\n1\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "b.csv", .data = "k\n2\n" });
-    const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
+    const src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
     try t.expect(src.canReplayPinned());
     try t.expectEqual(2, src.versions.len);
     try t.expect(src.facts == null); // CSV has no footer to establish any
@@ -195,7 +195,7 @@ test "spine read: check the described Parquet file before parsing on the first o
     const a = arena.allocator();
     const bytes = try @import("../../local_fs.zig").readFile(a, file);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
-    var src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
+    var src = try read.describe(null, a, t.allocator, null, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
     src.paths = &.{};
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
     try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}, none, .{}));
@@ -205,7 +205,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const facts = (try tools.learned(null, a, try read.describe(null, a, t.allocator, file))).facts.?;
+    const facts = (try tools.learned(null, a, try read.describe(null, a, t.allocator, null, file))).facts.?;
     try t.expectEqual(6, facts.rows.?);
     try t.expect(facts.segments.? > 0);
     const ints = try facts.column(.of(1));
@@ -290,7 +290,7 @@ fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileM
 test "spine read: columns behind one of an unknown type are read from their own place" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(null, arena.allocator(), t.allocator, "ci/fixtures/parquet/nested_key_shape.parquet");
+    const src = try read.describe(null, arena.allocator(), t.allocator, null, "ci/fixtures/parquet/nested_key_shape.parquet");
     // 0 and 1 are the keys and values of a map, 2 is a timestamp.
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(5), .of(4) } };
     const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{}, none, .{});

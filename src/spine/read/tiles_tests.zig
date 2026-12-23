@@ -40,7 +40,7 @@ pub const File = struct {
 
     pub fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
-        const src = try read.describe(null, a, t.allocator, path);
+        const src = try read.describe(null, a, t.allocator, null, path);
         var columns: std.ArrayList(C.ReadSlot) = .empty;
         for (src.schema, 0..) |_, id| {
             for (src.unsupported) |u| {

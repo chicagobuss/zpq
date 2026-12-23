@@ -518,16 +518,17 @@ pub fn open(
         const seen = if (pinned != null) snapshot.file(src, i) else null;
         // With the footer at hand no request is due: each range asks for the footer's own version.
         if (seen) |one| {
-            f.object = try .reopen(t, addr, pinned.?, one.len, one.whole);
+            f.object = try .open(t, addr, pinned.?, one.len, one.kept);
             const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
             const ready = one.footer != null and one.footer.?.has(ids);
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
             defer lease.allocator.free(bytes);
             f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts);
         } else {
-            f.object, const bytes = try store.Object.open(t, a, lease.allocator, addr, pinned, 0);
-            defer lease.allocator.free(bytes);
-            f.footer = try footers.forOpen(a, lease.allocator, null, bytes, f.object.len, plan, cuts);
+            const end: store.End = try .fetch(t, lease.allocator, addr, pinned);
+            defer end.deinit();
+            f.object = try .open(t, addr, try a.dupe(u8, end.version), end.len(), null);
+            f.footer = try footers.forOpen(a, lease.allocator, null, end.footer(), end.len(), plan, cuts);
         }
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);

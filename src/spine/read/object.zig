@@ -4,7 +4,7 @@
 //!
 //! A secret that is part of an address, such as a signature, ends here. `expand` returns an `Address` carrying both
 //! its secret-free `public` name (for `Source.paths`, errors, plans and traces) and its full `open` address (for
-//! `Object.open`, `Object.reopen`, and `Transport`'s internal footer cache). Formatting an `Address` always writes
+//! `End.fetch` and `Object.open`). Formatting an `Address` always writes
 //! `public`, so a secret cannot slip into a message by mistake.
 const std = @import("std");
 const s3 = @import("s3.zig");
@@ -12,6 +12,7 @@ const azure = @import("azure.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const Endings = @import("endings.zig").Endings;
 const A = std.mem.Allocator;
 
 /// How a query reaches files that are not on this machine. Nothing is set up until one is opened, so a query that has
@@ -28,23 +29,16 @@ pub const Transport = struct {
     /// How much of an object's end to ask for at first. Nearly every footer fits in this, and a small object does as a
     /// whole. A longer footer costs a second request.
     tail: usize = 64 << 10,
+    /// How much of the files' ends a query keeps at most while nobody needs the memory. With none, nothing is asked for
+    /// ahead of time either.
+    room: usize = Endings.usual,
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
-    /// Footers between the look at a file's schema and the one at its row groups, by full address and version. One that
-    /// finds no room here is asked for again.
-    footers: std.StringHashMapUnmanaged([]const u8) = .empty,
-    room: usize = 16 << 20,
 
     const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
 
     pub fn deinit(t: *Transport) void {
-        var footers = t.footers.iterator();
-        while (footers.next()) |one| {
-            t.gpa.free(one.key_ptr.*);
-            t.gpa.free(one.value_ptr.*);
-        }
-        t.footers.deinit(t.gpa);
         if (t.arena) |*arena| arena.deinit();
         const pool = t.pool orelse return;
         pool.deinit();
@@ -61,41 +55,9 @@ pub const Transport = struct {
         return t.arena.?.allocator();
     }
 
-    pub fn keepFooter(t: *Transport, addr: Address, version: []const u8, footer: []const u8) !void {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        if (footer.len > t.room) return;
-        const key = try footerKey(t.gpa, addr.open, version);
-        errdefer t.gpa.free(key);
-        if (t.footers.contains(key)) return t.gpa.free(key);
-        const own = try t.gpa.dupe(u8, footer);
-        errdefer t.gpa.free(own);
-        try t.footers.put(t.gpa, key, own);
-        t.room -= own.len;
-    }
-
-    /// A copy, since another query may drop it at any time.
-    pub fn keptFooter(t: *Transport, a: A, addr: Address, version: []const u8) !?[]const u8 {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        const key = try footerKey(t.gpa, addr.open, version);
-        defer t.gpa.free(key);
-        return try a.dupe(u8, t.footers.get(key) orelse return null);
-    }
-
-    pub fn dropFooter(t: *Transport, addr: Address, version: []const u8) !void {
-        t.lock.lockUncancelable(t.io);
-        defer t.lock.unlock(t.io);
-        const key = try footerKey(t.gpa, addr.open, version);
-        defer t.gpa.free(key);
-        const gone = t.footers.fetchRemove(key) orelse return;
-        t.room += gone.value.len;
-        t.gpa.free(gone.key);
-        t.gpa.free(gone.value);
-    }
-
-    fn footerKey(a: A, full_open: []const u8, version: []const u8) ![]u8 {
-        return std.mem.concat(a, u8, &.{ full_open, &.{0}, version });
+    /// How many requests to send at once.
+    pub fn atOnce(t: *const Transport) usize {
+        return io_s3.inFlight(t.env);
     }
 
     /// Connections are kept by host, so one pool serves every store and account.
@@ -198,62 +160,101 @@ pub const Part = struct {
     }
 };
 
+/// The end of an object: its footer, and what came along before it.
+pub const End = struct {
+    a: A,
+    /// The bytes, and before them the version if nobody knew it. In one block, since it can be large: an arena would
+    /// take half as much again.
+    block: []u8,
+    version: []const u8,
+    /// The object's bytes from `start` to its end.
+    bytes: []const u8,
+    start: usize,
+    footer_len: usize,
+
+    /// Ask for the last `t.tail` bytes of an object, and for the rest of its footer if that is longer. With `expected`,
+    /// any other version is SourceChanged, from the first request on.
+    pub fn fetch(t: *Transport, a: A, addr: Address, expected: ?[]const u8) !End {
+        const store: Store = try .open(t, addr);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const part = switch (store) {
+            inline else => |o| try o.get(arena.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
+        };
+        const total = part.total;
+        if (total < 12) return error.TooSmall;
+        const got = part.bytes;
+        if (got.len < 8 or part.start != total - got.len) return error.BadResponse;
+        const trailer = got[got.len - 8 ..];
+        if (metadata.hasEncryptedFooter(trailer)) return error.EncryptedFile;
+        if (!std.mem.eql(u8, trailer[4..], "PAR1")) return error.BadMagic;
+        const n = std.mem.readInt(u32, trailer[0..4], .little);
+        if (n == 0) return error.BadMetadata;
+        if (n > total - 12) return error.FooterTooLarge;
+        const size = @max(got.len, @as(usize, n) + 8);
+        const block = try a.alloc(u8, part.version.len + size);
+        errdefer a.free(block);
+        const version = block[0..part.version.len];
+        @memcpy(version, part.version);
+        const bytes = block[version.len..];
+        const missing = size - got.len;
+        @memcpy(bytes[missing..], got);
+        if (missing > 0) {
+            _ = arena.reset(.free_all);
+            const obj: Object = .{ .store = store, .version = version, .len = total };
+            _ = try obj.fetch(arena.allocator(), total - size, bytes[0..missing]);
+        }
+        return .{ .a = a, .block = block, .version = version, .bytes = bytes, .start = total - size, .footer_len = n };
+    }
+
+    /// Ask for the footer once more, now that its length is known. It goes straight to its place.
+    pub fn again(t: *Transport, a: A, addr: Address, version: []const u8, total: usize, footer_len: usize) !End {
+        const obj: Object = try .open(t, addr, version, total, null);
+        const block = try a.alloc(u8, footer_len + 8);
+        errdefer a.free(block);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const start = total - block.len;
+        _ = try obj.fetch(arena.allocator(), start, block);
+        return .{ .a = a, .block = block, .version = version, .bytes = block, .start = start, .footer_len = footer_len };
+    }
+
+    pub fn deinit(e: End) void {
+        e.a.free(e.block);
+    }
+
+    /// Where in the object the footer begins.
+    pub fn footerAt(e: End) usize {
+        return e.len() - 8 - e.footer_len;
+    }
+
+    /// Without its trailer.
+    pub fn footer(e: End) []const u8 {
+        return e.bytes[e.footerAt() - e.start ..][0..e.footer_len];
+    }
+
+    /// The whole object's length.
+    pub fn len(e: End) usize {
+        return e.start + e.bytes.len;
+    }
+};
+
 pub const Object = struct {
     store: Store,
     version: []const u8,
     len: usize,
-    /// All of it, if it was small enough to come with its footer.
-    whole: ?[]const u8 = null,
+    /// What is kept of its end, if anything.
+    kept: ?Endings.Kept = null,
 
-    /// Fetch the footer, without its trailer. It is a block of its own from `brief`, for the caller to free: it can be
-    /// large, and an arena would take half as much again. With `expected`, any other version is SourceChanged, from the
-    /// first request on. An object that came whole with it is kept if it has at most `keep` bytes.
-    pub fn open(
-        t: *Transport,
-        a: A,
-        brief: A,
-        addr: Address,
-        expected: ?[]const u8,
-        keep: usize,
-    ) !struct { Object, []const u8 } {
-        const store: Store = try .open(t, addr);
-        var arena: std.heap.ArenaAllocator = .init(brief);
-        defer arena.deinit();
-        const tail = switch (store) {
-            inline else => |o| try o.get(arena.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
-        };
-        const len = tail.total;
-        if (len < 12) return error.TooSmall;
-        const bytes = tail.bytes;
-        if (bytes.len < 8 or tail.start != len - bytes.len) return error.BadResponse;
-        const end = bytes[bytes.len - 8 ..];
-        if (metadata.hasEncryptedFooter(end)) return error.EncryptedFile;
-        if (!std.mem.eql(u8, end[4..], "PAR1")) return error.BadMagic;
-        const n = std.mem.readInt(u32, end[0..4], .little);
-        if (n > len - 12 or n == 0) return error.BadMetadata;
-        var obj: Object = .{ .store = store, .version = try a.dupe(u8, tail.version), .len = len };
-        if (bytes.len == len and len <= keep) obj.whole = try a.dupe(u8, bytes);
-        const footer = try brief.alloc(u8, n);
-        errdefer brief.free(footer);
-        if (bytes.len >= n + 8)
-            @memcpy(footer, bytes[bytes.len - 8 - n ..][0..n])
-        else
-            _ = try obj.fetch(arena.allocator(), len - 8 - n, footer);
-        return .{ obj, footer };
-    }
-
-    /// An object whose footer was read before. It asks for nothing yet.
-    pub fn reopen(t: *Transport, addr: Address, version: []const u8, len: usize, whole: ?[]const u8) !Object {
-        return .{ .store = try .open(t, addr), .version = version, .len = len, .whole = whole };
+    /// An object whose footer was read. It asks for nothing yet.
+    pub fn open(t: *Transport, addr: Address, version: []const u8, len: usize, kept: ?Endings.Kept) !Object {
+        return .{ .store = try .open(t, addr), .version = version, .len = len, .kept = kept };
     }
 
     /// Fill `into` with the bytes from `start` on. What the request itself needs beyond its usual size comes from `a`.
     pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
         if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
-        if (obj.whole) |all| {
-            @memcpy(into, all[start..][0..into.len]);
-            return into;
-        }
+        if (obj.kept) |kept| if (kept.endings.copy(kept.ending, start, into)) return into;
         // The headers may arrive with 16 KB of the body behind them or alone. A request that was sent must not fail for
         // want of that little memory: it would have to be sent again.
         var usual: [64 << 10]u8 = undefined;

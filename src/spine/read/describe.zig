@@ -10,6 +10,8 @@ const Diag = @import("../../core/diag.zig").Diag;
 const csv = @import("../../engine/csv_write.zig");
 const csv_reader = @import("csv.zig");
 const store = @import("object.zig");
+const Ahead = @import("ahead.zig").Ahead;
+const Endings = @import("endings.zig").Endings;
 const Snapshot = @import("snapshot.zig");
 const learn = @import("learn.zig");
 const footer = @import("footer.zig");
@@ -29,11 +31,6 @@ pub const MemoryFile = struct {
     name: []const u8,
     bytes: []const u8,
 };
-
-/// What stays comes from `arena`; all that is taken from `brief` is given back.
-pub fn describe(transport: ?*anyopaque, arena: A, brief: A, name: []const u8) !C.Source {
-    return describeMany(transport, arena, brief, &.{name}, null);
-}
 
 /// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
 pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8) !C.Source {
@@ -73,8 +70,16 @@ fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *S
     return .{ .fields = described.fields, .unsupported = types, .conflicts = conflicts };
 }
 
-/// The files of several names, in the order of the names, as one source. `diag` hears which of them an error is about.
-pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const []const u8, diag: ?*Diag) !C.Source {
+/// The files of several names, in the order of the names, as one source. What stays comes from `arena`; all that is
+/// taken from `brief` is given back. `diag` hears which of the files an error is about.
+pub fn describeMany(
+    transport: ?*anyopaque,
+    arena: A,
+    brief: A,
+    endings: ?*Endings,
+    inputs: []const []const u8,
+    diag: ?*Diag,
+) !C.Source {
     if (inputs.len == 0) return error.NoFiles;
     const io = std.Io.Threaded.global_single_threaded.io();
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
@@ -116,23 +121,36 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
     var footers = true;
-    // Small remote files are kept whole, and small footers of local ones, up to this much in all.
-    var keep: usize = 1 << 20;
+    const places: []Endings.Ending = if (endings == null) &.{} else try arena.alloc(Endings.Ending, paths.len);
+    @memset(places, .{});
+    var ahead: Ahead = .{ .brief = brief };
+    defer ahead.deinit();
+    if (cloud) |t| {
+        const wanted = try arena.alloc(Ahead.Wanted, paths.len);
+        for (wanted, all_addrs.items) |*one, addr| one.* = .{ .address = addr };
+        try ahead.start(t, endings, wanted);
+    }
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
         const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
-        if (cloud) |t| {
-            const addr = all_addrs.items[i];
-            const obj, const bytes = store.Object.open(t, arena, brief, addr, null, keep) catch |err| return switch (err) {
-                error.TooSmall, error.BadMagic, error.BadMetadata => footer.invalid(diag, path, err),
+        const place: ?Endings.Kept = if (endings) |all| .{ .endings = all, .ending = &places[i] } else null;
+        if (cloud != null) {
+            const end = (ahead.take(i) catch |err| return switch (err) {
+                error.TooSmall, error.BadMagic, error.BadMetadata, error.FooterTooLarge => footer.invalid(diag, path, err),
                 else => err,
+            }).?;
+            defer end.deinit();
+            versions[i] = try arena.dupe(u8, end.version);
+            meta.* = footer.schemaOf(arena, end.footer(), like) catch |err| return footer.invalid(diag, path, err);
+            kept.* = .{
+                .meta = meta,
+                .len = end.len(),
+                .footer_len = end.footer_len,
+                .kept = place,
+                .address = all_addrs.items[i],
             };
-            defer brief.free(bytes);
-            versions[i] = obj.version;
-            meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
-            kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole, .address = addr };
-            if (obj.whole) |all| keep -= all.len else try t.keepFooter(addr, obj.version, bytes);
+            if (endings) |all| all.keep(&places[i], end.bytes, end.start, end.footerAt());
             continue;
         }
         const file = @import("local.zig").map(path, null) catch |err|
@@ -149,9 +167,10 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
             kept.meta = meta;
             kept.footer_len = bytes.len;
             // Opening the file again costs more than a copy, but not than one of any size.
-            if (bytes.len <= @min(keep, 64 << 10)) {
-                kept.ending = try arena.dupe(u8, bytes);
-                keep -= bytes.len;
+            if (place != null and bytes.len <= 64 << 10) {
+                const at = file.bytes.len - 8 - bytes.len;
+                place.?.endings.keep(place.?.ending, bytes, at, at);
+                kept.kept = place;
             }
         }
         file.intact(path) catch return error.SourceChanged;
@@ -484,7 +503,9 @@ test "spine read: a column of an unknown type keeps its place and says what it i
         .{ .file = "mixed_int96", .columns = "h wide, g int, " },
         .{ .file = "decimal_exact", .columns = "k bytes, i int, d9 int, d18 int, d38 wide, big wide, dn int, " },
     }) |case| {
-        const src = try describe(null, a, t.allocator, try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}));
+        const src = try describeMany(null, a, t.allocator, null, &.{
+            try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}),
+        }, null);
         var text: std.ArrayList(u8) = .empty;
         var left = src.unsupported;
         for (src.schema, 0..) |f, id| {
@@ -514,7 +535,7 @@ test "spine read: a folder may hold CSV and Parquet files, whichever comes first
         try tmp.dir.writeFile(io, .{ .sub_path = names[1], .data = flat });
         const all = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*" });
         // The other columns are missing from the CSV file, which only a look at both can tell.
-        try t.expectError(error.SchemaMismatch, describe(null, a, t.allocator, all));
+        try t.expectError(error.SchemaMismatch, describeMany(null, a, t.allocator, null, &.{all}, null));
     }
 }
 
@@ -529,7 +550,7 @@ test "spine read: a column that files have no one type for says what it is in wh
     try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "id,v\n1,10\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "id,v\n2,hello\n" });
     const glob = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
-    const src = try describe(null, a, t.allocator, glob);
+    const src = try describeMany(null, a, t.allocator, null, &.{glob}, null);
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Conflict{ .type = .int64, .other = 1, .other_type = .text }, src.unsupported[0].reason.mismatch);
@@ -564,7 +585,7 @@ test "spine read: that a file is encrypted is said before anything about its typ
     defer arena.deinit();
     for ([_][]const u8{ "columns", "footer", "plaintext" }) |name| {
         const file = try std.fmt.allocPrint(arena.allocator(), "ci/fixtures/parquet/format_encrypted_{s}.parquet", .{name});
-        const src = describe(null, arena.allocator(), t.allocator, file) catch |err| {
+        const src = describeMany(null, arena.allocator(), t.allocator, null, &.{file}, null) catch |err| {
             try t.expectEqual(error.EncryptedFile, err);
             continue;
         };

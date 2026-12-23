@@ -114,7 +114,7 @@ pub const Programs = struct {
     list: std.ArrayList(Program) = .empty,
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
-        return .{ .ctx = p, .evaluate = evaluate, .bind = bindScalars };
+        return .{ .ctx = p, .evaluate = evaluate, .first_failure = failureOf, .bind = bindScalars };
     }
 
     pub const Failure = eval_tile.Failure;
@@ -1037,7 +1037,7 @@ fn bindScalars(e: c.Evaluator, arena: std.mem.Allocator, scalars: []const ?c.Sca
     const p: *const Programs = @ptrCast(@alignCast(e.ctx));
     const view_ptr = try arena.create(BoundView);
     view_ptr.* = .{ .programs = p, .scalars = scalars };
-    return .{ .ctx = view_ptr, .evaluate = evaluateBound };
+    return .{ .ctx = view_ptr, .evaluate = evaluateBound, .first_failure = failureOfBound };
 }
 
 const WorkInputs = struct {
@@ -1076,17 +1076,39 @@ fn withScalars(
 }
 
 fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
-    const p: *const Programs = @ptrCast(@alignCast(ctx));
-    const column = try evaluateImpl(p, &.{}, id, tile, scratch);
-    // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
-    std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
-    return column;
+    return evaluateWith(@ptrCast(@alignCast(ctx)), &.{}, id, tile, scratch);
 }
 
 fn evaluateBound(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!c.Column {
     const v: *const BoundView = @ptrCast(@alignCast(ctx));
-    const column = try evaluateImpl(v.programs, v.scalars, id, tile, scratch);
-    std.debug.assert(column.data == .omitted or column.lane() == v.programs.of(id).field.lane());
+    return evaluateWith(v.programs, v.scalars, id, tile, scratch);
+}
+
+fn failureOf(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?c.Failure {
+    const p: *const Programs = @ptrCast(@alignCast(ctx));
+    return p.firstFailure(id, tile, scratch);
+}
+
+fn failureOfBound(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?c.Failure {
+    const v: *const BoundView = @ptrCast(@alignCast(ctx));
+    return v.programs.firstFailureWith(v.scalars, id, tile, scratch);
+}
+
+fn evaluateWith(
+    p: *const Programs,
+    scalars: []const ?c.ScalarValue,
+    id: c.ProgramId,
+    tile: c.Tile,
+    scratch: c.Lease,
+) anyerror!c.Column {
+    const column = evaluateImpl(p, scalars, id, tile, scratch) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled or err == error.ColumnNotRead) return err;
+        // Of several failing rows the first counts, or the length of a tile would decide which error is reported.
+        if (try p.firstFailureWith(scalars, id, tile, scratch)) |fail| return fail.err;
+        return err;
+    };
+    // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
+    std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
     return column;
 }
 

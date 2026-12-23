@@ -28,7 +28,7 @@ const stack_dict_words = stack_dict_max / 64;
 pub const Error = error{ OutOfMemory, ColumnNotRead, UnsupportedType };
 
 /// One row-exact deterministic evaluation failure: `row` is a zero-based physical lane of the tile (even under `keep`).
-pub const Failure = struct { row: usize, err: anyerror };
+pub const Failure = c.Failure;
 
 pub const Scalar = union(c.Lane) {
     boolean: bool,

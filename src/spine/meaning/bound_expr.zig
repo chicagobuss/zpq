@@ -318,13 +318,13 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 return bindCoalesceOrExtreme(ctx, syn, call.args, .greatest, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "abs")) {
-                return bindNumericUnary(ctx, syn, .abs, call.args, .{}, depth);
+                return bindNumericUnary(ctx, syn, .abs, call.args, .none, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "floor")) {
-                return bindNumericUnary(ctx, syn, .floor, call.args, .{}, depth);
+                return bindNumericUnary(ctx, syn, .floor, call.args, .none, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "ceil") or std.ascii.eqlIgnoreCase(call.name, "ceiling")) {
-                return bindNumericUnary(ctx, syn, .ceil, call.args, .{}, depth);
+                return bindNumericUnary(ctx, syn, .ceil, call.args, .none, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "trunc")) {
                 return bindTrunc(ctx, syn, call.args, depth);
@@ -333,10 +333,10 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 return bindRound(ctx, syn, call.args, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "sqrt")) {
-                return bindNumericUnary(ctx, syn, .sqrt, call.args, .{}, depth);
+                return bindNumericUnary(ctx, syn, .sqrt, call.args, .none, depth);
             }
             if (std.ascii.eqlIgnoreCase(call.name, "sign")) {
-                return bindNumericUnary(ctx, syn, .sign, call.args, .{}, depth);
+                return bindNumericUnary(ctx, syn, .sign, call.args, .none, depth);
             }
             if (ast.MathFn.parse(call.name)) |mf| {
                 if (mf.arity() == 1) {
@@ -389,7 +389,7 @@ fn bindTrunc(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Exp
         const h = try ctx.checkHeight(child.depth());
         return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const, .depth = h } };
     }
-    if (eval_table.bindFuncWith(.trunc, &.{child.operand()}, .{})) |bound| {
+    if (eval_table.bindFuncWith(.trunc, &.{child.operand()}, .none)) |bound| {
         const h = try ctx.checkHeight(child.depth());
         const ptr = try ctx.arena.create(BoundExpr);
         ptr.* = child;

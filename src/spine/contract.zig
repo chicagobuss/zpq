@@ -875,6 +875,9 @@ pub const Reply = struct {
 /// What a keeper's worker says after its part of a round of draining. Rows
 /// have gone out with their segment by then, in order.
 pub const Drained = union(enum) { done, again, not_proven: Reason };
+/// The earliest kept row in a tile where a program raises a deterministic row error.
+pub const Failure = struct { row: usize, err: anyerror };
+
 /// The binder owns immutable programs for the query lifetime. Workers may
 /// call concurrently. Evaluate only kept lanes, preserving input indices.
 /// A result borrows the tile and the caller's scratch until either expires.
@@ -883,6 +886,8 @@ pub const Drained = union(enum) { done, again, not_proven: Reason };
 pub const Evaluator = struct {
     ctx: *const anyopaque,
     evaluate: *const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!Column,
+    /// Which row of a tile fails first, and how. For whoever evaluates several programs over one tile.
+    first_failure: ?*const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!?Failure = null,
     /// Bind an attempt-local evaluator once per attempt before the first phase.
     /// Borrows the live `scalars` slice (starts empty on every attempt/retry):
     /// `null` means unsealed (or released), `.null_` means SQL NULL. Only the
@@ -898,6 +903,11 @@ pub const Evaluator = struct {
 
     pub fn eval(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !Column {
         return e.evaluate(e.ctx, program, tile, scratch);
+    }
+
+    pub fn firstFailure(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !?Failure {
+        const f = e.first_failure orelse return null;
+        return f(e.ctx, program, tile, scratch);
     }
 };
 

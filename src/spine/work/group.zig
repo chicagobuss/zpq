@@ -139,7 +139,11 @@ const Group = struct {
             const a = w.scratch.allocator();
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
-            for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
+            for (keys, s.plan.keys) |*key, program| {
+                key.* = s.evaluator.eval(program, input, lease) catch |err| {
+                    return resolveTileError(s, input, lease, err);
+                };
+            }
 
             // Evaluate per-total FILTER masks (deduplicated by ProgramId) and mask `arg` evaluation so filtered-out
             // rows never trigger expression errors (e.g. `SUM(1 / x) FILTER (WHERE x != 0)`).
@@ -160,7 +164,9 @@ const Group = struct {
                         filter_any[i] = filter_any[prev];
                         continue;
                     }
-                    const fcol = try s.evaluator.eval(fprog, input, lease);
+                    const fcol = s.evaluator.eval(fprog, input, lease) catch |err| {
+                        return resolveTileError(s, input, lease, err);
+                    };
                     const words = try a.alloc(u64, (input.len + 63) / 64);
                     filter_any[i] = try passing(words, fcol, input);
                     filter_keeps[i] = words;
@@ -183,7 +189,9 @@ const Group = struct {
                 }
                 var eval_tile = input;
                 if (has_filters and filter_keeps[i].len > 0) eval_tile.keep = filter_keeps[i];
-                arg.* = try s.evaluator.eval(program, eval_tile, lease);
+                arg.* = s.evaluator.eval(program, eval_tile, lease) catch |err| {
+                    return resolveTileError(s, input, lease, err);
+                };
             }
 
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
@@ -658,6 +666,63 @@ const Group = struct {
     fn findEarlierArg(totals: []const c.Total, arg: c.ProgramId, filter: ?c.ProgramId) ?usize {
         for (totals, 0..) |t, i| if (t.arg == arg and t.filter == filter) return i;
         return null;
+    }
+
+    /// Cold error path: resolve the earliest failing `(row, program_order)` across keys, FILTERs, and totals
+    /// so tile size never changes which error wins when multiple expressions fault in the same tile.
+    noinline fn resolveTileError(s: *const Group, input: c.Tile, lease: c.Lease, initial_err: anyerror) anyerror {
+        if (initial_err == error.OutOfMemory or initial_err == error.Canceled or initial_err == error.ColumnNotRead) {
+            return initial_err;
+        }
+        if (s.evaluator.first_failure == null) return initial_err;
+        var best: ?c.Failure = null;
+        for (s.plan.keys) |prog| {
+            if (try s.evaluator.firstFailure(prog, input, lease)) |f| {
+                if (best == null or f.row < best.?.row) best = f;
+                if (best.?.row == 0) return best.?.err;
+            }
+        }
+        for (s.plan.totals) |total| {
+            if (total.filter) |fprog| {
+                const ffail = try s.evaluator.firstFailure(fprog, input, lease);
+                if (ffail) |f| {
+                    if (best == null or f.row < best.?.row) best = f;
+                    if (best.?.row == 0) return best.?.err;
+                }
+                if (total.arg) |aprog| {
+                    const limit_row = if (ffail) |f|
+                        (if (best) |b| @min(f.row, b.row) else f.row)
+                    else
+                        (if (best) |b| b.row else input.len);
+                    if (limit_row == 0) continue;
+                    var prefix = input;
+                    if (limit_row < input.len) {
+                        const pwords = try lease.allocator.alloc(u64, (input.len + 63) / 64);
+                        @memset(pwords, 0);
+                        for (0..limit_row) |r| if (c.isSet(input.keep, r)) {
+                            pwords[r / 64] |= @as(u64, 1) << @intCast(r % 64);
+                        };
+                        prefix.keep = pwords;
+                    }
+                    const fcol = try s.evaluator.eval(fprog, prefix, lease);
+                    const words = try lease.allocator.alloc(u64, (input.len + 63) / 64);
+                    if (try passing(words, fcol, prefix)) {
+                        var eval_tile = input;
+                        eval_tile.keep = words;
+                        if (try s.evaluator.firstFailure(aprog, eval_tile, lease)) |f| {
+                            if (best == null or f.row < best.?.row) best = f;
+                            if (best.?.row == 0) return best.?.err;
+                        }
+                    }
+                }
+            } else if (total.arg) |aprog| {
+                if (try s.evaluator.firstFailure(aprog, input, lease)) |f| {
+                    if (best == null or f.row < best.?.row) best = f;
+                    if (best.?.row == 0) return best.?.err;
+                }
+            }
+        }
+        return if (best) |b| b.err else initial_err;
     }
 
     pub fn seal(s: *Group) !c.Outcome {

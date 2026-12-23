@@ -4549,3 +4549,124 @@ test "spine types: scalar subquery shares memory budget and releases inner memor
     try t.expectError(error.ExceededMemoryBudget, runWithLimit(a, q_join, 1, tight));
     try t.expectError(error.ExceededMemoryBudget, runWithLimit(a, q_sub, 1, inner_m.peak / 2));
 }
+
+test "spine types: SUM error ordering is independent of memory limit and worker count (row then expression order)" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n: usize = 5000;
+    const as = try a.alloc(i64, n);
+    defer a.free(as);
+    const bs = try a.alloc(i64, n);
+    defer a.free(bs);
+    @memset(as, 1);
+    @memset(bs, 1);
+    as[64] = -128; // ABS(-128) overflows TINYINT at row 64
+    bs[4097] = 0; // 1 // 0 divides by zero at row 4097
+
+    const fields = [_]C.Field{
+        .{ .name = "a", .meaning = C.Meaning.int8 },
+        .{ .name = "b", .meaning = C.Meaning.int32 },
+    };
+    try writeParquetFile(a, tmp.dir, "sum_order.parquet", &fields, .{
+        .len = n,
+        .columns = &.{ .{ .data = .{ .int = as } }, .{ .data = .{ .int = bs } } },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "sum_order.parquet", a);
+    defer a.free(path);
+
+    const runWithMem = struct {
+        fn go(alloc: std.mem.Allocator, sql: []const u8, mem: usize, workers: usize) !void {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = workers, .all_workers = true, .memory = mem }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            defer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+        }
+    }.go;
+
+    const sql_multi_arg = try std.fmt.allocPrint(a, "SELECT sum(atan2(1 // b, abs(a))) AS r FROM '{s}'", .{path});
+    defer a.free(sql_multi_arg);
+    const sql_multi_tot = try std.fmt.allocPrint(a, "SELECT sum(1 // b) AS x, sum(abs(a)) AS y FROM '{s}'", .{path});
+    defer a.free(sql_multi_tot);
+
+    for ([_]usize{ 256 * 1024, 8 * 1024 * 1024 }) |mem| {
+        for ([_]usize{ 1, 8 }) |workers| {
+            try t.expectError(error.IntegerOverflowAbs, runWithMem(a, sql_multi_arg, mem, workers));
+            try t.expectError(error.IntegerOverflowAbs, runWithMem(a, sql_multi_tot, mem, workers));
+        }
+    }
+
+    // Same-row tie at row 64: left-to-right expression order picks `1 // b` (DivisionByZero) before `abs(a)`.
+    bs[64] = 0;
+    try writeParquetFile(a, tmp.dir, "sum_tie.parquet", &fields, .{
+        .len = n,
+        .columns = &.{ .{ .data = .{ .int = as } }, .{ .data = .{ .int = bs } } },
+    });
+    const tie_path = try tmp.dir.realPathFileAlloc(futex_io, "sum_tie.parquet", a);
+    defer a.free(tie_path);
+    const sql_tie_arg = try std.fmt.allocPrint(a, "SELECT sum(atan2(1 // b, abs(a))) AS r FROM '{s}'", .{tie_path});
+    defer a.free(sql_tie_arg);
+    const sql_tie_tot = try std.fmt.allocPrint(a, "SELECT sum(1 // b) AS x, sum(abs(a)) AS y FROM '{s}'", .{tie_path});
+    defer a.free(sql_tie_tot);
+    try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_arg, 8 * 1024 * 1024, 1));
+    try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_tot, 8 * 1024 * 1024, 1));
+}
+
+test "spine types: DECIMAL modulo follows result type on zero divisor (exact raises, >38 digits DOUBLE gives -nan)" {
+    const t = std.testing;
+    const rows_mod = @import("work/rows.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const fields: C.Schema = &.{
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 1 } } },
+        .{ .name = "d20", .meaning = .{ .decimal = .{ .precision = 20, .scale = 3 } } },
+    };
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
+        }
+    };
+    const tile_all = [_]C.Column{
+        .{ .data = .{ .int = &.{0} } }, // d9 = 0.00
+        .{ .data = .{ .wide = &.{125} } }, // d38 = 12.5
+        .{ .data = .{ .wide = &.{0} } }, // d20 = 0.000
+    };
+
+    // 1. Exact DECIMAL(9,2) % DECIMAL(9,2) on zero raises DivisionByZero.
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT (1.50 % d9) AS r FROM t", .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 9, .scale = 2 } }, p.of(pid).field.meaning);
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        try t.expectError(error.DivisionByZero, p.evaluator().eval(pid, .{ .len = 1, .columns = tile_cols }, scratch));
+    }
+
+    // 2. DECIMAL(38,1) % DECIMAL(20,3) passes 38 digits -> binds as DOUBLE -> zero divisor yields -nan.
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT (d38 % d20) AS r FROM t", .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expectEqual(C.Meaning.float64, p.of(pid).field.meaning);
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const col = try p.evaluator().eval(pid, .{ .len = 1, .columns = tile_cols }, scratch);
+        const got = rows_mod.value(col, 0).?.double;
+        try t.expect(std.math.isNan(got));
+        try t.expect(std.math.signbit(got));
+    }
+}

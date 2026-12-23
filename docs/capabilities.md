@@ -315,9 +315,9 @@ DuckDB resolves for the pair (`SMALLINT + TINYINT` is a SMALLINT; a literal take
 fits, so `tinyint_col + 0` is a TINYINT), and a result outside that type is an overflow error, in rows that are read
 and not NULL. `%` takes the sign of the dividend; `//` truncates toward zero; `/` of two integers is a DOUBLE division
 (`7 / 2` is 3.5; use `//` for integer division). A zero divisor of `%` or `//` of integers or
-DECIMALs is an error, and so is the minimum of a signed type over -1; a DOUBLE `%` is C's `fmod` (`x % 0` and `inf % x` are `-nan` on every host, as DuckDB prints them on x86_64 Linux), and
-`//` of anything but two integers is `/` with a zero-divisor error. `%` of DECIMALs is exact: a DECIMAL of the larger
-integer part and the larger scale, or a DOUBLE where that passes 38 digits. `%` and `//` over aggregates are refused by name
+exact DECIMALs is an error, and so is the minimum of a signed type over -1; a DOUBLE `%` is C's `fmod` (`x % 0` and `inf % x` are `-nan` on every host, as DuckDB prints them on x86_64 Linux), and
+`//` of anything but two integers is `/` with a zero-divisor error. `%` of DECIMALs follows its result type: exact DECIMAL (larger
+integer part and larger scale) raises on a zero divisor, while a pair whose result passes 38 digits widens to DOUBLE and gives `-nan` on zero. `%` and `//` over aggregates are refused by name
 in HAVING and ORDER BY (`PostAggNotSupported`); a SELECT item takes them. A SQL WHERE predicate takes them and matches DuckDB; only the `--filter` flag refuses them. The string functions count and cut text in characters (UTF-8 code points, as DuckDB does: a combining mark is a
 character); `upper` and `lower` map one code point to one with DuckDB's own table, so `ß` upper-cases to `ẞ` and
 there is no final-sigma form. Their other arguments are constants (a column there is refused; an empty `lpad`/`rpad`

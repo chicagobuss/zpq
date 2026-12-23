@@ -47,11 +47,12 @@ pub const OpId = union(enum) {
     }
 };
 
-/// Optional bind-time parameters forwarded to function / shared-operator binders (stored in inline `Ctx`).
-pub const CallExtra = struct {
-    bin_op: ast.Op = .add,
-    round_digits: i32 = 0,
-    math_fn: ?ast.MathFn = null,
+/// Bind-time parameters forwarded to function / shared-operator binders (tagged union; no silent defaults).
+pub const CallExtra = union(enum) {
+    none,
+    bin_op: ast.Op,
+    round_digits: i32,
+    math_fn: ast.MathFn,
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -1138,7 +1139,10 @@ fn isPlainNum(m: c.Meaning) bool {
 fn bindDecFloat(l: Operand, r: Operand, extra: CallExtra) ?BindResult(DecFloatCtx) {
     if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) return null;
     if (l.meaning != .decimal and r.meaning != .decimal) return null;
-    const op = extra.bin_op;
+    const op = switch (extra) {
+        .bin_op => |o| o,
+        else => return null,
+    };
     const valid = switch (op) {
         .div, .intdiv => true,
         .add, .sub, .mul => l.meaning == .float or r.meaning == .float,
@@ -1357,7 +1361,11 @@ fn intIdKernel(comptime T: type) fn (void, T) T {
 fn bindRoundInt(comptime T: type) fn (Operand, CallExtra) ?BindResult(void) {
     return struct {
         fn f(a: Operand, extra: CallExtra) ?BindResult(void) {
-            if (extra.round_digits < 0) return null;
+            const digits = switch (extra) {
+                .round_digits => |d| d,
+                else => return null,
+            };
+            if (digits < 0) return null;
             if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
             return .{ .meaning = a.meaning, .ctx = {} };
         }
@@ -1365,10 +1373,14 @@ fn bindRoundInt(comptime T: type) fn (Operand, CallExtra) ?BindResult(void) {
 }
 
 fn bindRoundFloat(a: Operand, extra: CallExtra) ?BindResult(i32) {
+    const digits = switch (extra) {
+        .round_digits => |d| d,
+        else => return null,
+    };
     if (a.meaning != .float) return null;
     return .{
         .meaning = c.Meaning.float64,
-        .ctx = extra.round_digits,
+        .ctx = digits,
     };
 }
 
@@ -1379,15 +1391,19 @@ fn roundFloatKernel(digits: i32, x: f64) f64 {
 fn bindRoundDec(comptime In: type, comptime Out: type) fn (Operand, CallExtra) ?BindResult(DecRoundCtx) {
     return struct {
         fn f(a: Operand, extra: CallExtra) ?BindResult(DecRoundCtx) {
+            const digits = switch (extra) {
+                .round_digits => |d| d,
+                else => return null,
+            };
             if (a.meaning != .decimal or a.meaning.lane() != laneOf(In)) return null;
             const d = a.meaning.decimal;
             const spec: ast.Dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
-            const out_spec = ast.roundedDec(spec, extra.round_digits);
+            const out_spec = ast.roundedDec(spec, digits);
             const out_m: c.Meaning = .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };
             if (out_m.lane() != laneOf(Out)) return null;
             return .{
                 .meaning = out_m,
-                .ctx = .{ .scale = spec.scale, .out_precision = out_spec.precision, .digits = extra.round_digits },
+                .ctx = .{ .scale = spec.scale, .out_precision = out_spec.precision, .digits = digits },
             };
         }
     }.f;
@@ -1461,7 +1477,10 @@ const Math1Ctx = struct { fn_id: ast.MathFn, scale: u8, is_dec: bool };
 fn bindMath1(comptime T: type) fn (Operand, CallExtra) ?BindResult(Math1Ctx) {
     return struct {
         fn f(a: Operand, extra: CallExtra) ?BindResult(Math1Ctx) {
-            const mf = extra.math_fn orelse return null;
+            const mf = switch (extra) {
+                .math_fn => |m| m,
+                else => return null,
+            };
             if (mf.arity() != 1) return null;
             if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
             return .{
@@ -1499,7 +1518,10 @@ fn math1Kernel(comptime T: type) fn (Math1Ctx, T) f64 {
 const Math2Ctx = struct { l_scale: u8, r_scale: u8, l_dec: bool, r_dec: bool };
 
 fn bindMath2(l: Operand, r: Operand, extra: CallExtra) ?BindResult(Math2Ctx) {
-    const mf = extra.math_fn orelse return null;
+    const mf = switch (extra) {
+        .math_fn => |m| m,
+        else => return null,
+    };
     if (mf != .atan2) return null;
     if (!isPlainNum(l.meaning) or !isPlainNum(r.meaning)) return null;
     return .{
@@ -1727,11 +1749,11 @@ fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand, extra: C
 }
 
 pub fn bindUnary(op: UnaryOp, a0: Operand) ?BoundRule {
-    return bindRuleArity(.{ .unary = op }, 1, .{ a0, undefined, undefined }, .{});
+    return bindRuleArity(.{ .unary = op }, 1, .{ a0, undefined, undefined }, .none);
 }
 
 pub fn bindBinOp(op: ast.Op, l: Operand, r: Operand) ?BoundRule {
-    if (bindRuleArity(.{ .bin = op }, 2, .{ l, r, undefined }, .{})) |b| return b;
+    if (bindRuleArity(.{ .bin = op }, 2, .{ l, r, undefined }, .none)) |b| return b;
     if (l.meaning == .decimal or r.meaning == .decimal) {
         return bindRuleArity(.dec_float_bin, 2, .{ l, r, undefined }, .{ .bin_op = op });
     }
@@ -1739,7 +1761,7 @@ pub fn bindBinOp(op: ast.Op, l: Operand, r: Operand) ?BoundRule {
 }
 
 pub fn bindFunc(func: ast.Func, args: []const Operand) ?BoundRule {
-    return bindFuncWith(func, args, .{});
+    return bindFuncWith(func, args, .none);
 }
 
 pub fn bindFuncWith(func: ast.Func, args: []const Operand, extra: CallExtra) ?BoundRule {
@@ -2618,6 +2640,8 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
         i128 => &.{
             c.Meaning.int128,
             .{ .decimal = .{ .precision = 20, .scale = 2 } },
+            .{ .decimal = .{ .precision = 38, .scale = 1 } },
+            .{ .decimal = .{ .precision = 20, .scale = 3 } },
         },
         f64 => &.{c.Meaning.float64},
         c.Text => &.{.text},
@@ -2625,15 +2649,41 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
     };
 }
 
-fn sampleExtra(comptime family_tag: FamilyTag, comptime op: OpId, comptime arity: usize) CallExtra {
-    return switch (op) {
-        .dec_float_bin => .{ .bin_op = .div },
+fn sampleExtras(comptime Rule: type) []const CallExtra {
+    return switch (Rule.op) {
+        .dec_float_bin => if (Rule.L == f64 or Rule.R == f64)
+            &.{ .{ .bin_op = .add }, .{ .bin_op = .sub }, .{ .bin_op = .mul }, .{ .bin_op = .div }, .{ .bin_op = .intdiv }, .{ .bin_op = .mod } }
+        else if (Rule.L == i128 or Rule.R == i128)
+            &.{ .{ .bin_op = .div }, .{ .bin_op = .intdiv }, .{ .bin_op = .mod } }
+        else
+            &.{ .{ .bin_op = .div }, .{ .bin_op = .intdiv } },
         .func => |f| switch (f) {
-            .round => .{ .round_digits = if (family_tag == .decimal) -1 else 0 },
-            .math => .{ .math_fn = if (arity == 1) .cbrt else .atan2 },
-            else => .{},
+            .round => if (Rule.family == .decimal)
+                (if (Rule.A0 == i64 and Rule.Out == i128)
+                    &.{.{ .round_digits = -1 }}
+                else
+                    &.{ .{ .round_digits = -1 }, .{ .round_digits = 0 }, .{ .round_digits = 2 } })
+            else if (Rule.family == .double)
+                &.{ .{ .round_digits = -1 }, .{ .round_digits = 0 }, .{ .round_digits = 2 } }
+            else
+                &.{ .{ .round_digits = 0 }, .{ .round_digits = 2 } },
+            .math => if (Rule.arity == 1)
+                &.{
+                    .{ .math_fn = .cbrt },
+                    .{ .math_fn = .asin },
+                    .{ .math_fn = .acos },
+                    .{ .math_fn = .atan },
+                    .{ .math_fn = .sinh },
+                    .{ .math_fn = .cosh },
+                    .{ .math_fn = .tanh },
+                    .{ .math_fn = .degrees },
+                    .{ .math_fn = .radians },
+                }
+            else
+                &.{.{ .math_fn = .atan2 }},
+            else => &.{.none},
         },
-        else => .{},
+        else => &.{.none},
     };
 }
 
@@ -2654,7 +2704,7 @@ fn readOutAt(comptime T: type, col: c.Column, row: usize) T {
 }
 
 test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plain, const, dict, and masked lanes" {
-    @setEvalBranchQuota(50_000);
+    @setEvalBranchQuota(100_000);
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2665,92 +2715,94 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
     const valid = [_]u64{ 0xFFFF_FFFF_0FFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF }; // dirty bits beyond len=71
 
     inline for (rules) |Rule| {
-        var exercised = false;
-        const extra = comptime sampleExtra(Rule.family, Rule.op, Rule.arity);
-        if (comptime Rule.arity == 1) {
-            for (sampleMeanings(Rule.A0)) |m0| {
-                const op0: Operand = .{ .meaning = m0 };
-                const bound_res = Rule.bindArgs(.{ op0, undefined, undefined }, extra) orelse continue;
-                exercised = true;
-                try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-                const bound = bindRuleArity(Rule.op, 1, .{ op0, undefined, undefined }, extra).?;
-                try t.expectEqual(Rule.out_lane, bound.meaning.lane());
-
-                var p0: [len]Rule.A0 = undefined;
-                for (0..len) |i| p0[i] = sampleVal(Rule.A0, i);
-                const col0: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.A0, &p0) };
-                const res_p = try evalTileRule(bound, a, .{ .{ .column = col0 }, .null_const, .null_const }, len, &keep);
-
-                var dvals = [_]Rule.A0{ sampleVal(Rule.A0, 1), sampleVal(Rule.A0, 2), sampleVal(Rule.A0, 3), sampleVal(Rule.A0, 4) };
-                var codes: [len]u32 = undefined;
-                for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
-                const d_col: c.Column = .{
-                    .valid = &valid,
-                    .data = .{ .dictionary = .{ .values = wrapPlain(Rule.A0, &dvals), .codes = &codes } },
-                };
-                const res_d = try evalTileRule(bound, a, .{ .{ .column = d_col }, .null_const, .null_const }, len, &keep);
-
-                for (0..len) |i| {
-                    if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                    const exp_p = (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)).?;
-                    try expectSameOut(Rule.Out, exp_p, readOutAt(Rule.Out, res_p.column, i));
-                    const exp_d = (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)).?;
-                    try expectSameOut(Rule.Out, exp_d, readOutAt(Rule.Out, res_d.column, i));
-                }
-                break;
-            }
-        } else if (comptime Rule.arity == 2) {
-            for (sampleMeanings(Rule.L)) |lm_raw| {
-                for (sampleMeanings(Rule.R)) |rm_raw| {
-                    const lm: Operand = .{ .meaning = lm_raw };
-                    const rm: Operand = .{ .meaning = rm_raw };
-                    const bound_res = Rule.bindArgs(.{ lm, rm, undefined }, extra) orelse continue;
+        const extras = comptime sampleExtras(Rule);
+        for (extras) |extra| {
+            var exercised = false;
+            if (comptime Rule.arity == 1) {
+                for (sampleMeanings(Rule.A0)) |m0| {
+                    const op0: Operand = .{ .meaning = m0 };
+                    const bound_res = Rule.bindArgs(.{ op0, undefined, undefined }, extra) orelse continue;
                     exercised = true;
                     try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-                    const bound = bindRuleArity(Rule.op, 2, .{ lm, rm, undefined }, extra).?;
+                    const bound = bindRuleArity(Rule.op, 1, .{ op0, undefined, undefined }, extra).?;
                     try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
-                    var l_plain: [len]Rule.L = undefined;
-                    var r_plain: [len]Rule.R = undefined;
-                    for (0..len) |i| {
-                        l_plain[i] = sampleVal(Rule.L, i);
-                        r_plain[i] = sampleNonZero(Rule.R, i + 3);
-                    }
-                    if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
+                    var p0: [len]Rule.A0 = undefined;
+                    for (0..len) |i| p0[i] = sampleVal(Rule.A0, i);
+                    const col0: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.A0, &p0) };
+                    const res_p = try evalTileRule(bound, a, .{ .{ .column = col0 }, .null_const, .null_const }, len, &keep);
 
-                    const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
-                    const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
-
-                    const pp = try evalTileRule(bound, a, .{ .{ .column = l_col }, .{ .column = r_col }, .null_const }, len, &keep);
-                    const r_c: Rule.R = sampleNonZero(Rule.R, 5);
-                    const pc = try evalTileRule(bound, a, .{ .{ .column = l_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
-                    var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
+                    var dvals = [_]Rule.A0{ sampleVal(Rule.A0, 1), sampleVal(Rule.A0, 2), sampleVal(Rule.A0, 3), sampleVal(Rule.A0, 4) };
                     var codes: [len]u32 = undefined;
                     for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
                     const d_col: c.Column = .{
                         .valid = &valid,
-                        .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
+                        .data = .{ .dictionary = .{ .values = wrapPlain(Rule.A0, &dvals), .codes = &codes } },
                     };
-                    const dc = try evalTileRule(bound, a, .{ .{ .column = d_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
-                    const dp = try evalTileRule(bound, a, .{ .{ .column = d_col }, .{ .column = r_col }, .null_const }, len, &keep);
+                    const res_d = try evalTileRule(bound, a, .{ .{ .column = d_col }, .null_const, .null_const }, len, &keep);
 
                     for (0..len) |i| {
                         if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                        const exp_pp = (try Rule.call(bound_res.ctx, l_plain[i], r_plain[i], {}, a)).?;
-                        try t.expectEqual(exp_pp, readOutAt(Rule.Out, pp.column, i));
-                        const exp_pc = (try Rule.call(bound_res.ctx, l_plain[i], r_c, {}, a)).?;
-                        try t.expectEqual(exp_pc, readOutAt(Rule.Out, pc.column, i));
-                        const exp_dc = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_c, {}, a)).?;
-                        try t.expectEqual(exp_dc, readOutAt(Rule.Out, dc.column, i));
-                        const exp_dp = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i], {}, a)).?;
-                        try t.expectEqual(exp_dp, readOutAt(Rule.Out, dp.column, i));
+                        const exp_p = (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)).?;
+                        try expectSameOut(Rule.Out, exp_p, readOutAt(Rule.Out, res_p.column, i));
+                        const exp_d = (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)).?;
+                        try expectSameOut(Rule.Out, exp_d, readOutAt(Rule.Out, res_d.column, i));
                     }
                     break;
                 }
-                if (exercised) break;
+            } else if (comptime Rule.arity == 2) {
+                for (sampleMeanings(Rule.L)) |lm_raw| {
+                    for (sampleMeanings(Rule.R)) |rm_raw| {
+                        const lm: Operand = .{ .meaning = lm_raw };
+                        const rm: Operand = .{ .meaning = rm_raw };
+                        const bound_res = Rule.bindArgs(.{ lm, rm, undefined }, extra) orelse continue;
+                        exercised = true;
+                        try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
+                        const bound = bindRuleArity(Rule.op, 2, .{ lm, rm, undefined }, extra).?;
+                        try t.expectEqual(Rule.out_lane, bound.meaning.lane());
+
+                        var l_plain: [len]Rule.L = undefined;
+                        var r_plain: [len]Rule.R = undefined;
+                        for (0..len) |i| {
+                            l_plain[i] = sampleVal(Rule.L, i);
+                            r_plain[i] = sampleNonZero(Rule.R, i + 3);
+                        }
+                        if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
+
+                        const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
+                        const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
+
+                        const pp = try evalTileRule(bound, a, .{ .{ .column = l_col }, .{ .column = r_col }, .null_const }, len, &keep);
+                        const r_c: Rule.R = sampleNonZero(Rule.R, 5);
+                        const pc = try evalTileRule(bound, a, .{ .{ .column = l_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
+                        var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
+                        var codes: [len]u32 = undefined;
+                        for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
+                        const d_col: c.Column = .{
+                            .valid = &valid,
+                            .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
+                        };
+                        const dc = try evalTileRule(bound, a, .{ .{ .column = d_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
+                        const dp = try evalTileRule(bound, a, .{ .{ .column = d_col }, .{ .column = r_col }, .null_const }, len, &keep);
+
+                        for (0..len) |i| {
+                            if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
+                            const exp_pp = (try Rule.call(bound_res.ctx, l_plain[i], r_plain[i], {}, a)).?;
+                            try expectSameOut(Rule.Out, exp_pp, readOutAt(Rule.Out, pp.column, i));
+                            const exp_pc = (try Rule.call(bound_res.ctx, l_plain[i], r_c, {}, a)).?;
+                            try expectSameOut(Rule.Out, exp_pc, readOutAt(Rule.Out, pc.column, i));
+                            const exp_dc = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_c, {}, a)).?;
+                            try expectSameOut(Rule.Out, exp_dc, readOutAt(Rule.Out, dc.column, i));
+                            const exp_dp = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i], {}, a)).?;
+                            try expectSameOut(Rule.Out, exp_dp, readOutAt(Rule.Out, dp.column, i));
+                        }
+                        break;
+                    }
+                    if (exercised) break;
+                }
             }
+            try t.expect(exercised);
         }
-        try t.expect(exercised);
     }
 }
 

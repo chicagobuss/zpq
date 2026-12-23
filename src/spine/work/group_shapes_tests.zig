@@ -238,6 +238,9 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .eval_arith_pure_vec,
             .eval_arith_dict_lazy,
             .eval_arith_gathered,
+            .sort_topk_bulk,
+            .sort_topk_dict,
+            .sort_topk_choose,
             => false,
         };
         // The rows of a share follow one another in small tiles only, and not every `keep` comes with those.

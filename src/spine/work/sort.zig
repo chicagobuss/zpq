@@ -9,7 +9,9 @@
 //! each segment's rows stay by themselves until all segments before it are in, and only those before it have a say.
 const std = @import("std");
 const C = @import("../contract.zig");
+const shapes = @import("../shapes.zig");
 const stage = @import("../stage.zig");
+const cmp = @import("../../core/cmp.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
@@ -17,6 +19,9 @@ const Allocator = std.mem.Allocator;
 pub const tile_rows: usize = 256;
 /// How many rows more than are wanted come together, at the least, before the worst of them are dropped.
 const min_slack: usize = 64;
+/// Word-aligned chunk size for bulk top-k cutoff filtering and choose-before-copy selection (16 x 64 lanes).
+const chunk_rows: usize = 1024;
+const chunk_words: usize = chunk_rows / 64;
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 comptime {
@@ -114,6 +119,534 @@ fn orderBy(key: C.SortKey, a: ?rows.Value, b: ?rows.Value) std.math.Order {
     return rows.order(a, b, key.direction == .desc, key.nulls == .first);
 }
 
+fn countBits(mask: []const u64) usize {
+    var total: usize = 0;
+    for (mask) |w| total += @popCount(w);
+    return total;
+}
+
+/// Filter a word-aligned chunk `[chunk_start .. chunk_start + chunk_len)` against the current `cap`-th best row
+/// across all sort keys: `lt1 | (eq1 & (lt2 | (eq2 & ...)))`. Key `ki` is skipped whenever no lane stays tied on
+/// earlier keys. On the final key, ties stay in iff `strict_pos` is false (some lane may precede `cutoff_pos`).
+fn filterChunk(
+    plan_keys: []const C.SortKey,
+    key_cols: []const C.Column,
+    cutoff_keys: *const rows.RowSet,
+    cutoff_row: usize,
+    chunk_start: usize,
+    chunk_len: usize,
+    chunk_keep: []const u64,
+    strict_pos: bool,
+    out_win: []u64,
+) void {
+    const words = chunk_keep.len;
+    const word_start = chunk_start / 64;
+    @memset(out_win, 0);
+
+    var ties: [chunk_words]u64 = undefined;
+    @memcpy(ties[0..words], chunk_keep);
+
+    for (plan_keys, key_cols, 0..) |key, col, ki| {
+        const is_last = (ki + 1 == plan_keys.len);
+        const cutoff_val = cutoff_keys.value(ki, cutoff_row);
+        const nulls_first = (key.nulls == .first);
+        const desc = (key.direction == .desc);
+
+        if (cutoff_val == null) {
+            if (col.valid.len == 0) {
+                // Every lane in `ties` is non-null: wins under NULLS LAST, loses under NULLS FIRST, zero ties remain.
+                if (!nulls_first) {
+                    for (0..words) |w| out_win[w] |= ties[w];
+                }
+                break;
+            }
+            var any_ties: u64 = 0;
+            for (0..words) |w| {
+                const t = ties[w];
+                const v = col.valid[word_start + w];
+                const non_null = t & v;
+                const is_null = t & ~v;
+                if (!nulls_first) out_win[w] |= non_null;
+                if (is_last) {
+                    if (!strict_pos) out_win[w] |= is_null;
+                } else {
+                    ties[w] = is_null;
+                    any_ties |= is_null;
+                }
+            }
+            if (is_last or any_ties == 0) break;
+        } else {
+            const rhs = cutoff_val.?;
+            var non_null: [chunk_words]u64 = undefined;
+            var any_non_null: u64 = 0;
+            if (col.valid.len == 0) {
+                for (0..words) |w| {
+                    non_null[w] = ties[w];
+                    any_non_null |= ties[w];
+                }
+            } else {
+                for (0..words) |w| {
+                    const t = ties[w];
+                    const v = col.valid[word_start + w];
+                    const nn = t & v;
+                    non_null[w] = nn;
+                    any_non_null |= nn;
+                    if (nulls_first) out_win[w] |= t & ~v;
+                }
+            }
+            if (any_non_null == 0) break;
+
+            if (is_last) {
+                evalKeyMask(col, rhs, chunk_start, chunk_len, non_null[0..words], desc, strict_pos, out_win);
+                break;
+            } else {
+                if (!evalKeySplit(col, rhs, chunk_start, chunk_len, non_null[0..words], desc, out_win, ties[0..words])) break;
+            }
+        }
+    }
+}
+
+fn evalKeyMask(
+    col: C.Column,
+    rhs: rows.Value,
+    chunk_start: usize,
+    chunk_len: usize,
+    non_null: []const u64,
+    desc: bool,
+    strict_pos: bool,
+    out_win: []u64,
+) void {
+    switch (rhs) {
+        inline else => |rhs_v, lane_tag| {
+            const T = @TypeOf(rhs_v);
+            const name = @tagName(lane_tag);
+            switch (col.data) {
+                .dictionary => |d| {
+                    const d_vals = @field(d.values, name);
+                    evalDictMask(T, d_vals, d.codes[chunk_start..][0..chunk_len], rhs_v, non_null, chunk_len, desc, strict_pos, out_win);
+                },
+                .omitted => unreachable,
+                else => {
+                    const p_vals = @field(col.data, name)[chunk_start..][0..chunk_len];
+                    var tmp: [chunk_words]u64 = undefined;
+                    @memcpy(tmp[0..non_null.len], non_null);
+                    if (desc) {
+                        if (strict_pos)
+                            cmp.evalPlainMask(.gt, T, p_vals, rhs_v, &.{}, tmp[0..non_null.len], chunk_len)
+                        else
+                            cmp.evalPlainMask(.ge, T, p_vals, rhs_v, &.{}, tmp[0..non_null.len], chunk_len);
+                    } else {
+                        if (strict_pos)
+                            cmp.evalPlainMask(.lt, T, p_vals, rhs_v, &.{}, tmp[0..non_null.len], chunk_len)
+                        else
+                            cmp.evalPlainMask(.le, T, p_vals, rhs_v, &.{}, tmp[0..non_null.len], chunk_len);
+                    }
+                    for (0..non_null.len) |w| out_win[w] |= tmp[w];
+                },
+            }
+        },
+    }
+}
+
+fn evalKeySplit(
+    col: C.Column,
+    rhs: rows.Value,
+    chunk_start: usize,
+    chunk_len: usize,
+    non_null: []const u64,
+    desc: bool,
+    out_win: []u64,
+    out_eq: []u64,
+) bool {
+    switch (rhs) {
+        inline else => |rhs_v, lane_tag| {
+            const T = @TypeOf(rhs_v);
+            const name = @tagName(lane_tag);
+            switch (col.data) {
+                .dictionary => |d| {
+                    const d_vals = @field(d.values, name);
+                    return evalDictSplit(T, d_vals, d.codes[chunk_start..][0..chunk_len], rhs_v, non_null, chunk_len, desc, out_win, out_eq);
+                },
+                .omitted => unreachable,
+                else => {
+                    const p_vals = @field(col.data, name)[chunk_start..][0..chunk_len];
+                    var lt_buf: [chunk_words]u64 = undefined;
+                    if (desc)
+                        cmp.evalPlainSplit(.gt, T, p_vals, rhs_v, non_null, lt_buf[0..non_null.len], out_eq, chunk_len)
+                    else
+                        cmp.evalPlainSplit(.lt, T, p_vals, rhs_v, non_null, lt_buf[0..non_null.len], out_eq, chunk_len);
+                    var any_eq: u64 = 0;
+                    for (0..non_null.len) |w| {
+                        out_win[w] |= lt_buf[w];
+                        any_eq |= out_eq[w];
+                    }
+                    return any_eq != 0;
+                },
+            }
+        },
+    }
+}
+
+fn mapCodeEq(codes: []const u32, needle: u32, invert: bool, active: []const u64, chunk_len: usize, out_or: []u64) void {
+    const V = @Vector(64, u32);
+    const nv: V = @splat(needle);
+    const full_words = chunk_len / 64;
+    for (0..full_words) |w| {
+        const act = active[w];
+        if (act == 0) continue;
+        const v: V = codes[w * 64 ..][0..64].*;
+        const eq_bits: u64 = @bitCast(v == nv);
+        out_or[w] |= act & (if (invert) ~eq_bits else eq_bits);
+    }
+    if (full_words * 64 < chunk_len) {
+        const base = full_words * 64;
+        var bits = active[full_words];
+        var hit_w: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const i: u6 = @intCast(@ctz(bits));
+            const eq = codes[base + i] == needle;
+            hit_w |= @as(u64, @intFromBool(if (invert) !eq else eq)) << i;
+        }
+        out_or[full_words] |= hit_w;
+    }
+}
+
+fn evalDictMask(
+    comptime T: type,
+    d_vals: []const T,
+    codes: []const u32,
+    rhs_v: T,
+    non_null: []const u64,
+    chunk_len: usize,
+    desc: bool,
+    strict_pos: bool,
+    out_win: []u64,
+) void {
+    const active_count = countBits(non_null);
+    if (d_vals.len <= active_count) {
+        shapes.mark(.sort_topk_dict);
+        const n_dict = d_vals.len;
+        const d_words = cmp.wordCount(n_dict);
+        var dict_mask: [chunk_words]u64 = undefined;
+        for (0..d_words) |w| dict_mask[w] = cmp.fullMask(@min(64, n_dict - w * 64));
+        if (desc) {
+            if (strict_pos)
+                cmp.evalPlainMask(.gt, T, d_vals, rhs_v, &.{}, dict_mask[0..d_words], n_dict)
+            else
+                cmp.evalPlainMask(.ge, T, d_vals, rhs_v, &.{}, dict_mask[0..d_words], n_dict);
+        } else {
+            if (strict_pos)
+                cmp.evalPlainMask(.lt, T, d_vals, rhs_v, &.{}, dict_mask[0..d_words], n_dict)
+            else
+                cmp.evalPlainMask(.le, T, d_vals, rhs_v, &.{}, dict_mask[0..d_words], n_dict);
+        }
+
+        var hits: usize = 0;
+        var last_hit: u32 = 0;
+        var last_miss: u32 = 0;
+        for (0..d_words) |w| {
+            const base = w * 64;
+            const rem = @min(64, n_dict - base);
+            const valid_w = dict_mask[w] & cmp.fullMask(rem);
+            const c_hit = @popCount(valid_w);
+            hits += c_hit;
+            if (c_hit != 0) last_hit = @intCast(base + @ctz(valid_w));
+            const inv = (~valid_w) & cmp.fullMask(rem);
+            if (inv != 0) last_miss = @intCast(base + @ctz(inv));
+        }
+        if (hits == 0) return;
+        if (hits == n_dict) {
+            for (0..non_null.len) |w| out_win[w] |= non_null[w];
+            return;
+        }
+        if (hits == 1) {
+            mapCodeEq(codes, last_hit, false, non_null, chunk_len, out_win);
+            return;
+        }
+        if (hits + 1 == n_dict) {
+            mapCodeEq(codes, last_miss, true, non_null, chunk_len, out_win);
+            return;
+        }
+        for (0..non_null.len) |w| {
+            var bits = non_null[w];
+            if (bits == 0) continue;
+            const base = w * 64;
+            var hit_w: u64 = 0;
+            while (bits != 0) : (bits &= bits - 1) {
+                const i: u6 = @intCast(@ctz(bits));
+                const code = codes[base + i];
+                const bit: u64 = (dict_mask[code >> 6] >> @as(u6, @truncate(code))) & 1;
+                hit_w |= bit << i;
+            }
+            out_win[w] |= hit_w;
+        }
+        return;
+    }
+
+    // Sparse dictionary: evaluate only on active non-null lanes.
+    for (0..non_null.len) |w| {
+        var bits = non_null[w];
+        if (bits == 0) continue;
+        const base = w * 64;
+        var hit_w: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const i: u6 = @intCast(@ctz(bits));
+            const v = d_vals[codes[base + i]];
+            const pass = if (desc)
+                (if (strict_pos) cmp.evalOp(.gt, T, v, rhs_v) else cmp.evalOp(.ge, T, v, rhs_v))
+            else
+                (if (strict_pos) cmp.evalOp(.lt, T, v, rhs_v) else cmp.evalOp(.le, T, v, rhs_v));
+            hit_w |= @as(u64, @intFromBool(pass)) << i;
+        }
+        out_win[w] |= hit_w;
+    }
+}
+
+fn evalDictSplit(
+    comptime T: type,
+    d_vals: []const T,
+    codes: []const u32,
+    rhs_v: T,
+    non_null: []const u64,
+    chunk_len: usize,
+    desc: bool,
+    out_win: []u64,
+    out_eq: []u64,
+) bool {
+    const active_count = countBits(non_null);
+    if (d_vals.len <= active_count) {
+        shapes.mark(.sort_topk_dict);
+        const n_dict = d_vals.len;
+        const d_words = cmp.wordCount(n_dict);
+        var dict_all: [chunk_words]u64 = undefined;
+        var dict_lt: [chunk_words]u64 = undefined;
+        var dict_eq: [chunk_words]u64 = undefined;
+        for (0..d_words) |w| dict_all[w] = cmp.fullMask(@min(64, n_dict - w * 64));
+        if (desc)
+            cmp.evalPlainSplit(.gt, T, d_vals, rhs_v, dict_all[0..d_words], dict_lt[0..d_words], dict_eq[0..d_words], n_dict)
+        else
+            cmp.evalPlainSplit(.lt, T, d_vals, rhs_v, dict_all[0..d_words], dict_lt[0..d_words], dict_eq[0..d_words], n_dict);
+
+        var lt_hits: usize = 0;
+        var eq_hits: usize = 0;
+        var last_eq: u32 = 0;
+        for (0..d_words) |w| {
+            const base = w * 64;
+            const rem = @min(64, n_dict - base);
+            const m = cmp.fullMask(rem);
+            const lw = dict_lt[w] & m;
+            const ew = dict_eq[w] & m;
+            lt_hits += @popCount(lw);
+            const c_eq = @popCount(ew);
+            eq_hits += c_eq;
+            if (c_eq != 0) last_eq = @intCast(base + @ctz(ew));
+        }
+        if (lt_hits == 0 and eq_hits == 0) {
+            @memset(out_eq, 0);
+            return false;
+        }
+        if (lt_hits == n_dict) {
+            for (0..non_null.len) |w| {
+                out_win[w] |= non_null[w];
+                out_eq[w] = 0;
+            }
+            return false;
+        }
+        if (eq_hits == n_dict) {
+            @memcpy(out_eq, non_null);
+            return true;
+        }
+        if (lt_hits == 0 and eq_hits == 1) {
+            @memset(out_eq, 0);
+            mapCodeEq(codes, last_eq, false, non_null, chunk_len, out_eq);
+            var any: u64 = 0;
+            for (out_eq) |w| any |= w;
+            return any != 0;
+        }
+        var any_eq: u64 = 0;
+        for (0..non_null.len) |w| {
+            var bits = non_null[w];
+            if (bits == 0) {
+                out_eq[w] = 0;
+                continue;
+            }
+            const base = w * 64;
+            var lt_w: u64 = 0;
+            var eq_w: u64 = 0;
+            while (bits != 0) : (bits &= bits - 1) {
+                const i: u6 = @intCast(@ctz(bits));
+                const code = codes[base + i];
+                const cw = code >> 6;
+                const cb: u6 = @truncate(code);
+                lt_w |= ((dict_lt[cw] >> cb) & 1) << i;
+                eq_w |= ((dict_eq[cw] >> cb) & 1) << i;
+            }
+            out_win[w] |= lt_w;
+            out_eq[w] = eq_w;
+            any_eq |= eq_w;
+        }
+        return any_eq != 0;
+    }
+
+    const want_ord: std.math.Order = if (desc) .gt else .lt;
+    var any_eq: u64 = 0;
+    for (0..non_null.len) |w| {
+        var bits = non_null[w];
+        if (bits == 0) {
+            out_eq[w] = 0;
+            continue;
+        }
+        const base = w * 64;
+        var lt_w: u64 = 0;
+        var eq_w: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const i: u6 = @intCast(@ctz(bits));
+            const ord = cmp.orderScalar(T, d_vals[codes[base + i]], rhs_v);
+            lt_w |= @as(u64, @intFromBool(ord == want_ord)) << i;
+            eq_w |= @as(u64, @intFromBool(ord == .eq)) << i;
+        }
+        out_win[w] |= lt_w;
+        out_eq[w] = eq_w;
+        any_eq |= eq_w;
+    }
+    return any_eq != 0;
+}
+
+fn FastKeyCmp(comptime T: type) type {
+    return struct {
+        k0: []const T,
+        desc0: bool,
+        rest_keys: []const C.SortKey,
+        rest_cols: []const C.Column,
+        start: usize,
+
+        inline fn before(self: @This(), a: u16, b: u16) bool {
+            const ord = cmp.orderScalar(T, self.k0[a], self.k0[b]);
+            if (ord != .eq) return if (self.desc0) ord == .gt else ord == .lt;
+            if (self.rest_keys.len > 0) {
+                const rest_ord = order(
+                    self.rest_keys,
+                    .{ .columns = self.rest_cols },
+                    self.start + a,
+                    .{ .columns = self.rest_cols },
+                    self.start + b,
+                );
+                if (rest_ord != .eq) return rest_ord == .lt;
+            }
+            return a < b;
+        }
+    };
+}
+
+const GenericCandCmp = struct {
+    plan_keys: []const C.SortKey,
+    key_cols: []const C.Column,
+    start: usize,
+
+    fn before(self: @This(), a: u16, b: u16) bool {
+        const ord = order(
+            self.plan_keys,
+            .{ .columns = self.key_cols },
+            self.start + a,
+            .{ .columns = self.key_cols },
+            self.start + b,
+        );
+        if (ord != .eq) return ord == .lt;
+        return a < b;
+    }
+};
+
+/// Partition `cands` in place so `cands[0..cap]` holds the exact best `cap` chunk-relative lanes by
+/// `(keys, lane_offset)` without copying any row data. Because all `cands` are distinct lane offsets in one
+/// tile, `c.before` is a strict total order.
+fn selectTopK(slice: []u16, cap: usize, c: anytype) void {
+    std.debug.assert(cap > 0 and cap < slice.len);
+    var lo: usize = 0;
+    var hi: usize = slice.len;
+    var depth: usize = 20;
+    while (hi - lo > 1) {
+        if (depth == 0) {
+            const SortCtx = struct {
+                inner: @TypeOf(c),
+                fn lt(ctx: @This(), x: u16, y: u16) bool {
+                    return ctx.inner.before(x, y);
+                }
+            };
+            std.mem.sortUnstable(u16, slice[lo..hi], SortCtx{ .inner = c }, SortCtx.lt);
+            return;
+        }
+        depth -= 1;
+
+        const mid = lo + (hi - lo) / 2;
+        const last = hi - 1;
+        if (c.before(slice[mid], slice[lo])) std.mem.swap(u16, &slice[lo], &slice[mid]);
+        if (c.before(slice[last], slice[lo])) std.mem.swap(u16, &slice[lo], &slice[last]);
+        if (c.before(slice[last], slice[mid])) std.mem.swap(u16, &slice[mid], &slice[last]);
+        if (hi - lo <= 3) return;
+
+        const pivot = slice[mid];
+        std.mem.swap(u16, &slice[mid], &slice[last - 1]);
+        var i = lo;
+        var j = last - 1;
+        while (true) {
+            i += 1;
+            while (c.before(slice[i], pivot)) : (i += 1) {}
+            j -= 1;
+            while (c.before(pivot, slice[j])) : (j -= 1) {}
+            if (i >= j) break;
+            std.mem.swap(u16, &slice[i], &slice[j]);
+        }
+        std.mem.swap(u16, &slice[i], &slice[last - 1]);
+        if (i == cap or i + 1 == cap) return;
+        if (i < cap) {
+            lo = i + 1;
+        } else {
+            hi = i;
+        }
+    }
+}
+
+fn chooseBest(
+    plan_keys: []const C.SortKey,
+    key_cols: []const C.Column,
+    chunk_start: usize,
+    chunk_len: usize,
+    cands: []u16,
+    cap: usize,
+) void {
+    const col0 = key_cols[0];
+    if (col0.valid.len == 0) {
+        switch (col0.data) {
+            .int => |vals| {
+                selectTopK(cands, cap, FastKeyCmp(i64){
+                    .k0 = vals[chunk_start..][0..chunk_len],
+                    .desc0 = plan_keys[0].direction == .desc,
+                    .rest_keys = plan_keys[1..],
+                    .rest_cols = key_cols[1..],
+                    .start = chunk_start,
+                });
+                return;
+            },
+            .double => |vals| {
+                selectTopK(cands, cap, FastKeyCmp(f64){
+                    .k0 = vals[chunk_start..][0..chunk_len],
+                    .desc0 = plan_keys[0].direction == .desc,
+                    .rest_keys = plan_keys[1..],
+                    .rest_cols = key_cols[1..],
+                    .start = chunk_start,
+                });
+                return;
+            },
+            else => {},
+        }
+    }
+    selectTopK(cands, cap, GenericCandCmp{
+        .plan_keys = plan_keys,
+        .key_cols = key_cols,
+        .start = chunk_start,
+    });
+}
+
 fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!void {
     if (cols.len != schema.len) return error.SchemaMismatch;
     for (schema, cols) |f, col| {
@@ -169,12 +702,131 @@ pub const SortStore = struct {
                 if (held.keys) |*all| _ = try all.appendCols(keys, input);
                 return .{};
             };
-            for (0..input.len) |r| if (C.isSet(input.keep, r)) {
-                const at: C.Position = .{ .segment = input.segment, .row = try std.math.add(u64, input.first, r) };
-                try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
-            };
-            if (!held.best and held.rows.len >= cap) try held.keepBest(s);
+            if (keys.len == 0) {
+                for (0..input.len) |r| if (C.isSet(input.keep, r)) {
+                    const at: C.Position = .{ .segment = input.segment, .row = try std.math.add(u64, input.first, r) };
+                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                };
+                if (!held.best and held.rows.len >= cap) try held.keepBest(s);
+                return .{};
+            }
+
+            var chunk_start: usize = 0;
+            while (chunk_start < input.len) : (chunk_start += chunk_rows) {
+                const chunk_len = @min(chunk_rows, input.len - chunk_start);
+                const words = cmp.wordCount(chunk_len);
+                const word_start = chunk_start / 64;
+
+                var chunk_keep: [chunk_words]u64 = undefined;
+                var any_kept: u64 = 0;
+                if (input.keep.len == 0) {
+                    for (0..words) |w_idx| {
+                        const m = cmp.fullMask(@min(64, chunk_len - w_idx * 64));
+                        chunk_keep[w_idx] = m;
+                        any_kept |= m;
+                    }
+                } else {
+                    for (0..words) |w_idx| {
+                        const m = input.keep[word_start + w_idx];
+                        chunk_keep[w_idx] = m;
+                        any_kept |= m;
+                    }
+                }
+                if (any_kept == 0) continue;
+
+                // Match per-kept-lane u64 overflow checking before pruning any lane.
+                if (input.first > std.math.maxInt(u64) - (chunk_start + chunk_len - 1)) {
+                    var wi = words;
+                    while (wi > 0) {
+                        wi -= 1;
+                        if (chunk_keep[wi] != 0) {
+                            const last_bit: usize = 63 - @clz(chunk_keep[wi]);
+                            _ = try std.math.add(u64, input.first, chunk_start + wi * 64 + last_bit);
+                            break;
+                        }
+                    }
+                }
+
+                var win: [chunk_words]u64 = undefined;
+                if (held.best) {
+                    shapes.mark(.sort_topk_bulk);
+                    const cutoff_pos = held.rows.positions.items[cap - 1];
+                    const chunk_first_pos: C.Position = .{ .segment = input.segment, .row = input.first + chunk_start };
+                    const strict_pos = cutoff_pos.before(chunk_first_pos);
+                    filterChunk(
+                        s.plan.keys,
+                        keys,
+                        &held.keys.?,
+                        cap - 1,
+                        chunk_start,
+                        chunk_len,
+                        chunk_keep[0..words],
+                        strict_pos,
+                        win[0..words],
+                    );
+                } else {
+                    @memcpy(win[0..words], chunk_keep[0..words]);
+                }
+
+                var any_win: u64 = 0;
+                for (0..words) |wi| any_win |= win[wi];
+                if (any_win == 0) continue;
+
+                try @call(.never_inline, offerChunkWinners, .{
+                    held,
+                    s,
+                    input,
+                    keys,
+                    chunk_start,
+                    chunk_len,
+                    win[0..words],
+                    cap,
+                });
+            }
             return .{};
+        }
+
+        fn offerChunkWinners(
+            held: *Held,
+            s: *const SortStore,
+            input: C.Tile,
+            keys: []const C.Column,
+            chunk_start: usize,
+            chunk_len: usize,
+            win: []const u64,
+            cap: usize,
+        ) !void {
+            const win_count = countBits(win);
+            if (win_count > cap) {
+                shapes.mark(.sort_topk_choose);
+                var cands: [chunk_rows]u16 = undefined;
+                var n_cands: usize = 0;
+                for (win, 0..) |w_bits, wi| {
+                    var bits = w_bits;
+                    const base: u16 = @intCast(wi * 64);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        cands[n_cands] = base + @as(u16, @intCast(@ctz(bits)));
+                        n_cands += 1;
+                    }
+                }
+                chooseBest(s.plan.keys, keys, chunk_start, chunk_len, cands[0..n_cands], cap);
+                for (cands[0..cap]) |off| {
+                    const r = chunk_start + off;
+                    const at: C.Position = .{ .segment = input.segment, .row = input.first + r };
+                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                }
+            } else {
+                for (win, 0..) |w_bits, wi| {
+                    var bits = w_bits;
+                    const base = chunk_start + wi * 64;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const r = base + @as(usize, @intCast(@ctz(bits)));
+                        const at: C.Position = .{ .segment = input.segment, .row = input.first + r };
+                        try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                    }
+                }
+            }
+            if (!held.best and held.rows.len >= cap) try held.keepBest(s);
         }
 
         pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !Reply {

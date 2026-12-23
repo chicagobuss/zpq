@@ -905,7 +905,7 @@ test "plan: ROLLUP and CUBE read the rows once, and other sets no more often tha
         \\1: 0 -> where a > 1
         \\2: 1 -> group by a: count(*)
         \\3: t (a, b)
-        \\4: 3 -> where a > 1
+        \\4: 3 -> where a > 1 select b
         \\5: 4 -> group by b: count(*)
         \\6: 2 -> regroup
         \\7: 2 -> select 1, count(*)

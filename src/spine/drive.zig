@@ -127,7 +127,7 @@ const Attempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        var shared: Arm = .{ .reader = reader, .phase = phase };
+        var shared: Arm = .{ .reader = reader, .phase = phase, .busy = .init(a.spec.workers) };
         const workers = try a.arena.alloc(Worker, a.spec.workers);
         for (workers, 0..) |*w, n| {
             const steps = try a.arena.alloc(c.Worker, stores.len);
@@ -270,7 +270,8 @@ const Arm = struct {
     /// The next segment nobody has taken, and how many there are once a worker has asked for one too many.
     next: std.atomic.Value(usize) = .init(0),
     count: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
-    busy: std.atomic.Value(usize) = .init(0),
+    /// Workers that are not through yet, counted before any has started.
+    busy: std.atomic.Value(usize),
     /// A step is short of memory: every worker leaves after its current tile. Happens only once.
     tight: std.atomic.Value(bool) = .init(false),
     mode: enum { parallel, begun, rest } = .parallel,
@@ -311,15 +312,13 @@ const Worker = struct {
 
     fn run(w: *Worker) void {
         const arm = w.arm;
-        _ = arm.busy.fetchAdd(1, .acq_rel);
         w.work() catch |err| {
             w.failure = err;
             _ = arm.phase.failed.fetchMin(arm.phase.first + w.at.?.segment, .monotonic);
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
         };
-        // The last one out stops the pumps. A worker that starts after that finds nothing left to take.
-        const last = arm.busy.fetchSub(1, .acq_rel) == 1;
-        if (last and arm.mode == .parallel and !arm.tight.load(.monotonic)) arm.reader.close();
+        // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.
+        if (arm.mode == .parallel and arm.busy.fetchSub(1, .acq_rel) == 1 and !arm.tight.load(.monotonic)) arm.reader.close();
     }
 
     fn work(w: *Worker) !void {

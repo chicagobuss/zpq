@@ -153,8 +153,7 @@ fn settle(
     const own = try brief.dupe(schema.FileMetaData, metas);
     if (ids.items.len > 0) for (own, 0..) |*m, i| {
         if (metadata.leafCount(m) <= ids.items[ids.items.len - 1]) continue;
-        const bytes = try learn.bytesOf(transport, brief, source, i);
-        const known: footer.Footer = try .read(brief, brief, m, bytes, ids.items);
+        const known = try learn.footerOf(transport, brief, brief, source, i, m, ids.items);
         m.* = known.meta.*;
         const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
         for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n);

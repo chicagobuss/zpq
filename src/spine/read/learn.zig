@@ -4,6 +4,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const schema = @import("../../core/schema.zig");
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
@@ -27,8 +28,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             continue;
         };
         _ = file_arena.reset(.retain_capacity);
-        const bytes = try bytesOf(ctx, file_arena.allocator(), source, i);
-        f.footer = try .read(a, brief, described, bytes, ids);
+        f.footer = try footerOf(ctx, a, file_arena.allocator(), source, i, described, ids);
         if (source.remote) try (try store.Transport.of(ctx)).dropFooter(source.paths[i], source.versions[i]);
         const footer = &f.footer.?;
         for (0..footer.kept.groups.len) |n| {
@@ -53,25 +53,50 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     return out;
 }
 
-/// The footer of path `i`, without its trailer, from the version that describe saw. It lives in `brief`, or in what was
-/// kept of the file so far.
-pub fn bytesOf(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]const u8 {
+/// What path `i` says of the row groups of `columns`, in the version that describe saw. `described` is its schema.
+pub fn footerOf(
+    ctx: ?*anyopaque,
+    a: A,
+    brief: A,
+    source: C.Source,
+    i: usize,
+    described: *const schema.FileMetaData,
+    columns: []const u32,
+) !Footer {
+    if (source.remote) return .read(a, brief, described, try remoteBytes(ctx, brief, source, i), columns);
+    // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
+    // changed meanwhile, neither what was read nor what was found to be damaged means anything.
+    const path = source.paths[i];
+    const map = try @import("local.zig").map(path, source.versions[i]);
+    defer map.unmap();
+    const footer = readMapped(a, brief, described, map.bytes, columns);
+    if (footer) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    map.intact(path) catch return error.SourceChanged;
+    return footer;
+}
+
+fn readMapped(
+    a: A,
+    brief: A,
+    described: *const schema.FileMetaData,
+    file: []const u8,
+    columns: []const u32,
+) !Footer {
+    return .read(a, brief, described, try metadata.footerOf(file), columns);
+}
+
+/// The footer of remote path `i`, without its trailer, from the version that describe saw. It lives in `brief`, or in
+/// what was kept of the file so far.
+pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]const u8 {
     const path = source.paths[i];
     const version = source.versions[i];
     const seen = snapshot.file(source, i).?;
-    if (source.remote) {
-        const at = seen.len - 8 - seen.footer_len;
-        if (seen.whole) |all| return all[at..][0..seen.footer_len];
-        const t = try store.Transport.of(ctx);
-        if (try t.keptFooter(brief, path, version)) |bytes| return bytes;
-        const obj: store.Object = try .reopen(t, path, version, seen.len, null);
-        return obj.fetch(brief, at, try brief.alloc(u8, seen.footer_len));
-    }
-    const map = try @import("local.zig").map(path, version);
-    defer map.unmap();
-    const bytes = try brief.dupe(u8, try metadata.footerOf(map.bytes));
-    map.intact(path) catch return error.SourceChanged;
-    return bytes;
+    const at = seen.len - 8 - seen.footer_len;
+    if (seen.whole) |all| return all[at..][0..seen.footer_len];
+    const t = try store.Transport.of(ctx);
+    if (try t.keptFooter(brief, path, version)) |bytes| return bytes;
+    const obj: store.Object = try .reopen(t, path, version, seen.len, null);
+    return obj.fetch(brief, at, try brief.alloc(u8, seen.footer_len));
 }
 
 fn idsOf(a: A, columns: []const C.ColumnId, len: usize) ![]const u32 {

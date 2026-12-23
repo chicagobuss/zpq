@@ -159,6 +159,23 @@ test "spine read: files that spell their schema alike have it once" {
     try t.expectEqual(800, known.facts.?.columns[1].bytes.?);
 }
 
+test "spine read: learning from a local file takes far less memory than its footer has" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const groups: [2000]Most = @splat(1);
+    try write(a, tmp.dir, "0.parquet", .signed, &groups);
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "0.parquet" });
+    const src = try read.describe(null, a, t.allocator, path);
+    const footer = snapshot.file(src, 0).?.footer_len;
+    const room = try a.alloc(u8, footer / 4);
+    var brief: std.heap.FixedBufferAllocator = .init(room);
+    const known = try read.learn(null, a, brief.allocator(), src, &.{.of(0)});
+    try t.expectEqual(groups.len, known.facts.?.segments.?);
+}
+
 test "spine read: a footer that can't be trusted is refused before the query is planned, whatever it reads" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

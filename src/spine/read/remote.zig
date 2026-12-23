@@ -502,7 +502,7 @@ pub fn open(
             f.object = try .reopen(t, path, pinned.?, one.len, one.whole);
             const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
             const ready = one.footer != null and one.footer.?.has(ids);
-            const bytes: []const u8 = if (ready) &.{} else try learn.bytesOf(ctx, brief, src, i);
+            const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, brief, src, i);
             f.footer = try footers.forOpen(a, lease.allocator, one, bytes, plan, cuts);
         } else {
             f.object, const bytes = try store.Object.open(t, a, brief, path, pinned, 0);

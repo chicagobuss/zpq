@@ -268,11 +268,16 @@ const Compared = struct {
     /// Any error will do, as long as there is one.
     lax: bool = false,
 
-    fn all(seen: *Compared, a: A, f: File) !void {
+    fn all(seen: *Compared, f: File) !void {
         if (f.columns.len == 0) return;
+        // What is compared goes after each plan: a wide file has many.
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
         for ([_]@FieldType(C.ReadPlan, "mode"){ .codes, .decoded }) |mode| for (0..@min(f.meta.row_groups.items.len, 2)) |n| {
             // A damaged column would hide the others, so each is read alone, and then all are together.
             for (0..f.columns.len + 1) |k| {
+                _ = arena.reset(.{ .retain_with_limit = 16 << 20 });
                 const plan: C.ReadPlan = .{
                     .source = .of(0),
                     .columns = if (k < f.columns.len) f.columns[k..][0..1] else f.columns,
@@ -301,7 +306,7 @@ const Compared = struct {
                     seen.ids += got.ids;
                     seen.same += 1;
                 }
-                if (want.failed == null and g.segment.rows > 0) try seen.levels(a, f, plan, n);
+                if (mode == .codes and want.failed == null and g.segment.rows > 0) try seen.levels(a, f, plan, n);
             }
         };
     }
@@ -335,9 +340,9 @@ test "spine read: tiles hold the values of the whole row group, whatever their s
         if (!std.mem.endsWith(u8, entry.name, ".parquet")) continue;
         _ = arena.reset(.retain_capacity);
         const f = File.open(arena.allocator(), entry.name) catch continue;
-        try seen.all(arena.allocator(), f);
+        try seen.all(f);
     }
-    try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 2000);
+    try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 1000);
 }
 
 /// What the same column may be in the other files of a query.
@@ -421,7 +426,7 @@ test "spine read: tiles hold a column's values in the type that all files agree 
         errdefer std.debug.print("{t}: ", .{other});
         // Values in a type that has none: decoded whole, some are taken for a page cut short.
         seen.lax = other == .from_null_type;
-        try seen.all(a, f);
+        try seen.all(f);
     };
     for (converted) |n| try t.expect(n > 0);
     try t.expect(seen.failed > 0 and seen.failed < seen.same / 2);

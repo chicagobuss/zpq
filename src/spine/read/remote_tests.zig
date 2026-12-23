@@ -3,14 +3,13 @@ const t = std.testing;
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const drive = @import("../drive.zig");
-const s3 = @import("../../io/s3.zig");
 
 const url = "s3://bkt/obj";
 const Fixture = struct {
     server: @import("../../io/fake_s3.zig").FakeS3,
-    pool: s3.Pool(4),
     bytes: []u8,
     endpoint: [64]u8,
+    env: [4:null]?[*:0]const u8,
     transport: read.Transport,
 
     fn start(f: *Fixture) !void {
@@ -22,17 +21,16 @@ const Fixture = struct {
         try f.server.start(t.allocator);
         errdefer f.server.deinit();
         try f.server.serveBytes("obj", f.bytes);
-        try f.pool.init(t.allocator);
-        errdefer f.pool.deinit();
-        f.transport = .{ .io = t.io, .pool = s3.AnyPool.of(&f.pool), .credentials = .{
-            .access_key = "fake-access",
-            .secret_key = "fake-secret",
-            .region = "us-east-1",
-            .endpoint = try std.fmt.bufPrint(&f.endpoint, "http://127.0.0.1:{d}", .{f.server.port}),
-        } };
+        f.env = .{
+            "AWS_ACCESS_KEY_ID=fake-access",
+            "AWS_SECRET_ACCESS_KEY=sk",
+            "AWS_REGION=us-east-1",
+            try std.fmt.bufPrintSentinel(&f.endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{f.server.port}, 0),
+        };
+        f.transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &f.env } } };
     }
     fn deinit(f: *Fixture) void {
-        f.pool.deinit();
+        f.transport.deinit();
         f.server.deinit();
         t.allocator.free(f.bytes);
     }
@@ -551,6 +549,24 @@ test "spine read: a column only the filter needs is not fetched where the whole 
             try t.expectEqual(g >= 3 and !awaited, fetched < 3000); // column 1 alone; with column 0 it is over 4000
         }
     };
+}
+
+test "spine read: connections and keys are asked for when a source needs them" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var transport: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    defer transport.deinit();
+    _ = try read.describe(&transport, a, "ci/fixtures/parquet/bloom_keys.parquet");
+    try t.expect(transport.pool == null);
+    // Without keys the store says so itself.
+    try t.expectError(error.NoCredentials, read.describe(&transport, a, url));
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    try t.expect(f.transport.pool == null);
+    _ = try read.describe(&f.transport, a, url);
+    try t.expect(f.transport.pool != null);
 }
 
 test "spine read: a pattern is listed and its files are read over one shared connection" {

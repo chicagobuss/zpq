@@ -21,7 +21,7 @@ pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
     options: Options,
-    transport: ?*spine.Transport,
+    transport: *spine.Transport,
     diag: *zpq.core.diag.Diag,
 ) !void {
     var q: spine.Query = undefined;

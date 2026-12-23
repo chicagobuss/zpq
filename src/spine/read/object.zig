@@ -9,44 +9,65 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const A = std.mem.Allocator;
 
-/// What every request shares, lent by the caller for the whole query. The contract passes it as `?*anyopaque`.
+/// How a query reaches files that are not on this machine. Nothing is set up until one is opened, so a query that has
+/// none pays nothing. The contract passes it as `?*anyopaque`.
 pub const Transport = struct {
+    gpa: A,
     io: std.Io,
-    /// Connections are kept by host, so one pool serves every store and account.
-    pool: io_s3.AnyPool,
-    /// What the environment says about S3. A store works out each object's own credentials when it opens the name.
-    credentials: io_s3.Credentials,
+    /// Each store reads its own keys and endpoints from here, for the names it owns.
+    env: std.process.Environ,
+    lock: std.Io.Mutex = .init,
+    pool: ?*Pool = null,
 
-    pub fn of(ctx: ?*anyopaque) !*const Transport {
+    const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
+
+    pub fn deinit(t: *Transport) void {
+        const pool = t.pool orelse return;
+        pool.deinit();
+        t.gpa.destroy(pool);
+    }
+
+    pub fn of(ctx: ?*anyopaque) !*Transport {
         return @ptrCast(@alignCast(ctx orelse return error.NoTransport));
+    }
+
+    /// Connections are kept by host, so one pool serves every store and account.
+    pub fn connections(t: *Transport) !io_s3.AnyPool {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (t.pool == null) {
+            const pool = try t.gpa.create(Pool);
+            errdefer t.gpa.destroy(pool);
+            try pool.init(t.gpa);
+            t.pool = pool;
+        }
+        return .of(t.pool.?);
     }
 };
 
+/// One line for each store: its objects. The first store that owns a name gets it.
 const Store = union(enum) {
     s3: s3.Object,
 
-    /// The store whose names look like `path`; null for a local file.
-    fn of(path: []const u8) ?std.meta.Tag(Store) {
-        if (s3.owns(path)) return .s3;
-        return null;
-    }
     /// Settles the name and its credentials, and sends nothing.
-    fn open(t: *const Transport, path: []const u8) !Store {
-        return switch (Store.of(path) orelse return error.UnknownStore) {
-            .s3 => .{ .s3 = try .open(t, path) },
-        };
+    fn open(t: *Transport, path: []const u8) !Store {
+        inline for (@typeInfo(Store).@"union".field_names, stores) |name, store| {
+            if (store.owns(path)) return @unionInit(Store, name, try store.open(t, path));
+        }
+        return error.UnknownStore;
     }
 };
+const stores = @typeInfo(Store).@"union".field_types;
 
 pub fn isRemote(path: []const u8) bool {
-    return Store.of(path) != null;
+    inline for (stores) |store| if (store.owns(path)) return true;
+    return false;
 }
 
 /// The objects a name with at most one `*` stands for, in name order.
-pub fn expand(t: *const Transport, a: A, path: []const u8) ![]const []const u8 {
-    return switch (Store.of(path) orelse return error.UnknownStore) {
-        .s3 => s3.expand(t, a, path),
-    };
+pub fn expand(t: *Transport, a: A, path: []const u8) ![]const []const u8 {
+    inline for (stores) |store| if (store.owns(path)) return store.expand(t, a, path);
+    return error.UnknownStore;
 }
 
 pub const Range = union(enum) { last: usize, span: struct { start: usize, len: usize } };
@@ -83,7 +104,7 @@ pub const Object = struct {
 
     /// Read the footer. With `expected`, any other version is SourceChanged, from the first request on.
     pub fn open(
-        t: *const Transport,
+        t: *Transport,
         a: A,
         path: []const u8,
         meta: *schema.FileMetaData,
@@ -106,7 +127,7 @@ pub const Object = struct {
     }
 
     /// An object whose footer was read before. It asks for nothing yet.
-    pub fn reopen(t: *const Transport, path: []const u8, version: []const u8, len: usize) !Object {
+    pub fn reopen(t: *Transport, path: []const u8, version: []const u8, len: usize) !Object {
         return .{ .store = try .open(t, path), .version = version, .len = len };
     }
 

@@ -4,28 +4,28 @@ const s3 = @import("../../io/s3.zig");
 const store = @import("object.zig");
 const A = std.mem.Allocator;
 
-pub fn owns(path: []const u8) bool {
-    return std.mem.startsWith(u8, path, "s3://");
-}
-
 // One set of keys for every bucket, for now. A bucket with its own is settled here and nowhere else.
-fn credentialsFor(t: *const store.Transport, _: s3.Url) s3.Credentials {
-    return t.credentials;
+fn credentialsFor(t: *const store.Transport, _: s3.Url) !s3.Credentials {
+    return .fromEnv(t.env);
 }
 
 pub const Object = struct {
-    transport: *const store.Transport,
+    io: std.Io,
+    pool: s3.AnyPool,
     credentials: s3.Credentials,
     url: s3.Url,
 
-    pub fn open(t: *const store.Transport, path: []const u8) !Object {
+    pub fn owns(path: []const u8) bool {
+        return std.mem.startsWith(u8, path, "s3://");
+    }
+
+    pub fn open(t: *store.Transport, path: []const u8) !Object {
         const url = try s3.Url.parse(path);
-        return .{ .transport = t, .credentials = credentialsFor(t, url), .url = url };
+        return .{ .io = t.io, .pool = try t.connections(), .credentials = try credentialsFor(t, url), .url = url };
     }
 
     pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
-        const t = o.transport;
-        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, o.credentials, o.url, .{
+        const resp = try s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, .{
             .range = switch (range) {
                 .last => |n| .suffix(n),
                 .span => |r| .span(r.start, r.start + r.len - 1),
@@ -40,33 +40,33 @@ pub const Object = struct {
         }
         return .from(resp);
     }
-};
 
-/// Match the CLI's single star in the last part of the name.
-pub fn expand(t: *const store.Transport, a: A, path: []const u8) ![]const []const u8 {
-    const star = std.mem.indexOfScalar(u8, path, '*') orelse {
-        const one = try a.alloc([]const u8, 1);
-        one[0] = try a.dupe(u8, path);
-        return one;
-    };
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;
-    if (star <= slash) return error.BadArgs;
-    const url = try s3.Url.parse(path);
-    const tail = path[star + 1 ..];
-    const prefix = url.key[0 .. url.key.len - tail.len - 1];
-    var out: std.ArrayList([]const u8) = .empty;
-    for (try s3.listViaPool(t.io, t.pool, a, credentialsFor(t, url), url.bucket, prefix)) |entry| {
-        const key = entry.key;
-        if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
-        if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
-        if (key.len == 0 or key[key.len - 1] == '/') continue;
-        try out.append(a, try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key }));
-    }
-    if (out.items.len == 0) return error.NoFiles;
-    std.mem.sort([]const u8, out.items, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.lessThan(u8, left, right);
+    /// Match the CLI's single star in the last part of the name.
+    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
+        const star = std.mem.indexOfScalar(u8, path, '*') orelse {
+            const one = try a.alloc([]const u8, 1);
+            one[0] = try a.dupe(u8, path);
+            return one;
+        };
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;
+        if (star <= slash) return error.BadArgs;
+        const url = try s3.Url.parse(path);
+        const tail = path[star + 1 ..];
+        const prefix = url.key[0 .. url.key.len - tail.len - 1];
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try s3.listViaPool(t.io, try t.connections(), a, try credentialsFor(t, url), url.bucket, prefix)) |entry| {
+            const key = entry.key;
+            if (key.len < prefix.len + tail.len or !std.mem.startsWith(u8, key, prefix)) continue;
+            if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
+            if (key.len == 0 or key[key.len - 1] == '/') continue;
+            try out.append(a, try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key }));
         }
-    }.less);
-    return out.items;
-}
+        if (out.items.len == 0) return error.NoFiles;
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn less(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.lessThan(u8, left, right);
+            }
+        }.less);
+        return out.items;
+    }
+};

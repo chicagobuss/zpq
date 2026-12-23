@@ -826,25 +826,15 @@ fn runQuery(
     defer pool.deinit();
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
     if (options.query != null) options.pool_registry = &registry;
-    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, &pool, diag);
+    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, diag);
     try runParsed(init, &options, diag, arena);
 }
 
-fn runSpine(
-    init: std.process.Init,
-    gpa: std.mem.Allocator,
-    options: *const QueryOptions,
-    pool: *QueryPool,
-    diag: *Diag,
-) !void {
+fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, diag: *Diag) !void {
     const env = init.minimal.environ;
     const sql = options.query orelse return error.BadArgs;
-    var transport: zpq.spine.Transport = undefined;
-    const remote = std.mem.indexOf(u8, sql, "s3://") != null;
-    if (remote) {
-        const credentials = try s3.Credentials.fromEnv(env);
-        transport = .{ .io = init.io, .pool = .of(try QueryPool.ensure(pool, gpa, credentials, "")), .credentials = credentials };
-    }
+    var transport: zpq.spine.Transport = .{ .gpa = gpa, .io = init.io, .env = env };
+    defer transport.deinit();
     try @import("spine.zig").run(gpa, init.io, .{
         .sql = sql,
         .output = options.output,
@@ -852,7 +842,7 @@ fn runSpine(
         .memory = options.max_memory,
         .explain = options.explain,
         .summary = options.summary,
-    }, if (remote) &transport else null, diag);
+    }, &transport, diag);
 }
 
 /// The query `options` describe. A set operation runs its branches through here too, on copies of the options.

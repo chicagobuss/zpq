@@ -562,6 +562,75 @@ fn wideKernel(comptime op: ast.Op, comptime L: type, comptime R: type) fn (void,
     }.f;
 }
 
+const DecAddCtx = struct {
+    l_factor: i128,
+    r_factor: i128,
+    l_bound: u128,
+    r_bound: u128,
+    bound: u128,
+};
+
+fn decSpecOf(op: Operand) ?struct { spec: ast.Dec, check_38: bool } {
+    return switch (op.meaning) {
+        .decimal => |d| blk: {
+            if (d.precision < 1 or d.precision > ast.Dec.max_precision or d.scale < 0 or d.scale > d.precision) break :blk null;
+            break :blk .{ .spec = .{ .precision = d.precision, .scale = @intCast(d.scale) }, .check_38 = false };
+        },
+        .int => |i| blk: {
+            if (i.bits == 64 and !i.signed) break :blk null;
+            if (i.bits <= 32) break :blk .{ .spec = ast.Dec.ofInt(10), .check_38 = false };
+            if (i.bits == 64) break :blk .{ .spec = ast.Dec.ofInt(19), .check_38 = false };
+            if (i.bits == 128) break :blk .{ .spec = ast.Dec.ofInt(38), .check_38 = true };
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn bindDecAdd(comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(DecAddCtx) {
+            if (l.meaning != .decimal and r.meaning != .decimal) return null;
+            const ls = decSpecOf(l) orelse return null;
+            const rs = decSpecOf(r) orelse return null;
+            const out_spec = ast.Dec.addSub(ls.spec, rs.spec);
+            const out_meaning: c.Meaning = .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };
+            if (out_meaning.lane() != laneOf(Out)) return null;
+            const pow10_38: u128 = @intCast(ast.pow10(ast.Dec.max_precision));
+            const digits = @as(u16, @max(ls.spec.precision - ls.spec.scale, rs.spec.precision - rs.spec.scale)) +
+                @max(ls.spec.scale, rs.spec.scale);
+            const op_bound: u128 = if (digits <= ast.Dec.max_precision)
+                std.math.maxInt(u128)
+            else
+                @intCast(ast.Dec.common(ls.spec, rs.spec).bound());
+            return .{
+                .meaning = out_meaning,
+                .ctx = .{
+                    .l_factor = ast.pow10(out_spec.scale - ls.spec.scale),
+                    .r_factor = ast.pow10(out_spec.scale - rs.spec.scale),
+                    .l_bound = if (ls.check_38) @min(op_bound, pow10_38) else op_bound,
+                    .r_bound = if (rs.check_38) @min(op_bound, pow10_38) else op_bound,
+                    .bound = @intCast(out_spec.bound()),
+                },
+            };
+        }
+    }.f;
+}
+
+fn decAdd(comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+    return struct {
+        fn f(ctx: DecAddCtx, a: L, b: R) anyerror!Out {
+            const sx = std.math.mul(i128, @as(i128, a), ctx.l_factor) catch return error.DecimalOverflow;
+            if (@abs(sx) >= ctx.l_bound) return error.DecimalOverflow;
+            const sy = std.math.mul(i128, @as(i128, b), ctx.r_factor) catch return error.DecimalOverflow;
+            if (@abs(sy) >= ctx.r_bound) return error.DecimalOverflow;
+            const sum = std.math.add(i128, sx, sy) catch return error.DecimalOverflow;
+            if (@abs(sum) >= ctx.bound) return error.DecimalOverflow;
+            return @intCast(sum);
+        }
+    }.f;
+}
+
 /// The single compile-time operator table. Every entry owns its `(op, bind, kernel, mode)` together.
 pub const bin_rules = .{
     // Integer (`.int, .int -> .int`)
@@ -627,6 +696,13 @@ pub const bin_rules = .{
     binRule(.mod, bindWide, wideKernel(.mod, i128, i128), .{ .scalar_only = .wide_128 }, null),
     binRule(.mod, bindWide, wideKernel(.mod, i128, i64), .{ .scalar_only = .wide_128 }, null),
     binRule(.mod, bindWide, wideKernel(.mod, i64, i128), .{ .scalar_only = .wide_128 }, null),
+
+    // DECIMAL `+` across all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` (`DECIMAL(18,2) + BIGINT`)
+    binRule(.add, bindDecAdd(i64), decAdd(i64, i64, i64), .{ .scalar_only = .wide_128 }, null),
+    binRule(.add, bindDecAdd(i128), decAdd(i64, i64, i128), .{ .scalar_only = .wide_128 }, null),
+    binRule(.add, bindDecAdd(i128), decAdd(i128, i64, i128), .{ .scalar_only = .wide_128 }, null),
+    binRule(.add, bindDecAdd(i128), decAdd(i64, i128, i128), .{ .scalar_only = .wide_128 }, null),
+    binRule(.add, bindDecAdd(i128), decAdd(i128, i128, i128), .{ .scalar_only = .wide_128 }, null),
 };
 
 const max_ctx_size: usize = blk: {
@@ -1052,11 +1128,18 @@ fn sampleNonZero(comptime T: type, idx: usize) T {
     };
 }
 
-fn sampleMeaning(comptime T: type) c.Meaning {
+fn sampleMeanings(comptime T: type) []const c.Meaning {
     return switch (T) {
-        i64 => c.Meaning.int64,
-        i128 => c.Meaning.int128,
-        f64 => c.Meaning.float64,
+        i64 => &.{
+            c.Meaning.int64,
+            .{ .decimal = .{ .precision = 9, .scale = 2 } },
+            .{ .decimal = .{ .precision = 18, .scale = 2 } },
+        },
+        i128 => &.{
+            c.Meaning.int128,
+            .{ .decimal = .{ .precision = 20, .scale = 2 } },
+        },
+        f64 => &.{c.Meaning.float64},
         else => @compileError("unsupported sample meaning"),
     };
 }
@@ -1079,54 +1162,56 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across plain, const,
     const valid = [_]u64{ 0xFFFF_FFFF_0FFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF }; // dirty bits beyond len=71
 
     inline for (bin_rules) |Rule| {
-        const lm: Operand = .{ .meaning = sampleMeaning(Rule.L) };
-        const rm: Operand = .{ .meaning = sampleMeaning(Rule.R) };
-        // Every non-decimal rule in `bin_rules` binds with its lane's canonical meaning.
-        if (Rule.bind(lm, rm)) |bound_res| {
-            try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-            const bound = bindBinOp(Rule.op, lm, rm).?;
-            try t.expectEqual(Rule.out_lane, bound.meaning.lane());
+        var exercised = false;
+        for (sampleMeanings(Rule.L)) |lm_raw| {
+            for (sampleMeanings(Rule.R)) |rm_raw| {
+                const lm: Operand = .{ .meaning = lm_raw };
+                const rm: Operand = .{ .meaning = rm_raw };
+                const bound_res = Rule.bind(lm, rm) orelse continue;
+                exercised = true;
+                try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
+                const bound = bindBinOp(Rule.op, lm, rm).?;
+                try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
-            var l_plain: [len]Rule.L = undefined;
-            var r_plain: [len]Rule.R = undefined;
-            for (0..len) |i| {
-                l_plain[i] = sampleVal(Rule.L, i);
-                r_plain[i] = sampleNonZero(Rule.R, i + 3);
+                var l_plain: [len]Rule.L = undefined;
+                var r_plain: [len]Rule.R = undefined;
+                for (0..len) |i| {
+                    l_plain[i] = sampleVal(Rule.L, i);
+                    r_plain[i] = sampleNonZero(Rule.R, i + 3);
+                }
+                if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
+
+                const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
+                const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
+
+                const pp = try evalTileBin(bound, a, .{ .column = l_col }, .{ .column = r_col }, len, &keep);
+                const r_c: Rule.R = sampleNonZero(Rule.R, 5);
+                const pc = try evalTileBin(bound, a, .{ .column = l_col }, wrapConstVal(Rule.R, r_c), len, &keep);
+                var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
+                var codes: [len]u32 = undefined;
+                for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
+                const d_col: c.Column = .{
+                    .valid = &valid,
+                    .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
+                };
+                const dc = try evalTileBin(bound, a, .{ .column = d_col }, wrapConstVal(Rule.R, r_c), len, &keep);
+                const dp = try evalTileBin(bound, a, .{ .column = d_col }, .{ .column = r_col }, len, &keep);
+
+                for (0..len) |i| {
+                    if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
+                    const exp_pp = try Rule.call(bound_res.ctx, l_plain[i], r_plain[i]);
+                    try t.expectEqual(exp_pp, readOutAt(Rule.Out, pp.column, i));
+                    const exp_pc = try Rule.call(bound_res.ctx, l_plain[i], r_c);
+                    try t.expectEqual(exp_pc, readOutAt(Rule.Out, pc.column, i));
+                    const exp_dc = try Rule.call(bound_res.ctx, dvals[codes[i]], r_c);
+                    try t.expectEqual(exp_dc, readOutAt(Rule.Out, dc.column, i));
+                    const exp_dp = try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i]);
+                    try t.expectEqual(exp_dp, readOutAt(Rule.Out, dp.column, i));
+                }
+                break;
             }
-            // Poison an inactive lane (lane 0 has keep bit 0 = 1, lane 4 has keep bit 4 = 0).
-            if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
-
-            const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
-            const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
-
-            // 1. plain + plain (masked + dirty validity tail)
-            const pp = try evalTileBin(bound, a, .{ .column = l_col }, .{ .column = r_col }, len, &keep);
-            // 2. plain + const
-            const r_c: Rule.R = sampleNonZero(Rule.R, 5);
-            const pc = try evalTileBin(bound, a, .{ .column = l_col }, wrapConstVal(Rule.R, r_c), len, &keep);
-            // 3. dict + const (with an unused poisoned code at index 3)
-            var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
-            var codes: [len]u32 = undefined;
-            for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
-            const d_col: c.Column = .{
-                .valid = &valid,
-                .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
-            };
-            const dc = try evalTileBin(bound, a, .{ .column = d_col }, wrapConstVal(Rule.R, r_c), len, &keep);
-            // 4. dict + plain (gathered)
-            const dp = try evalTileBin(bound, a, .{ .column = d_col }, .{ .column = r_col }, len, &keep);
-
-            for (0..len) |i| {
-                if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                const exp_pp = try Rule.call(bound_res.ctx, l_plain[i], r_plain[i]);
-                try t.expectEqual(exp_pp, readOutAt(Rule.Out, pp.column, i));
-                const exp_pc = try Rule.call(bound_res.ctx, l_plain[i], r_c);
-                try t.expectEqual(exp_pc, readOutAt(Rule.Out, pc.column, i));
-                const exp_dc = try Rule.call(bound_res.ctx, dvals[codes[i]], r_c);
-                try t.expectEqual(exp_dc, readOutAt(Rule.Out, dc.column, i));
-                const exp_dp = try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i]);
-                try t.expectEqual(exp_dp, readOutAt(Rule.Out, dp.column, i));
-            }
+            if (exercised) break;
         }
+        try t.expect(exercised);
     }
 }

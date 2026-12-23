@@ -26,7 +26,7 @@ const ConstSrc = eval_table.ConstSrc;
 /// Resolve `e` to its tile-native `Operand` (meaning + optional integer literal value), or null if outside
 /// the tile-native subset.
 fn exprOperand(e: ast.Expr, read_meanings: []const c.Meaning) ?Operand {
-    if (e.isBoolean() or e.temporal() != null or e.isDecimal()) return null;
+    if (e.isBoolean() or e.temporal() != null) return null;
     return switch (e) {
         .literal => |lit| switch (lit) {
             .null_ => .{ .meaning = .null_only },
@@ -36,13 +36,14 @@ fn exprOperand(e: ast.Expr, read_meanings: []const c.Meaning) ?Operand {
             },
             .i128 => |v| .{ .meaning = c.Meaning.int128, .int_lit = v },
             .f64 => .{ .meaning = c.Meaning.float64 },
-            .str, .bool_, .dec => null,
+            .dec => |d| .{ .meaning = .{ .decimal = .{ .precision = d.spec.precision, .scale = @intCast(d.spec.scale) } } },
+            .str, .bool_ => null,
         },
         .col_ref => |cr| blk: {
             if (cr.col_idx >= read_meanings.len) break :blk null;
             const m = read_meanings[cr.col_idx];
             if (m == .null_only) break :blk .{ .meaning = .null_only };
-            if (cr.expr_type == .str or cr.physical_type == .BOOLEAN or cr.temporal != null or cr.dec != null) break :blk null;
+            if (cr.expr_type == .str or cr.physical_type == .BOOLEAN or cr.temporal != null) break :blk null;
             break :blk switch (m.lane()) {
                 .int, .wide, .double => .{ .meaning = m },
                 else => null,
@@ -63,6 +64,10 @@ fn exprOperand(e: ast.Expr, read_meanings: []const c.Meaning) ?Operand {
                 break :blk .{ .meaning = res_m };
             }
             const bound = eval_table.bindBinOp(b.op, l, r) orelse break :blk null;
+            if (b.dec != null) {
+                const ast_m = e.meaning() catch break :blk null;
+                if (!bound.meaning.eql(ast_m)) break :blk null;
+            }
             break :blk .{ .meaning = bound.meaning };
         },
         .call, .case_ => null,
@@ -130,6 +135,7 @@ fn evalScalarRow(
             .i64 => |v| .{ .int = v },
             .i128 => |v| .{ .wide = v },
             .f64 => |v| .{ .double = v },
+            .dec => |d| if (d.spec.precision <= 18) .{ .int = @intCast(d.unscaled) } else .{ .wide = d.unscaled },
             else => error.UnsupportedType,
         },
         .col_ref => |cr| {
@@ -200,6 +206,7 @@ fn evalVal(
             .i64 => |v| .{ .int_const = v },
             .i128 => |v| .{ .wide_const = v },
             .f64 => |v| .{ .double_const = v },
+            .dec => |d| if (d.spec.precision <= 18) .{ .int_const = @intCast(d.unscaled) } else .{ .wide_const = d.unscaled },
             else => error.UnsupportedType,
         },
         .col_ref => |cr| {

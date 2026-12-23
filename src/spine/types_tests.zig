@@ -2156,3 +2156,139 @@ test "spine types: derived-table and CTE column aliases run end-to-end on Parque
     const q6 = try std.fmt.allocPrint(a, "WITH c(\"Key One\", \"n\") AS (SELECT g, count(*) FROM '{s}' GROUP BY g) SELECT \"Key One\", n FROM c ORDER BY 1", .{path});
     try t.expectEqualStrings("{\"Key One\":\"a\",\"n\":2}\n{\"Key One\":\"b\",\"n\":1}\n", try runJsonl(a, q6, 2));
 }
+
+test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, overflow, and lazy dict" {
+    const t = std.testing;
+    const eval_arith = @import("meaning/eval_arith.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const opened1 = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+                .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 2 } }, .nullable = true },
+                .{ .name = "d20", .meaning = .{ .decimal = .{ .precision = 20, .scale = 3 } }, .nullable = true },
+                .{ .name = "bi", .meaning = C.Meaning.int64, .nullable = true },
+                .{ .name = "fl", .meaning = C.Meaning.float64, .nullable = true },
+            } };
+        }
+    };
+    const opened2 = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 1 } }, .nullable = true },
+                .{ .name = "d38s38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 38 } }, .nullable = true },
+                .{ .name = "bi", .meaning = C.Meaning.int64, .nullable = true },
+                .{ .name = "hi", .meaning = C.Meaning.int128, .nullable = true },
+            } };
+        }
+    };
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    // 1. All 5 legal DECIMAL + lane signatures + literal + NULL + negative guards (DOUBLE / `-`).
+    var p: Programs = .{ .arena = aa, .parse = parse };
+    const b = try bind.bind(aa, &p, .{ .describe = opened1.describe },
+        "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 - bi AS sub_fallback FROM t", .{});
+    const proj = b.relations[1].does.rows.project.?;
+    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL - BIGINT stay on fallback.
+    for (0..7) |i| {
+        const prog = p.of(proj[i]);
+        try t.expect(eval_arith.canEvaluateExpr(prog.does.value, prog.read_meanings));
+    }
+    try t.expect(!eval_arith.canEvaluateExpr(p.of(proj[7]).does.value, p.of(proj[7]).read_meanings));
+    try t.expect(!eval_arith.canEvaluateExpr(p.of(proj[8]).does.value, p.of(proj[8]).read_meanings));
+
+    // Cross-lane check: DECIMAL(18,2) + BIGINT -> DECIMAL(22,2) in `.wide` while both inputs are `.int`.
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, p.of(proj[0]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 22, .scale = 2 } }, p.of(proj[1]).field.meaning);
+    try t.expectEqual(C.Lane.wide, p.of(proj[1]).field.meaning.lane());
+
+    const max_i64: i64 = std.math.maxInt(i64);
+    const d18_max: i64 = 999_999_999_999_999_999; // 10^18 - 1 (9999999999999999.99)
+    const tile: C.Tile = .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 125, -50 } } }, // d9: 1.25, -0.50
+            .{ .data = .{ .int = &.{ d18_max, 50 } } }, // d18
+            .{ .data = .{ .wide = &.{ 1000, -250 } } }, // d20: 1.000, -0.250
+            .{ .data = .{ .int = &.{ max_i64, -10 } } }, // bi
+            .{ .data = .{ .double = &.{ 1.5, 2.5 } } }, // fl
+        },
+    };
+    const ev = p.evaluator();
+    const out_narrow = try ev.eval(proj[0], tile, scratch);
+    try t.expectEqual(@as(i64, 250), out_narrow.data.int[0]);
+    try t.expectEqual(@as(i64, -100), out_narrow.data.int[1]);
+
+    const out_cross = try ev.eval(proj[1], tile, scratch);
+    try t.expectEqual(@as(i128, d18_max) + @as(i128, max_i64) * 100, out_cross.data.wide[0]);
+    try t.expectEqual(@as(i128, 50 + (-10) * 100), out_cross.data.wide[1]);
+
+    const out_wl = try ev.eval(proj[2], tile, scratch);
+    try t.expectEqual(@as(i128, 1000) + @as(i128, max_i64) * 1000, out_wl.data.wide[0]);
+    const out_wr = try ev.eval(proj[3], tile, scratch);
+    try t.expectEqual(out_wl.data.wide[0], out_wr.data.wide[0]);
+    const out_ww = try ev.eval(proj[4], tile, scratch);
+    try t.expectEqual(@as(i128, 2000), out_ww.data.wide[0]);
+    const out_lit = try ev.eval(proj[5], tile, scratch);
+    try t.expectEqual(@as(i128, d18_max) + 125, out_lit.data.wide[0]);
+    const out_nul = try ev.eval(proj[6], tile, scratch);
+    try t.expect(!C.isSet(out_nul.valid, 0));
+
+    // 2. Overflow boundaries: DECIMAL(38,1) + 1.0, INT128(10^37) + 0.0, INT64(1) + DECIMAL(38,38),
+    //    plus lazy row-order dict eval and firstFailure with earlier masked/NULL poison + dirty validity tail.
+    var p_ov: Programs = .{ .arena = aa, .parse = parse };
+    const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe },
+        "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
+    const ov_proj = b_ov.relations[1].does.rows.project.?;
+    for (0..3) |i| try t.expect(eval_arith.canEvaluateExpr(p_ov.of(ov_proj[i]).does.value, p_ov.of(ov_proj[i]).read_meanings));
+
+    const ten37: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
+    const max38: i128 = ten37 * 10 - 1; // 10^38 - 1
+
+    // Dictionary with poisoned max38 at code 1: unused by kept rows -> succeeds; used at lane 2 -> firstFailure = 2.
+    const dict_vals = [_]i128{ 50, max38 };
+    const dict_codes_ok = [_]u32{ 1, 0, 0, 1 };
+    const keep_ok = [_]u64{0b0110}; // lanes 1, 2 kept; lanes 0, 3 masked out
+    const valid_dirty = [_]u64{~@as(u64, 0) ^ @as(u64, 1 << 0)}; // lane 0 NULL, dirty bits 4..63 set!
+    const tile_ov_ok: C.Tile = .{
+        .len = 4,
+        .keep = &keep_ok,
+        .columns = &.{
+            .{ .valid = &valid_dirty, .data = .{ .dictionary = .{ .values = .{ .wide = &dict_vals }, .codes = &dict_codes_ok } } },
+            .{ .data = .{ .wide = &.{ 0, 0, 0, 0 } } },
+            .{ .data = .{ .int = &.{ 1, 0, 0, 1 } } }, // lane 0 = 1 (masked), lanes 1,2 = 0 (ok with d38s38)
+            .{ .data = .{ .wide = &.{ ten37, 5, 6, ten37 } } }, // lane 0,3 = 10^37 (masked), lanes 1,2 ok
+        },
+    };
+    const ev_ov = p_ov.evaluator();
+    const res_a = try ev_ov.eval(ov_proj[0], tile_ov_ok, scratch);
+    try t.expectEqual(@as(i128, 60), res_a.data.dictionary.values.wide[0]);
+    const res_b = try ev_ov.eval(ov_proj[1], tile_ov_ok, scratch);
+    try t.expectEqual(@as(i128, 50), res_b.data.wide[1]);
+    const res_c = try ev_ov.eval(ov_proj[2], tile_ov_ok, scratch);
+    try t.expectEqual(@as(i128, 0), res_c.data.wide[1]);
+
+    // Expose lane 2 as poisoned on all three expressions -> DecimalOverflow, firstFailure reports lane 2!
+    const dict_codes_bad = [_]u32{ 1, 0, 1, 0 };
+    const tile_ov_bad: C.Tile = .{
+        .len = 4,
+        .keep = &keep_ok,
+        .columns = &.{
+            .{ .valid = &valid_dirty, .data = .{ .dictionary = .{ .values = .{ .wide = &dict_vals }, .codes = &dict_codes_bad } } },
+            .{ .data = .{ .wide = &.{ 0, 0, 0, 0 } } },
+            .{ .data = .{ .int = &.{ 1, 0, 1, 0 } } }, // lane 2 = 1 + d38s38 -> DecimalOverflow
+            .{ .data = .{ .wide = &.{ ten37, 5, ten37, 0 } } }, // lane 2 = 10^37 + 0.0 -> DecimalOverflow
+        },
+    };
+    for (0..3) |i| {
+        try t.expectError(error.DecimalOverflow, ev_ov.eval(ov_proj[i], tile_ov_bad, scratch));
+        const fail = (try p_ov.firstFailure(ov_proj[i], tile_ov_bad, scratch)).?;
+        try t.expectEqual(@as(usize, 2), fail.row);
+        try t.expectEqual(error.DecimalOverflow, fail.err);
+    }
+}

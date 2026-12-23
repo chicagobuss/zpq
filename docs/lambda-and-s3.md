@@ -27,6 +27,8 @@ parallel and merges their partial states. It makes no footer or capability call 
 Optional `--counts` hints affect balancing, never coverage. Glob inputs first negotiate structured plan versions
 (`structured_plan_versions: [1, 2]`) and prepare the inputs through a worker.
 
+The coordinator and its workers run on the engine of zpq 0.6, whatever other queries run on.
+
 Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, and
 files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
 or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes

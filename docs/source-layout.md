@@ -12,6 +12,7 @@ src/
   engine.zig, engine/    Query execution: input dispatch, staging, windows, joins, grouped pipe, folded answers, row sorts
   fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
+  frontend/route.zig     Which engine runs a query: `src/engine` or `src/spine`
   wasm.zig               Browser WASI reactor entry point
   profile.zig            Query profiling: per-thread spans, counters, trace export
   profile_summary.zig    Profile summary: phases, wall shares, top chunks

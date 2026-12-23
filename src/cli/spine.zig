@@ -1,5 +1,4 @@
-//! `zpq query --spine`: the query through src/spine. The help doesn't mention it: until the new path answers everything
-//! the old one does, it is there to compare the two.
+//! `zpq query` through src/spine, for the queries that `route.zig` sends there.
 
 const std = @import("std");
 const zpq = @import("zpq");

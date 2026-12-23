@@ -142,6 +142,12 @@ fn runMain(init: std.process.Init) !void {
         return;
     };
     if (std.mem.eql(u8, cmd, "fanout")) {
+        // Always today's engine, or none: that is what the route's list says of it.
+        var diag: Diag = .{};
+        _ = zpq.route.choose(null, .initOne(.fanout_command), &diag) catch |err| {
+            zpq.frontend.queryError(err, &diag);
+            exitWith(queryExitCode(err, false));
+        };
         const result = @import("fanout.zig").run(init, &iter, gpa) catch |err| {
             zpq.core.remote_url.stderrPrint("zpq fanout: {s}\n", .{@errorName(err)});
             return err;
@@ -249,7 +255,7 @@ const QueryOptions = struct {
     select: ?[]const u8 = null,
     aggregate: ?[]const u8 = null,
     explain: bool = false,
-    /// Not in the help: answer through src/spine (cli/spine.zig).
+    /// Not in the help: the new engine, whichever one is the default.
     spine: bool = false,
     /// Not in the help either: start every worker, however little there is to do, so that tests with small files see
     /// what several do.
@@ -312,6 +318,87 @@ const QueryOptions = struct {
         self.inputs_raw.deinit(gpa);
         self.csv_nulls.deinit(gpa);
         self.csv_types.deinit(gpa);
+    }
+
+    fn outputFormat(self: *const QueryOptions) CliFormat {
+        if (self.format) |format| return format;
+        const path = self.output orelse return .jsonl;
+        return if (std.mem.eql(u8, path, "-")) .jsonl else .parquet;
+    }
+
+    /// Refuses what can't be asked for together, whichever engine it is for.
+    fn checkTogether(self: *const QueryOptions) !void {
+        const rows = self.select != null or self.columns_csv != null;
+        if (self.query != null) {
+            if (self.inputs_raw.items.len > 0) {
+                diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
+                return error.BadArgs;
+            }
+            if (rows or self.aggregate != null or self.filter != null or self.group_by != null or self.column_order != null) {
+                diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
+                return error.BadArgs;
+            }
+        } else {
+            if (self.inputs_raw.items.len == 0) {
+                diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
+                return error.BadArgs;
+            }
+            if (self.select != null and self.columns_csv != null) {
+                diagnosticPrint("zpq query: --select is mutually exclusive with --columns\n", .{});
+                return error.AggregateMutexWithSelect;
+            }
+            if (self.aggregate != null and rows) {
+                diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
+                return error.BadArgs;
+            }
+            if (self.group_by != null and rows) {
+                diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
+                return error.BadArgs;
+            }
+            if (self.column_order != null and self.group_by == null) {
+                diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
+                return error.BadArgs;
+            }
+        }
+        const output = self.output orelse {
+            if (self.bloom_filters.items.len == 0) return;
+            diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});
+            return error.BadArgs;
+        };
+        if (!self.explain and self.outputFormat() != .parquet and zpq.core.remote_url.isRemoteUrl(output)) {
+            diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
+            return error.BadArgs;
+        }
+    }
+
+    /// What is asked for beside the query that not every engine can do.
+    fn gaps(self: *const QueryOptions) zpq.route.Gaps {
+        return .init(.{
+            .remote_output = if (self.output) |path| zpq.core.remote_url.isRemoteUrl(path) else false,
+            .arrow = self.outputFormat() == .arrow,
+            .parquet_version = self.parquet_version != .v2,
+            .compress_priority = self.compress_priority != .size,
+            .row_group_size = self.row_group.rows != engine.default_row_group_rows,
+            .row_group_bytes = self.row_group.bytes != engine.default_row_group_bytes,
+            .no_bloom_filters = !self.bloom_filters_enabled,
+            .bloom_filter = self.bloom_filters.items.len > 0,
+            .trust_stats = self.trust_stats,
+            .profile = self.profile_out.trace_path != null,
+            .profile_summary = self.profile_out.summary != null,
+            .stage_timestamps = self.stage_timestamps,
+            .parquet_not_copied = self.outputFormat() == .parquet and !self.copiesFiles(),
+        });
+    }
+
+    /// Whether all that is asked for is the files as they are. Only options count: SQL never does, whatever it says.
+    fn copiesFiles(self: *const QueryOptions) bool {
+        if (self.query != null or self.filter != null or self.limit != null) return false;
+        if (self.select != null or self.columns_csv != null or self.aggregate != null or self.group_by != null) return false;
+        if (self.input_format == .csv) return false;
+        for (self.inputs_raw.items) |path| {
+            if (self.input_format == .auto and std.ascii.endsWithIgnoreCase(path, ".csv")) return false;
+        }
+        return true;
     }
 
     fn parse(self: *QueryOptions, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !bool {
@@ -843,83 +930,16 @@ fn runQuery(
             else => {},
         }
     }
-    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, diag);
-    try runParsed(init, &options, diag, arena);
-}
-
-fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
-    const has_flag_query = options.select != null or options.aggregate != null or options.filter != null or
-        options.columns_csv != null or options.group_by != null or options.column_order != null;
-    if (options.query != null) {
-        if (options.inputs_raw.items.len > 0) {
-            diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
-            return error.BadArgs;
-        }
-        if (has_flag_query) {
-            diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
-            return error.BadArgs;
-        }
-    } else {
-        if (options.inputs_raw.items.len == 0) {
-            diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
-            return error.BadArgs;
-        }
-        if (options.columns_csv != null and options.select != null) {
-            diagnosticPrint("zpq query: --select is mutually exclusive with --columns\n", .{});
-            return error.AggregateMutexWithSelect;
-        }
-        if (options.aggregate != null and (options.select != null or options.columns_csv != null)) {
-            diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (options.group_by != null and (options.select != null or options.columns_csv != null)) {
-            diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (options.column_order != null and options.group_by == null) {
-            diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
-            return error.BadArgs;
-        }
-    }
-
-    const fmt = options.format orelse if (options.output != null and !std.mem.eql(u8, options.output.?, "-"))
-        CliFormat.parquet
-    else
-        CliFormat.jsonl;
-    if (options.bloom_filters.items.len > 0 and options.output == null) {
-        diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});
-        return error.BadArgs;
-    }
-    if (options.output) |path| {
-        if (zpq.core.remote_url.isRemoteUrl(path)) {
-            if (fmt != .parquet) {
-                diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
-                return error.BadArgs;
-            }
-            diagnosticPrint("zpq query --spine: remote output URLs are not supported yet: {s}\n", .{path});
-            return error.UnsupportedFormat;
-        }
-    }
-    if (fmt == .arrow) {
-        diagnosticPrint("zpq query --spine: --format arrow is not supported yet\n", .{});
-        return error.UnsupportedFormat;
-    }
-
-    const refused: ?[]const u8 =
-        if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
-    if (refused) |flag| {
-        diagnosticPrint("zpq query --spine: {s} is not supported yet\n", .{flag});
-        return error.UnsupportedQuery;
+    try options.checkTogether();
+    const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
+    switch (try zpq.route.choose(asked, options.gaps(), diag)) {
+        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, diag) else unreachable,
+        .today => return runParsed(init, &options, diag, arena),
     }
 }
 
 fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, diag: *Diag) !void {
-    try rejectUnsupportedSpineOptions(options);
     const env = init.minimal.environ;
-    const fmt = options.format orelse if (options.output != null and !std.mem.eql(u8, options.output.?, "-"))
-        CliFormat.parquet
-    else
-        CliFormat.jsonl;
     var csv_opts = options.csv;
     csv_opts.nulls = options.csv_nulls.items;
     csv_opts.types = options.csv_types.items;
@@ -950,12 +970,12 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         } else null,
         .limit = options.limit,
         .output = options.output,
-        .format = switch (fmt) {
+        .format = switch (options.outputFormat()) {
             .jsonl => .jsonl,
             .json => .json,
             .csv => .csv,
             .parquet => .parquet,
-            .arrow => unreachable,
+            .arrow => unreachable, // a gap
         },
         .codec = options.codec,
         .fsync = options.fsync,
@@ -986,33 +1006,6 @@ fn runParsed(
     var column_schemas: engine.join.LocalSchemas = .{ .arena = arena, .ctx = ctx };
     defer column_schemas.deinit();
     const eff_threads = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
-    if (options.query != null) {
-        if (options.inputs_raw.items.len > 0) {
-            diagnosticPrint("zpq query: cannot specify input files on the command line when using --query\n", .{});
-            return error.BadArgs;
-        }
-        if (options.select != null or options.aggregate != null or options.filter != null or options.columns_csv != null or options.group_by != null or options.column_order != null) {
-            diagnosticPrint("zpq query: --query is mutually exclusive with --select / --aggregate / --filter / --columns / --group-by / --column-order\n", .{});
-            return error.BadArgs;
-        }
-    } else {
-        if (options.inputs_raw.items.len == 0) {
-            diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
-            return error.BadArgs;
-        }
-        if (options.aggregate != null and (options.select != null or options.columns_csv != null)) {
-            diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (options.group_by != null and (options.select != null or options.columns_csv != null)) {
-            diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
-            return error.BadArgs;
-        }
-        if (options.column_order != null and options.group_by == null) {
-            diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
-            return error.BadArgs;
-        }
-    }
     const max_memory = options.max_memory;
     const query: ?[]const u8 = if (comptime build_options.enable_sql) if (options.query) |q| blk: {
         // A prebuilt plan was staged already: its query text is the user's, and is not dispatched again.
@@ -1056,10 +1049,6 @@ fn runParsed(
         if (outcome.handled) return;
         break :blk outcome.query;
     } else null else options.query;
-    if (options.bloom_filters.items.len > 0 and output == null) {
-        diagnosticPrint("zpq query: --bloom-filter requires --output\n", .{});
-        return error.BadArgs;
-    }
     const q: Query = .{ .init = init, .options = options, .diag = diag, .arena = arena };
     const q_str = query orelse return execute(q, null);
     // The SQL frontend is an opt-in build feature. When compiled out (`-Dsql=false`, or any Lambda build)
@@ -1125,7 +1114,6 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     const cache = options.cache;
     const fast_levels = options.fast_levels;
     const unordered = options.unordered;
-    const format = options.format;
     const summary = options.summary;
     var limit = options.limit;
     const row_group = options.row_group;
@@ -1174,10 +1162,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             return error.BadArgs;
         }
     };
-    const fmt = format orelse if (output != null and !std.mem.eql(u8, output.?, "-"))
-        CliFormat.parquet
-    else
-        CliFormat.jsonl;
+    const fmt = options.outputFormat();
 
     // Fast path for staged intermediate outputs targeting `mem_store` (zero scratch files created on disk).
     if (options.mem_capture_key) |cap_key| if (options.mem_store) |store| if (!explain and fmt == .parquet and aggregate == null and group_by == null) {
@@ -1247,10 +1232,6 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     const to_stdout = output == null or std.mem.eql(u8, output.?, "-");
     if (bloom_filters.items.len > 0 and (fmt != .parquet or limit != null or result_order.offset != 0)) {
         diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
-        return error.BadArgs;
-    }
-    if (!explain and fmt != .parquet and output != null and zpq.core.remote_url.isRemoteUrl(output.?)) {
-        diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
         return error.BadArgs;
     }
     if (!explain and (fmt == .parquet or fmt == .arrow) and to_stdout and try std.Io.File.stdout().isTty(io)) {
@@ -2279,185 +2260,131 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
     if (failures != 0) return error.InspectionFailed;
 }
 
-test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and flags" {
-    const base: QueryOptions = .{ .spine = true, .query = "SELECT 1" };
-    // Accepted combinations: jsonl, json, csv, parquet to stdout (-o - or omitted) and local files (no extension inference)
-    try rejectUnsupportedSpineOptions(&base);
-    for ([_]CliFormat{ .jsonl, .json, .csv, .parquet }) |fmt| {
-        var o = base;
-        o.format = fmt;
-        try rejectUnsupportedSpineOptions(&o);
-        o.output = "-";
-        try rejectUnsupportedSpineOptions(&o);
-        o.output = "out.answer";
-        try rejectUnsupportedSpineOptions(&o);
-    }
-    for ([_][]const u8{ "-", "out.parquet", "out.PARQUET", "out.csv", "out.json", "out.jsonl", "out.ndjson", "out.answer" }) |out| {
-        var o = base;
-        o.output = out;
-        try rejectUnsupportedSpineOptions(&o);
-    }
-    {
-        var o = base;
-        defer o.deinit(std.testing.allocator);
-        o.output = "out.parquet";
-        o.fsync = false;
-        o.parallelism = 4;
-        o.max_memory = 1024 * 1024;
-        o.max_expression_depth = 500;
-        o.explain = true;
-        o.summary = true;
-        o.scan_all = true;
-        o.unordered = true;
-        o.cache = true;
-        o.fast_levels = true;
-        o.limit = 10;
-        o.input_format = .csv;
-        o.csv.delimiter = '|';
-        o.csv.header = false;
-        o.csv.strict = true;
-        try o.csv_nulls.append(std.testing.allocator, "NA");
-        try o.csv_types.append(std.testing.allocator, .{ .column = "x", .type = .{} });
-        try rejectUnsupportedSpineOptions(&o);
-    }
+test "what can't be asked for together is refused before an engine is chosen" {
+    const gpa = std.testing.allocator;
+    const sql: QueryOptions = .{ .query = "SELECT 1" };
+    var flags: QueryOptions = .{};
+    defer flags.deinit(gpa);
+    try std.testing.expectError(error.BadArgs, flags.checkTogether());
+    try flags.inputs_raw.append(gpa, "a.parquet");
+    var bloom = sql;
+    defer bloom.bloom_filters.deinit(gpa);
+    try bloom.bloom_filters.append(gpa, try engine.BloomSpec.parse("k"));
 
-    // Mutual exclusion & missing SQL
-    {
-        var o = base;
-        o.filter = "x = 1";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+    const Case = struct { base: QueryOptions, set: []const []const u8, fails: ?anyerror = null };
+    for ([_]Case{
+        .{ .base = sql, .set = &.{} },
+        .{ .base = sql, .set = &.{ "output=out.answer", "format=csv" } },
+        .{ .base = sql, .set = &.{"output=s3://b/k.parquet"} },
+        .{ .base = sql, .set = &.{"filter"}, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{"select"}, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{"columns_csv"}, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{"aggregate"}, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{"group_by"}, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{"column_order"}, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{"query=SELECT 1"}, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{ "filter", "columns_csv" } },
+        .{ .base = flags, .set = &.{ "select", "columns_csv" }, .fails = error.AggregateMutexWithSelect },
+        .{ .base = flags, .set = &.{ "aggregate", "select" }, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{ "aggregate", "columns_csv" }, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{ "group_by", "select" }, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{ "group_by", "columns_csv" }, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{"column_order"}, .fails = error.BadArgs },
+        .{ .base = flags, .set = &.{ "column_order", "group_by", "aggregate" } },
+        .{ .base = bloom, .set = &.{}, .fails = error.BadArgs },
+        .{ .base = bloom, .set = &.{"output=out.parquet"} },
+        .{ .base = sql, .set = &.{ "output=az://c/k.csv", "format=csv" }, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{ "output=s3://b/k.json", "format=json" }, .fails = error.BadArgs },
+        .{ .base = sql, .set = &.{ "output=abfs://c@a/k", "format=jsonl" }, .fails = error.BadArgs },
+    }) |case| {
+        var o = case.base;
+        for (case.set) |set| {
+            const name, const value = std.mem.cutScalar(u8, set, '=') orelse .{ set, "x" };
+            inline for (.{ "query", "output", "filter", "select", "columns_csv", "aggregate", "group_by", "column_order" }) |field| {
+                if (std.mem.eql(u8, name, field)) @field(o, field) = value;
+            }
+            if (std.mem.eql(u8, name, "format")) o.format = std.meta.stringToEnum(CliFormat, value).?;
+        }
+        if (case.fails) |err| try std.testing.expectError(err, o.checkTogether()) else try o.checkTogether();
     }
-    {
-        var o = base;
-        defer o.deinit(std.testing.allocator);
-        try o.inputs_raw.append(std.testing.allocator, "a.parquet");
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        const o: QueryOptions = .{ .spine = true };
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o: QueryOptions = .{ .spine = true, .filter = "x = 1" };
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        defer o.deinit(std.testing.allocator);
-        try o.inputs_raw.append(std.testing.allocator, "a.parquet");
-        try rejectUnsupportedSpineOptions(&o);
-        o.columns_csv = "x";
-        o.limit = 5;
-        try rejectUnsupportedSpineOptions(&o);
-        o.select = "x AS y";
-        try std.testing.expectError(error.AggregateMutexWithSelect, rejectUnsupportedSpineOptions(&o));
-        o.columns_csv = null;
-        o.aggregate = "count(*)";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.select = null;
-        o.columns_csv = "x";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.columns_csv = null;
-        o.aggregate = null;
-        o.group_by = "x";
-        o.select = "x";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.select = null;
-        o.columns_csv = "x";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.columns_csv = null;
-        o.group_by = null;
-        o.column_order = "x";
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.group_by = "x";
-        try rejectUnsupportedSpineOptions(&o);
-    }
+}
 
-    // Remote output & Arrow format
-    for ([_][]const u8{ "s3://b/k.parquet", "az://c/k.parquet", "abfs://c@a/k.parquet" }) |bad_out| {
-        var o = base;
-        o.output = bad_out;
-        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
-        o.format = .csv;
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.format = .json;
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.format = .jsonl;
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-    }
+test "each option that is a gap is told as that one and no other" {
+    const gpa = std.testing.allocator;
+    const Gaps = zpq.route.Gaps;
+    // None of these is one. That a file's name ends in .csv says nothing: only --format does.
     {
-        var o = base;
-        o.format = .arrow;
-        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
-        o.output = "out.arrow";
-        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
+        var o: QueryOptions = .{
+            .query = "SELECT 1",
+            .fsync = false,
+            .parallelism = 4,
+            .max_memory = 1 << 20,
+            .max_expression_depth = 500,
+            .explain = true,
+            .summary = true,
+            .scan_all = true,
+            .unordered = true,
+            .cache = true,
+            .fast_levels = true,
+            .limit = 10,
+            .input_format = .csv,
+            .codec = .ZSTD,
+        };
+        defer o.deinit(gpa);
+        try o.csv_nulls.append(gpa, "NA");
+        for ([_]?[]const u8{ null, "-", "out.parquet", "out.csv", "out.answer" }) |output| {
+            for ([_]?CliFormat{ null, .jsonl, .json, .csv, .parquet }) |format| {
+                o.output = output;
+                o.format = format;
+                const want: Gaps = if (o.outputFormat() == .parquet) .initOne(.parquet_not_copied) else .empty;
+                try std.testing.expectEqual(want, o.gaps());
+            }
+        }
     }
+    for (std.enums.values(zpq.route.Gap)) |gap| {
+        var o: QueryOptions = .{ .output = "out.parquet" };
+        defer o.deinit(gpa);
+        try o.inputs_raw.append(gpa, "in.parquet");
+        try std.testing.expectEqual(Gaps.empty, o.gaps()); // a plain copy
+        switch (gap) {
+            .fanout_command, .fan_out, .request_without_sql, .row_groups => continue, // no option of a query
+            .remote_output => o.output = "s3://b/k.parquet",
+            .arrow => o.format = .arrow,
+            .parquet_version => o.parquet_version = .v1,
+            .compress_priority => o.compress_priority = .speed,
+            .row_group_size => o.row_group.rows = 1024,
+            .row_group_bytes => o.row_group.bytes = 1 << 20,
+            .no_bloom_filters => o.bloom_filters_enabled = false,
+            .bloom_filter => try o.bloom_filters.append(gpa, try engine.BloomSpec.parse("k")),
+            .trust_stats => o.trust_stats = true,
+            .profile => o.profile_out.trace_path = "trace.json",
+            .profile_summary => o.profile_out.summary = .json,
+            .stage_timestamps => o.stage_timestamps = true,
+            .parquet_not_copied => o.filter = "id < 3",
+        }
+        try o.checkTogether();
+        try std.testing.expectEqual(Gaps.initOne(gap), o.gaps());
+    }
+    for ([_][]const u8{ "az://c/k.parquet", "abfs://c@a/k.parquet" }) |output| {
+        const o: QueryOptions = .{ .output = output };
+        try std.testing.expectEqual(Gaps.initOne(.remote_output), o.gaps());
+    }
+    for ([_][]const u8{ "in.csv", "IN.CSV" }) |path| {
+        var o: QueryOptions = .{ .output = "out.parquet" };
+        defer o.deinit(gpa);
+        try o.inputs_raw.append(gpa, path);
+        try std.testing.expectEqual(Gaps.initOne(.parquet_not_copied), o.gaps());
+    }
+}
 
-    // --codec is supported for all output codecs (and accepted/ignored on text formats, matching today's CLI)
-    for ([_]schema.CompressionCodec{ .SNAPPY, .ZSTD, .GZIP, .LZ4_RAW, .UNCOMPRESSED }) |c| {
-        var o = base;
-        o.codec = c;
-        try rejectUnsupportedSpineOptions(&o);
+test "what an engine refuses or can't do exits with 2 before a query runs, and with 1 once it does" {
+    for ([_]anyerror{
+        error.UnsupportedQuery, error.UnsupportedFormat, error.UnsupportedColumn,
+        error.UnsupportedStep,  error.InputOutputSame,   error.OutputNotRegular,
+    }) |err| {
+        try std.testing.expectEqual(@as(u8, 2), queryExitCode(err, false));
+        try std.testing.expectEqual(@as(u8, 1), queryExitCode(err, true));
     }
-
-    // Every still-unimplemented option refused with UnsupportedQuery (or BadArgs for --bloom-filter without -o)
-    {
-        var o = base;
-        o.parquet_version = .v1;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.compress_priority = .speed;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.row_group.rows = 1024;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.row_group.bytes = 1024 * 1024;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.bloom_filters_enabled = false;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        defer o.deinit(std.testing.allocator);
-        try o.bloom_filters.append(std.testing.allocator, try engine.BloomSpec.parse("k"));
-        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
-        o.output = "out.parquet";
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.trust_stats = true;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.profile_out.trace_path = "trace.json";
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.profile_out.summary = .json;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    {
-        var o = base;
-        o.stage_timestamps = true;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.UnsupportedQuery, false));
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.UnsupportedFormat, false));
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.UnsupportedColumn, false));
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.UnsupportedStep, false));
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.InputOutputSame, false));
-    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.OutputNotRegular, false));
-    try std.testing.expectEqual(@as(u8, 1), queryExitCode(error.UnsupportedQuery, true));
 }
 
 test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
@@ -2711,26 +2638,17 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
 
     // 1. `zpq query --spine -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
     {
-        var o: QueryOptions = .{
-            .spine = true,
+        const o: QueryOptions = .{
             .query = "SELECT * FROM 'az://c/p.parquet'",
             .output = "az://c/o.parquet?" ++ sas,
         };
+        var diag: Diag = .{};
+        try std.testing.expectError(error.UnsupportedQuery, zpq.route.choose(.spine, o.gaps(), &diag));
         machine_diagnostics = false;
         StderrCap.len = 0;
-        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/o.parquet") != null);
+        zpq.frontend.queryError(error.UnsupportedQuery, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "Output to S3 or Azure") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
-
-        // And with `--summary=json`, `message` also hides the signature.
-        machine_diagnostics = true;
-        diagnostic_len = 0;
-        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
-        var json_aw: std.Io.Writer.Allocating = .init(gpa);
-        defer json_aw.deinit();
-        try emitErrorTo(&json_aw.writer, error.UnsupportedFormat);
-        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), "az://c/o.parquet") != null);
-        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
     }
 
     // 2. `ZPQ_WINDOW_TRACE=1` with a window function over a signed Azure URL hides the SAS in stderr trace.

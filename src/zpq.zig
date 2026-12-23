@@ -128,6 +128,7 @@ pub const core = struct {
 };
 
 pub const frontend = @import("frontend.zig");
+pub const route = @import("frontend/route.zig");
 pub const engine = @import("engine.zig");
 pub const spine = if (@import("build_options").enable_sql) @import("spine/query.zig") else struct {};
 pub const clock = @import("clock.zig");

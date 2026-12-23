@@ -205,7 +205,8 @@ const Lane = struct {
         while (l.whole < l.held.items.len) {
             const rest = l.held.items[l.whole..];
             const last = l.read == l.len;
-            const p = Page.read(rest) catch return if (last) error.BadPageHeader else rest.len; // twice as much
+            // Not all of a header, it seems: twice as much then, or what there is.
+            const p = Page.read(rest) catch return if (last) error.BadPageHeader else @min(rest.len, l.len - l.read);
             if (p.size > rest.len) return if (last) error.UnexpectedEndOfChunk else p.size - rest.len;
             if (p.dictionary) {
                 if (l.whole != 0 or l.first != 0) return error.UnexpectedPage;
@@ -322,3 +323,42 @@ const Page = struct {
         };
     }
 };
+
+test "spine read: the last page is found wherever a read ended in its header" {
+    const t = std.testing;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    // Its payload is shorter than its header, so what is left can be less than what has arrived.
+    for ([_]i32{ 30, 1 }) |size| {
+        var w: thrift.Writer = .init(t.allocator);
+        defer w.deinit();
+        const h: schema.PageHeader = .{
+            .type = .DATA_PAGE,
+            .uncompressed_page_size = size,
+            .compressed_page_size = size,
+            .crc = null,
+            .dictionary_page_header = null,
+            .data_page_header_v2 = null,
+            .data_page_header = .{
+                .num_values = 5,
+                .encoding = .RLE_DICTIONARY,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        };
+        try h.write(&w);
+        try out.appendSlice(t.allocator, w.buffer.items);
+        try out.appendNTimes(t.allocator, 0, @intCast(size));
+    }
+    for (1..out.items.len + 1) |first| {
+        var l: Lane = .{ .start = 0, .len = out.items.len, .page = first };
+        defer l.held.deinit(t.allocator);
+        try l.reach(t.allocator, .{ .mapped = out.items }, 0, first);
+        try l.reach(t.allocator, .{ .mapped = out.items }, 9, first);
+        try t.expectEqual(10, l.first + l.rows);
+        // A chunk that does end there is still an error.
+        var cut: Lane = .{ .start = 0, .len = out.items.len - 1, .page = first };
+        defer cut.held.deinit(t.allocator);
+        try t.expectError(error.UnexpectedEndOfChunk, cut.reach(t.allocator, .{ .mapped = out.items }, 9, first));
+    }
+}

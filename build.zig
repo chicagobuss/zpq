@@ -1010,7 +1010,7 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
     const cases = [_]struct { name: []const u8, says: []const u8 }{
         .{ .name = "stops_the_phase_from_its_middle", .says = "expected type '?noreturn', found 'u64'" },
         .{ .name = "has_more_but_no_way_to_ask", .says = "cannot initialize union field with uninstantiable type 'noreturn'" },
-        .{ .name = "hands_out_rows_while_draining", .says = "expected type 'anyerror!contract.Drained'" },
+        .{ .name = "hands_out_rows_while_draining", .says = "cannot cast into error union payload 'contract.Drained'" },
         .{ .name = "drains_in_the_middle_of_a_phase", .says = "only a keeper drains" },
     };
     for (cases) |case| {
@@ -1022,7 +1022,7 @@ fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Buil
             .optimize = .Debug,
             .imports = &.{.{ .name = "case", .module = options.createModule() }},
         }) });
-        object.expect_errors = .{ .stderr_contains = case.says };
+        object.expect_errors = .{ .contains = case.says };
         tests.dependOn(&object.step);
     }
 }

@@ -593,6 +593,12 @@ pub const Part = struct {
                 .wide => totals_of.decMeanWide(part.total(.wide, answer.of, group).*, dm.shift, dm.narrow),
                 else => unreachable,
             },
+            .quantile => |q| switch (keep) {
+                .quantile_int => part.total(.quantile_int, answer.of, group).at(q),
+                .quantile_wide => part.total(.quantile_wide, answer.of, group).at(q),
+                .quantile_double => part.total(.quantile_double, answer.of, group).at(q),
+                else => unreachable,
+            },
         };
     }
 
@@ -747,7 +753,7 @@ pub const Part = struct {
         rests: []const distinct.Rest(lane),
     ) !void {
         for (spec.totals) |which| switch (part.layout.totals[which].keep) {
-            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => unreachable,
+            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double => unreachable,
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 if (Arg != void and Arg != rows.Of(lane)) unreachable;
@@ -850,6 +856,11 @@ pub const Part = struct {
         part.sorted = try part.a.alloc(u32, part.len());
         for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
         std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);
+        for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| if (@hasDecl(totals_of.Of(keep), "finish")) {
+                for (0..part.len()) |group| try part.total(keep, which, group).finish(part.a);
+            },
+        };
         for (part.layout.answers) |answer| {
             const can_fail = answer.as == .dec_mean or
                 (answer.as == .itself and part.layout.totals[answer.of].keep == .wide);

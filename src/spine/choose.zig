@@ -762,6 +762,22 @@ const Planner = struct {
                 });
                 answer.* = .{ .of = of, .as = .itself };
             },
+            .quantile_cont => {
+                const arg_id = call.arg orelse return error.UnsupportedAggregate;
+                if (call.distinct) return error.UnsupportedAggregate;
+                const keep: @FieldType(c.Total, "keep") = switch (p.programs.of(arg_id).field.lane()) {
+                    .int => .quantile_int,
+                    .wide => .quantile_wide,
+                    .double => .quantile_double,
+                    .boolean, .bytes => return error.UnsupportedAggregate,
+                };
+                const of = try addTotal(&totals, p.arena, .{
+                    .keep = keep,
+                    .arg = arg_id,
+                    .filter = call.filter,
+                });
+                answer.* = .{ .of = of, .as = .{ .quantile = call.param } };
+            },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }

@@ -420,11 +420,12 @@ pub const WindowTotal = struct {
     as: @FieldType(Answer, "as") = .itself,
 };
 pub const Call = struct {
-    kind: enum { count, sum, min, max, avg, arg_min, arg_max, approx_count_distinct },
+    kind: enum { count, sum, min, max, avg, arg_min, arg_max, approx_count_distinct, quantile_cont },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
     distinct: bool = false,
+    param: f64 = 0, // quantile q in [0, 1] for quantile_cont
 };
 /// Output columns are keys then calls, each in declaration order.
 pub const Grouping = struct {
@@ -470,6 +471,9 @@ pub const Total = struct {
         hll_f32,
         hll_f64,
         hll_bytes,
+        quantile_int,
+        quantile_wide,
+        quantile_double,
     },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
@@ -489,6 +493,8 @@ pub const Answer = struct {
         mean,
         /// Exact rounded decimal mean (`shift` extra fractional digits, `narrow` if result precision <= 18).
         dec_mean: struct { shift: u8, narrow: bool },
+        /// Continuous quantile at `q` in `[0, 1]` from a sorted `quantile_*` total.
+        quantile: f64,
     } = .itself,
 };
 pub const GroupPlan = struct {

@@ -1778,6 +1778,24 @@ const Binder = struct {
             call_texts: *std.ArrayList([]const u8),
             /// What is walked through, as it was written.
             within: []const u8 = "",
+            arg_cache: std.StringHashMapUnmanaged(c.ProgramId) = .empty,
+            filter_cache: std.StringHashMapUnmanaged(c.ProgramId) = .empty,
+
+            fn bindArg(r: *@This(), expr: *Node) !c.ProgramId {
+                const key = try r.b.textOf(expr);
+                if (r.arg_cache.get(key)) |cached| return cached;
+                const id = try r.b.value(r.input, expr);
+                try r.arg_cache.put(r.b.arena, key, id);
+                return id;
+            }
+
+            fn bindFilter(r: *@This(), f_node: *Node) !c.ProgramId {
+                const key = try r.b.textOf(f_node);
+                if (r.filter_cache.get(key)) |cached| return cached;
+                const id = try r.b.condition(r.input, f_node);
+                try r.filter_cache.put(r.b.arena, key, id);
+                return id;
+            }
 
             fn ungrouped(r: *@This(), node: *Node) anyerror {
                 const name = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
@@ -1806,7 +1824,7 @@ const Binder = struct {
                     if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
                 }
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
-                const added = try r.b.callOf(r.input, call, called);
+                const added = try r.b.callOfWith(r.input, call, called, r);
                 try r.out.append(r.b.arena, added.field);
                 try r.calls.append(r.b.arena, added.call);
                 try r.call_texts.append(r.b.arena, text);
@@ -1989,16 +2007,23 @@ const Binder = struct {
         return made;
     }
 
+    const BoundCall = struct { call: c.Call, field: c.Field };
+
     /// An aggregate over rows of `input`, and what its answer is. The same for groups and for windows.
-    fn callOf(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8) !struct { call: c.Call, field: c.Field } {
-        var arg: ?c.ProgramId = if (of.arg) |expr| try b.value(input, expr) else null;
-        const arg2: ?c.ProgramId = if (of.arg2) |expr| try b.value(input, expr) else null;
-        const only: ?c.ProgramId = if (of.filter) |node| try b.condition(input, node) else null;
+    fn callOf(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8) !BoundCall {
+        return b.callOfWith(input, of, called, null);
+    }
+
+    fn callOfWith(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8, cache: anytype) !BoundCall {
+        const has_cache = @TypeOf(cache) != @TypeOf(null);
+        var arg: ?c.ProgramId = if (of.arg) |expr| (if (has_cache) try cache.bindArg(expr) else try b.value(input, expr)) else null;
+        const arg2: ?c.ProgramId = if (of.arg2) |expr| (if (has_cache) try cache.bindArg(expr) else try b.value(input, expr)) else null;
+        const only: ?c.ProgramId = if (of.filter) |node| (if (has_cache) try cache.bindFilter(node) else try b.condition(input, node)) else null;
         const diag = b.programs.diag;
         const rules = b.programs.rules;
         const arg_meaning: c.Meaning = if (arg) |id| b.programs.of(id).field.meaning else c.Meaning.int64;
         // A sum of nothing but NULLs still has a type.
-        if (arg_meaning == .null_only and (of.kind == .sum or of.kind == .avg)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
+        if (arg_meaning == .null_only and (of.kind == .sum or of.kind == .avg or of.kind == .quantile_cont)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
         const meaning: c.Meaning = switch (of.kind) {
             .count => meaning: {
                 if (of.distinct and arg_meaning == .interval) {
@@ -2031,9 +2056,13 @@ const Binder = struct {
                 try checkAggTypes(diag, "approx_count_distinct", .approx_count_distinct, arg_prog, null);
                 break :blk c.Meaning.int64;
             },
+            .quantile_cont => blk: {
+                try checkAggTypes(diag, "quantile_cont", .quantile, b.programs.of(arg.?), null);
+                break :blk c.Meaning.float64;
+            },
         };
         return .{
-            .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct },
+            .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param },
             .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count },
         };
     }
@@ -3096,6 +3125,26 @@ const Binder = struct {
         const f = try b.parts(node.u.function, &.{ "name", "args", "distinct", "filter" });
         const args = list(f.args);
         const is_distinct = f.distinct != 0;
+        if (entry.kind == .quantile_cont) {
+            if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
+            const q: f64 = if (entry.is_median) blk: {
+                if (args.len != 1) return error.WrongArity;
+                break :blk 0.5;
+            } else blk: {
+                if (args.len != 2) return error.WrongArity;
+                const val = extractQuantileQ(args[1]) orelse return error.UnsupportedAggType;
+                if (!(val >= 0 and val <= 1)) return error.UnsupportedAggType;
+                break :blk if (val == 0) 0.0 else val;
+            };
+            if (is_distinct) return error.DistinctNotSupported;
+            return .{
+                .kind = .quantile_cont,
+                .arg = args[0],
+                .filter = f.filter,
+                .distinct = false,
+                .param = q,
+            };
+        }
         if (entry.kind == .approx_count_distinct) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len != 1) return error.WrongArity;
@@ -3201,11 +3250,13 @@ const Aggregate = struct {
     filter: ?*Node = null,
     distinct: bool = false,
     boolean_only: bool = false,
+    param: f64 = 0,
 };
 
 const AggEntry = struct {
     kind: @FieldType(c.Call, "kind"),
     boolean_only: bool = false,
+    is_median: bool = false,
 };
 
 /// Every aggregate function by name. Null for those that no step computes yet.
@@ -3225,8 +3276,8 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "stddev_samp", null },
     .{ "stddev_pop", null },
     .{ "approx_count_distinct", AggEntry{ .kind = .approx_count_distinct } },
-    .{ "median", null },
-    .{ "quantile_cont", null },
+    .{ "median", AggEntry{ .kind = .quantile_cont, .is_median = true } },
+    .{ "quantile_cont", AggEntry{ .kind = .quantile_cont } },
     .{ "string_agg", null },
     .{ "group_concat", null },
     .{ "listagg", null },
@@ -3292,10 +3343,28 @@ fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, v
     } };
 }
 
+fn extractQuantileQ(node: *const Node) ?f64 {
+    var sign: f64 = 1.0;
+    var cur = node;
+    if (cur.kind == lp.LP_EXPR_UNARY_OP) {
+        switch (cur.u.unary.op) {
+            lp.LP_UOP_MINUS => sign = -1.0,
+            lp.LP_UOP_PLUS => {},
+            else => return null,
+        }
+        cur = cur.u.unary.operand;
+    }
+    const mag: f64 = switch (cur.kind) {
+        lp.LP_EXPR_LITERAL_INT, lp.LP_EXPR_LITERAL_FLOAT => std.fmt.parseFloat(f64, std.mem.span(cur.u.literal.value)) catch return null,
+        else => return null,
+    };
+    return sign * mag;
+}
+
 const AggRefusal = struct {
-    func: enum { arg_minmax, approx_count_distinct },
+    func: enum { arg_minmax, approx_count_distinct, quantile },
     role: enum { arg, val, either },
-    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only },
+    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only, float32_any, temporal, bytes_any },
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
@@ -3314,6 +3383,13 @@ const agg_type_refusals = [_]AggRefusal{
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .uuid, .err = .unsupported_agg },
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .float16, .err = .unsupported_agg },
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .null_only, .err = .unsupported_agg },
+    .{ .func = .quantile, .role = .arg, .kind = .interval, .err = .interval_mismatch },
+    .{ .func = .quantile, .role = .arg, .kind = .int96, .err = .int96_mismatch },
+    .{ .func = .quantile, .role = .arg, .kind = .float32_any, .err = .unsupported_agg },
+    .{ .func = .quantile, .role = .arg, .kind = .decimal, .err = .unsupported_agg },
+    .{ .func = .quantile, .role = .arg, .kind = .temporal, .err = .unsupported_agg },
+    .{ .func = .quantile, .role = .arg, .kind = .boolean, .err = .unsupported_agg },
+    .{ .func = .quantile, .role = .arg, .kind = .bytes_any, .err = .unsupported_agg },
 };
 
 fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Program) bool {
@@ -3330,6 +3406,9 @@ fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Pr
         .uuid => m == .uuid,
         .float16 => m == .float and m.float == .f16,
         .null_only => m == .null_only,
+        .float32_any => (m == .float and m.float != .f64) or (prog.does == .value and prog.does.value.involvesFloat()),
+        .temporal => m == .date or m == .time or m == .timestamp,
+        .bytes_any => m == .text or m == .binary or m == .uuid,
     };
 }
 

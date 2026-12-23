@@ -35,7 +35,7 @@ comptime {
     // Adding a field to any plan/call struct must update the shared program visitor below.
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
-    std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 5);
+    std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 6);
     std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
@@ -333,6 +333,7 @@ pub const Programs = struct {
             .arg2 = try forEachOptId(.map, call.arg2, .{ .input = .first, .wants = .value }, cb),
             .filter = try forEachOptId(.map, call.filter, .{ .input = .first }, cb),
             .distinct = call.distinct,
+            .param = call.param,
         };
         return out;
     }

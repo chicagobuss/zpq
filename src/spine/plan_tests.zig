@@ -1592,8 +1592,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
-        .{ "SELECT median(a) AS m FROM t", "median" },
-        .{ "SELECT quantile_cont(a, 0.5) AS m FROM t", "quantile_cont" },
         .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
         .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
         .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
@@ -2874,7 +2872,6 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
         "avg_state(v)",
         "var_samp(v)",
         "stddev_pop(v)",
-        "median(v)",
         "string_agg(s, ',')",
     }) |agg_spec| {
         diag = .{};
@@ -4195,10 +4192,10 @@ test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain,
         if (step.op == .group) found_group = step.op.group;
     }
     const gp = found_group.?;
-    // `arg_max(g, i)` and `dup` share the same SQL call slot; `max_by(g, i)` has distinct call text and ProgramIds.
+    // `arg_max(g, i)` and `dup` share one SQL call slot, and `max_by(g, i)` shares the same `(arg, arg2)` ProgramIds via `arg_cache`.
     try t.expectEqual(@as(usize, 6), gp.answers.len);
-    try t.expectEqual(@as(usize, 6), gp.totals.len);
-    try t.expect(gp.answers[0].of != gp.answers[1].of);
+    try t.expectEqual(@as(usize, 5), gp.totals.len);
+    try t.expectEqual(gp.answers[0].of, gp.answers[1].of);
     try t.expect(gp.answers[3].of != gp.answers[4].of);
 
     // Direct `choose.choose` check: `addTotal` shares totals only when `(keep, arg, arg2, filter, distinct)` all match.
@@ -4453,4 +4450,134 @@ test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enf
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT approx_count_distinct(iv) FROM tbl", .{}));
     try t.expectEqualStrings("approx_count_distinct(INTERVAL)", diag.detail.type_mismatch.what.get());
+}
+
+test "plan: median and quantile_cont share one sorted total per argument and filter, and enforce refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "sm", .meaning = c.Meaning.int16, .nullable = true },
+            .{ .name = "ub", .meaning = c.Meaning.uint64, .nullable = true },
+            .{ .name = "v", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "fl", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+        };
+        const conflict_schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "bad", .meaning = c.Meaning.int32, .nullable = true },
+        };
+        const conflict_u: []const c.Source.Unsupported = &.{
+            .{ .column = .of(1), .reason = .{ .mismatch = .{ .type = .int32, .other = 1, .other_type = .text } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "cf")) return .{ .name = "cf", .schema = conflict_schema, .unsupported = conflict_u, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // 9 calls on `sm` share 1 sorted total; `sm + 1` twice shares 1 total; filtered `sm` gets its own total.
+    const sql =
+        \\SELECT
+        \\  median(sm) AS m,
+        \\  quantile_cont(sm, 0) AS q0,
+        \\  quantile_cont(sm, 0.1) AS q1,
+        \\  quantile_cont(sm, 0.25) AS q2,
+        \\  quantile_cont(sm, 0.5) AS q3,
+        \\  quantile_cont(sm, 0.75) AS q4,
+        \\  quantile_cont(sm, 0.9) AS q5,
+        \\  quantile_cont(sm, 1) AS q6,
+        \\  quantile_cont(sm, 0.3333) AS q7,
+        \\  median(sm + 1) AS e0,
+        \\  quantile_cont(sm + 1, 0.25) AS e1,
+        \\  median(sm) FILTER (WHERE id > 0) AS f0
+        \\FROM tbl
+    ;
+    var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+    const out_s = bound.relations[bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 12), out_s.len);
+    for (out_s) |f| {
+        try t.expect(f.meaning.eql(c.Meaning.float64));
+        try t.expect(f.nullable);
+    }
+
+    const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+    var found_group: ?c.GroupPlan = null;
+    for (planned.attempts[0].steps) |step| {
+        if (step.op == .group) found_group = step.op.group;
+    }
+    const gp = found_group.?;
+    try t.expectEqual(@as(usize, 12), gp.answers.len);
+    try t.expectEqual(@as(usize, 3), gp.totals.len);
+    for (0..9) |i| try t.expectEqual(@as(u32, 0), gp.answers[i].of);
+    try t.expectEqual(@as(u32, 1), gp.answers[9].of);
+    try t.expectEqual(@as(u32, 1), gp.answers[10].of);
+    try t.expectEqual(@as(u32, 2), gp.answers[11].of);
+    try t.expectEqual(@as(f64, 0.5), gp.answers[0].as.quantile);
+    try t.expectEqual(@as(f64, 0.3333), gp.answers[8].as.quantile);
+
+    // Explain prints `quantile_cont(..., q)`.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const exp: Explain = .{ .out = &aw.writer, .programs = &programs };
+    try exp.planned(planned);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "quantile_cont(sm, 0.25)") != null);
+
+    // Flags binding works for both median and quantile_cont.
+    const flags = @import("meaning/flags.zig");
+    const fb = try flags.build(a, parse, .{ .inputs = &.{"tbl"}, .aggregate = "median(id), quantile_cont(id, 0.25)" }, &diag);
+    const fb_bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, fb.node, fb.column_set, false);
+    const fb_s = fb_bound.relations[fb_bound.root.index()].schema;
+    try t.expectEqualStrings("median", fb_s[0].name);
+    try t.expectEqualStrings("quantile_cont", fb_s[1].name);
+    try t.expect(fb_s[0].meaning.eql(c.Meaning.float64));
+
+    // `prune` demands `.value`, so a conflicting column triggers SchemaMismatch.
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT median(bad) FROM cf", .{}));
+
+    // Refusals matching today's engine.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT median(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT quantile_cont(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT median(sm, 0.5) FROM tbl", error.WrongArity },
+        .{ "SELECT quantile_cont(sm) FROM tbl", error.WrongArity },
+        .{ "SELECT quantile_cont(sm, -0.25) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT quantile_cont(sm, 1.5) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT quantile_cont(sm, id) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT quantile_cont(sm, 'a') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(fl) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(fl + fl) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(d9) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(dt) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(b) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(s) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT median(DISTINCT sm) FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT median(t96) FROM tbl", error.TypeMismatch },
+        .{ "SELECT quantile_cont(t96, 0.5) FROM tbl", error.TypeMismatch },
+        .{ "SELECT median(iv) FROM tbl", error.TypeMismatch },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT median(t96) FROM tbl", .{}));
+    try t.expectEqualStrings("quantile_cont(INT96)", diag.detail.type_mismatch.what.get());
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT median(iv) FROM tbl", .{}));
+    try t.expectEqualStrings("quantile_cont(INTERVAL)", diag.detail.type_mismatch.what.get());
 }

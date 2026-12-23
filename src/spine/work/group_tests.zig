@@ -2286,3 +2286,215 @@ test "ROLLUP regroup merges approx_count_distinct without mutating donor" {
     const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
     for (0..3) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
 }
+
+test "spine group: median and quantile_cont share one sorted total, match across workers, handle empty/NaN/-0.0, and OOM" {
+    const a = t.allocator;
+    const keys = [_]i64{ 1, 2, 1, 2, 1, 2, 1, 2 };
+    const vals = [_]i64{ 10, 100, 40, 200, 20, 300, 30, 0 }; // row 7 NULL -> g1={10,20,30,40}, g2={100,200,300}
+    const answers = [_]c.Answer{
+        .{ .of = 0, .as = .{ .quantile = 0.0 } },
+        .{ .of = 0, .as = .{ .quantile = 0.25 } },
+        .{ .of = 0, .as = .{ .quantile = 0.5 } },
+        .{ .of = 0, .as = .{ .quantile = 1.0 } },
+    };
+
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const st = try group.start(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "k", .meaning = c.Meaning.int64 },
+                .{ .name = "q0", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q25", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "m", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q1", .meaning = c.Meaning.float64, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .quantile_int, .arg = .of(1) }},
+                .answers = &answers,
+            } },
+        }, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, evaluator);
+        defer st.deinit(st.ctx);
+
+        for (0..4) |seg| {
+            const lo = seg * 2;
+            const hi = lo + 2;
+            const seg_valid: []const u64 = if (seg == 3) &.{0b01} else &.{};
+            const w = st.worker(st.ctx, seg % workers);
+            _ = try w.tile(w.ctx, .{
+                .len = 2,
+                .segment = seg,
+                .columns = &.{
+                    .{ .data = .{ .int = keys[lo..hi] } },
+                    .{ .valid = seg_valid, .data = .{ .int = vals[lo..hi] } },
+                },
+            });
+        }
+        try drain(st, workers);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        // Repeated gather must return identical values.
+        for (0..2) |_| {
+            var brief: std.heap.ArenaAllocator = .init(a);
+            defer brief.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{ 0, 1 }, .{ .allocator = brief.allocator(), .bytes = 0 });
+            try expectValue(.{ .double = 10.0 }, got.columns[1], 0);
+            try expectValue(.{ .double = 17.5 }, got.columns[2], 0);
+            try expectValue(.{ .double = 25.0 }, got.columns[3], 0);
+            try expectValue(.{ .double = 40.0 }, got.columns[4], 0);
+            try expectValue(.{ .double = 100.0 }, got.columns[1], 1);
+            try expectValue(.{ .double = 150.0 }, got.columns[2], 1);
+            try expectValue(.{ .double = 200.0 }, got.columns[3], 1);
+            try expectValue(.{ .double = 300.0 }, got.columns[4], 1);
+        }
+    }
+
+    // Empty/all-NULL returns NULL; mixed -0.0/+0.0/NaN is identical across workers.
+    {
+        const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+        const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+        const dbl_vals = [_]f64{ pos_nan, 0.0, -0.0, neg_nan };
+        const st = try group.start(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "empty_m", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "d0", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "d1", .meaning = c.Meaning.float64, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = &.{},
+                .totals = &.{
+                    .{ .keep = .quantile_int, .arg = .of(0) },
+                    .{ .keep = .quantile_double, .arg = .of(1) },
+                },
+                .answers = &.{
+                    .{ .of = 0, .as = .{ .quantile = 0.5 } },
+                    .{ .of = 1, .as = .{ .quantile = 0.0 } },
+                    .{ .of = 1, .as = .{ .quantile = 1.0 } },
+                },
+            } },
+        }, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, evaluator);
+        defer st.deinit(st.ctx);
+        const w0 = st.worker(st.ctx, 0);
+        _ = try w0.tile(w0.ctx, .{ .len = 2, .segment = 0, .columns = &.{ .{ .valid = &.{0b00}, .data = .{ .int = vals[0..2] } }, .{ .data = .{ .double = dbl_vals[0..2] } } } });
+        const w1 = st.worker(st.ctx, 1);
+        _ = try w1.tile(w1.ctx, .{ .len = 2, .segment = 1, .columns = &.{ .{ .valid = &.{0b00}, .data = .{ .int = vals[2..4] } }, .{ .data = .{ .double = dbl_vals[2..4] } } } });
+        try drain(st, 2);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        var brief: std.heap.ArenaAllocator = .init(a);
+        defer brief.deinit();
+        const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = brief.allocator(), .bytes = 0 });
+        try expectValue(null, got.columns[0], 0);
+        try t.expect(std.math.signbit(got.columns[1].data.double[0]));
+        try t.expectEqual(@as(u64, @bitCast(neg_nan)), @as(u64, @bitCast(got.columns[2].data.double[0])));
+    }
+
+    // OOM during growth/merge/finish across 2 workers.
+    const RunOom = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const st = try group.start(.{
+                .relation = .of(0),
+                .inputs = &.{},
+                .schema = &.{
+                    .{ .name = "k", .meaning = c.Meaning.int64 },
+                    .{ .name = "m", .meaning = c.Meaning.float64, .nullable = true },
+                },
+                .op = .{ .group = .{
+                    .keys = &.{.of(0)},
+                    .totals = &.{.{ .keep = .quantile_int, .arg = .of(1) }},
+                } },
+            }, &.{}, .{ .allocator = alloc, .bytes = 1 << 20 }, 2, evaluator);
+            defer st.deinit(st.ctx);
+            const ks0 = [_]i64{ 1, 2, 1 };
+            const vs0 = [_]i64{ 30, 10, 20 };
+            const ks1 = [_]i64{ 1, 2 };
+            const vs1 = [_]i64{ 40, 50 };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks0 } }, .{ .data = .{ .int = &vs0 } } },
+                .len = 3,
+                .segment = 0,
+            });
+            _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks1 } }, .{ .data = .{ .int = &vs1 } } },
+                .len = 2,
+                .segment = 1,
+            });
+            try drain(st, 2);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 2), tbl.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+test "ROLLUP regroup merges median and quantile_cont without mutating donor" {
+    const a = t.allocator;
+    const lease: c.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+    const ks = [_]i64{ 1, 1, 2, 2, 2, 3 };
+    const vs = [_]i64{ 50, 10, 40, 20, 30, 60 };
+    const tile: c.Tile = .{
+        .len = ks.len,
+        .segment = 0,
+        .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .data = .{ .int = &vs } } },
+    };
+    const fine_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "m", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "q25", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    const coarse_schema: c.Schema = &.{
+        .{ .name = "m", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "q25", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    const totals_spec: []const c.Total = &.{.{ .keep = .quantile_int, .arg = .of(1) }};
+    const coarse_answers: []const c.Answer = &.{
+        .{ .of = 0, .as = .{ .quantile = 0.5 } },
+        .{ .of = 0, .as = .{ .quantile = 0.25 } },
+    };
+
+    const direct = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = coarse_schema,
+        .op = .{ .group = .{ .keys = &.{}, .totals = totals_spec, .answers = coarse_answers } },
+    }, &.{}, lease, 1, evaluator);
+    defer direct.deinit(direct.ctx);
+    _ = try direct.worker(direct.ctx, 0).tile(direct.worker(direct.ctx, 0).ctx, tile);
+    try drain(direct, 1);
+    const want = (try direct.seal(direct.ctx)).sealed.groups;
+
+    const fine = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = fine_schema,
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = coarse_answers, .for_regroup = true } },
+    }, &.{}, lease, 1, evaluator);
+    defer fine.deinit(fine.ctx);
+    _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
+    try drain(fine, 1);
+    const fine_prod = (try fine.seal(fine.ctx)).sealed;
+
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const some: c.Lease = .{ .allocator = arena.allocator(), .bytes = 0 };
+    const before_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
+
+    const coarse = try group.startAgain(.{
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
+        .schema = coarse_schema,
+        .op = .{ .regroup = .{ .groups = .{ .step = .of(0) }, .keys = &.{}, .calls = &.{ 1, 2 } } },
+    }, &.{fine_prod}, lease, 1, evaluator);
+    defer coarse.deinit(coarse.ctx);
+    try drain(coarse, 1);
+    const got = (try coarse.seal(coarse.ctx)).sealed.groups;
+
+    const want_t = try want.gather(want.ctx, &.{0}, some);
+    const got_t = try got.gather(got.ctx, &.{0}, some);
+    try expectValue(rows.value(want_t.columns[0], 0), got_t.columns[0], 0);
+    try expectValue(rows.value(want_t.columns[1], 0), got_t.columns[1], 0);
+
+    const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
+    for (0..3) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
+}

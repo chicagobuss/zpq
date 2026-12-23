@@ -489,6 +489,8 @@ fn fromAgg(arena: std.mem.Allocator, mem: Memory, call: syntax.Aggregate) !*Node
         if (call.func == .max) "bool_or" else "bool_and"
     else if (call.func == .count_distinct)
         "count"
+    else if (call.func == .quantile_cont and call.arg2 == null)
+        "median"
     else
         @tagName(call.func);
 

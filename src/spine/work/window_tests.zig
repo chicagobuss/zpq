@@ -102,7 +102,7 @@ const Window = struct {
                             .boolean => @field(Keep, @tagName(kind) ++ "_bool"),
                             inline else => |own| @field(Keep, @tagName(kind) ++ "_" ++ @tagName(own)),
                         },
-                        .arg_min, .arg_max, .approx_count_distinct => unreachable,
+                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont => unreachable,
                     }, .as = if (one.kind == .avg) .mean else .itself };
                     field.nullable = one.kind != .count;
                     field.meaning = switch (one.kind) {
@@ -110,7 +110,7 @@ const Window = struct {
                         .avg => .float64,
                         .sum => if (lane == .double) .float64 else .int128,
                         .min, .max => from,
-                        .arg_min, .arg_max, .approx_count_distinct => unreachable,
+                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont => unreachable,
                     };
                 },
             }
@@ -267,7 +267,7 @@ fn answerOf(
     const from = plain.columns[arg.index()];
     var count: u64 = 0;
     switch (total.?.keep) {
-        .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => unreachable,
+        .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double => unreachable,
         inline else => |keep| {
             const Kept = totals.Of(keep);
             var sum: Kept = .{};
@@ -294,6 +294,7 @@ fn answerOf(
                     .wide => totals.decMeanWide(sum, mean.shift, mean.narrow),
                     else => unreachable,
                 },
+                .quantile => unreachable,
             };
         },
     }

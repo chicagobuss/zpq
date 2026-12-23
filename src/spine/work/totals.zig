@@ -43,6 +43,9 @@ pub fn Of(comptime keep: Keep) type {
         .hll_f32 => Hll(.f32),
         .hll_f64 => Hll(.f64),
         .hll_bytes => Hll(.bytes),
+        .quantile_int => Quantile(.int),
+        .quantile_wide => Quantile(.wide),
+        .quantile_double => Quantile(.double),
     };
 }
 
@@ -710,6 +713,7 @@ pub fn Moving(comptime keep: Keep) type {
                     .double => unreachable,
                     else => comptime unreachable,
                 },
+                .quantile => unreachable,
             }
         }
 
@@ -1100,6 +1104,174 @@ test "totals: Hll covers all kinds, INT32 -1 vs BIGINT -1, ts_ms overflow, merge
             try d.merge(alloc, &s);
             try d.merge(alloc, &s);
             try t.expectEqual(@as(i64, 4), (try d.value()).?.int);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+fn lessQuantile(_: void, a: f64, b: f64) bool {
+    const na = std.math.isNan(a);
+    const nb = std.math.isNan(b);
+    if (na or nb) {
+        if (na != nb) return nb; // NaNs order last
+        return @as(u64, @bitCast(a)) < @as(u64, @bitCast(b));
+    }
+    if (a < b) return true;
+    if (b < a) return false;
+    return std.math.signbit(a) and !std.math.signbit(b);
+}
+
+/// Collected values for `median` and `quantile_cont`, owned on the attempt lease and sorted once before `seal`.
+/// Uses a strict total order (finite ascending, -0.0 before +0.0, NaNs last by bit pattern) so repeated `at(q)`
+/// calls are infallible and bit-identical across worker counts.
+pub fn Quantile(comptime lane: c.Lane) type {
+    return struct {
+        len: u64 = 0,
+        cap: u64 = 0,
+        ptr: [*]f64 = undefined,
+        _pad: if (@sizeOf(usize) == 4) u32 else u0 = 0,
+
+        const Self = @This();
+        pub const Arg = rows.Of(lane);
+
+        comptime {
+            std.debug.assert(@alignOf(Self) <= @alignOf(u64) and @sizeOf(Self) == 3 * @sizeOf(u64));
+        }
+
+        inline fn toF64(x: Arg) f64 {
+            return switch (lane) {
+                .int, .wide => @floatFromInt(x),
+                .double => x,
+                else => @compileError("unsupported quantile lane"),
+            };
+        }
+
+        pub fn deinit(t: *Self, a: Allocator) void {
+            const old_cap: usize = @intCast(t.cap);
+            if (old_cap > 0) a.free(t.ptr[0..old_cap]);
+            t.* = .{};
+        }
+
+        fn reserve(t: *Self, a: Allocator, more: usize) !void {
+            const cur_len: usize = @intCast(t.len);
+            const old_cap: usize = @intCast(t.cap);
+            const need = try std.math.add(usize, cur_len, more);
+            if (need <= old_cap) return;
+            const new_cap = @max(need, @max(@as(usize, 8), old_cap *| 2));
+            const mem = try a.alloc(f64, new_cap);
+            if (cur_len > 0) @memcpy(mem[0..cur_len], t.ptr[0..cur_len]);
+            if (old_cap > 0) a.free(t.ptr[0..old_cap]);
+            t.ptr = mem.ptr;
+            t.cap = new_cap;
+        }
+
+        pub fn add(t: *Self, a: Allocator, x: Arg) !void {
+            try t.reserve(a, 1);
+            const i: usize = @intCast(t.len);
+            t.ptr[i] = toF64(x);
+            t.len += 1;
+        }
+
+        pub fn addAll(t: *Self, a: Allocator, values: []const Arg) !void {
+            if (values.len == 0) return;
+            try t.reserve(a, values.len);
+            const dst: usize = @intCast(t.len);
+            for (values, 0..) |x, i| t.ptr[dst + i] = toF64(x);
+            t.len += values.len;
+        }
+
+        pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
+            if (more.len == 0) return;
+            const n: usize = @intCast(more.len);
+            try t.reserve(a, n);
+            const dst: usize = @intCast(t.len);
+            @memcpy(t.ptr[dst..][0..n], more.ptr[0..n]);
+            t.len += more.len;
+        }
+
+        pub fn finish(t: *Self, _: Allocator) !void {
+            if (t.len <= 1) return;
+            std.sort.pdq(f64, t.ptr[0..@intCast(t.len)], {}, lessQuantile);
+        }
+
+        pub fn at(t: Self, q: f64) ?rows.Value {
+            if (t.len == 0) return null;
+            const xs = t.ptr[0..@intCast(t.len)];
+            const rn = @as(f64, @floatFromInt(xs.len - 1)) * q;
+            const frn: usize = @intFromFloat(@floor(rn));
+            const crn: usize = @intFromFloat(@ceil(rn));
+            if (frn == crn) return .{ .double = xs[frn] };
+            const d = rn - @as(f64, @floatFromInt(frn));
+            return .{ .double = @mulAdd(f64, xs[frn], 1.0 - d, xs[crn] * d) };
+        }
+
+        pub fn value(t: Self) !?rows.Value {
+            return t.at(0.5);
+        }
+    };
+}
+
+test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and OOM" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // Empty returns NULL.
+    var empty: Quantile(.int) = .{};
+    try t.expectEqual(@as(?rows.Value, null), empty.at(0.5));
+
+    // Int lane with multiple quantiles from one sorted state.
+    var qi: Quantile(.int) = .{};
+    defer qi.deinit(a);
+    try qi.addAll(a, &.{ 9, 1, 5, 3 });
+    try qi.finish(a);
+    try t.expectEqual(@as(f64, 1.0), qi.at(0.0).?.double);
+    try t.expectEqual(@as(f64, 2.5), qi.at(0.25).?.double);
+    try t.expectEqual(@as(f64, 4.0), qi.at(0.5).?.double);
+    try t.expectEqual(@as(f64, 6.0), qi.at(0.75).?.double);
+    try t.expectEqual(@as(f64, 9.0), qi.at(1.0).?.double);
+    try t.expectEqual(@as(f64, 4.0), qi.at(0.5).?.double); // repeatable
+
+    // Wide lane.
+    var qw: Quantile(.wide) = .{};
+    defer qw.deinit(a);
+    try qw.addAll(a, &.{ 30, 10, 20 });
+    try qw.finish(a);
+    try t.expectEqual(@as(f64, 20.0), qw.at(0.5).?.double);
+
+    // Double lane: -0.0 before +0.0, NaNs last ordered by bit pattern (commutative across merge order).
+    const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+    var d1: Quantile(.double) = .{};
+    defer d1.deinit(a);
+    var d2: Quantile(.double) = .{};
+    defer d2.deinit(a);
+    try d1.addAll(a, &.{ pos_nan, 0.0, -0.0, neg_nan });
+    try d2.addAll(a, &.{ -0.0, neg_nan, pos_nan, 0.0 });
+    try d1.finish(a);
+    try d2.finish(a);
+    for ([_]f64{ 0.0, 0.25, 0.5, 0.75, 1.0 }) |q| {
+        const v1 = d1.at(q).?.double;
+        const v2 = d2.at(q).?.double;
+        try t.expectEqual(@as(u64, @bitCast(v1)), @as(u64, @bitCast(v2)));
+    }
+    try t.expect(std.math.signbit(d1.at(0.0).?.double));
+    try t.expect(!std.math.signbit(d1.at(0.25).?.double));
+    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(d1.at(0.75).?.double)));
+    try t.expectEqual(@as(u64, @bitCast(neg_nan)), @as(u64, @bitCast(d1.at(1.0).?.double)));
+
+    // Const-donor merge and OOM.
+    const RunOom = struct {
+        fn run(alloc: Allocator) !void {
+            var dst: Quantile(.int) = .{};
+            defer dst.deinit(alloc);
+            var donor: Quantile(.int) = .{};
+            defer donor.deinit(alloc);
+            try dst.addAll(alloc, &.{ 10, 2, 8 });
+            try donor.addAll(alloc, &.{ 4, 6, 12 });
+            try dst.merge(alloc, &donor);
+            try dst.finish(alloc);
+            try t.expectEqual(@as(f64, 7.0), dst.at(0.5).?.double);
+            try t.expectEqual(@as(u64, 3), donor.len);
         }
     };
     try t.checkAllAllocationFailures(a, RunOom.run, .{});

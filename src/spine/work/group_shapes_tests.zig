@@ -777,3 +777,137 @@ test "spine group: approx_count_distinct matches across tile shapes, dictionarie
         }
     }
 }
+
+test "spine group: quantile_cont matches across tile shapes, dictionaries, keep masks, and workers" {
+    const quantileAt = struct {
+        fn go(xs: []const f64, q: f64) ?f64 {
+            if (xs.len == 0) return null;
+            const rn = @as(f64, @floatFromInt(xs.len - 1)) * q;
+            const frn: usize = @intFromFloat(@floor(rn));
+            const crn: usize = @intFromFloat(@ceil(rn));
+            if (frn == crn) return xs[frn];
+            const d = rn - @as(f64, @floatFromInt(frn));
+            return @mulAdd(f64, xs[frn], 1.0 - d, xs[crn] * d);
+        }
+    }.go;
+
+    for ([_]Example{ .all_there, .some_null, .all_null, .empty }) |which| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const plain = try example(aa, which);
+        const want_grp = try groupsOf(aa, plain, by_name);
+
+        var all_vals: std.ArrayList(f64) = .empty;
+        const grp_vals = try aa.alloc(std.ArrayList(f64), want_grp.len);
+        for (grp_vals) |*gv| gv.* = .empty;
+        for (0..plain.len) |r| {
+            const rn = rows.value(plain.columns[0], r);
+            const rv = rows.value(plain.columns[3], r) orelse continue;
+            const fv: f64 = @floatFromInt(rv.int);
+            try all_vals.append(aa, fv);
+            const g_idx = for (want_grp, 0..) |wg, i| {
+                if (same(rows.value(plain.columns[0], wg.row), rn)) break i;
+            } else unreachable;
+            try grp_vals[g_idx].append(aa, fv);
+        }
+        std.sort.pdq(f64, all_vals.items, {}, std.sort.asc(f64));
+        for (grp_vals) |*gv| std.sort.pdq(f64, gv.items, {}, std.sort.asc(f64));
+
+        const ans = [_]c.Answer{
+            .{ .of = 0, .as = .{ .quantile = 0.25 } },
+            .{ .of = 0, .as = .{ .quantile = 0.5 } },
+            .{ .of = 0, .as = .{ .quantile = 0.9 } },
+        };
+        const grp_step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                name,
+                .{ .name = "q25", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q50", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q90", .meaning = c.Meaning.float64, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = by_name,
+                .totals = &.{.{ .keep = .quantile_int, .arg = .of(3) }},
+                .answers = &ans,
+            } },
+        };
+        const all_step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "q25", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q50", .meaning = c.Meaning.float64, .nullable = true },
+                .{ .name = "q90", .meaning = c.Meaning.float64, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = &.{},
+                .totals = &.{.{ .keep = .quantile_int, .arg = .of(3) }},
+                .answers = &ans,
+            } },
+        };
+
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            const worker_counts = [_]usize{ 1, 3 };
+            var st_g: [worker_counts.len]c.RunningStep = undefined;
+            var st_a: [worker_counts.len]c.RunningStep = undefined;
+            var begun: usize = 0;
+            defer for (0..begun) |wi| {
+                st_g[wi].deinit(st_g[wi].ctx);
+                st_a[wi].deinit(st_a[wi].ctx);
+            };
+            for (worker_counts, 0..) |workers, wi| {
+                st_g[wi] = try group.start(grp_step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator);
+                errdefer st_g[wi].deinit(st_g[wi].ctx);
+                st_a[wi] = try group.start(all_step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator);
+                begun += 1;
+            }
+            while (try way.next()) |tile| {
+                for (worker_counts, 0..) |workers, wi| {
+                    const wg = st_g[wi].worker(st_g[wi].ctx, tile.segment % workers);
+                    _ = try wg.tile(wg.ctx, tile);
+                    const wa = st_a[wi].worker(st_a[wi].ctx, tile.segment % workers);
+                    _ = try wa.tile(wa.ctx, tile);
+                }
+            }
+            for (worker_counts, 0..) |workers, wi| {
+                for ([_]c.RunningStep{ st_g[wi], st_a[wi] }) |st| {
+                    var more = true;
+                    while (more) {
+                        more = false;
+                        for (0..workers) |id| {
+                            const w = st.worker(st.ctx, id);
+                            if (try w.drain(w.ctx) == .again) more = true;
+                        }
+                    }
+                }
+                var brief: std.heap.ArenaAllocator = .init(t.allocator);
+                defer brief.deinit();
+                const ba = brief.allocator();
+
+                const tg = (try st_g[wi].seal(st_g[wi].ctx)).sealed.groups;
+                try t.expectEqual(want_grp.len, tg.len);
+                const idxs = try ba.alloc(usize, tg.len);
+                for (idxs, 0..) |*idx, i| idx.* = i;
+                const gg = (try tg.gather(tg.ctx, idxs, .{ .allocator = ba, .bytes = 0 })).columns;
+                for (grp_vals, 0..) |gv, i| {
+                    for ([_]f64{ 0.25, 0.5, 0.9 }, 1..) |q, col| {
+                        try expect(if (quantileAt(gv.items, q)) |v| .{ .double = v } else null, rows.value(gg[col], i));
+                    }
+                }
+
+                const ta = (try st_a[wi].seal(st_a[wi].ctx)).sealed.groups;
+                try t.expectEqual(@as(usize, 1), ta.len);
+                const ga = (try ta.gather(ta.ctx, &.{0}, .{ .allocator = ba, .bytes = 0 })).columns;
+                for ([_]f64{ 0.25, 0.5, 0.9 }, 0..) |q, col| {
+                    try expect(if (quantileAt(all_vals.items, q)) |v| .{ .double = v } else null, rows.value(ga[col], 0));
+                }
+            }
+        }
+    }
+}

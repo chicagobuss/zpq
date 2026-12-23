@@ -49,6 +49,16 @@ pub const Segment = struct {
         return out;
     }
 
+    /// The plan's filter, if the footer proves that every row passes it. Its own cuts say all that it does; those on
+    /// positions, or on keys still to come, are no part of it.
+    pub fn passes(s: Segment, plan: C.ReadPlan) ?C.Id {
+        const filter = plan.filter orelse return null;
+        for (plan.cuts) |cut| {
+            if (cut == .column and s.judge(&.{&.{cut}}) != .every) return null;
+        }
+        return filter.program;
+    }
+
     /// Which of the `len` lanes from row `from` on the cuts keep; empty for all. Positions keep exactly their rows.
     /// Keys the plan waited for (a second read's candidates) are applied here too, since no filter after the reader
     /// knows them. Any other column cut repeats a predicate that is evaluated later.
@@ -91,6 +101,12 @@ fn within(all: []const C.Position, n: usize) []const C.Position {
     };
     const lo, const hi = std.sort.equalRange(C.Position, all, n, S.order);
     return all[lo..hi];
+}
+
+/// Whether the plan names column `id` only for its filter. Keys to come for it are matched here, so it is read then.
+pub fn forFilterOnly(plan: C.ReadPlan, id: C.Id) bool {
+    const filter = plan.filter orelse return false;
+    return std.mem.indexOfScalar(C.Id, filter.only, id) != null and !awaited(plan, id);
 }
 
 fn awaited(plan: C.ReadPlan, id: C.Id) bool {

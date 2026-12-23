@@ -424,3 +424,41 @@ test "spine read: a strip that ran out of memory at any point is asked for again
     }
     try t.expect(failed > 20);
 }
+
+test "spine read: a column only the filter needs is not fetched where the whole row group passes" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    // Column 0 of group g begins at 2g: this passes groups 3 to 7 whole, and the others in part.
+    const cuts = [_]C.Cut{within(6, null)};
+    const await0: C.Cut = .{ .after_seal = .{ .producer = 0, .target = .{ .column = 0 } } };
+    for ([_]bool{ false, true }) |strips| for ([_]bool{ false, true }) |awaited| {
+        var p = plan(8);
+        p.columns = &.{ 1, 0 };
+        p.cuts = if (awaited) &.{ cuts[0], await0 } else &cuts;
+        p.filter = .{ .program = 9, .only = &.{0} };
+        if (strips) p.window.bytes = 100;
+        const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
+        const r = try read.open(&f.transport, lease, src, p, 1, .{ .cuts = &cuts });
+        defer r.deinit();
+        defer r.close();
+        for (0..8) |g| {
+            const before = f.server.get_bytes;
+            try t.expect(try r.segment(0, g, 0));
+            var rows: usize = 0;
+            while (try r.nextTile(0, .{})) |offer| {
+                const x = offer.tile;
+                rows += x.len;
+                try t.expectEqual(500, x.columns[0].data.text.len);
+                try t.expectEqual(@as(?C.Id, if (g >= 3) 9 else null), x.passed_filter);
+                try t.expectEqual(g >= 3 and !awaited, x.columns[1].data == .omitted);
+            }
+            try t.expectEqual(500, rows);
+            const fetched = f.server.get_bytes - before;
+            try t.expectEqual(g >= 3 and !awaited, fetched < 3000); // column 1 alone; with column 0 it is over 4000
+        }
+    };
+}

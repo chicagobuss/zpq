@@ -5,6 +5,7 @@ const schema = @import("../../core/schema.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const Segment = @import("cuts.zig").Segment;
 const Cuts = @import("cuts.zig").Cuts;
+const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const decode = @import("../../core/consumer/column.zig");
 const DecodeOptions = @import("../../core/parquet/column.zig").DecodeOptions;
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
@@ -15,6 +16,8 @@ pub const Group = struct {
     meta: *const schema.FileMetaData,
     rg: *const schema.RowGroup,
     segment: Segment,
+    /// The filter every row is known to pass. The columns only it needs are then neither fetched nor decoded.
+    passed: ?C.Id = null,
     bytes: fast.ByteRange,
 
     pub fn init(
@@ -25,6 +28,8 @@ pub const Group = struct {
         plan: C.ReadPlan,
     ) !Group {
         const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
+        const segment: Segment = .{ .n = n, .rows = rows, .footer = .{ .meta = meta, .rg = rg } };
+        const passed = segment.passes(plan);
         var lo = len;
         var hi: usize = 0;
         if (plan.mode == .raw) {
@@ -33,6 +38,7 @@ pub const Group = struct {
             hi = lo + span.len;
         } else for (plan.columns) |id| {
             if (id >= rg.columns.items.len) return error.BadColumn;
+            if (passed != null and forFilterOnly(plan, id)) continue;
             const cm = rg.columns.items[id].meta_data orelse return error.BadMetadata;
             const span = fast.chunkRange(&cm, len) orelse return error.InvalidColumnOffsets;
             lo = @min(lo, span.start);
@@ -41,7 +47,8 @@ pub const Group = struct {
         return .{
             .meta = meta,
             .rg = rg,
-            .segment = .{ .n = n, .rows = rows, .footer = .{ .meta = meta, .rg = rg } },
+            .segment = segment,
+            .passed = passed,
             .bytes = .{ .start = lo, .len = hi -| lo },
         };
     }
@@ -77,11 +84,22 @@ pub const Group = struct {
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (cols, plan.columns) |*out, id| out.* = try g.column(a, plan, buf, id, from, n - from);
         const keep = try g.segment.lanes(a, plan, cols, from, n - from, cuts);
-        return .{ .tile = .{ .columns = cols, .len = n - from, .first = from, .keep = keep } };
+        return .{ .tile = .{
+            .columns = cols,
+            .len = n - from,
+            .first = from,
+            .keep = keep,
+            .passed_filter = g.passed,
+        } };
+    }
+
+    pub fn omits(g: Group, plan: C.ReadPlan, id: C.Id) bool {
+        return g.passed != null and forFilterOnly(plan, id);
     }
 
     /// Rows `from` to `from + n` of one column, out of the row group's bytes from `g.bytes.start` on.
     pub fn column(g: Group, a: A, plan: C.ReadPlan, buf: []const u8, id: C.Id, from: usize, n: usize) !C.Column {
+        if (g.omits(plan, id)) return .{ .data = .omitted };
         const codes = plan.mode == .codes;
         const options: DecodeOptions = .{ .encoded = codes, .any_dictionary = codes };
         const src: RGSrc = .{ .bytes = buf, .byte_origin = g.bytes.start };

@@ -35,6 +35,8 @@ pub const Strip = struct {
         var total: usize = 0;
         for (lanes, plan.columns) |*l, id| {
             if (id >= chunks.len) return error.BadColumn;
+            l.* = .{ .start = 0, .len = 0, .omitted = true };
+            if (group.omits(plan, id)) continue;
             const cm = chunks[id].meta_data orelse return error.BadMetadata;
             const span = chunkRange(&cm, object.len) orelse return error.InvalidColumnOffsets;
             l.* = .{ .start = span.start, .len = span.len };
@@ -65,14 +67,18 @@ pub const Strip = struct {
         const rows = s.group.segment.rows;
         if (from >= rows) return error.BadCursor;
         var end = rows;
-        for (s.lanes) |*l| {
+        for (s.lanes) |*l| if (!l.omitted) {
             // Each lane gets the part of the goal that its chunk is of all chunks, so that they advance together.
             const share: usize = @intCast(@as(u128, s.goal) * l.len / @max(1, s.total));
             try l.reach(s.a, s.object, from, share);
             end = @min(end, l.first + l.rows);
-        }
+        };
         const cols = try scratch.alloc(C.Column, plan.columns.len);
         for (cols, s.lanes, plan.columns) |*col, *l, id| {
+            if (l.omitted) {
+                col.* = .{ .data = .omitted };
+                continue;
+            }
             const part = try l.cover(from, end);
             var rg = s.group.rg.*;
             rg.columns = .fromOwnedSlice(s.chunks);
@@ -92,7 +98,13 @@ pub const Strip = struct {
             col.* = try group.column(scratch, plan, l.held.items[0..part.bytes], id, from - l.first, end - from);
         }
         const keep = try s.group.segment.lanes(scratch, plan, cols, from, end - from, cuts);
-        return .{ .tile = .{ .columns = cols, .len = end - from, .first = from, .keep = keep } };
+        return .{ .tile = .{
+            .columns = cols,
+            .len = end - from,
+            .first = from,
+            .keep = keep,
+            .passed_filter = s.group.passed,
+        } };
     }
 
     /// Hold less from now on. False when there is nothing left to save.
@@ -108,6 +120,7 @@ const Lane = struct {
     /// Where the chunk lies in the object.
     start: usize,
     len: usize,
+    omitted: bool = false,
     /// The dictionary page if there is one, then whole pages up to `whole`, then the beginning of the next.
     held: std.ArrayList(u8) = .empty,
     dictionary: usize = 0,

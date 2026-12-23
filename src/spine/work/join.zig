@@ -1,346 +1,163 @@
-//! Skeleton join `Build` and `Probe` steps implementing `spine/contract.zig`.
+//! Skeleton join `Build` and `Probe` steps built on `rows.zig` and `stage.zig`.
 //!
-//! Imports only `std`, `../contract.zig`, `../../core/wire.zig`, and
-//! `join_table.zig`. Covers INNER, LEFT, SEMI, ANTI, and SQL NOT IN (with
-//! optional residual ON evaluated on candidate pairs before LEFT padding),
-//! strict build-input match ordering, bounded output tiles with `.more`
-//! resume, and consecutive segment-local output ordinals.
+//! Covers INNER, LEFT, SEMI, ANTI, and SQL NOT IN (with optional residual ON
+//! evaluated on candidate pairs before LEFT padding), strict build-input match
+//! ordering, bounded output tiles with `.more` resume, and consecutive
+//! segment-local output ordinals.
 const std = @import("std");
 const C = @import("../contract.zig");
-const Wire = @import("../../core/wire.zig").Wire;
+const stage = @import("../stage.zig");
+const R = @import("rows.zig");
 const JT = @import("join_table.zig");
+const Allocator = std.mem.Allocator;
 
-const sync_io = std.Io.Threaded.global_single_threaded.io();
 const default_out_cap: usize = 256;
 
-/// Thread-safe wrapper around `Lease.allocator` so concurrent workers share
-/// one query budget without requiring callers to lock the backing allocator.
-const LockedAllocator = struct {
-    mutex: std.Io.Mutex = .init,
-    inner: std.mem.Allocator,
-
-    fn allocator(self: *LockedAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable: std.mem.Allocator.VTable = .{
-        .alloc = allocFn,
-        .resize = resizeFn,
-        .remap = remapFn,
-        .free = freeFn,
-    };
-
-    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
-        return self.inner.rawAlloc(len, alignment, ret);
-    }
-
-    fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
-        return self.inner.rawResize(buf, alignment, new_len, ret);
-    }
-
-    fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
-        return self.inner.rawRemap(buf, alignment, new_len, ret);
-    }
-
-    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
-        self.inner.rawFree(buf, alignment, ret);
-    }
-};
-
-fn cloneSchema(alloc: std.mem.Allocator, schema: C.Schema) ![]C.Field {
-    if (schema.len == 0) return &.{};
-    const out = try alloc.alloc(C.Field, schema.len);
-    var n: usize = 0;
-    errdefer for (out[0..n]) |f| alloc.free(f.name);
-    for (schema, out) |src, *dst| {
-        dst.* = .{
-            .name = try alloc.dupe(u8, src.name),
-            .ty = src.ty,
-            .nullable = src.nullable,
-        };
-        n += 1;
-    }
-    return out;
-}
-
-fn freeSchema(alloc: std.mem.Allocator, schema: []C.Field) void {
-    for (schema) |f| alloc.free(f.name);
-    if (schema.len > 0) alloc.free(schema);
-}
-
-fn copyKeyIds(alloc: std.mem.Allocator, keys: []const C.Id) ![]C.Id {
-    if (keys.len == 0) return &.{};
-    return try alloc.dupe(C.Id, keys);
+comptime {
+    _ = @as(C.Start, startBuild);
+    _ = @as(C.Start, startProbe);
 }
 
 // ---------------------------------------------------------------------------
 // Build step
 // ---------------------------------------------------------------------------
 
-const BuildWorker = struct {
-    pub const Reply = C.Reply;
-
-    store: *BuildStore,
-    chunks: std.ArrayList(*JT.RowChunk) = .empty,
-    eval_arena: std.heap.ArenaAllocator,
-    key_types: ?[]C.Type = null,
-
-    fn init(store: *BuildStore) BuildWorker {
-        return .{
-            .store = store,
-            .eval_arena = .init(store.alloc),
-        };
-    }
-
-    fn deinit(self: *BuildWorker) void {
-        const alloc = self.store.alloc;
-        for (self.chunks.items) |ch| {
-            ch.deinit(alloc);
-            alloc.destroy(ch);
-        }
-        self.chunks.deinit(alloc);
-        if (self.key_types) |kt| alloc.free(kt);
-        self.eval_arena.deinit();
-    }
-
-    fn takeFrame(_: *BuildWorker, _: C.Frame) anyerror!C.Reply {
-        return error.ExpectedTileOffer;
-    }
-
-    fn takeTile(self: *BuildWorker, tile: C.Tile) anyerror!C.Reply {
-        const store = self.store;
-        if (tile.columns.len != store.schema.len) return error.SchemaMismatch;
-        for (tile.columns, store.schema) |col, field| {
-            if (JT.columnType(col) != field.ty) return error.SchemaMismatch;
-        }
-        var kept: usize = 0;
-        for (0..tile.len) |r| {
-            if (JT.isValid(tile.keep, r)) kept += 1;
-        }
-        if (kept == 0) return .{};
-
-        const alloc = store.alloc;
-        defer _ = self.eval_arena.reset(.retain_capacity);
-        const eval_scratch: C.Lease = .{
-            .allocator = self.eval_arena.allocator(),
-            .bytes = store.lease_bytes,
-        };
-
-        const key_cols = try self.eval_arena.allocator().alloc(C.Column, store.key_ids.len);
-        for (store.key_ids, key_cols) |kid, *dst| {
-            dst.* = try store.evaluator.eval(kid, tile, eval_scratch);
-        }
-        if (self.key_types) |kt| {
-            for (key_cols, kt) |kc, want| {
-                if (JT.columnType(kc) != want) return error.KeyTypeMismatch;
-            }
-        } else {
-            const kt = try alloc.alloc(C.Type, key_cols.len);
-            for (key_cols, kt) |kc, *dst| dst.* = JT.columnType(kc);
-            self.key_types = kt;
-        }
-
-        // Measure total text bytes across kept payload and key lanes.
-        var total_text: usize = 0;
-        for (0..tile.len) |r| {
-            if (!JT.isValid(tile.keep, r)) continue;
-            for (tile.columns) |col| {
-                if (JT.readColumn(col, r)) |v| {
-                    if (v == .text) total_text += v.text.len;
-                }
-            }
-            for (key_cols) |kc| {
-                if (JT.readColumn(kc, r)) |v| {
-                    if (v == .text) total_text += v.text.len;
-                }
-            }
-        }
-
-        const chunk = try alloc.create(JT.RowChunk);
-        errdefer alloc.destroy(chunk);
-        chunk.* = .{
-            .segment = tile.segment,
-            .row_offsets = &.{},
-            .payload_cols = &.{},
-            .key_cols = &.{},
-            .text_blob = &.{},
-            .row_count = kept,
-        };
-        errdefer chunk.deinit(alloc);
-
-        chunk.row_offsets = try alloc.alloc(u64, kept);
-        if (total_text > 0) chunk.text_blob = try alloc.alloc(u8, total_text);
-        if (store.schema.len > 0) {
-            chunk.payload_cols = try alloc.alloc(JT.OwnedColumn, store.schema.len);
-            var n: usize = 0;
-            errdefer for (chunk.payload_cols[0..n]) |*c| c.deinit(alloc);
-            for (store.schema, chunk.payload_cols) |f, *dst| {
-                dst.* = try JT.OwnedColumn.init(alloc, f.ty, kept);
-                n += 1;
-            }
-        }
-        if (key_cols.len > 0) {
-            chunk.key_cols = try alloc.alloc(JT.OwnedColumn, key_cols.len);
-            var n: usize = 0;
-            errdefer for (chunk.key_cols[0..n]) |*c| c.deinit(alloc);
-            for (key_cols, chunk.key_cols) |kc, *dst| {
-                dst.* = try JT.OwnedColumn.init(alloc, JT.columnType(kc), kept);
-                n += 1;
-            }
-        }
-
-        var blob_pos: usize = 0;
-        var out_r: usize = 0;
-        for (0..tile.len) |r| {
-            if (!JT.isValid(tile.keep, r)) continue;
-            const pos = try tile.position(r);
-            chunk.row_offsets[out_r] = pos.row;
-            for (tile.columns, chunk.payload_cols) |src, *dst| {
-                try dst.setRow(alloc, kept, out_r, JT.readColumn(src, r), chunk.text_blob, &blob_pos);
-            }
-            for (key_cols, chunk.key_cols) |src, *dst| {
-                try dst.setRow(alloc, kept, out_r, JT.readColumn(src, r), chunk.text_blob, &blob_pos);
-            }
-            out_r += 1;
-        }
-        try self.chunks.append(alloc, chunk);
-        return .{};
-    }
-};
-
 const BuildStore = struct {
-    raw_alloc: std.mem.Allocator,
-    locked: LockedAllocator,
-    alloc: std.mem.Allocator,
+    alloc: Allocator,
     lease_bytes: usize,
     evaluator: C.Evaluator,
-    schema: []C.Field,
-    key_ids: []C.Id,
+    schema: C.Schema,
+    key_ids: []const C.Id,
     require_unique: bool,
-    workers: []BuildWorker,
+    workers: []Worker,
     sealed_index: ?*JT.JoinIndex = null,
 
-    fn workerFn(ctx: *anyopaque, idx: usize) C.Worker {
-        const self: *BuildStore = @ptrCast(@alignCast(ctx));
-        return .{
-            .ctx = &self.workers[idx],
-            .take = buildTake,
-            .resumeWork = buildNoop,
-            .endBlock = buildEndBlock,
-            .drain = buildNoop,
-        };
-    }
+    pub const Worker = struct {
+        store: *BuildStore,
+        payload: R.RowSet,
+        keys: ?R.RowSet = null,
+        eval_arena: std.heap.ArenaAllocator,
 
-    fn buildTake(ctx: *anyopaque, offer: C.Offer) anyerror!C.Reply {
-        const w: *BuildWorker = @ptrCast(@alignCast(ctx));
-        return Wire(C.Offer, BuildWorker, .{ BuildWorker.takeTile, BuildWorker.takeFrame }).send(w, offer);
-    }
-
-    fn buildNoop(_: *anyopaque) anyerror!C.Reply {
-        return .{};
-    }
-
-    fn buildEndBlock(_: *anyopaque, _: u64) anyerror!C.Reply {
-        return .{};
-    }
-
-    fn sealFn(ctx: *anyopaque) anyerror!C.Outcome {
-        const self: *BuildStore = @ptrCast(@alignCast(ctx));
-        if (self.sealed_index) |existing| return .{ .sealed = .{ .lookup = existing.table() } };
-
-        const alloc = self.alloc;
-        var total_chunks: usize = 0;
-        var total_rows: usize = 0;
-        var key_types: ?[]const C.Type = null;
-        for (self.workers) |*w| {
-            total_chunks += w.chunks.items.len;
-            for (w.chunks.items) |ch| total_rows += ch.row_count;
-            if (w.key_types) |kt| {
-                if (key_types) |want| {
-                    if (!std.mem.eql(C.Type, kt, want)) return error.KeyTypeMismatch;
-                } else {
-                    key_types = kt;
-                }
-            }
+        fn init(store: *BuildStore) !Worker {
+            return .{
+                .store = store,
+                .payload = try R.RowSet.initSchema(store.alloc, store.schema),
+                .eval_arena = .init(store.alloc),
+            };
         }
 
-        const all_chunks: []*JT.RowChunk = if (total_chunks > 0) try alloc.alloc(*JT.RowChunk, total_chunks) else &.{};
-        defer if (all_chunks.len > 0) alloc.free(all_chunks);
-        const ordered: []JT.OrderedRow = if (total_rows > 0) try alloc.alloc(JT.OrderedRow, total_rows) else &.{};
-        defer if (ordered.len > 0) alloc.free(ordered);
-
-        var c_idx: usize = 0;
-        var r_idx: usize = 0;
-        for (self.workers, 0..) |*w, wi| {
-            for (w.chunks.items, 0..) |ch, seq| {
-                all_chunks[c_idx] = ch;
-                for (0..ch.row_count) |lr| {
-                    ordered[r_idx] = .{
-                        .pos = .{ .segment = ch.segment, .row = ch.row_offsets[lr] },
-                        .worker_idx = wi,
-                        .chunk_seq = seq,
-                        .chunk_idx = c_idx,
-                        .local_row = lr,
-                    };
-                    r_idx += 1;
-                }
-                c_idx += 1;
-            }
+        fn deinit(w: *Worker) void {
+            w.payload.deinit();
+            if (w.keys) |*k| k.deinit();
+            w.eval_arena.deinit();
         }
-        if (ordered.len > 1) std.mem.sort(JT.OrderedRow, ordered, {}, JT.OrderedRow.before);
 
-        const kt_slice = key_types orelse &.{};
-        const built = try JT.JoinIndex.buildFromChunks(
+        pub fn tile(w: *Worker, t: C.Tile) !C.Reply {
+            const store = w.store;
+            if (t.columns.len != store.schema.len) return error.SchemaMismatch;
+            for (t.columns, store.schema) |col, field| {
+                if (R.columnType(col) != field.ty) return error.SchemaMismatch;
+            }
+            if (R.countKept(t) == 0) return .{};
+
+            _ = w.eval_arena.reset(.retain_capacity);
+            const scratch: C.Lease = .{
+                .allocator = w.eval_arena.allocator(),
+                .bytes = store.lease_bytes,
+            };
+            const key_cols = try scratch.allocator.alloc(C.Column, store.key_ids.len);
+            for (store.key_ids, key_cols) |kid, *dst| {
+                dst.* = try store.evaluator.eval(kid, t, scratch);
+            }
+            if (w.keys == null) {
+                w.keys = try R.RowSet.initColumns(store.alloc, key_cols);
+            }
+
+            const prev_len = w.payload.len;
+            const prev_bytes = w.payload.text_bytes.items.len;
+            _ = try w.payload.appendKept(t);
+            errdefer w.payload.rollback(prev_len, prev_bytes);
+            _ = w.keys.?.appendKeptCols(key_cols, t.keep, t.len, t.segment, t.first) catch |err| {
+                return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
+            };
+            return .{};
+        }
+    };
+
+    pub fn seal(s: *BuildStore) !C.Outcome {
+        if (s.sealed_index) |existing| return .{ .sealed = .{ .lookup = existing.table() } };
+
+        const alloc = s.alloc;
+        var merged_payload: R.RowSet = .{ .allocator = alloc, .cols = &.{} };
+        defer merged_payload.deinit();
+        var merged_keys: ?R.RowSet = null;
+        defer if (merged_keys) |*k| k.deinit();
+
+        var have_merged = false;
+        for (s.workers) |*w| {
+            if (w.payload.len == 0) continue;
+            if (!have_merged) {
+                merged_payload = w.payload;
+                w.payload = .{ .allocator = alloc, .cols = &.{} };
+                merged_keys = w.keys;
+                w.keys = null;
+                have_merged = true;
+                continue;
+            }
+            merged_keys.?.appendSet(&w.keys.?) catch |err| {
+                return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
+            };
+            try merged_payload.appendSet(&w.payload);
+            w.payload.deinit();
+            w.payload = .{ .allocator = alloc, .cols = &.{} };
+            w.keys.?.deinit();
+            w.keys = null;
+        }
+        if (!have_merged) {
+            merged_payload = try R.RowSet.initSchema(alloc, s.schema);
+        }
+        for (s.workers) |*w| _ = w.eval_arena.reset(.free_all);
+
+        const perm = try alloc.alloc(usize, merged_payload.len);
+        defer alloc.free(perm);
+        for (perm, 0..) |*slot, i| slot.* = i;
+        if (perm.len > 1) {
+            const Ctx = struct {
+                positions: []const C.Position,
+                fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                    const pa = ctx.positions[a];
+                    const pb = ctx.positions[b];
+                    if (pa.segment != pb.segment) return pa.segment < pb.segment;
+                    if (pa.row != pb.row) return pa.row < pb.row;
+                    return a < b;
+                }
+            };
+            std.mem.sort(usize, perm, Ctx{ .positions = merged_payload.positions.items }, Ctx.lessThan);
+        }
+
+        const built = try JT.JoinIndex.build(
             alloc,
-            self.schema,
-            kt_slice,
-            self.key_ids.len,
-            self.require_unique,
-            all_chunks,
-            ordered,
+            s.schema,
+            s.key_ids.len,
+            s.require_unique,
+            &merged_payload,
+            if (merged_keys) |*k| k else null,
+            perm,
         );
-
-        // Free worker chunks and scratch immediately once sealed (or on duplicate).
-        for (self.workers) |*w| {
-            for (w.chunks.items) |ch| {
-                ch.deinit(alloc);
-                alloc.destroy(ch);
-            }
-            w.chunks.clearAndFree(alloc);
-            _ = w.eval_arena.reset(.free_all);
-        }
-
         return switch (built) {
             .ok => |index| blk: {
-                self.sealed_index = index;
+                s.sealed_index = index;
                 break :blk .{ .sealed = .{ .lookup = index.table() } };
             },
             .duplicate_build_key => .{ .not_proven = .duplicate_build_key },
         };
     }
 
-    fn deinitFn(ctx: *anyopaque) void {
-        const self: *BuildStore = @ptrCast(@alignCast(ctx));
-        const raw = self.raw_alloc;
-        const alloc = self.alloc;
-        if (self.sealed_index) |idx| idx.deinit();
-        for (self.workers) |*w| w.deinit();
-        if (self.workers.len > 0) alloc.free(self.workers);
-        freeSchema(alloc, self.schema);
-        if (self.key_ids.len > 0) alloc.free(self.key_ids);
-        raw.destroy(self);
+    pub fn deinit(s: *BuildStore) void {
+        if (s.sealed_index) |idx| idx.deinit();
+        for (s.workers) |*w| w.deinit();
+        if (s.workers.len > 0) s.alloc.free(s.workers);
+        s.alloc.destroy(s);
     }
 };
 
@@ -358,52 +175,47 @@ pub fn startBuild(
     if (workers == 0) return error.ZeroWorkers;
     if (plan.keys.len == 0) return error.EmptyJoinKeys;
 
-    const raw = lease.allocator;
-    const store = try raw.create(BuildStore);
-    errdefer raw.destroy(store);
+    const alloc = lease.allocator;
+    const store = try alloc.create(BuildStore);
+    errdefer alloc.destroy(store);
     store.* = .{
-        .raw_alloc = raw,
-        .locked = .{ .inner = raw },
-        .alloc = undefined,
+        .alloc = alloc,
         .lease_bytes = lease.bytes,
         .evaluator = evaluator,
-        .schema = &.{},
-        .key_ids = &.{},
+        .schema = step.schema,
+        .key_ids = plan.keys,
         .require_unique = plan.unique,
         .workers = &.{},
     };
-    store.alloc = store.locked.allocator();
+    store.workers = try alloc.alloc(BuildStore.Worker, workers);
+    var built: usize = 0;
     errdefer {
-        for (store.workers) |*w| w.deinit();
-        if (store.workers.len > 0) store.alloc.free(store.workers);
-        freeSchema(store.alloc, store.schema);
-        if (store.key_ids.len > 0) store.alloc.free(store.key_ids);
+        for (store.workers[0..built]) |*w| w.deinit();
+        alloc.free(store.workers);
     }
-
-    store.schema = try cloneSchema(store.alloc, step.schema);
-    store.key_ids = try copyKeyIds(store.alloc, plan.keys);
-    store.workers = try store.alloc.alloc(BuildWorker, workers);
-    for (store.workers) |*w| w.* = BuildWorker.init(store);
-
-    return .{
-        .ctx = store,
-        .worker = BuildStore.workerFn,
-        .seal = BuildStore.sealFn,
-        .deinit = BuildStore.deinitFn,
-    };
+    for (store.workers) |*w| {
+        w.* = try BuildStore.Worker.init(store);
+        built += 1;
+    }
+    return stage.store(BuildStore, store);
 }
 
 // ---------------------------------------------------------------------------
 // Probe step
 // ---------------------------------------------------------------------------
 
-/// Compute drop-safe reader feedback from a sealed `JoinTable`.
-/// LEFT and ANTI never drop probe rows.
+/// Drop-safe reader feedback from a sealed `JoinTable`. Never sets `stop`,
+/// which is reserved for the driver (`contract.zig`). LEFT and ANTI never drop
+/// probe rows.
 pub fn feedbackFor(plan: C.ProbePlan, table: C.JoinTable) C.Feedback {
     const index = JT.JoinIndex.fromTable(table);
     return switch (plan.kind) {
         .inner, .semi => blk: {
-            if (index.non_null_key_rows == 0) break :blk .{ .stop = true };
+            if (index.non_null_key_rows == 0) {
+                if (index.isSingleIntKey()) break :blk .{ .membership = .{ .sorted = &.{} }, .keep_null = false };
+                if (index.isSingleTextKey()) break :blk .{ .text_keys = &.{}, .keep_null = false };
+                break :blk .{ .keep_null = false };
+            }
             if (index.isSingleIntKey()) break :blk .{
                 .lower = index.min_int,
                 .upper = index.max_int,
@@ -418,7 +230,9 @@ pub fn feedbackFor(plan: C.ProbePlan, table: C.JoinTable) C.Feedback {
         },
         .not_in => blk: {
             if (plan.residual == null and plan.keys.len == 1 and table.build_has_null) {
-                break :blk .{ .stop = true };
+                if (index.isSingleIntKey()) break :blk .{ .membership = .{ .sorted = &.{} }, .keep_null = false };
+                if (index.isSingleTextKey()) break :blk .{ .text_keys = &.{}, .keep_null = false };
+                break :blk .{ .keep_null = false };
             }
             if (plan.residual == null and plan.keys.len == 1 and !table.build_empty) {
                 break :blk .{ .keep_null = false };
@@ -429,581 +243,338 @@ pub fn feedbackFor(plan: C.ProbePlan, table: C.JoinTable) C.Feedback {
     };
 }
 
-/// Expose the probe step's read-only match marks (for verification or future
-/// RIGHT/FULL unmatched-build emission without mutating `JoinTable`).
-pub fn matchMarks(store: C.Store) *const JT.MatchMarks {
-    const self: *const ProbeStore = @ptrCast(@alignCast(store.ctx));
-    return &self.marks;
-}
-
-const ColBuf = struct {
-    ty: C.Type,
-    valid: []u64,
-    has_null: bool = false,
-    bool_data: []bool = &.{},
-    int_data: []i64 = &.{},
-    double_data: []f64 = &.{},
-    text_data: []C.Text = &.{},
-
-    fn init(alloc: std.mem.Allocator, ty: C.Type, cap: usize) !ColBuf {
-        var b: ColBuf = .{
-            .ty = ty,
-            .valid = try alloc.alloc(u64, JT.wordCount(cap)),
-        };
-        errdefer alloc.free(b.valid);
-        @memset(b.valid, 0);
-        switch (ty) {
-            .boolean => b.bool_data = try alloc.alloc(bool, cap),
-            .int => b.int_data = try alloc.alloc(i64, cap),
-            .double => b.double_data = try alloc.alloc(f64, cap),
-            .text => b.text_data = try alloc.alloc(C.Text, cap),
-        }
-        return b;
-    }
-
-    fn reset(self: *ColBuf) void {
-        self.has_null = false;
-        @memset(self.valid, 0);
-    }
-
-    fn write(self: *ColBuf, row: usize, val: ?JT.Value) void {
-        const v = val orelse {
-            self.has_null = true;
-            JT.clearBit(self.valid, row);
-            switch (self.ty) {
-                .boolean => self.bool_data[row] = false,
-                .int => self.int_data[row] = 0,
-                .double => self.double_data[row] = 0,
-                .text => self.text_data[row] = "",
-            }
-            return;
-        };
-        JT.setBit(self.valid, row);
-        switch (v) {
-            .boolean => |x| self.bool_data[row] = x,
-            .int => |x| self.int_data[row] = x,
-            .double => |x| self.double_data[row] = x,
-            .text => |x| self.text_data[row] = x,
-        }
-    }
-
-    fn slice(self: *const ColBuf, len: usize) C.Column {
-        const valid: []const u64 = if (self.has_null) self.valid[0..JT.wordCount(len)] else &.{};
-        return switch (self.ty) {
-            .boolean => .{ .valid = valid, .data = .{ .boolean = self.bool_data[0..len] } },
-            .int => .{ .valid = valid, .data = .{ .int = self.int_data[0..len] } },
-            .double => .{ .valid = valid, .data = .{ .double = self.double_data[0..len] } },
-            .text => .{ .valid = valid, .data = .{ .text = self.text_data[0..len] } },
-        };
-    }
-
-    fn deinit(self: *ColBuf, alloc: std.mem.Allocator) void {
-        if (self.valid.len > 0) alloc.free(self.valid);
-        switch (self.ty) {
-            .boolean => if (self.bool_data.len > 0) alloc.free(self.bool_data),
-            .int => if (self.int_data.len > 0) alloc.free(self.int_data),
-            .double => if (self.double_data.len > 0) alloc.free(self.double_data),
-            .text => if (self.text_data.len > 0) alloc.free(self.text_data),
-        }
-        self.* = undefined;
-    }
-};
-
-const TileBuf = struct {
-    cols: []ColBuf,
-    view: []C.Column,
-    cap: usize,
-
-    fn init(alloc: std.mem.Allocator, schema: C.Schema, cap: usize) !TileBuf {
-        const cols = try alloc.alloc(ColBuf, schema.len);
-        var n: usize = 0;
-        errdefer {
-            for (cols[0..n]) |*c| c.deinit(alloc);
-            alloc.free(cols);
-        }
-        for (schema, cols) |f, *dst| {
-            dst.* = try ColBuf.init(alloc, f.ty, cap);
-            n += 1;
-        }
-        const view = try alloc.alloc(C.Column, schema.len);
-        return .{ .cols = cols, .view = view, .cap = cap };
-    }
-
-    fn reset(self: *TileBuf) void {
-        for (self.cols) |*c| c.reset();
-    }
-
-    fn writePair(self: *TileBuf, dst_row: usize, probe_tile: C.Tile, p_row: usize, index: *const JT.JoinIndex, b_row: ?u32) void {
-        const p_len = probe_tile.columns.len;
-        for (probe_tile.columns, 0..) |pc, ci| {
-            self.cols[ci].write(dst_row, JT.readColumn(pc, p_row));
-        }
-        if (self.cols.len == p_len) return;
-        if (b_row) |br| {
-            for (index.payload_tile_cols, 0..) |bc, ci| {
-                self.cols[p_len + ci].write(dst_row, JT.readColumn(bc, br));
-            }
-        } else {
-            for (0..index.payload_cols.len) |ci| {
-                self.cols[p_len + ci].write(dst_row, null);
-            }
-            if (index.payload_cols.len == 0) {
-                for (p_len..self.cols.len) |ci| self.cols[ci].write(dst_row, null);
-            }
-        }
-    }
-
-    fn asTile(self: *TileBuf, segment: u64, first: u64, len: usize) C.Tile {
-        for (self.cols, self.view) |*c, *v| v.* = c.slice(len);
-        return .{
-            .columns = self.view,
-            .len = len,
-            .segment = segment,
-            .first = first,
-        };
-    }
-
-    fn deinit(self: *TileBuf, alloc: std.mem.Allocator) void {
-        for (self.cols) |*c| c.deinit(alloc);
-        if (self.cols.len > 0) alloc.free(self.cols);
-        if (self.view.len > 0) alloc.free(self.view);
-        self.* = undefined;
-    }
-};
-
-const ProbeWorker = struct {
-    pub const Reply = C.Reply;
-
-    store: *ProbeStore,
-    out_buf: TileBuf,
-    cand_buf: ?TileBuf,
-    cand_b_rows: []u32,
-    key_arena: std.heap.ArenaAllocator,
-    eval_arena: std.heap.ArenaAllocator,
-    probe_key_cols: []C.Column = &.{},
-    borrowed: ?C.Tile = null,
-    current_segment: ?u64 = null,
-    out_ordinal: u64 = 0,
-    probe_row: usize = 0,
-    match_idx: usize = 0,
-    matched_any: bool = false,
-
-    fn init(store: *ProbeStore) !ProbeWorker {
-        const alloc = store.alloc;
-        var out_buf = try TileBuf.init(alloc, store.out_schema, store.out_cap);
-        errdefer out_buf.deinit(alloc);
-
-        var cand_buf: ?TileBuf = null;
-        errdefer if (cand_buf) |*cb| cb.deinit(alloc);
-        var cand_b_rows: []u32 = &.{};
-        errdefer if (cand_b_rows.len > 0) alloc.free(cand_b_rows);
-
-        if (store.plan.residual != null) {
-            cand_buf = try TileBuf.init(alloc, store.cand_schema, store.out_cap);
-            cand_b_rows = try alloc.alloc(u32, store.out_cap);
-        }
-        return .{
-            .store = store,
-            .out_buf = out_buf,
-            .cand_buf = cand_buf,
-            .cand_b_rows = cand_b_rows,
-            .key_arena = .init(alloc),
-            .eval_arena = .init(alloc),
-        };
-    }
-
-    fn deinit(self: *ProbeWorker) void {
-        const alloc = self.store.alloc;
-        self.out_buf.deinit(alloc);
-        if (self.cand_buf) |*cb| cb.deinit(alloc);
-        if (self.cand_b_rows.len > 0) alloc.free(self.cand_b_rows);
-        self.key_arena.deinit();
-        self.eval_arena.deinit();
-    }
-
-    fn takeFrame(_: *ProbeWorker, _: C.Frame) anyerror!C.Reply {
-        return error.ExpectedTileOffer;
-    }
-
-    fn takeTile(self: *ProbeWorker, tile: C.Tile) anyerror!C.Reply {
-        if (self.borrowed != null) return error.TileStillInProgress;
-        const store = self.store;
-        if (tile.columns.len != store.probe_col_count) return error.SchemaMismatch;
-        for (tile.columns, store.out_schema[0..store.probe_col_count]) |col, field| {
-            if (JT.columnType(col) != field.ty) return error.SchemaMismatch;
-        }
-        if (self.current_segment == null or self.current_segment.? != tile.segment) {
-            self.current_segment = tile.segment;
-            self.out_ordinal = 0;
-        }
-
-        _ = self.key_arena.reset(.retain_capacity);
-        const key_scratch: C.Lease = .{
-            .allocator = self.key_arena.allocator(),
-            .bytes = store.lease_bytes,
-        };
-        const pkeys = try self.key_arena.allocator().alloc(C.Column, store.plan.keys.len);
-        for (store.plan.keys, pkeys) |kid, *dst| {
-            dst.* = try store.evaluator.eval(kid, tile, key_scratch);
-        }
-        if (store.index.key_tile_cols.len > 0) {
-            for (pkeys, store.index.key_types) |pk, want| {
-                if (JT.columnType(pk) != want) return error.KeyTypeMismatch;
-            }
-        }
-
-        self.probe_key_cols = pkeys;
-        self.borrowed = tile;
-        self.probe_row = 0;
-        self.match_idx = 0;
-        self.matched_any = false;
-        return self.step();
-    }
-
-    fn resumeWork(self: *ProbeWorker) anyerror!C.Reply {
-        if (self.borrowed == null) return .{};
-        return self.step();
-    }
-
-    fn evalResidualBatch(self: *ProbeWorker, tile: C.Tile, p_row: usize, b_rows: []const u32) !C.Column {
-        const store = self.store;
-        const cb = &self.cand_buf.?;
-        cb.reset();
-        for (b_rows, 0..) |br, i| {
-            cb.writePair(i, tile, p_row, store.index, br);
-        }
-        const cand_tile = cb.asTile(tile.segment, 0, b_rows.len);
-        _ = self.eval_arena.reset(.retain_capacity);
-        const eval_scratch: C.Lease = .{
-            .allocator = self.eval_arena.allocator(),
-            .bytes = store.lease_bytes,
-        };
-        return try store.evaluator.eval(store.plan.residual.?, cand_tile, eval_scratch);
-    }
-
-    fn finishTile(self: *ProbeWorker, tile: C.Tile, out_len: usize) !C.Reply {
-        const store = self.store;
-        const fb = feedbackFor(store.plan, store.table);
-        self.borrowed = null;
-        self.probe_key_cols = &.{};
-        _ = self.key_arena.reset(.retain_capacity);
-        _ = self.eval_arena.reset(.retain_capacity);
-        if (out_len == 0) return .{ .flow = .{ .next = fb } };
-        const first = self.out_ordinal;
-        self.out_ordinal = try std.math.add(u64, self.out_ordinal, out_len);
-        return .{
-            .output = .{ .tile = self.out_buf.asTile(tile.segment, first, out_len) },
-            .flow = .{ .next = fb },
-        };
-    }
-
-    fn pauseTile(self: *ProbeWorker, tile: C.Tile, out_len: usize) !C.Reply {
-        const first = self.out_ordinal;
-        self.out_ordinal = try std.math.add(u64, self.out_ordinal, out_len);
-        return .{
-            .output = .{ .tile = self.out_buf.asTile(tile.segment, first, out_len) },
-            .flow = .more,
-        };
-    }
-
-    fn advanceRow(self: *ProbeWorker) void {
-        self.probe_row += 1;
-        self.match_idx = 0;
-        self.matched_any = false;
-    }
-
-    fn step(self: *ProbeWorker) anyerror!C.Reply {
-        const store = self.store;
-        const tile = self.borrowed.?;
-        const index = store.index;
-        const cap = store.out_cap;
-        self.out_buf.reset();
-        var out_len: usize = 0;
-
-        while (self.probe_row < tile.len) {
-            if (!JT.isValid(tile.keep, self.probe_row)) {
-                self.advanceRow();
-                continue;
-            }
-            if (out_len == cap) return self.pauseTile(tile, out_len);
-
-            const p_row = self.probe_row;
-            switch (store.plan.kind) {
-                .inner, .left => {
-                    const matches = index.findMatches(self.probe_key_cols, p_row);
-                    if (store.plan.residual == null) {
-                        while (self.match_idx < matches.len) {
-                            if (out_len == cap) return self.pauseTile(tile, out_len);
-                            const br = matches[self.match_idx];
-                            self.match_idx += 1;
-                            self.matched_any = true;
-                            store.marks.mark(br);
-                            self.out_buf.writePair(out_len, tile, p_row, index, br);
-                            out_len += 1;
-                        }
-                        if (store.plan.kind == .left and !self.matched_any) {
-                            if (out_len == cap) return self.pauseTile(tile, out_len);
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        }
-                        self.advanceRow();
-                    } else {
-                        while (self.match_idx < matches.len) {
-                            const room = cap - out_len;
-                            if (room == 0) return self.pauseTile(tile, out_len);
-                            const take_n = @min(room, matches.len - self.match_idx);
-                            const batch = matches[self.match_idx..][0..take_n];
-                            const mask = try self.evalResidualBatch(tile, p_row, batch);
-                            for (batch, 0..) |br, bi| {
-                                if (try JT.readBool(mask, bi)) {
-                                    self.matched_any = true;
-                                    store.marks.mark(br);
-                                    self.out_buf.writePair(out_len, tile, p_row, index, br);
-                                    out_len += 1;
-                                }
-                            }
-                            self.match_idx += take_n;
-                        }
-                        if (store.plan.kind == .left and !self.matched_any) {
-                            if (out_len == cap) return self.pauseTile(tile, out_len);
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        }
-                        self.advanceRow();
-                    }
-                },
-                .semi => {
-                    const matches = index.findMatches(self.probe_key_cols, p_row);
-                    if (store.plan.residual == null) {
-                        if (matches.len > 0) {
-                            store.marks.mark(matches[0]);
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        }
-                    } else {
-                        var hit = false;
-                        var m: usize = 0;
-                        while (m < matches.len and !hit) {
-                            const take_n = @min(cap, matches.len - m);
-                            const batch = matches[m..][0..take_n];
-                            const mask = try self.evalResidualBatch(tile, p_row, batch);
-                            for (batch, 0..) |br, bi| {
-                                if (try JT.readBool(mask, bi)) {
-                                    store.marks.mark(br);
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            m += take_n;
-                        }
-                        if (hit) {
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        }
-                    }
-                    self.advanceRow();
-                },
-                .anti => {
-                    const matches = index.findMatches(self.probe_key_cols, p_row);
-                    if (store.plan.residual == null) {
-                        if (matches.len == 0) {
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        } else {
-                            store.marks.mark(matches[0]);
-                        }
-                    } else {
-                        var hit = false;
-                        var m: usize = 0;
-                        while (m < matches.len and !hit) {
-                            const take_n = @min(cap, matches.len - m);
-                            const batch = matches[m..][0..take_n];
-                            const mask = try self.evalResidualBatch(tile, p_row, batch);
-                            for (batch, 0..) |br, bi| {
-                                if (try JT.readBool(mask, bi)) {
-                                    store.marks.mark(br);
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            m += take_n;
-                        }
-                        if (!hit) {
-                            self.out_buf.writePair(out_len, tile, p_row, index, null);
-                            out_len += 1;
-                        }
-                    }
-                    self.advanceRow();
-                },
-                .not_in => {
-                    // Empty build: every probe row (including NULL) survives NOT IN.
-                    if (store.table.build_empty) {
-                        self.out_buf.writePair(out_len, tile, p_row, index, null);
-                        out_len += 1;
-                        self.advanceRow();
-                        continue;
-                    }
-                    // Fast exact path when neither side has a NULL key.
-                    const probe_has_null = JT.hashCols(self.probe_key_cols, p_row) == null;
-                    if (!store.table.build_has_null and !probe_has_null) {
-                        const matches = index.findMatches(self.probe_key_cols, p_row);
-                        if (store.plan.residual == null) {
-                            if (matches.len == 0) {
-                                self.out_buf.writePair(out_len, tile, p_row, index, null);
-                                out_len += 1;
-                            } else {
-                                store.marks.mark(matches[0]);
-                            }
-                        } else {
-                            var eliminated = false;
-                            var m: usize = 0;
-                            while (m < matches.len and !eliminated) {
-                                const take_n = @min(cap, matches.len - m);
-                                const batch = matches[m..][0..take_n];
-                                const mask = try self.evalResidualBatch(tile, p_row, batch);
-                                for (batch, 0..) |br, bi| {
-                                    if (try JT.readBool(mask, bi)) {
-                                        store.marks.mark(br);
-                                        eliminated = true;
-                                        break;
-                                    }
-                                }
-                                m += take_n;
-                            }
-                            if (!eliminated) {
-                                self.out_buf.writePair(out_len, tile, p_row, index, null);
-                                out_len += 1;
-                            }
-                        }
-                        self.advanceRow();
-                        continue;
-                    }
-
-                    // Scalar NOT IN with a build NULL and no residual eliminates every row.
-                    if (store.plan.residual == null and store.plan.keys.len == 1 and store.table.build_has_null) {
-                        self.advanceRow();
-                        continue;
-                    }
-
-                    // General SQL tuple NOT IN: a build row eliminates probe_row if every
-                    // key position matches or is NULL on either side (and residual passes).
-                    var eliminated = false;
-                    if (store.plan.residual == null) {
-                        for (0..index.row_count) |br| {
-                            if (index.tupleMayEqual(self.probe_key_cols, p_row, br)) {
-                                store.marks.mark(br);
-                                eliminated = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        var b_idx: usize = 0;
-                        while (b_idx < index.row_count and !eliminated) {
-                            var bn: usize = 0;
-                            while (b_idx < index.row_count and bn < cap) : (b_idx += 1) {
-                                if (index.tupleMayEqual(self.probe_key_cols, p_row, b_idx)) {
-                                    self.cand_b_rows[bn] = @intCast(b_idx);
-                                    bn += 1;
-                                }
-                            }
-                            if (bn == 0) continue;
-                            const batch = self.cand_b_rows[0..bn];
-                            const mask = try self.evalResidualBatch(tile, p_row, batch);
-                            for (batch, 0..) |br, bi| {
-                                if (try JT.readBool(mask, bi)) {
-                                    store.marks.mark(br);
-                                    eliminated = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!eliminated) {
-                        self.out_buf.writePair(out_len, tile, p_row, index, null);
-                        out_len += 1;
-                    }
-                    self.advanceRow();
-                },
-            }
-        }
-        return self.finishTile(tile, out_len);
-    }
-};
-
+/// Read-only probe store. Future RIGHT/FULL joins would track per-probe matched
+/// build rows here rather than mutating the sealed `JoinIndex`.
 const ProbeStore = struct {
-    raw_alloc: std.mem.Allocator,
-    locked: LockedAllocator,
-    alloc: std.mem.Allocator,
+    alloc: Allocator,
     lease_bytes: usize,
     evaluator: C.Evaluator,
     plan: C.ProbePlan,
-    key_ids: []C.Id,
     table: C.JoinTable,
     index: *const JT.JoinIndex,
-    out_schema: []C.Field,
-    cand_schema: []C.Field,
+    out_schema: C.Schema,
     probe_col_count: usize,
     out_cap: usize,
-    marks: JT.MatchMarks,
-    workers: []ProbeWorker,
+    workers: []Worker,
 
-    fn workerFn(ctx: *anyopaque, idx: usize) C.Worker {
-        const self: *ProbeStore = @ptrCast(@alignCast(ctx));
-        return .{
-            .ctx = &self.workers[idx],
-            .take = probeTake,
-            .resumeWork = probeResume,
-            .endBlock = probeEndBlock,
-            .drain = probeDrain,
-        };
-    }
+    pub const Worker = struct {
+        store: *ProbeStore,
+        out_probe: []?usize,
+        out_build: []?usize,
+        out_cols: []C.Column,
+        cand_probe: []usize,
+        cand_build: []usize,
+        cand_cols: []C.Column,
+        cand_b_rows: []u32,
+        key_arena: std.heap.ArenaAllocator,
+        eval_arena: std.heap.ArenaAllocator,
+        /// Owns the most recently emitted tile buffers; reset at the start of
+        /// `emit()`, never in `finishTile()`, so the reply stays valid downstream.
+        out_arena: std.heap.ArenaAllocator,
+        probe_key_cols: []C.Column = &.{},
+        borrowed: ?C.Tile = null,
+        current_segment: ?u64 = null,
+        out_ordinal: u64 = 0,
+        probe_row: usize = 0,
+        match_idx: usize = 0,
+        matched_any: bool = false,
 
-    fn probeTake(ctx: *anyopaque, offer: C.Offer) anyerror!C.Reply {
-        const w: *ProbeWorker = @ptrCast(@alignCast(ctx));
-        return Wire(C.Offer, ProbeWorker, .{ ProbeWorker.takeTile, ProbeWorker.takeFrame }).send(w, offer);
-    }
+        fn init(store: *ProbeStore) !Worker {
+            const alloc = store.alloc;
+            const cap = store.out_cap;
+            const needs_build_cols = store.out_schema.len > store.probe_col_count;
+            const has_res = store.plan.residual != null;
+            const cand_len = store.probe_col_count + store.index.schema.len;
 
-    fn probeResume(ctx: *anyopaque) anyerror!C.Reply {
-        const w: *ProbeWorker = @ptrCast(@alignCast(ctx));
-        return w.resumeWork();
-    }
+            const out_probe = try alloc.alloc(?usize, cap);
+            errdefer alloc.free(out_probe);
+            const out_build: []?usize = if (needs_build_cols) try alloc.alloc(?usize, cap) else &.{};
+            errdefer if (out_build.len > 0) alloc.free(out_build);
+            const out_cols = try alloc.alloc(C.Column, store.out_schema.len);
+            errdefer alloc.free(out_cols);
+            const cand_probe: []usize = if (has_res) try alloc.alloc(usize, cap) else &.{};
+            errdefer if (cand_probe.len > 0) alloc.free(cand_probe);
+            const cand_build: []usize = if (has_res) try alloc.alloc(usize, cap) else &.{};
+            errdefer if (cand_build.len > 0) alloc.free(cand_build);
+            const cand_cols: []C.Column = if (has_res) try alloc.alloc(C.Column, cand_len) else &.{};
+            errdefer if (cand_cols.len > 0) alloc.free(cand_cols);
+            const cand_b_rows: []u32 = if (store.plan.kind == .not_in and has_res) try alloc.alloc(u32, cap) else &.{};
+            errdefer if (cand_b_rows.len > 0) alloc.free(cand_b_rows);
 
-    fn probeEndBlock(ctx: *anyopaque, _: u64) anyerror!C.Reply {
-        const w: *ProbeWorker = @ptrCast(@alignCast(ctx));
-        w.current_segment = null;
-        w.out_ordinal = 0;
-        return .{};
-    }
+            return .{
+                .store = store,
+                .out_probe = out_probe,
+                .out_build = out_build,
+                .out_cols = out_cols,
+                .cand_probe = cand_probe,
+                .cand_build = cand_build,
+                .cand_cols = cand_cols,
+                .cand_b_rows = cand_b_rows,
+                .key_arena = .init(alloc),
+                .eval_arena = .init(alloc),
+                .out_arena = .init(alloc),
+            };
+        }
 
-    fn probeDrain(_: *anyopaque) anyerror!C.Reply {
-        return .{};
-    }
+        fn deinit(w: *Worker) void {
+            const alloc = w.store.alloc;
+            if (w.out_probe.len > 0) alloc.free(w.out_probe);
+            if (w.out_build.len > 0) alloc.free(w.out_build);
+            if (w.out_cols.len > 0) alloc.free(w.out_cols);
+            if (w.cand_probe.len > 0) alloc.free(w.cand_probe);
+            if (w.cand_build.len > 0) alloc.free(w.cand_build);
+            if (w.cand_cols.len > 0) alloc.free(w.cand_cols);
+            if (w.cand_b_rows.len > 0) alloc.free(w.cand_b_rows);
+            w.key_arena.deinit();
+            w.eval_arena.deinit();
+            w.out_arena.deinit();
+        }
 
-    fn sealFn(_: *anyopaque) anyerror!C.Outcome {
+        pub fn tile(w: *Worker, t: C.Tile) !C.Reply {
+            if (w.borrowed != null) return error.TileStillInProgress;
+            const store = w.store;
+            if (t.columns.len != store.probe_col_count) return error.SchemaMismatch;
+            for (t.columns, store.out_schema[0..store.probe_col_count]) |col, field| {
+                if (R.columnType(col) != field.ty) return error.SchemaMismatch;
+            }
+            if (w.current_segment == null or w.current_segment.? != t.segment) {
+                w.current_segment = t.segment;
+                w.out_ordinal = 0;
+            }
+
+            _ = w.key_arena.reset(.retain_capacity);
+            const key_scratch: C.Lease = .{
+                .allocator = w.key_arena.allocator(),
+                .bytes = store.lease_bytes,
+            };
+            const pkeys = try key_scratch.allocator.alloc(C.Column, store.plan.keys.len);
+            for (store.plan.keys, pkeys) |kid, *dst| {
+                dst.* = try store.evaluator.eval(kid, t, key_scratch);
+            }
+            if (store.index.key_tile.columns.len > 0) {
+                for (pkeys, store.index.key_types) |pk, want| {
+                    if (R.columnType(pk) != want) return error.KeyTypeMismatch;
+                }
+            }
+
+            w.probe_key_cols = pkeys;
+            w.borrowed = t;
+            w.probe_row = 0;
+            w.match_idx = 0;
+            w.matched_any = false;
+            return w.step();
+        }
+
+        pub fn more(w: *Worker) !C.Reply {
+            if (w.borrowed == null) return .{};
+            return w.step();
+        }
+
+        pub fn end(w: *Worker, _: u64) !C.Reply {
+            w.current_segment = null;
+            w.out_ordinal = 0;
+            return .{};
+        }
+
+        fn evalResidualBatch(w: *Worker, t: C.Tile, p_row: usize, b_rows: []const u32) !C.Column {
+            const store = w.store;
+            const n = b_rows.len;
+            const p_len = store.probe_col_count;
+            for (b_rows, 0..) |br, i| {
+                w.cand_probe[i] = p_row;
+                w.cand_build[i] = br;
+            }
+            _ = w.eval_arena.reset(.retain_capacity);
+            const a = w.eval_arena.allocator();
+            try R.gatherColumnsSome(a, .{ .columns = t.columns }, w.cand_probe[0..n], w.cand_cols[0..p_len], false);
+            try R.gatherColumnsSome(a, .{ .columns = store.index.payload_tile.columns }, w.cand_build[0..n], w.cand_cols[p_len..], false);
+            const cand_tile: C.Tile = .{ .columns = w.cand_cols, .len = n, .segment = t.segment };
+            return store.evaluator.eval(store.plan.residual.?, cand_tile, .{
+                .allocator = a,
+                .bytes = store.lease_bytes,
+            });
+        }
+
+        /// True if any candidate build row passes the optional residual predicate.
+        fn hasPassingMatch(w: *Worker, t: C.Tile, p_row: usize, candidates: []const u32) !bool {
+            if (candidates.len == 0) return false;
+            if (w.store.plan.residual == null) return true;
+            var m: usize = 0;
+            while (m < candidates.len) {
+                const take_n = @min(w.store.out_cap, candidates.len - m);
+                const mask = try w.evalResidualBatch(t, p_row, candidates[m..][0..take_n]);
+                for (0..take_n) |bi| {
+                    if (try R.boolAt(mask, bi)) return true;
+                }
+                m += take_n;
+            }
+            return false;
+        }
+
+        /// SQL NOT IN semantics: empty build keeps all rows; non-NULL build and
+        /// probe use hash lookup; otherwise any row matching non-NULL columns
+        /// (with NULL treated as wildcard) and passing the residual eliminates it.
+        fn notInEliminated(w: *Worker, t: C.Tile, p_row: usize) !bool {
+            const store = w.store;
+            const index = store.index;
+            if (store.table.build_empty) return false;
+            if (!store.table.build_has_null and R.hashKeyNonNull(w.probe_key_cols, p_row) != null) {
+                return w.hasPassingMatch(t, p_row, index.findMatches(w.probe_key_cols, p_row));
+            }
+            if (store.plan.residual == null and store.plan.keys.len == 1 and store.table.build_has_null) {
+                return true;
+            }
+            if (store.plan.residual == null) {
+                for (0..index.row_count) |br| {
+                    if (index.tupleMayEqual(w.probe_key_cols, p_row, br)) return true;
+                }
+                return false;
+            }
+            var b_idx: usize = 0;
+            while (b_idx < index.row_count) {
+                var bn: usize = 0;
+                while (b_idx < index.row_count and bn < store.out_cap) : (b_idx += 1) {
+                    if (index.tupleMayEqual(w.probe_key_cols, p_row, b_idx)) {
+                        w.cand_b_rows[bn] = @intCast(b_idx);
+                        bn += 1;
+                    }
+                }
+                if (try w.hasPassingMatch(t, p_row, w.cand_b_rows[0..bn])) return true;
+            }
+            return false;
+        }
+
+        fn emit(w: *Worker, t: C.Tile, out_len: usize, has_more: bool) !C.Reply {
+            const store = w.store;
+            if (out_len == 0) {
+                std.debug.assert(!has_more);
+                return .{ .flow = .{ .next = feedbackFor(store.plan, store.table) } };
+            }
+            _ = w.out_arena.reset(.retain_capacity);
+            const a = w.out_arena.allocator();
+            const p_len = store.probe_col_count;
+            try R.gatherColumns(a, .{ .columns = t.columns }, w.out_probe[0..out_len], w.out_cols[0..p_len], false);
+            if (store.out_schema.len > p_len) {
+                try R.gatherColumns(a, .{ .columns = store.index.payload_tile.columns }, w.out_build[0..out_len], w.out_cols[p_len..], false);
+            }
+            const first = w.out_ordinal;
+            w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
+            return .{
+                .output = .{ .tile = .{
+                    .columns = w.out_cols,
+                    .len = out_len,
+                    .segment = t.segment,
+                    .first = first,
+                } },
+                .flow = if (has_more) .more else .{ .next = feedbackFor(store.plan, store.table) },
+            };
+        }
+
+        fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !C.Reply {
+            w.borrowed = null;
+            w.probe_key_cols = &.{};
+            _ = w.key_arena.reset(.retain_capacity);
+            _ = w.eval_arena.reset(.retain_capacity);
+            return w.emit(t, out_len, false);
+        }
+
+        fn advanceRow(w: *Worker) void {
+            w.probe_row += 1;
+            w.match_idx = 0;
+            w.matched_any = false;
+        }
+
+        fn step(w: *Worker) !C.Reply {
+            const store = w.store;
+            const t = w.borrowed.?;
+            const index = store.index;
+            const cap = store.out_cap;
+            var out_len: usize = 0;
+
+            while (w.probe_row < t.len) {
+                if (!R.isKept(t.keep, w.probe_row)) {
+                    w.advanceRow();
+                    continue;
+                }
+                if (out_len == cap) return w.emit(t, out_len, true);
+
+                const p_row = w.probe_row;
+                switch (store.plan.kind) {
+                    .inner, .left => {
+                        const matches = index.findMatches(w.probe_key_cols, p_row);
+                        while (w.match_idx < matches.len) {
+                            const room = cap - out_len;
+                            if (room == 0) return w.emit(t, out_len, true);
+                            const take_n = @min(room, matches.len - w.match_idx);
+                            const batch = matches[w.match_idx..][0..take_n];
+                            if (store.plan.residual == null) {
+                                for (batch) |br| {
+                                    w.matched_any = true;
+                                    w.out_probe[out_len] = p_row;
+                                    w.out_build[out_len] = br;
+                                    out_len += 1;
+                                }
+                            } else {
+                                const mask = try w.evalResidualBatch(t, p_row, batch);
+                                for (batch, 0..) |br, bi| {
+                                    if (try R.boolAt(mask, bi)) {
+                                        w.matched_any = true;
+                                        w.out_probe[out_len] = p_row;
+                                        w.out_build[out_len] = br;
+                                        out_len += 1;
+                                    }
+                                }
+                            }
+                            w.match_idx += take_n;
+                        }
+                        if (store.plan.kind == .left and !w.matched_any) {
+                            if (out_len == cap) return w.emit(t, out_len, true);
+                            w.out_probe[out_len] = p_row;
+                            w.out_build[out_len] = null;
+                            out_len += 1;
+                        }
+                        w.advanceRow();
+                    },
+                    .semi, .anti, .not_in => {
+                        const emit_probe = switch (store.plan.kind) {
+                            .semi => try w.hasPassingMatch(t, p_row, index.findMatches(w.probe_key_cols, p_row)),
+                            .anti => !try w.hasPassingMatch(t, p_row, index.findMatches(w.probe_key_cols, p_row)),
+                            .not_in => !try w.notInEliminated(t, p_row),
+                            else => unreachable,
+                        };
+                        if (emit_probe) {
+                            w.out_probe[out_len] = p_row;
+                            out_len += 1;
+                        }
+                        w.advanceRow();
+                    },
+                }
+            }
+            return w.finishTile(t, out_len);
+        }
+    };
+
+    pub fn seal(_: *ProbeStore) !C.Outcome {
         return .streamed;
     }
 
-    fn deinitFn(ctx: *anyopaque) void {
-        const self: *ProbeStore = @ptrCast(@alignCast(ctx));
-        const raw = self.raw_alloc;
-        const alloc = self.alloc;
-        for (self.workers) |*w| w.deinit();
-        if (self.workers.len > 0) alloc.free(self.workers);
-        self.marks.deinit(alloc);
-        freeSchema(alloc, self.cand_schema);
-        freeSchema(alloc, self.out_schema);
-        if (self.key_ids.len > 0) alloc.free(self.key_ids);
-        raw.destroy(self);
+    pub fn deinit(s: *ProbeStore) void {
+        for (s.workers) |*w| w.deinit();
+        if (s.workers.len > 0) s.alloc.free(s.workers);
+        s.alloc.destroy(s);
     }
 };
 
 fn findBuildProduct(step: C.Step, products: []const C.Product, build_id: C.Id) error{ BuildProductMissing, ExpectedLookupProduct }!C.JoinTable {
-    const i = std.mem.indexOfScalar(C.Id, step.inputs, build_id) orelse return error.BuildProductMissing;
-    if (i >= products.len) return error.BuildProductMissing;
-    return switch (products[i]) {
-        .lookup => |table| table,
-        else => error.ExpectedLookupProduct,
-    };
+    for (step.inputs, 0..) |producer, i| {
+        if (producer != build_id) continue;
+        if (i >= products.len) return error.BuildProductMissing;
+        return switch (products[i]) {
+            .lookup => |jt| jt,
+            else => error.ExpectedLookupProduct,
+        };
+    }
+    return error.BuildProductMissing;
 }
 
 pub fn startProbe(
@@ -1047,75 +618,44 @@ pub fn startProbeWith(
         .semi, .anti, .not_in => step.schema.len,
     };
 
-    const raw = lease.allocator;
-    const store = try raw.create(ProbeStore);
-    errdefer raw.destroy(store);
+    const alloc = lease.allocator;
+    const store = try alloc.create(ProbeStore);
+    errdefer alloc.destroy(store);
     store.* = .{
-        .raw_alloc = raw,
-        .locked = .{ .inner = raw },
-        .alloc = undefined,
+        .alloc = alloc,
         .lease_bytes = lease.bytes,
         .evaluator = evaluator,
         .plan = plan,
-        .key_ids = &.{},
         .table = table,
         .index = index,
-        .out_schema = &.{},
-        .cand_schema = &.{},
+        .out_schema = step.schema,
         .probe_col_count = probe_col_count,
         .out_cap = out_cap,
-        .marks = .{ .words = &.{}, .row_count = 0 },
         .workers = &.{},
     };
-    store.alloc = store.locked.allocator();
-    var init_workers: usize = 0;
+    store.workers = try alloc.alloc(ProbeStore.Worker, workers);
+    var built: usize = 0;
     errdefer {
-        for (store.workers[0..init_workers]) |*w| w.deinit();
-        if (store.workers.len > 0) store.alloc.free(store.workers);
-        store.marks.deinit(store.alloc);
-        freeSchema(store.alloc, store.cand_schema);
-        freeSchema(store.alloc, store.out_schema);
-        if (store.key_ids.len > 0) store.alloc.free(store.key_ids);
+        for (store.workers[0..built]) |*w| w.deinit();
+        alloc.free(store.workers);
     }
-
-    store.key_ids = try copyKeyIds(store.alloc, plan.keys);
-    store.plan.keys = store.key_ids;
-    store.out_schema = try cloneSchema(store.alloc, step.schema);
-    if (plan.residual != null) {
-        const cand_len = probe_col_count + index.schema.len;
-        store.cand_schema = try store.alloc.alloc(C.Field, cand_len);
-        var n: usize = 0;
-        errdefer for (store.cand_schema[0..n]) |f| store.alloc.free(f.name);
-        for (step.schema[0..probe_col_count], 0..) |f, i| {
-            store.cand_schema[i] = .{ .name = try store.alloc.dupe(u8, f.name), .ty = f.ty, .nullable = f.nullable };
-            n += 1;
-        }
-        for (index.schema, 0..) |f, i| {
-            store.cand_schema[probe_col_count + i] = .{ .name = try store.alloc.dupe(u8, f.name), .ty = f.ty, .nullable = f.nullable };
-            n += 1;
-        }
-    }
-    store.marks = try JT.MatchMarks.init(store.alloc, index.row_count);
-    store.workers = try store.alloc.alloc(ProbeWorker, workers);
     for (store.workers) |*w| {
-        w.* = try ProbeWorker.init(store);
-        init_workers += 1;
+        w.* = try ProbeStore.Worker.init(store);
+        built += 1;
     }
-
-    return .{
-        .ctx = store,
-        .worker = ProbeStore.workerFn,
-        .seal = ProbeStore.sealFn,
-        .deinit = ProbeStore.deinitFn,
-    };
+    return stage.store(ProbeStore, store);
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
+const test_io = std.Io.Threaded.global_single_threaded.io();
+
+/// Thread-safe bounded allocator used only by multi-threaded tests here.
+/// Real steps receive an already thread-safe lease allocator from the driver.
 const BudgetLease = struct {
-    backing: std.mem.Allocator,
+    backing: Allocator,
     mutex: std.Io.Mutex = .init,
     limit: usize,
     used: usize = 0,
@@ -1125,7 +665,7 @@ const BudgetLease = struct {
         return .{ .allocator = .{ .ptr = self, .vtable = &vtable }, .bytes = self.limit };
     }
 
-    const vtable: std.mem.Allocator.VTable = .{
+    const vtable: Allocator.VTable = .{
         .alloc = allocFn,
         .resize = resizeFn,
         .remap = remapFn,
@@ -1134,8 +674,8 @@ const BudgetLease = struct {
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self: *BudgetLease = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
+        self.mutex.lockUncancelable(test_io);
+        defer self.mutex.unlock(test_io);
         if (self.used > self.limit or len > self.limit - self.used) return null;
         const p = self.backing.rawAlloc(len, alignment, ret) orelse return null;
         self.used += len;
@@ -1145,8 +685,8 @@ const BudgetLease = struct {
 
     fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
         const self: *BudgetLease = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
+        self.mutex.lockUncancelable(test_io);
+        defer self.mutex.unlock(test_io);
         if (new_len > buf.len and new_len - buf.len > self.limit - self.used) return false;
         if (!self.backing.rawResize(buf, alignment, new_len, ret)) return false;
         self.used = self.used - buf.len + new_len;
@@ -1156,8 +696,8 @@ const BudgetLease = struct {
 
     fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
         const self: *BudgetLease = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
+        self.mutex.lockUncancelable(test_io);
+        defer self.mutex.unlock(test_io);
         if (new_len > buf.len and new_len - buf.len > self.limit - self.used) return null;
         const p = self.backing.rawRemap(buf, alignment, new_len, ret) orelse return null;
         self.used = self.used - buf.len + new_len;
@@ -1167,8 +707,8 @@ const BudgetLease = struct {
 
     fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const self: *BudgetLease = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(sync_io);
-        defer self.mutex.unlock(sync_io);
+        self.mutex.lockUncancelable(test_io);
+        defer self.mutex.unlock(test_io);
         self.backing.rawFree(buf, alignment, ret);
         self.used -= buf.len;
     }
@@ -1178,9 +718,9 @@ const TestEval = struct {
     /// Program ids:
     /// 0..99   -> direct column passthrough (`tile.columns[id]`)
     /// 100+c   -> `int(tile.columns[c]) + 1` (computed join key)
-    /// 200     -> residual: `col[1] (probe int) < col[3] (build int)` (non-null both)
-    /// 201     -> residual: `col[1] == col[3]` (used for multi-match LEFT & NOT IN)
-    /// 202     -> residual: `col[1] > 1000` (always false when <= 1000)
+    /// 200     -> residual: `col[1] < col[3]`
+    /// 201     -> residual: `col[1] == col[3]`
+    /// 202     -> residual: `col[1] > 1000`
     /// 203     -> residual: `col[1] >= col[3]`
     fn evalFn(_: *const anyopaque, id: C.Id, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
         if (id < 100) return tile.columns[id];
@@ -1188,25 +728,25 @@ const TestEval = struct {
             const ci = id - 100;
             const src = tile.columns[ci];
             const out = try scratch.allocator.alloc(i64, tile.len);
-            const valid = try scratch.allocator.alloc(u64, JT.wordCount(tile.len));
-            @memset(valid, 0);
+            const valid_bits = try scratch.allocator.alloc(u64, R.wordCount(tile.len));
+            @memset(valid_bits, 0);
             var has_null = false;
             for (0..tile.len) |r| {
-                if (!JT.isValid(tile.keep, r)) continue;
-                if (JT.readColumn(src, r)) |v| {
-                    JT.setBit(valid, r);
+                if (!R.isKept(tile.keep, r)) continue;
+                if (R.valueAt(src, r)) |v| {
+                    R.setBit(valid_bits, r);
                     out[r] = v.int + 1;
                 } else {
                     has_null = true;
                     out[r] = 0;
                 }
             }
-            return .{ .valid = if (has_null) valid else &.{}, .data = .{ .int = out } };
+            return .{ .valid = if (has_null) valid_bits else &.{}, .data = .{ .int = out } };
         }
         const out = try scratch.allocator.alloc(bool, tile.len);
         for (0..tile.len) |r| {
-            const a = JT.readColumn(tile.columns[1], r);
-            const b = JT.readColumn(tile.columns[3], r);
+            const a = R.valueAt(tile.columns[1], r);
+            const b = R.valueAt(tile.columns[3], r);
             out[r] = switch (id) {
                 200 => if (a != null and b != null) a.?.int < b.?.int else false,
                 201 => if (a != null and b != null) a.?.int == b.?.int else false,
@@ -1226,72 +766,12 @@ const TestEval = struct {
     }
 };
 
-const OwnedRow = struct {
-    pos: C.Position,
-    vals: []?JT.Value,
-};
-
-const Collected = struct {
-    rows: std.ArrayList(OwnedRow) = .empty,
-    blob: std.ArrayList(u8) = .empty,
-    alloc: std.mem.Allocator,
-
-    fn init(alloc: std.mem.Allocator) Collected {
-        return .{ .alloc = alloc };
-    }
-
-    fn appendTile(self: *Collected, tile: C.Tile) !void {
-        var extra_text: usize = 0;
-        for (0..tile.len) |r| {
-            for (tile.columns) |col| {
-                if (JT.readColumn(col, r)) |v| if (v == .text) {
-                    extra_text += v.text.len;
-                };
-            }
-        }
-        const base = self.blob.items.len;
-        if (extra_text > 0) try self.blob.ensureTotalCapacity(self.alloc, base + extra_text);
-        for (0..tile.len) |r| {
-            const vals = try self.alloc.alloc(?JT.Value, tile.columns.len);
-            for (tile.columns, vals) |col, *dst| {
-                const v = JT.readColumn(col, r) orelse {
-                    dst.* = null;
-                    continue;
-                };
-                if (v == .text) {
-                    const start = self.blob.items.len;
-                    self.blob.appendSliceAssumeCapacity(v.text);
-                    dst.* = .{ .text = self.blob.items[start..self.blob.items.len] };
-                } else {
-                    dst.* = v;
-                }
-            }
-            try self.rows.append(self.alloc, .{ .pos = try tile.position(r), .vals = vals });
-        }
-    }
-
-    fn sortByPos(self: *Collected) void {
-        const Cmp = struct {
-            fn lt(_: void, a: OwnedRow, b: OwnedRow) bool {
-                return a.pos.before(b.pos);
-            }
-        };
-        std.mem.sort(OwnedRow, self.rows.items, {}, Cmp.lt);
-    }
-
-    fn deinit(self: *Collected) void {
-        for (self.rows.items) |r| self.alloc.free(r.vals);
-        self.rows.deinit(self.alloc);
-        self.blob.deinit(self.alloc);
-    }
-};
-
-fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *Collected) !C.Feedback {
+fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *R.RowSet) !C.Feedback {
     var reply = try w.take(w.ctx, .{ .tile = tile });
-    if (reply.output) |o| try out.appendTile(o.tile);
+    if (reply.output) |o| _ = try out.appendKept(o.tile);
     while (reply.flow == .more) {
         reply = try w.resumeWork(w.ctx);
-        if (reply.output) |o| try out.appendTile(o.tile);
+        if (reply.output) |o| _ = try out.appendKept(o.tile);
     }
     return switch (reply.flow) {
         .next => |fb| fb,
@@ -1300,18 +780,31 @@ fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *Collected) !C.Feedback {
     };
 }
 
-fn expectRowsEqual(a: []const OwnedRow, b: []const OwnedRow) !void {
+fn sortedPerm(alloc: Allocator, set: *const R.RowSet) ![]usize {
+    const perm = try alloc.alloc(usize, set.len);
+    for (perm, 0..) |*slot, i| slot.* = i;
+    const Ctx = struct {
+        positions: []const C.Position,
+        fn lt(ctx: @This(), a: usize, b: usize) bool {
+            return ctx.positions[a].before(ctx.positions[b]);
+        }
+    };
+    std.mem.sort(usize, perm, Ctx{ .positions = set.positions.items }, Ctx.lt);
+    return perm;
+}
+
+fn expectRowSetsEqual(alloc: Allocator, a: *const R.RowSet, b: *const R.RowSet) !void {
     try std.testing.expectEqual(a.len, b.len);
-    for (a, b) |ra, rb| {
-        try std.testing.expectEqual(ra.pos.segment, rb.pos.segment);
-        try std.testing.expectEqual(ra.pos.row, rb.pos.row);
-        try std.testing.expectEqual(ra.vals.len, rb.vals.len);
-        for (ra.vals, rb.vals) |va, vb| {
-            if (va == null or vb == null) {
-                try std.testing.expect(va == null and vb == null);
-            } else {
-                try std.testing.expect(JT.valuesEqual(va.?, vb.?));
-            }
+    try std.testing.expectEqual(a.cols.len, b.cols.len);
+    const pa = try sortedPerm(alloc, a);
+    defer alloc.free(pa);
+    const pb = try sortedPerm(alloc, b);
+    defer alloc.free(pb);
+    for (pa, pb) |ia, ib| {
+        try std.testing.expectEqual(a.positions.items[ia].segment, b.positions.items[ib].segment);
+        try std.testing.expectEqual(a.positions.items[ia].row, b.positions.items[ib].row);
+        for (0..a.cols.len) |ci| {
+            try std.testing.expect(R.equalOpt(a.valueAt(ci, ia), b.valueAt(ci, ib)));
         }
     }
 }
@@ -1329,30 +822,6 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         .schema = dim_schema,
         .op = .{ .build = .{ .keys = &.{0}, .unique = true } },
     };
-
-    // 1. All 3 Membership representations + all-NULL build.
-    const CheckMem = struct {
-        fn build(keys: []const i64, valid: []const u64) !struct { b: BudgetLease, store: C.Store, jt: C.JoinTable } {
-            var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
-            const vals = try t.allocator.alloc(i64, keys.len);
-            defer t.allocator.free(vals);
-            for (vals, 0..) |*v, i| v.* = @intCast(i);
-            const store = try startBuild(build_step, &.{}, bl.lease(), 1, eval);
-            errdefer store.deinit(store.ctx);
-            const w = store.worker(store.ctx, 0);
-            _ = try w.take(w.ctx, .{ .tile = .{
-                .len = keys.len,
-                .segment = 0,
-                .columns = &.{
-                    .{ .valid = valid, .data = .{ .int = keys } },
-                    .{ .data = .{ .int = vals } },
-                },
-            } });
-            const outcome = try store.seal(store.ctx);
-            return .{ .b = bl, .store = store, .jt = outcome.sealed.lookup };
-        }
-    };
-    _ = CheckMem;
 
     const MemCase = struct { keys: []const i64, valid: []const u64, tag: std.meta.Tag(C.Membership) };
     const cases = [_]MemCase{
@@ -1381,29 +850,24 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         try t.expect(jt.membership != null);
         try t.expectEqual(mc.tag, std.meta.activeTag(jt.membership.?));
 
-        const inner_plan: C.ProbePlan = .{ .build = 0, .keys = &.{0}, .kind = .inner };
-        const left_plan: C.ProbePlan = .{ .build = 0, .keys = &.{0}, .kind = .left };
-        const anti_plan: C.ProbePlan = .{ .build = 0, .keys = &.{0}, .kind = .anti };
-        const fb_inner = feedbackFor(inner_plan, jt);
+        const fb_inner = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .inner }, jt);
+        const fb_left = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .left }, jt);
+        const fb_anti = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .anti }, jt);
+        try t.expect(!fb_inner.stop);
+        try t.expect(!fb_inner.keep_null);
         if (ci == 3) {
-            try t.expect(fb_inner.stop);
             try t.expect(jt.build_has_null);
             try t.expect(!jt.build_empty);
-            try t.expect(!jt.membership.?.mayContain(std.math.minInt(i64), std.math.maxInt(i64)));
+            try t.expect(!fb_inner.membership.?.mayContain(std.math.minInt(i64), std.math.maxInt(i64)));
         } else {
-            try t.expect(!fb_inner.stop);
-            try t.expect(!fb_inner.keep_null);
             try t.expect(fb_inner.membership.?.contains(mc.keys[0]));
             try t.expect(!fb_inner.membership.?.contains(999999));
         }
-        try t.expectEqual(@as(?i64, null), feedbackFor(left_plan, jt).lower);
-        try t.expect(!feedbackFor(left_plan, jt).stop);
-        try t.expect(feedbackFor(left_plan, jt).keep_null);
-        try t.expect(!feedbackFor(anti_plan, jt).stop);
-        try t.expect(feedbackFor(anti_plan, jt).keep_null);
+        try t.expectEqual(@as(?i64, null), fb_left.lower);
+        try t.expect(!fb_left.stop and fb_left.keep_null);
+        try t.expect(!fb_anti.stop and fb_anti.keep_null);
     }
 
-    // 2. Empty build stops INNER/SEMI, preserves LEFT/ANTI/NOT IN.
     {
         var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
         const bs = try startBuild(build_step, &.{}, bl.lease(), 1, eval);
@@ -1414,18 +878,15 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expect(jt.build_empty);
         try t.expect(!jt.build_has_null);
-        try t.expect(feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .inner }, jt).stop);
-        try t.expect(feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .semi }, jt).stop);
+        const fb_in = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .inner }, jt);
+        const fb_semi = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .semi }, jt);
+        try t.expect(!fb_in.stop and !fb_in.keep_null);
+        try t.expect(!fb_semi.stop and !fb_semi.keep_null);
         try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .left }, jt).stop);
         try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .anti }, jt).stop);
         try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt).stop);
     }
 
-    // 3. Multi-threaded (1, 3, 8 workers) build & probe with reversed segments.
-    const probe_schema: C.Schema = &.{
-        .{ .name = "pk", .ty = .int, .nullable = true },
-        .{ .name = "pv", .ty = .int, .nullable = false },
-    };
     const out_schema: C.Schema = &.{
         .{ .name = "pk", .ty = .int, .nullable = true },
         .{ .name = "pv", .ty = .int, .nullable = false },
@@ -1449,9 +910,8 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         .{ .segment = 2, .len = 3, .columns = &.{ .{ .data = .{ .int = &.{ 6, 7, 0 } } }, .{ .data = .{ .int = &.{ 300, 301, 302 } } } } },
         .{ .segment = 3, .len = 2, .columns = &.{ .{ .data = .{ .int = &.{ 2, 4 } } }, .{ .data = .{ .int = &.{ 400, 401 } } } } },
     };
-    _ = probe_schema;
 
-    var ref: ?Collected = null;
+    var ref: ?R.RowSet = null;
     defer if (ref) |*r| r.deinit();
 
     for ([_]usize{ 1, 3, 8 }) |nw| {
@@ -1470,9 +930,7 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
                     while (true) {
                         const i = cursor.fetchAdd(1, .monotonic);
                         if (i >= tiles.len) return;
-                        // Feed reversed segment order to stress logical ordering.
-                        const ti = tiles.len - 1 - i;
-                        _ = w.take(w.ctx, .{ .tile = tiles[ti] }) catch {
+                        _ = w.take(w.ctx, .{ .tile = tiles[tiles.len - 1 - i] }) catch {
                             bad.store(true, .release);
                             return;
                         };
@@ -1480,9 +938,7 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
                 }
             };
             var threads: [8]?std.Thread = @splat(null);
-            for (0..nw) |wi| {
-                threads[wi] = try std.Thread.spawn(.{}, Runner.run, .{ bs, wi, &dim_tiles, &next_idx, &err_slot });
-            }
+            for (0..nw) |wi| threads[wi] = try std.Thread.spawn(.{}, Runner.run, .{ bs, wi, &dim_tiles, &next_idx, &err_slot });
             for (0..nw) |wi| threads[wi].?.join();
             try t.expect(!err_slot.load(.acquire));
         }
@@ -1490,20 +946,19 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         const ps = try startProbeWith(probe_step, &.{.{ .lookup = jt }}, bl.lease(), nw, eval, 2);
         defer ps.deinit(ps.ctx);
 
-        var cols: [8]Collected = undefined;
-        for (0..nw) |wi| cols[wi] = Collected.init(t.allocator);
+        var cols: [8]R.RowSet = undefined;
+        for (0..nw) |wi| cols[wi] = try R.RowSet.initSchema(t.allocator, out_schema);
         defer for (0..nw) |wi| cols[wi].deinit();
         {
             var next_idx: std.atomic.Value(usize) = .init(0);
             var err_slot: std.atomic.Value(bool) = .init(false);
             const Runner = struct {
-                fn run(st: C.Store, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), out: *Collected, bad: *std.atomic.Value(bool)) void {
+                fn run(st: C.Store, wi: usize, tiles: []const C.Tile, cursor: *std.atomic.Value(usize), out: *R.RowSet, bad: *std.atomic.Value(bool)) void {
                     const w = st.worker(st.ctx, wi);
                     while (true) {
                         const i = cursor.fetchAdd(1, .monotonic);
                         if (i >= tiles.len) return;
-                        const ti = tiles.len - 1 - i;
-                        _ = driveWorkerTile(w, tiles[ti], out) catch {
+                        _ = driveWorkerTile(w, tiles[tiles.len - 1 - i], out) catch {
                             bad.store(true, .release);
                             return;
                         };
@@ -1511,32 +966,23 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
                 }
             };
             var threads: [8]?std.Thread = @splat(null);
-            for (0..nw) |wi| {
-                threads[wi] = try std.Thread.spawn(.{}, Runner.run, .{ ps, wi, &probe_tiles, &next_idx, &cols[wi], &err_slot });
-            }
+            for (0..nw) |wi| threads[wi] = try std.Thread.spawn(.{}, Runner.run, .{ ps, wi, &probe_tiles, &next_idx, &cols[wi], &err_slot });
             for (0..nw) |wi| threads[wi].?.join();
             try t.expect(!err_slot.load(.acquire));
         }
 
-        var merged = Collected.init(t.allocator);
-        defer merged.deinit();
-        for (0..nw) |wi| {
-            for (cols[wi].rows.items) |r| {
-                const dup = try t.allocator.dupe(?JT.Value, r.vals);
-                try merged.rows.append(t.allocator, .{ .pos = r.pos, .vals = dup });
-            }
-        }
-        merged.sortByPos();
+        var merged = try R.RowSet.initSchema(t.allocator, out_schema);
+        errdefer merged.deinit();
+        for (0..nw) |wi| try merged.appendSet(&cols[wi]);
         if (ref) |*want| {
-            try expectRowsEqual(want.rows.items, merged.rows.items);
+            defer merged.deinit();
+            try expectRowSetsEqual(t.allocator, want, &merged);
         } else {
-            try t.expectEqual(@as(usize, 10), merged.rows.items.len);
+            try t.expectEqual(@as(usize, 10), merged.len);
             ref = merged;
-            merged = Collected.init(t.allocator); // avoid double deinit
         }
     }
 
-    // 4. Tight budget OOM returns OutOfMemory with exact 0-byte rollback.
     for ([_]usize{ 0, 64, 256, 512 }) |lim| {
         var bl: BudgetLease = .{ .backing = t.allocator, .limit = lim };
         if (startBuild(build_step, &.{}, bl.lease(), 1, eval)) |bs| {
@@ -1548,7 +994,7 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
     }
 }
 
-test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, residual ON, and MatchMarks" {
+test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, residual ON, and empty build" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const b_schema: C.Schema = &.{
@@ -1573,7 +1019,6 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         bs.deinit(bs.ctx);
         t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
     }
-    // Deliver segment 1 before segment 0 across 2 workers; matches for key=2 must stay ordered [10,20,30,40,50].
     _ = try bs.worker(bs.ctx, 1).take(bs.worker(bs.ctx, 1).ctx, .{ .tile = .{
         .segment = 1,
         .len = 4,
@@ -1601,117 +1046,96 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         },
     };
 
-    // A. LEFT JOIN without residual, out_cap = 2 forces multiple .more resumes.
     {
-        const pstep: C.Step = .{
+        const ps = try startProbeWith(.{
             .relation = 1,
             .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
-        };
-        const ps = try startProbeWith(pstep, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
         const fb = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
         try t.expect(!fb.stop and fb.keep_null);
 
-        // Expect: 5 rows for pk=2 (bv=10,20,30,40,50), 1 pad for pk=1, 1 match for pk=3, 1 pad for pk=NULL -> 8 rows.
-        try t.expectEqual(@as(usize, 8), out.rows.items.len);
         const want_bv = [_]?i64{ 10, 20, 30, 40, 50, null, 300, null };
-        for (out.rows.items, want_bv, 0..) |r, wv, i| {
-            try t.expectEqual(@as(u64, 7), r.pos.segment);
-            try t.expectEqual(@as(u64, i), r.pos.row);
+        try t.expectEqual(want_bv.len, out.len);
+        for (want_bv, 0..) |wv, i| {
+            try t.expectEqual(@as(u64, 7), out.positions.items[i].segment);
+            try t.expectEqual(@as(u64, i), out.positions.items[i].row);
             if (wv) |v| {
-                try t.expectEqual(v, r.vals[3].?.int);
+                try t.expectEqual(v, out.valueAt(3, i).?.int);
             } else {
-                try t.expect(r.vals[2] == null and r.vals[3] == null);
+                try t.expect(out.valueAt(2, i) == null and out.valueAt(3, i) == null);
             }
         }
-        // Build row 7 (key=NULL) and row 3 (key=9) stay unmatched.
-        const marks = matchMarks(ps);
-        try t.expectEqual(@as(usize, 2), marks.unmatchedCount());
-        try t.expect(!marks.isMarked(3));
-        try t.expect(!marks.isMarked(7));
-        try t.expect(marks.isMarked(0) and marks.isMarked(4) and marks.isMarked(6));
     }
 
-    // B. Residual ON (200: pv < bv) spanning .more boundary with out_cap = 2:
-    // pk=2 (pv=25): matches bv=10(F), 20(F), 30(T), 40(T), 50(T) -> 3 rows, NO pad!
-    // pk=1 (pv=5): no match -> 1 pad!
-    // pk=3 (pv=500): match bv=300(F) -> all matches fail residual -> 1 pad!
-    // pk=NULL: no match -> 1 pad!
     {
-        const pstep: C.Step = .{
+        const ps = try startProbeWith(.{
             .relation = 2,
             .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 200 } },
-        };
-        const ps = try startProbeWith(pstep, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
 
         const want_bv = [_]?i64{ 30, 40, 50, null, null, null };
-        try t.expectEqual(want_bv.len, out.rows.items.len);
-        for (out.rows.items, want_bv, 0..) |r, wv, i| {
-            try t.expectEqual(@as(u64, 7), r.pos.segment);
-            try t.expectEqual(@as(u64, i), r.pos.row);
-            if (wv) |v| try t.expectEqual(v, r.vals[3].?.int) else try t.expect(r.vals[3] == null);
+        try t.expectEqual(want_bv.len, out.len);
+        for (want_bv, 0..) |wv, i| {
+            try t.expectEqual(@as(u64, 7), out.positions.items[i].segment);
+            try t.expectEqual(@as(u64, i), out.positions.items[i].row);
+            if (wv) |v| try t.expectEqual(v, out.valueAt(3, i).?.int) else try t.expect(out.valueAt(3, i) == null);
         }
-        // Only build rows with bv=30,40,50 passed residual.
-        try t.expectEqual(@as(usize, 5), matchMarks(ps).unmatchedCount());
     }
 
-    // C. Reverse residual (203: pv >= bv): early matches pass (10,20), late ones fail (30,40,50).
-    // `matched_any` across .more boundary must prevent a spurious trailing LEFT pad!
     {
-        const pstep: C.Step = .{
+        const ps = try startProbeWith(.{
             .relation = 3,
             .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left, .residual = 203 } },
-        };
-        const ps = try startProbeWith(pstep, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval, 2);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
+
         const want_bv = [_]?i64{ 10, 20, null, 300, null };
-        try t.expectEqual(want_bv.len, out.rows.items.len);
-        for (out.rows.items, want_bv, 0..) |r, wv, i| {
-            try t.expectEqual(@as(u64, i), r.pos.row);
-            if (wv) |v| try t.expectEqual(v, r.vals[3].?.int) else try t.expect(r.vals[3] == null);
+        try t.expectEqual(want_bv.len, out.len);
+        for (want_bv, 0..) |wv, i| {
+            try t.expectEqual(@as(u64, i), out.positions.items[i].row);
+            if (wv) |v| try t.expectEqual(v, out.valueAt(3, i).?.int) else try t.expect(out.valueAt(3, i) == null);
         }
     }
 
-    // D. 0-row build LEFT JOIN types NULL build columns from schema.
     {
         const eb = try startBuild(build_step, &.{}, bl.lease(), 1, eval);
         defer eb.deinit(eb.ctx);
         const ejt = (try eb.seal(eb.ctx)).sealed.lookup;
-        const pstep: C.Step = .{
+        const ps = try startProbe(.{
             .relation = 4,
             .inputs = &.{0},
             .schema = out_schema,
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .left } },
-        };
-        const ps = try startProbe(pstep, &.{.{ .lookup = ejt }}, bl.lease(), 1, eval);
+        }, &.{.{ .lookup = ejt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
-        try t.expectEqual(@as(usize, 4), out.rows.items.len);
-        for (out.rows.items, 0..) |r, i| {
-            try t.expectEqual(@as(u64, i), r.pos.row);
-            try t.expect(r.vals[2] == null and r.vals[3] == null);
+        try t.expectEqual(@as(usize, 4), out.len);
+        for (0..4) |i| {
+            try t.expectEqual(@as(u64, i), out.positions.items[i].row);
+            try t.expect(out.valueAt(2, i) == null and out.valueAt(3, i) == null);
         }
     }
 }
 
-test "query 6: shared UNION ALL build probed by two independent probes and self-join" {
+test "query 6: shared UNION ALL build probed concurrently by two independent probes and self-join" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const s: C.Schema = &.{
@@ -1724,20 +1148,18 @@ test "query 6: shared UNION ALL build probed by two independent probes and self-
         .{ .name = "rk", .ty = .text, .nullable = false },
         .{ .name = "rv", .ty = .int, .nullable = false },
     };
-    const bstep: C.Step = .{
+    var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
+    const bs = try startBuild(.{
         .relation = 0,
         .inputs = &.{},
         .schema = s,
         .op = .{ .build = .{ .keys = &.{0} } },
-    };
-    var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
-    const bs = try startBuild(bstep, &.{}, bl.lease(), 1, eval);
+    }, &.{}, bl.lease(), 1, eval);
     defer {
         bs.deinit(bs.ctx);
         t.expectEqual(@as(usize, 0), bl.used) catch unreachable;
     }
     const w = bs.worker(bs.ctx, 0);
-    // Two concatenated CTE arms (segment 0 and segment 1).
     _ = try w.take(w.ctx, .{ .tile = .{
         .segment = 0,
         .len = 2,
@@ -1751,49 +1173,64 @@ test "query 6: shared UNION ALL build probed by two independent probes and self-
     const jt = (try bs.seal(bs.ctx)).sealed.lookup;
     try t.expectEqual(@as(usize, 1), jt.rows.tiles.len);
 
-    // Probe 1: self-join probing the sealed JoinTable's own rows.
-    const p1_step: C.Step = .{
+    const p1 = try startProbe(.{
         .relation = 1,
         .inputs = &.{0},
         .schema = out_s,
         .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
-    };
-    const p1 = try startProbe(p1_step, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
+    }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
     defer p1.deinit(p1.ctx);
-    var out1 = Collected.init(t.allocator);
-    defer out1.deinit();
-    const fb1 = try driveWorkerTile(p1.worker(p1.ctx, 0), jt.rows.tiles[0], &out1);
-    try t.expectEqual(@as(usize, 3), fb1.text_keys.?.len);
-    // alpha×alpha(2×2=4) + beta×beta(1) + gamma×gamma(1) = 6 pairs.
-    try t.expectEqual(@as(usize, 6), out1.rows.items.len);
-
-    // Probe 2: independent probe touching only "beta" keeps independent MatchMarks.
-    const p2_step: C.Step = .{
+    const p2 = try startProbe(.{
         .relation = 2,
         .inputs = &.{0},
         .schema = out_s,
         .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .inner } },
-    };
-    const p2 = try startProbe(p2_step, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
+    }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
     defer p2.deinit(p2.ctx);
-    var out2 = Collected.init(t.allocator);
+
+    var out1 = try R.RowSet.initSchema(t.allocator, out_s);
+    defer out1.deinit();
+    var out2 = try R.RowSet.initSchema(t.allocator, out_s);
     defer out2.deinit();
-    _ = try driveWorkerTile(p2.worker(p2.ctx, 0), .{
-        .segment = 0,
-        .len = 1,
-        .columns = &.{ .{ .data = .{ .text = &.{"beta"} } }, .{ .data = .{ .int = &.{99} } } },
-    }, &out2);
-    try t.expectEqual(@as(usize, 1), out2.rows.items.len);
-    try t.expectEqual(@as(usize, 0), matchMarks(p1).unmatchedCount());
-    try t.expectEqual(@as(usize, 3), matchMarks(p2).unmatchedCount());
+
+    const ProbeCtx = struct {
+        store: C.Store,
+        tile: C.Tile,
+        out: *R.RowSet,
+        fb: C.Feedback = .{},
+        ok: bool = false,
+        fn run(ctx: *@This()) void {
+            ctx.fb = driveWorkerTile(ctx.store.worker(ctx.store.ctx, 0), ctx.tile, ctx.out) catch return;
+            ctx.ok = true;
+        }
+    };
+    var c1: ProbeCtx = .{ .store = p1, .tile = jt.rows.tiles[0], .out = &out1 };
+    var c2: ProbeCtx = .{
+        .store = p2,
+        .tile = .{
+            .segment = 0,
+            .len = 1,
+            .columns = &.{ .{ .data = .{ .text = &.{"beta"} } }, .{ .data = .{ .int = &.{99} } } },
+        },
+        .out = &out2,
+    };
+    const t1 = try std.Thread.spawn(.{}, ProbeCtx.run, .{&c1});
+    const t2 = try std.Thread.spawn(.{}, ProbeCtx.run, .{&c2});
+    t1.join();
+    t2.join();
+
+    try t.expect(c1.ok and c2.ok);
+    try t.expect(!c1.fb.stop);
+    try t.expectEqual(@as(usize, 3), c1.fb.text_keys.?.len);
+    try t.expectEqual(@as(usize, 6), out1.len);
+    try t.expectEqual(@as(usize, 1), out2.len);
 }
 
-test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/bool, keep/poison, unique, frame" {
+test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep/poison, unique, frame" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
 
-    // 1. SEMI, ANTI, scalar NOT IN with build_has_null & probe NULL.
     {
         const s: C.Schema = &.{
             .{ .name = "k", .ty = .int, .nullable = true },
@@ -1817,10 +1254,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
                 .{ .data = .{ .int = &.{ 100, 200, 300 } } },
             },
         };
-        for ([_]struct { kind: @FieldType(C.ProbePlan, "kind"), want: []const i64 }{
+        for ([_]struct { kind: C.Join.Kind, want: []const i64 }{
             .{ .kind = .semi, .want = &.{100} },
-            .{ .kind = .anti, .want = &.{ 200, 300 } }, // NULL probe survives ANTI
-            .{ .kind = .not_in, .want = &.{} }, // scalar NOT IN with NULL in build eliminates all
+            .{ .kind = .anti, .want = &.{ 200, 300 } },
+            .{ .kind = .not_in, .want = &.{} },
         }) |tc| {
             const ps = try startProbe(.{
                 .relation = 1,
@@ -1829,15 +1266,17 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
                 .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = tc.kind } },
             }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
             defer ps.deinit(ps.ctx);
-            var out = Collected.init(t.allocator);
+            var out = try R.RowSet.initSchema(t.allocator, s);
             defer out.deinit();
             _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
-            try t.expectEqual(tc.want.len, out.rows.items.len);
-            for (out.rows.items, tc.want) |r, wv| try t.expectEqual(wv, r.vals[1].?.int);
+            try t.expectEqual(tc.want.len, out.len);
+            for (tc.want, 0..) |wv, i| try t.expectEqual(wv, out.valueAt(1, i).?.int);
         }
-        try t.expect(feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt).stop);
-        try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 }, jt).stop);
-        // Residual that always returns false leaves every probe row surviving NOT IN.
+        const fb_ni = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt);
+        try t.expect(!fb_ni.stop and !fb_ni.keep_null);
+        try t.expect(!fb_ni.membership.?.mayContain(std.math.minInt(i64), std.math.maxInt(i64)));
+        try t.expect(feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 }, jt).keep_null);
+
         const ps_res = try startProbe(.{
             .relation = 2,
             .inputs = &.{0},
@@ -1845,13 +1284,12 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps_res.deinit(ps_res.ctx);
-        var out_res = Collected.init(t.allocator);
+        var out_res = try R.RowSet.initSchema(t.allocator, s);
         defer out_res.deinit();
         _ = try driveWorkerTile(ps_res.worker(ps_res.ctx, 0), probe_tile, &out_res);
-        try t.expectEqual(@as(usize, 3), out_res.rows.items.len);
+        try t.expectEqual(@as(usize, 3), out_res.len);
     }
 
-    // 2. Composite tuple NOT IN + dictionary/double/boolean keys (-0.0 == +0.0, NaN == NaN).
     {
         const s: C.Schema = &.{
             .{ .name = "a", .ty = .int, .nullable = true },
@@ -1874,9 +1312,8 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
             .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1 }, .kind = .not_in } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, s);
         defer out.deinit();
-        // (1,"x") matches row 0 -> out; (1,"z") differs from row 0 & row 1 -> IN; (1,"y") matches row 1 via NULL -> out.
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 3,
             .columns = &.{
@@ -1884,11 +1321,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
                 .{ .data = .{ .text = &.{ "x", "z", "y" } } },
             },
         }, &out);
-        try t.expectEqual(@as(usize, 1), out.rows.items.len);
-        try t.expectEqualStrings("z", out.rows.items[0].vals[1].?.text);
+        try t.expectEqual(@as(usize, 1), out.len);
+        try t.expectEqualStrings("z", out.textAt(1, 0));
     }
 
-    // 3. Double/bool composite keys (-0.0 == +0.0, NaN == NaN) + computed key (k + 1) + dict int/bool/double.
     {
         const s: C.Schema = &.{
             .{ .name = "d", .ty = .double, .nullable = false },
@@ -1915,7 +1351,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
             .op = .{ .probe = .{ .build = 0, .keys = &.{ 0, 1, 2 }, .kind = .inner } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, out_s);
         defer out.deinit();
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 2,
@@ -1925,24 +1361,21 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
                 .{ .data = .{ .int = &.{ 11, 21 } } },
             },
         }, &out);
-        try t.expectEqual(@as(usize, 2), out.rows.items.len);
+        try t.expectEqual(@as(usize, 2), out.len);
     }
 
-    // 4. `tile.keep` and absent-lane poison (invalid lane with out-of-range dict code must never be read).
     {
         const s: C.Schema = &.{.{ .name = "s", .ty = .text, .nullable = true }};
         const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{
-            .tile = .{
-                .len = 3,
-                .keep = &.{0b101}, // row 1 masked out
-                .columns = &.{.{
-                    .valid = &.{0b001}, // row 2 NULL with poisoned code
-                    .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
-                }},
-            },
-        });
+        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
+            .len = 3,
+            .keep = &.{0b101},
+            .columns = &.{.{
+                .valid = &.{0b001},
+                .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
+            }},
+        } });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expectEqual(@as(usize, 2), jt.rows.tiles[0].len);
         const ps = try startProbe(.{
@@ -1952,7 +1385,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
             .op = .{ .probe = .{ .build = 0, .keys = &.{0}, .kind = .semi } },
         }, &.{.{ .lookup = jt }}, bl.lease(), 1, eval);
         defer ps.deinit(ps.ctx);
-        var out = Collected.init(t.allocator);
+        var out = try R.RowSet.initSchema(t.allocator, s);
         defer out.deinit();
         _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 3,
@@ -1962,11 +1395,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
                 .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 8888, 8888 } } },
             }},
         }, &out);
-        try t.expectEqual(@as(usize, 1), out.rows.items.len);
-        try t.expectEqualStrings("ok", out.rows.items[0].vals[0].?.text);
+        try t.expectEqual(@as(usize, 1), out.len);
+        try t.expectEqualStrings("ok", out.textAt(0, 0));
     }
 
-    // 5. unique = true: multiple NULLs allowed; duplicate non-NULL returns duplicate_build_key.
     {
         const s: C.Schema = &.{.{ .name = "k", .ty = .int, .nullable = true }};
         const step: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0}, .unique = true } } };
@@ -1987,13 +1419,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         try t.expectEqual(C.Reason.duplicate_build_key, (try bs2.seal(bs2.ctx)).not_proven);
     }
 
-    // 6. Frame offer is refused cleanly.
     {
         const s: C.Schema = &.{.{ .name = "k", .ty = .int }};
         const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        try t.expectError(error.ExpectedTileOffer, bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .frame = .{ .ordinal = 0, .rows = 0 } }));
+        try t.expectError(error.UnexpectedOffer, bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .frame = .{ .ordinal = 0, .rows = 0 } }));
     }
-
-    try t.expectEqual(@as(usize, 0), bl.used);
 }

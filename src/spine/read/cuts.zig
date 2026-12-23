@@ -230,6 +230,10 @@ pub const Footer = struct {
             f64 => switch (ty) {
                 .DOUBLE => g.ask(.{ .double = .{ .col_idx = id, .op = op, .value = value } }),
                 .FLOAT => g.single(id, op, value),
+                .FIXED_LEN_BYTE_ARRAY => if (g.isFloat16(id))
+                    g.ask(.{ .double = .{ .col_idx = id, .op = op, .value = value } })
+                else
+                    .some,
                 else => .some,
             },
             else => comptime unreachable,
@@ -271,6 +275,13 @@ pub const Footer = struct {
     fn physical(g: Footer, id: usize) ?schema.Type {
         if (id >= g.rg.columns.items.len) return null;
         return (g.rg.columns.items[id].meta_data orelse return null).type;
+    }
+
+    fn isFloat16(g: Footer, id: usize) bool {
+        if (id >= g.rg.columns.items.len) return false;
+        const cm = g.rg.columns.items[id].meta_data orelse return false;
+        const stored = g.meta.storedSchema(cm.path_in_schema.items) orelse return false;
+        return schema.isFloat16(stored.element);
     }
 
     fn ask(g: Footer, leaf: ast.Filter) Verdict {

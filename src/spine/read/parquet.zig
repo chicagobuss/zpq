@@ -4,13 +4,15 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
+const int96 = @import("../../core/parquet/int96.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
 const Segment = @import("cuts.zig").Segment;
 const lanesKept = @import("cuts.zig").lanesKept;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const decode = @import("../../core/consumer/column.zig");
-const DecodeOptions = @import("../../core/parquet/column.zig").DecodeOptions;
+const column_mod = @import("../../core/parquet/column.zig");
+const DecodeOptions = column_mod.DecodeOptions;
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const fast = @import("../../core/writer/fastpath.zig");
 const A = std.mem.Allocator;
@@ -84,7 +86,7 @@ pub const RowGroup = struct {
                 .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
                 .INT64 => if (se != null and schema.isUnsignedInt64(se.?)) 8 + @sizeOf(i128) else 8,
                 .DOUBLE => 8,
-                .FIXED_LEN_BYTE_ARRAY => @sizeOf(i128),
+                .INT96, .FIXED_LEN_BYTE_ARRAY => @sizeOf(i128),
                 else => @sizeOf(C.Text),
             };
             const level = 4; // whether it is NULL
@@ -160,8 +162,37 @@ pub const RowGroup = struct {
         } else return error.BadRange;
         const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
         const settled_elem = g.meta.settledSchema(cm.path_in_schema.items);
+        if (cm.type == .INT96) {
+            const chunk_opts = column_mod.chunkOptions(options, g.meta, cm);
+            const buf_off = want.start - @as(usize, @intCast(src.byte_origin));
+            if (buf_off + want.len > src.bytes.len) return error.BadRange;
+            const levels = g.meta.storedLevels(cm.path_in_schema.items);
+            const n_leaves: usize = std.math.cast(usize, cm.num_values) orelse return error.BadMetadata;
+            var col = try int96.decodeColumnAsI128Nanos(a, src.bytes[buf_off..][0..want.len], cm.codec, levels, n_leaves, chunk_opts.page_bytes_limit);
+            if (g.meta.widened(cm.path_in_schema.items)) |w| col = try decode.liftLevels(a, col, w.lift);
+            if (col.max_rep != 0 or col.values.len != g.segment.rows) return error.UnsupportedColumn;
+            const sliced_col = try (filter_eval.Batch.Column{ .i128 = col }).sliceRows(from, n);
+            const c128 = sliced_col.i128;
+            const valid = try validity(a, c128.def_levels, c128.max_def, n);
+            return .{ .valid = valid, .data = .{ .wide = c128.values } };
+        }
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
         const sliced = try all.sliceRows(from, n);
+        if (settled_elem) |se| if (se.isNullType()) {
+            const levels, const max_def, const max_rep = switch (sliced) {
+                inline else => |col| .{ col.def_levels, col.max_def, col.max_rep },
+            };
+            if (max_rep != 0) return error.UnsupportedColumn;
+            if (n == 0) return .{ .valid = &.{}, .data = .{ .boolean = &.{} } };
+            const def = levels orelse return error.UnexpectedPage;
+            if (def.len != n) return error.BadColumn;
+            for (def) |d| if (d >= max_def) return error.UnexpectedPage;
+            const valid = try a.alloc(u64, (n + 63) / 64);
+            @memset(valid, 0);
+            const vals = try a.alloc(bool, n);
+            @memset(vals, false);
+            return .{ .valid = valid, .data = .{ .boolean = vals } };
+        };
         if (settled_elem) |se| if (decimal.kindFromSchema(&se)) |k| {
             const col = switch (sliced) {
                 .f64 => |c| c,

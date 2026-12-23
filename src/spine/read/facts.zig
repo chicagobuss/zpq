@@ -194,8 +194,10 @@ fn range(
         },
         .double => {
             const b = st.bounds orelse return null;
-            const lo = number(cm.type, b.min) orelse return null;
-            const hi = number(cm.type, b.max) orelse return null;
+            const stored = m.storedSchema(cm.path_in_schema.items);
+            const is_f16 = stored != null and schema.isFloat16(stored.?.element);
+            const lo = number(cm.type, is_f16, b.min) orelse return null;
+            const hi = number(cm.type, is_f16, b.max) orelse return null;
             if (std.math.isNan(lo) or std.math.isNan(hi)) return null;
             return .{ .double = .{ .lower = lo, .upper = hi } };
         },
@@ -207,10 +209,14 @@ fn range(
     }
 }
 
-fn number(ty: schema.Type, v: []const u8) ?f64 {
+fn number(ty: schema.Type, is_f16: bool, v: []const u8) ?f64 {
     return switch (ty) {
         .FLOAT => if (v.len == 4) @as(f32, @bitCast(std.mem.readInt(u32, v[0..4], .little))) else null,
         .DOUBLE => if (v.len == 8) @bitCast(std.mem.readInt(u64, v[0..8], .little)) else null,
+        .FIXED_LEN_BYTE_ARRAY => if (is_f16 and v.len == 2)
+            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, v[0..2], .little))))
+        else
+            null,
         else => null,
     };
 }

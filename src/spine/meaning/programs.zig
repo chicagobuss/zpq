@@ -394,7 +394,9 @@ pub const Programs = struct {
 fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
     if (bound.isBoolean()) return .boolean;
     return switch (bound.typeOf()) {
-        .dec => if (bound.decSpec()) |d|
+        .dec => if (bound.isInt96())
+            .int96
+        else if (bound.decSpec()) |d|
             .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
         else
             return error.UnsupportedType,
@@ -417,7 +419,12 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
             .u64 => c.Meaning.uint64,
             .i128 => c.Meaning.int128,
         } else c.Meaning.int64,
-        .f64 => if (bound.float32() != .none) c.Meaning.float32 else c.Meaning.float64,
+        .f64 => if (bound.isFloat16())
+            c.Meaning.float16
+        else if (bound.float32() != .none)
+            c.Meaning.float32
+        else
+            c.Meaning.float64,
         .str => .text,
     };
 }
@@ -702,6 +709,13 @@ fn view(
 ) !filter_eval.Batch.Column {
     const max_def: u32 = if (levels == null) 0 else 1;
     const has_nulls = levels != null;
+    if (meaning == .null_only) {
+        const out = try a.alloc(i32, values.len);
+        @memset(out, 0);
+        const null_defs = try a.alloc(u32, values.len);
+        @memset(null_defs, 0);
+        return .{ .i32 = .{ .values = out, .def_levels = null_defs, .max_def = 1, .has_nulls = values.len > 0 } };
+    }
     if (meaning == .decimal) {
         if (lane == .wide) {
             return .{ .i128 = .{ .values = values, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };

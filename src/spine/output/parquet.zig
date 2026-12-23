@@ -269,10 +269,17 @@ pub const ParquetSink = struct {
                             } else 0;
                             break :blk .{ .i128 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
-                        .boolean, .null_only => blk: {
+                        .boolean => blk: {
                             const vals = try aa.alloc(bool, n);
                             for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.boolean else false;
                             break :blk .{ .boolean = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        },
+                        .null_only => blk: {
+                            const null_defs = try aa.alloc(u32, n);
+                            @memset(null_defs, 0);
+                            const vals = try aa.alloc(i32, n);
+                            @memset(vals, 0);
+                            break :blk .{ .i32 = .{ .values = vals, .def_levels = null_defs, .max_def = 1, .has_nulls = n > 0 } };
                         },
                         .int => |int_spec| blk: {
                             if (elem.type == .INT32) {
@@ -309,6 +316,16 @@ pub const ParquetSink = struct {
                             break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
                         .float => blk: {
+                            if (elem.type == .FIXED_LEN_BYTE_ARRAY) {
+                                const raw = try aa.alloc([2]u8, n);
+                                const slices = try aa.alloc([]const u8, n);
+                                for (slice, raw, slices) |r, *buf, *o| {
+                                    const half: f16 = if (self.tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
+                                    std.mem.writeInt(u16, buf, @bitCast(half), .little);
+                                    o.* = buf;
+                                }
+                                break :blk .{ .string = .{ .values = slices, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                            }
                             if (elem.type == .FLOAT) {
                                 const vals = try aa.alloc(f32, n);
                                 for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
@@ -328,7 +345,17 @@ pub const ParquetSink = struct {
                             for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.int else 0;
                             break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
-                        .int96 => return error.UnsupportedType,
+                        .int96 => blk: {
+                            if (elem.type == .INT96) return error.INT96ReencodeNotSupported;
+                            const vals = try aa.alloc(i64, n);
+                            for (slice, vals) |r, *o| {
+                                o.* = if (self.tiles.value(ci, r)) |v|
+                                    std.math.cast(i64, v.wide) orelse return error.Int96OutOfRange
+                                else
+                                    0;
+                            }
+                            break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
+                        },
                         .text, .binary, .uuid, .interval => blk: {
                             const strs = try aa.alloc([]const u8, n);
                             for (slice, strs) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.bytes else "";
@@ -576,7 +603,10 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
                 e.type = .INT64;
                 e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
             },
-            .int96 => e.type = .INT96,
+            .int96 => {
+                e.type = .INT64;
+                e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } };
+            },
             .null_only => {
                 e.type = .INT32;
                 e.logical_type = .{ .UNKNOWN = .{} };

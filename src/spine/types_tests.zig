@@ -736,3 +736,190 @@ test "spine types: DATE, TIME, and TIMESTAMP order, cuts, expressions, GROUP BY,
         try t.expect(meta.schema.items[5].type.? == .INT64 and lt_tus.isAdjustedToUTC and lt_tus.unit == .MICROS);
     }
 }
+
+test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. NULL (null_only): standalone SELECT, WHERE IS NULL, GROUP BY, Parquet round-trip, and glob drift with INT64.
+    {
+        const s_null = [_]C.Field{
+            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "n", .meaning = .null_only, .nullable = true },
+        };
+        const ks = [_]i64{ 1, 2 };
+        const n_valid = [_]u64{0};
+        const ns = [_]bool{ false, false };
+        try writeParquetFile(a, tmp.dir, "null_only.parquet", &s_null, .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = &ks } },
+                .{ .valid = &n_valid, .data = .{ .boolean = &ns } },
+            },
+        });
+        const path = try tmp.dir.realPathFileAlloc(futex_io, "null_only.parquet", a);
+        defer a.free(path);
+
+        const sql = try std.fmt.allocPrint(a, "SELECT k, n FROM '{s}' WHERE n IS NULL ORDER BY k", .{path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"k\":1,\"n\":null}\n{\"k\":2,\"n\":null}\n", got);
+
+        const sql_grp = try std.fmt.allocPrint(a, "SELECT n, count(*) AS c FROM '{s}' GROUP BY n", .{path});
+        defer a.free(sql_grp);
+        const got_grp = try runJsonl(a, sql_grp, 2);
+        defer a.free(got_grp);
+        try t.expectEqualStrings("{\"n\":null,\"c\":2}\n", got_grp);
+
+        const pq = try runParquet(a, sql, false, 2);
+        defer a.free(pq.bytes);
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        try t.expect(meta.schema.items[2].isNullType());
+
+        // Drifted glob: null_only + INT64 settles to nullable INT64.
+        try tmp.dir.createDir(futex_io, "null_i64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "null_i64", .{});
+        defer d.close(futex_io);
+        try writeParquetFile(a, d, "0.parquet", &s_null, .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = &ks } },
+                .{ .valid = &n_valid, .data = .{ .boolean = &ns } },
+            },
+        });
+        const s_i64 = [_]C.Field{
+            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "n", .meaning = C.Meaning.int64, .nullable = false },
+        };
+        const ks2 = [_]i64{3};
+        const ns2 = [_]i64{42};
+        try writeParquetFile(a, d, "1.parquet", &s_i64, .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &ks2 } },
+                .{ .data = .{ .int = &ns2 } },
+            },
+        });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "null_i64", a);
+        defer a.free(dir_path);
+        const sql_drift = try std.fmt.allocPrint(a, "SELECT k, n FROM '{s}/*.parquet' ORDER BY k", .{dir_path});
+        defer a.free(sql_drift);
+        const got_drift = try runJsonl(a, sql_drift, 2);
+        defer a.free(got_drift);
+        try t.expectEqualStrings("{\"k\":1,\"n\":null}\n{\"k\":2,\"n\":null}\n{\"k\":3,\"n\":42}\n", got_drift);
+    }
+
+    // 2. INT96: real fixture (mixed_int96.parquet) — SELECT, WHERE, GROUP BY, ORDER BY, raw-copy & tile-encoded Parquet.
+    {
+        const sql_sel = "SELECT h, g FROM 'ci/fixtures/parquet/mixed_int96.parquet' ORDER BY h, g";
+        const got_sel = try runJsonl(a, sql_sel, 2);
+        defer a.free(got_sel);
+        try t.expect(got_sel.len > 0);
+        // Same answer at 1 worker and 2 workers, and GROUP BY on INT96 works.
+        const got_sel_1 = try runJsonl(a, sql_sel, 1);
+        defer a.free(got_sel_1);
+        try t.expectEqualStrings(got_sel_1, got_sel);
+
+        const sql_grp = "SELECT h, count(*) AS c FROM 'ci/fixtures/parquet/mixed_int96.parquet' GROUP BY h ORDER BY h";
+        const got_grp = try runJsonl(a, sql_grp, 2);
+        defer a.free(got_grp);
+        try t.expect(got_grp.len > 0);
+
+        // Raw copy preserves INT96 physical type; tile-encoded writes TIMESTAMP(NANOS).
+        const raw_pq = try runParquet(a, "SELECT * FROM 'ci/fixtures/parquet/mixed_int96.parquet'", true, 2);
+        defer a.free(raw_pq.bytes);
+        try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+        {
+            var meta = try metadata.open(a, raw_pq.bytes);
+            defer meta.deinit(a);
+            try t.expectEqual(schema.Type.INT96, meta.schema.items[1].type.?);
+        }
+        const enc_pq = try runParquet(a, "SELECT h, g FROM 'ci/fixtures/parquet/mixed_int96.parquet' ORDER BY g", false, 2);
+        defer a.free(enc_pq.bytes);
+        try t.expectEqual(@as(usize, 1), enc_pq.tile_rgs);
+        {
+            var meta = try metadata.open(a, enc_pq.bytes);
+            defer meta.deinit(a);
+            try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+            const lt = meta.schema.items[1].effectiveLogicalType().?.TIMESTAMP;
+            try t.expect(!lt.isAdjustedToUTC and lt.unit == .NANOS);
+        }
+    }
+
+    // 3. FLOAT16: SELECT, WHERE with pruning cut, GROUP BY, SUM, ORDER BY, Parquet round-trip, and FLOAT16+DOUBLE drift.
+    {
+        const s_f16 = [_]C.Field{
+            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "h", .meaning = C.Meaning.float16, .nullable = true },
+        };
+        const ks = [_]i64{ 1, 2, 3, 4 };
+        const hs = [_]f64{ 2.5, -1.5, 0.0, 2.5 };
+        const h_valid = [_]u64{0b1011};
+        try writeParquetFile(a, tmp.dir, "f16.parquet", &s_f16, .{
+            .len = 4,
+            .columns = &.{
+                .{ .data = .{ .int = &ks } },
+                .{ .valid = &h_valid, .data = .{ .double = &hs } },
+            },
+        });
+        const path = try tmp.dir.realPathFileAlloc(futex_io, "f16.parquet", a);
+        defer a.free(path);
+
+        const sql_f = try std.fmt.allocPrint(a, "SELECT k, h FROM '{s}' WHERE h > 0 ORDER BY k", .{path});
+        defer a.free(sql_f);
+        const got_f = try runJsonl(a, sql_f, 2);
+        defer a.free(got_f);
+        try t.expectEqualStrings("{\"k\":1,\"h\":2.5}\n{\"k\":4,\"h\":2.5}\n", got_f);
+
+        const sql_g = try std.fmt.allocPrint(a, "SELECT h, count(*) AS c, sum(h) AS s FROM '{s}' GROUP BY h ORDER BY h NULLS LAST", .{path});
+        defer a.free(sql_g);
+        const got_g = try runJsonl(a, sql_g, 2);
+        defer a.free(got_g);
+        try t.expectEqualStrings(
+            "{\"h\":-1.5,\"c\":1,\"s\":-1.5}\n{\"h\":2.5,\"c\":2,\"s\":5}\n{\"h\":null,\"c\":1,\"s\":null}\n",
+            got_g,
+        );
+
+        const pq = try runParquet(a, sql_f, false, 2);
+        defer a.free(pq.bytes);
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        try t.expect(schema.isFloat16(meta.schema.items[2]));
+
+        // Drifted glob: FLOAT16 + DOUBLE settles to DOUBLE.
+        try tmp.dir.createDir(futex_io, "f16_f64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "f16_f64", .{});
+        defer d.close(futex_io);
+        try writeParquetFile(a, d, "0.parquet", &s_f16, .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = ks[0..2] } },
+                .{ .valid = &h_valid, .data = .{ .double = hs[0..2] } },
+            },
+        });
+        const s_f64 = [_]C.Field{
+            .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "h", .meaning = C.Meaning.float64, .nullable = false },
+        };
+        const ks3 = [_]i64{5};
+        const hs3 = [_]f64{0.125};
+        try writeParquetFile(a, d, "1.parquet", &s_f64, .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &ks3 } },
+                .{ .data = .{ .double = &hs3 } },
+            },
+        });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "f16_f64", a);
+        defer a.free(dir_path);
+        const sql_d = try std.fmt.allocPrint(a, "SELECT k, h FROM '{s}/*.parquet' ORDER BY k", .{dir_path});
+        defer a.free(sql_d);
+        const got_d = try runJsonl(a, sql_d, 2);
+        defer a.free(got_d);
+        try t.expectEqualStrings("{\"k\":1,\"h\":2.5}\n{\"k\":2,\"h\":-1.5}\n{\"k\":5,\"h\":0.125}\n", got_d);
+    }
+}

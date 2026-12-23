@@ -138,6 +138,8 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
 }
 
 fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
+    if (e.isNullType()) return .null_only;
+    if (schema.isFloat16(e.*)) return C.Meaning.float16;
     if (decimal.kindFromSchema(e)) |k| {
         if (k.precision < 1 or k.precision > 38 or k.scale < 0 or k.scale > k.precision) return null;
         switch (k.physical) {
@@ -184,6 +186,7 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
         .INT64 => C.Meaning.int64,
         .FLOAT => C.Meaning.float32,
         .DOUBLE => C.Meaning.float64,
+        .INT96 => .int96,
         else => null,
     };
 }
@@ -245,7 +248,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
             "flag boolean, name bytes, ratio double, " },
         .{ .file = "dotted_twin", .columns = "a.b int, \"a\".\"b\": a group of fields, " },
         .{ .file = "list_int64", .columns = "id int, l.list.element: LIST, " },
-        .{ .file = "mixed_int96", .columns = "h: INT96, g int, " },
+        .{ .file = "mixed_int96", .columns = "h wide, g int, " },
         .{ .file = "decimal_exact", .columns = "k bytes, i int, d9 int, d18 int, d38 wide, big wide, dn int, " },
     }) |case| {
         const src = try describe(null, a, try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}));

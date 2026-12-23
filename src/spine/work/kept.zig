@@ -343,6 +343,43 @@ pub const Rows = struct {
     }
 };
 
+/// Finds rows by where they stand in the input, once a set is `together`.
+pub const Places = struct {
+    /// By run: how many rows come before it.
+    before: []const usize,
+
+    pub fn init(a: Allocator, of: *const Rows) !Places {
+        const before = try a.alloc(usize, of.runs.items.len);
+        var n: usize = 0;
+        for (before, of.runs.items) |*to, run| {
+            to.* = n;
+            n += run.len;
+        }
+        return .{ .before = before };
+    }
+
+    pub fn deinit(places: Places, a: Allocator) void {
+        a.free(places.before);
+    }
+
+    /// The numbers of the rows that so many others come before in the input.
+    pub fn find(places: Places, of: *const Rows, indices: []const usize, numbers: []u32) void {
+        const runs = of.runs.items;
+        var run: usize = 0;
+        for (indices, numbers) |index, *number| {
+            // Mostly they are asked for one after another.
+            if (index < places.before[run] or index - places.before[run] >= runs[run].len) {
+                run = std.sort.partitionPoint(usize, places.before, index, notAfter) - 1;
+            }
+            number.* = of.number(runs[run].chunk, runs[run].place + index - places.before[run]);
+        }
+    }
+
+    fn notAfter(index: usize, before: usize) bool {
+        return before <= index;
+    }
+};
+
 const Chunk = struct { len: u32 = 0, room: u32, name: u32 };
 
 const Column = struct {

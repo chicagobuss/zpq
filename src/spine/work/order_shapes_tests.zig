@@ -4,8 +4,10 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const stored = @import("../stored.zig");
+const order = @import("order.zig");
 const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
+const run = @import("run_tests.zig");
 const sort = @import("sort.zig");
 const A = std.mem.Allocator;
 const t = std.testing;
@@ -150,27 +152,44 @@ const Sort = struct {
     every_loop: bool = false,
 
     /// Any keys, LIMIT and OFFSET.
-    fn random(keys: *[3]c.SortKey, seed: u64) Sort {
+    fn random(keys: *[3]c.SortKey, columns: *[3]usize, seed: u64) Sort {
         var source: std.Random.DefaultPrng = .init(seed);
         const r = source.random();
         const some = keys[0..r.intRangeAtMost(usize, 1, keys.len)];
-        for (some) |*key| key.* = .{
-            .expr = .of(r.uintLessThan(usize, schema.len)),
-            .direction = if (r.boolean()) .asc else .desc,
-            .nulls = if (r.boolean()) .first else .last,
-        };
+        for (some, columns[0..some.len]) |*key, *slot| {
+            slot.* = r.uintLessThan(usize, schema.len);
+            key.* = .{
+                .expr = .of(slot.*),
+                .direction = if (r.boolean()) .asc else .desc,
+                .nulls = if (r.boolean()) .first else .last,
+            };
+        }
         return .{
-            .plan = .{ .keys = some, .limit = r.intRangeAtMost(usize, 1, 35), .offset = r.uintLessThan(usize, 15) },
+            .plan = .{
+                .keys = some,
+                .columns = columns[0..some.len],
+                .limit = if (r.uintLessThan(u32, 4) == 0) null else r.intRangeAtMost(usize, 1, 35),
+                .offset = r.uintLessThan(usize, 15),
+            },
             .workers = ([_]usize{ 1, 3, 8 })[r.uintLessThan(usize, 3)],
             .backwards = r.boolean(),
         };
+    }
+
+    /// Where all rows are put in order, a few are many already.
+    fn start(one: Sort) !c.RunningStep {
+        const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .sort = one.plan } };
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+        if (one.plan.limit != null) return sort.start(step, &.{}, lease, one.workers, evaluator);
+        const sizes: order.Sizes = .{ .most_rows = 300, .piece_rows = 100, .stretch_rows = 200, .shift = 7 };
+        return order.startWith(sizes, step, lease, one.workers);
     }
 };
 const sorts = [_]Sort{
     .{ .plan = .{ .keys = &.{
         .{ .expr = .of(name), .direction = .asc, .nulls = .first },
         .{ .expr = .of(size), .direction = .desc, .nulls = .last },
-    } } },
+    }, .columns = &.{ name, size } } },
     .{ .plan = .{
         .keys = &.{
             .{ .expr = .of(yes), .direction = .desc, .nulls = .first },
@@ -254,8 +273,8 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
         const plain = try example(arena.allocator(), which);
         var want: [sorts.len + 1][]const usize = undefined;
         var best: [sorts.len][]const usize = undefined;
-        for (sorts, want[0..sorts.len], &best) |one, *order, *first| {
-            order.* = try sorted(arena.allocator(), one.plan, .{ .keys = one.plan.keys, .plain = plain });
+        for (sorts, want[0..sorts.len], &best) |one, *in_order, *first| {
+            in_order.* = try sorted(arena.allocator(), one.plan, .{ .keys = one.plan.keys, .plain = plain });
             first.* = try bestFrom(arena.allocator(), plain, one.plan);
         }
         const segments = try arena.allocator().alloc(u64, plain.len);
@@ -267,18 +286,14 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
             var room: std.heap.ArenaAllocator = .init(t.allocator);
             defer room.deinit();
             var keys: [3]c.SortKey = undefined;
-            const all = sorts ++ .{Sort.random(&keys, way.n * 8 + @backingInt(which))};
+            var columns: [3]usize = undefined;
+            const all = sorts ++ .{Sort.random(&keys, &columns, way.n * 8 + @backingInt(which))};
             errdefer std.debug.print("the last sort: {any}\n", .{all[sorts.len]});
             var steps: [all.len]c.RunningStep = undefined;
             var begun: usize = 0;
             defer for (steps[0..begun]) |step| step.deinit(step.ctx);
             for (all, &steps) |one, *step| {
-                step.* = try sort.start(.{
-                    .relation = .of(0),
-                    .inputs = &.{},
-                    .schema = &schema,
-                    .op = .{ .sort = one.plan },
-                }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, one.workers, evaluator);
+                step.* = try one.start();
                 begun += 1;
             }
             while (try way.next()) |from| {
@@ -317,8 +332,8 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
                 };
             }
             // Which of two equal rows comes first depends on where this way has put them.
-            for (all, &want, 0..) |one, *order, number| if (one.backwards or number == sorts.len) {
-                order.* = try sorted(room.allocator(), one.plan, .{
+            for (all, &want, 0..) |one, *in_order, number| if (one.backwards or number == sorts.len) {
+                in_order.* = try sorted(room.allocator(), one.plan, .{
                     .keys = one.plan.keys,
                     .plain = plain,
                     .segments = if (one.backwards) segments else &.{},
@@ -326,17 +341,17 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
             };
             // The last segment is not always full. What it has is still with its worker, as `endSegment` leaves it when
             // nothing is known about the rest.
-            for (steps, want, 0..) |step, order, number| {
+            for (all, steps, want, 0..) |one, step, in_order, number| {
                 errdefer std.debug.print("sort {d}\n", .{number});
-                var again: Again = try .open(t.allocator, (try step.seal(step.ctx)).sealed, &schema);
+                var again: Again = try .open(t.allocator, try run.seal(step, one.workers, false), &schema);
                 defer again.close();
                 var at: usize = 0;
                 while (try again.next()) |tile| for (0..tile.len) |lane| if (c.isSet(tile.keep, lane)) {
-                    try t.expect(at < order.len);
-                    for (plain.columns, tile.columns) |x, y| try expectSame(rows.value(x, order[at]), rows.value(y, lane));
+                    try t.expect(at < in_order.len);
+                    for (plain.columns, tile.columns) |x, y| try expectSame(rows.value(x, in_order[at]), rows.value(y, lane));
                     at += 1;
                 };
-                try t.expectEqual(order.len, at);
+                try t.expectEqual(in_order.len, at);
             }
         }
         // Seven rows of so many are certain before the end. Without that, nothing would have gone best first.

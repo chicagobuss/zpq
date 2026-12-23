@@ -180,10 +180,23 @@ const Planner = struct {
                 if (sort.limit == 0) return &.{};
                 const from = try p.arms(relation.inputs[0]);
                 if (!p.scan_all) p.bestFirst(from, relation.inputs[0], sort);
-                sealed.* = try p.phase(from, id, &.{}, .{ .sort = sort });
+                sealed.* = try p.phase(from, id, &.{}, .{ .sort = try p.sorted(sort) });
             },
         };
         return p.arm(sealed.*.?);
+    }
+
+    /// Rows that are all kept are put in order where they lie, so their keys have to be columns.
+    fn sorted(p: *const Planner, asked: c.SortPlan) !c.SortPlan {
+        var plan = asked;
+        if (asked.limit != null) return plan;
+        const columns = try p.arena.alloc(usize, asked.keys.len);
+        for (columns, asked.keys) |*column, key| column.* = switch (p.programs.of(key.expr).does) {
+            .column => |slot| slot,
+            else => return error.UnsupportedPlan,
+        };
+        plan.columns = columns;
+        return plan;
     }
 
     /// Which of these keys are a column of their input just as it is, and one that is held.

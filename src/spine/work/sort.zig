@@ -1,8 +1,8 @@
-//! ORDER BY with LIMIT and OFFSET. Without keys it keeps the order of the input, for rows that are read more than once.
+//! ORDER BY with LIMIT and OFFSET. Without keys the order is that of the input. All rows in order are in `order.zig`.
 //!
-//! With a limit, a worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops
-//! the rest, and from then on it compares every row with the last one it kept. Sealing sorts references to all workers'
-//! rows, not the rows. Rows that are equal in every key come out in the order of the input.
+//! A worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops the rest, and
+//! from then on it compares every row with the last one it kept. Sealing sorts references to all workers' rows, not the
+//! rows. Rows that are equal in every key come out in the order of the input.
 //!
 //! Where the read goes best first, a point comes after which nothing better can follow, and the rest need not be read.
 //! What a footer promises need not be true, so where that point is must not depend on which worker was quick. Hence
@@ -58,7 +58,7 @@ const Held = struct {
 
     /// Take row `r` of `from`, which stands at `at` in the input, unless `cap` better ones are here.
     fn offer(h: *Held, s: *const SortStore, from: rows.Source, keys: rows.Source, r: usize, at: C.Position) !void {
-        const cap = s.cap.?;
+        const cap = s.cap;
         if (h.best) switch (order(s.plan.keys, keys, r, h.keySource(), cap - 1)) {
             .lt => {},
             .eq => if (!at.before(h.rows.positions.items[cap - 1])) return,
@@ -73,7 +73,7 @@ const Held = struct {
     /// Drop all but the best `cap`, and put those in order.
     fn keepBest(h: *Held, s: *const SortStore) !void {
         const a = s.allocator;
-        const cap = s.cap.?;
+        const cap = s.cap;
         const refs = try a.alloc(Ref, h.rows.len);
         defer a.free(refs);
         for (refs, 0..) |*ref, r| ref.* = .{ .held = h, .row = r };
@@ -660,8 +660,8 @@ pub const SortStore = struct {
     allocator: Allocator,
     schema: C.Schema,
     plan: C.SortPlan,
-    /// How many rows are wanted, those that OFFSET skips included. Null for all.
-    cap: ?usize,
+    /// How many rows are wanted, those that OFFSET skips included.
+    cap: usize,
     evaluator: C.Evaluator,
     workers: []Worker,
     /// The product: one block for each column of a tile.
@@ -698,11 +698,7 @@ pub const SortStore = struct {
             const held = &w.held;
             if (held.keys == null and keys.len > 0) held.keys = try .initColumns(s.allocator, keys);
 
-            const cap = s.cap orelse {
-                _ = try held.rows.append(input);
-                if (held.keys) |*all| _ = try all.appendCols(keys, input);
-                return .{};
-            };
+            const cap = s.cap;
             if (keys.len == 0) {
                 for (0..input.len) |r| if (C.isSet(input.keep, r)) {
                     const at: C.Position = .{ .segment = input.segment, .row = try std.math.add(u64, input.first, r) };
@@ -833,7 +829,6 @@ pub const SortStore = struct {
         pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !Reply {
             const s = w.shared;
             const visit: Visit = .{ .held = w.held, .rest = rest orelse return .{} };
-            if (s.cap == null) return .{};
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
             if (s.enough or s.broken) return .{};
@@ -850,7 +845,7 @@ pub const SortStore = struct {
 
     /// Put together what is in without a gap. The answer is the last visit that matters, once that is certain.
     fn settle(s: *SortStore) !?u64 {
-        const cap = s.cap.?;
+        const cap = s.cap;
         while (s.waiting.items.len > 0) {
             const visit = if (s.waiting.items[0]) |*visit| visit else return null;
             const first = &s.first;
@@ -900,7 +895,7 @@ pub const SortStore = struct {
         }
         std.mem.sortUnstable(Ref, refs, @as(*const SortStore, s), Ref.before);
         const from = @min(s.plan.offset, refs.len);
-        const wanted = refs[from..if (s.plan.limit) |limit| @min(refs.len, from +| limit) else refs.len];
+        const wanted = refs[from..@min(refs.len, s.cap)];
 
         // The keys have done their work, and the tiles need the room.
         for (s.workers) |*w| {
@@ -972,7 +967,7 @@ pub fn start(
         .allocator = a,
         .schema = step.schema,
         .plan = plan,
-        .cap = if (plan.limit) |limit| plan.offset +| limit else null,
+        .cap = plan.offset +| (plan.limit orelse return error.InvalidStepOp),
         .evaluator = evaluator,
         .workers = &.{},
         .sorted = .init(a, 0),
@@ -1226,28 +1221,6 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
     try std.testing.expectEqualSlices(i64, &.{ 10 * 250 + 3, 50 * 250 + 7, 200 * 250 + 1 }, t.columns[1].data.int[0..3]);
     // Peak memory across 100k rows (~8 MB raw) must stay well under 256 KB.
     try std.testing.expect(tracked.peak < 256 * 1024);
-}
-
-test "sort: empty keys seals rows in logical Position order (reusable CTE materialization)" {
-    const schema = [_]C.Field{.{ .name = "id", .meaning = .{ .int = .{} } }};
-    const step: C.Step = .{
-        .relation = .of(0),
-        .inputs = &.{},
-        .schema = &schema,
-        .op = .{ .sort = .{} },
-    };
-    const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 3, col_eval);
-    defer st.deinit(st.ctx);
-
-    const s2 = [_]i64{ 50, 60 };
-    const s0 = [_]i64{ 10, 20 };
-    const s1 = [_]i64{ 30, 40 };
-    _ = try st.worker(st.ctx, 2).tile(st.worker(st.ctx, 2).ctx, .{ .columns = &.{.{ .data = .{ .int = &s2 } }}, .len = 2, .segment = 2 });
-    _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 });
-    _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 });
-
-    const out = try st.seal(st.ctx);
-    try std.testing.expectEqualSlices(i64, &.{ 10, 20, 30, 40, 50, 60 }, out.sealed.rows.tiles[0].columns[0].data.int);
 }
 
 test "sort: computed key via Evaluator, limit 0, offset past end, and empty input" {

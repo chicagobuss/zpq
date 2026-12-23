@@ -24,12 +24,15 @@ const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const shapes = @import("../shapes.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const cuts_ = @import("cuts.zig");
 const frames = @import("frames.zig");
 const groups = @import("groups.zig");
 const heads = @import("heads.zig");
 const kept = @import("kept.zig");
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
+const Cuts = cuts_.Cuts;
+const Mark = cuts_.Mark;
 const lock_io = std.Io.Threaded.global_single_threaded.io();
 
 comptime {
@@ -51,8 +54,6 @@ pub const Sizes = struct {
 
 /// The same for the rows that stay.
 const kept_shift = 14;
-/// So many rows are looked at to find a cut.
-const samples = 16;
 
 pub fn start(
     step: C.Step,
@@ -134,6 +135,10 @@ const Sends = struct {
 
     fn init(a: Allocator) Sends {
         return .{ .a = a, .others = .init(a) };
+    }
+
+    fn orderBy(own: *const Sends) cuts_.By {
+        return .{ .partition = own.partition, .keys = own.keys };
     }
 
     fn deinit(own: *Sends) void {
@@ -262,8 +267,9 @@ pub const Share = struct {
     /// How many still read the rows of this one, itself included.
     readers: std.atomic.Value(usize) = .init(1),
 
-    /// If it was cut: the pieces, and by chunk where its rows went.
+    /// If it was cut: the pieces, its runs by chunk, and by chunk where its rows went.
     cuts: ?Cuts = null,
+    runs: []Placed = &.{},
     pieces: []Share = &.{},
     moved: []?[]u32 = &.{},
 
@@ -276,7 +282,8 @@ pub const Share = struct {
         share.reads.deinit(a);
         for (share.pieces) |*piece| piece.deinit(a);
         a.free(share.pieces);
-        if (share.cuts) |*cuts| cuts.deinit(a);
+        if (share.cuts) |*cuts| cuts.deinit();
+        a.free(share.runs);
         for (share.moved) |moved| if (moved) |some| a.free(some);
         a.free(share.moved);
         if (share.rows) |*some| some.deinit();
@@ -310,108 +317,18 @@ pub const Share = struct {
 
 const Part = struct { busy: std.atomic.Value(bool) = .init(false), rows: ?kept.Rows = null };
 
-/// Where a row belongs among others: by partition, then by the window's order, then by its place in the input. If two
-/// have the same hash or the same head, what they were made of can still differ.
-const Mark = struct {
-    hash: u64,
-    head: u64,
-    /// The run that the row is in, in the order of the input, and its place in the chunk.
-    at: u64,
-    of: *const kept.Rows,
-    row: u32,
+/// A run of a share that is cut, found by the chunk it lies in. `rank` is its number in the order of the input.
+const Placed = struct {
+    chunk: u32,
+    place: u32,
+    len: u32,
+    rank: u32,
 
-    const Exact = struct { hash: bool, head: bool };
-
-    fn order(a: Mark, b: Mark, sends: *const Sends, exact: Exact) std.math.Order {
-        if (a.hash != b.hash) return std.math.order(a.hash, b.hash);
-        if (!exact.hash) {
-            const found = a.partitionOrder(b, sends);
-            if (found != .eq) return found;
-        }
-        if (a.head != b.head) return std.math.order(a.head, b.head);
-        if (!exact.head) {
-            const found = heads.order(sends.keys, a.of, a.row, b.of, b.row);
-            if (found != .eq) return found;
-        }
-        return std.math.order(a.at, b.at);
+    fn before(_: void, a: Placed, b: Placed) bool {
+        return if (a.chunk == b.chunk) a.place < b.place else a.chunk < b.chunk;
     }
-
-    fn partitionOrder(a: Mark, b: Mark, sends: *const Sends) std.math.Order {
-        return for (0..sends.partition) |column| {
-            const found = rows.order(a.of.value(column, a.row), b.of.value(column, b.row), false, true);
-            if (found != .eq) break found;
-        } else .eq;
-    }
-
-    fn both(a: Mark) u128 {
-        return @as(u128, a.hash) << 64 | a.head;
-    }
-};
-
-/// The rows where the pieces of a share begin, without the first piece.
-const Cuts = struct {
-    /// Copies of them.
-    rows: kept.Rows,
-    marks: []Mark,
-    /// By cut, for the search: its hash and head.
-    both: []u128,
-    exact: Mark.Exact,
-    /// The runs of the share by the chunk they lie in, each with its number in the order of the input.
-    runs: []Placed,
-
-    const Placed = struct {
-        chunk: u32,
-        place: u32,
-        len: u32,
-        rank: u32,
-
-        fn before(_: void, a: Placed, b: Placed) bool {
-            return if (a.chunk == b.chunk) a.place < b.place else a.chunk < b.chunk;
-        }
-        fn beforeChunk(chunk: usize, a: Placed) bool {
-            return a.chunk < chunk;
-        }
-    };
-
-    fn deinit(cuts: *Cuts, a: Allocator) void {
-        cuts.rows.deinit();
-        a.free(cuts.marks);
-        a.free(cuts.both);
-        a.free(cuts.runs);
-    }
-
-    /// How many cuts have less than each of these rows by hash and head. All rows take a step of the search before any
-    /// takes the next one: which way a row goes can't be guessed, so there must be no branch on it.
-    fn countLess(cuts: *const Cuts, hashes: []const u64, items: []const heads.Item, counts: []u32) void {
-        @memset(counts, 0);
-        var left: u32 = @intCast(cuts.both.len);
-        while (left > 0) {
-            const half = (left + 1) / 2;
-            for (counts, hashes, items) |*from, hash, item| {
-                const less = cuts.both[from.* + half - 1] < (@as(u128, hash) << 64 | item.head);
-                from.* += half & (0 -% @as(u32, @intFromBool(less)));
-            }
-            left -= half;
-        }
-    }
-
-    /// Which piece a row belongs to: the one that begins with the last cut that doesn't come after it. So many cuts
-    /// have less by hash and head.
-    fn pieceOf(cuts: *const Cuts, sends: *const Sends, row: Mark, less: u32) usize {
-        const wanted = row.both();
-        var from: usize = less;
-        if (from == cuts.both.len or cuts.both[from] != wanted) return from;
-        shapes.mark(.window_cut_by_value, 1);
-        var to = std.sort.upperBound(u128, cuts.both, wanted, orderOf);
-        while (from < to) {
-            const middle = from + (to - from) / 2;
-            if (cuts.marks[middle].order(row, sends, cuts.exact) == .gt) to = middle else from = middle + 1;
-        }
-        return from;
-    }
-
-    fn orderOf(x: u128, y: u128) std.math.Order {
-        return std.math.order(x, y);
+    fn beforeChunk(chunk: usize, a: Placed) bool {
+        return a.chunk < chunk;
     }
 };
 
@@ -773,76 +690,14 @@ pub const WindowStore = struct {
             const all = &share.rows.?;
             shapes.mark(.window_cut, all.len);
             const pieces = std.math.clamp(all.len / s.sizes.piece_rows + 1, 2, s.sizes.most_pieces);
-            const exact: Mark.Exact = .{
-                .hash = sends.partition == 0 or sends.partition == 1 and !all.columns[0].nulls and switch (sends.lanes[0]) {
-                    .boolean, .int, .double => true,
-                    .wide, .bytes => false,
-                },
-                .head = heads.sayAll(all, sends.keys),
-            };
-
-            // One row from each of so many stretches of the input, not always the same one, or rows that repeat could
-            // all be picked from one spot.
-            const picked = try a.alloc(Mark, @min(pieces * samples, all.len));
-            const items = try a.alloc(heads.Item, picked.len);
-            var random: std.Random.DefaultPrng = .init(all.len);
-            var run: usize = 0;
-            var before: usize = 0;
-            for (picked, items, 0..) |*mark, *item, i| {
-                const from = i * all.len / picked.len;
-                const to = (i + 1) * all.len / picked.len;
-                const n = from + random.random().uintLessThan(usize, to - from);
-                while (n - before >= all.runs.items[run].len) : (run += 1) before += all.runs.items[run].len;
-                const place = all.runs.items[run].place + n - before;
-                item.row = all.number(all.runs.items[run].chunk, place);
-                item.head = 0;
-                mark.* = .{ .hash = 0, .head = 0, .at = @as(u64, run) << 32 | place, .of = all, .row = item.row };
-            }
-            if (sends.keys.len > 0) heads.fill(all, sends.keys[0], items);
-            const numbers = try a.alloc(u32, picked.len);
-            for (picked, items, numbers) |*mark, item, *number| {
-                mark.head = item.head;
-                number.* = item.row;
-            }
-            if (sends.partition > 0) {
-                const hashes = try a.alloc(u64, picked.len);
-                const tile_ = try all.gather(a, numbers);
-                rows.hash(.{ .columns = tile_.columns[0..sends.partition] }, .{ .range = .{ .start = 0, .len = picked.len } }, .equal, hashes, null);
-                for (picked, hashes) |*mark, hash| mark.hash = hash;
-            }
-            const By = struct {
-                sends: *const Sends,
-                exact: Mark.Exact,
-                fn earlier(by: @This(), x: Mark, y: Mark) bool {
-                    return x.order(y, by.sends, by.exact) == .lt;
-                }
-            };
-            std.mem.sortUnstable(Mark, picked, By{ .sends = sends, .exact = exact }, By.earlier);
-
-            const count = @min(pieces, picked.len) - 1;
-            const lanes = try a.alloc(u32, count);
-            for (lanes, numbers[0..count], 1..) |*lane, *number, i| {
-                lane.* = @intCast(i - 1);
-                number.* = picked[i * picked.len / (count + 1)].row;
-            }
-            const copied: kept.Rows = try .init(s.a, sends.lanes, s.sizes.sent_shift);
-            share.cuts = .{ .rows = copied, .marks = &.{}, .both = &.{}, .runs = &.{}, .exact = exact };
+            share.cuts = try .init(s.a, all, sends.orderBy());
             const cuts = &share.cuts.?;
-            cuts.marks = try s.a.alloc(Mark, count);
-            cuts.both = try s.a.alloc(u128, count);
-            const copies = try all.gather(a, numbers[0..count]);
-            const names = try a.alloc(u32, count);
-            try cuts.rows.append(copies, copies.columns, .of(lanes), names);
-            for (cuts.marks, cuts.both, names, 1..) |*mark, *both, name, i| {
-                mark.* = picked[i * picked.len / (count + 1)];
-                mark.of = &cuts.rows;
-                mark.row = name;
-                both.* = mark.both();
-            }
-            cuts.runs = try s.a.alloc(Cuts.Placed, all.runs.items.len);
-            for (cuts.runs, all.runs.items, 0..) |*placed, one, rank|
+            try cuts.find(a, all, pieces);
+            const count = cuts.marks.len;
+            share.runs = try s.a.alloc(Placed, all.runs.items.len);
+            for (share.runs, all.runs.items, 0..) |*placed, one, rank|
                 placed.* = .{ .chunk = one.chunk, .place = one.place, .len = one.len, .rank = @intCast(rank) };
-            std.mem.sortUnstable(Cuts.Placed, cuts.runs, {}, Cuts.Placed.before);
+            std.mem.sortUnstable(Placed, share.runs, {}, Placed.before);
 
             share.moved = try s.a.alloc(?[]u32, all.chunks.items.len);
             @memset(share.moved, null);
@@ -853,7 +708,7 @@ pub const WindowStore = struct {
                     .to = if (i < count) cuts.marks[i] else share.to,
                 };
                 if (piece.from) |from| if (piece.to) |to| {
-                    piece.whole = from.hash == to.hash and from.partitionOrder(to, sends) == .eq;
+                    piece.whole = from.hash == to.hash and from.partitionOrder(to, sends.orderBy()) == .eq;
                 };
             }
             try s.open(share.pieces, s.workers.len);
@@ -882,17 +737,17 @@ pub const WindowStore = struct {
             const to = try a.alloc(u32, lent.len);
             const moved = try s.a.alloc(u32, lent.len);
             share.moved[chunk] = moved;
-            cuts.countLess(hashes, items, to);
+            cuts.countLess(if (sends.partition > 0) hashes else null, items, to);
 
-            var next = std.sort.partitionPoint(Cuts.Placed, cuts.runs, @as(usize, chunk), Cuts.Placed.beforeChunk);
-            while (next < cuts.runs.len and cuts.runs[next].chunk == chunk) : (next += 1) {
-                const run = cuts.runs[next];
+            var next = std.sort.partitionPoint(Placed, share.runs, @as(usize, chunk), Placed.beforeChunk);
+            while (next < share.runs.len and share.runs[next].chunk == chunk) : (next += 1) {
+                const run = share.runs[next];
                 const from = run.place;
                 const end = run.place + run.len;
                 for (to[from..end], items[from..end], hashes[from..end], from..) |*piece, item, hash, place| {
-                    const at = @as(u64, run.rank) << 32 | place;
+                    const at = Mark.placeOf(run.rank, place);
                     const row: Mark = .{ .hash = hash, .head = item.head, .at = at, .of = all, .row = item.row };
-                    piece.* = @intCast(cuts.pieceOf(sends, row, piece.*));
+                    piece.* = @intCast(cuts.pieceOf(row, piece.*));
                 }
                 lent.segment = run.rank;
                 try w.send(share.pieces, lent, lent.columns, .of(lanes[from..end]), to[from..end], moved[from..end]);
@@ -1074,8 +929,7 @@ pub const WindowStore = struct {
 /// All rows in the order of the input: what was kept, and behind it the answers.
 const Sealed = struct {
     rows: kept.Rows,
-    /// By run of `rows`: how many rows come before it.
-    before: []usize,
+    places: kept.Places,
     /// By chunk of `rows`: for each row the name of what was sent of it.
     links: [][]u32,
     /// By name of a chunk that was cut: where its rows went.
@@ -1101,27 +955,15 @@ const Sealed = struct {
         for (s.shares) |*share| try find(a, share, moved, &solved);
         var answers = try answersOf(s, solved.items, names);
         errdefer answers.deinit();
-        const before_len = blk: {
-            var n: usize = 0;
-            for (parts) |part| n += part.runs.items.len;
-            break :blk n;
-        };
-        const before = try a.alloc(usize, before_len);
-        errdefer a.free(before);
         const list = try links.toOwnedSlice(a);
         errdefer a.free(list);
-        const all: kept.Rows = try .together(parts);
+        var all: kept.Rows = try .together(parts);
+        for (parts, s.workers) |part, *w| w.kept = part;
+        errdefer all.deinit();
+        const places: kept.Places = try .init(a, &all);
         errdefer comptime unreachable;
-        for (parts, s.workers) |part, *w| {
-            w.kept = part;
-            w.links.clearRetainingCapacity();
-        }
-        var n: usize = 0;
-        for (before, all.runs.items) |*to, run| {
-            to.* = n;
-            n += run.len;
-        }
-        return .{ .rows = all, .before = before, .links = list, .moved = moved, .answers = answers, .shift = s.sizes.sent_shift };
+        for (s.workers) |*w| w.links.clearRetainingCapacity();
+        return .{ .rows = all, .places = places, .links = list, .moved = moved, .answers = answers, .shift = s.sizes.sent_shift };
     }
 
     fn find(a: Allocator, share: *Share, moved: []?[]u32, solved: *std.ArrayList(*kept.Rows)) !void {
@@ -1142,7 +984,7 @@ const Sealed = struct {
     fn deinit(own: *Sealed, a: Allocator) void {
         own.rows.deinit();
         own.answers.deinit();
-        a.free(own.before);
+        own.places.deinit(a);
         for (own.links) |some| a.free(some);
         a.free(own.links);
         a.free(own.moved);
@@ -1157,27 +999,15 @@ const Sealed = struct {
         const a = lease.allocator;
         const numbers = try a.alloc(u32, indices.len);
         const names = try a.alloc(u32, indices.len);
-        const runs = own.rows.runs.items;
-        var run: usize = 0;
-        for (indices, numbers, names) |index, *number, *name| {
-            // Mostly they are asked for one after another.
-            if (index < own.before[run] or index - own.before[run] >= runs[run].len) {
-                run = std.sort.partitionPoint(usize, own.before, index, notAfter) - 1;
-            }
-            const chunk = runs[run].chunk;
-            const place = runs[run].place + index - own.before[run];
-            number.* = own.rows.number(chunk, place);
-            var at = own.links[chunk][place];
+        own.places.find(&own.rows, indices, numbers);
+        for (numbers, names) |number, *name| {
+            var at = own.links[number >> kept_shift][number & (1 << kept_shift) - 1];
             while (own.moved[at >> own.shift]) |to| at = to[at & (@as(u32, 1) << own.shift) - 1];
             name.* = at;
         }
         const stayed = try own.rows.gather(a, numbers);
         const answers = try own.answers.gather(a, names);
         return .{ .columns = try std.mem.concat(a, C.Column, &.{ stayed.columns, answers.columns }), .len = indices.len };
-    }
-
-    fn notAfter(index: usize, before: usize) bool {
-        return before <= index;
     }
 };
 

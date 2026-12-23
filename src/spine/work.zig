@@ -18,7 +18,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
             .keep => @import("work/join_keep.zig").start,
             .keep_if, .pair => @import("work/join.zig").startProbe,
         },
-        .sort => @import("work/sort.zig").start,
+        .sort => |sort| if (sort.limit == null) @import("work/order.zig").start else @import("work/sort.zig").start,
         .window => @import("work/window.zig").start,
         .limit => @import("work/limit.zig").start,
         .scalar => @import("work/scalar.zig").start,

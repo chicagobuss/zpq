@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
+const run = @import("run_tests.zig");
 const shapes = @import("../shapes.zig");
 const stored = @import("../stored.zig");
 const totals = @import("totals.zig");
@@ -318,28 +319,8 @@ const Running = struct {
         _ = try w.tile(w.ctx, tile);
     }
 
-    const One = struct {
-        worker: c.StepWorker,
-        drained: anyerror!c.Drained = .done,
-        fn run(one: *One) void {
-            one.drained = one.worker.drain(one.worker.ctx);
-        }
-    };
-
     fn seal(r: Running, threads: bool) !c.Product {
-        var all: [8]One = undefined;
-        var again = true;
-        while (again) {
-            for (all[0..r.workers], 0..) |*one, n| one.* = .{ .worker = r.step.worker(r.step.ctx, n) };
-            if (threads) {
-                var running: [8]std.Thread = undefined;
-                for (running[0..r.workers], all[0..r.workers]) |*thread, *one| thread.* = try .spawn(.{}, One.run, .{one});
-                for (running[0..r.workers]) |thread| thread.join();
-            } else for (all[0..r.workers]) |*one| one.run();
-            again = false;
-            for (all[0..r.workers]) |one| again = (try one.drained) == .again or again;
-        }
-        return (try r.step.seal(r.step.ctx)).sealed;
+        return run.seal(r.step, r.workers, threads);
     }
 };
 

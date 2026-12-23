@@ -240,6 +240,19 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 10_000,
         } },
+        .order_dealt, .order_arranged => .{
+            .by = .{
+                // All rows are put in order, and then two of them are picked.
+                .sql = "SELECT k, v FROM (SELECT k, v FROM " ++ F ++
+                    "duckdb_v1_dictionary.parquet' ORDER BY v DESC, k) LIMIT 2 OFFSET 120049",
+                .answer =
+                \\{"k":80000000560,"v":2}
+                \\{"k":81000000567,"v":2}
+                ,
+                .rows = 200_000,
+                .workers = 8,
+            },
+        },
         .kept_copied,
         .heads_dealt,
         .window_cut,

@@ -1464,15 +1464,20 @@ fn serviceModule(
 }
 
 /// Translates a one-off C header into a module. Replaces `@cImport`, which
-/// Zig 0.17 removed.
+/// Zig 0.17 removed. Source-tree headers are copied next to the generated
+/// wrapper so their contents enter translate-c's cache key when multiple
+/// worktrees share one local cache.
 fn cHeaderModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     name: []const u8,
     contents: []const u8,
+    headers: []const struct { []const u8, std.Build.LazyPath },
 ) *std.Build.Step.TranslateC {
-    const header = b.addWriteFiles().add(name, contents);
+    const wf = b.addWriteFiles();
+    for (headers) |h| _ = wf.addCopyFile(h[1], h[0]);
+    const header = wf.add(name, contents);
     return b.addTranslateC(.{
         .root_source_file = header,
         .target = target,
@@ -1608,7 +1613,7 @@ fn zstdCModule(
     zstd_lib: *std.Build.Step.Compile,
 ) *std.Build.Module {
     // The static-linking API (ZSTD_compressSequences) is safe: libzstd is vendored and linked statically.
-    const tc = cHeaderModule(b, target, optimize, "zstd_c.h", "#define ZSTD_STATIC_LINKING_ONLY\n#include <zstd.h>\n");
+    const tc = cHeaderModule(b, target, optimize, "zstd_c.h", "#define ZSTD_STATIC_LINKING_ONLY\n#include <zstd.h>\n", &.{});
     // The header tree is a WriteFile step the library step does not depend on; addIncludePath orders
     // translate-c after it. An `.other_step` include dir skipped that edge and raced the maker into a panic.
     tc.addIncludePath(zstd_lib.getEmittedIncludeTree());
@@ -1655,7 +1660,7 @@ fn libdeflateCModule(
     optimize: std.lang.Optimize,
     lib: *std.Build.Step.Compile,
 ) *std.Build.Module {
-    const tc = cHeaderModule(b, target, optimize, "libdeflate_c.h", "#include <libdeflate.h>\n");
+    const tc = cHeaderModule(b, target, optimize, "libdeflate_c.h", "#include <libdeflate.h>\n", &.{});
     tc.addIncludePath(lib.getEmittedIncludeTree());
     return tc.createModule();
 }
@@ -1693,7 +1698,7 @@ fn lz4CModule(
     optimize: std.lang.Optimize,
     lib: *std.Build.Step.Compile,
 ) *std.Build.Module {
-    const tc = cHeaderModule(b, target, optimize, "lz4_c.h", "#include <lz4.h>\n");
+    const tc = cHeaderModule(b, target, optimize, "lz4_c.h", "#include <lz4.h>\n", &.{});
     tc.addIncludePath(lib.getEmittedIncludeTree());
     return tc.createModule();
 }
@@ -1707,8 +1712,10 @@ fn liteparserCModule(
         \\#include "liteparser.h"
         \\#include "arena.h"
         \\
-    );
-    tc.addIncludePath(b.path("vendor/liteparser"));
+    , &.{
+        .{ "liteparser.h", b.path("vendor/liteparser/liteparser.h") },
+        .{ "arena.h", b.path("vendor/liteparser/arena.h") },
+    });
     return tc.createModule();
 }
 

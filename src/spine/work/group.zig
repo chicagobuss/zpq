@@ -384,9 +384,7 @@ const Group = struct {
             var room: [rows.block]u32 = undefined;
             const groups = room[0 .. to - from];
             const some: rows.Lanes = .of(lanes[from..to]);
-            mark(if (codes == null)
-                .group_shared_by_key
-            else if (some.run) .group_shared_by_code else .group_shared_by_code_apart, groups.len);
+            mark(if (codes == null) .group_shared_by_key else .group_shared_by_code, groups.len);
             // With one key there is no grid that could become too large.
             if (codes) |known|
                 std.debug.assert(try known.findAll(part, keys, input, some, groups))

@@ -229,7 +229,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             // Both keys have to come in codes, and the other one stands beside this one.
             .group_by_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
-            .group_by_code, .group_shared_by_code, .group_shared_by_code_apart => said.data == .codes,
+            .group_by_code, .group_shared_by_code => said.data == .codes,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
             .group_counted => said.data == .codes and said.data.codes.named,
             .limit_passes_on,
@@ -260,10 +260,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .join_pairs,
             => false,
         };
-        // One takes no tile before the second one with a dictionary, and the rows of a share follow one another in small
-        // tiles only. Not every `keep` comes with those.
-        const once = (path == .group_counted or path == .group_shared_by_code) and
-            std.mem.indexOfScalar(bool, &seen.get(path)[form], true) != null;
+        // It takes no tile before the second one with a dictionary, and with some `keep` there is only one.
+        const once = path == .group_counted and std.mem.indexOfScalar(bool, &seen.get(path)[form], true) != null;
         if (wanted and !once) for (seen.get(path)[form], std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
             std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
             return error.TestUnexpectedResult;

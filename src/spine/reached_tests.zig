@@ -1,0 +1,250 @@
+//! For every loop that a step may choose, a query over a file that makes it choose this one, and how many rows then go
+//! through it. A step's own test hands it tiles that it made itself. That doesn't show that a plan ever asks for such
+//! tiles, or that a reader ever makes them.
+const std = @import("std");
+const t = std.testing;
+const query = @import("query.zig");
+const shapes = @import("shapes.zig");
+
+const Case = struct {
+    sql: []const u8,
+    /// What DuckDB says.
+    answer: []const u8,
+    /// At least so many rows go through the loop. Those of an attempt that was given up don't count.
+    rows: u64,
+    workers: usize = 1,
+    memory: ?usize = null,
+    /// How often it's tried where the loop is only needed if one worker is ahead of another.
+    tries: usize = 1,
+};
+
+const Reached = union(enum) {
+    by: Case,
+    /// No query gets there yet, and why.
+    not_yet: []const u8,
+};
+
+const F = "'ci/fixtures/parquet/";
+const T = "'src/engine/rebuild/testdata/seven/";
+
+fn reached(path: shapes.Path) Reached {
+    const no_codes = "only GROUP BY gets its keys as codes";
+    const no_store = "no step keeps its rows that way";
+    return switch (path) {
+        .group_by_key => .{ .by = .{
+            .sql = "SELECT t, sum(u) AS s FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY t LIMIT 2",
+            .answer =
+            \\{"t":28533,"s":217854713855}
+            \\{"t":40711,"s":859957601309}
+            ,
+            .rows = 8000,
+        } },
+        .group_by_code => .{ .by = .{
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .answer =
+            \\{"k":"alpha","s":1112034}
+            \\{"k":"beta","s":422532}
+            ,
+            .rows = 12_000,
+        } },
+        .group_by_grid, .eval_arith_gathered, .hash_through_codes => .{ .by = .{
+            .sql = "SELECT k, i, sum(i * i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
+            .answer =
+            \\{"k":"alpha","i":498,"s":553792932}
+            \\{"k":"beta","i":396,"s":167322672}
+            ,
+            .rows = switch (path) {
+                .hash_through_codes => 6,
+                else => 12_000,
+            },
+        } },
+        .group_counted => .{ .by = .{
+            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .answer =
+            \\{"k":0,"n":500}
+            \\{"k":1000000007,"n":500}
+            ,
+            .rows = 100_000,
+        } },
+        .group_hands_over, .group_shared_by_code => .{ .by = .{
+            .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .answer =
+            \\{"k":0,"s":0}
+            \\{"k":1,"s":56}
+            ,
+            .rows = 8000,
+            .workers = 8,
+            .memory = 16 << 20,
+        } },
+        .group_shared_by_key => .{ .by = .{
+            .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
+                "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
+            .answer =
+            \\{"low":0,"high":0.6000000000000001}
+            \\{"low":0,"high":0.6000000000000001}
+            ,
+            .rows = 1000,
+            .workers = 8,
+            .memory = 64 << 20,
+        } },
+        .limit_passes_on => .{ .by = .{
+            .sql = "SELECT id, s FROM " ++ F ++ "many_tiny.parquet' LIMIT 4 OFFSET 4",
+            .answer =
+            \\{"id":4,"s":"s4"}
+            \\{"id":5,"s":"s5"}
+            \\{"id":6,"s":"s6"}
+            \\{"id":7,"s":"s7"}
+            ,
+            .rows = 4,
+        } },
+        .limit_cuts_lanes, .limit_waits_whole => .{ .by = .{
+            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' LIMIT 2 OFFSET 7500",
+            .answer =
+            \\{"t":4219213}
+            \\{"t":60085205}
+            ,
+            .rows = if (path == .limit_cuts_lanes) 2 else 1000,
+            .workers = if (path == .limit_cuts_lanes) 1 else 8,
+            .tries = if (path == .limit_cuts_lanes) 1 else 100,
+        } },
+        .limit_cuts_kept, .limit_waits_kept => .{ .by = .{
+            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' WHERE t % 3 <> 1 LIMIT 2 OFFSET 4000",
+            .answer =
+            \\{"t":30474501}
+            \\{"t":16224288}
+            ,
+            .rows = if (path == .limit_cuts_kept) 2 else 100,
+            .workers = if (path == .limit_cuts_kept) 1 else 8,
+            .tries = if (path == .limit_cuts_kept) 1 else 100,
+        } },
+        .eval_tile_vec => .{ .by = .{
+            .sql = "SELECT count(*) AS n, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE i < 300",
+            .answer =
+            \\{"n":3233,"s":643367}
+            ,
+            .rows = 12_000,
+        } },
+        .eval_tile_dict_subtree, .eval_tile_dict_single_code => .{ .by = .{
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE k = 'mu' GROUP BY k",
+            .answer =
+            \\{"k":"mu","s":643367}
+            ,
+            .rows = 12_000,
+        } },
+        .eval_tile_dict_sparse => .{ .by = .{
+            .sql = "SELECT s, sum(u) AS n FROM " ++ F ++
+                "census_dictionary_review.parquet' WHERE u < 30000000000 AND s LIKE '%7' GROUP BY s ORDER BY s LIMIT 2",
+            .answer =
+            \\{"s":"key-000000209948877","n":209948877}
+            \\{"s":"key-000003371228187","n":3371228187}
+            ,
+            .rows = 8000,
+        } },
+        .eval_arith_checked_vec => .{ .by = .{
+            .sql = "SELECT sum(u + t) AS s FROM " ++ F ++ "census_topk.parquet'",
+            .answer =
+            \\{"s":4000950964450304}
+            ,
+            .rows = 8000,
+        } },
+        .eval_arith_pure_vec => .{ .by = .{
+            .sql = "SELECT sum(t / 2) AS s FROM " ++ F ++ "census_topk.parquet'",
+            .answer =
+            \\{"s":244744605318.5}
+            ,
+            .rows = 8000,
+        } },
+        .eval_arith_dict_lazy, .hash_each_value => .{ .by = .{
+            .sql = "SELECT i, sum(i % 7) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY i ORDER BY i LIMIT 2",
+            .answer =
+            \\{"i":199,"s":9699}
+            \\{"i":396,"s":4268}
+            ,
+            .rows = if (path == .hash_each_value) 24 else 12_000,
+        } },
+        .sort_topk_bulk => .{ .by = .{
+            .sql = "SELECT n, v FROM " ++ F ++ "topk_skew.parquet' ORDER BY n DESC, v LIMIT 3",
+            .answer =
+            \\{"n":9351,"v":"v18756"}
+            \\{"n":9350,"v":"v06009"}
+            \\{"n":9349,"v":"v04854"}
+            ,
+            .rows = 500,
+        } },
+        .sort_topk_choose => .{ .by = .{
+            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' ORDER BY t LIMIT 3",
+            .answer =
+            \\{"t":28533}
+            \\{"t":40711}
+            \\{"t":48735}
+            ,
+            .rows = 2000,
+        } },
+        .sort_topk_dict => .{ .not_yet = no_codes },
+        .kept_copied, .kept_picked, .kept_checked => .{ .not_yet = no_store },
+        .join_by_number, .join_passes_on => .{ .by = .{
+            .sql = "SELECT count(*) AS n, sum(o.o_custkey) AS s FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++
+                "orders.parquet' o ON l.l_orderkey = o.o_orderkey",
+            .answer =
+            \\{"n":5628,"s":452826}
+            ,
+            .rows = 6000,
+        } },
+        .join_by_code => .{ .not_yet = no_codes },
+        .join_by_hash => .{ .by = .{
+            .sql = "SELECT count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN " ++ F ++
+                "group_order.parquet' b ON a.x = b.x",
+            .answer =
+            \\{"n":12000}
+            ,
+            .rows = 12_000,
+        } },
+        .join_pairs => .{ .by = .{
+            .sql = "SELECT count(*) AS n FROM " ++ F ++ "mixed_codec.parquet' a JOIN " ++ F ++
+                "many_tiny.parquet' m ON a.b = m.s",
+            .answer =
+            \\{"n":18610}
+            ,
+            .rows = 18_610,
+        } },
+    };
+}
+
+fn answer(a: std.mem.Allocator, case: Case) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, case.sql, .{ .workers = case.workers, .memory = case.memory, .all_workers = true }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return std.mem.trimEnd(u8, out.written(), "\n");
+}
+
+test "every fast loop is one that some query gets to, and the answer is right" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var failed = false;
+    for (std.enums.values(shapes.Path)) |path| {
+        const case = switch (reached(path)) {
+            .by => |case| case,
+            .not_yet => continue,
+        };
+        for (0..case.tries) |_| {
+            const got = answer(arena.allocator(), case) catch |err| @errorName(err);
+            const enough = shapes.rowsBy(path) >= case.rows;
+            // The one that says why no query gets there has to go once a query does.
+            for (std.enums.values(shapes.Path)) |other| if (reached(other) == .not_yet and shapes.rowsBy(other) > 0) {
+                std.debug.print("{t} isn't out of reach any more: {s}\n", .{ other, case.sql });
+                failed = true;
+            };
+            if (!std.mem.eql(u8, case.answer, got)) {
+                std.debug.print("{s}\nshould be\n{s}\nand is\n{s}\n", .{ case.sql, case.answer, got });
+                failed = true;
+            } else if (enough) break;
+        } else {
+            std.debug.print("{t} takes only {d} rows of {s}\n", .{ path, shapes.rowsBy(path), case.sql });
+            failed = true;
+        }
+    }
+    try t.expect(!failed);
+}

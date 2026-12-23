@@ -184,6 +184,7 @@ pub const Rows = struct {
         const from = &k.columns[column];
         const chunk = row >> k.shift;
         const place = row & k.mask();
+        std.debug.assert(place < k.chunks.items[chunk].len);
         if (from.valid.items[chunk]) |bits| if (!C.isSet(bits[0..words(place + 1)], place)) return null;
         switch (from.lane) {
             inline else => |lane| return @unionInit(rows.Value, @tagName(lane), from.of(lane, chunk)[place]),
@@ -192,6 +193,8 @@ pub const Rows = struct {
 
     /// The rows with these numbers, in this order. One may be asked for more than once. The texts are lent.
     pub fn gather(k: *const Rows, a: Allocator, numbers: []const u32) !C.Tile {
+        // A chunk that was given back has no rows, but where its values were may be something else by now.
+        if (std.debug.runtime_safety) for (numbers) |row| std.debug.assert(row & k.mask() < k.chunks.items[row >> k.shift].len);
         const columns = try a.alloc(C.Column, k.columns.len);
         for (columns, k.columns) |*to, *from| to.* = try from.gather(a, numbers, k.shift);
         return .{ .columns = columns, .len = numbers.len };
@@ -359,12 +362,14 @@ const Texts = struct {
         own.* = .{};
     }
 
-    /// Room for this many bytes in one piece. A new block has just that, unless the chunk has many more already: rows
-    /// that come a few at a time shouldn't each need one of their own.
+    /// Room for this many bytes in one piece. Rows that come a few at a time shouldn't each need a block of their own, so
+    /// one can be as large as an eighth of what the chunk has already. But only if two such pieces fit: what is left of
+    /// a block that is too small for the next one is lost.
     fn makeRoom(own: *Texts, a: Allocator, bytes: usize) !void {
         if (bytes <= own.left.len) return;
         try own.blocks.ensureUnusedCapacity(a, 1);
-        const new = try a.alloc(u8, @max(bytes, own.bytes / 8));
+        const more = own.bytes / 8;
+        const new = try a.alloc(u8, if (more >= 2 * bytes) more else bytes);
         own.blocks.appendAssumeCapacity(new);
         own.left = new;
         own.bytes += new.len;

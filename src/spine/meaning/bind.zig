@@ -691,7 +691,7 @@ const Binder = struct {
         var right_hidden: std.ArrayList(usize) = .empty;
         for (using_cols) |uc| {
             if (uc.kind != lp.LP_EXPR_COLUMN_REF) return error.SqlParseError;
-            const col_name = std.mem.span(uc.u.column_ref.column);
+            const col_name = unquoted(uc.u.column_ref.column);
             const l_slot = findUsingColumn(left.columns, col_name) catch |err| {
                 if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
                 return err;

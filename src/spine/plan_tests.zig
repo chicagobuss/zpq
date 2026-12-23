@@ -1634,6 +1634,10 @@ test "plan: JOIN USING handles inner, left, chained, star visibility, and refusa
         try t.expectEqualStrings(want, f.name);
     }
 
+    // The parser leaves the quotes on here.
+    const quoted = try Extra.bindOne(a, parse, "SELECT * FROM la JOIN lb USING (\"k\")");
+    try t.expectEqualDeep(b_star.relations[b_star.root.index()].schema, quoted.relations[quoted.root.index()].schema);
+
     // LEFT JOIN USING keeps unqualified k bound to left, and qualified la.k / lb.k distinct.
     const b_left = try Extra.bindOne(a, parse, "SELECT k, la.k AS ak, lb.k AS bk FROM la LEFT JOIN lb USING (k)");
     try t.expectEqual(@as(usize, 3), b_left.relations[b_left.root.index()].schema.len);

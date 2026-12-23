@@ -50,6 +50,7 @@ pub const Run = struct { plan: *const Plan, attempt: Id = 0, published: bool = f
 /// Arms concatenate in plan order. The driver numbers their segments in that
 /// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.
 pub const Phase = struct { arms: []const Arm, into: Id };
+/// read names a source step or a product sealed by an earlier phase.
 /// Arm-local projections perform bound coercions before the shared sink.
 pub const Arm = struct { read: Id, steps: []const Id };
 
@@ -246,10 +247,8 @@ pub const Membership = union(enum) {
 /// Immutable on each call. Only discard proven misses on a drop-safe edge.
 /// LEFT and ANTI can bypass lookup on a miss but must preserve the probe.
 pub const Feedback = struct {
+    /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
-    /// One-way pause. Release this worker's tile and return null. Stop speculative
-    /// admission, then resume by segment from each saved cursor in order.
-    serial: bool = false,
     lower: ?i64 = null,
     upper: ?i64 = null,
     membership: ?Membership = null,
@@ -278,7 +277,8 @@ pub const Reader = struct {
     pub const VTable = struct {
         segment: *const fn (*anyopaque, usize, usize, u64) anyerror!bool,
         nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Offer,
-        pump: ?*const fn (*anyopaque) anyerror!void = null,
+        pump: ?*const fn (*anyopaque) void = null,
+        pause: *const fn (*anyopaque, bool) void,
         close: *const fn (*anyopaque) void,
         deinit: *const fn (*anyopaque) void,
     };
@@ -291,17 +291,30 @@ pub const Reader = struct {
     }
     /// Consume through null or close. An offer expires on this worker's next
     /// call. Copy anything retained. Other workers cannot expire this tile.
+    /// On stop, release this worker's borrow and credits and return null.
+    /// This is safe repeatedly, between segments, after errors and after close.
     pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Offer {
         return r.vtable.nextTile(r.ctx, worker, feedback);
     }
     /// One synchronous range at a time per caller. Refill on completion until
-    /// EOF, failure or close. New bounds suppress unissued ranges. READ owns
+    /// EOF, pause or close. Save range errors for the worker that demands
+    /// the failed input. Unused lookahead cannot fail a LIMIT. READ owns
     /// each credit until I/O completes and the last borrow ends. The head
     /// worker can claim unclaimed work under the same credits if pumps fail
     /// to start. Reserve head progress independently of lookahead.
-    pub fn pump(r: Reader) !void {
-        const f = r.vtable.pump orelse return error.NoPump;
-        try f(r.ctx);
+    pub fn pump(r: Reader) void {
+        if (r.vtable.pump) |f| f(r.ctx);
+    }
+    /// The driver marks the arm paused before calling pause(true) once.
+    /// Wake all waiters, stop admitting ranges and let pumps exit. Preserve
+    /// active borrows until returned. While paused, segment and nextTile
+    /// release the caller's borrow and return true and null respectively.
+    /// Neither reply establishes EOF. Save cursors without calling endBlock.
+    /// After joining workers and pumps, call pause(false) once. Resume in
+    /// segment order without lookahead or pumps. A tentative segment resumed
+    /// from zero can be past EOF. A cursor at segment end yields null again.
+    pub fn pause(r: Reader, on: bool) void {
+        r.vtable.pause(r.ctx, on);
     }
     /// Idempotent cancellation wakes waiters without invalidating borrowed data.
     pub fn close(r: Reader) void {
@@ -340,6 +353,12 @@ pub const Reply = struct {
     /// Sticky through all downstream resumes. Finish this source tile from
     /// reserved progress space before pausing. Never replay a committed pair.
     tight: bool = false,
+    /// Only the phase keeper can certify a complete ordered prefix. Name its
+    /// last phase-wide segment, even if another worker made the prefix ready.
+    /// No more input from that segment or later is needed. The driver takes
+    /// the minimum and ignores only speculative failures beyond the prefix.
+    /// Failure to deliver required output always counts.
+    enough: ?u64 = null,
     output: ?Offer = null,
     flow: union(enum) { next: Feedback, more, not_proven: Reason } = .{ .next = .{} },
 };
@@ -355,8 +374,8 @@ pub const Evaluator = struct {
     }
 };
 
-/// Start once per step. One worker state per worker. The driver calls drain
-/// on each state, joins, then seals shared state once.
+/// Start once per step. One worker state per worker. The driver seals the
+/// phase keeper once after its final drain round.
 /// products[i] corresponds to the i-th sealed entry in step.inputs, skipping pipes.
 /// The driver passes plan.bound.evaluator unchanged to every step.
 pub const Start = *const fn (
@@ -377,6 +396,9 @@ pub const Worker = struct {
     take: *const fn (*anyopaque, Offer) anyerror!Reply,
     resumeWork: *const fn (*anyopaque) anyerror!Reply,
     endBlock: *const fn (*anyopaque, u64) anyerror!Reply,
+    /// Each round calls every keeper worker once. The driver joins all calls,
+    /// then repeats the entire round if any returned more. Never wait for
+    /// another worker inside drain, since calls may run serially.
     drain: *const fn (*anyopaque) anyerror!Reply,
 };
 /// Staged output can abort. Irreversible writes require all retryable

@@ -7,6 +7,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const ast = @import("../../core/expr/ast.zig");
+const calendar = @import("../../core/expr/calendar.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const expressions = @import("../../core/expr/parser.zig");
 const filters = @import("../../core/filter/parser.zig");
@@ -33,6 +34,7 @@ pub const BoundExpr = union(enum) {
         meaning: c.Meaning,
         val: Val,
         int_lit: ?i128 = null,
+        interval_lit: ?calendar.Interval = null,
         depth: u32 = 1,
     };
 
@@ -103,6 +105,7 @@ pub const BoundExpr = union(enum) {
         return .{
             .meaning = self.meaning(),
             .int_lit = if (self == .literal) self.literal.int_lit else null,
+            .interval_lit = if (self == .literal) self.literal.interval_lit else null,
         };
     }
 
@@ -213,7 +216,9 @@ pub fn bindSyntax(
         .rules = rules,
         .diag = diag,
     };
-    return bindNode(ctx, syn, 0);
+    const res = try bindNode(ctx, syn, 0);
+    if (res == .literal and res.literal.interval_lit != null) return error.IntervalNotSupported;
+    return res;
 }
 
 fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
@@ -244,16 +249,18 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
         .negate => |inner| {
             const child = try bindNode(ctx, inner.*, depth + 1);
             if (child == .literal) {
-                return negateLiteral(child.literal) orelse ctx.legacy(syn, depth);
-            }
-            if (eval_table.bindUnary(.neg, child.operand())) |bound| {
+                if (negateLiteral(child.literal)) |folded| return folded;
+            } else if (eval_table.bindUnary(.neg, child.operand())) |bound| {
                 const h = try ctx.checkHeight(child.depth());
                 const ptr = try ctx.arena.create(BoundExpr);
                 ptr.* = child;
                 const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
                 return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
             }
-            return ctx.legacy(syn, depth);
+            return switch (child.meaning()) {
+                .date, .timestamp, .time, .int96, .boolean, .text, .binary, .uuid, .json => error.TypeMismatch,
+                else => ctx.legacy(syn, depth),
+            };
         },
         .binary => |b| {
             if (b.op == .neg) return error.BadOperator;
@@ -372,6 +379,45 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             if (parseCastTarget(call.name)) |ct| {
                 return bindCastCall(ctx, syn, ct.kind, ct.lenient, call.args, depth);
             }
+            if (std.mem.eql(u8, call.name, "interval$")) {
+                return bindIntervalLiteral(ctx, call.args);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "make_date")) {
+                return bindMakeDate(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "epoch_ms")) {
+                return bindEpochMs(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "epoch")) {
+                return bindEpoch(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "epoch_us")) {
+                return bindToEpochCall(ctx, syn, .us, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "epoch_ns")) {
+                return bindToEpochCall(ctx, syn, .ns, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "date_part") or std.ascii.eqlIgnoreCase(call.name, "datepart")) {
+                return bindDatePartOrTrunc(ctx, syn, .date_part, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "date_trunc")) {
+                return bindDatePartOrTrunc(ctx, syn, .date_trunc, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "date_diff") or std.ascii.eqlIgnoreCase(call.name, "datediff")) {
+                return bindDateDiff(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "dayname")) {
+                return bindDateName(ctx, syn, true, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "monthname")) {
+                return bindDateName(ctx, syn, false, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "last_day")) {
+                return bindLastDay(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "strftime")) {
+                return bindStrftime(ctx, syn, call.args, depth);
+            }
             return ctx.legacy(syn, depth);
         },
         .cast_text => |inner| return bindCastTextNode(ctx, syn, inner, false, depth),
@@ -459,8 +505,17 @@ fn bindCastCall(
     if (raw_args.len != 1) return ctx.legacy(syn, depth);
     if (kind == .text) return bindCastTextNode(ctx, syn, raw_args[0], lenient, depth);
 
-    // String-literal temporal casts (`DATE '...'`, `TIMESTAMP '...'`) stay on `.legacy` until Step D moves `parseMoment`.
+    // String-literal temporal casts (`DATE '...'`, `TIMESTAMP '...'`, `TRY_CAST('...' AS DATE|TIMESTAMP)`).
     if ((kind == .date or kind == .timestamp) and raw_args[0].* == .string) {
+        const h = try ctx.checkHeight(1);
+        const is_date = kind == .date;
+        const out_m: c.Meaning = if (is_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } };
+        if (parseTemporalLiteral(raw_args[0].string, is_date)) |ticks| {
+            return .{ .literal = .{ .meaning = out_m, .val = .{ .int_const = ticks }, .depth = h } };
+        }
+        if (lenient) {
+            return .{ .literal = .{ .meaning = out_m, .val = .null_const, .depth = h } };
+        }
         return ctx.legacy(syn, depth);
     }
 
@@ -499,6 +554,229 @@ fn bindCastCall(
         ptr.* = child;
         const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
         return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn parseTemporalLiteral(text: []const u8, is_date: bool) ?i64 {
+    const lit = filters.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return null;
+    const m = calendar.momentFromNs(lit.ns, is_date) orelse return null;
+    return if (is_date) m.days else m.days * std.time.us_per_day + m.micros;
+}
+
+fn bindIntervalLiteral(ctx: BindCtx, raw_args: []const *const syntax.Expr) anyerror!BoundExpr {
+    _ = ctx;
+    if (raw_args.len != 3) return error.IntervalNotSupported;
+    var vals: [3]i64 = undefined;
+    for (raw_args, &vals) |a, *dst| {
+        if (a.* != .number or a.number.floating) return error.IntervalNotSupported;
+        dst.* = std.fmt.parseInt(i64, a.number.token, 10) catch return error.IntervalNotSupported;
+    }
+    const months = std.math.cast(i32, vals[0]) orelse return error.IntervalNotSupported;
+    const days = std.math.cast(i32, vals[1]) orelse return error.IntervalNotSupported;
+    return .{ .literal = .{
+        .meaning = .interval,
+        .val = .{ .bytes_const = "" },
+        .interval_lit = .{ .months = months, .days = days, .micros = vals[2] },
+    } };
+}
+
+/// Mirror of `core/expr/parser.zig:integerArgument` for 1-arg `make_date(days)`:
+/// accepts `i8`/`i16`/`i32`/`u8`/`u16` columns, `i32`-range literals, and arithmetic/CASE/COALESCE over them.
+fn isIntegerArg(e: BoundExpr) bool {
+    const m = e.meaning();
+    if (m != .int or m.lane() != .int) return false;
+    return switch (e) {
+        .literal => |l| l.int_lit != null and std.math.cast(i32, l.int_lit.?) != null,
+        .col => switch (m.int.bits) {
+            8, 16 => true,
+            32 => m.int.signed,
+            else => false,
+        },
+        .call => |cl| {
+            if (!eval_table.isBinArithRule(cl.bound)) return false;
+            for (cl.args) |arg| if (!isIntegerArg(arg.*)) return false;
+            return cl.args.len == 2;
+        },
+        .case_ => |cs| {
+            for (cs.whens) |w| if (w.then) |th| if (th.meaning() != .null_only and !isIntegerArg(th.*)) return false;
+            if (cs.else_) |el| if (el.meaning() != .null_only and !isIntegerArg(el.*)) return false;
+            return true;
+        },
+        .coalesce => |co| {
+            for (co.args) |arg| if (arg.meaning() != .null_only and !isIntegerArg(arg.*)) return false;
+            return true;
+        },
+        .least_greatest, .legacy => false,
+    };
+}
+
+fn wrapCall1(ctx: BindCtx, bound: eval_table.BoundRule, child: BoundExpr, h: u32) anyerror!BoundExpr {
+    const ptr = try ctx.arena.create(BoundExpr);
+    ptr.* = child;
+    const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+    return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+}
+
+fn bindMakeDate(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len == 1) {
+        const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+        if (!isIntegerArg(child)) return ctx.legacy(syn, depth);
+        if (eval_table.bindFunc(.make_date, &.{child.operand()})) |bound| {
+            const h = try ctx.checkHeight(child.depth());
+            return wrapCall1(ctx, bound, child, h);
+        }
+        return ctx.legacy(syn, depth);
+    }
+    if (raw_args.len == 3) {
+        const y = try bindNode(ctx, raw_args[0].*, depth + 1);
+        const m = try bindNode(ctx, raw_args[1].*, depth + 1);
+        const d = try bindNode(ctx, raw_args[2].*, depth + 1);
+        const deepest = @max(y.depth(), @max(m.depth(), d.depth()));
+        const h = try ctx.checkHeight(deepest);
+        const args_arr = [_]BoundExpr{ y, m, d };
+        var any_null = false;
+        var all_cheap = true;
+        for (args_arr) |a| {
+            const am = a.meaning();
+            if (am == .null_only) {
+                any_null = true;
+                continue;
+            }
+            if (am != .int or am.lane() != .int) return ctx.legacy(syn, depth);
+            if (a != .literal and a != .col) all_cheap = false;
+        }
+        if (any_null and all_cheap) {
+            return .{ .literal = .{ .meaning = .date, .val = .null_const, .depth = h } };
+        }
+        const ops = [_]Operand{
+            if (y.meaning() == .null_only) .{ .meaning = c.Meaning.int64 } else y.operand(),
+            if (m.meaning() == .null_only) .{ .meaning = c.Meaning.int64 } else m.operand(),
+            if (d.meaning() == .null_only) .{ .meaning = c.Meaning.int64 } else d.operand(),
+        };
+        if (eval_table.bindFunc(.make_date, &ops)) |bound| {
+            const yp = try ctx.arena.create(BoundExpr);
+            const mp = try ctx.arena.create(BoundExpr);
+            const dp = try ctx.arena.create(BoundExpr);
+            yp.* = y;
+            mp.* = m;
+            dp.* = d;
+            const args = try ctx.arena.dupe(*const BoundExpr, &.{ yp, mp, dp });
+            return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+        }
+        return ctx.legacy(syn, depth);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindEpochMs(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const h = try ctx.checkHeight(child.depth());
+    if (eval_table.bindToEpoch(child.operand(), .ms)) |bound| {
+        return wrapCall1(ctx, bound, child, h);
+    }
+    if (eval_table.bindFunc(.epoch_ms, &.{child.operand()})) |bound| {
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindEpoch(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindFunc(.epoch, &.{child.operand()})) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindToEpochCall(ctx: BindCtx, syn: syntax.Expr, unit: calendar.EpochUnit, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindToEpoch(child.operand(), unit)) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindDatePartOrTrunc(ctx: BindCtx, syn: syntax.Expr, func: ast.Func, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2 or raw_args[0].* != .string) return ctx.legacy(syn, depth);
+    const part_text = raw_args[0].string;
+    if (func == .date_part and std.ascii.eqlIgnoreCase(part_text, "epoch")) {
+        const child = try bindNode(ctx, raw_args[1].*, depth + 1);
+        if (eval_table.bindFunc(.epoch, &.{child.operand()})) |bound| {
+            const h = try ctx.checkHeight(@max(1, child.depth()));
+            return wrapCall1(ctx, bound, child, h);
+        }
+        return ctx.legacy(syn, depth);
+    }
+    const part = ast.DatePart.parse(part_text) orelse return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[1].*, depth + 1);
+    if (eval_table.bindFuncWith(func, &.{child.operand()}, .{ .date_part = part })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindDateDiff(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 3 or raw_args[0].* != .string) return ctx.legacy(syn, depth);
+    const part = ast.DiffPart.parse(raw_args[0].string) orelse return ctx.legacy(syn, depth);
+    const a = try bindNode(ctx, raw_args[1].*, depth + 1);
+    const b = try bindNode(ctx, raw_args[2].*, depth + 1);
+    if (eval_table.bindFuncWith(.date_diff, &.{ a.operand(), b.operand() }, .{ .diff_part = part })) |bound| {
+        const h = try ctx.checkHeight(@max(1, @max(a.depth(), b.depth())));
+        const ap = try ctx.arena.create(BoundExpr);
+        const bp = try ctx.arena.create(BoundExpr);
+        ap.* = a;
+        bp.* = b;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ ap, bp });
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindDateName(ctx: BindCtx, syn: syntax.Expr, dow: bool, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindFuncWith(.date_name, &.{child.operand()}, .{ .date_name_dow = dow })) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindLastDay(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindFunc(.last_day, &.{child.operand()})) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindStrftime(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2 or raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const cm = child.meaning();
+    const ok = switch (cm) {
+        .date, .int96 => true,
+        .timestamp => |cl| cl.unit != .nanos,
+        else => false,
+    };
+    if (!ok) return ctx.legacy(syn, depth);
+    const utc = cm == .timestamp and cm.timestamp.utc;
+    const fmt = calendar.Format.compile(ctx.arena, raw_args[1].string, utc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidFormat => return error.TypeMismatch,
+    };
+    if (eval_table.bindFuncWith(.strftime, &.{child.operand()}, .{ .strftime = fmt })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
     }
     return ctx.legacy(syn, depth);
 }
@@ -685,6 +963,11 @@ fn literalFromAst(lit: ast.Literal) BoundExpr {
 }
 
 fn negateLiteral(lit: BoundExpr.Literal) ?BoundExpr {
+    switch (lit.meaning) {
+        .int => if (isUnsigned64(lit.meaning)) return null,
+        .decimal, .float, .null_only => {},
+        else => return null,
+    }
     return switch (lit.val) {
         .null_const => .{ .literal = lit },
         .int_const => |v| blk: {
@@ -736,6 +1019,10 @@ fn bindNullBinOp(op: ast.Op, lhs: BoundExpr, rhs: BoundExpr) ?c.Meaning {
     const other = if (lm == .null_only) rm else lm;
     if (other == .null_only) {
         return if (op == .div) c.Meaning.float64 else c.Meaning.int64;
+    }
+    if (other == .date) {
+        if (op == .add or (op == .sub and lm == .date)) return eval_table.date_arith_result_meaning;
+        return null;
     }
     if (other != .int and other != .float and other != .decimal) return null;
     if (isUnsigned64(other)) return null;

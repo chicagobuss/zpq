@@ -41,6 +41,8 @@ pub const OpId = union(enum) {
     cast_int,
     /// Shared CAST / TRY_CAST between DATE, TIMESTAMP, and INT96 instants.
     cast_temporal,
+    /// Shared `epoch_ms`/`epoch_us`/`epoch_ns` on DATE, TIMESTAMP, and INT96 instants.
+    to_epoch,
     func: ast.Func,
 
     pub fn eql(a: OpId, b: OpId) bool {
@@ -48,7 +50,7 @@ pub const OpId = union(enum) {
         return switch (a) {
             .unary => |v| v == b.unary,
             .bin => |v| v == b.bin,
-            .dec_float_bin, .cast_int, .cast_temporal => true,
+            .dec_float_bin, .cast_int, .cast_temporal, .to_epoch => true,
             .func => |v| v == b.func,
         };
     }
@@ -65,6 +67,11 @@ pub const CallExtra = union(enum) {
     cast_dec: struct { dec: ast.Dec, lenient: bool },
     cast_temporal: struct { to_date: bool, lenient: bool },
     cast_text: struct { lenient: bool, bare_col: bool },
+    epoch_unit: calendar.EpochUnit,
+    date_part: ast.DatePart,
+    diff_part: ast.DiffPart,
+    date_name_dow: bool,
+    strftime: calendar.Format,
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -73,6 +80,8 @@ pub const Operand = struct {
     /// Set when the operand is an integer literal; lets integer rules fit literals into narrow SQL widths
     /// (`TINYINT + 1 -> TINYINT`, `TINYINT + 200 -> SMALLINT`).
     int_lit: ?i128 = null,
+    /// Set when the operand is a constant SQL `INTERVAL` literal (`DATE/TIMESTAMP ± INTERVAL`).
+    interval_lit: ?calendar.Interval = null,
 };
 
 pub fn BindResult(comptime Ctx: type) type {
@@ -1776,7 +1785,9 @@ const CastTemporalCtx = struct {
     lenient: bool,
 };
 
-fn temporalOfMeaning(m: c.Meaning) ?struct { unit: ast.Temporal, utc: bool } {
+const TemporalInfo = struct { unit: ast.Temporal, utc: bool };
+
+fn temporalOfMeaning(m: c.Meaning) ?TemporalInfo {
     return switch (m) {
         .date => .{ .unit = .date, .utc = false },
         .timestamp => |cl| .{
@@ -1815,28 +1826,9 @@ fn bindCastTemporalI64(a: Operand, extra: CallExtra) ?BindResult(CastTemporalCtx
 }
 
 fn castTemporalI64Kernel(ctx: CastTemporalCtx, v: i64) anyerror!?i64 {
-    const ts_inf: i64 = std.math.maxInt(i64);
-    const date_inf: i64 = std.math.maxInt(i32);
-    const us_per_day: i64 = 86_400_000_000;
-    const ns_per_day: i64 = 86_400_000_000_000;
-    if (ctx.src_unit == .date) {
-        if (ctx.to_date) return v;
-        if (v == date_inf) return ts_inf;
-        if (v == -date_inf) return -ts_inf;
-        return std.math.mul(i64, v, us_per_day) catch
-            return if (ctx.lenient) null else error.ConversionOutOfRange;
-    }
-    if (v == ts_inf) return if (ctx.to_date) date_inf else ts_inf;
-    if (v == -ts_inf) return if (ctx.to_date) -date_inf else -ts_inf;
-    if (ctx.src_unit == .ts_ns and ctx.src_utc and ctx.to_date) return @divFloor(v, ns_per_day);
-    const us: i64 = switch (ctx.src_unit) {
-        .ts_us => v,
-        .ts_ms => std.math.mul(i64, v, 1000) catch
-            return if (ctx.lenient) null else error.ConversionOutOfRange,
-        .ts_ns => calendar.roundDivAway(v, 1000),
-        .date, .time_ms, .time_us, .time_ns => unreachable,
+    return calendar.temporalCast(ctx.to_date, ctx.src_unit, null, ctx.src_utc, v) catch |err| switch (err) {
+        error.ConversionOutOfRange => if (ctx.lenient) null else err,
     };
-    return if (ctx.to_date) @divFloor(us, us_per_day) else us;
 }
 
 const CastInt96Ctx = struct { to_date: bool, lenient: bool };
@@ -2020,6 +2012,421 @@ fn castTextBytesKernel(ctx: CastTextBytesCtx, v: c.Text, scratch: std.mem.Alloca
     }
 }
 
+// ============================================================
+// Temporal arithmetic & scalar functions (DATE ± int, DATE - DATE, Column ± INTERVAL,
+// make_date, make_timestamp, epoch*, date_part, date_trunc, date_diff, date_name, last_day, strftime)
+// ============================================================
+
+/// Switch to `.date` once `DATE ± integer` returning `DATE` is approved as a visible change.
+pub const date_arith_result_meaning: c.Meaning = c.Meaning.int64;
+
+fn isInstantMeaning(m: c.Meaning) ?TemporalInfo {
+    const info = temporalOfMeaning(m) orelse return null;
+    if (info.unit.isTimeOfDay()) return null;
+    return info;
+}
+
+fn separateClock(m: c.Meaning) ?u2 {
+    if (m == .int96) return 2;
+    const info = isInstantMeaning(m) orelse return null;
+    if (info.unit == .ts_ns) return if (info.utc) 3 else 2;
+    return if (info.utc and info.unit != .date) 1 else null;
+}
+
+fn int96ToUs(v: i128, err: anyerror) anyerror!i64 {
+    const inf: i128 = std.math.maxInt(i64);
+    const us = @divFloor(v, std.time.ns_per_us);
+    if (us > -inf and us < inf) return @intCast(us);
+    return err;
+}
+
+fn bindDateArith(comptime op: ast.Op) fn (Operand, Operand) ?BindResult(void) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(void) {
+            if (op == .sub and l.meaning == .date and r.meaning == .date) {
+                return .{ .meaning = c.Meaning.int64, .ctx = {} };
+            }
+            if (l.meaning == .date and r.meaning == .int and r.meaning.lane() == .int) {
+                return .{ .meaning = date_arith_result_meaning, .ctx = {} };
+            }
+            if (op == .add and r.meaning == .date and l.meaning == .int and l.meaning.lane() == .int) {
+                return .{ .meaning = date_arith_result_meaning, .ctx = {} };
+            }
+            return null;
+        }
+    }.f;
+}
+
+fn dateArithKernel(comptime op: ast.Op) fn (void, i64, i64) anyerror!i64 {
+    return struct {
+        fn f(_: void, a: i64, b: i64) anyerror!i64 {
+            return switch (op) {
+                .add => std.math.add(i64, a, b) catch return error.IntegerOverflowAdd,
+                .sub => std.math.sub(i64, a, b) catch return error.IntegerOverflowSub,
+                else => comptime unreachable,
+            };
+        }
+    }.f;
+}
+
+const IntervalArithCtx = struct {
+    unit: ast.Temporal,
+    iv: calendar.Interval,
+    sign: i64,
+};
+
+fn bindIntervalArith(comptime op: ast.Op, comptime col_first: bool) fn (Operand, Operand) ?BindResult(IntervalArithCtx) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(IntervalArithCtx) {
+            const col_op = if (col_first) l else r;
+            const iv_op = if (col_first) r else l;
+            if (iv_op.meaning != .interval) return null;
+            const iv = iv_op.interval_lit orelse return null;
+            const info = isInstantMeaning(col_op.meaning) orelse return null;
+            if (info.unit == .ts_ns and info.utc) return null;
+            const out_m: c.Meaning = switch (col_op.meaning) {
+                .date => .{ .timestamp = .{ .unit = .micros, .utc = false } },
+                .timestamp => |cl| switch (cl.unit) {
+                    .millis => .{ .timestamp = .{ .unit = .micros, .utc = cl.utc } },
+                    .micros, .nanos => col_op.meaning,
+                },
+                else => return null,
+            };
+            return .{
+                .meaning = out_m,
+                .ctx = .{ .unit = info.unit, .iv = iv, .sign = if (op == .sub) -1 else 1 },
+            };
+        }
+    }.f;
+}
+
+fn intervalArithKernel(comptime col_first: bool) if (col_first)
+    fn (IntervalArithCtx, i64, c.Text) anyerror!i64
+else
+    fn (IntervalArithCtx, c.Text, i64) anyerror!i64 {
+    if (col_first) {
+        return struct {
+            fn f(ctx: IntervalArithCtx, v: i64, _: c.Text) anyerror!i64 {
+                return calendar.addIntervalTicks(ctx.unit, v, ctx.iv, ctx.sign);
+            }
+        }.f;
+    }
+    return struct {
+        fn f(ctx: IntervalArithCtx, _: c.Text, v: i64) anyerror!i64 {
+            return calendar.addIntervalTicks(ctx.unit, v, ctx.iv, ctx.sign);
+        }
+    }.f;
+}
+
+fn bindMakeDate1(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int or a.meaning.lane() != .int) return null;
+    return .{ .meaning = .date, .ctx = {} };
+}
+
+fn makeDate1Kernel(_: void, v: i64) anyerror!i64 {
+    return if (std.math.cast(i32, v) != null) v else error.DateOutOfRange;
+}
+
+fn bindMakeDate3(y: Operand, m: Operand, d: Operand) ?BindResult(void) {
+    if (y.meaning != .int or y.meaning.lane() != .int) return null;
+    if (m.meaning != .int or m.meaning.lane() != .int) return null;
+    if (d.meaning != .int or d.meaning.lane() != .int) return null;
+    return .{ .meaning = .date, .ctx = {} };
+}
+
+fn makeDate3Kernel(_: void, y: i64, m: i64, d: i64) anyerror!i64 {
+    return calendar.makeDate(y, m, d);
+}
+
+fn bindEpochMsInt(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int or a.meaning.lane() != .int) return null;
+    return .{ .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .ctx = {} };
+}
+
+fn epochMsIntKernel(_: void, v: i64) anyerror!i64 {
+    return std.math.mul(i64, v, std.time.us_per_ms) catch error.TimestampOutOfRange;
+}
+
+const TemporalUnitCtx = struct { unit: ast.Temporal, utc: bool };
+
+fn bindEpochI64(a: Operand) ?BindResult(TemporalUnitCtx) {
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    return .{ .meaning = c.Meaning.float64, .ctx = .{ .unit = info.unit, .utc = info.utc } };
+}
+
+fn epochI64Kernel(ctx: TemporalUnitCtx, v: i64) anyerror!?f64 {
+    return calendar.epochSeconds(ctx.unit, ctx.utc, v);
+}
+
+fn bindEpochInt96(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = c.Meaning.float64, .ctx = {} };
+}
+
+fn epochInt96Kernel(_: void, v: i128) anyerror!?f64 {
+    const us = try int96ToUs(v, error.Int96EpochOutOfRange);
+    return calendar.epochSeconds(.ts_us, false, us);
+}
+
+const ToEpochCtx = struct { kind: calendar.EpochUnit, unit: ast.Temporal };
+
+fn bindToEpochI64(a: Operand, extra: CallExtra) ?BindResult(ToEpochCtx) {
+    const kind = switch (extra) {
+        .epoch_unit => |u| u,
+        else => return null,
+    };
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = .{ .kind = kind, .unit = info.unit } };
+}
+
+fn toEpochI64Kernel(ctx: ToEpochCtx, v: i64) anyerror!?i64 {
+    return calendar.epochCount(ctx.kind, ctx.unit, v);
+}
+
+const ToEpochInt96Ctx = struct { kind: calendar.EpochUnit };
+
+fn bindToEpochInt96(a: Operand, extra: CallExtra) ?BindResult(ToEpochInt96Ctx) {
+    const kind = switch (extra) {
+        .epoch_unit => |u| u,
+        else => return null,
+    };
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = .{ .kind = kind } };
+}
+
+fn toEpochInt96Kernel(ctx: ToEpochInt96Ctx, v: i128) anyerror!?i64 {
+    if (ctx.kind == .ns) return std.math.cast(i64, v) orelse error.Int96EpochNsOutOfRange;
+    const us = try int96ToUs(v, error.Int96EpochOutOfRange);
+    return calendar.epochCount(ctx.kind, .ts_us, us);
+}
+
+const DatePartCtx = struct { unit: ast.Temporal, part: ast.DatePart };
+
+fn bindDatePartI64(a: Operand, extra: CallExtra) ?BindResult(DatePartCtx) {
+    const part = switch (extra) {
+        .date_part => |p| p,
+        else => return null,
+    };
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    if (part == .nanosecond and info.unit != .ts_ns) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = .{ .unit = info.unit, .part = part } };
+}
+
+fn datePartI64Kernel(ctx: DatePartCtx, v: i64) anyerror!?i64 {
+    return switch (ctx.part) {
+        inline else => |p| calendar.partOf(p, ctx.unit, v) catch |err| if (err == error.InfiniteDate) null else err,
+    };
+}
+
+const DatePartInt96Ctx = struct { part: ast.DatePart };
+
+fn bindDatePartInt96(a: Operand, extra: CallExtra) ?BindResult(DatePartInt96Ctx) {
+    const part = switch (extra) {
+        .date_part => |p| p,
+        else => return null,
+    };
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = .{ .part = part } };
+}
+
+fn datePartInt96Kernel(ctx: DatePartInt96Ctx, v: i128) anyerror!?i64 {
+    if (ctx.part == .nanosecond) return @intCast(@mod(v, std.time.ns_per_min));
+    const us = try int96ToUs(v, error.Int96DatePartOutOfRange);
+    return switch (ctx.part) {
+        .nanosecond => unreachable,
+        inline else => |p| calendar.partOf(p, .ts_us, us) catch |err| if (err == error.InfiniteDate) null else err,
+    };
+}
+
+fn bindDateTruncI64(a: Operand, extra: CallExtra) ?BindResult(DatePartCtx) {
+    const part = switch (extra) {
+        .date_part => |p| p,
+        else => return null,
+    };
+    switch (part) {
+        .nanosecond, .dow, .isodow, .doy => return null,
+        else => {},
+    }
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    return .{
+        .meaning = .{ .timestamp = .{ .unit = .micros, .utc = info.utc } },
+        .ctx = .{ .unit = info.unit, .part = part },
+    };
+}
+
+fn dateTruncI64Kernel(ctx: DatePartCtx, v: i64) anyerror!i64 {
+    if (calendar.infinity(ctx.unit, v)) |sign| return @as(i64, sign) * std.math.maxInt(i64);
+    return switch (ctx.part) {
+        .nanosecond, .dow, .isodow, .doy => unreachable,
+        inline else => |p| calendar.trunc(p, ctx.unit, v),
+    };
+}
+
+fn bindDateTruncInt96(a: Operand, extra: CallExtra) ?BindResult(DatePartInt96Ctx) {
+    const part = switch (extra) {
+        .date_part => |p| p,
+        else => return null,
+    };
+    switch (part) {
+        .nanosecond, .dow, .isodow, .doy => return null,
+        else => {},
+    }
+    if (a.meaning != .int96) return null;
+    return .{
+        .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } },
+        .ctx = .{ .part = part },
+    };
+}
+
+fn dateTruncInt96Kernel(ctx: DatePartInt96Ctx, v: i128) anyerror!i64 {
+    const us = try int96ToUs(v, error.Int96DateTruncOutOfRange);
+    return switch (ctx.part) {
+        .nanosecond, .dow, .isodow, .doy => unreachable,
+        inline else => |p| calendar.trunc(p, .ts_us, us),
+    };
+}
+
+const DateDiffCtx = struct { part: ast.DiffPart, ua: ast.Temporal, ub: ast.Temporal };
+
+fn bindDateDiff(comptime L: type, comptime R: type) fn (Operand, Operand, CallExtra) ?BindResult(DateDiffCtx) {
+    return struct {
+        fn f(l: Operand, r: Operand, extra: CallExtra) ?BindResult(DateDiffCtx) {
+            const part = switch (extra) {
+                .diff_part => |p| p,
+                else => return null,
+            };
+            if (l.meaning.lane() != laneOf(L) or r.meaning.lane() != laneOf(R)) return null;
+            const ua: ast.Temporal = if (L == i128) blk: {
+                if (l.meaning != .int96) return null;
+                break :blk .ts_us;
+            } else blk: {
+                const info = isInstantMeaning(l.meaning) orelse return null;
+                if (info.unit == .ts_ns and info.utc) return null;
+                break :blk info.unit;
+            };
+            const ub: ast.Temporal = if (R == i128) blk: {
+                if (r.meaning != .int96) return null;
+                break :blk .ts_us;
+            } else blk: {
+                const info = isInstantMeaning(r.meaning) orelse return null;
+                if (info.unit == .ts_ns and info.utc) return null;
+                break :blk info.unit;
+            };
+            if (separateClock(l.meaning)) |ka| if (separateClock(r.meaning)) |kb| if (ka != kb) return null;
+            return .{ .meaning = c.Meaning.int64, .ctx = .{ .part = part, .ua = ua, .ub = ub } };
+        }
+    }.f;
+}
+
+fn dateDiffKernel(comptime L: type, comptime R: type) fn (DateDiffCtx, L, R) anyerror!?i64 {
+    return struct {
+        fn f(ctx: DateDiffCtx, a_raw: L, b_raw: R) anyerror!?i64 {
+            const a_i64: i64 = if (L == i128) try int96ToUs(a_raw, error.Int96DateDiffOutOfRange) else a_raw;
+            const b_i64: i64 = if (R == i128) try int96ToUs(b_raw, error.Int96DateDiffOutOfRange) else b_raw;
+            return calendar.diff(ctx.part, ctx.ua, a_i64, ctx.ub, b_i64);
+        }
+    }.f;
+}
+
+const DateNameCtx = struct { unit: ast.Temporal, dow: bool };
+
+fn bindDateNameI64(a: Operand, extra: CallExtra) ?BindResult(DateNameCtx) {
+    const dow = switch (extra) {
+        .date_name_dow => |v| v,
+        else => return null,
+    };
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    return .{ .meaning = .text, .ctx = .{ .unit = info.unit, .dow = dow } };
+}
+
+fn dateNameI64Kernel(ctx: DateNameCtx, v: i64) anyerror!?c.Text {
+    if (calendar.infinity(ctx.unit, v) != null) return null;
+    return if (ctx.dow)
+        calendar.day_names[@intCast(try calendar.part(.dow, ctx.unit, v))]
+    else
+        calendar.month_names[@intCast(try calendar.part(.month, ctx.unit, v) - 1)];
+}
+
+const DateNameInt96Ctx = struct { dow: bool };
+
+fn bindDateNameInt96(a: Operand, extra: CallExtra) ?BindResult(DateNameInt96Ctx) {
+    const dow = switch (extra) {
+        .date_name_dow => |v| v,
+        else => return null,
+    };
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = .text, .ctx = .{ .dow = dow } };
+}
+
+fn dateNameInt96Kernel(ctx: DateNameInt96Ctx, v: i128) anyerror!?c.Text {
+    const us = try int96ToUs(v, error.Int96DateNameOutOfRange);
+    return if (ctx.dow)
+        calendar.day_names[@intCast(try calendar.part(.dow, .ts_us, us))]
+    else
+        calendar.month_names[@intCast(try calendar.part(.month, .ts_us, us) - 1)];
+}
+
+fn bindLastDayI64(a: Operand) ?BindResult(TemporalUnitCtx) {
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns and info.utc) return null;
+    return .{ .meaning = .date, .ctx = .{ .unit = info.unit, .utc = info.utc } };
+}
+
+fn lastDayI64Kernel(ctx: TemporalUnitCtx, v: i64) anyerror!?i64 {
+    return calendar.lastDay(ctx.unit, ctx.utc, v);
+}
+
+fn bindLastDayInt96(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = .date, .ctx = {} };
+}
+
+fn lastDayInt96Kernel(_: void, v: i128) anyerror!?i64 {
+    const us = try int96ToUs(v, error.Int96DateNameOutOfRange);
+    return calendar.lastDay(.ts_us, false, us);
+}
+
+const StrftimeI64Ctx = struct { unit: ast.Temporal, fmt: calendar.Format };
+
+fn bindStrftimeI64(a: Operand, extra: CallExtra) ?BindResult(StrftimeI64Ctx) {
+    const fmt = switch (extra) {
+        .strftime => |f| f,
+        else => return null,
+    };
+    const info = isInstantMeaning(a.meaning) orelse return null;
+    if (info.unit == .ts_ns) return null;
+    return .{ .meaning = .text, .ctx = .{ .unit = info.unit, .fmt = fmt } };
+}
+
+fn strftimeI64Kernel(ctx: StrftimeI64Ctx, v: i64, scratch: std.mem.Allocator) anyerror!c.Text {
+    var out: std.ArrayList(u8) = .empty;
+    try ctx.fmt.render(scratch, &out, ctx.unit, v);
+    return out.items;
+}
+
+const StrftimeInt96Ctx = struct { fmt: calendar.Format };
+
+fn bindStrftimeInt96(a: Operand, extra: CallExtra) ?BindResult(StrftimeInt96Ctx) {
+    const fmt = switch (extra) {
+        .strftime => |f| f,
+        else => return null,
+    };
+    if (a.meaning != .int96) return null;
+    return .{ .meaning = .text, .ctx = .{ .fmt = fmt } };
+}
+
+fn strftimeInt96Kernel(ctx: StrftimeInt96Ctx, v: i128, scratch: std.mem.Allocator) anyerror!c.Text {
+    const us = try int96ToUs(v, error.Int96StrftimeOutOfRange);
+    var out: std.ArrayList(u8) = .empty;
+    try ctx.fmt.renderFraction(scratch, &out, .ts_us, us, @intCast(@mod(v, 1000)));
+    return out.items;
+}
+
 const double_vec_sigs = [_]Sig2{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
 const double_wide_sigs = [_]Sig2{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
 const wide_div_sigs = [_]Sig2{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
@@ -2139,6 +2546,45 @@ pub const rules = blk: {
             rule(.bytes, .{ .func = .cast_text }, bindCastTextI128, castTextI128Kernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.bytes, .{ .func = .cast_text }, bindCastTextFloat, castTextFloatKernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.bytes, .{ .func = .cast_text }, bindCastTextBytes, castTextBytesKernel, .{ .scalar_only = .variable_bytes }, null),
+
+            // Temporal arithmetic: DATE ± integer (day count; flip `date_arith_result_meaning` to `.date` when approved),
+            // DATE - DATE (BIGINT days), and DATE / TIMESTAMP ± INTERVAL (DuckDB calendar semantics).
+            rule(.temporal, .{ .bin = .add }, bindDateArith(.add), dateArithKernel(.add), .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .bin = .sub }, bindDateArith(.sub), dateArithKernel(.sub), .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .bin = .add }, bindIntervalArith(.add, true), intervalArithKernel(true), .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .bin = .add }, bindIntervalArith(.add, false), intervalArithKernel(false), .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .bin = .sub }, bindIntervalArith(.sub, true), intervalArithKernel(true), .{ .scalar_only = .division }, null),
+
+            // Temporal functions: make_date (1 & 3 args), epoch_ms(int), epoch/to_epoch_*,
+            // date_part, date_trunc, date_diff, dayname/monthname, last_day, strftime (incl. INT96).
+            rule(.temporal, .{ .func = .make_date }, bindMakeDate1, makeDate1Kernel, .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .func = .make_date }, bindMakeDate3, makeDate3Kernel, .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .func = .epoch_ms }, bindEpochMsInt, epochMsIntKernel, .{ .scalar_only = .division }, null),
+
+            rule(.double, .{ .func = .epoch }, bindEpochI64, epochI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .epoch }, bindEpochInt96, epochInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .to_epoch, bindToEpochI64, toEpochI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.int, .to_epoch, bindToEpochInt96, toEpochInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+
+            rule(.int, .{ .func = .date_part }, bindDatePartI64, datePartI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.int, .{ .func = .date_part }, bindDatePartInt96, datePartInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+
+            rule(.temporal, .{ .func = .date_trunc }, bindDateTruncI64, dateTruncI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .func = .date_trunc }, bindDateTruncInt96, dateTruncInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+
+            rule(.int, .{ .func = .date_diff }, bindDateDiff(i64, i64), dateDiffKernel(i64, i64), .{ .scalar_only = .division }, null),
+            rule(.int, .{ .func = .date_diff }, bindDateDiff(i128, i64), dateDiffKernel(i128, i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .{ .func = .date_diff }, bindDateDiff(i64, i128), dateDiffKernel(i64, i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .{ .func = .date_diff }, bindDateDiff(i128, i128), dateDiffKernel(i128, i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.bytes, .{ .func = .date_name }, bindDateNameI64, dateNameI64Kernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .date_name }, bindDateNameInt96, dateNameInt96Kernel, .{ .scalar_only = .variable_bytes }, null),
+
+            rule(.temporal, .{ .func = .last_day }, bindLastDayI64, lastDayI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.temporal, .{ .func = .last_day }, bindLastDayInt96, lastDayInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+
+            rule(.bytes, .{ .func = .strftime }, bindStrftimeI64, strftimeI64Kernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .strftime }, bindStrftimeInt96, strftimeInt96Kernel, .{ .scalar_only = .variable_bytes }, null),
         },
         family(&.{.{ .func = .math }}, &math2_sigs, Math2Family, .{ .scalar_only = .division }),
     });
@@ -2159,6 +2605,7 @@ pub const dec_refused_ops = [_]RefusedOp{
 };
 
 comptime {
+    @setEvalBranchQuota(20000);
     for (@typeInfo(ast.Op).@"enum".field_names) |name| {
         const op = @field(ast.Op, name);
         const in_table = for (rules) |R| {
@@ -2273,6 +2720,24 @@ pub fn bindCastInt(a0: Operand, target: ast.IntType, lenient: bool) ?BoundRule {
 
 pub fn bindCastTemporal(a0: Operand, to_date: bool, lenient: bool) ?BoundRule {
     return bindRuleArity(.cast_temporal, 1, .{ a0, undefined, undefined }, .{ .cast_temporal = .{ .to_date = to_date, .lenient = lenient } });
+}
+
+pub fn bindToEpoch(a0: Operand, unit: calendar.EpochUnit) ?BoundRule {
+    return bindRuleArity(.to_epoch, 1, .{ a0, undefined, undefined }, .{ .epoch_unit = unit });
+}
+
+/// True iff `bound` is a binary numeric operator other than `/` (`.add`, `.sub`, `.mul`, `.intdiv`, `.mod`).
+pub fn isBinArithRule(bound: BoundRule) bool {
+    @setEvalBranchQuota(20_000);
+    inline for (rules, 0..) |Rule, idx| {
+        if (bound.rule_idx == idx) {
+            return Rule.op == .bin and switch (Rule.op.bin) {
+                .add, .sub, .mul, .intdiv, .mod => true,
+                else => false,
+            };
+        }
+    }
+    return false;
 }
 
 /// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).
@@ -3185,10 +3650,19 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .int96,
         },
         f64 => &.{c.Meaning.float64},
-        c.Text => &.{.text},
+        c.Text => &.{ .text, .interval },
         else => @compileError("unsupported sample meaning"),
     };
 }
+
+fn sampleOperand(m: c.Meaning) Operand {
+    return .{
+        .meaning = m,
+        .interval_lit = if (m == .interval) .{ .months = 1, .days = 2, .micros = 3_000_000 } else null,
+    };
+}
+
+const oracle_fmt_pieces = [_]calendar.Format.Piece{.{ .field = .{ .spec = .year } }};
 
 fn sampleExtras(comptime Rule: type) []const CallExtra {
     return switch (Rule.op) {
@@ -3208,7 +3682,17 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
             .{ .cast_temporal = .{ .to_date = true, .lenient = false } },
             .{ .cast_temporal = .{ .to_date = false, .lenient = true } },
         },
+        .to_epoch => &.{
+            .{ .epoch_unit = .ms },
+            .{ .epoch_unit = .us },
+            .{ .epoch_unit = .ns },
+        },
         .func => |f| switch (f) {
+            .date_part => &.{ .{ .date_part = .year }, .{ .date_part = .month }, .{ .date_part = .dow } },
+            .date_trunc => &.{ .{ .date_part = .day }, .{ .date_part = .month }, .{ .date_part = .year } },
+            .date_diff => &.{ .{ .diff_part = .day }, .{ .diff_part = .month }, .{ .diff_part = .hour } },
+            .date_name => &.{ .{ .date_name_dow = true }, .{ .date_name_dow = false } },
+            .strftime => &.{.{ .strftime = .{ .pieces = &oracle_fmt_pieces } }},
             .round => if (Rule.family == .decimal)
                 (if (Rule.A0 == i64 and Rule.Out == i128)
                     &.{.{ .round_digits = -1 }}
@@ -3334,8 +3818,8 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
             } else if (comptime Rule.arity == 2) {
                 for (sampleMeanings(Rule.L)) |lm_raw| {
                     for (sampleMeanings(Rule.R)) |rm_raw| {
-                        const lm: Operand = .{ .meaning = lm_raw };
-                        const rm: Operand = .{ .meaning = rm_raw };
+                        const lm = sampleOperand(lm_raw);
+                        const rm = sampleOperand(rm_raw);
                         const bound_res = Rule.bindArgs(.{ lm, rm, undefined }, extra) orelse continue;
                         exercised = true;
                         try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
@@ -3368,18 +3852,59 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
 
                         for (0..len) |i| {
                             if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                            const exp_pp = (try Rule.call(bound_res.ctx, l_plain[i], r_plain[i], {}, a)).?;
-                            try expectSameOut(Rule.Out, exp_pp, readOutAt(Rule.Out, pp.column, i));
-                            const exp_pc = (try Rule.call(bound_res.ctx, l_plain[i], r_c, {}, a)).?;
-                            try expectSameOut(Rule.Out, exp_pc, readOutAt(Rule.Out, pc.column, i));
-                            const exp_dc = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_c, {}, a)).?;
-                            try expectSameOut(Rule.Out, exp_dc, readOutAt(Rule.Out, dc.column, i));
-                            const exp_dp = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i], {}, a)).?;
-                            try expectSameOut(Rule.Out, exp_dp, readOutAt(Rule.Out, dp.column, i));
+                            if (try Rule.call(bound_res.ctx, l_plain[i], r_plain[i], {}, a)) |exp_pp| {
+                                try t.expect(c.isSet(pp.column.valid, i));
+                                try expectSameOut(Rule.Out, exp_pp, readOutAt(Rule.Out, pp.column, i));
+                            } else try t.expect(!c.isSet(pp.column.valid, i));
+                            if (try Rule.call(bound_res.ctx, l_plain[i], r_c, {}, a)) |exp_pc| {
+                                try t.expect(c.isSet(pc.column.valid, i));
+                                try expectSameOut(Rule.Out, exp_pc, readOutAt(Rule.Out, pc.column, i));
+                            } else try t.expect(!c.isSet(pc.column.valid, i));
+                            if (try Rule.call(bound_res.ctx, dvals[codes[i]], r_c, {}, a)) |exp_dc| {
+                                try t.expect(c.isSet(dc.column.valid, i));
+                                try expectSameOut(Rule.Out, exp_dc, readOutAt(Rule.Out, dc.column, i));
+                            } else try t.expect(!c.isSet(dc.column.valid, i));
+                            if (try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i], {}, a)) |exp_dp| {
+                                try t.expect(c.isSet(dp.column.valid, i));
+                                try expectSameOut(Rule.Out, exp_dp, readOutAt(Rule.Out, dp.column, i));
+                            } else try t.expect(!c.isSet(dp.column.valid, i));
                         }
                         break;
                     }
                     if (exercised) break;
+                }
+            } else {
+                const op0: Operand = .{ .meaning = c.Meaning.int64 };
+                const bound_res = Rule.bindArgs(.{ op0, op0, op0 }, extra) orelse continue;
+                exercised = true;
+                try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
+                const bound = bindRuleArity(Rule.op, 3, .{ op0, op0, op0 }, extra).?;
+                try t.expectEqual(Rule.out_lane, bound.meaning.lane());
+
+                var y_plain: [len]i64 = undefined;
+                var m_plain: [len]i64 = undefined;
+                var d_plain: [len]i64 = undefined;
+                for (0..len) |i| {
+                    y_plain[i] = 2000 + @as(i64, @intCast(i % 25));
+                    m_plain[i] = 1 + @as(i64, @intCast(i % 12));
+                    d_plain[i] = 1 + @as(i64, @intCast(i % 28));
+                }
+                const yc: c.Column = .{ .valid = &valid, .data = .{ .int = &y_plain } };
+                const mc: c.Column = .{ .data = .{ .int = &m_plain } };
+                const dc_col: c.Column = .{ .data = .{ .int = &d_plain } };
+                const ppp = try evalTileRule(bound, a, .{ .{ .column = yc }, .{ .column = mc }, .{ .column = dc_col } }, len, &keep);
+                var ydict = [_]i64{ 2000, 2020, 2024, 1999 };
+                var ycodes: [len]u32 = undefined;
+                for (0..len) |i| ycodes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
+                const yd_col: c.Column = .{ .valid = &valid, .data = .{ .dictionary = .{ .values = .{ .int = &ydict }, .codes = &ycodes } } };
+                const dcc = try evalTileRule(bound, a, .{ .{ .column = yd_col }, .{ .int_const = 2 }, .{ .int_const = 28 } }, len, &keep);
+
+                for (0..len) |i| {
+                    if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
+                    const exp_ppp = (try Rule.call(bound_res.ctx, y_plain[i], m_plain[i], d_plain[i], a)).?;
+                    try expectSameOut(Rule.Out, exp_ppp, readOutAt(Rule.Out, ppp.column, i));
+                    const exp_dcc = (try Rule.call(bound_res.ctx, ydict[ycodes[i]], 2, 28, a)).?;
+                    try expectSameOut(Rule.Out, exp_dcc, readOutAt(Rule.Out, dcc.column, i));
                 }
             }
             try t.expect(exercised);

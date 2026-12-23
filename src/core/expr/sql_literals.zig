@@ -6,6 +6,7 @@
 //! The rest of the constant folding (CAST of a literal, `0.06 - 0.01`) works on liteparser's tree, in `sql_lower.zig`,
 //! with the exact decimal arithmetic here.
 const std = @import("std");
+const calendar = @import("calendar.zig");
 const filters = @import("../filter/parser.zig");
 
 pub const Error = error{ BadValue, BadInterval, IntervalNotSupported, DistinctNotSupported, OutOfMemory };
@@ -88,78 +89,12 @@ pub const Report = struct {
     }
 };
 
-const us_per_day: i64 = 86_400_000_000;
-
-pub const Civil = struct { y: i64, m: i64, d: i64 };
-
-/// The inverse of `daysFromCivil` (Hinnant's civil_from_days): proleptic Gregorian, days since 1970-01-01.
-pub fn civilFromDays(days: i64) Civil {
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    return .{ .y = yoe + era * 400 + @as(i64, @intFromBool(m <= 2)), .m = m, .d = d };
-}
-
-fn monthLength(y: i64, m: i64) i64 {
-    const leap = @mod(y, 4) == 0 and (@mod(y, 100) != 0 or @mod(y, 400) == 0);
-    return switch (m) {
-        2 => if (leap) 29 else 28,
-        4, 6, 9, 11 => 30,
-        else => 31,
-    };
-}
-
-/// A moment: whole days since the epoch and microseconds into the day, DuckDB's TIMESTAMP resolution.
-pub const Moment = struct { days: i64, micros: i64 };
-
-/// DuckDB's `interval`: months, days and microseconds kept apart, since a month is not a fixed number of days. The
-/// fields have DuckDB's widths: a component past them is out of range there, and so here, even if another would
-/// cancel it.
-pub const Interval = struct {
-    months: i32 = 0,
-    days: i32 = 0,
-    micros: i64 = 0,
-
-    fn plus(self: Interval, o: Interval) ?Interval {
-        return .{
-            .months = std.math.add(i32, self.months, o.months) catch return null,
-            .days = std.math.add(i32, self.days, o.days) catch return null,
-            .micros = std.math.add(i64, self.micros, o.micros) catch return null,
-        };
-    }
-};
-
-/// DuckDB's TIMESTAMP is microseconds in an i64 without the two values that stand for infinity.
-pub fn inTimestampRange(m: Moment) bool {
-    const us = @as(i128, m.days) * us_per_day + m.micros;
-    return us > -@as(i128, std.math.maxInt(i64)) and us < std.math.maxInt(i64);
-}
-
-/// `m + sign * iv` as DuckDB adds an interval to a TIMESTAMP: the months first, the day of the month clamped to the
-/// month's length (2000-01-31 + 1 month is 2000-02-29), then the days, then the microseconds, carried into days.
-/// Null when an operation overflows or the result leaves the range the filter's date parser takes (years 0..999999)
-/// or TIMESTAMP's.
-pub fn addInterval(m: Moment, iv: Interval, sign: i64) ?Moment {
-    const c = civilFromDays(m.days);
-    const months = c.y * 12 + (c.m - 1) + sign * @as(i64, iv.months);
-    const y = @divFloor(months, 12);
-    const mo = @mod(months, 12) + 1;
-    if (y < 0 or y > 999_999) return null;
-    const d = @min(c.d, monthLength(y, mo));
-    var days = filters.daysFromCivil(y, mo, d) + sign * @as(i64, iv.days);
-    var micros = std.math.add(i64, m.micros, std.math.mul(i64, sign, iv.micros) catch return null) catch return null;
-    days += @divFloor(micros, us_per_day);
-    micros = @mod(micros, us_per_day);
-    const out = civilFromDays(days);
-    if (out.y < 0 or out.y > 999_999) return null;
-    const moved: Moment = .{ .days = days, .micros = micros };
-    return if (inTimestampRange(moved)) moved else null;
-}
+pub const Civil = calendar.Civil;
+pub const civilFromDays = calendar.civilFromDays;
+pub const Moment = calendar.Moment;
+pub const Interval = calendar.Interval;
+pub const inTimestampRange = calendar.inTimestampRange;
+pub const addInterval = calendar.addInterval;
 
 // Unsigned fields: a signed `{d}` with a width prints a `+`.
 fn unsigned(v: i64) u64 {
@@ -187,12 +122,7 @@ pub fn formatTimestamp(allocator: std.mem.Allocator, m: Moment) ![]u8 {
 /// TIMESTAMP keeps no finer; a DATE takes only the date part, as `CAST('2024-01-01 10:00' AS DATE)` does.
 pub fn parseMoment(text: []const u8, is_date: bool) Error!Moment {
     const lit = filters.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return error.BadValue;
-    const days = @divFloor(lit.ns, 86_400 * 1_000_000_000);
-    if (is_date) return .{ .days = @intCast(days), .micros = 0 };
-    const tod: i128 = lit.ns - days * 86_400 * 1_000_000_000;
-    const out: Moment = .{ .days = @intCast(days), .micros = @intCast(@divFloor(tod, 1000)) };
-    // A TIMESTAMP literal past TIMESTAMP's range is a conversion error in DuckDB, not a threshold nothing reaches.
-    return if (inTimestampRange(out)) out else error.BadValue;
+    return calendar.momentFromNs(lit.ns, is_date) orelse error.BadValue;
 }
 
 // ---- exact decimals -----------------------------------------------------------------------------------------------

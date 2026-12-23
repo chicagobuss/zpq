@@ -19,6 +19,193 @@ const us_per_s: i64 = std.time.us_per_s;
 const us_per_min: i64 = 60 * us_per_s;
 const us_per_hour: i64 = 60 * us_per_min;
 const us_per_day: i64 = 24 * us_per_hour;
+pub const ns_per_day: i64 = 86_400_000_000_000;
+
+/// A moment: whole days since the epoch and microseconds into the day, DuckDB's TIMESTAMP resolution.
+pub const Moment = struct { days: i64, micros: i64 };
+
+/// DuckDB's `interval`: months, days and microseconds kept apart, since a month is not a fixed number of days. The
+/// fields have DuckDB's widths: a component past them is out of range there, and so here, even if another would
+/// cancel it.
+pub const Interval = struct {
+    months: i32 = 0,
+    days: i32 = 0,
+    micros: i64 = 0,
+
+    pub fn plus(self: Interval, o: Interval) ?Interval {
+        return .{
+            .months = std.math.add(i32, self.months, o.months) catch return null,
+            .days = std.math.add(i32, self.days, o.days) catch return null,
+            .micros = std.math.add(i64, self.micros, o.micros) catch return null,
+        };
+    }
+};
+
+/// DuckDB's TIMESTAMP is microseconds in an i64 without the two values that stand for infinity.
+pub fn inTimestampRange(m: Moment) bool {
+    const us = @as(i128, m.days) * us_per_day + m.micros;
+    return us > -@as(i128, std.math.maxInt(i64)) and us < std.math.maxInt(i64);
+}
+
+/// Convert parsed epoch nanoseconds into a range-checked `Moment` (shared by `sql_literals` and `spine/meaning`).
+pub fn momentFromNs(ns: i128, is_date: bool) ?Moment {
+    const days = @divFloor(ns, ns_per_day);
+    if (is_date) {
+        const d32 = std.math.cast(i32, days) orelse return null;
+        return .{ .days = d32, .micros = 0 };
+    }
+    const tod: i128 = ns - days * ns_per_day;
+    const out: Moment = .{ .days = @intCast(days), .micros = @intCast(@divFloor(tod, 1000)) };
+    return if (inTimestampRange(out)) out else null;
+}
+
+/// `m + sign * iv` as DuckDB adds an interval to a TIMESTAMP literal (years 0..999999 for SQL literal folding).
+pub fn addInterval(m: Moment, iv: Interval, sign: i64) ?Moment {
+    const c = civilFromDays(m.days);
+    const months = c.y * 12 + (c.m - 1) + sign * @as(i64, iv.months);
+    const y = @divFloor(months, 12);
+    const mo = @mod(months, 12) + 1;
+    if (y < 0 or y > 999_999) return null;
+    const d = @min(c.d, daysInMonth(y, mo));
+    var days = daysFromCivil(y, mo, d) + sign * @as(i64, iv.days);
+    var micros = std.math.add(i64, m.micros, std.math.mul(i64, sign, iv.micros) catch return null) catch return null;
+    days += @divFloor(micros, us_per_day);
+    micros = @mod(micros, us_per_day);
+    const out = civilFromDays(days);
+    if (out.y < 0 or out.y > 999_999) return null;
+    const moved: Moment = .{ .days = days, .micros = micros };
+    return if (inTimestampRange(moved)) moved else null;
+}
+
+/// `v + sign * iv` on a DATE or TIMESTAMP column, matching DuckDB 2.0:
+/// - Infinity stays infinity (DATE infinity becomes TIMESTAMP infinity).
+/// - Months added first with day clamped to the target month's length (leap days respected), then days, then micros.
+/// - DATE / TIMESTAMP_MS / TIMESTAMP_US return TIMESTAMP microseconds; TIMESTAMP_NS preserves sub-microsecond ns.
+pub fn addIntervalTicks(unit: ast.Temporal, v: i64, iv: Interval, sign: i64) error{TimestampOutOfRange}!i64 {
+    if (infinity(unit, v)) |inf_sign| return @as(i64, inf_sign) * std.math.maxInt(i64);
+    const sub_ns: i128 = if (unit == .ts_ns) @mod(v, 1000) else 0;
+    const base_days: i64, const base_us: i64 = switch (unit) {
+        .date => .{ v, 0 },
+        .ts_ms => blk: {
+            const us = std.math.mul(i64, v, std.time.us_per_ms) catch return error.TimestampOutOfRange;
+            break :blk .{ @divFloor(us, us_per_day), @mod(us, us_per_day) };
+        },
+        .ts_us => .{ @divFloor(v, us_per_day), @mod(v, us_per_day) },
+        .ts_ns => blk: {
+            const us = @divFloor(v, 1000);
+            break :blk .{ @divFloor(us, us_per_day), @mod(us, us_per_day) };
+        },
+        .time_ms, .time_us, .time_ns => unreachable,
+    };
+    const c = civilFromDays(base_days);
+    const months_i128: i128 = @as(i128, c.y) * 12 + (c.m - 1) + @as(i128, sign) * @as(i128, iv.months);
+    const y = std.math.cast(i64, @divFloor(months_i128, 12)) orelse return error.TimestampOutOfRange;
+    const mo: i64 = @intCast(@mod(months_i128, 12) + 1);
+    const d = @min(c.d, daysInMonth(y, mo));
+    const days_i128: i128 = @as(i128, daysFromCivil(y, mo, d)) + @as(i128, sign) * @as(i128, iv.days);
+    const total_us: i128 = days_i128 * us_per_day + @as(i128, base_us) + @as(i128, sign) * @as(i128, iv.micros);
+    if (unit == .ts_ns) {
+        const total_ns: i128 = total_us * 1000 + sub_ns;
+        if (total_ns <= -@as(i128, std.math.maxInt(i64)) or total_ns >= std.math.maxInt(i64)) {
+            return error.TimestampOutOfRange;
+        }
+        return @intCast(total_ns);
+    }
+    if (total_us <= -@as(i128, std.math.maxInt(i64)) or total_us >= std.math.maxInt(i64)) {
+        return error.TimestampOutOfRange;
+    }
+    return @intCast(total_us);
+}
+
+/// `CAST(v AS DATE)` (`to_date`) or `CAST(v AS TIMESTAMP)` of `v` counted in `unit`, as DuckDB 2.0 casts it.
+/// Shared by `core/expr/eval.zig` and `spine/meaning/eval_table.zig`.
+pub fn temporalCast(to_date: bool, unit: ast.Temporal, target: ?ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!i64 {
+    if (unit.isTimeOfDay()) {
+        const factor: i64 = switch (unit) {
+            .time_ms => if (target == .time_ns) 1_000_000 else 1_000,
+            .time_us => if (target == .time_ns) 1_000 else 1,
+            .time_ns => 1,
+            else => unreachable,
+        };
+        return std.math.mul(i64, v, factor) catch return error.ConversionOutOfRange;
+    }
+    const ts_infinity: i64 = std.math.maxInt(i64);
+    const date_infinity: i64 = std.math.maxInt(i32);
+    if (unit == .date) {
+        if (to_date) return v;
+        if (v == date_infinity) return ts_infinity;
+        if (v == -date_infinity) return -ts_infinity;
+        return std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange;
+    }
+    if (v == ts_infinity) return if (to_date) date_infinity else ts_infinity;
+    if (v == -ts_infinity) return if (to_date) -date_infinity else -ts_infinity;
+    if (unit == .ts_ns and utc and to_date) return @divFloor(v, ns_per_day);
+    const us: i64 = switch (unit) {
+        .ts_us => v,
+        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
+        .ts_ns => roundDivAway(v, 1000),
+        .date, .time_ms, .time_us, .time_ns => unreachable,
+    };
+    return if (to_date) @divFloor(us, us_per_day) else us;
+}
+
+pub const EpochUnit = enum { ms, us, ns };
+
+/// Epoch count (`epoch_ms`, `epoch_us`, `epoch_ns`) of `v` in `unit`, matching DuckDB 2.0; null for infinity.
+pub fn epochCount(kind: EpochUnit, unit: ast.Temporal, v: i64) error{ConversionOutOfRange}!?i64 {
+    if (unit == .date) {
+        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
+        return switch (kind) {
+            .ms => v * (us_per_day / 1000),
+            .us => std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange,
+            .ns => std.math.mul(i64, v, ns_per_day) catch error.ConversionOutOfRange,
+        };
+    }
+    if (v == std.math.maxInt(i64) or v == -std.math.maxInt(i64)) return null;
+    if (kind == .ns and unit == .ts_ns) return v;
+    const us: i64 = switch (unit) {
+        .ts_us => v,
+        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
+        .ts_ns => if (kind == .us) @divFloor(v, 1000) else roundDivAway(v, 1000),
+        .date, .time_ms, .time_us, .time_ns => unreachable,
+    };
+    return switch (kind) {
+        .us => us,
+        .ms => blk: {
+            const ms = roundDivAway(us, 1000);
+            _ = std.math.mul(i64, ms, 1000) catch return error.ConversionOutOfRange;
+            break :blk ms;
+        },
+        .ns => std.math.mul(i64, us, 1000) catch error.ConversionOutOfRange,
+    };
+}
+
+/// `epoch(t)`: seconds since 1970-01-01 as `f64`, matching DuckDB 2.0; null for infinity.
+pub fn epochSeconds(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!?f64 {
+    if (unit == .date) {
+        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
+        return @as(f64, @floatFromInt(v)) * 86_400.0;
+    }
+    const us = (try epochCount(.us, unit, v)) orelse return null;
+    if (utc) {
+        const ms = @divFloor(us, 1000);
+        return @as(f64, @floatFromInt(ms)) / 1000.0 + @as(f64, @floatFromInt(@mod(us, 1000))) / 1e6;
+    }
+    return @as(f64, @floatFromInt(us)) / 1e6;
+}
+
+/// `last_day(t)`: last day of the month as DATE days since epoch; null for infinity.
+pub fn lastDay(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!?i64 {
+    if (infinity(unit, v) != null) return null;
+    const day = try temporalCast(true, unit, null, utc, v);
+    const civil = civilFromDays(day);
+    const next = if (civil.m == 12) daysFromCivil(civil.y + 1, 1, 1) else daysFromCivil(civil.y, civil.m + 1, 1);
+    if (next > std.math.maxInt(i32) - 1) return error.ConversionOutOfRange;
+    return next - 1;
+}
+
+pub const day_names = Format.weekdays;
+pub const month_names = Format.months;
 
 /// Days since 1970-01-01 of a civil date (Hinnant's `days_from_civil`). `m` is 1..12; `d` may run past the month.
 pub fn daysFromCivil(y_in: i64, m: i64, d: i64) i64 {

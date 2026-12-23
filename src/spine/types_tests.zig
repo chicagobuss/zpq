@@ -5735,3 +5735,381 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
         }
     }
 }
+
+test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL, and INT96 parity" {
+    const t = std.testing;
+    const a = t.allocator;
+    const eval_table = @import("meaning/eval_table.zig");
+    const calendar = @import("../core/expr/calendar.zig");
+    const rows_mod = @import("work/rows.zig");
+    const expr_eval = @import("../core/expr/eval.zig");
+    const expressions = @import("../core/expr/parser.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const resolver_mod = @import("../core/resolver.zig");
+    const filter_eval = @import("../core/filter/eval.zig");
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(512 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const ts_us_m: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
+    const ts_utc_m: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } };
+    const ts_ms_m: C.Meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } };
+    const ts_ns_m: C.Meaning = .{ .timestamp = .{ .unit = .nanos, .utc = false } };
+    const ts_ns_utc_m: C.Meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } };
+    const fields = [_]C.Field{
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "d2", .meaning = .date, .nullable = true },
+        .{ .name = "ts", .meaning = ts_us_m, .nullable = true },
+        .{ .name = "tz", .meaning = ts_utc_m, .nullable = true },
+        .{ .name = "ts_ms", .meaning = ts_ms_m, .nullable = true },
+        .{ .name = "ts_ns", .meaning = ts_ns_m, .nullable = true },
+        .{ .name = "tz_ns", .meaning = ts_ns_utc_m, .nullable = true },
+        .{ .name = "i96", .meaning = .int96, .nullable = true },
+        .{ .name = "i32_v", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i64_v", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "yr", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "mo", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "dy", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const Opened = struct {
+        fn describe(_: ?*anyopaque, alloc: std.mem.Allocator, _: []const u8) anyerror!C.Source {
+            return .{ .name = "t", .schema = try alloc.dupe(C.Field, &fields), .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    // Row 0: 2020-01-31 / 2020-01-31 12:34:56.789012 (finite leap year)
+    // Row 1: 2000-02-29 / pre-epoch -1 us / -500 ns (edge + leap day)
+    // Row 2: +infinity DATE/TIMESTAMP, out-of-range INT96
+    // Row 3: NULL in every column
+    const d_2020_01_31 = try calendar.makeDate(2020, 1, 31);
+    const d_2000_02_29 = try calendar.makeDate(2000, 2, 29);
+    const ts_2020_01_31: i64 = d_2020_01_31 * std.time.us_per_day + (12 * 3600 + 34 * 60 + 56) * std.time.us_per_s + 789_012;
+    const ts_ms_0: i64 = @divFloor(ts_2020_01_31, 1000);
+    const ts_ns_0: i64 = ts_2020_01_31 * 1000 + 345;
+    const i96_0: i128 = @as(i128, ts_2020_01_31) * 1000 + 678;
+    const i96_oor: i128 = @as(i128, std.math.maxInt(i64)) * 2000;
+
+    var d_vals = [_]i64{ d_2020_01_31, d_2000_02_29, std.math.maxInt(i32), 0 };
+    var d2_vals = [_]i64{ d_2020_01_31 + 10, d_2000_02_29 - 3, -std.math.maxInt(i32), 0 };
+    var ts_vals = [_]i64{ ts_2020_01_31, -1, std.math.maxInt(i64), 0 };
+    var tz_vals = [_]i64{ ts_2020_01_31, -1, -std.math.maxInt(i64), 0 };
+    var ts_ms_vals = [_]i64{ ts_ms_0, -1, std.math.maxInt(i64), 0 };
+    var ts_ns_vals = [_]i64{ ts_ns_0, -500, std.math.maxInt(i64), 0 };
+    var tz_ns_vals = [_]i64{ ts_ns_0, -1, std.math.maxInt(i64), 0 };
+    var i96_vals = [_]i128{ i96_0, i96_0 - 1_000_000_000, i96_oor, 0 };
+    var i32_vals = [_]i64{ 18292, -1, 0, 0 };
+    var i64_vals = [_]i64{ 1_580_474_096_789, -1, 0, 0 };
+    var yr_vals = [_]i64{ 2020, 2000, 2021, 0 };
+    var mo_vals = [_]i64{ 1, 2, 2, 0 };
+    var dy_vals = [_]i64{ 31, 29, 29, 0 }; // row 2: invalid 2021-02-29
+    const v3 = [_]u64{0b0111};
+    const tile_all = [_]C.Column{
+        .{ .valid = &v3, .data = .{ .int = &d_vals } },
+        .{ .valid = &v3, .data = .{ .int = &d2_vals } },
+        .{ .valid = &v3, .data = .{ .int = &ts_vals } },
+        .{ .valid = &v3, .data = .{ .int = &tz_vals } },
+        .{ .valid = &v3, .data = .{ .int = &ts_ms_vals } },
+        .{ .valid = &v3, .data = .{ .int = &ts_ns_vals } },
+        .{ .valid = &v3, .data = .{ .int = &tz_ns_vals } },
+        .{ .valid = &v3, .data = .{ .wide = &i96_vals } },
+        .{ .valid = &v3, .data = .{ .int = &i32_vals } },
+        .{ .valid = &v3, .data = .{ .int = &i64_vals } },
+        .{ .valid = &v3, .data = .{ .int = &yr_vals } },
+        .{ .valid = &v3, .data = .{ .int = &mo_vals } },
+        .{ .valid = &v3, .data = .{ .int = &dy_vals } },
+    };
+
+    const keep_01 = [_]u64{0b1011}; // rows 0, 1, 3 (skips row 2 invalid make_date/INT96 oor)
+    const keep_all = [_]u64{0b1111};
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    // 1. Native temporal parity against core/expr/eval on rows 0, 1, 2 (infinities), 3 (NULL).
+    const parity_sqls = [_]struct { sql: []const u8, mask: u64 }{
+        .{ .sql = "SELECT DATE '2024-02-29' AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT TIMESTAMP '2024-02-29 12:34:56.789012' AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT TRY_CAST('not-a-date' AS DATE) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT TRY_CAST('not-a-ts' AS TIMESTAMP) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT make_date(i32_v) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT make_date(yr, mo, dy) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT make_date(2024, 2, 29) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT make_date(yr, NULL, dy) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_ms(i64_v) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(ts) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(tz) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(ts_ms) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT epoch_ms(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_us(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_ns(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_ms(ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_us(ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_ns(ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT epoch_ms(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT epoch_us(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT epoch_ns(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT date_part('year', d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_part('epoch', tz) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT year(ts) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT EXTRACT(week FROM d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_part('nanosecond', ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_part('nanosecond', i96) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_part('microsecond', ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_part('doy', i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT date_trunc('month', d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_trunc('week', ts) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_trunc('hour', tz) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_trunc('second', ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_trunc('day', i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT date_diff('day', d, d2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_diff('month', d, ts) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_diff('second', ts, ts_ns) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT date_diff('hour', i96, ts) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT dayname(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT monthname(ts) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT dayname(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT last_day(d) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT last_day(tz) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT last_day(i96) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT strftime(d, '%Y-%m-%d %a %B %V %G') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strftime(tz, '%Y-%m-%d %H:%M:%S.%f %Z') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strftime(i96, '%Y-%m-%d %T.%n') AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT d + 5 AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT 5 + d AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT d - 5 AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT d2 - d AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT d + NULL AS r FROM t", .mask = 0b1111 },
+    };
+
+    for (parity_sqls) |tc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, tc.sql, .{});
+        const pid = bound.relations[1].does.rows.project.?[0];
+        const prog = p.of(pid);
+        try t.expect(prog.does == .value);
+        try t.expect(prog.does.value.isNative(prog.read_meanings));
+
+        const src_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, src_cols.len);
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const keep_mask = [_]u64{tc.mask};
+        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
+
+        // Compare against core/expr/eval across every active row.
+        const parsed = try @import("meaning/admit.zig").parseOne(aa, parse, tc.sql, .{});
+        const expr_node = parsed.u.select.result_columns.items[0].*.u.result_column.expr;
+        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
+        const syn = try lower.expression(expr_node, 0);
+        const sr = resolver_mod.SchemaResolver.init(&fields);
+        const leg_ast = try expressions.bindSyntaxWith(aa, syn, sr.resolver(), .sql, null);
+        try t.expectEqual(try leg_ast.meaning(), prog.field.meaning);
+
+        const def3 = [_]u32{ 1, 1, 1, 0 };
+        const bcols = [_]filter_eval.Batch.Column{
+            .{ .i64 = .{ .values = &d_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &d2_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &ts_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &tz_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &ts_ms_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &ts_ns_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &tz_ns_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i128 = .{ .values = &i96_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &i32_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &i64_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &yr_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &mo_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+            .{ .i64 = .{ .values = &dy_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        };
+        const lookup = [_]?usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        var sel = try @import("../core/filter/selection.zig").SelectionVector.init(aa, 4);
+        sel.mask[0] = tc.mask;
+        const batch: filter_eval.Batch = .{ .cols = &bcols, .num_rows = 4, .sel = &sel };
+        const lcol = try expr_eval.evalGroupKeyExpr(aa, &batch, &lookup, leg_ast);
+
+        for (0..4) |row| {
+            if ((tc.mask & (@as(u64, 1) << @intCast(row))) == 0) continue;
+            const sv = rows_mod.value(scol, row);
+            const l_null = switch (lcol) {
+                inline else => |flat| flat.def_levels != null and flat.def_levels.?[row] < flat.max_def,
+            };
+            if (l_null) {
+                try t.expectEqual(@as(?rows_mod.Value, null), sv);
+            } else switch (lcol) {
+                .i64 => |fl| try t.expectEqual(fl.values[row], sv.?.int),
+                .f64 => |fl| try t.expectEqual(@as(u64, @bitCast(fl.values[row])), @as(u64, @bitCast(sv.?.double))),
+                .string => |fl| try t.expectEqualStrings(fl.values[row], sv.?.bytes),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+
+    // 2. Column ± INTERVAL (DuckDB calendar semantics: months clamped, leap days, infinities, UTC/NS preserved).
+    {
+        const iv_cases = [_]struct { sql: []const u8, want_m: C.Meaning, r0: i64, r1: i64, r2: i64 }{
+            .{
+                .sql = "SELECT d + INTERVAL '1' MONTH AS r FROM t",
+                .want_m = ts_us_m,
+                .r0 = (try calendar.makeDate(2020, 2, 29)) * std.time.us_per_day,
+                .r1 = (try calendar.makeDate(2000, 3, 29)) * std.time.us_per_day,
+                .r2 = std.math.maxInt(i64),
+            },
+            .{
+                .sql = "SELECT INTERVAL '1' MONTH + d AS r FROM t",
+                .want_m = ts_us_m,
+                .r0 = (try calendar.makeDate(2020, 2, 29)) * std.time.us_per_day,
+                .r1 = (try calendar.makeDate(2000, 3, 29)) * std.time.us_per_day,
+                .r2 = std.math.maxInt(i64),
+            },
+            .{
+                .sql = "SELECT d + INTERVAL '1' YEAR - INTERVAL '1' DAY AS r FROM t",
+                .want_m = ts_us_m,
+                .r0 = (try calendar.makeDate(2021, 1, 30)) * std.time.us_per_day,
+                .r1 = (try calendar.makeDate(2001, 2, 27)) * std.time.us_per_day,
+                .r2 = std.math.maxInt(i64),
+            },
+            .{
+                .sql = "SELECT ts - INTERVAL '1.5' SECOND AS r FROM t",
+                .want_m = ts_us_m,
+                .r0 = ts_2020_01_31 - 1_500_000,
+                .r1 = -1_500_001,
+                .r2 = std.math.maxInt(i64),
+            },
+            .{
+                .sql = "SELECT tz + INTERVAL '1' MONTH AS r FROM t",
+                .want_m = ts_utc_m,
+                .r0 = (try calendar.makeDate(2020, 2, 29)) * std.time.us_per_day + (12 * 3600 + 34 * 60 + 56) * std.time.us_per_s + 789_012,
+                .r1 = (try calendar.makeDate(1970, 1, 31)) * std.time.us_per_day + (23 * 3600 + 59 * 60 + 59) * std.time.us_per_s + 999_999,
+                .r2 = -std.math.maxInt(i64),
+            },
+            .{
+                .sql = "SELECT ts_ns + INTERVAL '1' DAY AS r FROM t",
+                .want_m = ts_ns_m,
+                .r0 = ts_ns_0 + calendar.ns_per_day,
+                .r1 = -500 + calendar.ns_per_day,
+                .r2 = std.math.maxInt(i64),
+            },
+        };
+        for (iv_cases) |ic| {
+            var p: Programs = .{ .arena = aa, .parse = parse };
+            const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, ic.sql, .{});
+            const pid = bound.relations[1].does.rows.project.?[0];
+            const prog = p.of(pid);
+            try t.expect(prog.does.value.isNative(prog.read_meanings));
+            try t.expect(prog.field.meaning.eql(ic.want_m));
+
+            const src_cols = bound.relations[0].does.source.columns;
+            const tile_cols = try aa.alloc(C.Column, src_cols.len);
+            for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+            const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch);
+            try t.expectEqual(ic.r0, rows_mod.value(scol, 0).?.int);
+            try t.expectEqual(ic.r1, rows_mod.value(scol, 1).?.int);
+            try t.expectEqual(ic.r2, rows_mod.value(scol, 2).?.int);
+            try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(scol, 3));
+        }
+    }
+
+    // 3. Direct eval_table.bindBinOp contract for window RANGE bounds (DATE/TIMESTAMP ± INTERVAL, DATE ± integer).
+    {
+        const b_iv = eval_table.bindBinOp(.add, .{ .meaning = .date }, .{
+            .meaning = .interval,
+            .interval_lit = .{ .months = 1, .days = 0, .micros = 0 },
+        }).?;
+        try t.expect(b_iv.meaning.eql(ts_us_m));
+        const b_di = eval_table.bindBinOp(.add, .{ .meaning = .date }, .{ .meaning = C.Meaning.int64 }).?;
+        try t.expect(b_di.meaning.eql(eval_table.date_arith_result_meaning));
+    }
+
+    // 4. Bind-time and row-level refusals (invalid intervals, invalid dates, INT96 out of range, TIMESTAMPTZ_NS).
+    for ([_][]const u8{
+        "SELECT INTERVAL '1' DAY AS r FROM t",
+        "SELECT i64_v + INTERVAL '1' DAY AS r FROM t",
+        "SELECT INTERVAL '1' DAY - d AS r FROM t",
+        "SELECT tz_ns + INTERVAL '1' DAY AS r FROM t",
+    }) |bad_iv| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.IntervalNotSupported, bind.bind(aa, &p, .{ .describe = Opened.describe }, bad_iv, .{}));
+    }
+    for ([_][]const u8{
+        "SELECT 5 - d AS r FROM t",
+        "SELECT make_date(i64_v) AS r FROM t",
+        "SELECT make_date(CAST(i32_v AS BIGINT)) AS r FROM t",
+        "SELECT date_part('year', tz_ns) AS r FROM t",
+        "SELECT date_trunc('day', tz_ns) AS r FROM t",
+        "SELECT epoch(tz_ns) AS r FROM t",
+        "SELECT strftime(ts_ns, '%Y') AS r FROM t",
+        "SELECT -d AS r FROM t",
+        "SELECT -ts AS r FROM t",
+        "SELECT -DATE '1970-01-02' AS r FROM t",
+        "SELECT -CAST('1970-01-02' AS DATE) AS r FROM t",
+        "SELECT -TIMESTAMP '2020-01-31 12:34:56' AS r FROM t",
+        "SELECT -TRY_CAST('bad' AS DATE) AS r FROM t",
+        "SELECT -TRY_CAST('bad' AS TIMESTAMP) AS r FROM t",
+        "SELECT -(d + INTERVAL '1' DAY) AS r FROM t",
+    }) |bad_ty| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.TypeMismatch, bind.bind(aa, &p, .{ .describe = Opened.describe }, bad_ty, .{}));
+    }
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.UnknownFunction, bind.bind(aa, &p, .{ .describe = Opened.describe }, "SELECT make_timestamp(0) AS r FROM t", .{}));
+    }
+    // OOM during strftime format compilation must propagate OutOfMemory, never fall back to IntervalNotSupported.
+    {
+        const sql = "SELECT strftime(d + INTERVAL '1' DAY, '%Y-%m-%d') AS r FROM t";
+        var probe: std.testing.FailingAllocator = .init(t.allocator, .{});
+        {
+            var arena_probe: std.heap.ArenaAllocator = .init(probe.allocator());
+            defer arena_probe.deinit();
+            var p: Programs = .{ .arena = arena_probe.allocator(), .parse = parse };
+            _ = try bind.bind(arena_probe.allocator(), &p, .{ .describe = Opened.describe }, sql, .{});
+        }
+        const total_allocs = probe.alloc_index;
+        var saw_oom = false;
+        for (0..total_allocs) |fail_at| {
+            var fa: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = fail_at });
+            var arena_fa: std.heap.ArenaAllocator = .init(fa.allocator());
+            defer arena_fa.deinit();
+            var p: Programs = .{ .arena = arena_fa.allocator(), .parse = parse };
+            const res = bind.bind(arena_fa.allocator(), &p, .{ .describe = Opened.describe }, sql, .{});
+            if (res) |_| {} else |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+            }
+        }
+        try t.expect(saw_oom);
+    }
+    // Row 2 faults on make_date(2021, 2, 29) and INT96 out-of-range; masked out on keep_01.
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT make_date(yr, mo, dy) AS r FROM t", .err = error.DateOutOfRange },
+        .{ .sql = "SELECT date_part('year', i96) AS r FROM t", .err = error.Int96DatePartOutOfRange },
+        .{ .sql = "SELECT date_trunc('day', i96) AS r FROM t", .err = error.Int96DateTruncOutOfRange },
+        .{ .sql = "SELECT strftime(i96, '%Y') AS r FROM t", .err = error.Int96StrftimeOutOfRange },
+        .{ .sql = "SELECT date_diff('day', i96, d) AS r FROM t", .err = error.Int96DateDiffOutOfRange },
+        .{ .sql = "SELECT dayname(i96) AS r FROM t", .err = error.Int96DateNameOutOfRange },
+        .{ .sql = "SELECT epoch(i96) AS r FROM t", .err = error.Int96EpochOutOfRange },
+        .{ .sql = "SELECT epoch_ns(i96) AS r FROM t", .err = error.Int96EpochNsOutOfRange },
+    }) |fc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, fc.sql, .{});
+        const pid = bound.relations[1].does.rows.project.?[0];
+        const src_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, src_cols.len);
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        _ = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_01, .columns = tile_cols }, scratch);
+        try t.expectError(fc.err, p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch));
+        const fail = (try p.firstFailure(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch)).?;
+        try t.expectEqual(@as(usize, 2), fail.row);
+        try t.expectEqual(fc.err, fail.err);
+    }
+
+    // 5. Shared `calendar.temporalCast` edge vectors (infinities, TIMESTAMPTZ_NS floor vs TIMESTAMP_NS round, overflows).
+    try t.expectEqual(@as(i64, std.math.maxInt(i32)), try calendar.temporalCast(true, .ts_us, null, false, std.math.maxInt(i64)));
+    try t.expectEqual(@as(i64, -std.math.maxInt(i64)), try calendar.temporalCast(false, .date, null, false, -std.math.maxInt(i32)));
+    try t.expectEqual(@as(i64, -1), try calendar.temporalCast(true, .ts_ns, null, true, -1)); // TIMESTAMPTZ_NS floors -1 ns -> 1969-12-31
+    try t.expectEqual(@as(i64, 0), try calendar.temporalCast(true, .ts_ns, null, false, -1)); // TIMESTAMP_NS rounds -1 ns -> 0 us -> 1970-01-01
+    try t.expectError(error.ConversionOutOfRange, calendar.temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
+}

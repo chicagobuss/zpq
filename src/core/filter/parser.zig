@@ -81,6 +81,7 @@ pub const Error = error{
     InvalidDecimalType,
     UnsupportedCase,
     UnsupportedDatePart,
+    IntervalNotSupported,
     BadNumber,
     NestedColumnSelected,
 } || std.mem.Allocator.Error || regex.Error;

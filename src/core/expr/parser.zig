@@ -80,6 +80,8 @@ pub const Error = error{
     UnsupportedCase,
     /// A `date_trunc`/`date_part` part zpq does not have, or one the function does not take.
     UnsupportedDatePart,
+    /// An INTERVAL literal outside a supported temporal expression.
+    IntervalNotSupported,
 } || std.mem.Allocator.Error || filter_parser.Error || regex.Error;
 
 /// A bare UINT64 reference is fine on its own (selected, grouped by, aggregated); as an operand it is not.
@@ -490,6 +492,7 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resol
             break :blk bindBinop(arena, file, diag, b.op, try bindSyntaxAtWith(arena, b.left.*, resolver, rules, diag, depth + 1), try bindSyntaxAtWith(arena, b.right.*, resolver, rules, diag, depth + 1));
         },
         .call => |c| blk: {
+            if (std.mem.eql(u8, c.name, "interval$")) return error.IntervalNotSupported;
             const func = resolveFunc(c.name) orelse {
                 if (diag != null) for (c.args) |arg| {
                     const e = bindSyntaxAtWith(arena, arg.*, resolver, rules, null, depth + 1) catch continue;

@@ -237,12 +237,22 @@ pub const Lower = struct {
                 break :blk .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(cs.else_expr, depth + 1) } };
             },
             c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name, node.u.cast.is_try != 0)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
-            c.LP_EXPR_INTERVAL => {
-                _ = self.constant(node) catch |err| switch (err) {
-                    error.NullConstant => {},
+            c.LP_EXPR_INTERVAL => blk: {
+                const cv = self.constant(node) catch |err| switch (err) {
+                    error.NullConstant => return refuseIntervalUse(),
                     error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| return e,
                 };
-                return refuseIntervalUse();
+                const iv = switch (cv) {
+                    .interval => |v| v,
+                    else => return refuseIntervalUse(),
+                };
+                const args = try self.arena.alloc(*const syntax.Expr, 3);
+                for ([_]i64{ iv.months, iv.days, iv.micros }, 0..) |part, i| {
+                    const num = try self.arena.create(syntax.Expr);
+                    num.* = .{ .number = .{ .token = try std.fmt.allocPrint(self.arena, "{d}", .{part}), .floating = false } };
+                    args[i] = num;
+                }
+                break :blk .{ .call = .{ .name = "interval$", .args = args } };
             },
             else => error.UnexpectedChar,
         };

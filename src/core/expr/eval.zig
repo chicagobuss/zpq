@@ -2664,18 +2664,14 @@ fn evalDateName(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
                 else => month_names[@intCast(try calendar.part(.month, unit, v) - 1)],
             };
         } else {
-            const day = try temporalCast(true, unit, null, arg.isUtc(), v);
-            const civil = calendar.civilFromDays(day);
-            const next = if (civil.m == 12) calendar.daysFromCivil(civil.y + 1, 1, 1) else calendar.daysFromCivil(civil.y, civil.m + 1, 1);
-            // The first day of the next month must be a DATE, as DuckDB computes it.
-            if (next > std.math.maxInt(i32) - 1) {
+            const ld = calendar.lastDay(unit, arg.isUtc(), v) catch |err| {
                 if (batch.sel != null and !batch.sel.?.isActive(i)) {
                     any_null = true;
                     continue;
                 }
-                return error.ConversionOutOfRange;
-            }
-            days[i] = next - 1;
+                return err;
+            };
+            days[i] = ld.?;
         }
         def[i] = 1;
     }
@@ -3596,58 +3592,18 @@ fn evalDateDiff(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []
     return .{ .i64 = .{ .values = out, .def_levels = def, .max_def = 1, .has_nulls = any_null } };
 }
 
-/// The count `func` (`to_epoch_ms`, `_us` or `_ns`) gives for the time `v` counted in `unit`, as DuckDB 2.0 counts it, or
-/// null for an infinite time. A DATE counts its own days (an error where microseconds or nanoseconds overflow); a
-/// TIMESTAMP_MS and a TIMESTAMP_NS reach microseconds first (milliseconds exactly, nanoseconds floored for `epoch_us`
-/// and to the nearest, a tie away from zero, for `epoch_ms`), and milliseconds round half away from zero from those;
-/// only a TIMESTAMP_NS gives its own nanoseconds.
 fn epochCount(func: ast.Func, unit: ast.Temporal, v: i64) error{ConversionOutOfRange}!?i64 {
-    if (unit == .date) {
-        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
-        return switch (func) {
-            .to_epoch_ms => v * (us_per_day / 1000),
-            .to_epoch_us => std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange,
-            .to_epoch_ns => std.math.mul(i64, v, ns_per_day) catch error.ConversionOutOfRange,
-            else => unreachable,
-        };
-    }
-    if (v == std.math.maxInt(i64) or v == -std.math.maxInt(i64)) return null;
-    if (func == .to_epoch_ns and unit == .ts_ns) return v;
-    const us: i64 = switch (unit) {
-        .ts_us => v,
-        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
-        // `epoch_us` floors the nanoseconds; `epoch_ms` takes them to the nearest microsecond first, as a cast does.
-        .ts_ns => if (func == .to_epoch_us) @divFloor(v, 1000) else roundDivAway(v, 1000),
-        .date, .time_ms, .time_us, .time_ns => unreachable,
-    };
-    return switch (func) {
-        .to_epoch_us => us,
-        // DuckDB goes through TIMESTAMP_MS and back, so a count whose microseconds do not fit is an error.
-        .to_epoch_ms => blk: {
-            const ms = roundDivAway(us, 1000);
-            _ = std.math.mul(i64, ms, 1000) catch return error.ConversionOutOfRange;
-            break :blk ms;
-        },
-        .to_epoch_ns => std.math.mul(i64, us, 1000) catch error.ConversionOutOfRange,
+    const kind: calendar.EpochUnit = switch (func) {
+        .to_epoch_ms => .ms,
+        .to_epoch_us => .us,
+        .to_epoch_ns => .ns,
         else => unreachable,
     };
+    return calendar.epochCount(kind, unit, v);
 }
 
-/// `epoch(t)`: the seconds since the epoch as a double, a TIMESTAMP's microseconds over a million and a DATE's days times
-/// a day's seconds; null for an infinite time.
 fn epochSeconds(unit: ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!?f64 {
-    if (unit == .date) {
-        if (v == std.math.maxInt(i32) or v == -std.math.maxInt(i32)) return null;
-        return @as(f64, @floatFromInt(v)) * 86_400.0;
-    }
-    const us = (try epochCount(.to_epoch_us, unit, v)) orelse return null;
-    // A TIMESTAMP WITH TIME ZONE adds its whole milliseconds, over a thousand, to the rest of its microseconds, over a million.
-    // The rest is the floor remainder: `ms * 1000` is past the minimum for the earliest finite times.
-    if (utc) {
-        const ms = @divFloor(us, 1000);
-        return @as(f64, @floatFromInt(ms)) / 1000.0 + @as(f64, @floatFromInt(@mod(us, 1000))) / 1e6;
-    }
-    return @as(f64, @floatFromInt(us)) / 1e6;
+    return calendar.epochSeconds(unit, utc, v);
 }
 
 /// Materialize selected, present INT96 instants as INT64 nanoseconds without touching NULL placeholders.
@@ -3714,47 +3670,7 @@ fn evalEpoch(arena: std.mem.Allocator, batch: *const Batch, column_lookup: []con
     return .{ .i64 = .{ .values = ints, .def_levels = def, .max_def = 1, .has_nulls = any_null } };
 }
 
-const roundDivAway = calendar.roundDivAway;
-
-/// `CAST(v AS DATE)` (`to_date`) or `CAST(v AS TIMESTAMP)` of `v` counted in `unit`, as DuckDB 2.0 casts it. A day is the
-/// floor of the time over a day (so a time before 1970 is the day before); a TIMESTAMP_NS reaches microseconds to the
-/// nearest, a tie away from zero (the DATE of one nanosecond before the epoch is 1970-01-01); a DATE and a TIMESTAMP_MS
-/// reach microseconds exactly, and one beyond the range of a TIMESTAMP is `ConversionOutOfRange`. Infinity stays infinity.
-/// A UTC-adjusted value is read in UTC, as the date parts do; but a UTC-adjusted nanosecond (TIMESTAMPTZ_NS) floors to
-/// its day from the nanosecond, not the microsecond nearest it.
-/// `unit` is the argument's, `utc` its time-zone flag: a UTC-adjusted nanosecond (DuckDB's TIMESTAMPTZ_NS) floors to
-/// its day from the nanosecond itself, a plain TIMESTAMP_NS from the microsecond nearest it. A TIMESTAMP_MS reaches
-/// microseconds first, an error past an i64 of them (the millisecond count of a day 2^31 from the epoch).
-fn temporalCast(to_date: bool, unit: ast.Temporal, target: ?ast.Temporal, utc: bool, v: i64) error{ConversionOutOfRange}!i64 {
-    if (unit.isTimeOfDay()) {
-        // Exact widening to a finer TIME unit (`parser.timeInUnit`): ms -> us (*1000), ms -> ns (*1e6), us -> ns (*1000).
-        const factor: i64 = switch (unit) {
-            .time_ms => if (target == .time_ns) 1_000_000 else 1_000,
-            .time_us => if (target == .time_ns) 1_000 else 1,
-            .time_ns => 1,
-            else => unreachable,
-        };
-        return std.math.mul(i64, v, factor) catch return error.ConversionOutOfRange;
-    }
-    const ts_infinity: i64 = std.math.maxInt(i64);
-    const date_infinity: i64 = std.math.maxInt(i32);
-    if (unit == .date) {
-        if (to_date) return v;
-        if (v == date_infinity) return ts_infinity;
-        if (v == -date_infinity) return -ts_infinity;
-        return std.math.mul(i64, v, us_per_day) catch error.ConversionOutOfRange;
-    }
-    if (v == ts_infinity) return if (to_date) date_infinity else ts_infinity;
-    if (v == -ts_infinity) return if (to_date) -date_infinity else -ts_infinity;
-    if (unit == .ts_ns and utc and to_date) return @divFloor(v, ns_per_day);
-    const us: i64 = switch (unit) {
-        .ts_us => v,
-        .ts_ms => std.math.mul(i64, v, 1000) catch return error.ConversionOutOfRange,
-        .ts_ns => roundDivAway(v, 1000),
-        .date, .time_ms, .time_us, .time_ns => unreachable,
-    };
-    return if (to_date) @divFloor(us, us_per_day) else us;
-}
+const temporalCast = calendar.temporalCast;
 
 test "epoch counts and seconds are DuckDB 2.0.0's, an infinite time is NULL" {
     const T = std.testing;

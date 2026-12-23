@@ -39,7 +39,7 @@ pub const Sink = struct {
         const w = self.writer;
         for (self.schema, 0..) |field, ci| {
             if (ci > 0) try w.writeByte(',');
-            try writeCsvField(w, field.name);
+            try json_string.writeCsvField(w, field.name);
         }
         try w.writeByte('\n');
         self.header_written = true;
@@ -61,7 +61,7 @@ pub const Sink = struct {
                 if (ci > 0) try w.writeByte(',');
                 if (!C.isSet(col.valid, r)) continue; // NULL is an empty field
                 cells.write(Style, w, field.meaning, col, r) catch |err| {
-                    if (err == error.InvalidUtf8) Diag.setColumn(self.diag, field.name);
+                    if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(self.diag, field.name);
                     return err;
                 };
             }
@@ -94,7 +94,9 @@ pub const Stdout = struct {
 
 const Style = struct {
     pub const float = writeCsvFloat;
-    pub const text = writeCsvText;
+    pub fn bytes(w: *std.Io.Writer, value: C.Text, kind: json_string.BytesKind) !void {
+        try json_string.writeBytesCsv(w, value, kind);
+    }
     pub fn temporal(w: *std.Io.Writer, spec: json_string.TemporalSpec, value: i128) !void {
         try json_string.writeTemporal(w, spec, value);
     }
@@ -110,42 +112,6 @@ fn writeCsvFloat(w: *std.Io.Writer, f: anytype) !void {
     } else {
         try w.writeAll("-Infinity");
     }
-}
-
-fn writeCsvText(w: *std.Io.Writer, s: C.Text) !void {
-    if (!isUtf8(s)) return error.InvalidUtf8;
-    try writeCsvField(w, s);
-}
-
-fn writeCsvField(w: *std.Io.Writer, s: []const u8) !void {
-    var needs_quotes = s.len == 0;
-    if (!needs_quotes) {
-        for (s) |ch| if (ch == ',' or ch == '"' or ch == '\n' or ch == '\r') {
-            needs_quotes = true;
-            break;
-        };
-    }
-    if (!needs_quotes) return w.writeAll(s);
-    try w.writeByte('"');
-    var start: usize = 0;
-    for (s, 0..) |ch, i| if (ch == '"') {
-        try w.writeAll(s[start .. i + 1]);
-        try w.writeByte('"');
-        start = i + 1;
-    };
-    try w.writeAll(s[start..]);
-    try w.writeByte('"');
-}
-
-fn isUtf8(s: []const u8) bool {
-    const V = @Vector(16, u8);
-    var i: usize = 0;
-    while (i + 16 <= s.len) : (i += 16) {
-        const v: V = s[i..][0..16].*;
-        if (@reduce(.Or, v) & 0x80 != 0) break;
-    }
-    while (i < s.len and s[i] < 0x80) i += 1;
-    return std.unicode.utf8ValidateSlice(s[i..]);
 }
 
 fn runCsvScenario(a: std.mem.Allocator) !void {

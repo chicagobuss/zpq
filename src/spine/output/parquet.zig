@@ -491,10 +491,29 @@ fn frameElemMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
             k.precision == d.precision and k.scale == d.scale
         else
             false,
-        .text => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| lt == .STRING else false,
-        .binary => e.type == .BYTE_ARRAY and e.effectiveLogicalType() == null,
-        .uuid => if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
-        .interval => e.converted_type == .INTERVAL,
+        .text => e.type == .BYTE_ARRAY and if (e.effectiveLogicalType()) |lt| switch (lt) {
+            .STRING, .ENUM, .JSON => true,
+            else => false,
+        } else false,
+        .binary => |b| blk: {
+            if (b.fixed_len) |len| {
+                if (e.type != .FIXED_LEN_BYTE_ARRAY or e.type_length != @as(i32, @intCast(len))) break :blk false;
+            } else {
+                if (e.type != .BYTE_ARRAY) break :blk false;
+            }
+            if (b.always_base64) {
+                const lt = e.effectiveLogicalType() orelse break :blk false;
+                break :blk switch (lt) {
+                    .BSON => true,
+                    .UNKNOWN => if (e.rawLogicalType()) |raw| raw == .GEOMETRY or raw == .GEOGRAPHY else false,
+                    else => false,
+                };
+            }
+            break :blk e.effectiveLogicalType() == null and e.converted_type == null;
+        },
+        .uuid => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16 and
+            if (e.effectiveLogicalType()) |lt| lt == .UUID else false,
+        .interval => e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12 and e.converted_type == .INTERVAL,
         .date => e.type == .INT32 and if (e.effectiveLogicalType()) |lt| lt == .DATE else false,
         .time => |cl| if (e.effectiveLogicalType()) |lt| switch (lt) {
             .TIME => |t| t.isAdjustedToUTC == cl.utc and switch (cl.unit) {
@@ -579,7 +598,15 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
                 e.converted_type = .UTF8;
                 e.logical_type = .{ .STRING = .{} };
             },
-            .binary => e.type = .BYTE_ARRAY,
+            .binary => |b| {
+                if (b.fixed_len) |len| {
+                    e.type = .FIXED_LEN_BYTE_ARRAY;
+                    e.type_length = @intCast(len);
+                } else {
+                    e.type = .BYTE_ARRAY;
+                }
+                if (b.always_base64) e.logical_type = .{ .BSON = .{} };
+            },
             .uuid => {
                 e.type = .FIXED_LEN_BYTE_ARRAY;
                 e.type_length = 16;

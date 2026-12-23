@@ -118,32 +118,8 @@ pub fn writeMembershipJson(writer: anytype, s: membership.Stats) !void {
     );
 }
 
-/// Whether `s` is UTF-8. Most unannotated text is ASCII: 16 bytes at a time until a byte with the high bit, which
-/// starts a sequence because every byte before it is ASCII; the rest goes to the full check.
-fn isUtf8(s: []const u8) bool {
-    const V = @Vector(16, u8);
-    var i: usize = 0;
-    while (i + 16 <= s.len) : (i += 16) {
-        const v: V = s[i..][0..16].*;
-        if (@reduce(.Or, v) & 0x80 != 0) break;
-    }
-    while (i < s.len and s[i] < 0x80) i += 1;
-    return std.unicode.utf8ValidateSlice(s[i..]);
-}
-
-/// `{"base64":"..."}`, standard alphabet, padded.
-fn writeBase64Json(writer: anytype, value: []const u8) !void {
-    try writer.writeAll("{\"base64\":\"");
-    var buf: [4096]u8 = undefined;
-    var rest = value;
-    while (rest.len > 0) {
-        // A whole number of 3-byte groups a chunk, so only the last one pads.
-        const n = @min(rest.len, buf.len / 4 * 3);
-        try writer.writeAll(std.base64.standard.Encoder.encode(&buf, rest[0..n]));
-        rest = rest[n..];
-    }
-    try writer.writeAll("\"}");
-}
+const isUtf8 = json_string.isUtf8;
+const writeBase64Json = json_string.writeBase64Json;
 
 /// Column `ci`'s kind; a computed string's, when none is known.
 pub fn kindAt(kinds: []const TextKind, ci: usize) TextKind {
@@ -223,31 +199,14 @@ fn CsvQuoting(comptime W: type) type {
 /// 4180 needs; a UUID its canonical text; anything JSON prints as an object (bytes that are not UTF-8, BSON and the
 /// like, an INTERVAL) that object's JSON text, quoted.
 pub fn writeBytesCsv(writer: anytype, value: []const u8, kind: TextKind) !void {
-    switch (kind) {
-        .utf8 => {
-            if (!isUtf8(value)) return error.InvalidUtf8;
-            try writeCsvString(writer, value);
-        },
-        .bytes => if (isUtf8(value)) try writeCsvString(writer, value) else try writeJsonAsCsv(writer, value, kind),
-        .uuid => {
-            var buf: [40]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&buf);
-            writeBytesJson(&w, value, .uuid) catch |err| switch (err) {
-                error.WriteFailed => unreachable,
-                else => |e| return e,
-            };
-            const text = w.buffered();
-            try writer.writeAll(text[1 .. text.len - 1]);
-        },
-        .base64, .interval => try writeJsonAsCsv(writer, value, kind),
-        .boolean => return error.InvalidBinaryValue,
-    }
-}
-
-fn writeJsonAsCsv(writer: anytype, value: []const u8, kind: TextKind) !void {
-    try writer.writeByte('"');
-    try writeBytesJson(CsvQuoting(@TypeOf(writer)){ .inner = writer }, value, kind);
-    try writer.writeByte('"');
+    return switch (kind) {
+        .utf8 => json_string.writeBytesCsv(writer, value, .utf8),
+        .bytes => json_string.writeBytesCsv(writer, value, .bytes),
+        .base64 => json_string.writeBytesCsv(writer, value, .base64),
+        .uuid => json_string.writeBytesCsv(writer, value, .uuid),
+        .interval => json_string.writeBytesCsv(writer, value, .interval),
+        .boolean => error.InvalidBinaryValue,
+    };
 }
 
 pub const AnswerType = @import("text_types.zig").AnswerType;
@@ -255,61 +214,15 @@ pub const DecimalColumns = @import("text_types.zig").DecimalColumns;
 
 /// `value` as a JSON value of `kind`. A UUID or INTERVAL of the wrong width is not one: `InvalidBinaryValue`.
 pub fn writeBytesJson(writer: anytype, value: []const u8, kind: TextKind) !void {
-    switch (kind) {
-        .utf8 => {
-            try writer.writeByte('"');
-            try writeJsonText(writer, value);
-            try writer.writeByte('"');
-        },
-        .bytes => {
-            // One pass for most values: escaped strictly into `buf` (a byte escapes to at most 6), kept if all UTF-8.
-            const short = 1024;
-            var buf: [6 * short]u8 = undefined;
-            if (value.len <= short) {
-                var text: std.Io.Writer = .fixed(&buf);
-                escapeJson(&text, value, true) catch |err| switch (err) {
-                    error.InvalidUtf8 => return writeBase64Json(writer, value),
-                    error.WriteFailed => unreachable,
-                };
-                try writer.writeByte('"');
-                try writer.writeAll(text.buffered());
-                try writer.writeByte('"');
-            } else if (isUtf8(value)) {
-                try writer.writeByte('"');
-                try writeJsonString(writer, value);
-                try writer.writeByte('"');
-            } else try writeBase64Json(writer, value);
-        },
-        .base64 => try writeBase64Json(writer, value),
+    return switch (kind) {
+        .utf8 => json_string.writeBytesJson(writer, value, .utf8),
+        .bytes => json_string.writeBytesJson(writer, value, .bytes),
+        .base64 => json_string.writeBytesJson(writer, value, .base64),
+        .uuid => json_string.writeBytesJson(writer, value, .uuid),
+        .interval => json_string.writeBytesJson(writer, value, .interval),
         // A BOOLEAN column holds no bytes.
-        .boolean => return error.InvalidBinaryValue,
-        .uuid => {
-            if (value.len != 16) return error.InvalidBinaryValue;
-            const hex = "0123456789abcdef";
-            var text: [38]u8 = undefined;
-            text[0] = '"';
-            var at: usize = 1;
-            for (value, 0..) |b, i| {
-                if (i == 4 or i == 6 or i == 8 or i == 10) {
-                    text[at] = '-';
-                    at += 1;
-                }
-                text[at] = hex[b >> 4];
-                text[at + 1] = hex[b & 15];
-                at += 2;
-            }
-            text[at] = '"';
-            try writer.writeAll(&text);
-        },
-        .interval => {
-            if (value.len != 12) return error.InvalidBinaryValue;
-            try writer.print("{{\"months\":{d},\"days\":{d},\"millis\":{d}}}", .{
-                std.mem.readInt(u32, value[0..4], .little),
-                std.mem.readInt(u32, value[4..8], .little),
-                std.mem.readInt(u32, value[8..12], .little),
-            });
-        },
-    }
+        .boolean => error.InvalidBinaryValue,
+    };
 }
 
 pub fn printCell(

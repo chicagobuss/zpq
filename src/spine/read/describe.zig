@@ -150,7 +150,17 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
         return .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } };
     }
     if (e.effectiveLogicalType()) |lt| return switch (lt) {
-        .STRING => if (e.type == .BYTE_ARRAY) .text else null,
+        .STRING, .ENUM, .JSON => if (e.type == .BYTE_ARRAY) .text else null,
+        .BSON => if (e.type == .BYTE_ARRAY) .{ .binary = .{ .always_base64 = true } } else null,
+        .UUID => if (e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 16) .uuid else null,
+        .UNKNOWN => blk: {
+            if (e.type != .BYTE_ARRAY) break :blk null;
+            const raw = e.rawLogicalType() orelse break :blk null;
+            break :blk switch (raw) {
+                .GEOMETRY, .GEOGRAPHY => .{ .binary = .{ .always_base64 = true } },
+                else => null,
+            };
+        },
         .INTEGER => |i| switch (e.type orelse return null) {
             .INT32 => if (i.bitWidth == 8 or i.bitWidth == 16 or i.bitWidth == 32)
                 .{ .int = .{ .bits = @intCast(i.bitWidth), .signed = i.isSigned } }
@@ -179,7 +189,10 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
         } } else null,
         else => null,
     };
-    if (e.converted_type != null) return null; // INTERVAL has no logical type
+    if (e.converted_type == .INTERVAL) {
+        return if (e.type == .FIXED_LEN_BYTE_ARRAY and e.type_length == 12) .interval else null;
+    }
+    if (e.converted_type != null) return null;
     return switch (e.type orelse return null) {
         .BOOLEAN => .boolean,
         .INT32 => C.Meaning.int32,
@@ -187,7 +200,11 @@ fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
         .FLOAT => C.Meaning.float32,
         .DOUBLE => C.Meaning.float64,
         .INT96 => .int96,
-        else => null,
+        .BYTE_ARRAY => C.Meaning.bytes,
+        .FIXED_LEN_BYTE_ARRAY => if (e.type_length) |len| if (len > 0)
+            .{ .binary = .{ .fixed_len = @intCast(len) } }
+        else
+            null else null,
     };
 }
 

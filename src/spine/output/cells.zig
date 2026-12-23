@@ -33,9 +33,11 @@ fn one(comptime Style: type, w: *std.Io.Writer, meaning: c.Meaning, values: c.Pl
         .date => try Style.temporal(w, .{ .kind = .date }, values.int[i]),
         .time => |cl| try Style.temporal(w, .{ .kind = .time, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
         .timestamp => |cl| try Style.temporal(w, .{ .kind = .timestamp, .unit = unitOf(cl.unit), .utc = cl.utc }, values.int[i]),
-        .text => try Style.text(w, values.bytes[i]),
-        // The reader offers no column of these yet.
-        .int96, .binary, .uuid, .interval => return error.UnsupportedColumn,
+        .int96 => try Style.temporal(w, .{ .kind = .timestamp, .unit = .ns, .int96 = true }, values.wide[i]),
+        .text => try Style.bytes(w, values.bytes[i], .utf8),
+        .binary => |b| try Style.bytes(w, values.bytes[i], if (b.always_base64) .base64 else .bytes),
+        .uuid => try Style.bytes(w, values.bytes[i], .uuid),
+        .interval => try Style.bytes(w, values.bytes[i], .interval),
     }
 }
 
@@ -52,10 +54,8 @@ pub const Json = struct {
         try json_string.writeJsonFloat(w, value);
     }
 
-    pub fn text(w: *std.Io.Writer, value: c.Text) !void {
-        try w.writeByte('"');
-        try json_string.writeJsonText(w, value);
-        try w.writeByte('"');
+    pub fn bytes(w: *std.Io.Writer, value: c.Text, kind: json_string.BytesKind) !void {
+        try json_string.writeBytesJson(w, value, kind);
     }
 
     pub fn temporal(w: *std.Io.Writer, _: json_string.TemporalSpec, value: i128) !void {

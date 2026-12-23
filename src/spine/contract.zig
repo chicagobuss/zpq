@@ -50,7 +50,7 @@ pub const Meaning = union(enum) {
     timestamp: Clock,
     int96,
     text,
-    binary,
+    binary: Binary,
     uuid,
     interval,
     null_only,
@@ -60,6 +60,7 @@ pub const Meaning = union(enum) {
     pub const Decimal = struct { precision: u8, scale: i8 };
     pub const TimeUnit = enum { millis, micros, nanos };
     pub const Clock = struct { unit: TimeUnit, utc: bool = true };
+    pub const Binary = struct { fixed_len: ?u32 = null, always_base64: bool = false };
 
     pub const int8: Meaning = .{ .int = .{ .bits = 8, .signed = true } };
     pub const int16: Meaning = .{ .int = .{ .bits = 16, .signed = true } };
@@ -73,6 +74,7 @@ pub const Meaning = union(enum) {
     pub const float16: Meaning = .{ .float = .f16 };
     pub const float32: Meaning = .{ .float = .f32 };
     pub const float64: Meaning = .{ .float = .f64 };
+    pub const bytes: Meaning = .{ .binary = .{} };
 
     pub fn lane(m: Meaning) Lane {
         return switch (m) {
@@ -919,7 +921,7 @@ test "Meaning projects to the five storage lanes" {
         std.debug.assert((Meaning{ .timestamp = .{ .unit = .nanos } }).lane() == .int);
         std.debug.assert((@as(Meaning, .int96)).lane() == .wide);
         std.debug.assert((@as(Meaning, .text)).lane() == .bytes);
-        std.debug.assert((@as(Meaning, .binary)).lane() == .bytes);
+        std.debug.assert(Meaning.bytes.lane() == .bytes);
         std.debug.assert((@as(Meaning, .uuid)).lane() == .bytes);
         std.debug.assert((@as(Meaning, .interval)).lane() == .bytes);
     }

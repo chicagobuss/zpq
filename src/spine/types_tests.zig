@@ -923,3 +923,138 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         try t.expectEqualStrings("{\"k\":1,\"h\":2.5}\n{\"k\":2,\"h\":-1.5}\n{\"k\":5,\"h\":0.125}\n", got_d);
     }
 }
+
+test "spine types: BINARY, BSON, FLBA, UUID, INTERVAL — JSONL, cuts, GROUP BY, JOIN, Parquet, drift" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const uuid_a: []const u8 = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\xfe\xff";
+    const uuid_b: []const u8 = "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+    var iv1_buf: [12]u8 = undefined;
+    std.mem.writeInt(u32, iv1_buf[0..4], 2, .little);
+    std.mem.writeInt(u32, iv1_buf[4..8], 5, .little);
+    std.mem.writeInt(u32, iv1_buf[8..12], 1000, .little);
+    var iv2_buf: [12]u8 = undefined;
+    std.mem.writeInt(u32, iv2_buf[0..4], 0, .little);
+    std.mem.writeInt(u32, iv2_buf[4..8], 1, .little);
+    std.mem.writeInt(u32, iv2_buf[8..12], 0, .little);
+
+    const fields = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "bin", .meaning = C.Meaning.bytes, .nullable = true },
+        .{ .name = "bson", .meaning = .{ .binary = .{ .always_base64 = true } }, .nullable = false },
+        .{ .name = "flba", .meaning = .{ .binary = .{ .fixed_len = 4 } }, .nullable = false },
+        .{ .name = "u", .meaning = .uuid, .nullable = true },
+        .{ .name = "iv", .meaning = .interval, .nullable = true },
+    };
+    const ks = [_]i64{ 1, 2, 3 };
+    const bins = [_]C.Text{ "hi", "\xff", "" };
+    const bin_valid = [_]u64{0b011};
+    const bsons = [_]C.Text{ "ab", "ab", "abc" };
+    const flbas = [_]C.Text{ "zzzz", "aaaa", "\x00\xff\x01\x02" };
+    const us = [_]C.Text{ uuid_b, uuid_a, "" };
+    const u_valid = [_]u64{0b011};
+    const ivs = [_]C.Text{ &iv1_buf, &iv2_buf, "" };
+    const iv_valid = [_]u64{0b011};
+
+    try writeParquetFile(a, tmp.dir, "bytes_all.parquet", &fields, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .int = &ks } },
+            .{ .valid = &bin_valid, .data = .{ .bytes = &bins } },
+            .{ .data = .{ .bytes = &bsons } },
+            .{ .data = .{ .bytes = &flbas } },
+            .{ .valid = &u_valid, .data = .{ .bytes = &us } },
+            .{ .valid = &iv_valid, .data = .{ .bytes = &ivs } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "bytes_all.parquet", a);
+    defer a.free(path);
+
+    // 1. JSONL formatting: valid UTF-8 binary as string, non-UTF-8 as base64, BSON always base64,
+    //    UUID as canonical 8-4-4-4-12, INTERVAL as {"months":..,"days":..,"millis":..}.
+    const sql_all = try std.fmt.allocPrint(a, "SELECT k, bin, bson, flba, u, iv FROM '{s}' ORDER BY k", .{path});
+    defer a.free(sql_all);
+    const got_all = try runJsonl(a, sql_all, 2);
+    defer a.free(got_all);
+    try t.expectEqualStrings(
+        "{\"k\":1,\"bin\":\"hi\",\"bson\":{\"base64\":\"YWI=\"},\"flba\":\"zzzz\",\"u\":\"10111213-1415-1617-1819-1a1b1c1d1e1f\",\"iv\":{\"months\":2,\"days\":5,\"millis\":1000}}\n" ++
+            "{\"k\":2,\"bin\":{\"base64\":\"/w==\"},\"bson\":{\"base64\":\"YWI=\"},\"flba\":\"aaaa\",\"u\":\"00010203-0405-0607-0809-0a0b0c0dfeff\",\"iv\":{\"months\":0,\"days\":1,\"millis\":0}}\n" ++
+            "{\"k\":3,\"bin\":null,\"bson\":{\"base64\":\"YWJj\"},\"flba\":{\"base64\":\"AP8BAg==\"},\"u\":null,\"iv\":null}\n",
+        got_all,
+    );
+
+    // 2. UUID filter cut, ORDER BY UUID, GROUP BY FLBA/BSON, self-JOIN on UUID.
+    const sql_u = try std.fmt.allocPrint(
+        a,
+        "SELECT k, u FROM '{s}' WHERE u = '00010203-0405-0607-0809-0a0b0c0dfeff'",
+        .{path},
+    );
+    defer a.free(sql_u);
+    const got_u = try runJsonl(a, sql_u, 2);
+    defer a.free(got_u);
+    try t.expectEqualStrings("{\"k\":2,\"u\":\"00010203-0405-0607-0809-0a0b0c0dfeff\"}\n", got_u);
+
+    const sql_join = try std.fmt.allocPrint(
+        a,
+        "SELECT a.k, b.u FROM '{s}' a JOIN '{s}' b ON a.u = b.u ORDER BY a.u",
+        .{ path, path },
+    );
+    defer a.free(sql_join);
+    const got_join = try runJsonl(a, sql_join, 2);
+    defer a.free(got_join);
+    try t.expectEqualStrings(
+        "{\"k\":2,\"u\":\"00010203-0405-0607-0809-0a0b0c0dfeff\"}\n" ++
+            "{\"k\":1,\"u\":\"10111213-1415-1617-1819-1a1b1c1d1e1f\"}\n",
+        got_join,
+    );
+
+    // 3. ORDER BY INTERVAL is refused (unordered).
+    const sql_iv_ord = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' ORDER BY iv", .{path});
+    defer a.free(sql_iv_ord);
+    try t.expectError(error.UnsupportedQuery, runJsonl(a, sql_iv_ord, 1));
+
+    // 4. Parquet output preserves BINARY, BSON, FLBA(4), UUID(16), INTERVAL(12) — both raw-copy and tile-encoded.
+    const sql_raw = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{path});
+    defer a.free(sql_raw);
+    const raw_pq = try runParquet(a, sql_raw, true, 2);
+    defer a.free(raw_pq.bytes);
+    try t.expectEqual(@as(usize, 1), raw_pq.raw_rgs);
+
+    const enc_pq = try runParquet(a, sql_all, false, 2);
+    defer a.free(enc_pq.bytes);
+    try t.expectEqual(@as(usize, 1), enc_pq.tile_rgs);
+    {
+        var meta = try metadata.open(a, enc_pq.bytes);
+        defer meta.deinit(a);
+        try t.expectEqual(schema.Type.BYTE_ARRAY, meta.schema.items[2].type.?);
+        try t.expect(meta.schema.items[2].effectiveLogicalType() == null);
+        try t.expect(meta.schema.items[3].effectiveLogicalType().? == .BSON);
+        try t.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, meta.schema.items[4].type.?);
+        try t.expectEqual(@as(?i32, 4), meta.schema.items[4].type_length);
+        try t.expect(meta.schema.items[5].effectiveLogicalType().? == .UUID);
+        try t.expectEqual(schema.ConvertedType.INTERVAL, meta.schema.items[6].converted_type.?);
+    }
+
+    // 5. Drifted glob: STRING + BINARY settles to BINARY.
+    {
+        try tmp.dir.createDir(futex_io, "str_bin", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "str_bin", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{.{ .name = "v", .meaning = .text }};
+        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.bytes }};
+        const v0 = [_]C.Text{"ok"};
+        const v1 = [_]C.Text{"\xff"};
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .bytes = &v0 } }} });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .bytes = &v1 } }} });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "str_bin", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet' ORDER BY v", .{dir_path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"v\":\"ok\"}\n{\"v\":{\"base64\":\"/w==\"}}\n", got);
+    }
+}

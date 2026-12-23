@@ -86,7 +86,11 @@ pub const RowGroup = struct {
                 .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
                 .INT64 => if (se != null and schema.isUnsignedInt64(se.?)) 8 + @sizeOf(i128) else 8,
                 .DOUBLE => 8,
-                .INT96, .FIXED_LEN_BYTE_ARRAY => @sizeOf(i128),
+                .INT96 => @sizeOf(i128),
+                .FIXED_LEN_BYTE_ARRAY => blk: {
+                    const width: usize = if (se) |e| if (e.type_length) |l| if (l > 0) @intCast(l) else 0 else 0 else 0;
+                    break :blk @max(@sizeOf(i128), @sizeOf(C.Text) +| width);
+                },
                 else => @sizeOf(C.Text),
             };
             const level = 4; // whether it is NULL

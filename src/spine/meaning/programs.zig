@@ -425,7 +425,13 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
             c.Meaning.float32
         else
             c.Meaning.float64,
-        .str => .text,
+        .str => switch (bound.bytesKind()) {
+            .text => .text,
+            .blob => c.Meaning.bytes,
+            .fixed => .{ .binary = .{ .fixed_len = if (bound.fixedLen()) |fl| std.math.cast(u32, fl) else null } },
+            .uuid => .uuid,
+            .interval => .interval,
+        },
     };
 }
 
@@ -469,7 +475,15 @@ fn elementFor(name: []const u8, field: c.Field) schema.SchemaElement {
             one.converted_type = .UTF8;
             one.logical_type = .{ .STRING = .{} };
         },
-        .binary => one.type = .BYTE_ARRAY,
+        .binary => |b| {
+            if (b.fixed_len) |len| {
+                one.type = .FIXED_LEN_BYTE_ARRAY;
+                one.type_length = @intCast(len);
+            } else {
+                one.type = .BYTE_ARRAY;
+            }
+            if (b.always_base64) one.logical_type = .{ .BSON = .{} };
+        },
         .uuid => {
             one.type = .FIXED_LEN_BYTE_ARRAY;
             one.type_length = 16;

@@ -60,7 +60,7 @@ pub const Sink = struct {
                     try w.writeAll("null");
                 } else {
                     cells.write(cells.Json, w, field.meaning, col, r) catch |err| {
-                        if (err == error.InvalidUtf8) Diag.setColumn(self.diag, field.name);
+                        if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(self.diag, field.name);
                         return err;
                     };
                 }

@@ -218,7 +218,7 @@ pub const Footer = struct {
         const ty = g.physical(id) orelse return .some;
         return switch (@TypeOf(value)) {
             bool => if (ty != .BOOLEAN) .some else g.ask(.{ .boolean = .{ .col_idx = id, .op = op, .value = value } }),
-            C.Text => if (ty != .BYTE_ARRAY)
+            C.Text => if (ty != .BYTE_ARRAY and ty != .FIXED_LEN_BYTE_ARRAY)
                 .some
             else
                 g.ask(.{ .string = .{ .col_idx = id, .op = op, .value = value } }),

@@ -28,7 +28,6 @@ test "a SQL request gets the same response from both engines" {
         "{\"sql\":\"SELECT k, count(*) AS n FROM " ++ k ++ " GROUP BY k ORDER BY k\",\"scan_all\":true}",
         "{\"sql\":\"SELECT i, count(*) AS n FROM " ++ k ++ " GROUP BY i ORDER BY i\",\"max_memory\":\"32MB\",\"parallelism\":4}",
         "{\"sql\":\"SELECT k FROM " ++ k ++ "\",\"max_result_bytes\":1000}",
-        "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\"}",
         "{\"sql\":\"SELECT\"}",
         "{\"sql\":\"SELECT 1; SELECT 2\"}",
     }) |body| {
@@ -37,6 +36,10 @@ test "a SQL request gets the same response from both engines" {
         errdefer std.debug.print("{s}\n", .{body});
         try t.expectEqualStrings(today, new);
     }
+    // The new engine says which column it is that nobody has.
+    const nobody = "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\"}";
+    try t.expectStringStartsWith(try ask(a, &pool, "ZPQ_ENGINE=today", nobody), "{\"error\":\"engine\",\"reason\":\"UnknownColumn\",");
+    try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nobody\",\"message\":\"unknown column `nobody`\"}", try ask(a, &pool, "ZPQ_ENGINE=spine", nobody));
 }
 
 test "what the new engine can't do of a request is refused by name" {
@@ -46,10 +49,10 @@ test "what the new engine can't do of a request is refused by name" {
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
     for ([_][2][]const u8{
-        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"trust_stats\":true}", "\"message\":\"The option trust-stats can't be run here yet\"}" },
-        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\"}" },
-        .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\"}" },
-        .{ "{\"inputs\":[\"a.parquet\"],\"output_url\":\"s3://bkt/b.parquet\"}", "\"message\":\"Output to S3 or Azure can't be run here yet\"}" },
+        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"trust_stats\":true}", "\"message\":\"The option trust-stats can't be run here yet\\nUnsupportedQuery\"}" },
+        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\\nUnsupportedQuery\"}" },
+        .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\\nUnsupportedQuery\"}" },
+        .{ "{\"inputs\":[\"a.parquet\"],\"output_url\":\"s3://bkt/b.parquet\"}", "\"message\":\"Output to S3 or Azure can't be run here yet\\nUnsupportedQuery\"}" },
     }) |case| {
         const got = try ask(a, &pool, "ZPQ_ENGINE=spine", case[0]);
         try t.expectStringStartsWith(got, "{\"error\":\"engine\",\"reason\":\"UnsupportedQuery\"");
@@ -94,6 +97,7 @@ test "an aggregate without SQL has the same answer, names and counts from both e
         mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"\"}",
         mixed ++ "\"aggregate\":\"sum(nobody) AS n\"}",
         mixed ++ "\"aggregate\":\"\"}",
+        "{\"inputs\":[],\"aggregate\":\"count(*) AS n\"}",
     }) |body| {
         errdefer std.debug.print("{s}\n", .{body});
         const today = try said(a, &pool, "ZPQ_ENGINE=today", body);
@@ -354,7 +358,11 @@ const Silent = struct {
     fn run(s: *Silent, a: std.mem.Allocator) !void {
         try s.r.start(a);
         defer s.r.deinit();
-        const env = [_:null]?[*:0]const u8{ s.engine, "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50" } ++ s.r.env[1..].*;
+        // Today's engine asks for the last MiB at first, which would be the whole file.
+        const env = [_:null]?[*:0]const u8{
+            s.engine,                    "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50",
+            "ZPQ_S3_FOOTER_PROBE=65536", "ZPQ_S3_IDLE_TIMEOUT_MS=50",
+        } ++ s.r.env[1..].*;
         const environ: std.process.Environ = .{ .block = .{ .slice = &env } };
         s.r.server.lock();
         s.r.server.stall = "GET /bkt/one.parquet";

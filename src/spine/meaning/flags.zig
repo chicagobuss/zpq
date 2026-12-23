@@ -43,7 +43,7 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
         return error.AggregateMutexWithSelect;
     }
     if (q.column_order != null and q.group_by == null) return error.BadArgs;
-    if (q.inputs.len == 0) return error.NoFiles;
+    if (q.inputs.len == 0) return error.NoInputs;
 
     const sel = try allocNode(mem, lp.LP_STMT_SELECT);
     const from = try allocNode(mem, lp.LP_FROM_TABLE);

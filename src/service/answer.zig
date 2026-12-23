@@ -235,14 +235,18 @@ fn writeReading(w: *std.Io.Writer, s: spine.contract.Summary, pool: *handler.Per
 /// `,"decimal":["price"]`: the columns that are DECIMAL, which a reader has to parse as such. Nothing if there are none.
 fn writeDecimalNames(w: *std.Io.Writer, q: *const spine.Query) !void {
     var between: []const u8 = ",\"decimal\":[";
-    if (q.shape()) |shape| for (shape) |item| {
-        const decimal = switch (item.is) {
-            .column => |column| q.schema()[column.slot].meaning == .decimal,
-            .avg_state => |state| state.decimal_scale != null,
-            .group => false,
-        };
-        if (decimal) try name(w, &between, item.name);
-    } else for (q.schema()) |field| if (field.meaning == .decimal) try name(w, &between, field.name);
+    if (q.shape()) |shape| {
+        for (shape) |item| {
+            const decimal = switch (item.is) {
+                .column => |column| q.schema()[column.slot].meaning == .decimal,
+                .avg_state => |state| state.decimal_scale != null,
+                .group => false,
+            };
+            if (decimal) try name(w, &between, item.name);
+        }
+    } else {
+        for (q.schema()) |field| if (field.meaning == .decimal) try name(w, &between, field.name);
+    }
     if (between.len == 1) try w.writeByte(']');
 }
 

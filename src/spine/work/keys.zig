@@ -3,7 +3,6 @@
 //! stands for.
 //!
 //! All workers fill both, in rounds. A round may begin when every worker is through with the one before.
-const builtin = @import("builtin");
 const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
@@ -262,11 +261,17 @@ pub const Bits = struct {
     }
 };
 
-/// Keys that come again and again are only read, or all workers would wait for the same few words. A build for one
-/// thread doesn't ask for more: its processor may not have this for 64 bits.
+/// Whether one worker can change 64 bits while others read them. For WebAssembly Zig has that only for 32.
+pub const whole_words = @sizeOf(usize) >= 8;
+
+/// Keys that come again and again are only read, or all workers would wait for the same few words.
 inline fn addBits(word: *u64, new: u64, alone: bool) void {
-    if (builtin.single_threaded or alone) {
+    if (alone) {
         word.* |= new;
+    } else if (!whole_words) {
+        // One half after the other: nobody looks for a key before all are there.
+        const halves: *[2]u32 = @ptrCast(word);
+        for (halves, @as([2]u32, @bitCast(new))) |*half, bits| _ = @atomicRmw(u32, half, .Or, bits, .monotonic);
     } else if (@atomicLoad(u64, word, .monotonic) & new != new) {
         _ = @atomicRmw(u64, word, .Or, new, .monotonic);
     }

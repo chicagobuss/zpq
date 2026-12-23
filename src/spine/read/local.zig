@@ -21,7 +21,8 @@ pub fn version(s: fs.Stamp) [40]u8 {
 /// Map a file. If it was seen before, it has to be the same one.
 pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
     const m = fs.mapFile(path) catch |err| {
-        if (seen != null) switch (err) {
+        // Not every platform has all of these errors.
+        if (seen != null) switch (@as(anyerror, err)) {
             error.FileNotFound,
             error.EmptyFile,
             error.InputChanged,

@@ -2816,7 +2816,8 @@ test "spine cli: median and quantile_cont match today's engine across types, mul
         try std.fmt.allocPrint(a, "SELECT median(sm) AS msm, median(big) AS mbig, median(ub) AS mub, median(v) AS mv, median(sm + 1) AS me FROM '{s}' WHERE g < 5", .{p_q}),
         try std.fmt.allocPrint(a, "SELECT median(sm) FILTER (WHERE g < 2) AS f, median(sm) FILTER (WHERE id < 0) AS e FROM '{s}'", .{p_q}),
         try std.fmt.allocPrint(a, "SELECT median(sm) AS e FROM '{s}' WHERE id < 0", .{p_q}),
-        try std.fmt.allocPrint(a, "SELECT g, median(sm) AS m, quantile_cont(sm, 0.9) AS p90, median(v) AS mv FROM '{s}' GROUP BY g HAVING median(sm) > -200 ORDER BY m DESC, g", .{p_q}),
+        // Of a zero and a negative zero in the middle today's engine takes either. The sum has no sign then.
+        try std.fmt.allocPrint(a, "SELECT g, median(sm) AS m, quantile_cont(sm, 0.9) AS p90, median(v) + 0.0 AS mv FROM '{s}' GROUP BY g HAVING median(sm) > -200 ORDER BY m DESC, g", .{p_q}),
         try std.fmt.allocPrint(a, "SELECT g, median(sm) * 2 + 1 AS x FROM '{s}' GROUP BY g ORDER BY g", .{p_q}),
     };
     defer for (sql_cases) |sql| a.free(sql);

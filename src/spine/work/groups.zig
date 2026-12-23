@@ -129,6 +129,7 @@ const Cells = struct {
 pub const Layout = struct {
     keys: []const Key,
     totals: []const Total,
+    answers: []const c.Answer,
     /// How long a group's records are.
     words: [2]usize,
 
@@ -137,7 +138,8 @@ pub const Layout = struct {
     const Words = struct { record: u1, at: usize };
 
     /// `apart`: the totals have a record of their own, for a loop that knows a row's group without its key.
-    pub fn init(a: Allocator, keys: c.Schema, totals: []const c.Total, apart: bool) !Layout {
+    /// When `answers` is empty, each total produces one `.itself` answer in order.
+    pub fn init(a: Allocator, keys: c.Schema, totals: []const c.Total, answers: []const c.Answer, apart: bool) !Layout {
         var words: [2]usize = .{ 0, 0 };
         const key_list = try a.alloc(Key, keys.len);
         errdefer a.free(key_list);
@@ -150,6 +152,7 @@ pub const Layout = struct {
             };
         }
         const total_list = try a.alloc(Total, totals.len);
+        errdefer a.free(total_list);
         const record: u1 = @intFromBool(apart);
         for (total_list, totals) |*kept, total| {
             kept.* = .{ .keep = total.keep, .in = .{ .record = record, .at = words[record] } };
@@ -157,12 +160,20 @@ pub const Layout = struct {
                 inline else => |keep| wordsOf(totals_of.Of(keep)),
             };
         }
-        return .{ .keys = key_list, .totals = total_list, .words = words };
+        const answer_list = if (answers.len > 0)
+            try a.dupe(c.Answer, answers)
+        else blk: {
+            const list = try a.alloc(c.Answer, totals.len);
+            for (list, 0..) |*ans, i| ans.* = .{ .of = @intCast(i), .as = .itself };
+            break :blk list;
+        };
+        return .{ .keys = key_list, .totals = total_list, .answers = answer_list, .words = words };
     }
 
     pub fn deinit(layout: Layout, a: Allocator) void {
         a.free(layout.keys);
         a.free(layout.totals);
+        a.free(layout.answers);
     }
 
     fn wordsOf(comptime T: type) usize {
@@ -436,13 +447,11 @@ pub const Part = struct {
         };
     }
 
-    /// What `group` has in a column of the result: the keys, then the calls. Text is lent until the next `find`.
+    /// What `group` has in a column of the result: the keys, then the answers. Text is lent until the next `find`.
     pub fn value(part: *const Part, column: usize, group: usize) ?rows.Value {
         const keys = part.layout.keys;
-        if (column >= keys.len) return switch (part.layout.totals[column - keys.len].keep) {
-            // `finish` has seen that it can be handed out.
-            inline else => |keep| part.total(keep, column - keys.len, group).value() catch unreachable,
-        };
+        // `finish` has seen that every answer can be handed out.
+        if (column >= keys.len) return part.answerValue(part.layout.answers[column - keys.len], group) catch unreachable;
         if (part.isNull(column, group)) return null;
         const cell = part.field(keys[column].in).in(group);
         return switch (keys[column].lane) {
@@ -451,6 +460,26 @@ pub const Part = struct {
             .double => .{ .double = @bitCast(cell[0]) },
             .wide => .{ .wide = @bitCast(@as(u128, cell[1]) << 64 | cell[0]) },
             .bytes => .{ .bytes = part.text.items[@intCast(cell[1])..][0..@intCast(cell[0])] },
+        };
+    }
+
+    fn answerValue(part: *const Part, answer: c.Answer, group: usize) !?rows.Value {
+        const keep = part.layout.totals[answer.of].keep;
+        return switch (answer.as) {
+            .itself => switch (keep) {
+                inline else => |k| part.total(k, answer.of, group).value(),
+            },
+            .mean => switch (keep) {
+                .int => totals_of.meanInt(part.total(.int, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                .wide => totals_of.meanWide(part.total(.wide, answer.of, group).*),
+                .double => totals_of.meanDouble(part.total(.double, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                else => unreachable,
+            },
+            .dec_mean => |dm| switch (keep) {
+                .int => totals_of.decMeanInt(part.total(.int, answer.of, group).*, part.total(.count, answer.count.?, group).n, dm.shift, dm.narrow),
+                .wide => totals_of.decMeanWide(part.total(.wide, answer.of, group).*, dm.shift, dm.narrow),
+                else => unreachable,
+            },
         };
     }
 
@@ -568,14 +597,18 @@ pub const Part = struct {
         if (at.before(first.*)) first.* = at;
     }
 
-    /// No more rows or groups come. Fails if a total can't be handed out, which only sums of decimals may do.
+    /// No more rows or groups come. Fails if an answer can't be handed out (e.g. decimal SUM/AVG overflow).
     pub fn finish(part: *Part) !void {
         part.sorted = try part.a.alloc(u32, part.len());
         for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
         std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);
-        for (part.layout.totals, 0..) |own, which| if (own.keep == .wide) {
-            for (0..part.len()) |group| _ = try part.total(.wide, which, group).value();
-        };
+        for (part.layout.answers) |answer| {
+            const can_fail = answer.as == .dec_mean or
+                (answer.as == .itself and part.layout.totals[answer.of].keep == .wide);
+            if (can_fail) {
+                for (0..part.len()) |group| _ = try part.answerValue(answer, group);
+            }
+        }
     }
 
     fn earlier(positions: []const c.Position, x: u32, y: u32) bool {

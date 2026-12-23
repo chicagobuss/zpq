@@ -319,19 +319,84 @@ const Planner = struct {
 
     // ---- quicker ways ----
 
-    /// How wide a sum is kept goes by what is added, not by the type of the answer: SUM of an integer is an INT128.
+    /// How wide a total is kept goes by what is added, not by the type of the answer: SUM of an integer is an INT128.
+    /// Totals with the same `(keep, arg)` are shared across calls (e.g. SUM(x), COUNT(x), and AVG(x)).
     fn grouped(p: *const Planner, grouping: c.Grouping, loop: c.GroupPlan.Loop) !c.GroupPlan {
-        const totals = try p.arena.alloc(c.Total, grouping.calls.len);
-        for (totals, grouping.calls) |*total, call| total.* = .{ .arg = call.arg, .keep = switch (call.kind) {
-            .count => .count,
-            .sum => switch (p.programs.of(call.arg.?).field.lane()) {
-                .int => .int,
-                .wide => .wide,
-                .double => .double,
-                .boolean, .bytes => return error.UnsupportedAggregate,
+        var totals: std.ArrayList(c.Total) = .empty;
+        const answers = try p.arena.alloc(c.Answer, grouping.calls.len);
+        for (answers, grouping.calls) |*answer, call| switch (call.kind) {
+            .count => {
+                const of = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg });
+                answer.* = .{ .of = of, .as = .itself };
             },
-        } };
-        return .{ .keys = grouping.keys, .totals = totals, .loop = loop };
+            .sum => {
+                const lane = p.programs.of(call.arg.?).field.lane();
+                const keep: @FieldType(c.Total, "keep") = switch (lane) {
+                    .int => .int,
+                    .wide => .wide,
+                    .double => .double,
+                    .boolean, .bytes => return error.UnsupportedAggregate,
+                };
+                const of = try addTotal(&totals, p.arena, .{ .keep = keep, .arg = call.arg });
+                answer.* = .{ .of = of, .as = .itself };
+            },
+            .min, .max => {
+                const arg_field = p.programs.of(call.arg.?).field;
+                if (arg_field.meaning == .interval) return error.UnsupportedAggregate;
+                const is_max = call.kind == .max;
+                const keep: @FieldType(c.Total, "keep") = switch (arg_field.lane()) {
+                    .boolean => if (is_max) .max_bool else .min_bool,
+                    .int => if (is_max) .max_int else .min_int,
+                    .wide => if (is_max) .max_wide else .min_wide,
+                    .double => if (is_max) .max_double else .min_double,
+                    .bytes => if (is_max) .max_bytes else .min_bytes,
+                };
+                const of = try addTotal(&totals, p.arena, .{ .keep = keep, .arg = call.arg });
+                answer.* = .{ .of = of, .as = .itself };
+            },
+            .avg => {
+                const meaning = p.programs.of(call.arg.?).field.meaning;
+                switch (meaning) {
+                    .decimal => |d| {
+                        const grow: u8 = @min(4, 38 - d.precision);
+                        const is_narrow = d.precision + grow <= 18;
+                        if (meaning.lane() == .int) {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .int, .arg = call.arg });
+                            const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg });
+                            answer.* = .{ .of = of, .count = cnt, .as = .{ .dec_mean = .{ .shift = grow, .narrow = is_narrow } } };
+                        } else {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .wide, .arg = call.arg });
+                            answer.* = .{ .of = of, .as = .{ .dec_mean = .{ .shift = grow, .narrow = is_narrow } } };
+                        }
+                    },
+                    .int => {
+                        if (meaning.lane() == .wide) {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .wide, .arg = call.arg });
+                            answer.* = .{ .of = of, .as = .mean };
+                        } else {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .int, .arg = call.arg });
+                            const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg });
+                            answer.* = .{ .of = of, .count = cnt, .as = .mean };
+                        }
+                    },
+                    .float => {
+                        const of = try addTotal(&totals, p.arena, .{ .keep = .double, .arg = call.arg });
+                        const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg });
+                        answer.* = .{ .of = of, .count = cnt, .as = .mean };
+                    },
+                    else => return error.UnsupportedAggregate,
+                }
+            },
+        };
+        return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
+    }
+
+    fn addTotal(list: *std.ArrayList(c.Total), a: std.mem.Allocator, total: c.Total) !u32 {
+        for (list.items, 0..) |existing, i| {
+            if (existing.keep == total.keep and existing.arg == total.arg) return @intCast(i);
+        }
+        try list.append(a, total);
+        return @intCast(list.items.len - 1);
     }
 
     /// One or two direct column keys from `.read` arms whose source footer facts report `distinct_upper`

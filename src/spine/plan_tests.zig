@@ -983,3 +983,77 @@ test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coer
     const res_col = try pj.evaluator().eval(res_id, join_tile, scratch);
     try t.expectEqualSlices(bool, &.{ true, false }, res_col.data.boolean);
 }
+
+test "plan: chooser deduplicates shared totals across SUM, COUNT, AVG and picks MIN/MAX keeps" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const a = arena.allocator();
+    var programs: Programs = .{ .arena = a, .parse = parse };
+
+    const src_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .text },
+        .{ .name = "i", .meaning = c.Meaning.int64 },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } } },
+        .{ .name = "b", .meaning = .boolean },
+    };
+    const p_k = try programs.column(src_schema, 0);
+    const p_i = try programs.column(src_schema, 1);
+    const p_d9 = try programs.column(src_schema, 2);
+    const p_d38 = try programs.column(src_schema, 3);
+    const p_b = try programs.column(src_schema, 4);
+
+    const out_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .text },
+        .{ .name = "si", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "ai", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "ci", .meaning = c.Meaning.int64 },
+        .{ .name = "ad9", .meaning = .{ .decimal = .{ .precision = 13, .scale = 6 } }, .nullable = true },
+        .{ .name = "ad38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+        .{ .name = "minb", .meaning = .boolean, .nullable = true },
+        .{ .name = "maxk", .meaning = .text, .nullable = true },
+    };
+    const sources = [_]c.Source{.{ .name = "t", .schema = src_schema, .versions = &.{"1"}, .replayable = true }};
+    const rels = [_]c.Bound.Relation{
+        .{ .inputs = &.{}, .schema = src_schema, .does = .{ .source = .{ .id = .of(0), .columns = &.{ .of(0), .of(1), .of(2), .of(3), .of(4) } } } },
+        .{
+            .inputs = &.{.of(0)},
+            .schema = out_schema,
+            .does = .{ .group = .{
+                .keys = &.{p_k},
+                .calls = &.{
+                    .{ .kind = .sum, .arg = p_i },
+                    .{ .kind = .avg, .arg = p_i },
+                    .{ .kind = .count, .arg = p_i },
+                    .{ .kind = .avg, .arg = p_d9 },
+                    .{ .kind = .avg, .arg = p_d38 },
+                    .{ .kind = .min, .arg = p_b },
+                    .{ .kind = .max, .arg = p_k },
+                },
+            } },
+        },
+    };
+    const bound: c.Bound = .{ .sources = &sources, .relations = &rels, .evaluator = programs.evaluator(), .root = .of(1) };
+    const plan = try choose.choose(a, &bound, &programs, .{});
+    const gp = for (plan.attempts[0].steps) |step| {
+        if (step.op == .group) break step.op.group;
+    } else return error.NoGroup;
+
+    // 7 calls deduplicate to 7 totals? Wait: SUM(i)+AVG(i)+COUNT(i) share 2 totals (int, count);
+    // AVG(d9) adds 2 totals (int, count); AVG(d38) adds 1 (wide); MIN(b) adds 1; MAX(k) adds 1 -> 7 totals total,
+    // with SUM/AVG/COUNT on `i` sharing totals 0 and 1!
+    try t.expectEqual(@as(usize, 7), gp.totals.len);
+    try t.expectEqual(@as(usize, 7), gp.answers.len);
+    // SUM(i) and AVG(i) share total 0 (.int); AVG(i) and COUNT(i) share total 1 (.count).
+    try t.expectEqual(@as(u32, 0), gp.answers[0].of);
+    try t.expectEqual(@as(u32, 0), gp.answers[1].of);
+    try t.expectEqual(@as(?u32, 1), gp.answers[1].count);
+    try t.expectEqual(@as(u32, 1), gp.answers[2].of);
+    // AVG(d9) -> dec_mean(shift=4, narrow=true); AVG(d38) -> dec_mean(shift=0, narrow=false, count=null).
+    try t.expectEqualDeep(c.Answer{ .of = 2, .count = 3, .as = .{ .dec_mean = .{ .shift = 4, .narrow = true } } }, gp.answers[3]);
+    try t.expectEqualDeep(c.Answer{ .of = 4, .count = null, .as = .{ .dec_mean = .{ .shift = 0, .narrow = false } } }, gp.answers[4]);
+    try t.expectEqual(@FieldType(c.Total, "keep").min_bool, gp.totals[5].keep);
+    try t.expectEqual(@FieldType(c.Total, "keep").max_bytes, gp.totals[6].keep);
+}

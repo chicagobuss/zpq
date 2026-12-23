@@ -41,7 +41,7 @@ pub fn start(
         .plan = plan,
         .evaluator = evaluator,
         .lease = lease,
-        .layout = try .init(a, step.schema[0..plan.keys.len], plan.totals, plan.loop == .coded),
+        .layout = try .init(a, step.schema[0..plan.keys.len], plan.totals, plan.answers, plan.loop == .coded),
         .workers = &.{},
         .parts = .{ .schema = step.schema },
     };

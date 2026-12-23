@@ -479,7 +479,7 @@ test "the sum of nothing is NULL, and one of integers goes past 64 bits" {
 test "a group of two parts begins where its first row is, whichever part had it" {
     const groups = @import("groups.zig");
     const a = t.allocator;
-    const layout: groups.Layout = try .init(a, by_name[0..1], &.{.{ .keep = .count }}, false);
+    const layout: groups.Layout = try .init(a, by_name[0..1], &.{.{ .keep = .count }}, &.{}, false);
     defer layout.deinit(a);
     const key: groups.Part.Lent = .{ .row = .{ .columns = &.{.{ .data = .{ .bytes = &.{"a"} } }}, .lane = 0 } };
     for ([_]u64{ 0, 1 }) |early| {
@@ -493,5 +493,185 @@ test "a group of two parts begins where its first row is, whichever part had it"
         try t.expectEqual(1, part.len());
         try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.positions.items[0]);
         try expectValue(.{ .int = 7 }, .{ .data = .{ .int = &.{part.value(1, 0).?.int} } }, 0);
+    }
+}
+
+test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and AVG with shared totals" {
+    const totals = @import("totals.zig");
+    const a = t.allocator;
+
+    // 1. Float MIN/MAX total order: NaN loses in MIN, wins in MAX; -0.0 beats +0.0 in MIN, +0.0 beats -0.0 in MAX.
+    {
+        var lo: totals.ExtremeDouble(false) = .{};
+        var hi: totals.ExtremeDouble(true) = .{};
+        try t.expectEqual(@as(?rows.Value, null), try lo.value());
+        try t.expectEqual(@as(?rows.Value, null), try hi.value());
+        try lo.add(a, std.math.nan(f64));
+        try lo.add(a, 0.0);
+        try lo.add(a, -0.0);
+        try t.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast((try lo.value()).?.double)));
+
+        try hi.add(a, -0.0);
+        try hi.add(a, 0.0);
+        try t.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast((try hi.value()).?.double)));
+        try hi.add(a, std.math.nan(f64));
+        try t.expect(std.math.isNan((try hi.value()).?.double));
+
+        var only_nan: totals.ExtremeDouble(false) = .{};
+        try only_nan.addAll(a, &.{ std.math.nan(f64), std.math.nan(f64) });
+        try t.expect(std.math.isNan((try only_nan.value()).?.double));
+    }
+
+    // 2. Boolean MIN/MAX (`bool_and` / `bool_or`) across add, addAll, merge, empty.
+    {
+        var bmin: totals.ExtremeBool(false) = .{};
+        var bmax: totals.ExtremeBool(true) = .{};
+        try t.expectEqual(@as(?rows.Value, null), try bmin.value());
+        try t.expectEqual(@as(?rows.Value, null), try bmax.value());
+        try bmin.addAll(a, &.{ true, true });
+        try t.expectEqual(true, (try bmin.value()).?.boolean);
+        var bmin2: totals.ExtremeBool(false) = .{};
+        try bmin2.add(a, false);
+        try bmin.merge(a, &bmin2);
+        try t.expectEqual(false, (try bmin.value()).?.boolean);
+
+        try bmax.addAll(a, &.{ false, false });
+        try t.expectEqual(false, (try bmax.value()).?.boolean);
+        var bmax2: totals.ExtremeBool(true) = .{};
+        try bmax2.add(a, true);
+        try bmax.merge(a, &bmax2);
+        try t.expectEqual(true, (try bmax.value()).?.boolean);
+    }
+
+    // 3. Bytes MIN/MAX: empty string, shrinking/growing capacity reuse, merge, and OOM at every allocation.
+    {
+        const RunBytes = struct {
+            fn run(alloc: std.mem.Allocator) !void {
+                var lo: totals.ExtremeBytes(false) = .{};
+                defer lo.deinit(alloc);
+                var hi: totals.ExtremeBytes(true) = .{};
+                defer hi.deinit(alloc);
+
+                try lo.addAll(alloc, &.{ "zebra", "middle", "alpha_long_string" });
+                try lo.add(alloc, "ab");
+                try lo.add(alloc, "");
+                try t.expectEqualStrings("", (try lo.value()).?.bytes);
+
+                try hi.add(alloc, "");
+                try hi.add(alloc, "a");
+                try hi.add(alloc, "zzzz_much_longer_text_value");
+                var hi2: totals.ExtremeBytes(true) = .{};
+                defer hi2.deinit(alloc);
+                try hi2.add(alloc, "zzzz_z");
+                try hi.merge(alloc, &hi2);
+                try t.expectEqualStrings("zzzz_z", (try hi.value()).?.bytes);
+            }
+        };
+        try t.checkAllAllocationFailures(a, RunBytes.run, .{});
+    }
+
+    // 4. Grouped MIN/MAX/AVG across general, coded, no-keys, and shared-part handOver (`bytes = 0`),
+    //    verifying AVG(DECIMAL(38,0)) succeeds when SUM(M, M) exceeds 38 digits (`M = 9e37`).
+    {
+        const M: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000; // 9 * 10^37
+        const out_schema: c.Schema = &.{
+            .{ .name = "k", .meaning = c.Meaning.int64 },
+            .{ .name = "sum_i", .meaning = c.Meaning.int128, .nullable = true },
+            .{ .name = "avg_i", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "min_s", .meaning = .text, .nullable = true },
+            .{ .name = "max_s", .meaning = .text, .nullable = true },
+            .{ .name = "avg_d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+            .{ .name = "avg_d9", .meaning = .{ .decimal = .{ .precision = 13, .scale = 6 } }, .nullable = true },
+            .{ .name = "min_w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+            .{ .name = "max_w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+        };
+        // Notice total 0 (.int on col 1) is SHARED by both `sum_i` and `avg_i`!
+        const step_spec: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = out_schema, .op = .{ .group = .{
+            .keys = &.{.of(0)},
+            .totals = &.{
+                .{ .keep = .int, .arg = .of(1) }, // 0: sum(i)
+                .{ .keep = .count, .arg = .of(1) }, // 1: count(i)
+                .{ .keep = .min_bytes, .arg = .of(2) }, // 2: min(s)
+                .{ .keep = .max_bytes, .arg = .of(2) }, // 3: max(s)
+                .{ .keep = .wide, .arg = .of(3) }, // 4: DecSum(d38) — AVG only (SUM would overflow!)
+                .{ .keep = .int, .arg = .of(4) }, // 5: sum(d9)
+                .{ .keep = .count, .arg = .of(4) }, // 6: count(d9)
+                .{ .keep = .min_wide, .arg = .of(3) }, // 7: min(d38)
+                .{ .keep = .max_wide, .arg = .of(3) }, // 8: max(d38)
+            },
+            .answers = &.{
+                .{ .of = 0, .as = .itself },
+                .{ .of = 0, .count = 1, .as = .mean },
+                .{ .of = 2, .as = .itself },
+                .{ .of = 3, .as = .itself },
+                .{ .of = 4, .as = .{ .dec_mean = .{ .shift = 0, .narrow = false } } },
+                .{ .of = 5, .count = 6, .as = .{ .dec_mean = .{ .shift = 4, .narrow = true } } },
+                .{ .of = 7, .as = .itself },
+                .{ .of = 8, .as = .itself },
+            },
+        } } };
+
+        for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1 << 20 }) |mem| {
+            const st = try group.start(step_spec, &.{}, .{ .allocator = a, .bytes = mem }, workers, evaluator);
+            defer st.deinit(st.ctx);
+
+            // Tile 0 on worker 0: key 1 with (10, "b", M, 100), key 2 with all NULLs!
+            const k0 = [_]i64{ 1, 2 };
+            const iv0 = [_]i64{ 10, 0 };
+            const s0 = [_]c.Text{ "b", "" };
+            const w0_vals = [_]i128{ M, 0 };
+            const d9_0 = [_]i64{ 100, 0 }; // 1.00
+            const v0 = [_]u64{0b01};
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{
+                    .{ .data = .{ .int = &k0 } },
+                    .{ .valid = &v0, .data = .{ .int = &iv0 } },
+                    .{ .valid = &v0, .data = .{ .bytes = &s0 } },
+                    .{ .valid = &v0, .data = .{ .wide = &w0_vals } },
+                    .{ .valid = &v0, .data = .{ .int = &d9_0 } },
+                },
+                .len = 2,
+                .segment = 0,
+            });
+            // Tile 1 on last worker: key 1 with (20, "a", M, 200) -> avg_i = 15.0, avg_d38 = M, avg_d9 = 1.500000 (1500000)!
+            const k1 = [_]i64{1};
+            const iv1 = [_]i64{20};
+            const s1 = [_]c.Text{"a"};
+            const w1_vals = [_]i128{M};
+            const d9_1 = [_]i64{200}; // 2.00
+            const lw = st.worker(st.ctx, workers - 1);
+            _ = try lw.tile(lw.ctx, .{
+                .columns = &.{
+                    .{ .data = .{ .int = &k1 } },
+                    .{ .data = .{ .int = &iv1 } },
+                    .{ .data = .{ .bytes = &s1 } },
+                    .{ .data = .{ .wide = &w1_vals } },
+                    .{ .data = .{ .int = &d9_1 } },
+                },
+                .len = 1,
+                .segment = 1,
+            });
+
+            try drain(st, workers);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 2), tbl.len);
+
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{ 0, 1 }, .{ .allocator = arena.allocator(), .bytes = 0 });
+            // Group 0: key 1
+            try expectValue(.{ .int = 1 }, got.columns[0], 0);
+            try expectValue(.{ .wide = 30 }, got.columns[1], 0);
+            try expectValue(.{ .double = 15.0 }, got.columns[2], 0);
+            try expectValue(.{ .bytes = "a" }, got.columns[3], 0);
+            try expectValue(.{ .bytes = "b" }, got.columns[4], 0);
+            try expectValue(.{ .wide = M }, got.columns[5], 0);
+            try expectValue(.{ .int = 1_500_000 }, got.columns[6], 0);
+            try expectValue(.{ .wide = M }, got.columns[7], 0);
+            try expectValue(.{ .wide = M }, got.columns[8], 0);
+            // Group 1: key 2 (all NULLs)
+            try expectValue(.{ .int = 2 }, got.columns[0], 1);
+            for (1..9) |ci| try expectValue(null, got.columns[ci], 1);
+        };
     }
 }

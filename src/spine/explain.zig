@@ -155,7 +155,12 @@ pub const Explain = struct {
         if (by.len > 0) try e.out.writeAll(" by ");
         try e.list(by);
         for (calls, 0..) |call, i| {
-            const name = if (@TypeOf(call) == c.Call) @tagName(call.kind) else if (call.keep == .count) "count" else "sum";
+            const name = if (@TypeOf(call) == c.Call) @tagName(call.kind) else switch (call.keep) {
+                .count => "count",
+                .int, .wide, .double => "sum",
+                .min_bool, .min_int, .min_wide, .min_double, .min_bytes => "min",
+                .max_bool, .max_int, .max_wide, .max_double, .max_bytes => "max",
+            };
             try e.out.print("{s}{s}({s})", .{ if (i > 0) ", " else ": ", name, if (call.arg) |arg| e.text(arg) else "*" });
         }
     }

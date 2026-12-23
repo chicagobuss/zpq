@@ -12,9 +12,11 @@ const Rule = struct { []const []const u8, []const []const u8 };
 const contract = "spine/contract.zig";
 /// Tiles for tests, and the check of them that only Debug makes.
 const shapes = "spine/shapes.zig";
+/// Which rows a condition lets through.
+const passing = "spine/passing.zig";
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
-    .{ &.{ "spine/stage.zig", "spine/stored.zig" }, &.{contract} },
+    .{ &.{ "spine/stage.zig", "spine/stored.zig", passing }, &.{contract} },
     .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
     // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
     .{
@@ -48,7 +50,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, shapes, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/scratch.zig" },
+        &.{ contract, shapes, passing, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/scratch.zig" },
     },
     .{
         &.{"spine/output/"},

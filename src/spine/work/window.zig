@@ -1,19 +1,20 @@
 //! Window step (`WindowPlan`: `partition`, `order`, `calls: rank | partition_sum`).
 //!
-//! Matches `contract.Start` at 63ac7236 and `stage.store` at 11d49a2c. Evaluates partition,
-//! order, and `partition_sum` expressions via `contract.Evaluator`, collects kept rows per
-//! worker (including from sealed `GroupTable` inputs fed as segments by `stored.open`), sorts
-//! once in `seal()` by `(partition, order, Position.before)`, computes every `.rank` (comparing
-//! only `order` expressions, excluding `Position`) and whole-partition `.partition_sum`
-//! (including NULL partitions, ties, and all-NULL sums), and emits owned `<= 256`-row
-//! `Product.rows` tiles in deterministic order.
+//! Matches `contract.Start` at 63ac7236 and `stage.store` at 11d49a2c, backed by `work/rows.zig`.
+//! Evaluates partition, order, and `partition_sum` expressions via `contract.Evaluator`, collects
+//! kept rows per worker, sorts once in `seal()` by `(partition, order, Position.before)`, computes
+//! every `.rank` (comparing only `order` expressions, excluding `Position`) and whole-partition
+//! `.partition_sum` (including NULL partitions, ties, and all-NULL sums), and emits owned
+//! `<= 256`-row `Product.rows` tiles in deterministic order.
 //!
-//! Imports only `std`, `../contract.zig`, `../stage.zig`, and `sort.zig` — never sees Parquet or SQL.
+//! Imports only `std`, `../contract.zig`, `../stage.zig`, and `rows.zig` — never sees Parquet or SQL.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
-const sort = @import("sort.zig");
+const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
+
+const tile_rows: usize = 256;
 
 comptime {
     _ = @as(C.Start, start);
@@ -41,18 +42,51 @@ const ComputedCol = struct {
         if (self.ints.len != 0) a.free(self.ints);
         if (self.doubles.len != 0) a.free(self.doubles);
     }
+
+    fn gatherColumn(self: ComputedCol, arena: Allocator, slice: []const usize) !C.Column {
+        const take = slice.len;
+        var any_null = false;
+        for (slice) |r| if (!self.valid[r]) {
+            any_null = true;
+            break;
+        };
+        var valid_bits: []u64 = &.{};
+        if (any_null) {
+            valid_bits = try arena.alloc(u64, (take + 63) / 64);
+            @memset(valid_bits, 0);
+            for (slice, 0..) |r, i| if (self.valid[r]) {
+                valid_bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            };
+        }
+        return .{
+            .valid = valid_bits,
+            .data = switch (self.ty) {
+                .int => blk: {
+                    const o = try arena.alloc(i64, take);
+                    for (slice, o) |r, *d| d.* = self.ints[r];
+                    break :blk .{ .int = o };
+                },
+                .double => blk: {
+                    const o = try arena.alloc(f64, take);
+                    for (slice, o) |r, *d| d.* = self.doubles[r];
+                    break :blk .{ .double = o };
+                },
+                else => unreachable,
+            },
+        };
+    }
 };
 
-fn samePart(kt: *const sort.RowTable, a: usize, b: usize, n_part: usize) bool {
+fn samePart(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize) bool {
     for (0..n_part) |ci| {
-        if (sort.compareCol(kt, ci, a, b, false, true) != .eq) return false;
+        if (kt.compareCol(ci, a, b, false, true) != .eq) return false;
     }
     return true;
 }
 
-fn sameOrder(kt: *const sort.RowTable, a: usize, b: usize, n_part: usize, order: []const C.SortKey) bool {
+fn sameOrder(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize, order: []const C.SortKey) bool {
     for (order, 0..) |sk, oi| {
-        if (sort.compareCol(kt, n_part + oi, a, b, sk.direction == .desc, sk.nulls == .first) != .eq) {
+        if (kt.compareCol(n_part + oi, a, b, sk.direction == .desc, sk.nulls == .first) != .eq) {
             return false;
         }
     }
@@ -61,97 +95,24 @@ fn sameOrder(kt: *const sort.RowTable, a: usize, b: usize, n_part: usize, order:
 
 fn materializeWithWindows(
     arena: Allocator,
-    tbl: *const sort.RowTable,
+    tbl: *const rows.RowSet,
     order: []const usize,
     computed: []const ComputedCol,
 ) ![]C.Tile {
     if (order.len == 0) return &.{};
-    const n_tiles = (order.len + sort.tile_rows - 1) / sort.tile_rows;
+    const n_tiles = (order.len + tile_rows - 1) / tile_rows;
     const tiles = try arena.alloc(C.Tile, n_tiles);
-    const total_cols = tbl.cols.len + computed.len;
+    const in_cols = tbl.cols.len;
     var off: usize = 0;
     for (tiles, 0..) |*t, ti| {
-        const take = @min(sort.tile_rows, order.len - off);
+        const take = @min(tile_rows, order.len - off);
         const slice = order[off .. off + take];
-        const cols = try arena.alloc(C.Column, total_cols);
-        const n_words = (take + 63) / 64;
-
-        for (tbl.cols, 0..) |src, ci| {
-            var any_null = false;
-            for (slice) |r| if (!src.valid.items[r]) {
-                any_null = true;
-                break;
-            };
-            var valid_bits: []u64 = &.{};
-            if (any_null) {
-                valid_bits = try arena.alloc(u64, n_words);
-                @memset(valid_bits, 0);
-                for (slice, 0..) |r, i| if (src.valid.items[r]) {
-                    valid_bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-                };
-            }
-            cols[ci] = .{
-                .valid = valid_bits,
-                .data = switch (src.data) {
-                    .boolean => |s| blk: {
-                        const o = try arena.alloc(bool, take);
-                        for (slice, o) |r, *d| d.* = s.items[r];
-                        break :blk .{ .boolean = o };
-                    },
-                    .int => |s| blk: {
-                        const o = try arena.alloc(i64, take);
-                        for (slice, o) |r, *d| d.* = s.items[r];
-                        break :blk .{ .int = o };
-                    },
-                    .double => |s| blk: {
-                        const o = try arena.alloc(f64, take);
-                        for (slice, o) |r, *d| d.* = s.items[r];
-                        break :blk .{ .double = o };
-                    },
-                    .text => blk: {
-                        const o = try arena.alloc(C.Text, take);
-                        for (slice, o) |r, *d| {
-                            d.* = if (!src.valid.items[r]) "" else try arena.dupe(u8, tbl.textAt(ci, r));
-                        }
-                        break :blk .{ .text = o };
-                    },
-                },
-            };
-        }
-
+        const cols = try arena.alloc(C.Column, in_cols + computed.len);
+        try rows.gatherColumnsSome(arena, .{ .set = tbl }, slice, cols[0..in_cols], true);
         for (computed, 0..) |wc, wi| {
-            var any_null = false;
-            for (slice) |r| if (!wc.valid[r]) {
-                any_null = true;
-                break;
-            };
-            var valid_bits: []u64 = &.{};
-            if (any_null) {
-                valid_bits = try arena.alloc(u64, n_words);
-                @memset(valid_bits, 0);
-                for (slice, 0..) |r, i| if (wc.valid[r]) {
-                    valid_bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-                };
-            }
-            cols[tbl.cols.len + wi] = .{
-                .valid = valid_bits,
-                .data = switch (wc.ty) {
-                    .int => blk: {
-                        const o = try arena.alloc(i64, take);
-                        for (slice, o) |r, *d| d.* = wc.ints[r];
-                        break :blk .{ .int = o };
-                    },
-                    .double => blk: {
-                        const o = try arena.alloc(f64, take);
-                        for (slice, o) |r, *d| d.* = wc.doubles[r];
-                        break :blk .{ .double = o };
-                    },
-                    else => unreachable,
-                },
-            };
+            cols[in_cols + wi] = try wc.gatherColumn(arena, slice);
         }
-
-        t.* = .{ .columns = cols, .len = take, .segment = 0, .first = ti * sort.tile_rows };
+        t.* = .{ .columns = cols, .len = take, .segment = 0, .first = ti * tile_rows };
         off += take;
     }
     return tiles;
@@ -170,9 +131,9 @@ pub const WindowStore = struct {
 
     pub const Worker = struct {
         parent: *WindowStore,
-        rows: sort.RowTable,
+        rows: rows.RowSet,
         /// Evaluated helper columns in order: [partition..., order..., sum_args...].
-        evals: ?sort.RowTable = null,
+        evals: ?rows.RowSet = null,
         eval_arena: std.heap.ArenaAllocator,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
@@ -202,21 +163,15 @@ pub const WindowStore = struct {
                 }
             }
             if (n_eval != 0 and w.evals == null) {
-                const types = try scratch.allocator.alloc(C.Type, n_eval);
-                for (eval_cols, types) |c, *ty| ty.* = sort.columnType(c);
-                w.evals = try sort.RowTable.initTypes(p.allocator, types);
+                w.evals = try rows.RowSet.initColumns(p.allocator, eval_cols);
             }
 
-            for (0..input.len) |r| {
-                if (!sort.isKept(input.keep, r)) continue;
-                const pos = try input.position(r);
-                const prev_len = w.rows.len;
-                const prev_bytes = w.rows.text_bytes.items.len;
-                try w.rows.appendRow(input.columns, r, pos);
-                if (w.evals) |*et| {
-                    errdefer w.rows.rollback(prev_len, prev_bytes);
-                    try et.appendRow(eval_cols, r, pos);
-                }
+            const prev_len = w.rows.len;
+            const prev_bytes = w.rows.text_bytes.items.len;
+            _ = try w.rows.appendKept(input);
+            if (w.evals) |*et| {
+                errdefer w.rows.rollback(prev_len, prev_bytes);
+                _ = try et.appendKeptCols(eval_cols, input.keep, input.len, input.segment, input.first);
             }
             return .{};
         }
@@ -225,7 +180,7 @@ pub const WindowStore = struct {
     pub fn seal(self: *WindowStore) !C.Outcome {
         const a = self.allocator;
 
-        var combined = try sort.RowTable.initSchema(a, self.input_schema);
+        var combined = try rows.RowSet.initSchema(a, self.input_schema);
         defer combined.deinit();
 
         var eval_types: ?[]C.Type = null;
@@ -238,13 +193,13 @@ pub const WindowStore = struct {
                 break;
             }
         }
-        var combined_evals: ?sort.RowTable = if (eval_types) |ts| try sort.RowTable.initTypes(a, ts) else null;
+        var combined_evals: ?rows.RowSet = if (eval_types) |ts| try rows.RowSet.initTypes(a, ts) else null;
         defer if (combined_evals) |*ce| ce.deinit();
 
         for (self.workers) |*w| {
             if (w.rows.len == 0) continue;
-            try combined.appendTable(&w.rows);
-            if (combined_evals) |*ce| try ce.appendTable(&w.evals.?);
+            try combined.appendSet(&w.rows);
+            if (combined_evals) |*ce| try ce.appendSet(&w.evals.?);
         }
 
         if (combined.len == 0) {
@@ -260,8 +215,8 @@ pub const WindowStore = struct {
         const n_ord = self.plan.order.len;
 
         const Ctx = struct {
-            rows: *const sort.RowTable,
-            evals: ?*const sort.RowTable,
+            rows: *const rows.RowSet,
+            evals: ?*const rows.RowSet,
             n_part: usize,
             order: []const C.SortKey,
             perm: []usize,
@@ -271,11 +226,11 @@ pub const WindowStore = struct {
                 const rb = c.perm[j];
                 if (c.evals) |et| {
                     for (0..c.n_part) |pi| {
-                        const o = sort.compareCol(et, pi, ra, rb, false, true);
+                        const o = et.compareCol(pi, ra, rb, false, true);
                         if (o != .eq) return o == .lt;
                     }
                     for (c.order, 0..) |sk, oi| {
-                        const o = sort.compareCol(et, c.n_part + oi, ra, rb, sk.direction == .desc, sk.nulls == .first);
+                        const o = et.compareCol(c.n_part + oi, ra, rb, sk.direction == .desc, sk.nulls == .first);
                         if (o != .eq) return o == .lt;
                     }
                 }
@@ -332,12 +287,13 @@ pub const WindowStore = struct {
                     .partition_sum => {
                         const col_idx = n_part + n_ord + sum_arg_idx;
                         sum_arg_idx += 1;
-                        const col = &combined_evals.?.cols[col_idx];
+                        const ce = &combined_evals.?;
+                        const col = &ce.cols[col_idx];
                         switch (dst.ty) {
                             .int => {
                                 var total: i128 = 0;
                                 var present: usize = 0;
-                                for (part) |r| if (col.valid.items[r]) {
+                                for (part) |r| if (ce.isValidAt(col_idx, r)) {
                                     total += col.data.int.items[r];
                                     present += 1;
                                 };
@@ -351,7 +307,7 @@ pub const WindowStore = struct {
                             .double => {
                                 var total: f64 = 0;
                                 var present: usize = 0;
-                                for (part) |r| if (col.valid.items[r]) {
+                                for (part) |r| if (ce.isValidAt(col_idx, r)) {
                                     total += switch (col.data) {
                                         .double => |l| l.items[r],
                                         .int => |l| @floatFromInt(l.items[r]),
@@ -425,7 +381,7 @@ pub fn start(
     for (ws) |*w| {
         w.* = .{
             .parent = self,
-            .rows = try sort.RowTable.initSchema(a, input_schema),
+            .rows = try rows.RowSet.initSchema(a, input_schema),
             .eval_arena = std.heap.ArenaAllocator.init(a),
         };
         inited += 1;
@@ -518,7 +474,7 @@ fn runWindowQ7Scenario(a: Allocator) !void {
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[0]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[1]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[2]);
-    try std.testing.expect(!sort.isValid(t.columns[3].valid, 3));
+    try std.testing.expect(!rows.isValid(t.columns[3].valid, 3));
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[4]);
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[6]);
     try std.testing.expectEqualSlices(i64, &.{ 1, 1, 3, 1, 1, 1, 3 }, t.columns[4].data.int);

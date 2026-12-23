@@ -223,7 +223,8 @@ const Pass = struct {
         if (count > reader.remaining()) return error.BadMetadata;
         try p.groups.ensureTotalCapacityPrecise(p.a, p.groups.items.len + count);
         for (0..count) |_| {
-            _ = p.arena.reset(.retain_capacity);
+            // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
+            _ = p.arena.reset(.free_all);
             p.groups.appendAssumeCapacity(try p.one(reader));
         }
     }

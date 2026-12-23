@@ -33,7 +33,8 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         const footer = &f.footer.?;
         for (0..footer.kept.groups.len) |n| {
             if (sum == null) break;
-            _ = group_arena.reset(.retain_capacity);
+            // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
+            _ = group_arena.reset(.free_all);
             const rg = try footer.kept.group(group_arena.allocator(), footer.meta, n);
             sum.?.add(footer.meta, &rg) catch |err| switch (err) {
                 error.OutOfMemory => return err,

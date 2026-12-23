@@ -53,6 +53,20 @@ pub fn escapeJson(writer: anytype, s: []const u8, comptime strict: bool) !void {
     }
 }
 
+/// A JSON number for `f` (`f32` or `f64`). Non-finite values have no JSON number literal, so write
+/// `"NaN"`, `"Infinity"` and `"-Infinity"`, matching `--format jsonl` and DuckDB/pyarrow.
+pub fn writeJsonFloat(writer: anytype, f: anytype) !void {
+    if (std.math.isFinite(f)) {
+        try writer.print("{d}", .{f});
+    } else if (std.math.isNan(f)) {
+        try writer.writeAll("\"NaN\"");
+    } else if (f > 0) {
+        try writer.writeAll("\"Infinity\"");
+    } else {
+        try writer.writeAll("\"-Infinity\"");
+    }
+}
+
 test "writeJsonString: escapes, and replaces invalid UTF-8 with U+FFFD per byte" {
     const cases = [_]struct { in: []const u8, want: []const u8 }{
         .{ .in = "a\"b\\c\n\x01", .want = "a\\\"b\\\\c\\n\\u0001" },

@@ -82,14 +82,14 @@ fn writeCell(w: *std.Io.Writer, col: C.Column, row: usize) !void {
     switch (col.data) {
         .boolean => |s| try w.writeAll(if (s[row]) "true" else "false"),
         .int => |s| try w.print("{d}", .{s[row]}),
-        .double => |s| try writeJsonFloat(w, s[row]),
+        .double => |s| try json_string.writeJsonFloat(w, s[row]),
         .text => |s| try writeJsonTextQuoted(w, s[row]),
         .dictionary => |d| {
             const code = d.codes[row];
             switch (d.values) {
                 .boolean => |v| try w.writeAll(if (v[code]) "true" else "false"),
                 .int => |v| try w.print("{d}", .{v[code]}),
-                .double => |v| try writeJsonFloat(w, v[code]),
+                .double => |v| try json_string.writeJsonFloat(w, v[code]),
                 .text => |v| try writeJsonTextQuoted(w, v[code]),
             }
         },
@@ -100,19 +100,6 @@ fn writeJsonTextQuoted(w: *std.Io.Writer, s: C.Text) !void {
     try w.writeByte('"');
     try json_string.writeJsonText(w, s);
     try w.writeByte('"');
-}
-
-/// Matches `engine/text.zig:writeFloat(_, _, true)` without pulling the old engine into spine.
-fn writeJsonFloat(w: *std.Io.Writer, f: f64) !void {
-    if (std.math.isFinite(f)) {
-        try w.print("{d}", .{f});
-    } else if (std.math.isNan(f)) {
-        try w.writeAll("\"NaN\"");
-    } else if (f > 0) {
-        try w.writeAll("\"Infinity\"");
-    } else {
-        try w.writeAll("\"-Infinity\"");
-    }
 }
 
 inline fn isValid(valid: []const u64, row: usize) bool {

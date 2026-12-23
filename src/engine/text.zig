@@ -55,26 +55,15 @@ pub fn printThrough(w: anytype, comptime fmt: []const u8, args: anytype) !void {
 }
 
 fn writeFloat(writer: anytype, f: anytype, is_jsonl: bool) !void {
+    if (is_jsonl) return json_string.writeJsonFloat(writer, f);
     if (std.math.isFinite(f)) {
         try writer.print("{d}", .{f});
     } else if (std.math.isNan(f)) {
-        if (is_jsonl) {
-            try writer.writeAll("\"NaN\"");
-        } else {
-            try writer.writeAll("NaN");
-        }
+        try writer.writeAll("NaN");
     } else if (f > 0) {
-        if (is_jsonl) {
-            try writer.writeAll("\"Infinity\"");
-        } else {
-            try writer.writeAll("Infinity");
-        }
+        try writer.writeAll("Infinity");
     } else {
-        if (is_jsonl) {
-            try writer.writeAll("\"-Infinity\"");
-        } else {
-            try writer.writeAll("-Infinity");
-        }
+        try writer.writeAll("-Infinity");
     }
 }
 
@@ -129,7 +118,7 @@ pub fn writeCsvParts(writer: anytype, parts: []const []const u8) !void {
 /// `nan` is invalid and `null` would read as "no value". Write the strings "NaN", "Infinity" and "-Infinity", as
 /// `--format jsonl` does and DuckDB/pyarrow surface them.
 pub fn writeJsonFloat(writer: anytype, f: f64) !void {
-    try writeFloat(writer, f, true);
+    try json_string.writeJsonFloat(writer, f);
 }
 
 /// One aggregate result as a JSON value. The CLI and Lambda responses both go through here so they escape strings and

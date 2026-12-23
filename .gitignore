@@ -51,7 +51,7 @@ CURRENT_CONTEXT.md
 .cursor/
 
 # Probe outputs (regeneratable)
-output/
+/output/
 
 
 # Zig package cache

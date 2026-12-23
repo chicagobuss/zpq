@@ -16,6 +16,7 @@ const scalar_slot = programs_mod.scalar_slot;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const shape = @import("shape.zig");
+const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
 const windows_ = @import("windows.zig");
 const Diag = diag_mod.Diag;
@@ -722,8 +723,12 @@ const Binder = struct {
         if (node.u.select.window_defs.count > 0) return b.refusedWindow("a WINDOW clause is not supported", .{});
         const s = try b.parts(node.u.select, &.{
             "with",     "distinct", "result_columns", "from", "where", "group_by", "group_by_all", "having", "qualify",
-            "order_by", "limit",
+            "order_by", "limit",    "distinct_on",
         });
+        if (s.distinct_on.count > 0) {
+            Diag.refuse(b.programs.diag, "DISTINCT ON is not supported yet", .{});
+            return error.DistinctNotSupported;
+        }
         if (s.where != null and try hasWindow(s.where))
             return b.refusedWindow("a window function in WHERE is not supported", .{});
         if (s.having != null and try hasWindow(s.having))
@@ -923,7 +928,11 @@ const Binder = struct {
                 return b.source(name, called);
             },
             lp.LP_FROM_SUBQUERY => {
-                const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias", "columns" });
+                const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias", "columns", "lateral" });
+                if (inner.lateral != 0) {
+                    Diag.refuse(b.programs.diag, "LATERAL (a subquery in FROM that reads the tables beside it) is not supported", .{});
+                    return error.LateralNotSupported;
+                }
                 if (withoutParentheses(node) != node) return b.fromWithWhere(inner.select, where_conj, used_where);
                 const saved_unnamed = b.unnamed_select;
                 b.unnamed_select = false;
@@ -2056,20 +2065,19 @@ const Binder = struct {
         var default_names: std.ArrayList(?[]const u8) = .empty;
         var groups: Groups = .{ .b = b, .input = input };
         const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
-        const starred = for (list(columns)) |column| {
+        const wanted = try stars.written(b.arena, b.programs.parse, list(columns), input.columns, b.programs.diag);
+        const starred = for (wanted) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
         } else false;
-        for (list(columns)) |column| {
+        for (wanted) |column| {
             const wrapped = column.kind == lp.LP_RESULT_COLUMN;
             if (wrapped) _ = try b.parts(column.u.result_column, &.{ "expr", "alias" });
             const node = expression(column);
             if (node.kind == lp.LP_EXPR_STAR) {
-                const only: ?[]const u8 = if ((try b.parts(node.u.star, &.{"table"})).table) |table| try b.unquoted(table) else null;
+                _ = try b.parts(node.u.star, &.{ "table", "exclude", "changes" });
+                const star: stars.Star = try .of(b.arena, node, input.columns, b.programs.diag);
                 for (input.columns, 0..) |name, slot| {
-                    if (only) |table| {
-                        if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
-                    } else if (name.using_hidden) continue;
-                    if (name.there) continue;
+                    if (!star.has(name)) continue;
                     var one = try groups.item(slot, null, false);
                     one.name = try b.freeName(items.items, name.column);
                     try items.append(b.arena, one);
@@ -2118,6 +2126,10 @@ const Binder = struct {
             }
             try items.append(b.arena, item);
             try default_names.append(b.arena, dflt);
+        }
+        if (items.items.len == 0) {
+            Diag.refuse(b.programs.diag, "no column is left in the SELECT list", .{});
+            return error.ColumnsNoMatch;
         }
         const fall_back = try b.arena.alloc(bool, items.items.len);
         for (items.items, default_names.items, fall_back, 0..) |item, dflt, *r, i| {
@@ -2241,6 +2253,13 @@ const Binder = struct {
             switch (node.kind) {
                 lp.LP_EXPR_SUBQUERY => return l.b.bindScalarSubquery(node, l.names),
                 lp.LP_EXPR_EXISTS => return l.b.unsupported("A subquery in an expression"),
+                lp.LP_EXPR_FUNCTION => {
+                    // These look like calls. Where they mean something, they have been replaced by now.
+                    if (stars.isColumns(node)) return stars.refused(l.b.programs.diag);
+                    inline for (.{ "ROLLUP", "CUBE", "GROUPING SETS" }) |one|
+                        if (std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), one)) return l.b.unsupported(one);
+                    return .children;
+                },
                 lp.LP_EXPR_COLUMN_REF => {},
                 else => return .children,
             }

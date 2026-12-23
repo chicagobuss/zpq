@@ -200,6 +200,11 @@ pub fn unquoted(arena: std.mem.Allocator, name: [*:0]const u8) ![]const u8 {
     return std.mem.replaceOwned(u8, arena, all[1 .. all.len - 1], &.{ quote, quote }, &.{quote});
 }
 
+/// The other way round.
+pub fn quoted(arena: std.mem.Allocator, name: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(arena, "\"{s}\"", .{try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"")}, 0);
+}
+
 fn quotedSegmentLen(s: []const u8) ?usize {
     if (s.len == 0 or s[0] != '"') return null;
     var pos: usize = 1;

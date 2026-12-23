@@ -290,6 +290,26 @@ LpNode *lp_attach_with(LpParseContext *ctx, LpNode *select, LpNode *with) {
     return select;
 }
 
+/*
+** `(select) ORDER BY ... LIMIT ...` as one of several. A SELECT with a WITH, an ORDER BY or a LIMIT of its own becomes
+** SELECT * FROM (select): as an arm it could not be told from one where they belong to all.
+*/
+LpNode *lp_make_arm(LpParseContext *ctx, LpNode *select, LpNodeList *order_by, LpNode *limit) {
+    LpNode *first = select, *last = select, *star, *from;
+    LpNodeList items = lp_list_new();
+    while (first && first->kind == LP_COMPOUND_SELECT) first = first->u.compound.left;
+    while (last && last->kind == LP_COMPOUND_SELECT) last = last->u.compound.right;
+    if (!first || !last) return NULL;
+    if (!order_by && !limit
+        && !(first->kind == LP_STMT_SELECT && first->u.select.with)
+        && !(last->kind == LP_STMT_SELECT && (last->u.select.order_by.count > 0 || last->u.select.limit))) return select;
+    star = lp_make_result_star(ctx);
+    from = lp_make_from_subquery(ctx, select, NULL);
+    if (!star || !from) return NULL;
+    lp_list_append(ctx, &items, star);
+    return lp_make_select(ctx, 0, &items, from, NULL, NULL, NULL, order_by, limit);
+}
+
 /* ================================================================== */
 /*  Node builders — Result columns                                     */
 /* ================================================================== */
@@ -307,6 +327,12 @@ LpNode *lp_make_result_star(LpParseContext *ctx) {
     LpNode *n = lp_node_new(ctx, LP_EXPR_STAR);
     if (n) n->u.star.table = NULL;
     return n;
+}
+
+/* What a `*` leaves out and changes. Either may be NULL, and so may `star`. */
+void lp_star_except(LpNode *star, LpNodeList *names, LpNodeList *changes) {
+    if (star && names) star->u.star.exclude = *names;
+    if (star && changes) star->u.star.changes = *changes;
 }
 
 LpNode *lp_make_result_table_star(LpParseContext *ctx, LpToken *table) {
@@ -385,7 +411,7 @@ LpNode *lp_make_order_term(LpParseContext *ctx, LpNode *expr, int direction, int
 LpNode *lp_make_limit(LpParseContext *ctx, LpNode *count, LpNode *offset) {
     LpNode *n = lp_node_new(ctx, LP_LIMIT);
     if (!n) return NULL;
-    node_pos_node(n, count);
+    node_pos_node(n, count ? count : offset);
     n->u.limit.count = count;
     n->u.limit.offset = offset;
     return n;
@@ -787,6 +813,24 @@ LpNode *lp_make_vector(LpParseContext *ctx, LpNodeList *values) {
     LpNode *n = lp_node_new(ctx, LP_EXPR_VECTOR);
     if (!n) return NULL;
     if (values) n->u.vector.values = *values;
+    return n;
+}
+
+LpNode *lp_make_grouping_sets(LpParseContext *ctx, LpToken *words, LpNodeList *sets) {
+    LpNode *n = lp_make_function(ctx, words, sets, 0);
+    /* However it is spaced and spelled. */
+    if (n) n->u.function.name = arena_strdup(ctx->arena, "GROUPING SETS");
+    return n;
+}
+
+/* A name and nothing else, even if it is `true`. `table` may be NULL. */
+LpNode *lp_make_name(LpParseContext *ctx, LpToken *table, LpToken *column) {
+    LpNode *n = lp_node_new(ctx, LP_EXPR_COLUMN_REF);
+    if (!n) return NULL;
+    node_pos_tok(n, table ? table : column);
+    if (table) n->u.column_ref.table = lp_token_dequote(ctx, table);
+    n->u.column_ref.column = lp_token_dequote(ctx, column);
+    n->u.column_ref.quoted = LP_QUOTED_COLUMN | (table ? LP_QUOTED_TABLE : 0);
     return n;
 }
 
@@ -1758,6 +1802,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             IE(a->u.select.group_by_all, b->u.select.group_by_all);
             NE(a->u.select.having, b->u.select.having);
             NE(a->u.select.qualify, b->u.select.qualify);
+            LE(a->u.select.distinct_on, b->u.select.distinct_on);
             LE(a->u.select.order_by, b->u.select.order_by);
             NE(a->u.select.limit, b->u.select.limit);
             LE(a->u.select.window_defs, b->u.select.window_defs);
@@ -2015,6 +2060,8 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
 
         case LP_EXPR_STAR:
             SE(a->u.star.table, b->u.star.table);
+            LE(a->u.star.exclude, b->u.star.exclude);
+            LE(a->u.star.changes, b->u.star.changes);
             break;
 
         case LP_EXPR_VECTOR:
@@ -2040,6 +2087,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
         case LP_FROM_SUBQUERY:
             NE(a->u.from_subquery.select, b->u.from_subquery.select);
             SE(a->u.from_subquery.alias, b->u.from_subquery.alias);
+            IE(a->u.from_subquery.lateral, b->u.from_subquery.lateral);
             LE(a->u.from_subquery.columns, b->u.from_subquery.columns);
             break;
 
@@ -2236,6 +2284,7 @@ static void fix_node(FixStack *s, LpNode *node) {
             FIX_NODE(node, node->u.select.having);
             FIX_LIST(node, node->u.select.window_defs);
             FIX_NODE(node, node->u.select.qualify);
+            FIX_LIST(node, node->u.select.distinct_on);
             FIX_LIST(node, node->u.select.order_by);
             FIX_NODE(node, node->u.select.limit);
             FIX_NODE(node, node->u.select.with);
@@ -2398,7 +2447,11 @@ static void fix_node(FixStack *s, LpNode *node) {
             break;
 
         case LP_EXPR_VARIABLE:
+            break;
+
         case LP_EXPR_STAR:
+            FIX_LIST(node, node->u.star.exclude);
+            FIX_LIST(node, node->u.star.changes);
             break;
 
         case LP_EXPR_VECTOR:
@@ -2640,6 +2693,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.select.group_by_all = node->u.select.group_by_all;
             n->u.select.having = CN(node->u.select.having);
             n->u.select.qualify = CN(node->u.select.qualify);
+            n->u.select.distinct_on = CL(node->u.select.distinct_on);
             n->u.select.order_by = CL(node->u.select.order_by);
             n->u.select.limit = CN(node->u.select.limit);
             n->u.select.window_defs = CL(node->u.select.window_defs);
@@ -2900,6 +2954,8 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
 
         case LP_EXPR_STAR:
             n->u.star.table = CS(node->u.star.table);
+            n->u.star.exclude = CL(node->u.star.exclude);
+            n->u.star.changes = CL(node->u.star.changes);
             break;
 
         case LP_EXPR_VECTOR:
@@ -2925,6 +2981,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
         case LP_FROM_SUBQUERY:
             n->u.from_subquery.select = CN(node->u.from_subquery.select);
             n->u.from_subquery.alias = CS(node->u.from_subquery.alias);
+            n->u.from_subquery.lateral = node->u.from_subquery.lateral;
             n->u.from_subquery.columns = CL(node->u.from_subquery.columns);
             break;
 
@@ -3105,6 +3162,7 @@ static void walk_children(LpNode *node, WalkStack *s) {
             WALK_NODE(node->u.select.having);
             WALK_LIST(node->u.select.window_defs);
             WALK_NODE(node->u.select.qualify);
+            WALK_LIST(node->u.select.distinct_on);
             WALK_LIST(node->u.select.order_by);
             WALK_NODE(node->u.select.limit);
             WALK_NODE(node->u.select.with);
@@ -3278,6 +3336,8 @@ static void walk_children(LpNode *node, WalkStack *s) {
             break;
 
         case LP_EXPR_STAR:
+            WALK_LIST(node->u.star.exclude);
+            WALK_LIST(node->u.star.changes);
             break;
 
         case LP_EXPR_VECTOR:

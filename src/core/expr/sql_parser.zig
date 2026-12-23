@@ -4119,20 +4119,54 @@ test "sql_parser: diagnosticPrint prints what fits above 8 KiB and still scrubs 
     try std.testing.expect(std.mem.indexOf(u8, out, marker) == null);
 }
 
-test "QUALIFY is a clause only for a caller who reads it" {
+test "the parser gives its later forms only to a caller who knows them" {
     const lp_arena = c.arena_create(16 * 1024) orelse return error.OutOfMemory;
     defer c.arena_destroy(lp_arena);
     var message: [*c]const u8 = null;
     const clause = "SELECT a FROM t QUALIFY a > 1";
     try std.testing.expect((try parseAll(clause, lp_arena, &message, null)) == null);
-    const read = try parse_admit.parseAll(clause, lp_arena, &message, null, null, c.LP_CLAUSE_QUALIFY);
+    const read = try parse_admit.parseAll(clause, lp_arena, &message, null, null, c.LP_ALL_FORMS);
     try std.testing.expect(read.*.items[0].*.u.select.qualify != null);
+    for ([_][:0]const u8{
+        "SELECT * EXCLUDE (a) FROM t",
+        "SELECT COLUMNS(* EXCLUDE a REPLACE (b + 1 AS b) RENAME (b AS c)), t.* REPLACE (1 AS a) FROM t",
+        "SELECT a FROM t OFFSET 2",
+        "SELECT a FROM t ORDER BY a OFFSET 2 LIMIT 1",
+        "SELECT DISTINCT ON (a) a, b FROM t",
+        "(SELECT a FROM t) UNION ALL (SELECT a FROM t)",
+        "SELECT a FROM ((SELECT a FROM t) UNION ALL SELECT a FROM t)",
+        "SELECT a FROM t EXCEPT ALL SELECT a FROM t",
+        "SELECT a FROM t UNION ALL BY NAME SELECT a FROM t",
+        "SELECT x.a FROM t, LATERAL (SELECT t.a) x",
+        "SELECT count(*) FROM t GROUP BY GROUPING SETS (a, ())",
+        "SELECT sum(a,) FROM t",
+        "SELECT count(*) FROM t GROUP BY ROLLUP ((a, b,))",
+    }) |form| {
+        errdefer std.debug.print("{s}\n", .{form});
+        try std.testing.expect((try parseAll(form, lp_arena, &message, null)) == null);
+        const known = try parse_admit.parseAll(form, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        try std.testing.expect(known != null);
+        // Printed, copied and compared with all that is new in it.
+        const root = known.*.items[0];
+        const printed = c.lp_ast_to_sql(root, lp_arena) orelse return error.OutOfMemory;
+        const again = try parse_admit.parseAll(printed, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        try std.testing.expect(again != null and c.lp_node_equal(root, again.*.items[0]) != 0);
+        try std.testing.expect(c.lp_node_equal(root, c.lp_node_clone(lp_arena, root)) != 0);
+    }
+    // The same words as names mean the same to both.
     for ([_][:0]const u8{
         "SELECT qualify FROM t WHERE qualify > 1 GROUP BY qualify ORDER BY qualify DESC",
         "SELECT qualify.a, a qualify FROM t qualify",
         "SELECT a FROM t AS qualify JOIN u ON qualify.a = u.a",
-    }) |names| for ([_]c_int{ 0, c.LP_CLAUSE_QUALIFY }) |clauses| {
-        const all = try parse_admit.parseAll(names, lp_arena, &message, null, null, clauses);
-        try std.testing.expect(all != null and all.*.items[0].*.u.select.qualify == null);
-    };
+        "SELECT offset, offset - 1 FROM t offset WHERE offset + 1 > 2 ORDER BY a, offset DESC LIMIT 1",
+        "SELECT ALL offset - 1, substring(b FOR offset + 1) FROM t",
+        "SELECT a * exclude, lateral, name, grouping sets FROM lateral",
+        "SELECT (a), ((b)), (SELECT max(a) FROM t) FROM ((SELECT a FROM t) x JOIN u ON ((x.a) = (u.a)))",
+    }) |names| {
+        errdefer std.debug.print("{s}\n", .{names});
+        const old = try parseAll(names, lp_arena, &message, null);
+        const new = try parse_admit.parseAll(names, lp_arena, &message, null, null, c.LP_ALL_FORMS);
+        try std.testing.expect(old != null and new != null);
+        try std.testing.expect(c.lp_node_equal(old.*.items[0], new.*.items[0]) != 0);
+    }
 }

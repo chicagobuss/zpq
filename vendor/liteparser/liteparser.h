@@ -201,7 +201,12 @@ typedef enum {
     LP_COMPOUND_UNION,
     LP_COMPOUND_UNION_ALL,
     LP_COMPOUND_INTERSECT,
-    LP_COMPOUND_EXCEPT
+    LP_COMPOUND_EXCEPT,
+    /* only with LP_ALL_FORMS */
+    LP_COMPOUND_INTERSECT_ALL,
+    LP_COMPOUND_EXCEPT_ALL,
+    LP_COMPOUND_UNION_BY_NAME,
+    LP_COMPOUND_UNION_ALL_BY_NAME
 } LpCompoundOp;
 
 /* ------------------------------------------------------------------ */
@@ -318,6 +323,7 @@ struct LpNode {
             LpNode       *limit;
             LpNodeList    window_defs;
             LpNode       *with;
+            LpNodeList    distinct_on; /* DISTINCT ON (...), only with LP_ALL_FORMS */
         } select;
 
         struct {
@@ -561,6 +567,8 @@ struct LpNode {
 
         struct {
             char         *table;       /* for table.*, NULL for bare * */
+            LpNodeList    exclude;     /* the columns in EXCLUDE (...), only with LP_ALL_FORMS */
+            LpNodeList    changes;     /* REPLACE (...) and RENAME (...) as calls, only with LP_ALL_FORMS */
         } star;
 
         struct {
@@ -588,6 +596,7 @@ struct LpNode {
             LpNode       *select;
             char         *alias;
             LpNodeList    columns;
+            int           lateral;     /* only with LP_ALL_FORMS */
         } from_subquery;
 
         struct {
@@ -776,12 +785,24 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code);
 
 /*
-** lp_parse_all_code() for a caller that also reads the clauses in `clauses`. Without its bit the word of such a clause
-** is always a name, so a caller that doesn't know the clause can't overlook one.
+** lp_parse_all_code() for a caller that looks at every field of every node and refuses what it doesn't know. With
+** LP_ALL_FORMS in `forms` it also gets the forms below. A caller that could overlook one gets the grammar without them:
+** there their words are names, and the rest is a syntax error.
+**
+**   SELECT ... QUALIFY <condition>           u.select.qualify
+**   SELECT DISTINCT ON (a, b) ...            u.select.distinct_on
+**   * EXCLUDE (a, b), COLUMNS(* EXCLUDE a)   u.star.exclude
+**   * REPLACE (a + 1 AS a) RENAME (a AS b)   u.star.changes
+**   OFFSET <n>, OFFSET <n> LIMIT <m>         u.limit, where count may be NULL
+**   (SELECT ...) UNION ALL (SELECT ...)      an arm with a WITH, an ORDER BY or a LIMIT of its own is SELECT * FROM (arm)
+**   INTERSECT ALL, EXCEPT ALL,
+**   UNION [ALL] BY NAME                      u.compound.op
+**   FROM a, LATERAL (SELECT ...)             u.from_subquery.lateral
+**   GROUPING SETS ((a, b), a, ())            a function of that name, whose arguments are the sets
+**   f(a,)  (a, b,)                           a comma behind the last one, which says nothing
 */
-#define LP_CLAUSE_QUALIFY 1 /* SELECT ... QUALIFY <condition>, in u.select.qualify */
-LpNodeList *lp_parse_all_clauses(const char *sql, arena_t *arena, int clauses, const char **error_msg,
-                                 int *error_code);
+#define LP_ALL_FORMS 1
+LpNodeList *lp_parse_all_forms(const char *sql, arena_t *arena, int forms, const char **error_msg, int *error_code);
 
 /*
 ** Tolerant parse: continues past syntax errors for IDE/linter use.

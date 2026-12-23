@@ -428,18 +428,34 @@ multiselect_op(A) ::= UNION.             {A = LP_COMPOUND_UNION;}
 multiselect_op(A) ::= UNION ALL.         {A = LP_COMPOUND_UNION_ALL;}
 multiselect_op(A) ::= EXCEPT.            {A = LP_COMPOUND_EXCEPT;}
 multiselect_op(A) ::= INTERSECT.         {A = LP_COMPOUND_INTERSECT;}
+// Only with LP_ALL_FORMS, as every rule below whose token the tokenizer makes only then. See the list in liteparser.h.
+multiselect_op(A) ::= EXCEPT SETS_ALL.    {A = LP_COMPOUND_EXCEPT_ALL;}
+multiselect_op(A) ::= INTERSECT SETS_ALL. {A = LP_COMPOUND_INTERSECT_ALL;}
+multiselect_op(A) ::= UNION BY_NAME.      {A = LP_COMPOUND_UNION_BY_NAME;}
+multiselect_op(A) ::= UNION ALL BY_NAME.  {A = LP_COMPOUND_UNION_ALL_BY_NAME;}
 
-oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
+oneselect(A) ::= SELECT seldistinct(D) selcollist(W) from(X) where_opt(Y)
                  groupby_opt(P) having_opt(Q) qualify_opt(U)
                  orderby_opt(Z) limit_opt(L). {
-  A = lp_make_select(ctx, D, W, X, Y, P.list, Q, Z, L);
+  A = lp_make_select(ctx, D.is, W, X, Y, P.list, Q, Z, L);
   if(A) { A->u.select.group_by_all = P.all; A->u.select.qualify = U; }
+  if(A && D.on) A->u.select.distinct_on = *D.on;
 }
-oneselect(A) ::= SELECT distinct(D) selcollist(W) from(X) where_opt(Y)
+oneselect(A) ::= SELECT seldistinct(D) selcollist(W) from(X) where_opt(Y)
                  groupby_opt(P) having_opt(Q) window_clause(R) qualify_opt(U)
                  orderby_opt(Z) limit_opt(L). {
-  A = lp_make_select_with_window(ctx, D, W, X, Y, P.list, Q, R, Z, L);
+  A = lp_make_select_with_window(ctx, D.is, W, X, Y, P.list, Q, R, Z, L);
   if(A) { A->u.select.group_by_all = P.all; A->u.select.qualify = U; }
+  if(A && D.on) A->u.select.distinct_on = *D.on;
+}
+
+%type seldistinct {struct {int is; LpNodeList *on;}}
+seldistinct(A) ::= distinct(D).                               {A.is = D; A.on = 0;}
+seldistinct(A) ::= DISTINCT DISTINCT_ON LP nexprlist(X) RP.   {A.is = 1; A.on = X;}
+
+// A SELECT in parentheses, as one of several
+oneselect(A) ::= ARM_LP select(X) RP orderby_opt(Z) limit_opt(L). {
+  A = lp_make_arm(ctx, X, Z, L);
 }
 
 // VALUES clause
@@ -486,6 +502,46 @@ selcollist(A) ::= sclp(A) scanpt nm(X) DOT STAR. {
   LpNode *rc = lp_make_result_table_star(ctx, &X);
   lp_list_append(ctx, A, rc);
 }
+selcollist(A) ::= sclp(A) scanpt STAR exclude(E). {
+  LpNode *star = lp_make_result_star(ctx);
+  lp_star_except(star, E.names, E.changes);
+  lp_list_append(ctx, A, star);
+}
+selcollist(A) ::= sclp(A) scanpt nm(X) DOT STAR exclude(E). {
+  LpNode *rc = lp_make_result_table_star(ctx, &X);
+  if(rc) lp_star_except(rc->u.result_column.expr, E.names, E.changes);
+  lp_list_append(ctx, A, rc);
+}
+
+// The columns that a `*` leaves out, REPLACE (a + 1 AS a) and RENAME (a AS b)
+%type exclude {struct {LpToken at; LpNodeList *names; LpNodeList *changes;}}
+exclude(A) ::= STAR_EXCLUDE(X) nm(Y). {
+  A.at = X;
+  A.names = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, A.names, lp_make_name(ctx, 0, &Y));
+  A.changes = 0;
+}
+exclude(A) ::= STAR_EXCLUDE(X) LP excluded(Y) RP.            {A.at = X; A.names = Y; A.changes = 0;}
+exclude(A) ::= STAR_EXCLUDE(X) LP excluded(Y) LAST_COMMA RP. {A.at = X; A.names = Y; A.changes = 0;}
+exclude(A) ::= STAR_CHANGE(X) LP selcollist(Y) RP. {
+  A.at = X;
+  A.names = 0;
+  A.changes = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, A.changes, lp_make_function(ctx, &X, Y, 0));
+}
+exclude(A) ::= exclude(A) STAR_CHANGE(X) LP selcollist(Y) RP. {
+  if(!A.changes) A.changes = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, A.changes, lp_make_function(ctx, &X, Y, 0));
+}
+%type excluded {LpNodeList*}
+excluded(A) ::= excludedname(Y). {
+  A = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, A, Y);
+}
+excluded(A) ::= excluded(A) COMMA excludedname(Y). { lp_list_append(ctx, A, Y); }
+%type excludedname {LpNode*}
+excludedname(A) ::= nm(Y).           {A = lp_make_name(ctx, 0, &Y);}
+excludedname(A) ::= nm(X) DOT nm(Y). {A = lp_make_name(ctx, &X, &Y);}
 
 // AS alias
 %type as {LpToken}
@@ -633,6 +689,20 @@ seltablist(A) ::= stl_prefix(A) LP seltablist(F) RP as(Z) on_using(N). {
   }
 }
 
+seltablist(A) ::= stl_prefix(A) LATERAL LP select(S) RP subq_as(Z) on_using(N). {
+  LpNode *t = lp_make_from_subquery(ctx, S, Z.alias.n>0?&Z.alias:0);
+  if( t ) t->u.from_subquery.lateral = 1;
+  if( Z.cols ) lp_from_subquery_set_columns(ctx, t, Z.cols);
+  if( A && A->kind==LP_JOIN_CLAUSE ){
+    A->u.join.right = t;
+    A->u.join.on_expr = N.pOn;
+    if( N.pUsing ) A->u.join.using_columns = *N.pUsing;
+  }else{
+    if( N.pOn || N.pUsing ) lp_error_no_join(ctx);
+    A = t;
+  }
+}
+
 %type dbnm {LpToken}
 dbnm(A) ::= .          {A.z=0; A.n=0;}
 dbnm(A) ::= DOT nm(X). {A = X;}
@@ -734,6 +804,12 @@ limit_opt(A) ::= LIMIT expr(X) OFFSET expr(Y).
                          {A = lp_make_limit(ctx, X, Y);}
 limit_opt(A) ::= LIMIT expr(X) COMMA expr(Y).
                          {A = lp_make_limit(ctx, Y, X);}
+limit_opt(A) ::= LIMIT expr(X) OFFSET_CLAUSE expr(Y).
+                         {A = lp_make_limit(ctx, X, Y);}
+limit_opt(A) ::= OFFSET_CLAUSE expr(Y).
+                         {A = lp_make_limit(ctx, 0, Y);}
+limit_opt(A) ::= OFFSET_CLAUSE expr(Y) LIMIT expr(X).
+                         {A = lp_make_limit(ctx, X, Y);}
 
 /////////////////// DELETE /////////////////////////////
 
@@ -875,7 +951,7 @@ expr(A) ::= CAST LP expr(E) AS typetoken(T) RP. {
 }
 
 // Function calls
-expr(A) ::= idj(X) LP distinct(D) exprlist(Y) RP. {
+expr(A) ::= idj(X) LP distinct(D) arglist(Y) RP. {
   A = lp_make_function(ctx, &X, Y, D);
 }
 expr(A) ::= idj(X) LP distinct(D) exprlist(Y) ORDER BY sortlist(O) RP. {
@@ -885,9 +961,19 @@ expr(A) ::= idj(X) LP distinct(D) exprlist(Y) ORDER BY sortlist(O) RP. {
 expr(A) ::= idj(X) LP STAR RP. {
   A = lp_make_function_star(ctx, &X);
 }
+expr(A) ::= idj(X) LP STAR exclude(E) RP. {
+  /* Only COLUMNS(...) takes columns. Any other call counts rows, whichever columns they have. */
+  A = lp_make_function_star(ctx, &X);
+  if( X.n!=7 || strncasecmp(X.z,"columns",7)!=0 ){
+    lp_error(ctx, LP_ERR_SYNTAX, lp_token_end(&E.at), "%u:%u: near \"%.*s\": syntax error",
+             E.at.pos.line, E.at.pos.col, E.at.n, E.at.z);
+  }else if( A && A->u.function.args.count==1 ){
+    lp_star_except(A->u.function.args.items[0], E.names, E.changes);
+  }
+}
 
 // Window function syntax
-expr(A) ::= idj(X) LP distinct(D) exprlist(Y) RP filter_over(Z). {
+expr(A) ::= idj(X) LP distinct(D) arglist(Y) RP filter_over(Z). {
   A = lp_make_function(ctx, &X, Y, D);
   if(ctx->pending_filter) { lp_attach_filter(ctx, A, ctx->pending_filter); ctx->pending_filter = 0; }
   if(Z) lp_attach_window(ctx, A, Z);
@@ -914,6 +1000,22 @@ expr(A) ::= LP nexprlist(X) COMMA expr(Y) RP. {
   lp_list_append(ctx, list, Y);
   A = lp_make_vector(ctx, list);
 }
+expr(A) ::= LP nexprlist(X) LAST_COMMA RP. {
+  A = lp_make_vector(ctx, X);
+}
+
+// GROUPING SETS ((a, b), a, ()): a call whose arguments are the sets. The empty one is a list without values.
+expr(A) ::= GROUPING_SETS(X) LP sets(Y) RP.            {A = lp_make_grouping_sets(ctx, &X, Y);}
+expr(A) ::= GROUPING_SETS(X) LP sets(Y) LAST_COMMA RP. {A = lp_make_grouping_sets(ctx, &X, Y);}
+%type sets {LpNodeList*}
+%type set {LpNode*}
+sets(A) ::= set(Y). {
+  A = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
+  lp_list_append(ctx, A, Y);
+}
+sets(A) ::= sets(A) COMMA set(Y). { lp_list_append(ctx, A, Y); }
+set(A) ::= expr(A).
+set(A) ::= LP RP.   {A = lp_make_vector(ctx, 0);}
 
 // Binary operators
 expr(A) ::= expr(A) AND expr(Y).        {A = lp_make_binary(ctx, LP_OP_AND, A, Y);}
@@ -994,7 +1096,7 @@ expr(A) ::= expr(A) between_op(N) expr(X) AND expr(Y). [BETWEEN] {
 %type in_op {int}
 in_op(A) ::= IN.      {A = 0;}
 in_op(A) ::= NOT IN.  {A = 1;}
-expr(A) ::= expr(A) in_op(N) LP exprlist(Y) RP. [IN] {
+expr(A) ::= expr(A) in_op(N) LP arglist(Y) RP. [IN] {
   A = lp_make_in_list(ctx, A, Y, N);
 }
 expr(A) ::= LP select(X) RP. {
@@ -1051,6 +1153,11 @@ nexprlist(A) ::= expr(Y). {
   A = (LpNodeList*)arena_zeroalloc(ctx->arena, sizeof(LpNodeList));
   lp_list_append(ctx, A, Y);
 }
+
+// The arguments of a call. A comma behind the last one says nothing.
+%type arglist {LpNodeList*}
+arglist(A) ::= exprlist(A).
+arglist(A) ::= nexprlist(A) LAST_COMMA.
 
 // Parenthesized expression list
 %type paren_exprlist {LpNodeList*}
@@ -1488,7 +1595,7 @@ expr(A) ::= SUBSTRING(X) LP expr(S) FOR expr(L) RP. {
   A = lp_make_named_call(ctx, &X, NULL, S, lp_make_literal_int(ctx, &one), L);
 }
 // The plain call.
-expr(A) ::= SUBSTRING(X) LP exprlist(Y) RP. {
+expr(A) ::= SUBSTRING(X) LP arglist(Y) RP. {
   A = lp_make_function(ctx, &X, Y, 0);
 }
 

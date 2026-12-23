@@ -109,8 +109,6 @@ typedef struct LpParseContext {
     /* Temporary: carries FILTER expr from filter_over grammar production */
     LpNode     *pending_filter;
 
-    int         clauses;       /* LP_CLAUSE_... that the caller asked for */
-
     /* Tolerant mode (error recovery) */
     int         tolerant;      /* if non-zero, continue past errors */
     LpErrorList all_errors;    /* accumulated errors in tolerant mode */
@@ -177,10 +175,12 @@ LpNode *lp_make_select_with_window(LpParseContext *ctx, int distinct,
 LpNode *lp_make_compound(LpParseContext *ctx, LpCompoundOp op,
                           LpNode *left, LpNode *right);
 LpNode *lp_attach_with(LpParseContext *ctx, LpNode *select, LpNode *with);
+LpNode *lp_make_arm(LpParseContext *ctx, LpNode *select, LpNodeList *order_by, LpNode *limit);
 
 /* --- Result columns --- */
 LpNode *lp_make_result_column(LpParseContext *ctx, LpNode *expr, LpToken *alias);
 LpNode *lp_make_result_star(LpParseContext *ctx);
+void lp_star_except(LpNode *star, LpNodeList *names, LpNodeList *changes);
 LpNode *lp_make_result_table_star(LpParseContext *ctx, LpToken *table);
 
 /* --- FROM / JOIN --- */
@@ -244,6 +244,8 @@ LpNode *lp_make_like(LpParseContext *ctx, LpNode *expr, LpNode *pattern,
 LpNode *lp_make_isnull(LpParseContext *ctx, LpNode *expr, int is_notnull);
 LpNode *lp_make_is(LpParseContext *ctx, LpNode *left, LpNode *right, int is_not);
 LpNode *lp_make_vector(LpParseContext *ctx, LpNodeList *values);
+LpNode *lp_make_name(LpParseContext *ctx, LpToken *table, LpToken *column);
+LpNode *lp_make_grouping_sets(LpParseContext *ctx, LpToken *words, LpNodeList *sets);
 
 /* --- INSERT --- */
 LpNode *lp_make_insert(LpParseContext *ctx, int or_conflict,

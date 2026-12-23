@@ -467,6 +467,18 @@ static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
                 lp_buf_putc(out, '.');
             }
             lp_buf_putc(out, '*');
+            if (node->u.star.exclude.count > 0) {
+                lp_buf_puts(out, " EXCLUDE (");
+                for (int i = 0; i < node->u.star.exclude.count; i++) {
+                    if (i > 0) lp_buf_puts(out, ", ");
+                    sql_expr(node->u.star.exclude.items[i], out, 0);
+                }
+                lp_buf_putc(out, ')');
+            }
+            for (int i = 0; i < node->u.star.changes.count; i++) {
+                lp_buf_putc(out, ' ');
+                sql_expr(node->u.star.changes.items[i], out, 0);
+            }
             break;
 
         case LP_EXPR_VECTOR:
@@ -475,6 +487,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
                 if (i > 0) lp_buf_puts(out, ", ");
                 sql_expr(node->u.vector.values.items[i], out, 0);
             }
+            if (node->u.vector.values.count == 1) lp_buf_putc(out, ',');
             lp_buf_putc(out, ')');
             break;
 
@@ -540,6 +553,7 @@ static void sql_from_one(LpNode *node, LpBuf *out) {
             break;
 
         case LP_FROM_SUBQUERY:
+            if (node->u.from_subquery.lateral) lp_buf_puts(out, "LATERAL ");
             lp_buf_putc(out, '(');
             if (node->u.from_subquery.select &&
                 (node->u.from_subquery.select->kind == LP_JOIN_CLAUSE ||
@@ -684,8 +698,18 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
             case LP_COMPOUND_UNION_ALL: lp_buf_puts(out, " UNION ALL "); break;
             case LP_COMPOUND_INTERSECT: lp_buf_puts(out, " INTERSECT "); break;
             case LP_COMPOUND_EXCEPT:    lp_buf_puts(out, " EXCEPT "); break;
+            case LP_COMPOUND_INTERSECT_ALL:     lp_buf_puts(out, " INTERSECT ALL "); break;
+            case LP_COMPOUND_EXCEPT_ALL:        lp_buf_puts(out, " EXCEPT ALL "); break;
+            case LP_COMPOUND_UNION_BY_NAME:     lp_buf_puts(out, " UNION BY NAME "); break;
+            case LP_COMPOUND_UNION_ALL_BY_NAME: lp_buf_puts(out, " UNION ALL BY NAME "); break;
         }
+        /* Several SELECTs on the right were in parentheses there, unless they are the rows of a VALUES. */
+        LpNode *first = node->u.compound.right;
+        while (first && first->kind == LP_COMPOUND_SELECT) first = first->u.compound.left;
+        int parens = first && first != node->u.compound.right && first->kind == LP_STMT_SELECT && first->u.select.from;
+        if (parens) lp_buf_putc(out, '(');
         sql_select_body(node->u.compound.right, out);
+        if (parens) lp_buf_putc(out, ')');
         return;
     }
 
@@ -717,20 +741,19 @@ static void sql_select_body(LpNode *node, LpBuf *out) {
 
     lp_buf_puts(out, "SELECT ");
     if (node->u.select.distinct) lp_buf_puts(out, "DISTINCT ");
+    if (node->u.select.distinct_on.count > 0) {
+        lp_buf_puts(out, "ON (");
+        for (int i = 0; i < node->u.select.distinct_on.count; i++) {
+            if (i > 0) lp_buf_puts(out, ", ");
+            sql_expr(node->u.select.distinct_on.items[i], out, 0);
+        }
+        lp_buf_puts(out, ") ");
+    }
 
     /* Result columns */
     for (int i = 0; i < node->u.select.result_columns.count; i++) {
         if (i > 0) lp_buf_puts(out, ", ");
-        LpNode *rc = node->u.select.result_columns.items[i];
-        if (rc->kind == LP_RESULT_COLUMN) {
-            sql_expr(rc->u.result_column.expr, out, 0);
-            if (rc->u.result_column.alias) {
-                lp_buf_puts(out, " AS ");
-                sql_ident(out, rc->u.result_column.alias);
-            }
-        } else {
-            sql_expr(rc, out, 0);
-        }
+        sql_node(node->u.select.result_columns.items[i], out);
     }
 
     /* FROM */
@@ -1386,10 +1409,21 @@ static void sql_node(LpNode *node, LpBuf *out) {
             else if (node->u.order_term.nulls == LP_SORT_DESC) lp_buf_puts(out, " NULLS LAST");
             break;
 
+        /* --- Result column --- */
+        case LP_RESULT_COLUMN:
+            sql_expr(node->u.result_column.expr, out, 0);
+            if (node->u.result_column.alias) {
+                lp_buf_puts(out, " AS ");
+                sql_ident(out, node->u.result_column.alias);
+            }
+            break;
+
         /* --- LIMIT --- */
         case LP_LIMIT:
-            lp_buf_puts(out, " LIMIT ");
-            sql_expr(node->u.limit.count, out, 0);
+            if (node->u.limit.count) {
+                lp_buf_puts(out, " LIMIT ");
+                sql_expr(node->u.limit.count, out, 0);
+            }
             if (node->u.limit.offset) {
                 lp_buf_puts(out, " OFFSET ");
                 sql_expr(node->u.limit.offset, out, 0);

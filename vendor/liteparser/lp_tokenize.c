@@ -825,7 +825,7 @@ static int isNameOrValue(int t) {
 /* True where a table, a condition or a list may be complete. The words that a name follows are none of its ends. */
 static int mayEndHere(int t) {
     switch (t) {
-        case TK_BY: case TK_LIKE_KW: case TK_MATCH: case TK_WITH: case TK_RECURSIVE:
+        case TK_BY: case TK_LIKE_KW: case TK_MATCH: case TK_WITH: case TK_RECURSIVE: case TK_FOR: case TK_QUALIFY:
             return 0;
         case TK_RP: case TK_END: case TK_ISNULL: case TK_NOTNULL: case TK_ALL: case TK_JOIN_KW:
             return 1;
@@ -834,22 +834,116 @@ static int mayEndHere(int t) {
     }
 }
 
+/* True where an expression can begin. */
+static int mayBeginHere(int t) {
+    switch (t) {
+        case TK_LP: case TK_NOT: case TK_CASE: case TK_EXISTS: case TK_PLUS: case TK_MINUS: case TK_BITNOT:
+            return 1;
+        default:
+            return isNameOrValue(t);
+    }
+}
+
+/* True if the word `t` can be a name and is `word`, which has `n` letters. */
+static int isWord(int t, const char *z, int n, const char *word) {
+    return (t == TK_ID || lp_ParserFallback(t) == TK_ID) && n == (int)strlen(word) && strncasecmp(z, word, n) == 0;
+}
+
+/* True if the next token is `word`. Then `*pz` moves behind it. */
+static int nextIsWord(const unsigned char **pz, const char *word) {
+    const unsigned char *z = *pz;
+    int t, n;
+    do {
+        n = lp_get_token(z, &t);
+        z += n;
+    } while (t == TK_SPACE || t == TK_COMMENT);
+    if (!isWord(t, (const char *)z - n, n, word)) return 0;
+    *pz = z;
+    return 1;
+}
+
+/* True where a `*` stands for columns, and not for a product. */
+static int isStarAfter(int t) {
+    return t == TK_SELECT || t == TK_DISTINCT || t == TK_ALL || t == TK_COMMA || t == TK_DOT || t == TK_LP;
+}
+
+/* True if the parenthesis open before `z` holds a SELECT, and a UNION, EXCEPT or INTERSECT follows it. */
+static int isArmOfSets(const unsigned char *z) {
+    int depth = 1, t;
+    do {
+        t = lp_peekRawToken(&z);
+        if (t == TK_LP) depth++;
+    } while (t == TK_LP);
+    if (t != TK_SELECT && t != TK_WITH && t != TK_VALUES) return 0;
+    while (depth > 0) {
+        t = lp_peekRawToken(&z);
+        if (t == 0 || t == TK_ILLEGAL) return 0;
+        if (t == TK_LP) depth++;
+        else if (t == TK_RP) depth--;
+    }
+    t = lp_peekRawToken(&z);
+    return t == TK_UNION || t == TK_EXCEPT || t == TK_INTERSECT;
+}
+
 /*
-** QUALIFY is a clause where something may be complete before it and an expression can begin after it. Everywhere else
-** it is a name: a file's column may be called so, and so may an alias, even one without AS.
+** The tokens that only a caller with LP_ALL_FORMS gets. `z` and `*n` are the token's text, which may grow by the words
+** that belong to it, `last` is the token before it and `beforeLast` the one before that.
+**
+** QUALIFY and OFFSET are clauses where something may be complete before them and an expression can begin after them.
+** Everywhere else they are names: a file's column may be called so, and so may an alias, even one without AS.
 **
 ** The grammar can't decide this with %fallback. Behind a table, "no alias" is the parser's default there, and a
 ** fallback is tried before a default. So the clause would always be read as the table's alias.
 */
-static int analyzeQualifyKeyword(const unsigned char *z, int lastToken) {
-    int next;
-    if (!mayEndHere(lastToken)) return TK_ID;
-    next = lp_peekRawToken(&z);
-    switch (next) {
-        case TK_LP: case TK_NOT: case TK_CASE: case TK_EXISTS: case TK_PLUS: case TK_MINUS: case TK_BITNOT:
-            return TK_QUALIFY;
+static int formToken(int t, const char *z, int *n, int last, int beforeLast) {
+    const unsigned char *rest = (const unsigned char *)z + *n;
+    int words;
+    switch (t) {
+        case TK_QUALIFY:
+        case TK_OFFSET:
+            if (!mayEndHere(last) || (last == TK_ALL && beforeLast != TK_BY) || !mayBeginHere(lp_peekRawToken(&rest)))
+                return TK_ID;
+            return t == TK_OFFSET ? TK_OFFSET_CLAUSE : TK_QUALIFY;
+        case TK_COMMA:
+            return lp_peekRawToken(&rest) == TK_RP ? TK_LAST_COMMA : TK_COMMA;
+        case TK_EXCLUDE:
+            return last == TK_STAR && isStarAfter(beforeLast) ? TK_STAR_EXCLUDE : t;
+        case TK_REPLACE:
+        case TK_RENAME:
+            if (last == TK_STAR ? !isStarAfter(beforeLast) : !mayEndHere(last)) return t;
+            return lp_peekRawToken(&rest) == TK_LP ? TK_STAR_CHANGE : t;
+        case TK_LP:
+            /* The parenthesis around one SELECT of a UNION, and not around a table, a subquery or an expression. */
+            switch (last) {
+                case -1: case TK_SEMI: case TK_UNION: case TK_EXCEPT: case TK_INTERSECT: case TK_ARM_LP: case TK_RP:
+                case TK_SETS_ALL: case TK_BY_NAME:
+                    return TK_ARM_LP;
+                case TK_ALL:
+                    return beforeLast == TK_UNION ? TK_ARM_LP : TK_LP;
+                case TK_LP:
+                    return isArmOfSets(rest) ? TK_ARM_LP : TK_LP;
+                default:
+                    return t;
+            }
+        case TK_ALL:
+            return last == TK_EXCEPT || last == TK_INTERSECT ? TK_SETS_ALL : t;
+        case TK_ON:
+            return last == TK_DISTINCT && beforeLast == TK_SELECT ? TK_DISTINCT_ON : t;
+        case TK_BY:
+            if (last != TK_UNION && (last != TK_ALL || beforeLast != TK_UNION)) return t;
+            if (!nextIsWord(&rest, "name")) return t;
+            *n = (int)(rest - (const unsigned char *)z);
+            return TK_BY_NAME;
+        case TK_ID:
+            if (isWord(t, z, *n, "lateral") && (last == TK_FROM || last == TK_COMMA || last == TK_JOIN))
+                return lp_peekRawToken(&rest) == TK_LP ? TK_LATERAL : t;
+            if (last == TK_DOT || !isWord(t, z, *n, "grouping") || !nextIsWord(&rest, "sets")) return t;
+            words = (int)(rest - (const unsigned char *)z);
+            if (lp_peekRawToken(&rest) != TK_LP) return t;
+            *n = words;
+            return TK_GROUPING_SETS;
         default:
-            return isNameOrValue(next) ? TK_QUALIFY : TK_ID;
+            return t;
     }
 }
 
@@ -921,7 +1015,7 @@ typedef struct {
 } LpPositionState;
 
 static int positionToken(LpPositionState *p, int tokenType, int lastToken) {
-    if (tokenType == TK_LP) {
+    if (tokenType == TK_LP || tokenType == TK_ARM_LP) {
         p->depth++;
         if (lastToken == TK_POSITION && p->count < LP_POSITION_NEST) {
             p->level[p->count] = p->depth;
@@ -970,9 +1064,8 @@ extern void  lp_Parser(void *, int, LpToken);
 
 /* Shared parse implementation — returns all statements via ctx.stmts */
 static int lp_parse_internal(const char *sql, arena_t *arena,
-                              LpParseContext *ctx, int tolerant, int clauses) {
+                              LpParseContext *ctx, int tolerant, int forms) {
     memset(ctx, 0, sizeof(*ctx));
-    ctx->clauses = clauses;
     ctx->error_code = -1;
     ctx->arena = arena;
     ctx->tolerant = tolerant;
@@ -985,6 +1078,7 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
     if (!parser) return -1;
 
     int lastTokenParsed = -1;
+    int beforeLastToken = -1;
     int doubleCastReady = 0;     /* 1 immediately after `:: DOUBLE` */
     int expectIntervalUnit = 0;  /* 1 immediately after `INTERVAL '<word>'` */
     const char *z = sql;
@@ -1050,10 +1144,10 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
             }
         }
 
-        if (tokenType == TK_QUALIFY) {
-            tokenType = ctx->clauses & LP_CLAUSE_QUALIFY
-                ? analyzeQualifyKeyword((const unsigned char *)&z[n], lastTokenParsed)
-                : TK_ID;
+        if (forms & LP_ALL_FORMS) {
+            if (n > 0) tokenType = formToken(tokenType, z, &n, lastTokenParsed, beforeLastToken);
+        } else if (tokenType == TK_QUALIFY) {
+            tokenType = TK_ID;
         }
 
         if (expectIntervalUnit) {
@@ -1075,6 +1169,7 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
 
         tokenType = positionToken(&position, tokenType, lastTokenParsed);
         lp_Parser(parser, tokenType, token);
+        beforeLastToken = lastTokenParsed;
         lastTokenParsed = tokenType;
         advance_pos(&ctx->cur_pos, z, n);
         z += n;
@@ -1121,6 +1216,7 @@ recover:
             parser = lp_ParserAlloc(malloc, ctx);
             if (!parser) return -1;
             lastTokenParsed = TK_SEMI;
+            beforeLastToken = -1;
             doubleCastReady = 0;
             expectIntervalUnit = 0;
             ctx->n_errors = 0;
@@ -1165,14 +1261,13 @@ LpNodeList *lp_parse_all(const char *sql, arena_t *arena, const char **error_msg
 }
 
 LpNodeList *lp_parse_all_code(const char *sql, arena_t *arena, const char **error_msg, int *error_code) {
-    return lp_parse_all_clauses(sql, arena, 0, error_msg, error_code);
+    return lp_parse_all_forms(sql, arena, 0, error_msg, error_code);
 }
 
-LpNodeList *lp_parse_all_clauses(const char *sql, arena_t *arena, int clauses, const char **error_msg,
-                                 int *error_code) {
+LpNodeList *lp_parse_all_forms(const char *sql, arena_t *arena, int forms, const char **error_msg, int *error_code) {
     LpParseContext ctx;
     if (error_code) *error_code = -1;
-    if (lp_parse_internal(sql, arena, &ctx, 0, clauses) != 0) {
+    if (lp_parse_internal(sql, arena, &ctx, 0, forms) != 0) {
         if (error_msg) *error_msg = ctx.error_msg;
         if (error_code) *error_code = ctx.error_code;
         return NULL;

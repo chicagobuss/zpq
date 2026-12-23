@@ -1274,6 +1274,104 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
     try t.expectEqualStrings("ORDER BY or LIMIT before UNION ALL", early.detail.unsupported.get());
 }
 
+test "plan: a form of SQL that says something in another way means the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    for ([_][2][]const u8{
+        .{ "SELECT a FROM t ORDER BY a OFFSET 2 LIMIT 3", "SELECT a FROM t ORDER BY a LIMIT 3 OFFSET 2" },
+        .{ "SELECT a offset FROM t offset OFFSET 1", "SELECT a AS \"offset\" FROM t AS \"offset\" OFFSET 1" },
+        .{ "SELECT sum(a,) AS s FROM t WHERE a IN (1, 2,)", "SELECT sum(a) AS s FROM t WHERE a IN (1, 2)" },
+        // Stars
+        .{ "SELECT * EXCLUDE (A, d,) FROM t", "SELECT b, f FROM t" },
+        .{ "SELECT a, * EXCLUDE a FROM t", "SELECT a, b, d, f FROM t" },
+        .{
+            "SELECT x.* EXCLUDE (x.a, b), k FROM t x JOIN dim ON x.a = dim.k",
+            "SELECT x.d, x.f, k FROM t x JOIN dim ON x.a = dim.k",
+        },
+        .{
+            "SELECT * EXCLUDE (a, b) FROM t JOIN far USING (a)",
+            "SELECT t.d, t.f, far.d AS d_1, far.f AS f_1 FROM t JOIN far USING (a)",
+        },
+        .{ "SELECT COLUMNS('^[ab]$'), 1 AS one FROM t", "SELECT a, b, 1 AS one FROM t" },
+        .{ "SELECT max(COLUMNS(* EXCLUDE (b, f))) + 1 FROM t", "SELECT max(a) + 1 AS a, max(d) + 1 AS d FROM t" },
+        .{ "SELECT b, max(columns('(?i)^A')) FROM t GROUP BY b", "SELECT b, max(a) AS a FROM t GROUP BY b" },
+        .{ "SELECT COLUMNS('^d$') + 1 AS more FROM t ORDER BY more", "SELECT d + 1 AS more FROM t ORDER BY more" },
+        .{
+            \\SELECT COLUMNS('^x') FROM (SELECT a AS "x""""y" FROM t) AS s
+            ,
+            \\SELECT "x""""y" FROM (SELECT a AS "x""""y" FROM t) AS s
+        },
+        .{ "SELECT a, 'COLUMNS(*)' AS b FROM t", "SELECT a, 'COLUMNS(*)' AS b FROM (SELECT a FROM t)" },
+        // One SELECT in parentheses keeps what belongs to it.
+        .{ "(SELECT a FROM t) UNION ALL (SELECT k FROM dim)", "SELECT a FROM t UNION ALL SELECT k FROM dim" },
+        .{ "(SELECT a FROM t) ORDER BY a LIMIT 1", "SELECT * FROM (SELECT a FROM t) ORDER BY a LIMIT 1" },
+        .{
+            "(SELECT a FROM t LIMIT 1) UNION ALL (SELECT k FROM dim)",
+            "SELECT * FROM (SELECT a FROM t LIMIT 1) UNION ALL SELECT k FROM dim",
+        },
+        .{
+            "SELECT a FROM t UNION ALL (SELECT k FROM dim ORDER BY k LIMIT 1) ORDER BY a LIMIT 2",
+            "SELECT * FROM (SELECT a FROM t UNION ALL SELECT * FROM (SELECT k FROM dim ORDER BY k LIMIT 1)) ORDER BY a LIMIT 2",
+        },
+        .{
+            "SELECT a FROM t UNION ALL (SELECT k FROM dim UNION ALL SELECT a FROM far)",
+            "SELECT a FROM t UNION ALL SELECT k FROM dim UNION ALL SELECT a FROM far",
+        },
+        .{
+            "(WITH x AS (SELECT a FROM t WHERE a > 1) SELECT a FROM x) UNION ALL (SELECT k FROM dim)",
+            "SELECT * FROM (SELECT a FROM (SELECT a FROM t WHERE a > 1) x) UNION ALL SELECT k FROM dim",
+        },
+        .{
+            "WITH x AS (SELECT a FROM t) (SELECT a FROM x) UNION ALL (SELECT a FROM x)",
+            "WITH x AS (SELECT a FROM t) SELECT a FROM x UNION ALL SELECT a FROM x",
+        },
+    }) |pair| {
+        errdefer std.debug.print("{s}\n", .{pair[0]});
+        try expect(pair[0], .{}, try explained(arena.allocator(), parse, pair[1], .{}));
+    }
+}
+
+test "plan: a form of SQL that can't be run says which one it is" {
+    for ([_]struct { []const u8, anyerror, []const u8 }{
+        .{ "SELECT DISTINCT ON (a) a, b FROM t", error.DistinctNotSupported, "DISTINCT ON" },
+        .{ "SELECT x.v FROM t, LATERAL (SELECT t.a AS v FROM dim) x", error.LateralNotSupported, "LATERAL" },
+        .{ "SELECT a FROM t INTERSECT ALL SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
+        .{ "SELECT a FROM t UNION BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
+        .{ "SELECT a FROM t UNION ALL BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY ROLLUP (a)", error.UnsupportedQuery, "ROLLUP" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY a, CUBE (b, d,)", error.UnsupportedQuery, "CUBE" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY GROUPING SETS ((a, b,), a, ())", error.UnsupportedQuery, "GROUPING SETS" },
+        .{ "SELECT * REPLACE (a + 1 AS a) FROM t", error.UnsupportedQuery, "REPLACE" },
+        .{ "SELECT * EXCLUDE a RENAME (b AS c) FROM t", error.UnsupportedQuery, "RENAME" },
+        .{ "SELECT * EXCLUDE (t.a) FROM t JOIN far USING (a)", error.UnsupportedQuery, "EXCLUDE of one table's column that USING joins" },
+        .{ "SELECT * EXCLUDE (far.a) FROM t JOIN far USING (a)", error.UnsupportedQuery, "EXCLUDE of one table's column that USING joins" },
+        .{ "SELECT * EXCLUDE (a, nope) FROM t", error.ColumnsExcludeMissing, "a column in the EXCLUDE list is not found: nope" },
+        .{ "SELECT x.* EXCLUDE (k) FROM t x JOIN dim ON x.a = k", error.ColumnsExcludeMissing, "is not found: k" },
+        .{ "SELECT * EXCLUDE (a, b, d, f) FROM t", error.ColumnsNoMatch, "no column is left" },
+        .{ "SELECT COLUMNS(* EXCLUDE (nope)) FROM t", error.ColumnsExcludeMissing, "is not found: nope" },
+        .{ "SELECT COLUMNS('^z') FROM t", error.ColumnsNoMatch, "no column matches COLUMNS(...)" },
+        .{ "SELECT COLUMNS('(') FROM t", error.InvalidRegex, "" },
+        .{ "SELECT max(COLUMNS('^a')) + min(COLUMNS('^a')) FROM t", error.ColumnsNotSupported, "once in each" },
+        .{ "SELECT max(COLUMNS(['a', 'b'])) FROM t", error.ColumnsNotSupported, "COLUMNS(...) is supported" },
+        .{ "SELECT COLUMNS(* RENAME (a AS c)) FROM t", error.ColumnsNotSupported, "COLUMNS(...) is supported" },
+        .{ "SELECT a FROM t WHERE COLUMNS(*) > 0", error.ColumnsNotSupported, "COLUMNS(...) is supported" },
+        .{ "SELECT a FROM t ORDER BY COLUMNS('^a')", error.ColumnsNotSupported, "COLUMNS(...) is supported" },
+        .{ "SELECT count(* EXCLUDE a) FROM t", error.SqlParseError, "" },
+        .{ "SELECT max(COLUMNS('^[ad]$')) AS m FROM t", error.DuplicateOutputColumn, "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const diag = try refusal(case[0], case[1]);
+        if (case[2].len == 0) continue;
+        const said = switch (diag.detail) {
+            .refused, .unsupported => |text| text,
+            else => return error.NoReason,
+        };
+        try t.expect(std.mem.indexOf(u8, said.get(), case[2]) != null);
+    }
+}
+
 test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },

@@ -35,6 +35,7 @@ const rules = [_]Rule{
             "core/expr/join_order.zig",
             "core/expr/parser.zig",
             "core/expr/parse_admit.zig",
+            "core/expr/regex.zig",
             "core/expr/sql_lower.zig",
             "core/expr/sql_names.zig",
             "core/expr/syntax.zig",

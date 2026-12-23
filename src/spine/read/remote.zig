@@ -19,6 +19,7 @@ const C = @import("../contract.zig");
 const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
+const Scratch = @import("scratch.zig").Scratch;
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
 const Strip = @import("strip.zig").Strip;
@@ -47,7 +48,7 @@ const Piece = struct {
 };
 const Request = struct { piece: *Piece, from: usize, len: usize };
 const Worker = struct {
-    scratch: Arena,
+    scratch: Scratch,
     /// The piece it is in, the row its next tile begins with, and the rows in the tile it has.
     n: ?usize = null,
     from: usize = 0,
@@ -260,7 +261,7 @@ const Remote = struct {
         } else |err| {
             p.state = .here; // nothing was handed out, so it can be decoded again
             if (err != error.OutOfMemory or r.mode != .alone) return err;
-            _ = w.scratch.reset(.free_all);
+            w.scratch.clear();
             if (r.dropOthers(p)) return null;
             if (p.strip) |s| return if (s.shrink()) null else err;
             if (p.bytes.len == 0) return err;
@@ -286,7 +287,7 @@ const Remote = struct {
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
         if (r.mode == .paused) {
-            _ = w.scratch.reset(.free_all);
+            w.scratch.clear();
             r.takeBack(w);
             w.n = null;
             return true;
@@ -303,7 +304,7 @@ const Remote = struct {
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
         const r = get(ctx);
         const w = &r.workers[id];
-        _ = w.scratch.reset(.free_all);
+        w.scratch.clear();
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
         const n = w.n orelse return null;

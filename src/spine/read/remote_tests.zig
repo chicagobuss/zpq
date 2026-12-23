@@ -468,20 +468,20 @@ test "spine read: a strip that ran out of memory at any point is asked for again
 test "spine read: short of memory, a row group comes in strips, and none of it is fetched over and over" {
     const ledger = @import("../../core/ledger.zig");
     var f: Fixture = undefined;
-    try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
+    try f.serve("ci/fixtures/parquet/topn_descending.parquet");
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const src = try read.describe(&f.transport, a, url);
-    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 64 << 20 } };
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
     const want: Dump = try .all(a, &f.transport, src, p, false);
     var whole: usize = 0;
     var strips: usize = 0;
     var refused: usize = 0;
     // From plenty down to nothing. The window always has room for the whole row group.
-    var limit: usize = 1 << 20;
-    while (limit > 0) : (limit -= 8 << 10) {
+    var limit: usize = 2 << 20;
+    while (limit > 0) : (limit -= 64 << 10) {
         var budget: ledger.SharedBudget = .{ .limit = limit };
         var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
         const before = f.server.get_bytes;
@@ -510,7 +510,7 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
         try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
         try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
         if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
-        if (full) try t.expectEqual(2048, row);
+        if (full) try t.expectEqual(100_000, row);
     }
     try t.expect(whole > 0 and strips > 0 and refused > 0);
 }

@@ -7,6 +7,7 @@ const P = @import("parquet.zig");
 const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
 const snapshot = @import("snapshot.zig");
+const Scratch = @import("scratch.zig").Scratch;
 const Arena = std.heap.ArenaAllocator;
 
 // Capture the identity of the mapping itself. Encoding fields as words avoids
@@ -23,7 +24,7 @@ const File = struct {
 };
 const Piece = struct { file: *const File, segment: Segment, group: P.RowGroup = undefined, csv: ?Batch = null };
 const Worker = struct {
-    scratch: Arena,
+    scratch: Scratch,
     n: usize = 0,
     from: usize = 0,
     offered: bool = true,
@@ -44,7 +45,7 @@ const Local = struct {
     fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
         const r = get(ctx);
         if (r.paused.load(.acquire)) {
-            _ = r.workers[id].scratch.reset(.free_all);
+            r.workers[id].scratch.clear();
             r.workers[id].offered = true;
             return true;
         }
@@ -60,7 +61,7 @@ const Local = struct {
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
         const r = get(ctx);
         const w = &r.workers[id];
-        _ = w.scratch.reset(.free_all);
+        w.scratch.clear();
         const done = w.offered;
         w.offered = true;
         if (fb.stop or done or r.closed.load(.acquire) or r.paused.load(.acquire)) return null;

@@ -389,6 +389,9 @@ pub const Range = union(enum) {
     text: Interval(Text),
 };
 
+/// Non-NULL values only. Borrowed key storage must outlive every reader and pump.
+pub const KeySet = union(enum) { all, none, range: Range, keys: Plain, membership: Membership };
+
 /// Intersect all cuts on a read, including repeated columns. Zero cuts
 /// impose no restriction. An empty key or position set selects no values.
 /// Only discard proven misses on a drop-safe edge.
@@ -397,7 +400,7 @@ pub const Range = union(enum) {
 pub const Cut = union(enum) {
     column: struct {
         id: Id,
-        set: union(enum) { all, none, range: Range, keys: Plain, membership: Membership },
+        set: KeySet,
         keep_null: bool, // none + true means IS NULL
     },
     /// Sorted unique coordinates within this pinned source, across paths.
@@ -515,7 +518,10 @@ pub const JoinTable = struct {
     /// removing NULLs. A set with one NULL and an empty set have no keys.
     build_empty: bool = false,
     build_has_null: bool = false,
-    membership: ?Membership = null,
+    /// Conservative set of possible equality matches for a single probe key.
+    /// Use none for no matchable keys and all when no safe restriction is known.
+    /// Neither describes SQL NOT IN on its own. Keep the two facts above.
+    key_set: KeySet = .all,
 };
 pub const Product = union(enum) { rows: StoredRows, groups: GroupTable, lookup: JoinTable };
 /// A result that needs all input seals a product for a later arm to read,
@@ -792,5 +798,19 @@ test "reader metadata travels with the bound source without granting replay" {
         std.debug.assert(bound_copy.opened.? == @as(*const anyopaque, &snapshot));
         std.debug.assert(!bound_copy.canReplayPinned());
         std.debug.assert((Source{ .name = "b", .schema = &.{} }).opened == null);
+    }
+}
+
+test "a sealed text build lends its key set directly to a column cut" {
+    comptime {
+        const table: JoinTable = .{
+            .rows = .{ .tiles = &.{} },
+            .index = "stub",
+            .key_set = .{ .keys = .{ .text = &.{ "", "tea" } } },
+        };
+        const cut: Cut = .{ .column = .{ .id = 7, .set = table.key_set, .keep_null = false } };
+        std.debug.assert(cut.column.set.keys.text[0].len == 0 and !cut.column.keep_null);
+        const unknown: JoinTable = .{ .rows = table.rows, .index = table.index };
+        std.debug.assert(unknown.key_set == .all);
     }
 }

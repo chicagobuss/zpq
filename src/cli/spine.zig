@@ -79,7 +79,7 @@ pub fn run(
     // Only a limit that somebody asks for may change what is written.
     const how: spine.parquet.Options = .{ .codec = options.codec, .cuts = .under(.{}, options.memory) };
     const attempt = if (to_stdout)
-        try toStdout(gpa, &q, options.format, how, diag)
+        try toStdout(gpa, io, &q, options.format, how, diag)
     else
         try toFile(gpa, io, &q, options.output.?, options.format, how, options.fsync, diag);
     if (options.summary) zpq.core.remote_url.stderrPrint("{{\"attempt\":{d}}}\n", .{attempt});
@@ -176,6 +176,7 @@ const FdTarget = struct {
 
 fn toStdout(
     gpa: std.mem.Allocator,
+    io: std.Io,
     q: *const spine.Query,
     format: Format,
     how: spine.parquet.Options,
@@ -183,14 +184,100 @@ fn toStdout(
 ) !usize {
     const fd = std.Io.File.stdout().handle;
     if (format != .parquet) return textTo(gpa, q, format, fd, diag);
-    // An empty file can be begun again when memory runs out, a pipe can't. Without that only the slowest attempt is sure.
+    // An empty file can be begun again when memory runs out, a pipe can't.
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
-    var dst: FdTarget = .{ .fd = fd, .seekable = empty };
+    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty);
+    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io));
+}
+
+fn parquetTo(gpa: std.mem.Allocator, q: *const spine.Query, how: spine.parquet.Options, fd: zpq.local_fs.fd_t, seekable: bool) !usize {
+    var dst: FdTarget = .{ .fd = fd, .seekable = seekable };
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
     file.options = how;
     defer file.deinit();
     return q.run(gpa, file.sink());
 }
+
+/// Without a place aside, or with too little room there, only the attempt is left that is sure to come through. It has
+/// one worker.
+fn toPipe(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    q: *const spine.Query,
+    how: spine.parquet.Options,
+    fd: zpq.local_fs.fd_t,
+    place: ?Aside,
+) !usize {
+    if (place) |aside| {
+        defer aside.close(io);
+        if (parquetTo(gpa, q, how, aside.out, true)) |attempt| {
+            try aside.copyTo(gpa, fd);
+            return attempt;
+        } else |err| if (err != error.NoSpaceLeft) return err;
+    }
+    return parquetTo(gpa, q, how, fd, false);
+}
+
+/// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
+/// it, so nothing stays behind however zpq ends. Windows can't do that and removes it at the end.
+const Aside = struct {
+    out: zpq.local_fs.fd_t,
+    in: zpq.local_fs.fd_t,
+    named: ?Name = null,
+
+    const setops = zpq.engine.setops;
+    const Name = struct {
+        dir: []const u8,
+        file: []const u8,
+        arena: std.heap.ArenaAllocator,
+
+        fn remove(name: Name, io: std.Io) void {
+            zpq.local_fs.removeFile(name.file);
+            std.Io.Dir.cwd().deleteDir(io, name.dir) catch {};
+            name.arena.deinit();
+        }
+    };
+
+    fn open(gpa: std.mem.Allocator, io: std.Io) ?Aside {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        return make(&arena, io) catch {
+            arena.deinit();
+            return null;
+        };
+    }
+
+    fn make(arena: *std.heap.ArenaAllocator, io: std.Io) !Aside {
+        const a = arena.allocator();
+        const dir = try setops.scratchDirPath(a, &.{}, null, ".zpq-pipe-");
+        const file = try std.fs.path.join(a, &.{ dir, "out.parquet" });
+        try setops.createScratch(io, dir);
+        errdefer std.Io.Dir.cwd().deleteDir(io, dir) catch {};
+        const out = try zpq.local_fs.createNewFile(file);
+        errdefer zpq.local_fs.removeFile(file);
+        errdefer zpq.local_fs.close(out);
+        const in = try zpq.local_fs.openRead(file);
+        const name: Name = .{ .dir = dir, .file = file, .arena = arena.* };
+        if (@import("builtin").os.tag == .windows) return .{ .out = out, .in = in, .named = name };
+        name.remove(io);
+        return .{ .out = out, .in = in };
+    }
+
+    fn close(aside: Aside, io: std.Io) void {
+        zpq.local_fs.close(aside.in);
+        zpq.local_fs.close(aside.out);
+        if (aside.named) |name| name.remove(io);
+    }
+
+    fn copyTo(aside: Aside, gpa: std.mem.Allocator, fd: zpq.local_fs.fd_t) !void {
+        const buffer = try gpa.alloc(u8, 1 << 20);
+        defer gpa.free(buffer);
+        while (true) {
+            const n = try zpq.local_fs.read(aside.in, buffer);
+            if (n == 0) return;
+            try zpq.local_fs.writeAll(fd, buffer[0..n]);
+        }
+    }
+};
 
 fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag) !usize {
     var buffer: [4096]u8 = undefined;
@@ -229,15 +316,53 @@ fn toFile(
     defer publication.abort();
     _ = try publication.prepare(io, path, inputs.items);
     const fd = publication.fd orelse return error.BadOutputUrl;
-    const attempt = if (format == .parquet) blk: {
-        var dst: FdTarget = .{ .fd = fd, .seekable = true };
-        var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
-        file.options = how;
-        defer file.deinit();
-        break :blk try q.run(gpa, file.sink());
-    } else try textTo(gpa, q, format, fd, diag);
+    const attempt = if (format == .parquet) try parquetTo(gpa, q, how, fd, true) else try textTo(gpa, q, format, fd, diag);
     try publication.commit(io);
     return attempt;
+}
+
+test "spine cli: Parquet for a pipe is made aside, by several workers, and without room there by one" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { []const u8, bool }{
+        .{ "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' GROUP BY k", true },
+        .{ "SELECT i + 1 AS i, k FROM 'ci/fixtures/parquet/group_order.parquet'", true },
+        .{ "SELECT * FROM 'ci/fixtures/parquet/group_order.parquet' WHERE i > 100", true },
+        .{ "SELECT * FROM 'ci/fixtures/parquet/group_order.parquet'", false },
+    }, 0..) |case, n| {
+        const sql, const gains = case;
+        var q: spine.Query = undefined;
+        try q.init(std.testing.allocator, sql, .{ .workers = 3, .memory = 1 << 30, .copies = true, .all_workers = true }, null, null);
+        defer q.deinit();
+        try std.testing.expectEqual(gains, q.gainsFromAttempts());
+        var files: [3][]const u8 = undefined;
+        for (&files, 0..) |*bytes, way| {
+            const path = try std.fmt.allocPrint(a, "{s}/{d}-{d}.parquet", .{ dir, n, way });
+            {
+                const fd = try zpq.local_fs.createNewFile(path);
+                defer zpq.local_fs.close(fd);
+                const place: ?Aside = switch (way) {
+                    0 => null,
+                    1 => Aside.open(std.testing.allocator, io) orelse return error.TestUnexpectedResult,
+                    else => if (@import("builtin").os.tag != .linux) null else full: {
+                        const aside = Aside.open(std.testing.allocator, io) orelse return error.TestUnexpectedResult;
+                        zpq.local_fs.close(aside.out);
+                        break :full .{ .in = aside.in, .out = try zpq.local_fs.createFile("/dev/full") };
+                    },
+                };
+                const attempt = try toPipe(std.testing.allocator, io, &q, .{}, fd, place);
+                try std.testing.expectEqual(if (way == 1) 0 else q.plan.attempts.len - 1, attempt);
+            }
+            bytes.* = try zpq.local_fs.readFile(a, path);
+        }
+        try std.testing.expectEqualSlices(u8, files[0], files[1]);
+        try std.testing.expectEqualSlices(u8, files[0], files[2]);
+    }
 }
 
 test "spine cli: collectInputs uses name when paths is empty" {

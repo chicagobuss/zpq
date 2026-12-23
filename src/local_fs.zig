@@ -677,6 +677,14 @@ pub fn writeSegments(fd: fd_t, segments: []const []const u8) error{ WriteFailed,
     }
 }
 
+/// Read on from `fd`'s position: how many bytes, and 0 at the end.
+pub fn read(fd: fd_t, buf: []u8) !usize {
+    if (builtin.os.tag != .windows) return posix.read(fd, buf);
+    var n: u32 = 0;
+    if (!win.ReadFile(fd, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), &n, null).toBool()) return error.ReadFailed;
+    return n;
+}
+
 /// Read a whole file into an `allocator`-owned buffer. A missing file is `error.FileNotFound`, which fixture-reading
 /// tests turn into a skip.
 pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -687,8 +695,7 @@ pub fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         errdefer allocator.free(buf);
         var off: usize = 0;
         while (off < buf.len) {
-            var n: u32 = 0;
-            if (!win.ReadFile(fd, buf[off..].ptr, @intCast(@min(buf.len - off, std.math.maxInt(u32))), &n, null).toBool()) return error.ReadFailed;
+            const n = try read(fd, buf[off..]);
             if (n == 0) return error.ShortRead;
             off += n;
         }

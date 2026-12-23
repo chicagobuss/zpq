@@ -1,7 +1,12 @@
 //! Compile the boundaries without linking the CLI.
 const std = @import("std");
 pub const contract = @import("spine/contract.zig");
+pub const drive = @import("spine/drive.zig");
 pub const Wire = @import("core/wire.zig").Wire;
+
+test {
+    _ = drive;
+}
 
 test "spine contracts and checked tile dispatch" {
     const C = contract;

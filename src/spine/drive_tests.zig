@@ -1,0 +1,611 @@
+//! The driver against a reader and steps small enough to see through: one column of integers, segments given as lists.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const drive = @import("drive.zig");
+const spawn = @import("../core/spawn.zig");
+const blocking = @import("../core/blocking.zig");
+const store = @import("stage.zig").store;
+
+const none = std.math.maxInt(usize);
+
+// ---- the plan ----
+
+fn noProgram(_: *const anyopaque, _: c.Id, _: c.Tile, _: c.Lease) anyerror!c.Column {
+    return error.UnknownExpression;
+}
+
+const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = noProgram };
+const schema: c.Schema = &.{.{ .name = "n", .ty = .int }};
+const sources = [_]c.Source{ .{ .name = "a", .schema = schema }, .{ .name = "b", .schema = schema } };
+const bound: c.Bound = .{ .sources = &sources, .relations = &.{}, .evaluator = evaluator, .root = 0 };
+
+/// Steps the plans below pick from. `rows` hands every row on `times` over, `sort` hands rows out in order up to a
+/// limit, `group` adds them up.
+const steps = [_]c.Step{
+    read(0, 0), //                                                 0
+    read(0, 2), //                                                 1: with two pumps
+    read(1, 0), //                                                 2
+    step(.{ .rows = .{} }, &.{}), //                               3
+    step(.{ .sort = .{} }, &.{}), //                               4
+    step(.{ .sort = .{ .limit = 5 } }, &.{}), //                   5
+    step(.{ .group = .{ .keys = &.{}, .calls = &.{} } }, &.{}), // 6
+    step(.{ .sort = .{} }, &.{.{ .producer = 6, .mode = .sealed }}), // 7
+};
+
+fn step(op: c.Step.Op, inputs: []const c.Input) c.Step {
+    return .{ .relation = 0, .inputs = inputs, .schema = schema, .op = op };
+}
+
+fn read(source: c.Id, jobs: usize) c.Step {
+    return step(.{ .read = .{ .source = source, .columns = &.{0}, .window = .{ .jobs = jobs } } }, &.{});
+}
+
+const Shape = []const c.Phase;
+const in_order: Shape = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 4 }};
+const limited: Shape = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 5 }};
+const limited_with_pumps: Shape = &.{.{ .arms = &.{.{ .read = 1, .steps = &.{3} }}, .into = 5 }};
+const both_files: Shape = &.{.{ .arms = &.{ .{ .read = 0, .steps = &.{3} }, .{ .read = 2, .steps = &.{} } }, .into = 5 }};
+const summed: Shape = &.{
+    .{ .arms = &.{.{ .read = 0, .steps = &.{3} }}, .into = 6 },
+    .{ .arms = &.{.{ .read = 6, .steps = &.{} }}, .into = 4 },
+};
+
+fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt {
+    return .{
+        .steps = &steps,
+        .phases = phases,
+        .root = phases[phases.len - 1].into,
+        .workers = workers,
+        .budget = .{ .peak = 1 << 20 },
+        .edges = edges,
+    };
+}
+
+// ---- the disk ----
+
+const Piece = union(enum) { rows: []const i64, damage };
+const File = []const []const Piece;
+
+const Disk = struct {
+    files: []const File,
+    /// A worker further ahead of the oldest open segment than this waits, as one does whose memory credit is not free.
+    window: usize = none,
+    opened: std.atomic.Value(u32) = .init(0),
+    pumps_ended: std.atomic.Value(u32) = .init(0),
+    /// Workers that hold a tile, and the most there have been since the last pause ended.
+    holding: std.atomic.Value(u32) = .init(0),
+    most_after_pause: std.atomic.Value(u32) = .init(0),
+
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, _: c.Feedback) anyerror!c.Reader {
+        const disk: *Disk = @ptrCast(@alignCast(ctx.?));
+        _ = disk.opened.fetchAdd(1, .monotonic);
+        const input = try lease.allocator.create(Input);
+        errdefer lease.allocator.destroy(input);
+        const lanes = try lease.allocator.alloc(Input.Lane, workers);
+        errdefer lease.allocator.free(lanes);
+        @memset(lanes, .{});
+        const file = disk.files[plan.source];
+        std.debug.assert(std.mem.eql(u8, source.name, sources[plan.source].name));
+        const closed = try lease.allocator.alloc(bool, file.len);
+        @memset(closed, false);
+        input.* = .{ .disk = disk, .file = file, .lease = lease, .lanes = lanes, .done = closed };
+        return .{ .ctx = input, .vtable = if (plan.window.jobs > 0) &with_pump else &without };
+    }
+
+    const without: c.Reader.VTable = .{
+        .segment = Input.segment,
+        .nextTile = Input.nextTile,
+        .pause = Input.pause,
+        .close = Input.close,
+        .deinit = Input.deinit,
+    };
+    const with_pump = with: {
+        var v = without;
+        v.pump = Input.pump;
+        break :with v;
+    };
+};
+
+const Input = struct {
+    disk: *Disk,
+    file: File,
+    lease: c.Lease,
+    lanes: []Lane,
+    lock: std.Io.Mutex = .init,
+    done: []bool, // by segment, under the lock
+    state: std.atomic.Value(u32) = .init(running),
+    resumed: bool = false,
+
+    const running = 0;
+    const paused = 1;
+    const over = 2;
+    const Lane = struct {
+        segment: ?usize = null,
+        piece: usize = 0,
+        row: u64 = 0,
+        buffer: [8]i64 = undefined,
+        column: [1]c.Column = undefined,
+        holds: bool = false,
+    };
+
+    fn of(ctx: *anyopaque) *Input {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn segment(ctx: *anyopaque, worker: usize, n: usize, from_row: u64) anyerror!bool {
+        const in = of(ctx);
+        std.debug.assert(in.state.load(.acquire) != over);
+        if (n >= in.file.len) return false;
+        const lane = &in.lanes[worker];
+        lane.* = .{ .segment = n };
+        while (lane.row < from_row) : (lane.piece += 1) lane.row += in.file[n][lane.piece].rows.len;
+        std.debug.assert(lane.row == from_row);
+        return true;
+    }
+
+    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) anyerror!?c.Offer {
+        const in = of(ctx);
+        const lane = &in.lanes[worker];
+        in.giveBack(lane);
+        const n = lane.segment orelse return null;
+        while (in.state.load(.acquire) == running and !feedback.stop and in.oldest() +| in.disk.window < n)
+            std.Thread.yield() catch {};
+        if (feedback.stop or lane.piece == in.file[n].len) {
+            in.finished(n);
+            lane.segment = null;
+            return null;
+        }
+        if (in.state.load(.acquire) != running) return null;
+        defer lane.piece += 1;
+        switch (in.file[n][lane.piece]) {
+            .damage => return error.DamagedPage,
+            .rows => |rows| {
+                @memcpy(lane.buffer[0..rows.len], rows);
+                defer lane.row += rows.len;
+                lane.holds = true;
+                const now = in.disk.holding.fetchAdd(1, .monotonic) + 1;
+                if (in.resumed) _ = in.disk.most_after_pause.fetchMax(now, .monotonic);
+                lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
+                return .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } };
+            },
+        }
+    }
+
+    /// What was lent is gone: a step that kept it instead of copying it reads nonsense.
+    fn giveBack(in: *Input, lane: *Lane) void {
+        if (!lane.holds) return;
+        lane.holds = false;
+        @memset(&lane.buffer, -999);
+        _ = in.disk.holding.fetchSub(1, .monotonic);
+    }
+
+    fn oldest(in: *Input) usize {
+        in.lock.lockUncancelable(blocking.io);
+        defer in.lock.unlock(blocking.io);
+        return std.mem.indexOfScalar(bool, in.done, false) orelse in.done.len;
+    }
+
+    fn finished(in: *Input, n: usize) void {
+        in.lock.lockUncancelable(blocking.io);
+        defer in.lock.unlock(blocking.io);
+        in.done[n] = true;
+    }
+
+    fn pump(ctx: *anyopaque) void {
+        const in = of(ctx);
+        while (in.state.load(.acquire) == running) std.Thread.yield() catch {};
+        _ = in.disk.pumps_ended.fetchAdd(1, .monotonic);
+    }
+
+    fn pause(ctx: *anyopaque, on: bool) void {
+        const in = of(ctx);
+        std.debug.assert(in.state.load(.acquire) == @as(u32, if (on) running else paused));
+        in.resumed = !on;
+        in.state.store(if (on) paused else running, .release);
+    }
+
+    fn close(ctx: *anyopaque) void {
+        of(ctx).state.store(over, .release);
+    }
+
+    fn deinit(ctx: *anyopaque) void {
+        const in = of(ctx);
+        for (in.lanes) |*lane| in.giveBack(lane);
+        in.lease.allocator.free(in.lanes);
+        in.lease.allocator.free(in.done);
+        in.lease.allocator.destroy(in);
+    }
+};
+
+// ---- the steps ----
+
+/// What the steps do in a test, and what the driver did with them.
+const Bench = struct {
+    disk: Disk,
+    times: usize = 1,
+    /// The group step answers `tight` from this row on, until a pause has come.
+    tight_after: usize = none,
+    /// How it fails, in the first `failing` attempts.
+    failing: u32 = 0,
+    failure: union(enum) { none, not_proven, out_of_memory } = .none,
+    attempts: std.atomic.Value(u32) = .init(0),
+    live: std.atomic.Value(u32) = .init(0),
+    most_live: u32 = 0,
+    out: Out = .{},
+
+    /// The last test's bench: a step is started from its plan alone, so it finds its settings here.
+    var current: *Bench = undefined;
+
+    fn start(plan: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, _: c.Evaluator) anyerror!c.Store {
+        const bench = current;
+        const made = switch (plan.op) {
+            .rows => try Repeat.create(lease.allocator, workers, bench.times),
+            .sort => |sort| try InOrder.create(lease.allocator, workers, sort.limit orelse none),
+            .group => try Sum.create(lease.allocator, workers, bench),
+            else => return error.Unsupported,
+        };
+        bench.most_live = @max(bench.most_live, bench.live.fetchAdd(1, .monotonic) + 1);
+        return made;
+    }
+
+    fn run(bench: *Bench, attempts: []const c.Attempt) !void {
+        current = bench;
+        bench.disk.opened = .init(0);
+        bench.live = .init(0);
+        bench.attempts = .init(0);
+        bench.out.rows.clearRetainingCapacity();
+        const plan: c.Plan = .{ .bound = &bound, .attempts = attempts };
+        var r: c.Run = .{ .plan = &plan };
+        const host: drive.Host = .{
+            .allocator = std.testing.allocator,
+            .open = Disk.open,
+            .transport = &bench.disk,
+            .start = start,
+        };
+        defer std.testing.expectEqual(0, bench.live.load(.monotonic)) catch unreachable;
+        try drive.run(host, &r, bench.out.sink());
+    }
+};
+
+const Out = struct {
+    rows: std.ArrayList(i64) = .empty,
+    staged: bool = true,
+    writes: usize = none, // how many succeed
+
+    fn sink(out: *Out) c.Sink {
+        return .{ .ctx = out, .staged = out.staged, .write = write, .commit = commit, .abort = abort };
+    }
+    fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
+        const out: *Out = @ptrCast(@alignCast(ctx));
+        if (out.writes == 0) return error.NoSpaceLeft;
+        if (out.writes != none) out.writes -= 1;
+        try out.rows.appendSlice(std.testing.allocator, offer.tile.columns[0].data.int);
+    }
+    fn commit(_: *anyopaque) anyerror!void {}
+    fn abort(ctx: *anyopaque) void {
+        const out: *Out = @ptrCast(@alignCast(ctx));
+        if (out.staged) out.rows.clearRetainingCapacity();
+    }
+};
+
+/// Hands every tile on `times` over, one reply each, as a probe does with its matches.
+const Repeat = struct {
+    gpa: std.mem.Allocator,
+    workers: []Worker,
+
+    pub const Worker = struct {
+        times: usize,
+        left: usize = 0,
+        input: c.Tile = undefined,
+        given: u64 = 0,
+
+        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+            if (input.first == 0) w.given = 0;
+            w.input = input;
+            w.left = w.times;
+            return w.more();
+        }
+        pub fn more(w: *Worker) !c.Reply {
+            if (w.left == 0) return .{};
+            w.left -= 1;
+            var out = w.input;
+            out.first = w.given;
+            w.given += out.len;
+            return .{ .output = .{ .tile = out }, .flow = if (w.left > 0) .more else .{ .next = .{} } };
+        }
+    };
+
+    fn create(gpa: std.mem.Allocator, workers: usize, times: usize) !c.Store {
+        const s = try gpa.create(Repeat);
+        errdefer gpa.destroy(s);
+        s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers) };
+        @memset(s.workers, .{ .times = times });
+        return store(Repeat, s);
+    }
+    pub fn seal(_: *Repeat) !c.Outcome {
+        return .streamed;
+    }
+    pub fn deinit(s: *Repeat) void {
+        s.gpa.free(s.workers);
+        s.gpa.destroy(s);
+        _ = Bench.current.live.fetchSub(1, .monotonic);
+    }
+};
+
+/// Hands rows out in the order of the segments, as soon as all before them are out, and stops at a limit.
+const InOrder = struct {
+    gpa: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    workers: []Worker,
+    lock: std.Io.Mutex = .init,
+    segments: std.ArrayList(Segment) = .empty,
+    head: usize = 0,
+    left: usize,
+    emitting: bool = false,
+
+    const Segment = struct { tiles: std.ArrayList([]const i64) = .empty, sent: usize = 0, ended: bool = false };
+
+    pub const Worker = struct {
+        shared: *InOrder = undefined,
+        column: [1]c.Column = undefined,
+        emitting: bool = false,
+
+        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+            const s = w.shared;
+            s.lock.lockUncancelable(blocking.io);
+            defer s.lock.unlock(blocking.io);
+            const a = s.arena.allocator();
+            const mine = try s.at(input.segment);
+            try mine.tiles.append(a, try a.dupe(i64, input.columns[0].data.int));
+            return s.handOut(w);
+        }
+        pub fn end(w: *Worker, segment: u64) !c.Reply {
+            const s = w.shared;
+            s.lock.lockUncancelable(blocking.io);
+            defer s.lock.unlock(blocking.io);
+            (try s.at(segment)).ended = true;
+            return s.handOut(w);
+        }
+        pub fn more(w: *Worker) !c.Reply {
+            const s = w.shared;
+            s.lock.lockUncancelable(blocking.io);
+            defer s.lock.unlock(blocking.io);
+            return s.handOut(w);
+        }
+    };
+
+    fn at(s: *InOrder, segment: u64) !*Segment {
+        while (s.segments.items.len <= segment) try s.segments.append(s.arena.allocator(), .{});
+        return &s.segments.items[@intCast(segment)];
+    }
+
+    /// One worker at a time hands out: whoever finds rows that are next and nobody at it. The others leave theirs here.
+    fn handOut(s: *InOrder, w: *Worker) c.Reply {
+        if (w.emitting) {
+            w.emitting = false;
+            s.emitting = false;
+        }
+        if (s.emitting) return .{};
+        while (s.left > 0 and s.head < s.segments.items.len) {
+            const segment = &s.segments.items[s.head];
+            if (segment.sent < segment.tiles.items.len) {
+                const rows = segment.tiles.items[segment.sent];
+                const given = rows[0..@min(rows.len, s.left)];
+                segment.sent += 1;
+                s.left -= given.len;
+                w.column = .{.{ .data = .{ .int = given } }};
+                w.emitting = true;
+                s.emitting = true;
+                return .{ .output = .{ .tile = .{ .columns = &w.column, .len = given.len } }, .flow = .more };
+            }
+            if (!segment.ended) break;
+            s.head += 1;
+        }
+        return .{ .enough = if (s.left == 0) s.head else null };
+    }
+
+    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize) !c.Store {
+        const s = try gpa.create(InOrder);
+        errdefer gpa.destroy(s);
+        s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = try gpa.alloc(Worker, workers), .left = limit };
+        @memset(s.workers, .{ .shared = s });
+        return store(InOrder, s);
+    }
+    pub fn seal(_: *InOrder) !c.Outcome {
+        return .streamed;
+    }
+    pub fn deinit(s: *InOrder) void {
+        s.arena.deinit();
+        s.gpa.free(s.workers);
+        s.gpa.destroy(s);
+        _ = Bench.current.live.fetchSub(1, .monotonic);
+    }
+};
+
+/// Adds everything up in two rounds of draining: first every worker hands in, then the first one adds.
+const Sum = struct {
+    gpa: std.mem.Allocator,
+    workers: []Worker,
+    bench: *Bench,
+    fails: bool,
+    rows: std.atomic.Value(usize) = .init(0),
+    handed_in: std.atomic.Value(u32) = .init(0),
+    total: [1]i64 = .{0},
+    column: [1]c.Column = undefined,
+
+    pub const Worker = struct {
+        shared: *Sum,
+        n: usize,
+        sum: i64 = 0,
+        round: u32 = 0,
+        ballast: []u8 = &.{},
+
+        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+            const s = w.shared;
+            for (input.columns[0].data.int) |v| w.sum += v;
+            const before = s.rows.fetchAdd(input.len, .monotonic);
+            if (s.fails) switch (s.bench.failure) {
+                .none => {},
+                .not_proven => return .{ .flow = .{ .not_proven = .proof } },
+                .out_of_memory => {
+                    w.ballast = try s.gpa.alloc(u8, 2 << 20);
+                },
+            };
+            return .{ .tight = before + input.len > s.bench.tight_after };
+        }
+        pub fn drain(w: *Worker) !c.Reply {
+            const s = w.shared;
+            w.round += 1;
+            if (w.round == 1) {
+                _ = s.handed_in.fetchAdd(1, .monotonic);
+                return .{ .flow = .more };
+            }
+            std.debug.assert(s.handed_in.load(.monotonic) == s.workers.len);
+            if (w.n == 0) for (s.workers) |other| {
+                s.total[0] += other.sum;
+            };
+            return .{};
+        }
+    };
+
+    fn create(gpa: std.mem.Allocator, workers: usize, bench: *Bench) !c.Store {
+        const s = try gpa.create(Sum);
+        errdefer gpa.destroy(s);
+        const fails = bench.attempts.fetchAdd(1, .monotonic) < bench.failing;
+        s.* = .{ .gpa = gpa, .workers = try gpa.alloc(Worker, workers), .bench = bench, .fails = fails };
+        for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n };
+        return store(Sum, s);
+    }
+    pub fn seal(s: *Sum) !c.Outcome {
+        s.column = .{.{ .data = .{ .int = &s.total } }};
+        return .{ .sealed = .{ .groups = .{ .ctx = s, .len = 1, .gather = gather } } };
+    }
+    fn gather(ctx: *const anyopaque, indices: []const usize, _: c.Lease) anyerror!c.Tile {
+        const s: *const Sum = @ptrCast(@alignCast(ctx));
+        std.debug.assert(indices.len == 1 and indices[0] == 0);
+        return .{ .columns = &s.column, .len = 1 };
+    }
+    pub fn deinit(s: *Sum) void {
+        s.gpa.free(s.workers);
+        s.gpa.destroy(s);
+        _ = Bench.current.live.fetchSub(1, .monotonic);
+    }
+};
+
+// ---- the tests ----
+
+const each_worker_count = [_]usize{ 1, 3, 8 };
+
+fn rowsOf(comptime rows: []const i64) Piece {
+    return .{ .rows = rows };
+}
+
+/// Six segments, one of them empty: 1 to 12.
+const numbers: File = &.{
+    &.{ rowsOf(&.{ 1, 2 }), rowsOf(&.{3}) },
+    &.{rowsOf(&.{4})},
+    &.{},
+    &.{ rowsOf(&.{ 5, 6, 7 }), rowsOf(&.{ 8, 9 }) },
+    &.{rowsOf(&.{10})},
+    &.{ rowsOf(&.{11}), rowsOf(&.{12}) },
+};
+
+/// Repeat what depends on how threads interleave.
+fn often(bench: *Bench, attempts: []const c.Attempt, want: anyerror![]const i64) !void {
+    defer bench.out.rows.deinit(std.testing.allocator);
+    for (0..200) |_| {
+        const ran = bench.run(attempts);
+        if (want) |rows| {
+            try ran;
+            try std.testing.expectEqualSlices(i64, rows, bench.out.rows.items);
+        } else |err| try std.testing.expectError(err, ran);
+        try std.testing.expectEqual(0, bench.disk.holding.load(.monotonic));
+    }
+}
+
+test "rows come out in the order of the file with any number of workers" {
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .window = 2 } };
+        try often(&bench, &.{attemptOf(in_order, workers, &.{})}, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+        bench = .{ .disk = .{ .files = &.{numbers} }, .times = 2 };
+        try often(&bench, &.{attemptOf(limited, workers, &.{})}, &.{ 1, 2, 1, 2, 3 });
+    }
+}
+
+test "a damaged page after a LIMIT is never an error, and one before it always is" {
+    const later: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{ rowsOf(&.{ 3, 4, 5 }), .damage }, &.{.damage}, &.{.damage} };
+    const earlier: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{ rowsOf(&.{ 3, 4 }), .damage }, &.{rowsOf(&.{ 5, 6 })}, &.{.damage} };
+    for (each_worker_count) |workers| for ([_]Shape{ limited, limited_with_pumps }) |shape| {
+        for ([_]usize{ 1, none }) |window| {
+            var bench: Bench = .{ .disk = .{ .files = &.{later}, .window = window } };
+            try often(&bench, &.{attemptOf(shape, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+            bench = .{ .disk = .{ .files = &.{earlier}, .window = window } };
+            try often(&bench, &.{attemptOf(shape, workers, &.{})}, error.DamagedPage);
+        }
+    };
+}
+
+test "a row that cannot be written is an error even when the LIMIT is met" {
+    for (each_worker_count) |workers| for (0..2) |writes| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        for (0..200) |_| {
+            bench.out.writes = writes;
+            try std.testing.expectError(error.NoSpaceLeft, bench.run(&.{attemptOf(limited, workers, &.{})}));
+        }
+    };
+}
+
+test "the second file is numbered after the first, and not opened when the first was enough" {
+    const four: File = &.{ &.{rowsOf(&.{ 1, 2, 3 })}, &.{}, &.{rowsOf(&.{4})} };
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{ four, numbers } } };
+        try often(&bench, &.{attemptOf(both_files, workers, &.{})}, &.{ 1, 2, 3, 4, 1 });
+        try std.testing.expectEqual(2, bench.disk.opened.load(.monotonic));
+        bench = .{ .disk = .{ .files = &.{ numbers, &.{&.{.damage}} } } };
+        try often(&bench, &.{attemptOf(both_files, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+        try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
+    }
+}
+
+test "a keeper short of memory gets its workers one after another, and no row is lost or counted twice" {
+    for (each_worker_count) |workers| for (0..13) |tight_after| for ([_]usize{ 1, none }) |window| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .window = window }, .tight_after = tight_after, .times = 3 };
+        try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78 * 3});
+        try std.testing.expect(bench.disk.most_after_pause.load(.monotonic) <= 1);
+    };
+}
+
+test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {
+    const edges: []const c.Edge = &.{ .{ .reason = .proof, .target = 1 }, .{ .reason = .capacity, .target = 1 } };
+    for (each_worker_count) |workers| {
+        const attempts = [_]c.Attempt{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
+        for ([_]@FieldType(Bench, "failure"){ .not_proven, .out_of_memory }, [_]anyerror{ error.NotProven, error.ExceededMemoryBudget }) |failure, err| {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .failing = 1, .failure = failure };
+            try often(&bench, &attempts, &.{78});
+            bench = .{ .disk = .{ .files = &.{numbers} }, .failing = 2, .failure = failure };
+            try often(&bench, &attempts, err);
+        }
+        var bench: Bench = .{ .disk = .{ .files = &.{&.{ &.{rowsOf(&.{1})}, &.{.damage} }} } };
+        try often(&bench, &attempts, error.DamagedPage);
+        try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
+    }
+}
+
+test "the answer is the same when only some threads start, or none" {
+    defer spawn.resetFailure();
+    for ([_]Shape{ in_order, limited, limited_with_pumps, summed }) |shape| for (0..5) |started| {
+        const want: []const i64 = if (shape.ptr == summed.ptr) &.{78} else if (shape.ptr == in_order.ptr)
+            &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }
+        else
+            &.{ 1, 2, 3, 4, 5 };
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .window = 1 } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        for (0..50) |_| {
+            spawn.injectFailureAfter(started);
+            try bench.run(&.{attemptOf(shape, 3, &.{})});
+            try std.testing.expectEqualSlices(i64, want, bench.out.rows.items);
+        }
+    };
+}

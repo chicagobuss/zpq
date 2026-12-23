@@ -126,6 +126,10 @@ pub const Address = struct {
     pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
         return w.writeAll(self.public);
     }
+
+    pub fn jsonStringify(self: Address, jws: anytype) !void {
+        try jws.write(self.public);
+    }
 };
 
 /// One line for each store: its objects. The first store that owns a name gets it.

@@ -981,4 +981,63 @@ test "Azure Blob: MetaCache isolates same-blob snapshots and current version eve
             try testing.expectEqual(step.sum, aggInt(res.aggregate.output.aggs[1].value));
         }
     }
+
+    // Two refreshed SAS links to the same blob (different expiry and signature) must share ONE MetaCache entry
+    // (304 Not Modified, zero additional GETs), while different snapshots or versionids never share an entry.
+    {
+        const sas_a = "sv=2023-11-03&se=2026-01-01T00:00:00Z&sp=r&sig=SIG_ALPHA";
+        const sas_b = "sv=2023-11-03&se=2026-01-02T00:00:00Z&sp=r&sig=SIG_BETA";
+        const url_a = base ++ "?" ++ sas_a;
+        const url_b = base ++ "?" ++ sas_b;
+        const snap1_sas_a = base ++ "?snapshot=" ++ snap1_ts ++ "&" ++ sas_a;
+        const snap2_sas_b = base ++ "?snapshot=" ++ snap2_ts ++ "&" ++ sas_b;
+
+        var b1: [512]u8 = undefined;
+        var b2: [512]u8 = undefined;
+        var b3: [512]u8 = undefined;
+        var b4: [512]u8 = undefined;
+        try testing.expectEqualStrings((try s3.Url.parse(url_a)).cacheBucket(&b1), (try s3.Url.parse(url_b)).cacheBucket(&b2));
+        try testing.expect(!std.mem.eql(u8, (try s3.Url.parse(url_a)).cacheBucket(&b1), (try s3.Url.parse(snap1_sas_a)).cacheBucket(&b3)));
+        try testing.expect(!std.mem.eql(u8, (try s3.Url.parse(snap1_sas_a)).cacheBucket(&b3), (try s3.Url.parse(snap2_sas_b)).cacheBucket(&b4)));
+        try testing.expectEqualStrings(
+            (try s3.Url.parse(base ++ "?snapshot=" ++ snap1_ts)).cacheBucket(&b1),
+            (try s3.Url.parse(snap1_sas_a)).cacheBucket(&b2),
+        );
+
+        var cache: meta_cache_mod.MetaCache = undefined;
+        cache.init(gpa, 16);
+        defer cache.deinit();
+        const sas_env = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+        const ctx: types.Context = .{
+            .gpa = gpa,
+            .env = .{ .block = .{ .slice = &sas_env } },
+            .io = testing.io,
+            .meta_cache = &cache,
+        };
+
+        fake.auth_mode = .sas;
+        fake.expected_sas = sas_a;
+        {
+            var r1 = try engine.runQuery(ctx, try test_query.queryArgs(a, .{
+                .inputs = &.{url_a},
+                .aggregate = "count(*) AS n",
+            }));
+            defer r1.deinit(gpa);
+            try testing.expectEqual(@as(i128, 1), aggInt(r1.aggregate.output.aggs[0].value));
+        }
+        const gets_after_first = fake.gets;
+        const not_mod_before = fake.not_modifieds;
+
+        fake.expected_sas = sas_b;
+        {
+            var r2 = try engine.runQuery(ctx, try test_query.queryArgs(a, .{
+                .inputs = &.{url_b},
+                .aggregate = "count(*) AS n",
+            }));
+            defer r2.deinit(gpa);
+            try testing.expectEqual(@as(i128, 1), aggInt(r2.aggregate.output.aggs[0].value));
+        }
+        try testing.expectEqual(not_mod_before + 1, fake.not_modifieds);
+        try testing.expectEqual(gets_after_first, fake.gets);
+    }
 }

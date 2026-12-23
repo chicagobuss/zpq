@@ -1454,11 +1454,15 @@ test "spine azure: same-blob snapshots and current version do not collide across
             const q_same_etag = try std.fmt.allocPrint(a, "SELECT a.v AS a, b.v AS b FROM '{s}' a JOIN '{s}' b ON a.k = b.k", .{ snap1_url, cur_url });
             try t.expectEqualStrings("{\"a\":7,\"b\":1}\n", try runSpineJsonl(a, &tr, q_same_etag, marker));
 
-            // Formatting a store.Address always writes only the secret-free public face.
+            // Formatting or JSON-stringifying a store.Address always writes only the secret-free public face.
             const store_mod = @import("object.zig");
-            const formatted = try std.fmt.allocPrint(a, "{f}", .{store_mod.Address.of(snap1_url)});
+            const addr = store_mod.Address.of(snap1_url);
+            const formatted = try std.fmt.allocPrint(a, "{f}", .{addr});
             try t.expectEqualStrings(base, formatted);
             try t.expect(std.mem.indexOf(u8, formatted, marker) == null);
+            const jsoned = try std.json.Stringify.valueAlloc(a, addr, .{});
+            try t.expectEqualStrings("\"" ++ base ++ "\"", jsoned);
+            try t.expect(std.mem.indexOf(u8, jsoned, marker) == null);
         }
     }
 }

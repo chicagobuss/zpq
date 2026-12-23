@@ -537,16 +537,32 @@ pub const Url = struct {
         return .{ .bucket = bucket, .key = key };
     }
 
-    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots/queries never collide
-    /// (and raw SAS strings never enter cache keys or risk overflowing `buf`).
+    fn queryParamValue(qs: []const u8, name: []const u8) ?[]const u8 {
+        if (qs.len == 0) return null;
+        var it = std.mem.splitScalar(u8, qs, '&');
+        while (it.next()) |part| {
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            if (std.ascii.eqlIgnoreCase(part[0..eq], name)) return part[eq + 1 ..];
+        }
+        return null;
+    }
+
+    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots/versions never
+    /// collide. Leaves SAS credentials out of the key so refreshed SAS links to the same blob share one entry,
+    /// and hashes only the `snapshot` and `versionid` values (whether standalone or inside a SAS) so long values
+    /// never overflow `buf`.
     pub fn cacheBucket(self: Url, buf: []u8) []const u8 {
         if (self.provider == .s3) return self.bucket;
         const scope = if (self.host.len > 0) self.host else self.account;
-        if (self.query.len > 0 or self.sas.len > 0) {
+        const snapshot = queryParamValue(self.query, "snapshot") orelse queryParamValue(self.sas, "snapshot");
+        const versionid = queryParamValue(self.query, "versionid") orelse queryParamValue(self.sas, "versionid");
+        if (snapshot != null or versionid != null) {
             var h = std.crypto.hash.sha2.Sha256.init(.{});
-            h.update(self.query);
+            h.update("snapshot=");
+            if (snapshot) |v| h.update(v);
             h.update(&.{0});
-            h.update(self.sas);
+            h.update("versionid=");
+            if (versionid) |v| h.update(v);
             var digest: [32]u8 = undefined;
             h.final(&digest);
             if (scope.len == 0) {

@@ -191,10 +191,13 @@ pub fn list(nodes: lp.LpNodeList) []const *Node {
     return @ptrCast(nodes.items[0..@intCast(nodes.count)]);
 }
 
-pub fn unquoted(name: [*:0]const u8) []const u8 {
+/// A name as it is meant: without the quotes around it, and with one for every two inside.
+pub fn unquoted(arena: std.mem.Allocator, name: [*:0]const u8) ![]const u8 {
     const all = std.mem.span(name);
-    const quote = if (all.len < 2) return all else all[0];
-    return if ((quote == '"' or quote == '\'' or quote == '`') and all[all.len - 1] == quote) all[1 .. all.len - 1] else all;
+    if (all.len < 2) return all;
+    const quote = all[0];
+    if ((quote != '"' and quote != '\'' and quote != '`') or all[all.len - 1] != quote) return all;
+    return std.mem.replaceOwned(u8, arena, all[1 .. all.len - 1], &.{ quote, quote }, &.{quote});
 }
 
 fn quotedSegmentLen(s: []const u8) ?usize {

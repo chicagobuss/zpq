@@ -2816,7 +2816,7 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         try t.expectEqualStrings(case.val, std.mem.span(lit.u.literal.value));
         if (case.alias) |want| {
             try t.expect(rc.u.result_column.alias != null);
-            try t.expectEqualStrings(want, tree.unquoted(rc.u.result_column.alias));
+            try t.expectEqualStrings(want, try tree.unquoted(a, rc.u.result_column.alias));
         } else try t.expect(rc.u.result_column.alias == null);
     }
 
@@ -2829,7 +2829,7 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         try t.expectEqualStrings("t", std.mem.span(expr.u.column_ref.table));
         try t.expectEqualStrings("date", std.mem.span(expr.u.column_ref.column));
         try t.expect(rc.u.result_column.alias != null);
-        try t.expectEqualStrings("x", tree.unquoted(rc.u.result_column.alias));
+        try t.expectEqualStrings("x", try tree.unquoted(a, rc.u.result_column.alias));
     }
 
     // 3. Keywords stay usable as column names, table names, function calls, and aliases (lower and upper case).
@@ -2873,7 +2873,7 @@ test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep 
         } else try t.expect(expr.u.interval.unit == null);
         if (case.alias) |want_alias| {
             try t.expect(rc.u.result_column.alias != null);
-            try t.expectEqualStrings(want_alias, tree.unquoted(rc.u.result_column.alias));
+            try t.expectEqualStrings(want_alias, try tree.unquoted(a, rc.u.result_column.alias));
         } else try t.expect(rc.u.result_column.alias == null);
     }
 

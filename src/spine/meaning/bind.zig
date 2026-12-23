@@ -28,7 +28,6 @@ const Walk = tree.Walk;
 const walk = tree.walk;
 const slotOf = tree.slotOf;
 const list = tree.list;
-const unquoted = tree.unquoted;
 
 /// Where the binder learns what a table name stands for.
 pub const Catalog = struct {
@@ -514,6 +513,10 @@ const Binder = struct {
         return all;
     }
 
+    fn unquoted(b: *Binder, name: [*:0]const u8) ![]const u8 {
+        return tree.unquoted(b.arena, name);
+    }
+
     fn unsupported(b: *Binder, what: []const u8) error{UnsupportedQuery} {
         Diag.set(b.programs.diag, "", .{ .unsupported = .of(what) });
         return error.UnsupportedQuery;
@@ -688,7 +691,7 @@ const Binder = struct {
         if (s.with != null) for (list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes)) |one| {
             // MATERIALIZED asks for a way to run it and doesn't change the answer.
             const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
-            const name = unquoted(cte.name);
+            const name = try b.unquoted(cte.name);
             var earlier = b.with;
             while (earlier != outer) : (earlier = earlier.?.before) {
                 if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
@@ -869,8 +872,8 @@ const Binder = struct {
         switch (node.kind) {
             lp.LP_FROM_TABLE => {
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
-                const name = unquoted(table.name);
-                const called = if (table.alias) |alias| unquoted(alias) else std.fs.path.stem(name);
+                const name = try b.unquoted(table.name);
+                const called = if (table.alias) |alias| try b.unquoted(alias) else std.fs.path.stem(name);
                 var with = b.with;
                 while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) return b.rename(w.table, called);
                 return b.source(name, called);
@@ -880,7 +883,7 @@ const Binder = struct {
                 const saved_unnamed = b.unnamed_select;
                 b.unnamed_select = false;
                 defer b.unnamed_select = saved_unnamed;
-                return b.aliasColumns(try b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else ""), inner.columns);
+                return b.aliasColumns(try b.rename(try b.query(inner.select), if (inner.alias) |alias| try b.unquoted(alias) else ""), inner.columns);
             },
             lp.LP_JOIN_CLAUSE => {
                 if (try b.isCommaCluster(node)) return b.commaJoin(node, where_conj, used_where);
@@ -972,7 +975,7 @@ const Binder = struct {
         var right_hidden: std.ArrayList(usize) = .empty;
         for (using_cols) |uc| {
             if (uc.kind != lp.LP_EXPR_COLUMN_REF) return error.SqlParseError;
-            const col_name = unquoted(uc.u.column_ref.column);
+            const col_name = try b.unquoted(uc.u.column_ref.column);
             const l_slot = findUsingColumn(left.columns, col_name) catch |err| {
                 if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
                 return err;
@@ -1178,7 +1181,7 @@ const Binder = struct {
         var i: usize = 0;
         for (aliases) |node| {
             if (i == columns.len or columns[i].there) break;
-            const alias = unquoted(node.u.column_ref.column);
+            const alias = try b.unquoted(node.u.column_ref.column);
             const first = table.columns[i];
             if (first.path.len == 0) {
                 columns[i].column = alias;
@@ -1984,7 +1987,7 @@ const Binder = struct {
             if (wrapped) _ = try b.parts(column.u.result_column, &.{ "expr", "alias" });
             const node = expression(column);
             if (node.kind == lp.LP_EXPR_STAR) {
-                const only: ?[]const u8 = if ((try b.parts(node.u.star, &.{"table"})).table) |table| unquoted(table) else null;
+                const only: ?[]const u8 = if ((try b.parts(node.u.star, &.{"table"})).table) |table| try b.unquoted(table) else null;
                 for (input.columns, 0..) |name, slot| {
                     if (only) |table| {
                         if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
@@ -1999,7 +2002,7 @@ const Binder = struct {
             }
             const alias = if (wrapped) column.u.result_column.alias else null;
             if (node.kind == lp.LP_EXPR_COLUMN_REF) if (try known.groupOf(node)) |first| {
-                const top = if (alias) |given| unquoted(given) else first.path[0];
+                const top = if (alias) |given| try b.unquoted(given) else first.path[0];
                 for (input.columns, 0..) |name, slot| if (!name.there and name.isIn(first, 1)) {
                     try items.append(b.arena, try groups.item(slot, top, true));
                     try default_names.append(b.arena, null);
@@ -2009,7 +2012,7 @@ const Binder = struct {
             var item: Item = .{ .node = node, .name = undefined };
             var dflt: ?[]const u8 = null;
             if (alias) |given| {
-                item.name = unquoted(given);
+                item.name = try b.unquoted(given);
             } else if (try hasSubquery(node)) {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
                 item.name = try b.textOf(node);

@@ -236,6 +236,25 @@ test "join: without an equality there are many more rows than a tile holds" {
     try expect(&.{ many, few }, "SELECT a.k, b.k AS v FROM $a CROSS JOIN $b LIMIT 2 OFFSET 100000", "{\"k\":1429,\"v\":41}\n{\"k\":1429,\"v\":42}\n");
 }
 
+test "join: a name with a quote in it is the same name wherever it stands" {
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 7, 8 } };
+    for ([_][]const u8{
+        \\SELECT a.k AS "x""y", b.v FROM $a JOIN $b ON a.k = b.k ORDER BY "x""y"
+        ,
+        \\SELECT s."x""y", b.v FROM (SELECT k AS "x""y" FROM $a) AS s JOIN $b ON s."x""y" = b.k
+        ,
+        \\WITH "w""w" AS (SELECT k AS "x""y" FROM $a) SELECT "x""y", v FROM "w""w" JOIN $b ON "x""y" = b.k
+        ,
+        \\SELECT "s""s".k AS "x""y", b.v FROM (SELECT k FROM $a) AS "s""s" JOIN $b ON "s""s".k = b.k ORDER BY 1
+        ,
+        \\SELECT a.k AS "x""y", min(b.v) AS v FROM $a JOIN $b ON a.k = b.k GROUP BY "x""y" ORDER BY "x""y"
+        ,
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        try expect(&.{ .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ 0, 0 } }, b }, sql, "{\"x\\\"y\":1,\"v\":7}\n{\"x\\\"y\":2,\"v\":8}\n");
+    }
+}
+
 test "join order: the sizes of tables have no say in whether a query fails" {
     const most = std.math.maxInt(i64);
     const a: Table = .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ most, 1 } };

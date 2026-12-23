@@ -8,9 +8,8 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
     const begin: c.Start = switch (step.op) {
         .rows => @import("work/select.zig").start,
         .group => |group| switch (group.loop) {
-            .general => @import("work/group.zig").start,
+            .general, .coded => @import("work/group.zig").start,
             .candidates => @import("work/candidates.zig").start,
-            .coded => return error.UnsupportedStep,
         },
         .build => @import("work/join.zig").startBuild,
         .probe => @import("work/join.zig").startProbe,

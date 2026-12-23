@@ -326,8 +326,8 @@ test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
         \\3: 2 -> order by n desc nulls last, limit 10
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] few (b)
-        \\    =>    [1] group by b: count(*), general loop
+        \\    from [0] few (b) as codes
+        \\    =>    [1] group by b: count(*), coded loop
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select b, count(*)

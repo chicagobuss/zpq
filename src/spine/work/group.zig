@@ -8,8 +8,11 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
+const coded = @import("group_coded.zig");
 const Part = groups_of.Part;
 const stage = @import("../stage.zig");
+
+const block_rows: usize = 1024;
 
 pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
@@ -63,38 +66,47 @@ const Group = struct {
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
-
-            const lanes = try a.alloc(u32, input.len);
-            const groups = try a.alloc(u32, input.len);
-            const hashes = try a.alloc(u64, input.len);
-            var n: usize = 0;
-            if (input.keep.len == 0) {
-                n = input.len;
-                for (lanes, 0..) |*l, row| l.* = @intCast(row);
-            } else {
-                for (0..input.len) |row| if (rows.valid(input.keep, row)) {
-                    lanes[n] = @intCast(row);
-                    n += 1;
-                };
+            const args = try a.alloc(?c.Column, s.plan.calls.len);
+            for (args, s.plan.calls) |*arg, call| {
+                arg.* = if (call.arg) |program| try s.evaluator.eval(program, input, lease) else null;
             }
-            if (n == 0) return .{};
 
+            if (s.plan.loop == .coded) {
+                if (try coded.add(&w.own, s.lease.allocator, a, s.plan, input, keys, args)) return .{};
+            }
+
+            var lanes: [block_rows]u32 = undefined;
+            var groups: [block_rows]u32 = undefined;
+            var hashes: [block_rows]u64 = undefined;
             const source: rows.Source = .{ .columns = keys };
-            const indices: rows.Indices = if (input.keep.len == 0)
-                .{ .range = .{ .start = 0, .len = n } }
-            else
-                .{ .lanes = lanes[0..n] };
-            rows.hash(source, indices, .equal, hashes[0..n], null);
             const match = rows.Source.Matcher.init(.{ .set = &w.own.keys }, source, .equal);
 
-            // No other row's position is larger, so none of them overflows either.
-            _ = try input.position(lanes[n - 1]);
-            for (lanes[0..n], hashes[0..n], groups[0..n]) |row, hash, *g| {
-                g.* = try w.own.findMatched(&match, row, hash, .{ .segment = input.segment, .row = input.first + row });
-            }
-            for (s.plan.calls, w.own.totals) |call, *totals| {
-                const arg: ?c.Column = if (call.arg) |program| try s.evaluator.eval(program, input, lease) else null;
-                try totals.add(s.lease.allocator, groups[0..n], lanes[0..n], arg);
+            var row: usize = 0;
+            while (row < input.len) {
+                var n: usize = 0;
+                if (input.keep.len == 0) {
+                    n = @min(block_rows, input.len - row);
+                    for (0..n) |i| lanes[i] = @intCast(row + i);
+                    rows.hash(source, .{ .range = .{ .start = row, .len = n } }, .equal, hashes[0..n], null);
+                    row += n;
+                } else {
+                    while (row < input.len and n < block_rows) : (row += 1) {
+                        if (rows.valid(input.keep, row)) {
+                            lanes[n] = @intCast(row);
+                            n += 1;
+                        }
+                    }
+                    if (n == 0) break;
+                    rows.hash(source, .{ .lanes = lanes[0..n] }, .equal, hashes[0..n], null);
+                }
+                // No other row's position in this block is larger, so none overflows either.
+                _ = try input.position(lanes[n - 1]);
+                for (lanes[0..n], hashes[0..n], groups[0..n]) |lane, h, *g| {
+                    g.* = try w.own.findMatched(&match, lane, h, .{ .segment = input.segment, .row = input.first + lane });
+                }
+                for (args, w.own.totals) |arg, *totals| {
+                    try totals.add(s.lease.allocator, groups[0..n], lanes[0..n], arg);
+                }
             }
             return .{};
         }

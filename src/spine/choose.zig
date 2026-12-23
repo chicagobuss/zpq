@@ -131,7 +131,14 @@ const Planner = struct {
             .group => |grouping| {
                 const from = try p.arms(relation.inputs[0]);
                 if (p.top) |top| if (top.group == id) try p.onlyCandidates(top, from);
-                sealed.* = try p.phase(from, id, &.{}, .{ .group = grouping.plan(.general) });
+                const loop: c.GroupPlan.Loop = if (p.canCode(id, from, grouping)) blk: {
+                    for (from) |one| {
+                        const target = p.stepAt(one.read);
+                        if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
+                    }
+                    break :blk .coded;
+                } else .general;
+                sealed.* = try p.phase(from, id, &.{}, .{ .group = grouping.plan(loop) });
             },
             .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
             .sort => |sort| {
@@ -285,6 +292,28 @@ const Planner = struct {
     }
 
     // ---- quicker ways ----
+
+    /// One or two direct column keys from `.read` arms whose source footer facts report `distinct_upper`
+    /// (ruling out CSV and unfacted sources), with aggregate types handled by the coded loop.
+    fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, grouping: c.Grouping) bool {
+        if (grouping.keys.len == 0 or grouping.keys.len > 2 or from.len == 0) return false;
+        const relation = p.relationAt(id);
+        for (grouping.calls, relation.schema[grouping.keys.len..]) |call, field| {
+            if (call.kind == .sum and field.ty != .int and field.ty != .double) return false;
+        }
+        for (grouping.keys) |key_id| {
+            const key = p.programs.of(key_id);
+            if (key.does != .column) return false;
+            const place = p.origin(relation.inputs[0], key.does.column) orelse return false;
+            const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
+            if (factsOf(source, place.column).distinct_upper == null) return false;
+        }
+        for (from) |one| {
+            if (p.stepAt(one.read).op != .read) return false;
+            for (one.steps.items) |sid| if (p.stepAt(sid).op != .rows) return false;
+        }
+        return true;
+    }
 
     /// `SELECT key, count(*) ... GROUP BY key ORDER BY count(*) DESC LIMIT n` over one text column of a source.
     fn topCounts(p: *const Planner) ?Top {

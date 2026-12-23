@@ -4,7 +4,7 @@ const std = @import("std");
 const zpq = @import("zpq");
 const spine = zpq.spine;
 
-pub const Format = enum { jsonl, json, csv, parquet };
+pub const Format = enum { jsonl, json, csv, parquet, arrow };
 
 pub const Options = struct {
     sql: ?[]const u8 = null,
@@ -39,10 +39,15 @@ pub fn run(
     diag: *zpq.core.diag.Diag,
 ) !void {
     const to_stdout = options.output == null or std.mem.eql(u8, options.output.?, "-");
-    if (to_stdout and options.format == .parquet and !options.explain and try std.Io.File.stdout().isTty(io)) {
-        zpq.core.remote_url.stderrPrint("zpq query: refusing to write Parquet to a terminal\n", .{});
+    const binary: ?[]const u8 = switch (options.format) {
+        .parquet => "Parquet",
+        .arrow => "Arrow",
+        .jsonl, .json, .csv => null,
+    };
+    if (binary) |name| if (to_stdout and !options.explain and try std.Io.File.stdout().isTty(io)) {
+        zpq.core.remote_url.stderrPrint("zpq query: refusing to write {s} to a terminal\n", .{name});
         return error.BadArgs;
-    }
+    };
 
     if (options.bloom_filters.len > 0 and (options.format != .parquet or options.limit != null)) {
         zpq.core.remote_url.stderrPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
@@ -118,9 +123,9 @@ pub fn run(
         .bloom_fpp = bloom_fpp,
     };
     const ran = (if (to_stdout)
-        toStdout(gpa, io, &q, options.format, how, diag, options.summary)
+        toStdout(gpa, io, &q, options, how, diag)
     else
-        toFile(gpa, io, &q, options.output.?, options.format, how, options.fsync, diag, options.summary)) catch |err| {
+        toFile(gpa, io, &q, options, how, diag)) catch |err| {
         if (options.summary) try writeError(err, diag);
         return err;
     };
@@ -279,7 +284,26 @@ fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format
             var out = spine.csv.Sink.initShape(q.schema(), q.shape(), writer, diag);
             break :blk try q.runInto(gpa, out.sink(), timed);
         },
-        .parquet => unreachable,
+        .parquet, .arrow => unreachable, // these don't go through a text writer
+    };
+}
+
+/// An Arrow stream. If the query fails when part of it is out already, whoever reads it is told that it is broken off.
+fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, memory: ?usize, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stream: @import("arrow_ipc.zig").Stream = .{ .arena = arena.allocator(), .diag = diag, .writer = .{ .fd = fd }, .timed = timed };
+    errdefer stream.abort();
+    var out: spine.arrow.Sink = .init(gpa, try .of(arena.allocator(), q.schema(), q.shape()), memory, stream.batches(), diag);
+    defer out.deinit();
+    var state = try q.runInto(gpa, out.sink(), timed);
+    try stream.finish();
+    state.summary.sink_ns += stream.sink_ns;
+    return .{
+        .state = state,
+        .bytes_out = stream.writer.bytes_written,
+        .output_ns = if (timed) @intCast(monoNs() - stream.first_ns) else 0,
+        .output_started = stream.first_ns,
     };
 }
 
@@ -411,29 +435,35 @@ fn toStdout(
     gpa: std.mem.Allocator,
     io: std.Io,
     q: *const spine.Query,
-    format: Format,
+    options: Options,
     how: spine.parquet.Options,
     diag: *zpq.core.diag.Diag,
-    timed: bool,
 ) !Ran {
     const fd = std.Io.File.stdout().handle;
-    if (format != .parquet) return textTo(gpa, q, format, fd, diag, timed);
     // An empty file can be begun again when memory runs out, a pipe can't.
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
-    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty, false, timed);
-    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), timed);
+    if (options.format != .parquet or empty or !q.gainsFromAttempts())
+        return writeTo(gpa, q, options, how, .{ .fd = fd, .seekable = empty }, diag);
+    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), options.summary);
+}
+
+/// The answer in the format asked for. `how` is for Parquet alone.
+fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how: spine.parquet.Options, to: FdTarget, diag: *zpq.core.diag.Diag) !Ran {
+    return switch (options.format) {
+        .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary),
+        .arrow => arrowTo(gpa, q, options.memory, to.fd, diag, options.summary),
+        .parquet => parquetTo(gpa, q, how, to, options.summary),
+    };
 }
 
 fn parquetTo(
     gpa: std.mem.Allocator,
     q: *const spine.Query,
     how: spine.parquet.Options,
-    fd: zpq.local_fs.fd_t,
-    seekable: bool,
-    share: bool,
+    to: FdTarget,
     timed: bool,
 ) !Ran {
-    var dst: FdTarget = .{ .fd = fd, .seekable = seekable, .share = share };
+    var dst = to;
     var target = dst.target();
     target.bloom_alloc = gpa;
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
@@ -471,14 +501,14 @@ fn toPipe(
 ) !Ran {
     if (place) |aside| {
         defer aside.close(io);
-        if (parquetTo(gpa, q, how, aside.out, true, false, timed)) |ran| {
+        if (parquetTo(gpa, q, how, .{ .fd = aside.out, .seekable = true }, timed)) |ran| {
             try aside.copyTo(gpa, fd);
             var out = ran;
             if (timed and ran.output_started != 0) out.output_ns = @intCast(monoNs() - ran.output_started);
             return out;
         } else |err| if (err != error.NoSpaceLeft) return err;
     }
-    return parquetTo(gpa, q, how, fd, false, false, timed);
+    return parquetTo(gpa, q, how, .{ .fd = fd, .seekable = false }, timed);
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
@@ -575,30 +605,20 @@ fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]cons
 }
 
 /// The file is there in full or not at all.
-fn toFile(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    q: *const spine.Query,
-    path: []const u8,
-    format: Format,
-    how: spine.parquet.Options,
-    fsync: bool,
-    diag: *zpq.core.diag.Diag,
-    timed: bool,
-) !Ran {
+fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, options: Options, how: spine.parquet.Options, diag: *zpq.core.diag.Diag) !Ran {
     var inputs = try collectInputs(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
-    var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
+    var publication: zpq.output_publication.OutputPublication = .{ .fsync = options.fsync };
     defer publication.abort();
-    _ = try publication.prepare(io, path, inputs.items);
-    const fd = publication.fd orelse return error.BadOutputUrl;
-    var ran = if (format == .parquet) blk: {
+    _ = try publication.prepare(io, options.output.?, inputs.items);
+    var to: FdTarget = .{ .fd = publication.fd orelse return error.BadOutputUrl, .seekable = true };
+    if (options.format == .parquet) {
         const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
-        const share = try probeSharesBlocks(env, inputs.items, fd);
-        break :blk try parquetTo(gpa, q, how, fd, true, share, timed);
-    } else try textTo(gpa, q, format, fd, diag, timed);
+        to.share = try probeSharesBlocks(env, inputs.items, to.fd);
+    }
+    var ran = try writeTo(gpa, q, options, how, to, diag);
     try publication.commit(io);
-    if (timed) {
+    if (options.summary) {
         const started = if (ran.output_started != 0) ran.output_started else @as(i64, @intCast(monoNs()));
         ran.output_ns = @intCast(monoNs() - started);
     }

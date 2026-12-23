@@ -141,34 +141,55 @@ const Type = struct {
 
 pub const Stream = struct {
     arena: Allocator,
-    cap: usize,
+    /// How much a batch of today's engine may take. The new one hands them on in their size.
+    cap: usize = 0,
     diag: ?*zpq.core.diag.Diag,
     writer: zpq.engine.StdoutWriter,
     types: []Type = &.{},
     rows: usize = 0,
     open: bool = false,
+    /// With the new engine, if `timed`: when the schema was written, 0 until then, and how long all writing took.
+    timed: bool = false,
+    first_ns: i64 = 0,
+    sink_ns: u64 = 0,
 
     pub fn sink(s: *Stream) zpq.engine.ColumnarSink {
         return .{ .ctx = s, .schema_fn = schema, .batch_fn = batch };
     }
+    /// The same for the new engine.
+    pub fn batches(s: *Stream) zpq.spine.arrow.Out {
+        return .{ .ctx = s, .schema = fields, .batch = lent };
+    }
     fn schema(ptr: *anyopaque, cols: []const Col) !void {
+        return begin(@ptrCast(@alignCast(ptr)), cols);
+    }
+    fn fields(ptr: *anyopaque, columns: zpq.spine.contract.Schema) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
+        const began = if (s.timed) zpq.clock.monoNs() else 0;
+        s.first_ns = @intCast(began);
+        defer s.wrote(began);
+        return begin(s, columns);
+    }
+    fn wrote(s: *Stream, began: i128) void {
+        if (s.timed) s.sink_ns += @intCast(zpq.clock.monoNs() - began);
+    }
+    fn begin(s: *Stream, cols: anytype) !void {
         var m: Metadata = .{ .a = s.arena };
         const msg = try m.message(1);
         const header = try m.table(&.{ 0, 4 }, 8, 4);
         m.link(msg + 8, header);
-        const fields = try m.vector(cols.len, 4, 4);
-        m.link(header + 4, fields);
+        const list = try m.vector(cols.len, 4, 4);
+        m.link(header + 4, list);
         s.types = try s.arena.alloc(Type, cols.len);
         for (cols, s.types, 0..) |col, *t, i| {
-            const fmt = arrow.format(s.arena, col) catch |err| {
+            const fmt = arrow.formatOf(s.arena, col) catch |err| {
                 zpq.core.diag.Diag.setColumn(s.diag, col.name);
-                if (err != error.OutOfMemory) @import("main.zig").diagnosticPrint("zpq query: Arrow output cannot represent column `{s}` ({s})\n", .{ col.name, if (col.logical_type) |lt| @tagName(lt) else if (col.converted_type) |ct| @tagName(ct) else @tagName(col.parquet_type) });
+                if (err != error.OutOfMemory) @import("main.zig").diagnosticPrint("zpq query: Arrow output cannot represent column `{s}` ({s})\n", .{ col.name, typeName(col) });
                 return err;
             };
             t.* = try Type.fromFormat(fmt);
             const at = try m.table(&.{ 4, 8, 9, 12, 0, 16 }, 20, 4);
-            m.link(fields + 4 + 4 * i, at);
+            m.link(list + 4 + 4 * i, at);
             m.link(at + 4, try m.string(col.name));
             m.put(u8, at + 8, @intFromBool(col.nullable));
             m.put(u8, at + 9, @backingInt(t.kind));
@@ -177,6 +198,14 @@ pub const Stream = struct {
         }
         try m.write(&s.writer);
         s.open = true;
+    }
+    fn typeName(col: anytype) []const u8 {
+        if (@TypeOf(col) != Col) return switch (col.meaning) {
+            .interval => "INTERVAL",
+            .float => "FLOAT16",
+            else => @tagName(col.meaning),
+        };
+        return if (col.logical_type) |lt| @tagName(lt) else if (col.converted_type) |ct| @tagName(ct) else @tagName(col.parquet_type);
     }
     fn batch(ptr: *anyopaque, cols: []const Col, lo: usize, hi: usize) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
@@ -200,26 +229,15 @@ pub const Stream = struct {
     fn record(s: *Stream, arr: arrow.Array) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
-        var m: Metadata = .{ .a = arena.allocator() };
-        const msg = try m.message(3);
-        const header = try m.table(&.{ 8, 16, 20 }, 24, 8);
-        m.link(msg + 8, header);
-        m.put(i64, header + 8, arr.length);
-        const nodes = try m.vector(s.types.len, 16, 8);
-        m.link(header + 16, nodes);
-        var count: usize = 0;
-        for (0..s.types.len) |i| count += @intCast(arr.children.?[i].n_buffers);
-        const buffers = try m.vector(count, 16, 8);
-        m.link(header + 20, buffers);
-        const data = try m.a.alloc([]const u8, count);
-        var nbuf: usize = 0;
+        const a = arena.allocator();
+        const nulls = try a.alloc(usize, s.types.len);
+        var spans: std.ArrayList(Span) = .empty;
+        var data: std.ArrayList([]const u8) = .empty;
         var body: usize = 0;
         const n: usize = @intCast(arr.length);
-        for (s.types, 0..) |t, i| {
+        for (s.types, nulls, 0..) |t, *null_count, i| {
             const child = arr.children.?[i];
-            const node = nodes + 4 + i * 16;
-            m.put(i64, node, arr.length);
-            m.put(i64, node + 8, child.null_count);
+            null_count.* = @intCast(child.null_count);
             for (child.buffers.?[0..@intCast(child.n_buffers)], 0..) |p, j| {
                 const size: usize = switch (j) {
                     0 => if (p == null) 0 else (n + 7) / 8,
@@ -230,21 +248,60 @@ pub const Stream = struct {
                     },
                     else => unreachable,
                 };
-                data[nbuf] = if (p) |addr| @as([*]const u8, @ptrCast(addr))[0..size] else "";
-                const slot = buffers + 4 + nbuf * 16;
-                m.put(u64, slot, body);
-                m.put(u64, slot + 8, size);
+                try data.append(a, if (p) |addr| @as([*]const u8, @ptrCast(addr))[0..size] else "");
+                try spans.append(a, .{ .at = body, .len = size });
                 body += std.mem.alignForward(usize, size, 8);
-                nbuf += 1;
             }
         }
-        m.put(u64, msg + 16, body);
-        try m.write(&s.writer);
+        try s.recordHeader(a, n, nulls, spans.items, body);
         const zeros: [8]u8 = @splat(0);
-        for (data) |buf| {
+        for (data.items) |buf| {
             try s.writer.writeAll(buf);
             try s.writer.writeAll(zeros[0 .. std.mem.alignForward(usize, buf.len, 8) - buf.len]);
         }
+    }
+    /// A batch of the new engine lies in its body as the stream wants it.
+    fn lent(ptr: *anyopaque, got: zpq.spine.arrow.Batch) !void {
+        const s: *Stream = @ptrCast(@alignCast(ptr));
+        const began = if (s.timed) zpq.clock.monoNs() else 0;
+        defer s.wrote(began);
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const nulls = try a.alloc(usize, got.columns.len);
+        var spans: std.ArrayList(Span) = .empty;
+        for (got.columns, nulls) |part, *null_count| {
+            null_count.* = part.nulls;
+            for (part.buffers[0..part.count]) |span| try spans.append(a, .{ .at = span.at, .len = span.len });
+        }
+        try s.recordHeader(a, got.rows, nulls, spans.items, got.body.len);
+        try s.writer.writeAll(got.body);
+        s.rows += got.rows;
+    }
+    /// Where a buffer lies in the body of a record batch.
+    const Span = struct { at: usize, len: usize };
+
+    /// What comes before a body of so many bytes.
+    fn recordHeader(s: *Stream, a: Allocator, rows: usize, nulls: []const usize, spans: []const Span, body: usize) !void {
+        var m: Metadata = .{ .a = a };
+        const msg = try m.message(3);
+        const header = try m.table(&.{ 8, 16, 20 }, 24, 8);
+        m.link(msg + 8, header);
+        m.put(i64, header + 8, @intCast(rows));
+        const nodes = try m.vector(nulls.len, 16, 8);
+        m.link(header + 16, nodes);
+        const buffers = try m.vector(spans.len, 16, 8);
+        m.link(header + 20, buffers);
+        for (nulls, 0..) |null_count, i| {
+            m.put(i64, nodes + 4 + i * 16, @intCast(rows));
+            m.put(i64, nodes + 4 + i * 16 + 8, @intCast(null_count));
+        }
+        for (spans, 0..) |span, i| {
+            m.put(u64, buffers + 4 + i * 16, span.at);
+            m.put(u64, buffers + 4 + i * 16 + 8, span.len);
+        }
+        m.put(u64, msg + 16, body);
+        try m.write(&s.writer);
     }
     pub fn abort(s: *Stream) void {
         if (!s.open) return;

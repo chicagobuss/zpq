@@ -873,27 +873,20 @@ const Build = struct {
                 return column.slot;
             },
             .avg_state => |as| {
-                const sum_name = try std.fmt.allocPrint(b.arena, "{s}__sum", .{one.name});
-                const count_name = try std.fmt.allocPrint(b.arena, "{s}__count", .{one.name});
-                const sum_field: C.Field = .{
-                    .name = sum_name,
-                    .meaning = if (as.decimal_scale) |scale| .{ .decimal = .{ .precision = 38, .scale = scale } } else C.Meaning.float64,
-                    .nullable = true,
-                };
+                const sum_field, const count_field = try one.pair(b.arena);
                 try b.leaves.append(b.arena, .{
                     .slot = as.sum,
                     .element = b.elements.items.len,
-                    .path = try b.arena.dupe([]const u8, &.{sum_name}),
+                    .path = try b.arena.dupe([]const u8, &.{sum_field.name}),
                     .around = try b.arena.dupe(usize, b.around.items),
                     .nullable = true,
                     .avg_decimal_scale = as.decimal_scale,
                 });
                 try b.elements.append(b.arena, buildSchemaElement(sum_field));
-                const count_field: C.Field = .{ .name = count_name, .meaning = C.Meaning.int64, .nullable = false };
                 try b.leaves.append(b.arena, .{
                     .slot = as.count,
                     .element = b.elements.items.len,
-                    .path = try b.arena.dupe([]const u8, &.{count_name}),
+                    .path = try b.arena.dupe([]const u8, &.{count_field.name}),
                     .around = try b.arena.dupe(usize, b.around.items),
                     .nullable = false,
                 });

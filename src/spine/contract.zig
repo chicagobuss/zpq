@@ -187,6 +187,20 @@ pub const Bound = struct {
             /// two's-complement little-endian bytes (`binary(fixed_len=24)`) encoding an `i192`.
             avg_state: struct { sum: usize, count: usize, decimal_scale: ?i8 = null },
         },
+
+        /// The two columns of an `avg_state` in a format that has types and no groups.
+        pub fn pair(one: Shape, arena: std.mem.Allocator) error{OutOfMemory}![2]Field {
+            const scale = one.is.avg_state.decimal_scale;
+            return .{ .{
+                .name = try std.fmt.allocPrint(arena, "{s}__sum", .{one.name}),
+                .meaning = if (scale) |digits| .{ .decimal = .{ .precision = 38, .scale = digits } } else Meaning.float64,
+                .nullable = true,
+            }, .{
+                .name = try std.fmt.allocPrint(arena, "{s}__count", .{one.name}),
+                .meaning = Meaning.int64,
+                .nullable = false,
+            } };
+        }
     };
 
     pub const Scalar = struct {

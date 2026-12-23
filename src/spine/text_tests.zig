@@ -37,11 +37,11 @@ const List = struct {
 };
 
 /// Fails one allocation, the `target`th, whichever thread asks for it.
-const FailsOnce = struct {
+pub const FailsOnce = struct {
     target: usize,
     asked: std.atomic.Value(usize) = .init(0),
 
-    fn allocator(f: *FailsOnce) std.mem.Allocator {
+    pub fn allocator(f: *FailsOnce) std.mem.Allocator {
         return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
     fn fails(ctx: *anyopaque) bool {

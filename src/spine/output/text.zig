@@ -5,22 +5,27 @@
 //!
 //!     name: []const u8                             what its frames are marked with
 //!     between: []const u8                          before every row but the first
-//!     open(w, schema, shape) !void                        before the first row, or at the end if there is none
-//!     row(w, schema, shape, tile, lane, ?*Diag) !void     one row
+//!     open(w, schema, shape) !void                 before the first row, or at the end if there is none
+//!     row(w, schema, shape, tile, lane, ?*Diag) !void
+//!                                                  one row
 //!     close(w) !void                               after the last
 const std = @import("std");
 const C = @import("../contract.zig");
-const stage = @import("../stage.zig");
+const frames = @import("frames.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
 
-/// Writes to any `std.Io.Writer`. What is out can't be taken back, so a second attempt goes on where the first ended.
+/// Takes back all that was written, where that can be done: in a buffer, or a file nobody has seen yet.
+pub const Restart = struct { ctx: *anyopaque, run: *const fn (*anyopaque) anyerror!void };
+
+/// Writes to any `std.Io.Writer`. A second attempt goes on where the first ended, or from the first row with `restart`.
 pub fn Sink(comptime Format: type) type {
     return struct {
         schema: C.Schema,
         shape: ?[]const C.Bound.Shape = null,
         writer: *std.Io.Writer,
         diag: ?*Diag,
+        restart: ?Restart = null,
         opened: bool = false,
         /// Whether a row is out, as part of a tile or of a frame.
         begun: bool = false,
@@ -36,7 +41,22 @@ pub fn Sink(comptime Format: type) type {
         }
 
         pub fn sink(s: *Self) C.Sink {
-            return .{ .ctx = s, .mode = .resumable, .encode = encode, .write = write, .commit = commit, .abort = abort };
+            return .{
+                .ctx = s,
+                .mode = if (s.restart == null) .resumable else .staged,
+                .begin = if (s.restart == null) null else begin,
+                .encode = encode,
+                .write = write,
+                .commit = commit,
+                .abort = abort,
+            };
+        }
+
+        fn begin(ctx: *anyopaque, _: C.Lease) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try s.restart.?.run(s.restart.?.ctx);
+            s.opened = false;
+            s.begun = false;
         }
 
         fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -79,147 +99,63 @@ pub fn Sink(comptime Format: type) type {
 
         fn encode(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!C.RunningStep {
             const s: *const Self = @ptrCast(@alignCast(ctx));
-            return Rows(Format).start(s.schema, s.shape, lease, workers);
+            return frames.start(Rows(Format), .{ .schema = s.schema, .shape = s.shape }, enough_text, lease, workers);
         }
     };
 }
 
-/// A frame is handed on once it has this much text, or less if all workers together would take more than a small part
-/// of the memory.
+/// A frame is handed on once it has this much text.
 const enough_text = 64 << 10;
-const small_part = 32;
 
-/// Each worker writes its rows into a buffer of its own and lends it out as a frame.
-///
-/// A row that can't be written ends the frame before it, and the rest of its tile goes on as it came. The sink meets
-/// that row in its turn, and fails with the same rows before it and the same message as if it had written them all. A
-/// row there is no memory for goes the same way.
+/// Rows as text, each with what belongs between it and the row before.
 fn Rows(comptime Format: type) type {
     return struct {
-        allocator: Allocator,
-        shape: ?[]const C.Bound.Shape,
-        enough: usize,
-        workers: []Worker,
+        of: Of,
+        text: std.Io.Writer.Allocating,
+        rows: u64 = 0,
 
-        const Shared = @This();
-        const Reply = stage.Reply(Shared);
+        const Self = @This();
+        pub const name = Format.name;
+        pub const Of = struct { schema: C.Schema, shape: ?[]const C.Bound.Shape };
 
-        fn start(schema: C.Schema, shape: ?[]const C.Bound.Shape, lease: C.Lease, workers: usize) !C.RunningStep {
-            const a = lease.allocator;
-            const s = try a.create(Shared);
-            errdefer a.destroy(s);
-            s.* = .{
-                .allocator = a,
-                .shape = shape,
-                .enough = @min(enough_text, lease.bytes / small_part / workers),
-                .workers = try a.alloc(Worker, workers),
+        pub fn width(of: Of) usize {
+            return of.schema.len;
+        }
+
+        pub fn init(a: Allocator, of: Of) Self {
+            return .{ .of = of, .text = .init(a) };
+        }
+
+        pub fn deinit(s: *Self) void {
+            s.text.deinit();
+        }
+
+        pub fn clear(s: *Self) void {
+            s.text.clearRetainingCapacity();
+            s.rows = 0;
+        }
+
+        pub fn fill(s: *Self, tile: C.Tile, from: usize, enough: usize) frames.Filled {
+            for (from..tile.len) |lane| if (C.isSet(tile.keep, lane)) {
+                const whole = s.text.written().len;
+                if (s.rows > 0 and whole >= enough) return .{ .lane = lane, .why = .enough };
+                s.write(tile, lane) catch {
+                    s.text.shrinkRetainingCapacity(whole);
+                    return .{ .lane = lane, .why = .refused };
+                };
+                s.rows += 1;
             };
-            for (s.workers) |*w| w.* = .{ .shared = s, .schema = schema, .text = .init(a), .rest = .init(a) };
-            return stage.running(Shared, s);
+            return .{ .lane = tile.len, .why = .end };
         }
 
-        pub fn deinit(s: *Shared) void {
-            const a = s.allocator;
-            for (s.workers) |*w| {
-                w.text.deinit();
-                w.rest.deinit();
-            }
-            a.free(s.workers);
-            a.destroy(s);
+        fn write(s: *Self, tile: C.Tile, lane: usize) !void {
+            try s.text.writer.writeAll(Format.between);
+            try Format.row(&s.text.writer, s.of.schema, s.of.shape, tile, lane, null);
         }
 
-        pub const Worker = struct {
-            shared: *const Shared,
-            schema: C.Schema,
-            text: std.Io.Writer.Allocating,
-            rows: u64 = 0,
-            /// The last frame was made of this text, and has been used by now.
-            lent: bool = false,
-            segment: u64 = 0,
-            /// The tile at hand, from `lane` on.
-            input: C.Tile = .{ .columns = &.{}, .len = 0 },
-            lane: usize = 0,
-            /// Whether the rest of the tile is for the sink to write.
-            refused: bool = false,
-            /// Where the rest says which rows it still has.
-            rest: std.heap.ArenaAllocator,
-
-            pub fn tile(w: *Worker, input: C.Tile) !Reply {
-                w.input = input;
-                w.lane = 0;
-                w.segment = input.segment;
-                w.refused = input.columns.len != w.schema.len;
-                return w.more();
-            }
-
-            pub fn more(w: *Worker) !Reply {
-                w.reuse();
-                while (!w.refused and w.lane < w.input.len) : (w.lane += 1) {
-                    if (!C.isSet(w.input.keep, w.lane)) continue;
-                    if (w.rows > 0 and w.text.written().len >= w.shared.enough) return w.handOn(.more);
-                    const whole = w.text.written().len;
-                    w.write(w.lane) catch {
-                        w.text.shrinkRetainingCapacity(whole);
-                        w.refused = true;
-                        break;
-                    };
-                    w.rows += 1;
-                }
-                if (!w.refused) return .{};
-                if (w.rows > 0) return w.handOn(.more);
-                w.refused = false;
-                // It may have been the memory that was missing, and what follows needs a little.
-                w.text.deinit();
-                w.text = .init(w.shared.allocator);
-                return .{ .output = .{ .tile = try w.remaining() } };
-            }
-
-            pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !Reply {
-                w.reuse();
-                return if (w.rows > 0) w.handOn(.next) else .{};
-            }
-
-            fn write(w: *Worker, lane: usize) !void {
-                try w.text.writer.writeAll(Format.between);
-                try Format.row(&w.text.writer, w.schema, w.shared.shape, w.input, lane, null);
-            }
-
-            fn reuse(w: *Worker) void {
-                if (!w.lent) return;
-                w.lent = false;
-                w.text.clearRetainingCapacity();
-                w.rows = 0;
-            }
-
-            fn handOn(w: *Worker, flow: Reply.Flow) Reply {
-                w.lent = true;
-                return .{ .flow = flow, .output = .{ .frame = .{
-                    .segment = w.segment,
-                    .rows = w.rows,
-                    .format = Format.name,
-                    .bytes = w.text.written(),
-                    .retain = retain,
-                } } };
-            }
-
-            /// The tile without the rows that are already text.
-            fn remaining(w: *Worker) !C.Tile {
-                var left = w.input;
-                w.input = .{ .columns = &.{}, .len = 0 };
-                if (w.lane == 0) return left;
-                _ = w.rest.reset(.retain_capacity);
-                const keep = try w.rest.allocator().alloc(u64, std.math.divCeil(usize, left.len, 64) catch unreachable);
-                if (left.keep.len == 0) {
-                    @memset(keep, ~@as(u64, 0));
-                    const after: u6 = @intCast(left.len % 64);
-                    if (after > 0) keep[keep.len - 1] = (@as(u64, 1) << after) - 1;
-                } else @memcpy(keep, left.keep);
-                @memset(keep[0 .. w.lane / 64], 0);
-                keep[w.lane / 64] &= ~@as(u64, 0) << @intCast(w.lane % 64);
-                left.keep = keep;
-                return left;
-            }
-        };
+        pub fn frame(s: *Self) C.Frame {
+            return .{ .rows = s.rows, .format = name, .bytes = s.text.written(), .retain = retain };
+        }
     };
 }
 

@@ -138,6 +138,11 @@ pub fn format(alloc: std.mem.Allocator, col: Col) ![:0]const u8 {
     });
 }
 
+/// The letters for a column of either engine.
+pub fn formatOf(alloc: std.mem.Allocator, column: anytype) ![:0]const u8 {
+    return if (@TypeOf(column) == Col) format(alloc, column) else zpq.spine.arrow.format(alloc, column.meaning);
+}
+
 pub fn makeSchema(cols: []const Col) !Schema {
     const own = try Storage.create();
     var out: Schema = .{ .format = "+s", .release = releaseSchema, .private_data = own };

@@ -872,6 +872,35 @@ const Sides = struct {
     }
 };
 
+/// How large a probe's tiles may be, apart from the memory. Tests have smaller ones.
+pub const Sizes = struct {
+    /// So many pairs of rows go on at once.
+    out: usize = default_out_cap,
+    /// Up to so many held rows, a held column goes on as it is, with the rows' numbers as its codes. Whoever takes it may
+    /// remember something for each code, and forgets that with the segment. So there mustn't be more than a small
+    /// segment is worth.
+    coded: usize = 1 << 16,
+};
+
+/// The values of a column that isn't in codes.
+fn plainOf(column: C.Column) C.Plain {
+    return switch (column.data) {
+        .dictionary, .omitted => unreachable, // what is held is plain
+        inline else => |values, tag| @unionInit(C.Plain, @tagName(tag), values),
+    };
+}
+
+/// Which lanes have a value in a column of the other side, if row `rows[i]` stands in lane `lanes[i]` and `found` says the
+/// same lanes. The others are NULL if `nulls`.
+fn presentIn(a: Allocator, valid: []const u64, lanes: []const u32, rows: []const u32, found: Bits, nulls: bool) ![]u64 {
+    if (!nulls and valid.len == 0) return &.{};
+    const present = try a.dupe(u64, found.words);
+    if (valid.len > 0) for (lanes, rows) |lane, row| if (!R.valid(valid, row)) {
+        present[lane >> 6] &= ~(@as(u64, 1) << @truncate(lane));
+    };
+    return present;
+}
+
 /// A column of the other side for a tile of `len` lanes: row `rows[i]` stands in lane `lanes[i]`, and `found` says the
 /// same lanes. The others are NULL if `nulls`, and otherwise nobody looks at them.
 fn fetchBeside(
@@ -890,10 +919,7 @@ fn fetchBeside(
             const own = try a.alloc(T, len);
             if (lanes.len < len) @memset(own, if (T == C.Text) "" else std.mem.zeroes(T));
             for (lanes, rows) |lane, row| own[lane] = values[row];
-            const present: []u64 = if (nulls or column.valid.len > 0) try a.dupe(u64, found.words) else &.{};
-            if (column.valid.len > 0) for (lanes, rows) |lane, row| if (!R.valid(column.valid, row)) {
-                present[lane >> 6] &= ~(@as(u64, 1) << @truncate(lane));
-            };
+            const present = try presentIn(a, column.valid, lanes, rows, found, nulls);
             return .{ .valid = present, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), own) };
         },
     }
@@ -919,6 +945,8 @@ const ProbeStore = struct {
     pairs: Sides,
     arena: std.heap.ArenaAllocator,
     out_cap: usize,
+    /// Whether held columns go on as they are, see `Sizes`.
+    coded: bool,
     /// Whether no row can go out twice. Then the tile itself goes on, and none of its columns is copied unless only few
     /// of its rows are left.
     once: bool,
@@ -1276,13 +1304,29 @@ const ProbeStore = struct {
             if (few) {
                 mark(.join_picks_few, lanes.len);
                 for (pairs.this) |slot| row[slot] = try R.pick(a, t.columns[slot], lanes);
-                for (pairs.held) |slot| row[width + slot] = try R.pick(a, held[slot], rows);
+                if (!store.coded) for (pairs.held) |slot| {
+                    row[width + slot] = try R.pick(a, held[slot], rows);
+                };
                 out = shortened(t, row, lanes.len);
             } else @memcpy(row[0..width], t.columns);
             out.passed_filter = null;
             const fits: Bits = try .init(a, out.len);
             if (few) fits.others(out) else fits.setAll(lanes);
-            if (!few) for (pairs.held) |slot| {
+            if (store.coded and pairs.held.len > 0) {
+                mark(.join_hands_on_codes, lanes.len);
+                const codes = if (few or lanes.len == t.len) rows else try inLanes(a, t.len, lanes, rows);
+                for (pairs.held) |slot| {
+                    const column = held[slot];
+                    const present = if (few)
+                        (try R.pick(a, .{ .valid = column.valid, .data = .omitted }, rows)).valid
+                    else
+                        try presentIn(a, column.valid, lanes, rows, fits, store.nulls);
+                    // The rows that are held stay the same all the time, so any name will do.
+                    row[width + slot] = .{ .valid = present, .data = .{
+                        .dictionary = .{ .values = plainOf(column), .codes = codes, .id = 0 },
+                    } };
+                }
+            } else if (!few) for (pairs.held) |slot| {
                 row[width + slot] = try fetchBeside(a, held[slot], t.len, lanes, rows, fits, store.nulls);
             };
 
@@ -1303,6 +1347,13 @@ const ProbeStore = struct {
             out.keep = if (store.nulls) t.keep else fits.keep(out.len) orelse return .{};
             out.columns = try w.goesOn(a, row, width);
             return .{ .output = .{ .tile = out } };
+        }
+
+        fn inLanes(a: Allocator, len: usize, lanes: []const u32, rows: []const u32) ![]const u32 {
+            const codes = try a.alloc(u32, len);
+            @memset(codes, 0);
+            for (lanes, rows) |lane, row| codes[lane] = row;
+            return codes;
         }
 
         /// Which rows of a tile of pairs the rest of the condition is true for. Only those keep their bit.
@@ -1434,7 +1485,7 @@ pub fn startProbe(
     workers: usize,
     evaluator: C.Evaluator,
 ) anyerror!C.RunningStep {
-    return startProbeWith(step, products, lease, workers, evaluator, default_out_cap);
+    return startProbeWith(step, products, lease, workers, evaluator, .{});
 }
 
 pub fn startProbeWith(
@@ -1443,14 +1494,14 @@ pub fn startProbeWith(
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
-    out_cap: usize,
+    sizes: Sizes,
 ) anyerror!C.RunningStep {
     const plan = switch (step.op) {
         .probe => |p| p,
         else => return error.UnexpectedStepOp,
     };
     if (workers == 0) return error.ZeroWorkers;
-    if (out_cap == 0) return error.ZeroOutputCap;
+    if (sizes.out == 0) return error.ZeroOutputCap;
 
     const table = switch (plan.does) {
         .keep => return error.UnexpectedStepOp, // see join_keep.zig
@@ -1480,7 +1531,8 @@ pub fn startProbeWith(
         .tests = undefined,
         .pairs = undefined,
         .arena = .init(alloc),
-        .out_cap = out_cap,
+        .out_cap = sizes.out,
+        .coded = index.row_count <= sizes.coded,
         .once = plan.does == .keep_if or index.alone(),
         .workers = &.{},
     };
@@ -1918,7 +1970,7 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
             }
         }
         const jt = (try bs.seal(bs.ctx)).sealed.matches;
-        const ps = try startProbeWith(probe_step, &.{.{ .matches = jt }}, bl.lease(), nw, eval, 2);
+        const ps = try startProbeWith(probe_step, &.{.{ .matches = jt }}, bl.lease(), nw, eval, .{ .out = 2 });
         defer ps.deinit(ps.ctx);
 
         var cols: [8]R.RowSet = undefined;
@@ -2027,7 +2079,7 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
             .inputs = &.{.of(0)},
             .schema = out_schema,
             .op = probeOf(2, 2, .left, &.{.of(0)}, null),
-        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, .{ .out = 2 });
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
@@ -2052,7 +2104,7 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
             .inputs = &.{.of(0)},
             .schema = out_schema,
             .op = probeOf(2, 2, .left, &.{.of(0)}, .of(200)),
-        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, .{ .out = 2 });
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
@@ -2073,7 +2125,7 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
             .inputs = &.{.of(0)},
             .schema = out_schema,
             .op = probeOf(2, 2, .left, &.{.of(0)}, .of(203)),
-        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, 2);
+        }, &.{.{ .matches = jt }}, bl.lease(), 1, eval, .{ .out = 2 });
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();

@@ -299,7 +299,7 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 6000,
         } },
-        .join_picks_few => .{ .by = .{
+        .join_picks_few, .join_hands_on_codes => .{ .by = .{
             .sql = "SELECT count(*) AS n, sum(o.o_custkey) AS s FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++
                 "orders.parquet' o ON l.l_orderkey = o.o_orderkey WHERE o.o_custkey < 20",
             .answer =

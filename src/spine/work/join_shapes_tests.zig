@@ -304,7 +304,7 @@ const Probe = struct {
         const running = if (op.does == .keep)
             try join_keep.start(step, &held, memory, 1, evaluator)
         else
-            try join.startProbeWith(step, &held, memory, 1, evaluator, 700);
+            try join.startProbeWith(step, &held, memory, 1, evaluator, .{ .out = 700, .coded = if (plan.few) 0 else 1 << 16 });
         return .{ .step = running, .plan = plan, .want = want, .probe = probe, .build = build, .out = out };
     }
 
@@ -369,6 +369,7 @@ const paths = [_]shapes.Path{
     .join_by_hash,
     .join_passes_on,
     .join_picks_few,
+    .join_hands_on_codes,
     .join_pairs,
 };
 const others = [_]Example{ .some_null, .all_there, .empty, .one_each, .scattered };

@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const eval_tile = @import("eval_tile.zig");
+const eval_arith = @import("eval_arith.zig");
 const lp = @import("liteparser_c");
 const ast = @import("../../core/expr/ast.zig");
 const eval = @import("../../core/expr/eval.zig");
@@ -95,6 +96,48 @@ pub const Programs = struct {
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
         return .{ .ctx = p, .evaluate = evaluate };
+    }
+
+    pub const Failure = eval_tile.Failure;
+
+    /// The first kept physical lane in `0..tile.len` where `id` raises a deterministic row error, or null if none.
+    /// `OutOfMemory` and `Canceled` propagate immediately; never writes `Diag`.
+    pub fn firstFailure(p: *const Programs, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?Failure {
+        const program = p.of(id);
+        if (program.does == .column or tile.len == 0) return null;
+        if (program.does == .value) {
+            const expr = program.does.value;
+            if (eval_arith.canEvaluateExpr(expr, program.read_meanings)) {
+                return eval_arith.firstExprFailure(expr, program.reads, program.read_meanings, tile);
+            }
+        }
+        const words = eval_tile.wordCount(tile.len);
+        const probe_keep = try scratch.allocator.alloc(u64, words);
+        @memset(probe_keep, 0);
+        var row_arena = std.heap.ArenaAllocator.init(scratch.allocator);
+        defer row_arena.deinit();
+
+        for (0..words) |w| {
+            const base = w * 64;
+            const rem = @min(64, tile.len - base);
+            var bits = eval_tile.fullMask(rem);
+            if (tile.keep.len > 0) bits &= tile.keep[w];
+            while (bits != 0) : (bits &= bits - 1) {
+                const bi: u6 = @intCast(@ctz(bits));
+                const row = base + bi;
+                const bit = @as(u64, 1) << bi;
+                probe_keep[w] = bit;
+                defer probe_keep[w] = 0;
+                _ = row_arena.reset(.retain_capacity);
+                var single = tile;
+                single.keep = probe_keep;
+                _ = evaluate(p, id, single, .{ .allocator = row_arena.allocator(), .bytes = scratch.bytes }) catch |err| {
+                    if (err == error.OutOfMemory or err == error.Canceled) return err;
+                    return .{ .row = row, .err = err };
+                };
+            }
+        }
+        return null;
     }
 
     pub fn of(p: *const Programs, id: c.ProgramId) Program {
@@ -713,6 +756,12 @@ fn evaluate(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lea
         const co = program.does.coerce;
         const src = try evaluate(ctx, co.input, tile, scratch);
         return coerceColumn(a, src, tile.len, tile.keep, co.from, co.to);
+    }
+
+    if (program.does == .value) {
+        if (try eval_arith.evaluateExpr(a, program.does.value, program.field.meaning, program.reads, program.read_meanings, tile)) |col| {
+            return col;
+        }
     }
 
     var effective_keep = tile.keep;

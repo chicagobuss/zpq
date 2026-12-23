@@ -1468,7 +1468,15 @@ test "spine types: no program reads a lane that the tile leaves out" {
     const passes = try eval.eval(bound.relations[1].does.rows.filter.?, tile, scratch);
     try std.testing.expectEqualSlices(bool, &.{ true, false }, passes.data.boolean);
     const projected = bound.relations[2].does.rows.project.?;
-    for (projected[0..5]) |program| try std.testing.expectEqual(2, (try eval.eval(program, tile, scratch)).data.int[0]);
+    for (projected[0..5]) |program| {
+        const out_col = try eval.eval(program, tile, scratch);
+        const got_i64: i64 = switch (out_col.data) {
+            .int => |vs| vs[0],
+            .dictionary => |d| d.values.int[d.codes[0]],
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(i64, 2), got_i64);
+    }
     try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], tile, scratch)).data.bytes[0]);
     try std.testing.expectEqual(2, (try eval.eval(projected[6], tile, scratch)).data.int[0]);
     for (projected[7..]) |program| _ = try eval.eval(program, tile, scratch);
@@ -1813,4 +1821,142 @@ test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
             try t.expectEqual(tc.expected(i, y, s, xs[i]), out.data.boolean[i]);
         }
     }
+
+    // Astra Condition 3: pin BOTH orders of an overflowing/div-by-zero predicate AND a rejecting comparison.
+    // `rankConjuncts` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
+    // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
+    // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so leading-prefix
+    // `narrowMixedAnd` must match `core/filter/eval.zig`:
+    //   - `s LIKE '%zzz%' AND x // 0 > 0` -> leading native leaf drops all rows (no error),
+    //   - `x // 0 > 0 AND s LIKE '%zzz%'` -> computed predicate stays first -> `DivisionByZero` at lane 0.
+    {
+        var p_yfirst: Programs = .{ .arena = aa, .parse = parse };
+        const b_yfirst = try bind.bind(aa, &p_yfirst, .{ .describe = opened.describe }, "SELECT y, s, x FROM t WHERE x // 0 > 0 AND y = 999", .{});
+        const out_yfirst = try p_yfirst.evaluator().eval(b_yfirst.relations[1].does.rows.filter.?, tile, scratch);
+        for (out_yfirst.data.boolean) |v| try t.expect(!v);
+
+        var p_like_first: Programs = .{ .arena = aa, .parse = parse };
+        const b_like_first = try bind.bind(aa, &p_like_first, .{ .describe = opened.describe }, "SELECT y, s, x FROM t WHERE s LIKE '%zzz%' AND x // 0 > 0", .{});
+        const out_lf = try p_like_first.evaluator().eval(b_like_first.relations[1].does.rows.filter.?, tile, scratch);
+        for (out_lf.data.boolean) |v| try t.expect(!v);
+
+        var p_div_first: Programs = .{ .arena = aa, .parse = parse };
+        const b_div_first = try bind.bind(aa, &p_div_first, .{ .describe = opened.describe }, "SELECT y, s, x FROM t WHERE x // 0 > 0 AND s LIKE '%zzz%'", .{});
+        const f_df = b_div_first.relations[1].does.rows.filter.?;
+        try t.expectError(error.DivisionByZero, p_div_first.evaluator().eval(f_df, tile, scratch));
+        const fail = (try p_div_first.firstFailure(f_df, tile, scratch)).?;
+        try t.expectEqual(@as(usize, 0), fail.row);
+        try t.expectEqual(error.DivisionByZero, fail.err);
+    }
+}
+
+test "spine types: firstFailure resolves multi-item WHERE and SELECT failures in lane order" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // Astra's scenario: 12 rows.
+    // WHERE `w_den != 0` / `100 // w_den > 0` fails at lane 9 (w_den[9] = 0),
+    // SELECT item 1 (`a + 1`) fails at lane 7 (a[7] = INT64_MAX),
+    // SELECT item 2 (`b - 1`) fails at lane 3 (b[3] = INT64_MIN).
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "w_den", .meaning = C.Meaning.int64, .nullable = false },
+                .{ .name = "a", .meaning = C.Meaning.int64, .nullable = false },
+                .{ .name = "b", .meaning = C.Meaning.int64, .nullable = false },
+                .{ .name = "flag", .meaning = C.Meaning.int64, .nullable = false },
+            } };
+        }
+    };
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    var w_den: [12]i64 = @splat(1);
+    var col_a: [12]i64 = @splat(10);
+    var col_b: [12]i64 = @splat(10);
+    var flag: [12]i64 = @splat(1);
+    w_den[9] = 0; // WHERE fails at lane 9
+    col_a[7] = std.math.maxInt(i64); // item 1 fails at lane 7
+    col_b[3] = std.math.minInt(i64); // item 2 fails at lane 3
+
+    var programs: Programs = .{ .arena = aa, .parse = parse };
+    const bound = try bind.bind(aa, &programs, .{ .describe = opened.describe }, "SELECT a + 1 AS p1, b - 1 AS p2 FROM t WHERE flag = 1 AND 100 // w_den > 0", .{});
+    const filter_id = bound.relations[1].does.rows.filter.?;
+    const proj = bound.relations[2].does.rows.project.?;
+    const full_tile: C.Tile = .{
+        .len = 12,
+        .columns = &.{
+            .{ .data = .{ .int = &w_den } },
+            .{ .data = .{ .int = &col_a } },
+            .{ .data = .{ .int = &col_b } },
+            .{ .data = .{ .int = &flag } },
+        },
+    };
+
+    // Step 1: WHERE fails at lane 9.
+    const wf = (try programs.firstFailure(filter_id, full_tile, scratch)).?;
+    try t.expectEqual(@as(usize, 9), wf.row);
+    try t.expectEqual(error.DivisionByZero, wf.err);
+
+    // Step 2: Replay filter on [0, 9), then probe each SELECT item strictly before the earliest failure so far.
+    var prefix_keep = [_]u64{(@as(u64, 1) << 9) - 1};
+    var prefix_tile = full_tile;
+    prefix_tile.keep = &prefix_keep;
+    const f_prefix = try programs.evaluator().eval(filter_id, prefix_tile, scratch);
+    var passing: u64 = 0;
+    for (0..9) |r| if (f_prefix.data.boolean[r]) {
+        passing |= @as(u64, 1) << @intCast(r);
+    };
+
+    // Probe item 1 over passing prefix [0, 9) -> fails at lane 7.
+    var earliest_row: usize = wf.row;
+    var earliest_err: anyerror = wf.err;
+    var item_keep = [_]u64{passing};
+    var item_tile = full_tile;
+    item_tile.keep = &item_keep;
+    if (try programs.firstFailure(proj[0], item_tile, scratch)) |f1| {
+        try t.expectEqual(@as(usize, 7), f1.row);
+        try t.expectEqual(error.IntegerOverflowAdd, f1.err);
+        if (f1.row < earliest_row) {
+            earliest_row = f1.row;
+            earliest_err = f1.err;
+        }
+    }
+    // Probe item 2 strictly before earliest_row (lanes [0, 7)) -> fails at lane 3 (wins over 7 and 9!).
+    item_keep[0] = passing & ((@as(u64, 1) << @intCast(earliest_row)) - 1);
+    if (try programs.firstFailure(proj[1], item_tile, scratch)) |f2| {
+        try t.expectEqual(@as(usize, 3), f2.row);
+        try t.expectEqual(error.IntegerOverflowSub, f2.err);
+        if (f2.row < earliest_row) {
+            earliest_row = f2.row;
+            earliest_err = f2.err;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), earliest_row); // LIMIT 3 succeeds, LIMIT 4 reports item 2 at lane 3
+    try t.expectEqual(error.IntegerOverflowSub, earliest_err);
+
+    // Step 3: Filtering out lane 3 (`flag[3] = 0`) exposes lane 7 as the earliest failure!
+    flag[3] = 0;
+    const f_prefix2 = try programs.evaluator().eval(filter_id, prefix_tile, scratch);
+    var passing2: u64 = 0;
+    for (0..9) |r| if (f_prefix2.data.boolean[r]) {
+        passing2 |= @as(u64, 1) << @intCast(r);
+    };
+    earliest_row = wf.row;
+    earliest_err = wf.err;
+    item_keep[0] = passing2;
+    if (try programs.firstFailure(proj[0], item_tile, scratch)) |f1| {
+        if (f1.row < earliest_row) {
+            earliest_row = f1.row;
+            earliest_err = f1.err;
+        }
+    }
+    item_keep[0] = passing2 & ((@as(u64, 1) << @intCast(earliest_row)) - 1);
+    try t.expectEqual(@as(?Programs.Failure, null), try programs.firstFailure(proj[1], item_tile, scratch));
+    try t.expectEqual(@as(usize, 7), earliest_row);
+    try t.expectEqual(error.IntegerOverflowAdd, earliest_err);
 }

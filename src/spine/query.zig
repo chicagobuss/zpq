@@ -29,6 +29,7 @@ test {
     _ = json;
     _ = csv;
     _ = @import("meaning/eval_tile.zig");
+    _ = @import("meaning/eval_arith.zig");
 }
 
 /// A query that is bound and planned, and can run as often as you like.

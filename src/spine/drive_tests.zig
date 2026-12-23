@@ -232,6 +232,8 @@ const Bench = struct {
     attempts: std.atomic.Value(u32) = .init(0),
     live: std.atomic.Value(u32) = .init(0),
     most_live: u32 = 0,
+    /// The group step hands a row out while draining, which nobody may.
+    drains_a_row: bool = false,
     out: Out = .{},
 
     /// The last test's bench: a step is started from its plan alone, so it finds its settings here.
@@ -272,6 +274,7 @@ const Out = struct {
     rows: std.ArrayList(i64) = .empty,
     staged: bool = true,
     writes: usize = none, // how many succeed
+    commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
         return .{ .ctx = out, .staged = out.staged, .write = write, .commit = commit, .abort = abort };
@@ -282,7 +285,10 @@ const Out = struct {
         if (out.writes != none) out.writes -= 1;
         try out.rows.appendSlice(std.testing.allocator, offer.tile.columns[0].data.int);
     }
-    fn commit(_: *anyopaque) anyerror!void {}
+    fn commit(ctx: *anyopaque) anyerror!void {
+        const out: *Out = @ptrCast(@alignCast(ctx));
+        out.commits += 1;
+    }
     fn abort(ctx: *anyopaque) void {
         const out: *Out = @ptrCast(@alignCast(ctx));
         if (out.staged) out.rows.clearRetainingCapacity();
@@ -459,6 +465,7 @@ const Sum = struct {
         pub fn drain(w: *Worker) !c.Reply {
             const s = w.shared;
             w.round += 1;
+            if (s.bench.drains_a_row) return .{ .output = .{ .tile = .{ .columns = &.{}, .len = 1 } }, .flow = .more };
             if (w.round == 1) {
                 _ = s.handed_in.fetchAdd(1, .monotonic);
                 return .{ .flow = .more };
@@ -612,4 +619,18 @@ test "the answer is the same when only some threads start, or none" {
             try std.testing.expectEqualSlices(i64, want, bench.out.rows.items);
         }
     };
+}
+
+test "a plan that would lose its answer is refused, not committed" {
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .drains_a_row = true };
+        try std.testing.expectError(error.UnexpectedDrainOutput, bench.run(&.{attemptOf(summed, workers, &.{})}));
+        try std.testing.expectEqual(0, bench.out.commits);
+        bench.drains_a_row = false;
+        try std.testing.expectError(error.AnswerNotHandedOut, bench.run(&.{attemptOf(summed[0..1], workers, &.{})}));
+        const streams_twice: Shape = &.{ in_order[0], limited[0] };
+        try std.testing.expectError(error.NothingSealed, bench.run(&.{attemptOf(streams_twice, workers, &.{})}));
+        try std.testing.expectEqual(0, bench.out.commits);
+        bench.out.rows.deinit(std.testing.allocator);
+    }
 }

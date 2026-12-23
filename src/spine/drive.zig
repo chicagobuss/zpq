@@ -106,8 +106,11 @@ const Attempt = struct {
             for (spec.arms) |one| try a.arm(one, keeper, &phase);
             try a.drain(keeper);
             switch (try keeper.seal(keeper.ctx)) {
-                .sealed => |product| a.products[spec.into] = product,
-                .streamed => {},
+                // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
+                .sealed => |product| if (done == a.spec.phases.len) return error.AnswerNotHandedOut else {
+                    a.products[spec.into] = product;
+                },
+                .streamed => if (done < a.spec.phases.len) return error.NothingSealed,
                 .not_proven => |reason| return setback(reason),
             }
             a.release(done);
@@ -157,11 +160,15 @@ const Attempt = struct {
         while (again) {
             spawn.eachTask(Share, shares, .{}, Share.run);
             again = false;
-            for (shares) |share| switch ((try share.reply).flow) {
-                .next => {},
-                .more => again = true,
-                .not_proven => |reason| return setback(reason),
-            };
+            for (shares) |share| {
+                const reply = try share.reply;
+                if (reply.output != null) return error.UnexpectedDrainOutput; // rows go out with their segment, in order
+                switch (reply.flow) {
+                    .next => {},
+                    .more => again = true,
+                    .not_proven => |reason| return setback(reason),
+                }
+            }
         }
     }
 

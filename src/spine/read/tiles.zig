@@ -70,6 +70,9 @@ pub const Tiles = struct {
     bytes: usize,
     /// What to ask with for each of the plan's tests. Without them those are left to their steps.
     lookups: []const C.Lookup = &.{},
+    /// Of each test, what it has been good for, and those that are made in this row group.
+    worth: []Worth = &.{},
+    tests: []const usize = &.{},
     /// How many segments the arms before this one had.
     before: u64 = 0,
     /// The tile that was looked for last, undivided.
@@ -100,10 +103,14 @@ pub const Tiles = struct {
         t.close();
         t.pages.deinit();
         t.group.deinit();
+        t.a.free(t.worth);
     }
 
     /// See `Lent`.
-    pub fn lend(t: *Tiles, lookups: []const C.Lookup, before: u64) void {
+    pub fn lend(t: *Tiles, lookups: []const C.Lookup, before: u64) !void {
+        std.debug.assert(t.worth.len == 0);
+        t.worth = try t.a.alloc(Worth, lookups.len);
+        @memset(t.worth, .{});
         t.lookups = lookups;
         t.before = before;
     }
@@ -117,6 +124,7 @@ pub const Tiles = struct {
     fn drop(t: *Tiles) void {
         for (t.columns) |*col| if (col.reader) |*r| r.deinit();
         t.columns = &.{};
+        t.tests = &.{};
         t.at = null;
         t.cut = .{};
         t.out = &.{};
@@ -237,8 +245,9 @@ pub const Tiles = struct {
             out.passed_filter = filter.program;
         };
         var turn: usize = 1;
-        for (plan.tests[0..t.lookups.len], t.lookups) |one, lookup| {
+        for (t.tests) |i| {
             if (!any) break;
+            const one, const lookup = .{ plan.tests[i], t.lookups[i] };
             try t.fill(cols, turn, a, chunk, g.segment.n, n);
             turn += 1;
             const keys = try a.alloc(C.Column, one.columns.len);
@@ -250,14 +259,17 @@ pub const Tiles = struct {
                 @memset(keep, ~@as(u64, 0));
                 if (n % 64 > 0) keep[keep.len - 1] = (@as(u64, 1) << @intCast(n % 64)) - 1;
             }
+            const before = ones(keep);
             try lookup.ask(lookup.ctx, keys, n, t.before + g.segment.n, keep);
             counts.add(.keys_asked);
-            any = std.mem.indexOfNone(u64, keep, &.{0}) != null;
+            const left = ones(keep);
+            t.worth[i].count(before, left);
+            any = left > 0;
             out.keep = keep;
         }
-        if (any and t.lookups.len > 0) {
-            const asked = try a.alloc(C.StepId, t.lookups.len);
-            for (asked, plan.tests) |*step, one| step.* = one.step;
+        if (any and t.tests.len > 0) {
+            const asked = try a.alloc(C.StepId, t.tests.len);
+            for (asked, t.tests) |*step, i| step.* = plan.tests[i].step;
             out.asked = asked;
         }
         if (any) {
@@ -300,13 +312,16 @@ pub const Tiles = struct {
         const columns = try a.alloc(Column, plan.columns.len);
         @memset(columns, .{});
         t.columns = columns;
+        var tests: std.ArrayList(usize) = try .initCapacity(a, t.worth.len);
+        for (t.worth, 0..) |*one, i| if (one.another()) tests.appendAssumeCapacity(i);
+        t.tests = tests.items;
         for (columns, plan.columns) |*col, slot| {
             col.wants = slot.wants;
             col.turn = t.turnOf(plan, slot.column, g.passed != null);
         }
         try t.openThose(true, g, file, plan, from);
         if (from == 0) for (columns, plan.columns) |*col, slot| {
-            if (col.turn <= t.lookups.len and try ruledOut(scratch, col, slot.column, g, cuts)) return false;
+            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column, g, cuts)) return false;
         };
         if (file == .parts and g.passed == null) {
             defer scratch.clear();
@@ -319,10 +334,10 @@ pub const Tiles = struct {
     /// 0 for a column that the filter or a cut needs, then one more for each test, and the last for all others.
     fn turnOf(t: *const Tiles, plan: C.ReadPlan, id: C.ColumnId, passed: bool) usize {
         if (judging.decides(plan, id, passed)) return 0;
-        for (plan.tests[0..t.lookups.len], 1..) |one, turn| {
-            if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) return turn;
+        for (t.tests, 1..) |i, turn| {
+            if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return turn;
         }
-        return t.lookups.len + 1;
+        return t.tests.len + 1;
     }
 
     /// Whether every value of a column is in its dictionary, and a cut leaves none of those. Its page is the next that
@@ -357,11 +372,11 @@ pub const Tiles = struct {
     /// Open the readers of the columns that decide which rows are wanted, or of the others, whose turn is the last.
     fn openThose(t: *Tiles, decide: bool, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         const a = t.group.allocator();
-        for (t.columns, plan.columns, 0..) |*col, slot, i| if ((col.turn <= t.lookups.len) == decide) {
+        for (t.columns, plan.columns, 0..) |*col, slot, i| if ((col.turn <= t.tests.len) == decide) {
             const id = slot.column;
             // A test asks once for an entry of a dictionary, however many rows have it.
-            const asked = for (plan.tests[0..t.lookups.len]) |one| {
-                if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) break true;
+            const asked = for (t.tests) |n| {
+                if (std.mem.indexOfScalar(C.ColumnId, plan.tests[n].columns, id) != null) break true;
             } else false;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
@@ -412,6 +427,57 @@ pub const Tiles = struct {
         };
     }
 };
+
+fn ones(bits: []const u64) usize {
+    var n: usize = 0;
+    for (bits) |word| n += @popCount(word);
+    return n;
+}
+
+/// Whether a test spares anything. If nearly every row stays, it is only one more question for each. Then it is left to
+/// its step for some row groups, and made again after those.
+const Worth = struct {
+    asked: u64 = 0,
+    left: u64 = 0,
+    /// How many row groups are still to come without it.
+    without: u8 = 0,
+
+    /// Fewer rows than this say nothing.
+    const enough = 4096;
+    const pause = 15;
+
+    fn count(w: *Worth, asked: usize, left: usize) void {
+        w.asked += asked;
+        w.left += left;
+    }
+
+    /// Whether to make it in the row group that begins.
+    fn another(w: *Worth) bool {
+        if (w.without > 0) {
+            w.without -= 1;
+            return false;
+        }
+        defer w.* = .{ .without = w.without };
+        if (w.asked < enough or w.left < w.asked - w.asked / 16) return true;
+        w.without = pause - 1;
+        return false;
+    }
+};
+
+test "spine read: a test that nearly every row passes is left to its step for some row groups" {
+    const t = std.testing;
+    var w: Worth = .{};
+    try t.expect(w.another());
+    w.count(16_000, 15_000); // one in 16 went
+    w.count(16_000, 14_999);
+    try t.expect(w.another());
+    w.count(Worth.enough - 1, Worth.enough - 1);
+    try t.expect(w.another());
+    // What was counted before the last row group doesn't matter.
+    w.count(1 << 20, 1 << 20);
+    for (0..Worth.pause) |_| try t.expect(!w.another());
+    try t.expect(w.another());
+}
 
 /// Goes from page to page of a column by their headers.
 const Pages = struct {

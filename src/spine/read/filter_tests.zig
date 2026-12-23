@@ -578,8 +578,8 @@ test "spine read: rows whose keys a join has no partner for are left out, and wh
             const from: From = if (fed) .{ .feeds = feeds } else file.parts();
             // The filter of these tests wants to see its own column and no other.
             var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = rows_of_tile }, 1, f.evaluator());
-            tiles.lend(&lookups, 3);
             defer tiles.deinit();
+            try tiles.lend(&lookups, 3);
             var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
             defer scratch.deinit();
             var row: usize = 0;

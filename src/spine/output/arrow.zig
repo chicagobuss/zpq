@@ -270,9 +270,10 @@ pub const Rows = struct {
         }
         // Where a text ends is an i32, so a batch can have no more of them.
         for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
-            const fit = try textsThatFit(r.of.in(tile, i), buffer[0..n], std.math.maxInt(i32) - own.texts.items.len);
+            const fit = textsThatFit(r.of.in(tile, i), buffer[0..n], std.math.maxInt(i32) - own.texts.items.len) catch |err|
+                return blame(diag, field, err);
             if (fit == n) continue;
-            if (fit == 0) return if (r.rows > 0) error.BatchFull else error.ArrowBinaryBatchTooLarge;
+            if (fit == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
             end = buffer[fit];
             n = fit;
         };
@@ -281,16 +282,19 @@ pub const Rows = struct {
         var size: usize = 0;
         for (r.columns, fields, 0..) |*own, field, i| {
             const cell: Cell = .of(field.meaning);
-            r.takeColumn(own, r.of.in(tile, i), field.meaning, cell, lanes) catch |err| {
-                if (err != error.OutOfMemory) Diag.setColumn(diag, field.name);
-                return err;
-            };
+            r.takeColumn(own, r.of.in(tile, i), field.meaning, cell, lanes) catch |err|
+                return if (err == error.OutOfMemory) err else blame(diag, field, err);
             for (own.lengths(cell, r.rows + n)) |len| size += std.mem.alignForward(usize, len, Batch.alignment);
         }
         try r.body.ensureTotalCapacity(a, size);
         r.rows += n;
         r.size = size;
         return end;
+    }
+
+    fn blame(diag: ?*Diag, field: C.Field, err: anytype) @TypeOf(err) {
+        Diag.setColumn(diag, field.name);
+        return err;
     }
 
     fn takeColumn(r: *Rows, own: *Column, column: C.Column, meaning: C.Meaning, cell: Cell, lanes: []const u32) !void {

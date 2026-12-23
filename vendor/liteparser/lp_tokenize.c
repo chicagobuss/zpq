@@ -844,6 +844,17 @@ static int mayBeginHere(int t) {
     }
 }
 
+/* True where an expression begins, and none goes on. After a name, each of these begins something new. */
+static int beginsAnew(int t) {
+    switch (t) {
+        case TK_ID: case TK_INTEGER: case TK_FLOAT: case TK_QNUMBER: case TK_STRING: case TK_BLOB: case TK_VARIABLE:
+        case TK_NULL: case TK_CASE: case TK_EXISTS: case TK_BITNOT: case TK_LP:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /* True if the word `t` can be a name and is `word`, which has `n` letters. */
 static int isWord(int t, const char *z, int n, const char *word) {
     return (t == TK_ID || lp_ParserFallback(t) == TK_ID) && n == (int)strlen(word) && strncasecmp(z, word, n) == 0;
@@ -897,12 +908,14 @@ static int isArmOfSets(const unsigned char *z) {
 */
 static int formToken(int t, const char *z, int *n, int last, int beforeLast) {
     const unsigned char *rest = (const unsigned char *)z + *n;
-    int words;
+    int next, words;
     switch (t) {
         case TK_QUALIFY:
         case TK_OFFSET:
-            if (!mayEndHere(last) || (last == TK_ALL && beforeLast != TK_BY) || !mayBeginHere(lp_peekRawToken(&rest)))
-                return TK_ID;
+            if (!mayEndHere(last) || (last == TK_ALL && beforeLast != TK_BY)) return TK_ID;
+            next = lp_peekRawToken(&rest);
+            /* Twice in a row, as in `FROM t offset OFFSET 1`: one of the two is a name, and the other the clause. */
+            if (next == t ? beginsAnew(lp_peekRawToken(&rest)) : !mayBeginHere(next)) return TK_ID;
             return t == TK_OFFSET ? TK_OFFSET_CLAUSE : TK_QUALIFY;
         case TK_COMMA:
             return lp_peekRawToken(&rest) == TK_RP ? TK_LAST_COMMA : TK_COMMA;

@@ -1171,6 +1171,8 @@ test "plan: a column, an alias and a table may be called qualify, without quotes
         "SELECT 'qualify'.a FROM t 'qualify' LEFT JOIN far ON 'qualify'.a = far.a WHERE 'qualify'.b = 'x'",
         "SELECT 'qualify', rank() OVER (ORDER BY 'qualify') AS r FROM (SELECT a AS 'qualify' FROM t) QUALIFY r = 1 AND 'qualify' > 1",
         "SELECT 'qualify'.a FROM t AS 'qualify' QUALIFY rank() OVER (PARTITION BY 'qualify'.b ORDER BY 'qualify'.a) = 1",
+        "SELECT 'qualify'.a FROM t 'qualify' QUALIFY rank() OVER (ORDER BY 'qualify'.a) = 1",
+        "SELECT 'qualify' FROM (SELECT a AS 'qualify' FROM t) x QUALIFY 'qualify' - 1 < rank() OVER (ORDER BY 'qualify')",
         "SELECT 'qualify' FROM (SELECT a AS 'qualify' FROM t) GROUP BY 'qualify' QUALIFY rank() OVER (ORDER BY 'qualify') = 1",
         "WITH 'qualify' ('qualify') AS (SELECT a FROM t) SELECT 'qualify' FROM 'qualify' QUALIFY NOT rank() OVER (ORDER BY 'qualify') = 1",
     }) |sql| {

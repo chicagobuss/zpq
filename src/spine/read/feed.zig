@@ -46,8 +46,8 @@ pub const Feeds = struct {
         const columns = try a.alloc(?Feed, plan.columns.len);
         errdefer a.free(columns);
         const total: u128 = @max(1, g.size());
-        for (columns, plan.columns) |*col, slot| {
-            const span = try g.chunk(plan, slot, file.len()) orelse {
+        for (columns, 0..) |*col, i| {
+            const span = try g.chunk(plan, i, file.len()) orelse {
                 col.* = null;
                 continue;
             };

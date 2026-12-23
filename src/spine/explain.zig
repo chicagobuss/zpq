@@ -106,7 +106,11 @@ pub const Explain = struct {
                 try e.out.print("{s} (", .{source.name});
                 for (read.columns, 0..) |slot, i| try e.out.print("{s}{s}{s}", .{
                     if (i > 0) ", " else "",
-                    if (slot.wants == .presence) "nulls of " else "",
+                    switch (slot.wants) {
+                        .value => "",
+                        .presence => "nulls of ",
+                        .group => "group of ",
+                    },
                     source.schema[slot.column.index()].name,
                 });
                 try e.out.writeAll(")");

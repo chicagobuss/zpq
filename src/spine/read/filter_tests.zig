@@ -65,7 +65,7 @@ const Case = struct {
         return span;
     }
     fn page(x: *Case, slot: usize, n: usize) ![]u8 {
-        return helpers.page(x.file, x.group, x.plan, x.plan.columns[slot], n);
+        return helpers.page(x.file, x.group, x.plan, slot, n);
     }
     fn headerOf(bytes: []const u8) !usize {
         var r: @import("../../core/thrift.zig").Reader = .init(bytes);
@@ -191,7 +191,7 @@ test "spine read: a filter in the reader lets the same rows out, whatever is dam
         for (columns) |*one| if (random.uintLessThan(u32, 3) == 0) {
             one.wants = .presence;
             // Damage in a page that nobody reads would be no error.
-            if (group.full(one.*)) one.wants = .value else asked += 1;
+            if (try group.full(one.*)) one.wants = .value else asked += 1;
         };
         file.columns = columns;
         var x: Case = try .init(a, file, random.uintLessThan(usize, 2), slot);
@@ -224,7 +224,7 @@ test "spine read: a dictionary that no wanted row needs may be damaged" {
     const file = try helpers.paged(a);
     for (1..file.columns.len) |slot| {
         var x: Case = try .init(a, file, 0, 0);
-        const span = (try x.group.chunk(x.plan, x.plan.columns[slot], file.bytes.len)).?;
+        const span = (try x.group.chunk(x.plan, slot, file.bytes.len)).?;
         const first = file.bytes[span.start..][0..span.len];
         const p = try Page.read(first);
         if (!p.dictionary) continue;

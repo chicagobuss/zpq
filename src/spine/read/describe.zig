@@ -197,15 +197,21 @@ const Columns = struct {
             .fields = try a.dupe(C.Field, c.fields),
             .unsupported = try a.dupe(?[]const u8, c.unsupported),
             .mismatch = try a.dupe(bool, c.mismatch),
-            .nested = c.nested,
+            .nested = nested: {
+                const nested = try a.dupe(C.Source.Nested, c.nested);
+                for (nested) |*one| one.optional = try a.dupe(bool, one.optional);
+                break :nested nested;
+            },
         };
     }
 
     fn merge(all: Columns, next: Columns) !void {
         if (all.fields.len != next.fields.len or all.nested.len != next.nested.len) return error.SchemaMismatch;
         // `"a.b"` and field `b` of `a` may be labelled alike.
-        for (all.nested, next.nested) |x, y|
+        for (all.nested, next.nested) |x, y| {
             if (x.column != y.column or !schema.pathEql(x.path, y.path)) return error.SchemaMismatch;
+            for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
+        }
         for (all.fields, all.unsupported, all.mismatch, next.fields, next.unsupported) |*f, *ty, *mm, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
             // That a type can't be read at all comes first, whichever file it is in.
@@ -251,8 +257,15 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         out.unsupported[i] = if (meaning == null) try nameOf(a, if (repeated) top else leaf.element) else null;
         if (labels.nested[i]) {
             const path = try a.alloc([]const u8, leaf.path.len);
-            for (path, leaf.path) |*to, name| to.* = try a.dupe(u8, name);
-            try nested.append(a, .{ .column = .of(i), .path = path, .repeated = repeated });
+            const optional = try a.alloc(bool, path.len);
+            var level: u8 = 0;
+            for (path, optional, leaf.path, 0..) |*to, *may_lack, name, k| {
+                to.* = try a.dupe(u8, name);
+                const own = if (k + 1 < path.len) leaves.group_levels[k][0] else leaf.max_def;
+                may_lack.* = own > level;
+                level = own;
+            }
+            try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated });
         }
     }
     out.nested = nested.items;

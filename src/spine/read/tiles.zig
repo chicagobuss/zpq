@@ -188,8 +188,8 @@ pub const Tiles = struct {
     ) !?C.Tile {
         const chunk = t.group.allocator();
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, t.columns) |*out, *col|
-            out.* = if (col.decides) try col.next(a, chunk, g.segment.n, n) else .{ .data = .omitted };
+        @memset(cols, .{ .data = .omitted });
+        try t.fill(cols, true, a, chunk, g.segment.n, n);
         var out: C.Tile = .{
             .columns = cols,
             .len = n,
@@ -206,11 +206,26 @@ pub const Tiles = struct {
             out.keep = keep;
             out.passed_filter = filter.program;
         };
-        for (cols, t.columns) |*to, *col| if (!col.decides) {
-            if (any) to.* = try col.next(a, chunk, g.segment.n, n) else col.behind += n;
+        if (any) {
+            try t.fill(cols, false, a, chunk, g.segment.n, n);
+        } else for (t.columns) |*col| if (!col.decides) {
+            col.behind += n;
         };
         t.at = from + n;
         return if (any) out else null;
+    }
+
+    /// The columns that decide which rows are wanted, or the others.
+    fn fill(t: *Tiles, cols: []C.Column, decide: bool, a: A, chunk: A, segment: usize, n: usize) !void {
+        for (cols, t.columns) |*to, *col| if (col.decides == decide and col.leader == null) {
+            to.* = try col.next(a, chunk, segment, n);
+        };
+        for (cols, t.columns) |*to, *col| if (col.decides == decide) if (col.leader) |leader| {
+            to.* = .{
+                .valid = try parquet.validity(a, t.columns[leader].levels, col.level, n),
+                .data = .{ .boolean = parquet.trues(n) },
+            };
+        };
     }
 
     fn open(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
@@ -226,9 +241,11 @@ pub const Tiles = struct {
             const id = slot.column;
             col.wants = slot.wants;
             col.decides = judging.decides(plan, id, g.passed != null);
-            const span = try g.chunk(plan, slot, std.math.maxInt(usize)) orelse {
-                col.full = g.full(slot);
-                continue; // nobody will look at it
+            if (slot.wants != .value) col.level = try g.level(slot);
+            const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
+                col.full = try g.full(slot);
+                col.leader = try g.reads(plan, i);
+                continue; // nobody will look at it, or another slot reads it
             };
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
@@ -259,7 +276,7 @@ pub const Tiles = struct {
                 .fast_levels = true,
             }, &t.pages) orelse return error.UnsupportedColumn;
             const r = &col.reader.?;
-            if (slot.wants == .presence) r.levelsOnly();
+            if (slot.wants != .value) r.levelsOnly();
             r.startsAt(first);
             col.behind = from - first;
             r.borrow_page = true;
@@ -297,9 +314,15 @@ const Pages = struct {
 const Column = struct {
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
-    /// Unless only presence is wanted.
+    /// If its value is wanted.
     cast: Cast = undefined,
     wants: C.ReadSlot.Wants = .value,
+    /// Otherwise the definition level from which on a row has what is wanted.
+    level: u32 = 0,
+    /// The slot that reads the same column for this one too.
+    leader: ?usize = null,
+    /// The definition levels of the rows read last, until the next ones. Null if every row has a value.
+    levels: ?[]const u32 = null,
     /// The format has no value for it to hold.
     null_type: bool = false,
     /// No reader is needed to know that every row has a value.
@@ -336,12 +359,15 @@ const Column = struct {
         switch (try r.next(a, n)) {
             inline else => |got| {
                 const levels = if (got.has_nulls or col.null_type) got.def_levels else null;
-                if (col.null_type) {
+                col.levels = levels;
+                if (col.null_type)
                     for (levels orelse return error.UnexpectedPage) |d| if (d >= got.max_def) return error.UnexpectedPage;
-                    return parquet.nulls(a, if (col.wants == .value) col.cast.lane else .boolean, n);
-                }
+                if (col.wants != .value) return .{
+                    .valid = try parquet.validity(a, levels, col.level, n),
+                    .data = .{ .boolean = parquet.trues(n) },
+                };
+                if (col.null_type) return parquet.nulls(a, col.cast.lane, n);
                 const valid = try parquet.validity(a, levels, got.max_def, n);
-                if (col.wants == .presence) return .{ .valid = valid, .data = .{ .boolean = parquet.trues(n) } };
                 const codes = got.codes orelse switch (try col.cast.of(a, got.values, valid)) {
                     inline else => |values, lane| return .{
                         .valid = valid,

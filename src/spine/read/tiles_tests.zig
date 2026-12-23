@@ -345,6 +345,72 @@ test "spine read: tiles hold the values of the whole row group, whatever their s
     try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 1000);
 }
 
+test "spine read: which rows have a group comes out of one reading of a column below it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const f: File = try .open(arena.allocator(), "struct_fields.parquet");
+    const id: C.ReadSlot = .of(0);
+    const x: C.ReadSlot = .of(3); // st.deep.x
+    const st: C.ReadSlot = .{ .column = x.column, .wants = .{ .group = 1 } };
+    const deep: C.ReadSlot = .{ .column = x.column, .wants = .{ .group = 2 } };
+    const no_value: C.ReadSlot = .{ .column = .of(1), .wants = .{ .group = 1 } }; // st, by way of st.a
+    const required: C.ReadSlot = .{ .column = .of(7), .wants = .{ .group = 1 } }; // req, by way of req.o
+    // With how many columns are read for them.
+    for ([_]struct { []const C.ReadSlot, usize }{
+        .{ &.{ id, st, x, deep }, 2 },
+        .{ &.{ deep, st, id }, 2 },
+        .{ &.{ no_value, x, id, required, st }, 3 },
+        .{ &.{ id, .{ .column = x.column, .wants = .presence }, st, deep }, 2 },
+        .{ &.{ id, required }, 1 },
+    }) |case| for (0..3) |n| for ([_]usize{ 16 << 10, 64, 8 }) |most| for ([_]bool{ false, true }) |fed| for ([_]usize{ 0, 37 }) |from| {
+        var own: std.heap.ArenaAllocator = .init(t.allocator);
+        defer own.deinit();
+        const a = own.allocator();
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = case[0] };
+        const g = try f.group(a, plan, n);
+        try t.expectEqual(case[1], g.spans.len);
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, 1);
+        defer feeds.deinit();
+        var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1, none);
+        defer tiles.deinit();
+        var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+        defer scratch.deinit();
+        var at = from;
+        while (at < g.segment.rows) {
+            scratch.clear();
+            const step = try tiles.offer(&scratch, g, if (fed) .{ .feeds = feeds } else f.parts(), plan, at, &.{});
+            const tile = step.next.offer.tile;
+            for (0..tile.len) |i| {
+                const row = 100 * n + at + i;
+                errdefer std.debug.print("row {d}\n", .{row});
+                const has_st = row % 7 != 0 and n != 1;
+                const has_deep = has_st and row % 4 != 0;
+                const has_x = has_deep and row % 6 != 1;
+                for (plan.columns, tile.columns) |slot, col| {
+                    const got = rows.value(col, i);
+                    const has = switch (slot.wants) {
+                        .group => |names| if (slot.column == required.column) true else if (names == 1) has_st else has_deep,
+                        else => slot.column == id.column or has_x,
+                    };
+                    try t.expectEqual(has, got != null);
+                    if (got) |v| switch (slot.wants) {
+                        .value => try t.expectEqual(if (slot.column == id.column) row else 10 * row, @as(usize, @intCast(v.int))),
+                        else => try t.expect(v.boolean),
+                    };
+                }
+            }
+            at += step.rows;
+        }
+    };
+    // Its number of names leaves out the column's own, and there is at least one.
+    const a = arena.allocator();
+    for ([_]C.ReadSlot{
+        .{ .column = x.column, .wants = .{ .group = 0 } },
+        .{ .column = x.column, .wants = .{ .group = 3 } },
+        .{ .column = id.column, .wants = .{ .group = 1 } },
+    }) |slot| try t.expectError(error.BadColumn, f.group(a, .{ .source = .of(0), .columns = &.{slot} }, 0));
+}
+
 /// What the same column may be in the other files of a query.
 const Other = enum {
     bigint,
@@ -437,7 +503,7 @@ pub fn paged(a: A) !File {
     return .open(a, "decimal_int96_page_index.parquet");
 }
 /// Where page `n` of the data pages of a column is.
-pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, slot: C.ReadSlot, n: usize) ![]u8 {
+pub fn page(f: File, g: parquet.RowGroup, plan: C.ReadPlan, slot: usize, n: usize) ![]u8 {
     const span = (try g.chunk(plan, slot, f.bytes.len)).?;
     var at = span.start;
     var left = n;
@@ -462,7 +528,7 @@ test "spine read: the rows before a damaged page come out, and the error only wh
     try t.expectEqual(1500, good.starts.items.len);
     // In the first column, one in the middle, and the last: those before it have then gone on.
     for ([_]usize{ 0, 4, f.columns.len - 1 }) |k| {
-        const second = try page(f, g, plan, f.columns[k], 1);
+        const second = try page(f, g, plan, k, 1);
         const kept = try a.dupe(u8, second);
         @memset(second[0..8], 0xff);
         var why: ?anyerror = null;
@@ -478,7 +544,7 @@ test "spine read: the rows before a damaged page come out, and the error only wh
         @memcpy(second, kept);
 
         // Going on after a page that has nothing to say any more doesn't open it.
-        const first = try page(f, g, plan, f.columns[k], 0);
+        const first = try page(f, g, plan, k, 0);
         const intact = try a.dupe(u8, first);
         const payload = first.len - first.len / 2;
         @memset(first[payload..], 0xff);
@@ -514,7 +580,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
     const g = try f.group(a, plan, 0);
     var opened: usize = 0;
-    for (0..3) |n| opened = @max(opened, (try Page.read(try page(f, g, plan, f.columns[0], n))).opened);
+    for (0..3) |n| opened = @max(opened, (try Page.read(try page(f, g, plan, 0, n))).opened);
     var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
     var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
     var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10, .rows = 16 << 10 }, 1, none);
@@ -557,7 +623,7 @@ test "spine read: a limit that ends with a page doesn't open the next one" {
     defer tmp.cleanup();
     const f: File = try .open(a, texts);
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns };
-    @memset((try page(f, try f.group(a, plan, 0), plan, f.columns[0], 1))[0..8], 0xff);
+    @memset((try page(f, try f.group(a, plan, 0), plan, 0, 1))[0..8], 0xff);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = f.bytes });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     for ([_]usize{ 1, 8 }) |workers| for ([_]usize{ 8193, 8194 }) |limit| {

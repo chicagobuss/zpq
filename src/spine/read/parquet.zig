@@ -40,8 +40,8 @@ pub const RowGroup = struct {
             return g;
         }
         var spans: std.ArrayList(Span) = try .initCapacity(a, plan.columns.len);
-        for (plan.columns) |slot| {
-            const span = try g.chunk(plan, slot, len) orelse continue;
+        for (0..plan.columns.len) |i| {
+            const span = try g.chunk(plan, i, len) orelse continue;
             if (span.len > 0) spans.appendAssumeCapacity(span);
         }
         std.mem.sort(Span, spans.items, {}, struct {
@@ -53,11 +53,11 @@ pub const RowGroup = struct {
         return g;
     }
 
-    /// Where the file of `len` bytes holds a column. Null when nobody will read it.
-    pub fn chunk(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot, len: usize) !?Span {
-        const id = slot.column.index();
+    /// Where the file of `len` bytes holds what slot `i` of the plan reads. Null when it reads nothing.
+    pub fn chunk(g: RowGroup, plan: C.ReadPlan, i: usize, len: usize) !?Span {
+        const id = plan.columns[i].column.index();
         if (id >= g.rg.columns.items.len) return error.BadColumn;
-        if (g.omits(plan, slot)) return null;
+        if (try g.reads(plan, i) != i) return null;
         const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
         return fast.chunkRange(&cm, len) orelse error.InvalidColumnOffsets;
     }
@@ -71,12 +71,13 @@ pub const RowGroup = struct {
     /// About how much memory the wanted columns take once decoded: their pages, decompressed, and a value for each row.
     pub fn decoded(g: RowGroup, plan: C.ReadPlan) usize {
         var n: usize = 0;
-        for (plan.columns) |slot| {
+        for (plan.columns, 0..) |slot, i| {
             const id = slot.column.index();
-            if (id >= g.rg.columns.items.len or g.omits(plan, slot)) continue;
+            if (slot.wants != .value) n +|= g.segment.rows / 8; // the bits that are its answer
+            if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
             const se = g.meta.settledSchema(cm.path_in_schema.items);
-            const value: usize = if (slot.wants == .presence) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
+            const value: usize = if (slot.wants != .value) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
                 const k = decimal.kindFromSchema(&se.?).?;
                 const narrow = k.precision <= 18;
                 const dst: usize = if (narrow) 8 else @sizeOf(i128);
@@ -103,8 +104,8 @@ pub const RowGroup = struct {
                 },
                 else => @sizeOf(C.Text),
             };
-            const level = 4; // whether it is NULL
-            n +|= std.math.lossyCast(usize, cm.total_uncompressed_size) +| g.segment.rows *| (value + level);
+            const nulls_too = 4; // whether it is NULL
+            n +|= std.math.lossyCast(usize, cm.total_uncompressed_size) +| g.segment.rows *| (value + nulls_too);
         }
         return n;
     }
@@ -114,9 +115,9 @@ pub const RowGroup = struct {
         const all = g.decoded(plan);
         if (g.segment.rows <= rows) return all;
         var pages: usize = 0;
-        for (plan.columns) |slot| {
+        for (plan.columns, 0..) |slot, i| {
             const id = slot.column.index();
-            if (id >= g.rg.columns.items.len or g.omits(plan, slot)) continue;
+            if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
             pages +|= @min(1 << 20, std.math.lossyCast(usize, cm.total_uncompressed_size));
         }
@@ -139,16 +140,48 @@ pub const RowGroup = struct {
         } };
     }
 
-    /// Whether nobody will look at the column's chunk.
-    fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot) bool {
-        return (g.passed != null and forFilterOnly(plan, slot.column)) or g.full(slot);
+    /// The slot that reads the column's chunk for slot `i`, often itself. Null if it takes no reading to answer that
+    /// slot, or nobody will look at it.
+    pub fn reads(g: RowGroup, plan: C.ReadPlan, i: usize) !?usize {
+        const slot = plan.columns[i];
+        if (try g.full(slot)) return null;
+        if (slot.wants != .group) return if (g.omits(plan, slot)) null else i;
+        var first: ?usize = null;
+        for (plan.columns, 0..) |other, k| if (other.column == slot.column) {
+            if (other.wants == .group) {
+                if (first == null and !try g.full(other)) first = k;
+            } else if (!g.omits(plan, other) and !try g.full(other)) return k;
+        };
+        return first;
     }
 
-    /// Whether all that is wanted is where the column has values, and this file's schema says that every row has one.
-    pub fn full(g: RowGroup, slot: C.ReadSlot) bool {
-        if (slot.wants == .value) return false;
-        const cm = g.rg.columns.items[slot.column.index()].meta_data orelse return false;
-        return g.meta.storedLevels(cm.path_in_schema.items).max_def == 0;
+    /// The filter never asks for a group.
+    fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot) bool {
+        return g.passed != null and forFilterOnly(plan, slot.column);
+    }
+
+    /// Whether this file's schema already says that every row has what the slot asks for.
+    pub fn full(g: RowGroup, slot: C.ReadSlot) !bool {
+        return slot.wants != .value and try g.level(slot) == 0;
+    }
+
+    /// The definition level from which on a row of this file has what the slot asks for.
+    pub fn level(g: RowGroup, slot: C.ReadSlot) !u32 {
+        const id = slot.column.index();
+        if (id >= g.rg.columns.items.len) return error.BadColumn;
+        const names = switch (slot.wants) {
+            .value, .presence => {
+                const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
+                return @intCast(g.meta.storedLevels(cm.path_in_schema.items).max_def);
+            },
+            .group => |names| names,
+        };
+        var leaves: schema.LeafIterator = .init(g.meta.stored orelse g.meta.schema.items);
+        while (leaves.next()) |leaf| if (leaf.index == id) {
+            if (names == 0 or names >= leaf.path.len or leaf.max_rep > 0) return error.BadColumn;
+            return leaves.group_levels[names - 1][0];
+        };
+        return error.BadMetadata;
     }
 };
 

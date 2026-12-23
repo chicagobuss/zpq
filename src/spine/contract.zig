@@ -86,6 +86,9 @@ pub const Source = struct {
     pub const Nested = struct {
         column: ColumnId,
         path: []const []const u8,
+        /// For each name whether it can be missing, in one file at least,
+        /// where what is around it is there.
+        optional: []const bool = &.{},
         /// It lies in a LIST or MAP, or is one.
         repeated: bool = false,
     };
@@ -123,6 +126,23 @@ pub const Bound = struct {
     scalars: []const Scalar = &.{},
     evaluator: Evaluator,
     root: RelationId,
+    /// How the answer is written to a format that has groups. Null if every
+    /// slot of the root is a column by itself. Otherwise this alone says what
+    /// is written, and a slot that only says where a group is isn't a column.
+    shape: ?[]const Shape = null,
+
+    pub const Shape = struct {
+        /// One name of a path. A dot in it is part of the name.
+        name: []const u8,
+        is: union(enum) {
+            /// `nullable`: it can be NULL where what is around it is there.
+            column: struct { slot: usize, nullable: bool },
+            /// `there`: the BOOLEAN slot that is TRUE where the group exists.
+            /// Null if it does wherever what is around it does.
+            group: struct { there: ?usize, fields: []const Shape },
+        },
+    };
+
     pub const Scalar = struct {
         relation: RelationId,
         field: Field,
@@ -410,7 +430,13 @@ pub const ReadSlot = struct {
     /// is a nullable BOOLEAN, TRUE where the row has one and NULL where it or
     /// a group around it is NULL. READ takes that from the levels alone. It
     /// converts no value, so the files need not agree on the column's type.
-    pub const Wants = enum { presence, value };
+    ///
+    /// Group: the same for a group around the column, the one that the first
+    /// so many names of its path lead to. It is TRUE where that group exists,
+    /// even if all in it is NULL. The number is at least one and less than the
+    /// path has names, and nothing on the path is repeated. READ decodes the
+    /// column once for all slots that name it.
+    pub const Wants = union(enum) { value, presence, group: u16 };
 
     /// Inline for the same reason as in `Id`.
     pub inline fn of(index: usize) ReadSlot {

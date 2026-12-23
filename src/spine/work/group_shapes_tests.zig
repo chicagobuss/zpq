@@ -260,6 +260,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .first_keys_only,
             .order_dealt,
             .order_arranged,
+            .bar_passed,
+            .bar_dropped,
             .kept_copied,
             .kept_picked,
             .kept_checked,

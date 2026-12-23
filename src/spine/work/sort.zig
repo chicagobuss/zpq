@@ -1,4 +1,5 @@
-//! ORDER BY with LIMIT and OFFSET. Without keys the order is that of the input. All rows in order are in `order.zig`.
+//! ORDER BY with a small LIMIT, and a LIMIT without ORDER BY for rows that are read more than once. All rows in order
+//! and large LIMITs are in `order.zig`.
 //!
 //! A worker never holds much more than the first `offset + limit` rows it has seen: now and then it drops the rest, and
 //! from then on it compares every row with the last one it kept. Sealing sorts references to all workers' rows, not the
@@ -20,7 +21,7 @@ pub const tile_rows: usize = 256;
 /// How many rows more than are wanted come together, at the least, before the worst of them are dropped.
 const min_slack: usize = 64;
 /// Word-aligned chunk size for bulk top-k cutoff filtering and choose-before-copy selection (16 x 64 lanes).
-const chunk_rows: usize = 1024;
+pub const chunk_rows: usize = 1024;
 const chunk_words: usize = chunk_rows / 64;
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 

@@ -9,7 +9,7 @@ const shapes = @import("../shapes.zig");
 const A = std.mem.Allocator;
 const t = std.testing;
 
-const small: order.Sizes = .{ .most_rows = 100, .piece_rows = 60, .most_pieces = 9, .stretch_rows = 90, .shift = 6 };
+const small: order.Sizes = .{ .most_rows = 100, .piece_rows = 60, .most_pieces = 9, .stretch_rows = 90, .shift = 6, .least_shown = 4 };
 
 /// What each row holds: a value of few, of many, a text, and which row it is.
 const schema: c.Schema = &.{
@@ -70,6 +70,7 @@ const Asked = struct {
     keys: []const c.SortKey,
     columns: []const usize,
     offset: usize,
+    limit: ?usize = null,
 
     fn random(a: A, r: std.Random, len: usize) !Asked {
         const keys = try a.alloc(c.SortKey, r.uintLessThan(usize, 4));
@@ -83,7 +84,11 @@ const Asked = struct {
                 .nulls = if (r.boolean()) .first else .last,
             };
         }
-        return .{ .keys = keys, .columns = columns, .offset = if (r.boolean()) 0 else r.uintLessThan(usize, len + 10) };
+        const offset = if (r.boolean()) 0 else r.uintLessThan(usize, len + 10);
+        // Few enough that most rows are dropped, or any number.
+        const most = if (r.boolean()) len / 10 + 1 else len + 10;
+        const limit = if (keys.len == 0 or r.boolean()) null else r.uintLessThan(usize, most);
+        return .{ .keys = keys, .columns = columns, .offset = if (limit == null) offset else offset / 8, .limit = limit };
     }
 
     fn start(asked: Asked, a: A, sizes: order.Sizes, workers: usize, bytes: usize) !c.RunningStep {
@@ -91,6 +96,7 @@ const Asked = struct {
             .keys = asked.keys,
             .columns = asked.columns,
             .offset = asked.offset,
+            .limit = asked.limit,
         } } }, .{ .allocator = a, .bytes = bytes }, workers);
     }
 
@@ -114,7 +120,8 @@ const Asked = struct {
         for (want, 0..) |*row, i| row.* = i;
         std.mem.sort(usize, want, By{ .asked = asked, .plain = plain }, By.before);
         const groups = product.groups;
-        const left = want[@min(asked.offset, want.len)..];
+        const after = want[@min(asked.offset, want.len)..];
+        const left = after[0..@min(after.len, asked.limit orelse after.len)];
         try t.expectEqual(left.len, groups.len);
         // Not one after another, since nobody promises that.
         const indices = try a.alloc(usize, left.len);
@@ -148,7 +155,8 @@ test "spine order: random keys give what a stable sort gives, with any number of
             try asked.expect(a, example.plain, try run.seal(step, workers, seed % 4 == 0));
         }
     }
-    for ([_]shapes.Path{ .order_dealt, .order_arranged, .window_cut_by_value, .heads_dealt, .heads_compared }) |path| {
+    const paths = [_]shapes.Path{ .order_dealt, .order_arranged, .bar_passed, .bar_dropped, .window_cut_by_value, .heads_dealt, .heads_compared };
+    for (paths) |path| {
         errdefer std.debug.print("{t} didn't run\n", .{path});
         try t.expect(shapes.rowsBy(path) > 0);
     }
@@ -178,12 +186,12 @@ test "spine order: the pieces are the same for any number of workers and any lim
 
 test "spine order: with no memory left it stops and holds nothing" {
     const Once = struct {
-        fn all(gpa: A, len: usize, sorts: bool) !void {
+        fn all(gpa: A, len: usize, sorts: bool, limit: ?usize) !void {
             var arena: std.heap.ArenaAllocator = .init(t.allocator);
             defer arena.deinit();
             var random: std.Random.DefaultPrng = .init(11);
             const example: Example = try .init(arena.allocator(), random.random(), len);
-            const asked: Asked = .{ .offset = 3, .keys = if (sorts) &.{
+            const asked: Asked = .{ .offset = 3, .limit = limit, .keys = if (sorts) &.{
                 .{ .expr = .of(2), .direction = .asc, .nulls = .last },
                 .{ .expr = .of(0), .direction = .desc, .nulls = .first },
             } else &.{}, .columns = if (sorts) &.{ 2, 0 } else &.{} };
@@ -193,7 +201,64 @@ test "spine order: with no memory left it stops and holds nothing" {
             try asked.expect(arena.allocator(), example.plain, try run.seal(step, 2, false));
         }
     };
-    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 260, true });
-    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 90, true });
-    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 150, false });
+    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 260, true, null });
+    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 90, true, null });
+    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 150, false, null });
+    try t.checkAllAllocationFailures(t.allocator, Once.all, .{ 260, true, 20 });
+}
+
+/// What one column holds, row by row.
+const Kind = enum { rising, falling, any, few_first, all_equal };
+
+test "spine order: with a LIMIT the workers together hold little more than is wanted, however the rows come" {
+    const n = 60_000;
+    const each = 500;
+    const wanted = 3000;
+    const workers = 4;
+    const one = [_]c.Field{.{ .name = "x", .meaning = .{ .int = .{} } }};
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("rows: {t}\n", .{kind});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var random: std.Random.DefaultPrng = .init(5);
+        const r = random.random();
+        const values = try a.alloc(i64, n);
+        for (values, 0..) |*x, i| x.* = switch (kind) {
+            .rising => @intCast(i),
+            .falling => @intCast(n - i),
+            .any => r.intRangeAtMost(i64, 0, 1 << 40),
+            .few_first => r.intRangeAtMost(i64, 0, 7),
+            .all_equal => 3,
+        };
+        const want = try a.dupe(i64, values);
+        std.mem.sort(i64, want, {}, std.sort.asc(i64));
+        const key: c.SortKey = .{ .expr = .of(0), .direction = .asc, .nulls = .last };
+        const sizes: order.Sizes = .{ .shift = 9, .least_shown = 64 };
+        const step = try order.startWith(sizes, .{ .relation = .of(0), .inputs = &.{}, .schema = &one, .op = .{ .sort = .{
+            .keys = &.{key},
+            .columns = &.{0},
+            .limit = wanted,
+        } } }, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers);
+        defer step.deinit(step.ctx);
+        const s: *const order.OrderStore = @ptrCast(@alignCast(step.ctx));
+        var most: usize = 0;
+        var from: usize = 0;
+        while (from < n) : (from += each) {
+            const segment = from / each;
+            const tile: c.Tile = .{ .segment = segment, .len = each, .columns = &.{.{ .data = .{ .int = values[from..][0..each] } }} };
+            const worker = step.worker(step.ctx, segment % workers);
+            _ = try worker.tile(worker.ctx, tile);
+            var held: usize = 0;
+            for (s.workers) |w| held += w.kept.len;
+            most = @max(most, held);
+        }
+        try t.expect(most <= 5 * wanted / 2);
+        const groups = (try run.seal(step, workers, false)).groups;
+        try t.expectEqual(wanted, groups.len);
+        const indices = try a.alloc(usize, wanted);
+        for (indices, 0..) |*index, i| index.* = i;
+        const got = try groups.gather(groups.ctx, indices, .{ .allocator = a, .bytes = 0 });
+        try t.expectEqualSlices(i64, want[0..wanted], got.columns[0].data.int);
+    }
 }

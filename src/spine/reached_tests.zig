@@ -253,6 +253,17 @@ fn reached(path: shapes.Path) Reached {
                 .workers = 8,
             },
         },
+        .bar_passed, .bar_dropped => .{
+            .by = .{
+                // More rows than the step for a small LIMIT takes, and still few of all.
+                .sql = "SELECT k, v FROM " ++ F ++ "duckdb_v1_dictionary.parquet' ORDER BY v DESC, k DESC LIMIT 2 OFFSET 7049",
+                .answer =
+                \\{"k":301000002107,"v":6}
+                \\{"k":300000002100,"v":6}
+                ,
+                .rows = if (path == .bar_passed) 100_000 else 10_000,
+            },
+        },
         .kept_copied,
         .heads_dealt,
         .window_cut,

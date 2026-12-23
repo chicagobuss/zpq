@@ -186,10 +186,10 @@ const Planner = struct {
         return p.arm(sealed.*.?);
     }
 
-    /// Rows that are all kept are put in order where they lie, so their keys have to be columns.
+    /// All rows, or a good many, are put in order where they lie, so their keys have to be columns.
     fn sorted(p: *const Planner, asked: c.SortPlan) !c.SortPlan {
         var plan = asked;
-        if (asked.limit != null) return plan;
+        if (asked.limit) |limit| if (asked.keys.len == 0 or limit +| asked.offset <= most_held) return plan;
         const columns = try p.arena.alloc(usize, asked.keys.len);
         for (columns, asked.keys) |*column, key| column.* = switch (p.programs.of(key.expr).does) {
             .column => |slot| slot,

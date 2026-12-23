@@ -341,7 +341,7 @@ pub const SortKey = struct {
 /// keys nor limit materializes reusable input, including a CTE with multiple readers.
 pub const SortPlan = struct {
     keys: []const SortKey = &.{},
-    /// Only in a physical sort without a limit: which column of the input each key is.
+    /// Only in a physical sort that puts rows in order where they lie: which column of the input each key is.
     columns: []const usize = &.{},
     limit: ?usize = null,
     offset: usize = 0,

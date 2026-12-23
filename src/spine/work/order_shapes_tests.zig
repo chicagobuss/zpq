@@ -150,6 +150,8 @@ const Sort = struct {
     backwards: bool = false,
     /// It has to go through each loop for a small LIMIT, whatever says the values of its first key.
     every_loop: bool = false,
+    /// Take it for a large LIMIT.
+    large: bool = false,
 
     /// Any keys, LIMIT and OFFSET.
     fn random(keys: *[3]c.SortKey, columns: *[3]usize, seed: u64) Sort {
@@ -173,6 +175,7 @@ const Sort = struct {
             },
             .workers = ([_]usize{ 1, 3, 8 })[r.uintLessThan(usize, 3)],
             .backwards = r.boolean(),
+            .large = r.boolean(),
         };
     }
 
@@ -180,8 +183,8 @@ const Sort = struct {
     fn start(one: Sort) !c.RunningStep {
         const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .sort = one.plan } };
         const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
-        if (one.plan.limit != null) return sort.start(step, &.{}, lease, one.workers, evaluator);
-        const sizes: order.Sizes = .{ .most_rows = 300, .piece_rows = 100, .stretch_rows = 200, .shift = 7 };
+        if (one.plan.limit != null and !one.large) return sort.start(step, &.{}, lease, one.workers, evaluator);
+        const sizes: order.Sizes = .{ .most_rows = 300, .piece_rows = 100, .stretch_rows = 200, .shift = 7, .least_shown = 8 };
         return order.startWith(sizes, step, lease, one.workers);
     }
 };
@@ -215,6 +218,15 @@ const sorts = [_]Sort{
         .{ .expr = .of(kind), .direction = .desc, .nulls = .last },
         .{ .expr = .of(size), .direction = .asc, .nulls = .first },
     }, .limit = 12 } },
+    .{ .plan = .{
+        .keys = &.{
+            .{ .expr = .of(kind), .direction = .desc, .nulls = .first },
+            .{ .expr = .of(name), .direction = .asc, .nulls = .last },
+        },
+        .columns = &.{ kind, name },
+        .limit = 30,
+        .offset = 10,
+    }, .large = true, .every_loop = true },
     // More than a loop takes at once.
     .{ .plan = .{ .keys = &.{.{ .expr = .of(kind), .direction = .asc, .nulls = .last }}, .limit = 1040, .offset = 100 }, .workers = 1 },
 };
@@ -264,7 +276,7 @@ fn bestFrom(a: A, plain: c.Tile, plan: c.SortPlan) ![]const usize {
 const Loops = [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool;
 
 test "spine sort: the order is the same in whatever way tiles say the rows" {
-    const paths = [_]shapes.Path{ .sort_topk_bulk, .sort_topk_dict, .sort_topk_choose };
+    const paths = [_]shapes.Path{ .sort_topk_bulk, .sort_topk_dict, .sort_topk_choose, .bar_passed };
     var ran: [sorts.len][paths.len]Loops = @splat(@splat(@splat(@splat(false))));
     for (std.enums.values(Example)) |which| {
         errdefer std.debug.print("rows: {t}\n", .{which});
@@ -357,8 +369,9 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
         // Seven rows of so many are certain before the end. Without that, nothing would have gone best first.
         if (which == .all_there) try t.expect(stopped);
     }
-    for (sorts, ran, 0..) |one, by_path, number| if (one.every_loop) for (paths, by_path) |path, seen|
-        try expectRan(path, seen, path == .sort_topk_dict, number);
+    for (sorts, ran, 0..) |one, by_path, number| if (one.every_loop) for (paths, by_path) |path, seen| {
+        if (one.large == (path == .bar_passed)) try expectRan(path, seen, path == .sort_topk_dict, number);
+    };
 }
 
 /// Whether a loop ran for every form of a column, or for each in codes, with every `keep`.

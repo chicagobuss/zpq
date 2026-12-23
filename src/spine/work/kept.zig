@@ -25,7 +25,7 @@ pub const Run = struct {
     place: u32,
     len: u32,
 
-    fn before(_: void, a: Run, b: Run) bool {
+    pub fn before(_: void, a: Run, b: Run) bool {
         return a.first.before(b.first);
     }
 };
@@ -50,6 +50,13 @@ pub const Rows = struct {
         const columns = try a.alloc(Column, lanes.len);
         for (columns, lanes) |*column, lane| column.* = .{ .lane = lane };
         return .{ .a = a, .shift = shift, .columns = columns };
+    }
+
+    /// None yet, but with the same columns.
+    pub fn like(k: *const Rows, shift: u5) !Rows {
+        const columns = try k.a.alloc(Column, k.columns.len);
+        for (columns, k.columns) |*column, from| column.* = .{ .lane = from.lane };
+        return .{ .a = k.a, .shift = shift, .columns = columns };
     }
 
     pub fn deinit(k: *Rows) void {

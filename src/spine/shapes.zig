@@ -410,6 +410,8 @@ pub const Path = enum {
     first_keys_only,
     order_dealt,
     order_arranged,
+    bar_passed,
+    bar_dropped,
     kept_copied,
     kept_picked,
     kept_checked,

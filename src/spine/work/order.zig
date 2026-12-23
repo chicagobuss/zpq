@@ -1,5 +1,5 @@
-//! ORDER BY for all rows, and without keys the rows as they came, for those that are read more than once. What a LIMIT
-//! leaves is in `sort.zig`.
+//! ORDER BY for all rows or a good many, and without keys the rows as they came, for those that are read more than once.
+//! A small LIMIT is in `sort.zig`.
 //!
 //! Rows are kept where they came in, and only their numbers are put in order. A set too large for one worker is cut
 //! into pieces first, each with the rows from one cut to the next:
@@ -10,15 +10,20 @@
 //!
 //! What the step seals is a length and a way to gather rows, so whoever reads them copies each value once.
 //!
-//! Rows that are equal in every key come out in the order of the input. Where the cuts are is the same for any number
-//! of workers and any limit.
+//! With a LIMIT, rows that can't be among those that are wanted are dropped as they come, see `bar.zig`, and of the pieces
+//! only those are put in order that have some of them.
+//!
+//! Rows that are equal in every key come out in the order of the input. Without a LIMIT, the cuts are the same for any
+//! number of workers and any amount of memory.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const shapes = @import("../shapes.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const Bar = @import("bar.zig").Bar;
 const Cuts = @import("cuts.zig").Cuts;
 const Mark = @import("cuts.zig").Mark;
+const Part = @import("bar.zig").Part;
 const heads = @import("heads.zig");
 const kept = @import("kept.zig");
 const rows = @import("rows.zig");
@@ -39,6 +44,8 @@ pub const Sizes = struct {
     stretch_rows: usize = 16 << 10,
     /// The largest chunk has two to the power of this many rows.
     shift: u5 = 14,
+    /// With a LIMIT, a worker looks at no fewer rows at once to see which are wanted.
+    least_shown: usize = 1024,
 };
 
 pub fn start(
@@ -56,11 +63,11 @@ pub fn startWith(sizes: Sizes, step: C.Step, lease: C.Lease, workers: usize) !C.
         .sort => |sort| sort,
         else => return error.InvalidStepOp,
     };
-    if (plan.limit != null or plan.columns.len != plan.keys.len) return error.InvalidStepOp;
+    if (plan.columns.len != plan.keys.len or (plan.limit != null and plan.keys.len == 0)) return error.InvalidStepOp;
     if (workers == 0) return error.InvalidWorkers;
     const a = lease.allocator;
     const s = try a.create(OrderStore);
-    s.* = .{ .a = a, .sizes = sizes, .offset = plan.offset, .busy = .init(workers) };
+    s.* = .{ .a = a, .sizes = sizes, .offset = plan.offset, .limit = plan.limit orelse std.math.maxInt(usize), .busy = .init(workers) };
     errdefer s.deinit();
     const lanes = try a.alloc(C.Lane, step.schema.len);
     defer a.free(lanes);
@@ -72,6 +79,8 @@ pub fn startWith(sizes: Sizes, step: C.Step, lease: C.Lease, workers: usize) !C.
         .desc = asked.direction == .desc,
         .nulls_first = asked.nulls == .first,
     };
+    const wanted = s.offset +| s.limit;
+    if (plan.limit != null and wanted > 0) s.bar = try .init(a, lanes, s.keys, plan.keys, wanted, workers, sizes.least_shown);
     s.workers = try a.alloc(OrderStore.Worker, workers);
     var made: usize = 0;
     errdefer {
@@ -81,6 +90,7 @@ pub fn startWith(sizes: Sizes, step: C.Step, lease: C.Lease, workers: usize) !C.
     }
     for (s.workers) |*w| {
         w.* = .{ .step = s, .kept = try .init(a, lanes, sizes.shift), .scratch = .of(a, lease.bytes, workers) };
+        if (s.bar) |*bar| w.part = .init(bar);
         made += 1;
     }
     return stage.running(OrderStore, s);
@@ -101,6 +111,9 @@ pub const OrderStore = struct {
     a: Allocator,
     sizes: Sizes,
     offset: usize,
+    limit: usize,
+    /// Only with a LIMIT.
+    bar: ?Bar = null,
     keys: []heads.Key = &.{},
     workers: []Worker = &.{},
 
@@ -129,7 +142,9 @@ pub const OrderStore = struct {
         for (s.workers) |*w| {
             w.kept.deinit();
             w.scratch.deinit();
+            if (w.part) |*part| part.deinit();
         }
+        if (s.bar) |*bar| bar.deinit();
         a.free(s.workers);
         a.free(s.keys);
         s.dropDealing();
@@ -212,6 +227,9 @@ pub const OrderStore = struct {
         for (parts, s.workers) |*part, *w| part.* = w.kept;
         s.rows = try .together(parts);
         for (parts, s.workers) |part, *w| w.kept = part;
+        for (s.workers) |*w| if (w.part) |*part| part.deinit();
+        if (s.bar) |*bar| bar.deinit();
+        s.bar = null;
         const all = &s.rows.?;
         return if (all.len > std.math.maxInt(u32)) error.TooManyRows else all;
     }
@@ -254,7 +272,7 @@ pub const OrderStore = struct {
     pub fn seal(s: *OrderStore) !C.Outcome {
         for (s.workers) |*w| w.scratch.release();
         const len = s.rows.?.len;
-        return .{ .sealed = .{ .groups = .{ .ctx = s, .len = len - @min(s.offset, len), .gather = gather } } };
+        return .{ .sealed = .{ .groups = .{ .ctx = s, .len = @min(s.limit, len -| s.offset), .gather = gather } } };
     }
 
     fn gather(ctx: *const anyopaque, indices: []const usize, lease: C.Lease) anyerror!C.Tile {
@@ -273,9 +291,15 @@ pub const OrderStore = struct {
         step: *OrderStore,
         kept: kept.Rows,
         scratch: Scratch,
+        /// Only with a LIMIT.
+        part: ?Part = null,
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             w.scratch.clear();
+            if (w.part) |*part| {
+                try part.take(&w.step.bar.?, &w.scratch, &w.kept, input);
+                return .{};
+            }
             const lanes = try w.scratch.allocator().alloc(u32, input.len);
             var from: usize = 0;
             const some = rows.nextBlock(input, &from, lanes) orelse return .{};
@@ -293,7 +317,9 @@ pub const OrderStore = struct {
                     .keep => unreachable,
                     .deal => try w.deal(n),
                     .place => try w.place(n),
-                    .arrange => try w.arrange(s.order[s.first[n]..s.first[n + 1]]),
+                    // Nobody asks for the rows that OFFSET skips, or for those after the last one that is wanted.
+                    .arrange => if (s.first[n + 1] > s.offset and s.first[n] < s.offset +| s.limit)
+                        try w.arrange(s.order[s.first[n]..s.first[n + 1]]),
                 }
             }
             if (s.busy.fetchSub(1, .acq_rel) > 1) return .done;

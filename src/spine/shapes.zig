@@ -383,6 +383,9 @@ pub const Path = enum {
     sort_topk_bulk,
     sort_topk_dict,
     sort_topk_choose,
+    kept_copied,
+    kept_picked,
+    kept_checked,
 };
 
 /// Those that ran since a test last cleared this.

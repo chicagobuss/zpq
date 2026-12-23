@@ -246,6 +246,9 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .sort_topk_bulk,
             .sort_topk_dict,
             .sort_topk_choose,
+            .kept_copied,
+            .kept_picked,
+            .kept_checked,
             => false,
         };
         // The rows of a share follow one another in small tiles only, and not every `keep` comes with those.

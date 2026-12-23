@@ -1,0 +1,716 @@
+//! Rows that are kept, in chunks that nobody moves.
+//!
+//! A row's number is its chunk and its place in it. So a value is found with two loads however many rows there are, and
+//! while more rows come in, those that are here can be read: values and texts stay where they are until they are given
+//! back. Nothing is held twice, not even while a set grows.
+//!
+//! The rows lie as they came, which depends on how quick each worker was. How they stand in the input is in the `runs`.
+const std = @import("std");
+const C = @import("../contract.zig");
+const rows = @import("rows.zig");
+const shapes = @import("../shapes.zig");
+const Allocator = std.mem.Allocator;
+
+/// How many rows the first chunk has room for at the least. Each one after it has twice as many, or as many as come at
+/// once if that is more, up to a full one. So a set of few rows is small, and one of many is never more than a chunk
+/// larger than its rows.
+const first_rows = 64;
+
+/// Rows that lie next to each other in a chunk and come from one segment, in the order of the input. Of the rows that
+/// were between them there, some may be missing.
+pub const Run = struct {
+    first: C.Position,
+    chunk: u32,
+    place: u32,
+    len: u32,
+
+    fn before(_: void, a: Run, b: Run) bool {
+        return a.first.before(b.first);
+    }
+};
+
+/// A set of rows. One worker adds to it at a time. Any number may read what is there, if nobody adds.
+pub const Rows = struct {
+    a: Allocator,
+    /// A full chunk has room for two to the power of this many rows.
+    shift: u5,
+    columns: []Column,
+    chunks: std.ArrayList(Chunk) = .empty,
+    /// As the rows came, until `together` sorts them.
+    runs: std.ArrayList(Run) = .empty,
+    len: usize = 0,
+    /// Where the row that was added last stands in the input.
+    latest: ?C.Position = null,
+    /// Where chunks get their names from, if several sets have names in common. Then a name says which row it is among
+    /// the rows of all of them. Otherwise a row's name is its number.
+    names: ?*std.atomic.Value(u32) = null,
+
+    pub fn init(a: Allocator, lanes: []const C.Lane, shift: u5) !Rows {
+        const columns = try a.alloc(Column, lanes.len);
+        for (columns, lanes) |*column, lane| column.* = .{ .lane = lane };
+        return .{ .a = a, .shift = shift, .columns = columns };
+    }
+
+    pub fn deinit(k: *Rows) void {
+        for (0..k.chunks.items.len) |chunk| k.giveBack(chunk);
+        for (k.columns) |*column| {
+            column.values.deinit(k.a);
+            column.valid.deinit(k.a);
+            column.texts.deinit(k.a);
+        }
+        k.a.free(k.columns);
+        k.chunks.deinit(k.a);
+        k.runs.deinit(k.a);
+        k.* = undefined;
+    }
+
+    /// Add some rows of `input`, which `columns` were computed from, and say what their names are if somebody wants to
+    /// know. If that fails, none of a chunk's rows are there or all of them.
+    pub fn append(k: *Rows, input: C.Tile, columns: []const C.Column, lanes: rows.Lanes, names: ?[]u32) !void {
+        if (names) |all| std.debug.assert(all.len == lanes.each.len);
+        if (columns.len != k.columns.len) return error.SchemaMismatch;
+        for (k.columns, columns) |column, from| if (rows.columnType(from) != column.lane) return error.SchemaMismatch;
+        var left = lanes.each;
+        while (left.len > 0) {
+            const n = try k.open(left.len);
+            const chunk = &k.chunks.items[n];
+            const some: rows.Lanes = .of(left[0..@min(left.len, chunk.room - chunk.len)]);
+            const count: u32 = @intCast(some.each.len);
+            const first = try input.position(some.each[0]);
+            const last = try input.position(some.each[count - 1]);
+            // First all that can fail, so that no row is ever half there.
+            try k.runs.ensureUnusedCapacity(k.a, 1);
+            for (k.columns, columns) |*column, from| try column.prepare(k.a, n, chunk.room, from, some);
+            for (k.columns, columns) |*column, from| column.write(n, chunk.len, from, some);
+
+            const goes_on = if (k.latest) |before| before.segment == first.segment and before.before(first) and
+                k.runs.items[k.runs.items.len - 1].chunk == n else false;
+            if (goes_on)
+                k.runs.items[k.runs.items.len - 1].len += count
+            else
+                k.runs.appendAssumeCapacity(.{ .first = first, .chunk = @intCast(n), .place = chunk.len, .len = count });
+            if (names) |all| for (all[lanes.each.len - left.len ..][0..count], chunk.len..) |*to, place| {
+                to.* = @intCast(@as(u64, chunk.name) << k.shift | place);
+            };
+            k.latest = last;
+            chunk.len += count;
+            k.len += count;
+            left = left[count..];
+        }
+    }
+
+    /// The chunk that the next of so many rows goes to.
+    fn open(k: *Rows, coming: usize) !usize {
+        const n = k.chunks.items.len;
+        if (n > 0 and k.chunks.items[n - 1].len < k.chunks.items[n - 1].room) return n - 1;
+        const name: u32 = if (k.names) |common| common.fetchAdd(1, .monotonic) else @intCast(n);
+        if (name >= @as(u64, 1) << (32 - @as(u6, k.shift))) return error.TooManyRows;
+        const twice = @max(first_rows, if (n > 0) 2 * @as(usize, k.chunks.items[n - 1].room) else 0);
+        const full = @as(usize, 1) << k.shift;
+        const room: u32 = @intCast(@min(full, @max(twice, std.math.ceilPowerOfTwoAssert(usize, @min(coming, full)))));
+        try k.chunks.ensureUnusedCapacity(k.a, 1);
+        var made: usize = 0;
+        errdefer for (k.columns[0..made]) |*column| column.pop(k.a, room);
+        for (k.columns) |*column| {
+            try column.push(k.a, room);
+            made += 1;
+        }
+        k.chunks.appendAssumeCapacity(.{ .room = room, .name = name });
+        return n;
+    }
+
+    /// All rows of `parts` in one set, which leaves them empty. No row moves, but those of later parts get new numbers.
+    /// Names that the parts have in common stay. The runs are in the order of the input. The parts have one allocator,
+    /// since the chunks stay what they are.
+    pub fn together(parts: []Rows) !Rows {
+        const a = parts[0].a;
+        const lanes = try a.alloc(C.Lane, parts[0].columns.len);
+        defer a.free(lanes);
+        for (lanes, parts[0].columns) |*lane, column| lane.* = column.lane;
+        var all: Rows = try .init(a, lanes, parts[0].shift);
+        errdefer all.deinit();
+        all.names = parts[0].names;
+        var chunks: usize = 0;
+        var runs: usize = 0;
+        for (parts) |part| {
+            std.debug.assert(part.shift == all.shift and part.names == all.names);
+            chunks += part.chunks.items.len;
+            runs += part.runs.items.len;
+        }
+        if (chunks > @as(u64, 1) << (32 - @as(u6, all.shift))) return error.TooManyRows;
+        try all.chunks.ensureTotalCapacityPrecise(a, chunks);
+        try all.runs.ensureTotalCapacityPrecise(a, runs);
+        for (all.columns) |*column| {
+            try column.values.ensureTotalCapacityPrecise(a, chunks);
+            try column.valid.ensureTotalCapacityPrecise(a, chunks);
+            if (column.lane == .bytes) try column.texts.ensureTotalCapacityPrecise(a, chunks);
+        }
+        // From here on nothing fails, so every chunk belongs to exactly one set.
+        for (parts) |*part| {
+            const before: u32 = @intCast(all.chunks.items.len);
+            all.chunks.appendSliceAssumeCapacity(part.chunks.items);
+            if (all.names == null) for (all.chunks.items[before..], before..) |*chunk, n| {
+                chunk.name = @intCast(n);
+            };
+            for (all.columns, part.columns) |*column, *from| {
+                std.debug.assert(column.lane == from.lane);
+                column.values.appendSliceAssumeCapacity(from.values.items);
+                column.valid.appendSliceAssumeCapacity(from.valid.items);
+                column.texts.appendSliceAssumeCapacity(from.texts.items);
+                column.nulls = column.nulls or from.nulls;
+                from.values.clearRetainingCapacity();
+                from.valid.clearRetainingCapacity();
+                from.texts.clearRetainingCapacity();
+            }
+            for (part.runs.items) |run| {
+                all.runs.appendAssumeCapacity(run);
+                all.runs.items[all.runs.items.len - 1].chunk += before;
+            }
+            all.len += part.len;
+            part.chunks.clearRetainingCapacity();
+            part.runs.clearRetainingCapacity();
+            part.len = 0;
+            part.latest = null;
+        }
+        std.mem.sort(Run, all.runs.items, {}, Run.before);
+        return all;
+    }
+
+    pub fn number(k: *const Rows, chunk: usize, place: usize) u32 {
+        return @intCast(chunk << k.shift | place);
+    }
+
+    pub fn value(k: *const Rows, column: usize, row: u32) ?rows.Value {
+        const from = &k.columns[column];
+        const chunk = row >> k.shift;
+        const place = row & k.mask();
+        if (from.valid.items[chunk]) |bits| if (!C.isSet(bits[0..words(place + 1)], place)) return null;
+        switch (from.lane) {
+            inline else => |lane| return @unionInit(rows.Value, @tagName(lane), from.of(lane, chunk)[place]),
+        }
+    }
+
+    /// The rows with these numbers, in this order. One may be asked for more than once. The texts are lent.
+    pub fn gather(k: *const Rows, a: Allocator, numbers: []const u32) !C.Tile {
+        const columns = try a.alloc(C.Column, k.columns.len);
+        for (columns, k.columns) |*to, *from| to.* = try from.gather(a, numbers, k.shift);
+        return .{ .columns = columns, .len = numbers.len };
+    }
+
+    /// All rows of a chunk, as they lie. Good until it is given back.
+    pub fn lend(k: *const Rows, a: Allocator, chunk: usize) !C.Tile {
+        const len = k.chunks.items[chunk].len;
+        const columns = try a.alloc(C.Column, k.columns.len);
+        for (columns, k.columns) |*to, *from| to.* = .{
+            .valid = if (from.valid.items[chunk]) |bits| bits[0..words(len)] else &.{},
+            .data = switch (from.lane) {
+                inline else => |lane| @unionInit(@FieldType(C.Column, "data"), @tagName(lane), from.of(lane, chunk)[0..len]),
+            },
+        };
+        return .{ .columns = columns, .len = len };
+    }
+
+    /// Nobody reads the rows of this chunk any more. The others keep their numbers. Several workers may give back
+    /// different chunks at once.
+    pub fn giveBack(k: *Rows, chunk: usize) void {
+        const gone = &k.chunks.items[chunk];
+        if (gone.room == 0) return;
+        for (k.columns) |*column| column.free(k.a, chunk, gone.room);
+        _ = @atomicRmw(usize, &k.len, .Sub, gone.len, .monotonic);
+        gone.* = .{ .room = 0, .name = gone.name };
+    }
+
+    fn mask(k: *const Rows) u32 {
+        return (@as(u32, 1) << k.shift) - 1;
+    }
+};
+
+const Chunk = struct { len: u32 = 0, room: u32, name: u32 };
+
+const Column = struct {
+    lane: C.Lane,
+    /// By chunk: where its values are.
+    values: std.ArrayList(*anyopaque) = .empty,
+    /// By chunk: a bit for each row that has a value, once there is one that has none.
+    valid: std.ArrayList(?[*]u64) = .empty,
+    /// By chunk: what the texts are made of. Empty for all other lanes.
+    texts: std.ArrayList(Texts) = .empty,
+    /// Whether any chunk has bits.
+    nulls: bool = false,
+
+    fn of(column: *const Column, comptime lane: C.Lane, chunk: usize) [*]rows.Of(lane) {
+        return @ptrCast(@alignCast(column.values.items[chunk]));
+    }
+
+    fn push(column: *Column, a: Allocator, room: u32) !void {
+        try column.values.ensureUnusedCapacity(a, 1);
+        try column.valid.ensureUnusedCapacity(a, 1);
+        if (column.lane == .bytes) try column.texts.ensureUnusedCapacity(a, 1);
+        switch (column.lane) {
+            inline else => |lane| column.values.appendAssumeCapacity(@ptrCast((try a.alloc(rows.Of(lane), room)).ptr)),
+        }
+        column.valid.appendAssumeCapacity(null);
+        if (column.lane == .bytes) column.texts.appendAssumeCapacity(.{});
+    }
+
+    fn pop(column: *Column, a: Allocator, room: u32) void {
+        column.free(a, column.values.items.len - 1, room);
+        _ = column.values.pop();
+        _ = column.valid.pop();
+        _ = column.texts.pop();
+    }
+
+    fn free(column: *Column, a: Allocator, chunk: usize, room: u32) void {
+        switch (column.lane) {
+            inline else => |lane| a.free(column.of(lane, chunk)[0..room]),
+        }
+        if (column.valid.items[chunk]) |bits| a.free(bits[0..words(room)]);
+        column.valid.items[chunk] = null;
+        if (column.lane == .bytes) column.texts.items[chunk].deinit(a);
+    }
+
+    /// Make room for these rows. The chunk already has it for values, but not for bits and what texts are made of.
+    fn prepare(column: *Column, a: Allocator, chunk: usize, room: u32, from: C.Column, some: rows.Lanes) !void {
+        if (from.valid.len > 0 and column.valid.items[chunk] == null) {
+            const none = for (some.each) |lane| {
+                if (!C.isSet(from.valid, lane)) break true;
+            } else false;
+            if (none) {
+                const bits = try a.alloc(u64, words(room));
+                @memset(bits, std.math.maxInt(u64));
+                column.valid.items[chunk] = bits.ptr;
+                column.nulls = true;
+            }
+        }
+        if (column.lane != .bytes) return;
+        var bytes: usize = 0;
+        const values: rows.Values(C.Text) = .of(from);
+        switch (values) {
+            inline else => |texts| for (some.each) |lane| {
+                if (C.isSet(from.valid, lane)) bytes += texts.at(lane).len;
+            },
+        }
+        try column.texts.items[chunk].makeRoom(a, bytes);
+    }
+
+    fn write(column: *Column, chunk: usize, place: usize, from: C.Column, some: rows.Lanes) void {
+        if (column.valid.items[chunk]) |bits| for (some.each, place..) |lane, to| {
+            if (!C.isSet(from.valid, lane)) bits[to >> 6] &= ~(@as(u64, 1) << @truncate(to));
+        };
+        switch (column.lane) {
+            inline else => |own| {
+                const T = rows.Of(own);
+                const out = column.of(own, chunk)[place..][0..some.each.len];
+                const values: rows.Values(T) = .of(from);
+                switch (values) {
+                    inline else => |of_lane, how| if (T == C.Text) {
+                        const texts = &column.texts.items[chunk];
+                        for (out, some.each) |*to, lane|
+                            to.* = if (C.isSet(from.valid, lane)) texts.put(of_lane.at(lane)) else "";
+                    } else if (how == .plain and some.run) {
+                        shapes.mark(.kept_copied);
+                        @memcpy(out, of_lane.values[some.each[0]..][0..out.len]);
+                    } else if (how == .plain or from.valid.len == 0) {
+                        shapes.mark(.kept_picked);
+                        for (out, some.each) |*to, lane| to.* = of_lane.at(lane);
+                    } else {
+                        shapes.mark(.kept_checked);
+                        // Where there is no value, the code can be one that no dictionary has.
+                        for (out, some.each) |*to, lane|
+                            to.* = if (C.isSet(from.valid, lane)) of_lane.at(lane) else std.mem.zeroes(T);
+                    },
+                }
+            },
+        }
+    }
+
+    fn gather(column: *const Column, a: Allocator, numbers: []const u32, shift: u5) !C.Column {
+        const mask = (@as(u32, 1) << shift) - 1;
+        const valid: []u64 = if (column.nulls) try a.alloc(u64, words(numbers.len)) else &.{};
+        if (column.nulls) {
+            @memset(valid, 0);
+            for (numbers, 0..) |row, to| {
+                const bits = column.valid.items[row >> shift];
+                const place = row & mask;
+                const there = if (bits) |of_chunk| of_chunk[place >> 6] >> @truncate(place) & 1 else 1;
+                valid[to >> 6] |= there << @truncate(to);
+            }
+        }
+        switch (column.lane) {
+            inline else => |lane| {
+                const out = try a.alloc(rows.Of(lane), numbers.len);
+                for (out, numbers) |*to, row| to.* = column.of(lane, row >> shift)[row & mask];
+                return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), out) };
+            },
+        }
+    }
+};
+
+/// What a chunk's texts are made of, in blocks that don't move either.
+const Texts = struct {
+    blocks: std.ArrayList([]u8) = .empty,
+    /// What the last of them still has room for.
+    left: []u8 = &.{},
+    bytes: usize = 0,
+
+    fn deinit(own: *Texts, a: Allocator) void {
+        for (own.blocks.items) |some| a.free(some);
+        own.blocks.deinit(a);
+        own.* = .{};
+    }
+
+    /// Room for this many bytes in one piece. A new block has just that, unless the chunk has many more already: rows
+    /// that come a few at a time shouldn't each need one of their own.
+    fn makeRoom(own: *Texts, a: Allocator, bytes: usize) !void {
+        if (bytes <= own.left.len) return;
+        try own.blocks.ensureUnusedCapacity(a, 1);
+        const new = try a.alloc(u8, @max(bytes, own.bytes / 8));
+        own.blocks.appendAssumeCapacity(new);
+        own.left = new;
+        own.bytes += new.len;
+    }
+
+    fn put(own: *Texts, text: C.Text) C.Text {
+        if (text.len == 0) return "";
+        const to = own.left[0..text.len];
+        @memcpy(to, text);
+        own.left = own.left[text.len..];
+        return to;
+    }
+};
+
+fn words(bits: usize) usize {
+    return (bits + 63) / 64;
+}
+
+const t = std.testing;
+
+/// Rows of all lanes: every value there, some NULL, all NULL, or no rows.
+const Example = enum { all_there, some_null, all_null, empty };
+
+fn example(a: Allocator, which: Example) !C.Tile {
+    const len: usize = if (which == .empty) 0 else 1300;
+    const flags = try a.alloc(bool, len);
+    const ints = try a.alloc(i64, len);
+    const wides = try a.alloc(i128, len);
+    const doubles = try a.alloc(f64, len);
+    const texts = try a.alloc(C.Text, len);
+    const bits = try a.alloc([words(1300)]u64, 5);
+    @memset(std.mem.sliceAsBytes(bits), 0);
+    const special = [_]f64{ 0.0, -0.0, 1.5, std.math.nan(f64), -std.math.nan(f64), std.math.inf(f64) };
+    var random: std.Random.DefaultPrng = .init(7);
+    const r = random.random();
+    for (0..len) |i| {
+        flags[i] = r.boolean();
+        ints[i] = r.int(i64);
+        wides[i] = r.int(i128);
+        doubles[i] = special[r.uintLessThan(usize, special.len)];
+        texts[i] = switch (i % 4) {
+            0 => "",
+            1 => try std.fmt.allocPrint(a, "{d}", .{i % 90}),
+            2 => "the same for many",
+            else => try std.fmt.allocPrint(a, "{d} and a good deal longer than any of the others{d}", .{ i, i }),
+        };
+        for (bits) |*word| if (which == .some_null and r.uintLessThan(u8, 9) > 0) {
+            word[i / 64] |= @as(u64, 1) << @truncate(i);
+        };
+    }
+    var valid: [5][]const u64 = undefined;
+    for (&valid, bits) |*some, *all| some.* = if (which == .all_there or which == .empty) &.{} else all;
+    return .{ .len = len, .columns = try a.dupe(C.Column, &.{
+        .{ .valid = valid[0], .data = .{ .boolean = flags } },
+        .{ .valid = valid[1], .data = .{ .int = ints } },
+        .{ .valid = valid[2], .data = .{ .wide = wides } },
+        .{ .valid = valid[3], .data = .{ .double = doubles } },
+        .{ .valid = valid[4], .data = .{ .bytes = texts } },
+    }) };
+}
+
+const example_lanes = [_]C.Lane{ .boolean, .int, .wide, .double, .bytes };
+
+/// Bit for bit: what is kept is what came, also where two values count as equal.
+fn expectSame(want: ?rows.Value, got: ?rows.Value) !void {
+    const same = if (want) |x| if (got) |y| switch (x) {
+        .double => |d| @as(u64, @bitCast(d)) == @as(u64, @bitCast(y.double)),
+        .bytes => |text| std.mem.eql(u8, text, y.bytes),
+        else => std.meta.eql(x, y),
+    } else false else got == null;
+    if (same) return;
+    // This says what they are, but takes some for equal that differ in their bits.
+    try t.expectEqual(want, got);
+    return error.TestExpectedEqual;
+}
+
+fn appendAll(k: *Rows, tile: C.Tile) !void {
+    var from: usize = 0;
+    var buffer: [rows.block]u32 = undefined;
+    while (rows.nextBlock(tile, &from, &buffer)) |lanes| try k.append(tile, tile.columns, lanes, null);
+}
+
+/// The numbers of all rows in the order of the input.
+fn inOrder(a: Allocator, k: *const Rows) ![]u32 {
+    var out: std.ArrayList(u32) = .empty;
+    for (k.runs.items) |run| for (0..run.len) |i| try out.append(a, k.number(run.chunk, run.place + i));
+    return out.items;
+}
+
+test "spine kept: rows are kept as they are, in whatever way tiles say them, for any size of the chunks" {
+    var seen: Seen = .initFill(@splat(@splat(false)));
+    for (std.enums.values(Example)) |which| for ([_]u5{ 5, 12 }) |shift| {
+        errdefer std.debug.print("rows: {t}, chunks of 2^{d}\n", .{ which, shift });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const plain = try example(arena.allocator(), which);
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+        while (ways.next()) |way| {
+            errdefer way.print();
+            var scratch: std.heap.ArenaAllocator = .init(t.allocator);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            var k: Rows = try .init(t.allocator, &example_lanes, shift);
+            defer k.deinit();
+            // The second column by itself, to see which loop took it.
+            var ints: Rows = try .init(t.allocator, &.{.int}, shift);
+            defer ints.deinit();
+            var tile_no: usize = 0;
+            while (try way.next()) |tile| : (tile_no += 1) {
+                try appendAll(&k, tile);
+                for (&shapes.ran) |*path| path.store(false, .monotonic);
+                var narrow = tile;
+                narrow.columns = tile.columns[1..2];
+                try appendAll(&ints, narrow);
+                const said = way.said(tile_no, 1);
+                const form = for (shapes.Said.all, 0..) |form, i| {
+                    if (std.meta.eql(form, said)) break i;
+                } else unreachable;
+                for (std.enums.values(shapes.Path)) |path| if (shapes.ran[@backingInt(path)].load(.monotonic)) {
+                    seen.getPtr(path)[form][@backingInt(way.keep(tile_no))] = true;
+                };
+            }
+
+            try t.expectEqual(plain.len, k.len);
+            const numbers = try inOrder(a, &k);
+            try t.expectEqual(plain.len, numbers.len);
+            const again = try a.dupe(u32, numbers);
+            std.mem.reverse(u32, again);
+            const forth = try k.gather(a, numbers);
+            const back = try k.gather(a, again);
+            for (plain.columns, forth.columns, back.columns, 0..) |want, one, two, column| for (numbers, 0..) |row, i| {
+                try expectSame(rows.value(want, i), k.value(column, row));
+                try expectSame(rows.value(want, i), rows.value(one, i));
+                try expectSame(rows.value(want, i), rows.value(two, plain.len - 1 - i));
+            };
+            var lent_rows: usize = 0;
+            for (k.chunks.items, 0..) |chunk, n| {
+                const lent = try k.lend(a, n);
+                try t.expectEqual(chunk.len, lent.len);
+                for (lent.columns, 0..) |got, column| for (0..lent.len) |place|
+                    try expectSame(k.value(column, k.number(n, place)), rows.value(got, place));
+                lent_rows += lent.len;
+            }
+            try t.expectEqual(plain.len, lent_rows);
+        }
+    };
+    for (shapes.Said.all, 0..) |said, form| for (std.enums.values(shapes.Keep)) |keep| {
+        errdefer std.debug.print("{any} with keep {t}\n", .{ said, keep });
+        const all_kept = keep == .absent or keep == .all;
+        const codes = said.data == .codes;
+        // Lanes that are dropped because they are NULL need bits, also in a column that has none otherwise.
+        const bits = said.bits or keep == .drops_nulls;
+        if (!codes and all_kept) try t.expect(seen.get(.kept_copied)[form][@backingInt(keep)]);
+        if (!codes and !all_kept or codes and !bits) try t.expect(seen.get(.kept_picked)[form][@backingInt(keep)]);
+        if (codes and bits) try t.expect(seen.get(.kept_checked)[form][@backingInt(keep)]);
+    };
+}
+
+/// For which forms of a column a loop has run with which `keep`.
+const Seen = std.EnumArray(shapes.Path, [shapes.Said.all.len][std.enums.values(shapes.Keep).len]bool);
+
+fn intTile(segment: u64, first: u64, values: []const i64, column: *[1]C.Column) C.Tile {
+    column.* = .{.{ .data = .{ .int = values } }};
+    return .{ .segment = segment, .first = first, .len = values.len, .columns = column };
+}
+
+/// Two workers, of whom the one with the later rows was quicker.
+fn reversed(a: Allocator) !Rows {
+    var parts: [2]Rows = .{ try .init(a, &.{.int}, 4), try .init(a, &.{.int}, 4) };
+    defer for (&parts) |*part| part.deinit();
+    var column: [1]C.Column = undefined;
+    try appendAll(&parts[0], intTile(1, 0, &.{ 1, 2 }, &column));
+    try appendAll(&parts[1], intTile(0, 0, &.{ 3, 4 }, &column));
+    return .together(&parts);
+}
+
+test "spine kept: the input's order doesn't depend on who was quicker, and several may gather any rows at once" {
+    var k = try reversed(t.allocator);
+    defer k.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const numbers = try inOrder(arena.allocator(), &k);
+    const all = try k.gather(arena.allocator(), numbers);
+    try t.expectEqualSlices(i64, &.{ 3, 4, 1, 2 }, all.columns[0].data.int);
+
+    const Reader = struct {
+        fn run(from: *const Rows, wanted: []const u32, failed: *std.atomic.Value(bool)) void {
+            var own: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer own.deinit();
+            for (0..200) |_| {
+                const got = from.gather(own.allocator(), wanted) catch return failed.store(true, .monotonic);
+                if (!std.mem.eql(i64, &.{ 2, 3, 2 }, got.columns[0].data.int)) failed.store(true, .monotonic);
+            }
+        }
+    };
+    const wanted = [_]u32{ numbers[3], numbers[0], numbers[3] };
+    var failed: std.atomic.Value(bool) = .init(false);
+    var threads: [2]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Reader.run, .{ &k, &wanted, &failed });
+    for (threads) |thread| thread.join();
+    try t.expect(!failed.load(.monotonic));
+}
+
+test "spine kept: a run ends where the segment, the chunk or the order does" {
+    var k: Rows = try .init(t.allocator, &.{.int}, 2);
+    defer k.deinit();
+    var column: [1]C.Column = undefined;
+    var some = intTile(3, 10, &.{ 0, 1, 2, 3 }, &column);
+    some.keep = &.{0b1011};
+    try appendAll(&k, some); // rows 10, 11 and 13
+    try appendAll(&k, intTile(3, 14, &.{ 4, 5 }, &column)); // the first still fits in the chunk
+    try appendAll(&k, intTile(3, 2, &.{6}, &column)); // back again
+    try appendAll(&k, intTile(4, 20, &.{7}, &column));
+    const want = [_]Run{
+        .{ .first = .{ .segment = 3, .row = 10 }, .chunk = 0, .place = 0, .len = 4 },
+        .{ .first = .{ .segment = 3, .row = 15 }, .chunk = 1, .place = 0, .len = 1 },
+        .{ .first = .{ .segment = 3, .row = 2 }, .chunk = 1, .place = 1, .len = 1 },
+        .{ .first = .{ .segment = 4, .row = 20 }, .chunk = 1, .place = 2, .len = 1 },
+    };
+    try t.expectEqualSlices(Run, &want, k.runs.items);
+}
+
+test "spine kept: nothing moves while more comes in, nothing is held twice, and a chunk can be given back" {
+    var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
+    const a = counted.allocator();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var k: Rows = try .init(a, &.{ .int, .bytes }, 12);
+    defer k.deinit();
+    const n = 1024;
+    var ints: [n]i64 = undefined;
+    var texts: [n]C.Text = undefined;
+    for (&ints, &texts, 0..) |*x, *text, i| {
+        x.* = @intCast(i);
+        text.* = "twenty bytes of text";
+    }
+    const columns = [_]C.Column{ .{ .data = .{ .int = &ints } }, .{ .data = .{ .bytes = &texts } } };
+    var early: C.Text = undefined;
+    var most: usize = 0;
+    for (0..60) |i| {
+        try appendAll(&k, .{ .first = i * n, .len = n, .columns = &columns });
+        if (i == 0) early = k.value(1, 5).?.bytes;
+        most = @max(most, counted.allocated_bytes - counted.freed_bytes);
+    }
+    try t.expectEqual(early.ptr, k.value(1, 5).?.bytes.ptr);
+    // Nowhere more than its rows, one open chunk, and an eighth for what texts leave empty.
+    const row = 8 + 16 + 20;
+    try t.expect(most <= (60 * n + 4096) * row * 9 / 8);
+
+    const before = counted.allocated_bytes - counted.freed_bytes;
+    const gone = k.chunks.items[3].len;
+    k.giveBack(3);
+    k.giveBack(3);
+    try t.expect(before - (counted.allocated_bytes - counted.freed_bytes) >= gone * row);
+    try t.expectEqual(60 * n - gone, k.len);
+    const next = k.number(4, 0);
+    try t.expectEqual(k.value(0, next).?.int + 1, k.value(0, next + 1).?.int);
+    try appendAll(&k, .{ .first = 60 * n, .len = n, .columns = &columns });
+    try t.expectEqual(61 * n - gone, k.len);
+}
+
+test "spine kept: a set has as many rows as numbers, and says so when they run out" {
+    var k: Rows = try .init(t.allocator, &.{.boolean}, 31);
+    defer k.deinit();
+    const flags: [rows.block]bool = @splat(true);
+    const tile: C.Tile = .{ .len = flags.len, .columns = &.{.{ .data = .{ .boolean = &flags } }} };
+    // Two chunks are all there can be of this size, and the first two aren't full ones yet.
+    for (0..3) |_| try appendAll(&k, tile);
+    try t.expectError(error.TooManyRows, appendAll(&k, tile));
+    try t.expectEqual(3 * rows.block, k.len);
+    try t.expectError(error.SchemaMismatch, k.append(tile, &.{}, .of(&.{0}), null));
+    try t.expectError(error.SchemaMismatch, k.append(tile, &.{.{ .data = .{ .int = &.{1} } }}, .of(&.{0}), null));
+}
+
+test "spine kept: a row's name finds it among all sets that have names in common, also after they are put together" {
+    var names: std.atomic.Value(u32) = .init(0);
+    var parts: [2]Rows = .{ try .init(t.allocator, &.{.int}, 3), try .init(t.allocator, &.{.int}, 3) };
+    defer for (&parts) |*part| part.deinit();
+    for (&parts) |*part| part.names = &names;
+    var said: [2][30]u32 = undefined;
+    var column: [1]C.Column = undefined;
+    // In turn, and now and then across the end of a chunk.
+    for (0..10) |i| for (&parts, &said, 0..) |*part, *of_part, n| {
+        const first: i64 = @intCast(100 * n + 3 * i);
+        const tile = intTile(n, 3 * i, &.{ first, first + 1, first + 2 }, &column);
+        try part.append(tile, tile.columns, .of(&.{ 0, 1, 2 }), of_part[3 * i ..][0..3]);
+    };
+    var k = try Rows.together(&parts);
+    defer k.deinit();
+    var by_name: [8]usize = undefined;
+    try t.expectEqual(8, k.chunks.items.len);
+    for (k.chunks.items, 0..) |chunk, n| by_name[chunk.name] = n;
+    for (said, 0..) |of_part, n| for (of_part, 0..) |name, i| {
+        const row = k.number(by_name[name >> 3], name & 7);
+        try t.expectEqual(@as(i64, @intCast(100 * n + i)), k.value(0, row).?.int);
+    };
+
+    // Without common names a row's name is its number, wherever it ends up.
+    var alone: [1]Rows = .{try .init(t.allocator, &.{.int}, 3)};
+    defer alone[0].deinit();
+    const tile = intTile(0, 0, &.{ 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, &column);
+    var numbers: [10]u32 = undefined;
+    try alone[0].append(tile, tile.columns, .of(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }), &numbers);
+    for (numbers, 5..) |row, x| try t.expectEqual(@as(i64, @intCast(x)), alone[0].value(0, row).?.int);
+}
+
+test "spine kept: rows without columns count, and so do parts without rows" {
+    var parts: [3]Rows = .{ try .init(t.allocator, &.{}, 5), try .init(t.allocator, &.{}, 5), try .init(t.allocator, &.{}, 5) };
+    defer for (&parts) |*part| part.deinit();
+    try appendAll(&parts[1], .{ .len = 70, .columns = &.{} });
+    var k = try Rows.together(&parts);
+    defer k.deinit();
+    try t.expectEqual(70, k.len);
+    try t.expectEqual(0, parts[1].len);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqual(2, (try k.gather(arena.allocator(), &.{ 69, 0 })).len);
+}
+
+fn keepAndGather(a: Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var tile = try example(arena.allocator(), .some_null);
+    tile.len = 300;
+    var parts: [2]Rows = undefined;
+    parts[0] = try .init(a, &example_lanes, 7);
+    defer parts[0].deinit();
+    parts[1] = try .init(a, &example_lanes, 7);
+    defer parts[1].deinit();
+    for (&parts, 0..) |*part, segment| {
+        tile.segment = segment;
+        appendAll(part, tile) catch |err| {
+            // What is there can still be read.
+            for (0..example_lanes.len) |column| for (part.runs.items) |run| for (0..run.len) |i| {
+                const row = part.number(run.chunk, run.place + i);
+                try expectSame(rows.value(tile.columns[column], run.first.row + i), part.value(column, row));
+            };
+            return err;
+        };
+    }
+    var k = try Rows.together(&parts);
+    defer k.deinit();
+    try t.expectEqual(600, k.len);
+}
+
+test "spine kept: without memory nothing is lost, and no row is half there" {
+    try t.checkAllAllocationFailures(t.allocator, keepAndGather, .{});
+}

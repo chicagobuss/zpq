@@ -48,18 +48,128 @@ test "what the new engine can't do of a request is refused by name" {
     for ([_][2][]const u8{
         .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"trust_stats\":true}", "\"message\":\"The option trust-stats can't be run here yet\"}" },
         .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\"}" },
-        .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\"}", "\"message\":\"A request without SQL can't be run here yet\"}" },
+        .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\"}" },
+        .{ "{\"inputs\":[\"a.parquet\"],\"output_url\":\"s3://bkt/b.parquet\"}", "\"message\":\"Output to S3 or Azure can't be run here yet\"}" },
     }) |case| {
         const got = try ask(a, &pool, "ZPQ_ENGINE=spine", case[0]);
         try t.expectStringStartsWith(got, "{\"error\":\"engine\",\"reason\":\"UnsupportedQuery\"");
         errdefer std.debug.print("{s}\n", .{got});
         try t.expect(std.mem.indexOf(u8, got, case[1]) != null);
     }
-    // One gap, one name: a part of an aggregate isn't also a request without SQL.
     const part = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"aggregate\":\"count(*) AS n\"}}";
     try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "for a part of an aggregate can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownEngine\"}", unknown);
+}
+
+/// A response as JSON.
+fn said(a: std.mem.Allocator, pool: *service.PersistentPool, engine: [*:0]const u8, body: []const u8) !std.json.ObjectMap {
+    const text = try ask(a, pool, engine, body);
+    errdefer std.debug.print("{s}\n{s}\n", .{ body, text });
+    return (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .parse_numbers = false })).object;
+}
+
+fn json(a: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
+    return std.json.Stringify.valueAlloc(a, value orelse return "nothing", .{});
+}
+
+test "an aggregate without SQL has the same answer, names and counts from both engines" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const mixed = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],";
+    const groups = "{\"inputs\":[\"ci/fixtures/parquet/group_order.parquet\"],";
+    for ([_][]const u8{
+        mixed ++ "\"aggregate\":\"count(*) AS n, sum(id) AS s, avg(id) AS m\"}",
+        mixed ++ "\"aggregate\":\"count(*) AS n, sum(b) AS s, min(a) AS lo\",\"filter\":\"id < 0\"}",
+        mixed ++ "\"aggregate\":\"avg_state(id) AS st, count(*) AS n\"}",
+        mixed ++ "\"aggregate\":\"avg_state(d18) AS st, sum(d18) AS s, count(d18) AS n\"}",
+        mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"g\",\"filter\":\"id < 0\"}",
+        mixed ++ "\"aggregate\":\"avg_state(id) AS \\\"a \\\\ b\\\"\",\"group_by\":\"g\"}",
+        groups ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"k\"}",
+        groups ++ "\"group_by\":\"i\",\"parallelism\":3,\"max_memory\":\"32MB\"}",
+        groups ++ "\"group_by\":\"k\",\"max_result_bytes\":100}",
+        mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"\"}",
+        mixed ++ "\"aggregate\":\"sum(nobody) AS n\"}",
+        mixed ++ "\"aggregate\":\"\"}",
+    }) |body| {
+        errdefer std.debug.print("{s}\n", .{body});
+        const today = try said(a, &pool, "ZPQ_ENGINE=today", body);
+        const new = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+        for ([_][]const u8{
+            "ok",           "error",         "reason",            "field",
+            "decimal",      "files_in",      "rows_in",           "rows_scanned",
+            "rows_matched", "row_groups_in", "row_groups_pruned",
+        }) |name| try t.expectEqualStrings(try json(a, today.get(name)), try json(a, new.get(name)));
+        // Groups come in any order.
+        for ([_]std.json.ObjectMap{ today, new }) |one| if (one.get("agg")) |rows| if (rows == .array)
+            std.mem.sort(std.json.Value, rows.array.items, a, byText);
+        try t.expectEqualStrings(try json(a, today.get("agg")), try json(a, new.get("agg")));
+        if (new.contains("ok")) for (today.keys()) |name| try t.expect(new.contains(name));
+    }
+}
+
+fn byText(a: std.mem.Allocator, x: std.json.Value, y: std.json.Value) bool {
+    return std.mem.lessThan(u8, json(a, x) catch return false, json(a, y) catch return false);
+}
+
+test "a DECIMAL among the answers is named as one, and so is the state of its average" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const body = "{\"sql\":\"SELECT avg_state(CAST(id AS DECIMAL(9,2))) AS st, sum(CAST(id AS DECIMAL(9,2))) AS s, count(*) AS n FROM " ++ f ++ "\"}";
+    const today = try ask(a, &pool, "ZPQ_ENGINE=today", body);
+    try t.expect(std.mem.indexOf(u8, today, "\"decimal\":[\"st\",\"s\"]") != null);
+    try t.expectEqualStrings(today, try ask(a, &pool, "ZPQ_ENGINE=spine", body));
+}
+
+test "both engines write the same rows, say the same of them, and leave an earlier file alone when they fail" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const input = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],";
+    for ([_][]const u8{
+        input,
+        input ++ "\"columns\":[\"b\",\"id\"],\"filter\":\"id > 3\",",
+        input ++ "\"select\":\"id + 1 AS next, a\",\"output_codec\":\"zstd\",\"fsync\":false,",
+        input ++ "\"filter\":\"id < 0\",\"max_memory\":\"64MB\",\"parallelism\":3,",
+    }) |start| {
+        errdefer std.debug.print("{s}\n", .{start});
+        var rows: [2][]const u8 = undefined;
+        var responses: [2]std.json.ObjectMap = undefined;
+        for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, &rows, &responses, 0..) |engine, *read, *response, i| {
+            const path = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ dir, i });
+            response.* = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{s}\"output_url\":\"{s}\"}}", .{ start, path }));
+            try t.expectEqualStrings(path, response.get("output").?.string);
+            const size = (try tmp.dir.statFile(t.io, std.fs.path.basename(path), .{})).size;
+            try t.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{size}), response.get("bytes_out").?.number_string);
+            read.* = try ask(a, &pool, "ZPQ_ENGINE=today", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{path}));
+            try t.expectStringStartsWith(read.*, "{\"ok\":true");
+        }
+        try t.expectEqualStrings(rows[0], rows[1]);
+        for ([_][]const u8{ "files_in", "rows_in", "rows_matched", "row_groups_in" }) |name|
+            try t.expectEqualStrings(try json(a, responses[0].get(name)), try json(a, responses[1].get(name)));
+        for (responses[0].keys()) |name| try t.expect(responses[1].contains(name));
+    }
+
+    const path = try std.fmt.allocPrint(a, "{s}/1.parquet", .{dir});
+    const before = try tmp.dir.readFileAlloc(t.io, "1.parquet", a, .unlimited);
+    const refused = try said(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{s}\"select\":\"1000 // (id - 3) AS n\",\"output_url\":\"{s}\"}}", .{ input, path }));
+    try t.expect(refused.contains("error"));
+    try t.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(t.io, "1.parquet", a, .unlimited));
+    var files: usize = 0;
+    var all = tmp.dir.iterate();
+    while (try all.next(t.io)) |_| files += 1;
+    try t.expectEqual(2, files);
 }
 
 /// The columns of an answer by name, and how many rows there are.

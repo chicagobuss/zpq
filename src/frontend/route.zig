@@ -29,7 +29,7 @@ pub const default: Engine = .today;
 pub const Gap = enum {
     fanout_command,
     fan_out,
-    request_without_sql,
+    aggregate_to_file,
     remote_output,
     parquet_version,
     compress_priority,
@@ -46,7 +46,7 @@ pub const Gap = enum {
         return switch (gap) {
             .fanout_command => "The command fanout",
             .fan_out => "A request with a plan, or for a part of an aggregate",
-            .request_without_sql => "A request without SQL",
+            .aggregate_to_file => "An aggregate with output_url",
             .remote_output => "Output to S3 or Azure",
             .parquet_version => "The option parquet-version",
             .compress_priority => "The option compress-priority",

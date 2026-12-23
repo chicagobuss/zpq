@@ -2350,7 +2350,7 @@ test "each option that is a gap is told as that one and no other" {
         try o.inputs_raw.append(gpa, "in.parquet");
         try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
         switch (gap) {
-            .fanout_command, .fan_out, .request_without_sql, .row_groups => continue, // no option of a query
+            .fanout_command, .fan_out, .aggregate_to_file, .row_groups => continue, // no option of a query
             .parquet_output => continue, // as it stands
             .remote_output => o.output = "s3://b/k.parquet",
             .parquet_version => o.parquet_version = .v1,

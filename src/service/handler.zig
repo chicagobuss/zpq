@@ -317,7 +317,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         // engine, so options like `scan_all` flow without touching them.
         // The profile's buffers come out of the query's budget, sized to it (`profile.Options.forBudget`).
         const prof_opts = zpq.profile.Options.forBudget(budget);
-        const runs_on = switch (try engineFor(allocator, env, pool, &req, budget, columns != null)) {
+        const runs_on = switch (try engineFor(allocator, env, pool, &req, budget)) {
             .engine => |chosen| chosen,
             .refused => |response| return response,
         };
@@ -481,7 +481,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             const prof = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, prof, req.profile_url, budget, response);
         }
-        if (runs_on == .spine) return runSpine(io, allocator, env, pool, qa, &req, result_cap, columns);
+        // A request that asks for nothing is the same to both engines: it ends at the bottom.
+        if (runs_on == .spine and runs) return runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged);
         if (req.sql) |sql| {
             const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
             const p = profiler orelse return response;
@@ -591,6 +592,7 @@ fn runSpine(
     req: *const request.Request,
     result_cap: ResultCap,
     columns: ?Columns,
+    staged: ?*zpq.output_publication.OutputPublication,
 ) ![]u8 {
     if (comptime !has_spine) unreachable else {
         const answers = @import("answer.zig");
@@ -603,7 +605,7 @@ fn runSpine(
             .io = io,
             .env = env,
             .connections = try pool.ensure(allocator),
-            .known = pool.metaCache().?,
+            .pool = pool,
             .memory = options.max_memory,
             .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
             .scan_all = options.scan_all,
@@ -612,8 +614,18 @@ fn runSpine(
         };
         const answer = if (columns) |taker|
             answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req) }, taker.spine)
+        else if (req.sql) |text|
+            answers.sql(setting, capped.allocator(), text)
+        else if (options.output) |path|
+            answers.write(setting, allocator, flagsOf(req), .{
+                .path = path,
+                .codec = options.codec,
+                .limit = options.max_memory_explicit,
+                .fsync = options.fsync,
+                .staged = staged,
+            })
         else
-            answers.sql(setting, capped.allocator(), req.sql.?);
+            answers.aggregate(setting, capped.allocator(), flagsOf(req));
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
@@ -681,7 +693,6 @@ fn engineFor(
     pool: *const PersistentPool,
     req: *const request.Request,
     budget: usize,
-    in_columns: bool,
 ) !union(enum) { engine: zpq.route.Engine, refused: []u8 } {
     if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
         return .{ .engine = .today };
@@ -694,7 +705,7 @@ fn engineFor(
             .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req) },
             .admit = spineAdmission(pool, env, budget),
         };
-        const choice = zpq.route.choose(allocator, asked, gapsOf(req, in_columns), statement, &diag) catch |err| {
+        const choice = zpq.route.choose(allocator, asked, gapsOf(req), statement, &diag) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return .{ .refused = try explained(allocator, err, &diag) };
         };
@@ -703,13 +714,13 @@ fn engineFor(
 }
 
 /// What a request asks for beside its query that not every engine can do.
-fn gapsOf(req: *const request.Request, in_columns: bool) zpq.route.Gaps {
+fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     const default: engine.RowGroupTarget = .{};
     const fan_out = req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial();
     return .init(.{
         .fan_out = fan_out,
-        // Its response says what was read and how long that took. One in columns doesn't.
-        .request_without_sql = req.sql == null and !fan_out and !in_columns,
+        // Its answer would have to go into the response and into the file.
+        .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null) and !fan_out,
         .remote_output = if (req.output_url) |url| zpq.core.remote_url.isRemoteUrl(url) else false,
         .parquet_version = if (req.parquet_version) |v| !std.mem.eql(u8, v, "v2") else false,
         .compress_priority = if (req.compress_priority) |p| !std.mem.eql(u8, p, "size") else false,
@@ -2091,7 +2102,7 @@ fn writeResponse(
 
 /// The `"pool"` member: this invocation's connection reuse, idle evictions and retries. Cold TLS handshakes against
 /// warm reuse, and stale or backed-off retries, are the first things to read when warm-path latency changes.
-fn writePoolStats(w: *std.Io.Writer, stats: s3.Pool(POOL_SIZE).Stats) !void {
+pub fn writePoolStats(w: *std.Io.Writer, stats: s3.Pool(POOL_SIZE).Stats) !void {
     try w.print(
         "\"pool\":{{\"acquires\":{d},\"opens\":{d},\"reuses\":{d},\"discards\":{d},\"idle_evictions\":{d}," ++
             "\"stale_retries\":{d},\"backoff_retries\":{d},\"timeout_retries\":{d},\"max_idle_ms\":{d}," ++

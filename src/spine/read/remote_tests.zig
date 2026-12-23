@@ -350,6 +350,38 @@ test "spine read: learning asks for a footer again only if there was no room for
     }
 }
 
+test "spine read: a remote footer takes little more memory than it has bytes" {
+    const learn_tests = @import("learn_tests.zig");
+    const ledger = @import("../../core/ledger.zig");
+    const snapshot = @import("snapshot.zig");
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const groups: [2000]learn_tests.Most = @splat(1);
+    try learn_tests.write(a, tmp.dir, "0.parquet", .signed, &groups);
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "0.parquet" });
+    try f.server.serveBytes("obj", try @import("../../local_fs.zig").readFile(a, path));
+    for ([_]bool{ true, false }) |kept| {
+        if (!kept) f.transport.room = 0;
+        var budget: ledger.SharedBudget = .{ .limit = 1 << 30 };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        const src = try read.describe(&f.transport, a, charged.allocator(), url);
+        const footer = snapshot.file(src, 0).?.footer_len;
+        const described = budget.peak.load(.monotonic);
+        const known = try read.learn(&f.transport, a, charged.allocator(), src, &.{.of(0)});
+        errdefer std.debug.print("{d}: {d}, {d}\n", .{ footer, described, budget.peak.load(.monotonic) });
+        try t.expectEqual(groups.len, known.facts.?.segments.?);
+        try t.expect(footer > 200 << 10);
+        try t.expect(budget.peak.load(.monotonic) < footer + footer / 8);
+        try t.expectEqual(0, budget.used.load(.monotonic));
+    }
+}
+
 test "spine read: a described S3 source opens without a request and never mixes versions" {
     var f: Fixture = undefined;
     try f.start();

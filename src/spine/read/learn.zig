@@ -17,8 +17,6 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     const seen = snapshot.all(source) orelse return source;
     const ids = try idsOf(a, columns, source.schema.len);
     const files = try a.dupe(snapshot.File, seen.files);
-    var file_arena: std.heap.ArenaAllocator = .init(brief);
-    defer file_arena.deinit();
     var group_arena: std.heap.ArenaAllocator = .init(brief);
     defer group_arena.deinit();
     var sum: ?facts.Sum = try .init(a, source.schema, ids);
@@ -27,8 +25,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             sum = null; // a CSV file says nothing about itself
             continue;
         };
-        _ = file_arena.reset(.retain_capacity);
-        f.footer = try footerOf(ctx, a, file_arena.allocator(), source, i, described, ids);
+        f.footer = try footerOf(ctx, a, brief, source, i, described, ids);
         if (source.remote) try (try store.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
         const footer = &f.footer.?;
         for (0..footer.kept.groups.len) |n| {
@@ -54,7 +51,8 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     return out;
 }
 
-/// What path `i` says of the row groups of `columns`, in the version that describe saw. `described` is its schema.
+/// What path `i` says of the row groups of `columns`, in the version that describe saw. `described` is its schema. All
+/// that is taken from `brief` is given back.
 pub fn footerOf(
     ctx: ?*anyopaque,
     a: A,
@@ -64,7 +62,11 @@ pub fn footerOf(
     described: *const schema.FileMetaData,
     columns: []const u32,
 ) !Footer {
-    if (source.remote) return .read(a, brief, described, try remoteBytes(ctx, brief, source, i), columns);
+    if (source.remote) {
+        const bytes = try remoteBytes(ctx, brief, source, i);
+        defer brief.free(bytes);
+        return .read(a, brief, described, bytes, columns);
+    }
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const path = source.paths[i];
@@ -86,18 +88,22 @@ fn readMapped(
     return .read(a, brief, described, try metadata.footerOf(file), columns);
 }
 
-/// The footer of remote path `i`, without its trailer, from the version that describe saw. It lives in `brief`, or in
-/// what was kept of the file so far.
+/// The footer of remote path `i`, without its trailer, from the version that describe saw. It is a block of its own from
+/// `brief`, for the caller to free.
 pub fn remoteBytes(ctx: ?*anyopaque, brief: A, source: C.Source, i: usize) ![]const u8 {
     const addr = snapshot.address(source, i);
     const version = source.versions[i];
     const seen = snapshot.file(source, i).?;
     const at = seen.len - 8 - seen.footer_len;
-    if (seen.whole) |all| return all[at..][0..seen.footer_len];
+    if (seen.whole) |all| return brief.dupe(u8, all[at..][0..seen.footer_len]);
     const t = try store.Transport.of(ctx);
     if (try t.keptFooter(brief, addr, version)) |bytes| return bytes;
     const obj: store.Object = try .reopen(t, addr, version, seen.len, null);
-    return obj.fetch(brief, at, try brief.alloc(u8, seen.footer_len));
+    const bytes = try brief.alloc(u8, seen.footer_len);
+    errdefer brief.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(brief);
+    defer arena.deinit();
+    return obj.fetch(arena.allocator(), at, bytes);
 }
 
 fn idsOf(a: A, columns: []const C.ColumnId, len: usize) ![]const u32 {

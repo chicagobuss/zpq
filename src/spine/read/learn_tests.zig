@@ -10,11 +10,11 @@ const t = std.testing;
 const A = std.mem.Allocator;
 
 /// One row group of a column: the greatest value that the footer says it has, or null if it doesn't say.
-const Most = ?u64;
+pub const Most = ?u64;
 const Kind = enum { signed, unsigned, narrow };
 
 /// A file that is nothing but a footer: INT64 columns `x` and `y` with ten rows in each row group.
-fn write(a: A, dir: std.Io.Dir, name: []const u8, x: Kind, groups: []const Most) !void {
+pub fn write(a: A, dir: std.Io.Dir, name: []const u8, x: Kind, groups: []const Most) !void {
     var meta: schema.FileMetaData = .{
         .version = 2,
         .schema = .empty,

@@ -198,8 +198,9 @@ pub const Object = struct {
     /// All of it, if it was small enough to come with its footer.
     whole: ?[]const u8 = null,
 
-    /// Fetch the footer, without its trailer. It lives in `brief`. With `expected`, any other version is SourceChanged,
-    /// from the first request on. An object that came whole with it is kept if it has at most `keep` bytes.
+    /// Fetch the footer, without its trailer. It is a block of its own from `brief`, for the caller to free: it can be
+    /// large, and an arena would take half as much again. With `expected`, any other version is SourceChanged, from the
+    /// first request on. An object that came whole with it is kept if it has at most `keep` bytes.
     pub fn open(
         t: *Transport,
         a: A,
@@ -209,8 +210,10 @@ pub const Object = struct {
         keep: usize,
     ) !struct { Object, []const u8 } {
         const store: Store = try .open(t, addr);
+        var arena: std.heap.ArenaAllocator = .init(brief);
+        defer arena.deinit();
         const tail = switch (store) {
-            inline else => |o| try o.get(brief, .{ .last = @max(8, t.tail) }, expected, null),
+            inline else => |o| try o.get(arena.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
         };
         const len = tail.total;
         if (len < 12) return error.TooSmall;
@@ -223,10 +226,12 @@ pub const Object = struct {
         if (n > len - 12 or n == 0) return error.BadMetadata;
         var obj: Object = .{ .store = store, .version = try a.dupe(u8, tail.version), .len = len };
         if (bytes.len == len and len <= keep) obj.whole = try a.dupe(u8, bytes);
-        const footer = if (bytes.len >= n + 8)
-            bytes[bytes.len - 8 - n ..][0..n]
+        const footer = try brief.alloc(u8, n);
+        errdefer brief.free(footer);
+        if (bytes.len >= n + 8)
+            @memcpy(footer, bytes[bytes.len - 8 - n ..][0..n])
         else
-            try obj.fetch(brief, len - 8 - n, try brief.alloc(u8, n));
+            _ = try obj.fetch(arena.allocator(), len - 8 - n, footer);
         return .{ obj, footer };
     }
 

@@ -503,10 +503,12 @@ pub fn open(
             f.object = try .reopen(t, addr, pinned.?, one.len, one.whole);
             const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
             const ready = one.footer != null and one.footer.?.has(ids);
-            const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, brief, src, i);
+            const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
+            defer lease.allocator.free(bytes);
             f.footer = try footers.forOpen(a, lease.allocator, one, bytes, plan, cuts);
         } else {
-            f.object, const bytes = try store.Object.open(t, a, brief, addr, pinned, 0);
+            f.object, const bytes = try store.Object.open(t, a, lease.allocator, addr, pinned, 0);
+            defer lease.allocator.free(bytes);
             f.footer = try footers.forOpen(a, lease.allocator, null, bytes, plan, cuts);
         }
         for (0..f.footer.kept.groups.len) |at| {

@@ -69,7 +69,8 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
         const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
         if (cloud) |t| {
             const addr = all_addrs.items[i];
-            const obj, const bytes = try store.Object.open(t, arena, file_arena.allocator(), addr, null, keep);
+            const obj, const bytes = try store.Object.open(t, arena, brief, addr, null, keep);
+            defer brief.free(bytes);
             versions[i] = obj.version;
             meta.* = try footer.schemaOf(arena, bytes, like);
             kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole, .address = addr };
@@ -159,7 +160,7 @@ fn settle(
     const own = try brief.dupe(schema.FileMetaData, metas);
     if (ids.items.len > 0) for (own, 0..) |*m, i| {
         if (metadata.leafCount(m) <= ids.items[ids.items.len - 1]) continue;
-        const known = try learn.footerOf(transport, brief, brief, source, i, m, ids.items);
+        const known = try learn.footerOf(transport, brief, brief_arena.child_allocator, source, i, m, ids.items);
         m.* = known.meta.*;
         const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
         for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n);

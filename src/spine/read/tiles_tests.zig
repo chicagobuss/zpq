@@ -8,7 +8,13 @@ const parquet = @import("parquet.zig");
 const rows = @import("../work/rows.zig");
 const schema = @import("../../core/schema.zig");
 const ledger = @import("../../core/ledger.zig");
-const Page = @import("strip.zig").Page;
+const decimal = @import("../../core/parquet/decimal.zig");
+const filter_eval = @import("../../core/filter/eval.zig");
+const decode = @import("../../core/consumer/column.zig");
+const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
+const Page = @import("feed.zig").Page;
+const Feeds = @import("feed.zig").Feeds;
+const From = @import("tiles.zig").From;
 const Tiles = @import("tiles.zig").Tiles;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 
@@ -37,8 +43,8 @@ const File = struct {
             .columns = columns.items,
         };
     }
-    fn parts(f: *const File) @import("tiles.zig").Parts {
-        return .{ .spans = f.all[0..1], .bytes = f.bytes };
+    fn parts(f: *const File) From {
+        return .{ .parts = .{ .spans = f.all[0..1], .bytes = f.bytes } };
     }
     fn group(f: File, a: A, plan: C.ReadPlan, n: usize) !parquet.RowGroup {
         return .init(a, f.meta, n, &f.meta.row_groups.items[n], f.bytes.len, plan);
@@ -78,13 +84,25 @@ const Text = struct {
     /// The row group decoded at once.
     fn whole(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan) !Text {
         var d: Text = .{};
-        const parts = try a.alloc([]const u8, g.spans.len);
-        for (parts, g.spans) |*p, span| p.* = f.bytes[span.start..][0..span.len];
-        if (g.offer(a, plan, parts, 0, &.{})) |offer| try d.add(a, offer.tile) else |err| d.failed = err;
+        const cols = try a.alloc(C.Column, plan.columns.len);
+        for (cols, plan.columns) |*col, id| col.* = wholeColumn(a, f, g, id) catch |err| {
+            d.failed = err;
+            return d;
+        };
+        try d.add(a, .{ .columns = cols, .len = g.segment.rows, .segment = g.segment.n, .first = 0 });
         return d;
     }
     /// The same in tiles of at most `most` rows, from row `from` on. All rows before it are left empty.
     fn tiles(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
+        return rowsOf(a, f.parts(), g, plan, most, from);
+    }
+    /// With the pages coming one by one, and `room` bytes of them held at a time.
+    fn fed(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize, room: usize) !Text {
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, room);
+        defer feeds.deinit();
+        return rowsOf(a, .{ .feeds = feeds }, g, plan, most, from);
+    }
+    fn rowsOf(a: A, file: From, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
         var d: Text = .{};
         for (0..from) |_| try d.starts.append(a, 0);
         var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20 }, most, 1);
@@ -93,7 +111,7 @@ const Text = struct {
         defer scratch.deinit();
         while (d.starts.items.len < g.segment.rows) {
             scratch.clear();
-            const offer = x.offer(&scratch, g, f.parts(), plan, d.starts.items.len, &.{}) catch |err| {
+            const offer = x.offer(&scratch, g, file, plan, d.starts.items.len, &.{}) catch |err| {
                 d.failed = err;
                 break;
             };
@@ -104,6 +122,118 @@ const Text = struct {
         return d;
     }
 };
+
+/// All rows of a column as today's engine decodes them, in the lane they go to the steps in.
+fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
+    const n = g.segment.rows;
+    const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+    const path = cm.path_in_schema.items;
+    const settled = g.meta.settledSchema(path) orelse return error.BadMetadata;
+    const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
+    const own = g.meta.storedSchema(path) orelse return error.BadMetadata;
+    if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
+    const col: filter_eval.Batch.Column = if (cm.type == .INT96 and !own.element.isNullType()) blk: {
+        const limits = @import("../../core/parquet/column.zig").chunkOptions(.{}, g.meta, cm);
+        const span = @import("../../core/writer/fastpath.zig").chunkRange(&cm, f.bytes.len) orelse return error.BadRange;
+        const bytes = f.bytes[span.start..][0..span.len];
+        const int96 = @import("../../core/parquet/int96.zig");
+        const levels = g.meta.storedLevels(path);
+        const col = try int96.decodeColumnAsI128Nanos(a, bytes, cm.codec, levels, n, limits.page_bytes_limit);
+        break :blk .{ .i128 = if (g.meta.widened(path)) |w| try decode.liftLevels(a, col, w.lift) else col };
+    } else blk: {
+        const all: RGSrc = .{ .bytes = f.bytes, .byte_origin = 0 };
+        break :blk try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, all, id.index(), .{}, null);
+    };
+    switch (col) {
+        inline else => |c, tag| {
+            if (own.element.isNullType()) {
+                for (c.def_levels orelse return error.UnexpectedPage) |d| if (d >= c.max_def) return error.UnexpectedPage;
+                return parquet.nulls(a, meaning.lane(), n);
+            }
+            const valid = try parquet.validity(a, c.def_levels, c.max_def, n);
+            const values: C.Plain = if (decimal.kindFromSchema(&settled)) |k|
+                if (tag == .f64) try decimalPlain(a, k.precision <= 18, c.unscaled orelse return error.UnsupportedColumn, valid) else return error.BadColumn
+            else
+                try plain(a, tag, c.values, valid, schema.isUnsignedIntTo32(settled), schema.isUnsignedInt64(settled));
+            try t.expectEqual(meaning.lane(), std.meta.activeTag(values));
+            switch (values) {
+                inline else => |v, lane| {
+                    return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), v) };
+                },
+            }
+        },
+    }
+}
+
+fn decimalPlain(a: A, narrow: bool, exact: filter_eval.Exact, valid: []const u64) !C.Plain {
+    if (narrow) {
+        return switch (exact) {
+            .i64 => |vals| .{ .int = vals },
+            .i32 => |vals| blk: {
+                const out = try a.alloc(i64, vals.len);
+                for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                    dst.* = v;
+                } else {
+                    dst.* = 0;
+                };
+                break :blk .{ .int = out };
+            },
+            .i128 => |vals| blk: {
+                const out = try a.alloc(i64, vals.len);
+                for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                    dst.* = std.math.cast(i64, v) orelse return error.Overflow;
+                } else {
+                    dst.* = 0;
+                };
+                break :blk .{ .int = out };
+            },
+        };
+    }
+    return switch (exact) {
+        .i128 => |vals| .{ .wide = vals },
+        inline .i32, .i64 => |vals| blk: {
+            const out = try a.alloc(i128, vals.len);
+            for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                dst.* = v;
+            } else {
+                dst.* = 0;
+            };
+            break :blk .{ .wide = out };
+        },
+    };
+}
+
+fn plain(a: A, comptime tag: anytype, values: anytype, valid: []const u64, unsigned_32: bool, unsigned_64: bool) !C.Plain {
+    return switch (tag) {
+        .i64 => if (unsigned_64) blk: {
+            const wide = try a.alloc(i128, values.len);
+            for (wide, values, 0..) |*dst, v, i| dst.* = if (C.isSet(valid, i)) @as(u64, @bitCast(v)) else 0;
+            break :blk .{ .wide = wide };
+        } else .{ .int = values },
+        .i128 => .{ .wide = values },
+        .f64 => .{ .double = values },
+        .string => .{ .bytes = values },
+        .boolean => .{ .boolean = values },
+        .i32 => blk: {
+            const wide = try a.alloc(i64, values.len);
+            for (wide, values, 0..) |*dst, v, i| {
+                if (!C.isSet(valid, i)) {
+                    dst.* = 0;
+                } else if (unsigned_32) {
+                    dst.* = @as(u32, @bitCast(v));
+                } else {
+                    dst.* = v;
+                }
+            }
+            break :blk .{ .int = wide };
+        },
+        .f32 => blk: {
+            const wide = try a.alloc(f64, values.len);
+            for (wide, values, 0..) |*dst, v, i| dst.* = if (C.isSet(valid, i)) v else 0;
+            break :blk .{ .double = wide };
+        },
+    };
+}
 
 /// Compares a file's tiles with its row groups decoded whole. Returns how many comparisons there were.
 const Compared = struct {
@@ -128,8 +258,12 @@ const Compared = struct {
                 errdefer std.debug.print("{s} column {d} group {d} {t}\n", .{ f.name, k, n, mode });
                 const want: Text = try .whole(a, f, g, plan);
                 var first: ?Text = null;
-                for ([_]usize{ 16 << 10, 256, if (g.segment.rows <= 300) 1 else 32 }) |most| {
-                    const got: Text = try .tiles(a, f, g, plan, most, 0);
+                for ([_]usize{ 16 << 10, 256, if (g.segment.rows <= 300) 1 else 32, 16 << 10, 1024 }, 0..) |most, i| {
+                    const room: usize = if (i == 3) 1 else 5000;
+                    const got: Text = if (i < 3)
+                        try .tiles(a, f, g, plan, most, 0)
+                    else
+                        try .fed(a, f, g, plan, most, 0, room);
                     if (seen.lax) {
                         try t.expectEqual(want.failed == null, got.failed == null);
                     } else try t.expectEqual(want.failed, got.failed);
@@ -285,12 +419,13 @@ test "spine read: the rows before a damaged page come out, and the error only wh
         @memset(second[0..8], 0xff);
         var why: ?anyerror = null;
         for ([_]usize{ 16 << 10, 1024, 512, 64, 1 }) |most| {
-            const got: Text = try .tiles(a, f, g, plan, most, 0);
-            try t.expectEqual(1024, got.starts.items.len);
-            try t.expectEqualStrings(good.out.items[0..good.starts.items[1024]], got.out.items);
-            try t.expect(got.failed != null);
-            if (why) |err| try t.expectEqual(err, got.failed.?);
-            why = got.failed;
+            for ([_]Text{ try .tiles(a, f, g, plan, most, 0), try .fed(a, f, g, plan, most, 0, 1) }) |got| {
+                try t.expectEqual(1024, got.starts.items.len);
+                try t.expectEqualStrings(good.out.items[0..good.starts.items[1024]], got.out.items);
+                try t.expect(got.failed != null);
+                if (why) |err| try t.expectEqual(err, got.failed.?);
+                why = got.failed;
+            }
         }
         @memcpy(second, kept);
 
@@ -315,8 +450,8 @@ test "spine read: tiles go on from any row" {
     const g = try f.group(a, plan, 1);
     const all: Text = try .tiles(a, f, g, plan, 16 << 10, 0);
     for ([_]usize{ 1, 63, 255, 256, 1023, 1024, 1025, 1499 }) |from| for ([_]usize{ 16 << 10, 256 }) |most| {
-        const got: Text = try .tiles(a, f, g, plan, most, from);
-        try t.expectEqualStrings(all.out.items[all.starts.items[from]..], got.out.items);
+        for ([_]Text{ try .tiles(a, f, g, plan, most, from), try .fed(a, f, g, plan, most, from, 1) }) |got|
+            try t.expectEqualStrings(all.out.items[all.starts.items[from]..], got.out.items);
     };
 }
 
@@ -436,10 +571,13 @@ test "spine read: after memory ran out at any point, the same row can be asked f
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns, .mode = .codes };
     const g = try f.group(a, plan, 0);
     const want: Text = try .tiles(a, f, g, plan, 1024, 0);
-    for ([_]bool{ true, false }) |once| {
+    for ([_]bool{ true, false }) |once| for ([_]bool{ false, true }) |fed| {
         var after: usize = 0;
         while (true) : (after += 1) {
             var short: Short = .{ .once = once };
+            const feeds: *Feeds = try .init(short.allocator(), .{ .mapped = f.bytes }, g, plan, 1);
+            defer feeds.deinit();
+            const file: From = if (fed) .{ .feeds = feeds } else f.parts();
             var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20 }, 1024, 1);
             defer x.deinit();
             var scratch: Scratch = .of(short.allocator(), 64 << 20, 1);
@@ -448,7 +586,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             var got: Text = .{};
             while (got.starts.items.len < g.segment.rows) {
                 scratch.clear();
-                const offer = x.offer(&scratch, g, f.parts(), plan, got.starts.items.len, &.{}) catch |err| {
+                const offer = x.offer(&scratch, g, file, plan, got.starts.items.len, &.{}) catch |err| {
                     try t.expectEqual(error.OutOfMemory, err);
                     short.left = std.math.maxInt(usize);
                     continue;
@@ -459,7 +597,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             if (!short.failed) break;
         }
         try t.expect(after > 50);
-    }
+    };
 }
 
 test "spine read: a worker holds a page and a tile, not the row group" {

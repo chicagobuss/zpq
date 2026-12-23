@@ -473,7 +473,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
     }
 }
 
-test "spine azure: strips with pause/resume match local output across codecs and dictionaries" {
+test "spine azure: row groups page by page with pause/resume match local output across codecs and dictionaries" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     for ([_][]const u8{
         "census_dictionary_review",
@@ -498,8 +498,8 @@ test "spine azure: strips with pause/resume match local output across codecs and
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            const strips = try Dump.all(a, &f.transport, far, p, bytes == 700);
-            try t.expectEqualStrings(whole.text.items, strips.text.items);
+            const fed = try Dump.all(a, &f.transport, far, p, bytes == 700);
+            try t.expectEqualStrings(whole.text.items, fed.text.items);
         };
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
     }
@@ -805,11 +805,11 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
     }
 }
 
-test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpressure match S3" {
+test "spine azure: OOM retry between pages, tight memory, and tile lending backpressure match S3" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     const ledger = @import("../../core/ledger.zig");
 
-    // 1. Strip OOM at every allocation point resumes from the same row.
+    // 1. OOM at every allocation point resumes from the same row.
     {
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
@@ -855,7 +855,7 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
         try t.expect(failed > 20);
     }
 
-    // 2. Tight memory budget on topn_descending drops to strips and reports need().
+    // 2. Tight memory budget on topn_descending goes page by page.
     {
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/topn_descending.parquet");
@@ -867,10 +867,8 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
         const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
         const want: Dump = try .all(a, &f.transport, src, p, false);
         var whole: usize = 0;
-        var strips: usize = 0;
+        var fed: usize = 0;
         var refused: usize = 0;
-        var enough: usize = 0;
-        var need: usize = 0;
         var limit: usize = 4 << 20;
         while (limit > 0) : (limit -= 128 << 10) {
             var budget: ledger.SharedBudget = .{ .limit = limit };
@@ -888,7 +886,7 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
             r.pause(true);
             r.pause(false);
             var got: Dump = .{};
-            var planned = true; // a strip has other tiles
+            var planned = true; // page by page there are others
             var row: usize = 0;
             try t.expect(try r.segment(0, 0, 0));
             const full = while (r.nextTile(0, .{})) |offer| {
@@ -901,17 +899,14 @@ test "spine azure: strip OOM retry, tight-memory need(), and tile lending backpr
                 try t.expectEqual(error.OutOfMemory, err);
                 try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
                 r.close();
-                need = @max(need, r.need(0));
                 break :blk false;
             };
             try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
             try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-            if (!full) refused += 1 else if (planned) whole += 1 else strips += 1;
+            if (!full) refused += 1 else if (planned) whole += 1 else fed += 1;
             if (full) try t.expectEqual(@as(usize, 100_000), row);
-            if (full) enough = limit;
         }
-        try t.expect(need <= enough and need >= 80_000);
-        try t.expect(whole > 0 and strips > 0 and refused > 0);
+        try t.expect(whole > 0 and fed > 0 and refused > 0);
     }
 
     // 3. Tile lending backpressure between 2 workers.

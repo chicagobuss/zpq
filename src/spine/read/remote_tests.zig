@@ -454,9 +454,9 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
     }
 }
 
-test "spine read: a row group too large to hold comes in strips with every value in place" {
+test "spine read: a row group too large to hold comes page by page with every value in place" {
     var whole_tiles: usize = 0;
-    var strip_tiles: usize = 0;
+    var fed_tiles: usize = 0;
     // They differ in codec, page version, dictionaries and NULLs.
     for ([_][]const u8{
         "census_dictionary_review",
@@ -481,52 +481,20 @@ test "spine read: a row group too large to hold comes in strips with every value
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            const strips = try Dump.all(a, &f.transport, far, p, false);
-            try t.expectEqualStrings(whole.text.items, strips.text.items);
+            const fed = try Dump.all(a, &f.transport, far, p, false);
+            try t.expectEqualStrings(whole.text.items, fed.text.items);
             whole_tiles += whole.tiles;
-            strip_tiles += strips.tiles;
+            fed_tiles += fed.tiles;
             if (bytes == 700) {
                 const paused = try Dump.all(a, &f.transport, far, p, true);
                 try t.expectEqualStrings(whole.text.items, paused.text.items);
             }
         };
     }
-    try t.expect(strip_tiles > whole_tiles / 2);
+    try t.expect(fed_tiles > whole_tiles / 2);
 }
 
-test "spine read: DECIMAL and INT96 columns come in strips too" {
-    const parquet = @import("parquet.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // Each of the nine columns has a page of 1024 rows and one of 476 in each row group.
-    const path = "ci/fixtures/parquet/decimal_int96_page_index.parquet";
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, a, .limited(1 << 20));
-    const src = try read.describe(null, a, path);
-    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
-    const columns = try a.alloc(C.ColumnId, src.schema.len);
-    for (columns, 0..) |*id, i| id.* = .of(i);
-    for ([_]bool{ false, true }) |codes| {
-        const p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .mode = if (codes) .codes else .decoded };
-        const want: Dump = try .all(a, null, src, p, false);
-        var got: Dump = .{};
-        for (meta.row_groups.items, 0..) |*rg, n| {
-            const group: parquet.RowGroup = try .init(a, meta, n, rg, bytes.len, p);
-            const s = try @import("strip.zig").Strip.init(t.allocator, .{ .mapped = bytes }, group, p, 1);
-            defer s.deinit();
-            _ = try s.offer(a, p, 0, &.{});
-            try t.expect(s.shrink(0)); // to a page of each
-            for ([_]usize{ 0, 1024 }, [_]usize{ 1024, 476 }) |from, len| {
-                const x = (try s.offer(a, p, from, &.{})).tile;
-                try t.expectEqual(len, x.len);
-                try got.add(a, x, from);
-            }
-        }
-        try t.expectEqualStrings(want.text.items, got.text.items);
-    }
-}
-
-test "spine read: a strip that ran out of memory at any point is asked for again from the same row" {
+test "spine read: after memory ran out between two pages, the same row is asked for again" {
     var f: Fixture = undefined;
     try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
     defer f.deinit();
@@ -572,7 +540,7 @@ test "spine read: a strip that ran out of memory at any point is asked for again
     try t.expect(failed > 20);
 }
 
-test "spine read: short of memory, a row group comes in strips, and none of it is fetched over and over" {
+test "spine read: short of memory, a row group comes page by page, and none of it is fetched over and over" {
     const ledger = @import("../../core/ledger.zig");
     var f: Fixture = undefined;
     const path = "ci/fixtures/parquet/topn_descending.parquet";
@@ -586,10 +554,8 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
         const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
         const want: Dump = try .all(a, &f.transport, src, p, false);
         var whole: usize = 0;
-        var strips: usize = 0;
+        var fed: usize = 0;
         var refused: usize = 0;
-        var enough: usize = 0; // the smallest limit that was
-        var need: usize = 0; // the most a refusal asked for
         // From plenty down to nothing. The window always has room for the whole row group.
         var limit: usize = 4 << 20;
         while (limit > 0) : (limit -= 128 << 10) {
@@ -608,7 +574,7 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
             r.pause(true);
             r.pause(false);
             var got: Dump = .{};
-            var planned = true; // a strip has other tiles
+            var planned = true; // page by page there are others
             var row: usize = 0;
             try t.expect(try r.segment(0, 0, 0));
             const full = while (r.nextTile(0, .{})) |offer| {
@@ -623,17 +589,14 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
                 // The driver asks when everybody has let go.
                 try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
                 r.close();
-                need = @max(need, r.need(0));
                 break :blk false;
             };
             try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
             try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-            if (!full) refused += 1 else if (planned) whole += 1 else strips += 1;
+            if (!full) refused += 1 else if (planned) whole += 1 else fed += 1;
             if (full) try t.expectEqual(100_000, row);
-            if (full) enough = limit;
         }
-        try t.expect(need <= enough and need >= 80_000); // a page of 10,000 values
-        try t.expect(whole > 0 and strips > 0 and refused > 0);
+        try t.expect(whole > 0 and fed > 0 and refused > 0);
     }
 }
 
@@ -647,12 +610,12 @@ test "spine read: a column only the filter needs is not fetched where the whole 
     // Column 0 of group g begins at 2g: this passes groups 3 to 7 whole, and the others in part.
     const cuts = [_]C.Cut{within(6, null)};
     const await0: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
-    for ([_]bool{ false, true }) |strips| for ([_]bool{ false, true }) |awaited| {
+    for ([_]bool{ false, true }) |fed| for ([_]bool{ false, true }) |awaited| {
         var p = plan(8);
         p.columns = &.{ .of(1), .of(0) };
         p.cuts = if (awaited) &.{ cuts[0], await0 } else &cuts;
         p.filter = .{ .program = .of(9), .only = &.{.of(0)} };
-        if (strips) p.window.bytes = 100;
+        if (fed) p.window.bytes = 100;
         const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
         const r = try read.open(&f.transport, lease, src, p, 1, &cuts);
         defer r.deinit();

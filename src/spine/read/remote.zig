@@ -25,7 +25,7 @@ const Segment = @import("cuts.zig").Segment;
 const best = @import("best.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
-const Strip = @import("strip.zig").Strip;
+const Feeds = @import("feed.zig").Feeds;
 const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
 const schema = @import("../../core/schema.zig");
@@ -40,7 +40,7 @@ const Piece = struct {
     /// The group's spans, one after another.
     bytes: []u8 = &.{},
     /// Instead of `bytes`, for a row group too large to hold.
-    strip: ?*Strip = null,
+    feeds: ?*Feeds = null,
     /// What it holds of the window.
     paid: usize = 0,
     /// About how much its tile takes while it is lent.
@@ -61,8 +61,6 @@ const Worker = struct {
     from: usize = 0,
     len: usize = 0,
     lent: bool = false,
-    /// See `C.Reader.need`.
-    need: usize = 0,
 
     fn release(w: *Worker) void {
         w.scratch.release();
@@ -106,7 +104,7 @@ const Remote = struct {
         const a = r.memory();
         for (r.pieces) |p| {
             a.free(p.bytes);
-            if (p.strip) |s| s.deinit();
+            if (p.feeds) |f| f.deinit();
         }
         for (r.workers) |*w| {
             w.scratch.deinit();
@@ -156,12 +154,12 @@ const Remote = struct {
         if (r.tooLarge(p.group)) {
             // It takes the whole window, and only when a worker wants it. Until then nothing passes it.
             if (!wanted or r.held > 0) return false;
-            const s = Strip.init(r.memory(), .{ .object = p.object }, p.group, r.plan, r.room()) catch |err| {
+            const feeds = Feeds.init(r.memory(), .{ .object = p.object }, p.group, r.plan, r.room()) catch |err| {
                 r.fail(p, err);
                 return true;
             };
             r.pay(p, window.bytes);
-            p.strip = s;
+            p.feeds = feeds;
             p.state = .here;
         } else if (n == 0) {
             p.state = .here;
@@ -182,7 +180,7 @@ const Remote = struct {
     fn cap(r: *const Remote) usize {
         return r.free - r.free / 4;
     }
-    /// Whether to read it in strips from the start: if it is over the window, or would by itself take more than `cap`.
+    /// Whether to fetch only the pages that are due: if it is over the window, or would by itself take more than `cap`.
     fn tooLarge(r: *const Remote, g: RowGroup) bool {
         const n = g.size();
         return n > r.plan.window.bytes or n +| r.decoded(g) > r.cap();
@@ -191,7 +189,7 @@ const Remote = struct {
     fn decoded(r: *const Remote, g: RowGroup) usize {
         return if (r.plan.mode == .raw) 0 else g.held(r.plan, tiles.grid);
     }
-    /// For a strip and its decoded values.
+    /// For the pages of a row group too large to hold.
     fn room(r: *const Remote) usize {
         return @min(r.plan.window.bytes, r.free / 2);
     }
@@ -231,7 +229,7 @@ const Remote = struct {
             p.state = .leaving;
             return;
         }
-        if (p.strip) |s| s.deinit();
+        if (p.feeds) |f| f.deinit();
         r.memory().free(p.bytes);
         if (p.paid > 0) r.held -= 1;
         r.paid -= p.paid;
@@ -315,7 +313,7 @@ const Remote = struct {
     /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
     /// goes out, and who waits here has none that others could be waiting for.
     fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Offer {
-        const tile = if (p.strip == null) r.decoded(p.group) else r.room();
+        const tile = r.decoded(p.group);
         if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
             r.change.waitUncancelable(io, &r.lock);
             return null;
@@ -336,24 +334,19 @@ const Remote = struct {
             if (err != error.OutOfMemory or r.mode != .alone) return err;
             w.release();
             if (r.dropOthers(p)) return null;
-            if (p.strip) |s| {
-                if (s.shrink(w.from)) return null;
-                w.need = s.need(w.from);
-                return err;
-            }
-            if (p.bytes.len == 0) return err;
+            if (p.feeds != null or p.bytes.len == 0) return err;
             try r.divide(p);
             return null;
         }
     }
     /// A row group that fits the window can be too large for memory, by itself or with its decoded values beside it.
-    /// Then it is read in strips.
+    /// Then its pages are fetched one by one.
     fn divide(r: *Remote, p: *Piece) !void {
-        const all = p.group.size() +| p.group.decoded(r.plan);
-        const s = try Strip.init(r.memory(), .{ .object = p.object }, p.group, r.plan, @min(all / 2, r.room()));
+        const most = @min(p.group.size() / 2, r.room());
+        const feeds: *Feeds = try .init(r.memory(), .{ .object = p.object }, p.group, r.plan, most);
         r.drop(p, .waiting);
         r.pay(p, r.plan.window.bytes);
-        p.strip = s;
+        p.feeds = feeds;
         p.state = .here;
     }
 
@@ -396,7 +389,6 @@ const Remote = struct {
         const n = w.n orelse return null;
         const p = &r.pieces[n];
         r.takeBack(w);
-        if (!fb.stop) w.need = 0;
         if (fb.stop or w.from == p.group.segment.rows) r.leave(w, p);
         while (r.running()) switch (p.state) {
             .gone, .leaving => break,
@@ -426,9 +418,6 @@ const Remote = struct {
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);
     }
-    fn need(ctx: *anyopaque, id: usize) usize {
-        return get(ctx).workers[id].need;
-    }
     fn pump(ctx: *anyopaque) void {
         const r = get(ctx);
         r.lock.lockUncancelable(io);
@@ -448,7 +437,6 @@ const Remote = struct {
         .pause = pause,
         .close = close,
         .deinit = deinit,
-        .need = need,
     };
     const best_first: C.Reader.VTable = blk: {
         var v = vtable;
@@ -458,9 +446,13 @@ const Remote = struct {
 };
 
 fn decode(p: *Piece, w: *Worker, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
-    if (p.strip) |s| return s.offer(w.scratch.allocator(), plan, w.from, cuts);
-    if (plan.mode == .raw) if (try p.group.whole(w.scratch.allocator(), p.bytes, w.from, cuts)) |frame| return frame;
-    return w.tiles.offer(&w.scratch, p.group, .{ .spans = p.group.spans, .bytes = p.bytes }, plan, w.from, cuts);
+    if (plan.mode == .raw and p.feeds == null)
+        if (try p.group.whole(w.scratch.allocator(), p.bytes, w.from, cuts)) |frame| return frame;
+    const from: tiles.From = if (p.feeds) |feeds|
+        .{ .feeds = feeds }
+    else
+        .{ .parts = .{ .spans = p.group.spans, .bytes = p.bytes } };
+    return w.tiles.offer(&w.scratch, p.group, from, plan, w.from, cuts);
 }
 
 /// Where in the file byte `at` of a piece comes from, and how much follows it there.
@@ -484,7 +476,7 @@ fn join(r: *Remote) !void {
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
     for (r.pieces, 0..) |p, i| {
-        if (p.state != .waiting or r.tooLarge(p.group)) continue; // strips ask for each column by itself
+        if (p.state != .waiting or r.tooLarge(p.group)) continue; // each column asks for its own pages
         wanted +|= p.group.size();
         for (p.group.spans) |span| try chunks.append(a, .{
             .object = p.file,

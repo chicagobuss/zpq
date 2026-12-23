@@ -1,11 +1,13 @@
 //! A Parquet row group a tile at a time. Each column has a reader that keeps its place, also inside a page, so a worker
 //! holds one page and the dictionary of each column, and the values of one tile, however large the row group is.
 //!
-//! Where tiles end depends on the file alone, never on memory or on how many workers there are.
+//! Where tiles end depends on the file alone, never on how many workers there are. Less memory only divides them.
 const std = @import("std");
 const C = @import("../contract.zig");
 const Cast = @import("cast.zig").Cast;
-const Page = @import("strip.zig").Page;
+const Page = @import("feed.zig").Page;
+const Feed = @import("feed.zig").Feed;
+const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const lanesKept = @import("cuts.zig").lanesKept;
 const Scratch = @import("../../core/scratch.zig").Scratch;
@@ -36,6 +38,9 @@ pub const Parts = struct {
         return error.BadRange;
     }
 };
+
+/// A row group's bytes: all that are wanted, or the pages as they are read.
+pub const From = union(enum) { parts: Parts, feeds: *Feeds };
 
 pub const Tiles = struct {
     a: A,
@@ -96,22 +101,22 @@ pub const Tiles = struct {
         t: *Tiles,
         scratch: *Scratch,
         g: parquet.RowGroup,
-        parts: Parts,
+        file: From,
         plan: C.ReadPlan,
         from: usize,
         cuts: []const C.Cut,
     ) !C.Offer {
         if (from >= g.segment.rows) return error.BadCursor;
         while (true) {
-            if (t.at != from) t.open(g, parts, plan, from) catch |err| {
-                t.drop();
-                return err;
-            };
-            const n = @min(g.segment.rows, t.end(from), from - from % t.rows + t.rows) - from;
+            errdefer t.drop();
+            if (t.at != from) try t.open(g, file, plan, from);
+            const n = @min(g.segment.rows, try t.end(from), from - from % t.rows + t.rows) - from;
             return t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
                 // Some of the readers may have gone on, and others not.
                 t.drop();
                 scratch.clear();
+                // A smaller tile doesn't help with a store that fails.
+                if (file == .feeds) if (file.feeds.failure()) |why| return why;
                 // Memory that is short is for the driver, which starts again with less of everything.
                 if (err == error.OutOfMemory or n == 1) return err;
                 t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
@@ -121,7 +126,7 @@ pub const Tiles = struct {
     }
 
     /// Where the tile that has row `from` ends.
-    fn end(t: *Tiles, from: usize) usize {
+    fn end(t: *Tiles, from: usize) !usize {
         while (t.cut.to <= from) {
             const start = t.cut.to;
             var to = start - start % grid + grid;
@@ -130,7 +135,14 @@ pub const Tiles = struct {
             };
             t.cut = .{ .from = start, .to = to };
         }
-        return t.cut.to;
+        var to = t.cut.to;
+        // Of a feed only the page that is due is looked at. A tile that must be small ends with every page of texts,
+        // so that no copies of one are held beside the next.
+        for (t.columns) |*col| if (col.feed) |feed| {
+            const page = try feed.begin(from) orelse continue;
+            if (col.cast.lane == .bytes and (page - from >= least or t.most < grid)) to = @min(to, page);
+        };
+        return to;
     }
 
     fn tile(
@@ -156,32 +168,44 @@ pub const Tiles = struct {
         } };
     }
 
-    fn open(t: *Tiles, g: parquet.RowGroup, parts: Parts, plan: C.ReadPlan, from: usize) !void {
+    fn open(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         t.drop();
         const a = t.group.allocator();
         t.pages.rewind();
         try t.pages.reserve(plan.columns.len);
         const columns = try a.alloc(Column, plan.columns.len);
-        @memset(columns, .{ .behind = from });
+        @memset(columns, .{});
         t.columns = columns;
         const codes = plan.mode == .codes;
-        for (columns, plan.columns) |*col, id| {
+        for (columns, plan.columns, 0..) |*col, id, i| {
             const span = try g.chunk(plan, id, std.math.maxInt(usize)) orelse continue; // nobody will look at it
-            const src = try parts.with(span);
             const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
             if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
             const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
             const own = g.meta.storedSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
             col.cast = try .init(&own.element, &settled);
-            if (col.cast.lane == .bytes and !col.cast.null_type) {
-                col.text = .{ .rest = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len] };
-            }
+            var first: usize = 0;
+            const src: RGSrc = switch (file) {
+                .parts => |parts| src: {
+                    const src = try parts.with(span);
+                    const chunk = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len];
+                    if (col.cast.lane == .bytes and !col.cast.null_type) col.text = .{ .rest = chunk };
+                    break :src src;
+                },
+                .feeds => |feeds| src: {
+                    col.feed = &feeds.columns[i].?;
+                    first = try col.feed.?.open(from);
+                    break :src .{ .bytes = &.{}, .byte_origin = span.start, .more = col.feed.?.source() };
+                },
+            };
             col.reader = try SliceReader.initPooled(a, t.a, g.rg, g.meta, src, id.index(), .{
                 .encoded = codes,
                 .any_dictionary = codes,
                 .fast_levels = true,
             }, &t.pages) orelse return error.UnsupportedColumn;
             const r = &col.reader.?;
+            r.startsAt(first);
+            col.behind = from - first;
             r.borrow_page = true;
             // It would go by way of a DOUBLE, or lose the years that 64 bits of nanoseconds don't reach.
             r.dec = null;
@@ -218,10 +242,12 @@ const Column = struct {
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
     cast: Cast = undefined,
-    /// Where its pages end, if it has texts.
+    /// Where its pages end, if it has texts and they are all here.
     text: ?Pages = null,
+    /// Where its pages come from if they aren't.
+    feed: ?*Feed = null,
     /// Rows the reader has yet to pass before the next one that is wanted. Whole pages of them are never opened.
-    behind: usize,
+    behind: usize = 0,
     /// The chunk's one dictionary in the column's lane.
     dictionary: ?C.Plain = null,
 

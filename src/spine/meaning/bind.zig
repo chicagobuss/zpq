@@ -49,9 +49,11 @@ pub const Error = error{
     DuplicateOutputColumn,
     DuplicateTable,
     EmptyColumnList,
+    ExpressionInPredicate,
     GroupKeyAliasRequired,
     JoinKeyTypeMismatch,
     MixedSelectNotSupported,
+    ModuloNotSupported,
     SchemaMismatch,
     SelectAliasRequired,
     SetOperationColumns,
@@ -2931,7 +2933,11 @@ const Binder = struct {
         }
 
         /// It is called as the query has it, with the table or the group in front.
-        fn unknown(l: Lookup, node: *Node) error{ UnknownColumn, OutOfMemory } {
+        fn unknown(l: Lookup, node: *Node) error{ UnknownColumn, ModuloNotSupported, ExpressionInPredicate, OutOfMemory } {
+            if (tree.operatorIn(node)) |operator| {
+                Diag.setColumn(l.b.programs.diag, std.mem.span(node.u.column_ref.column));
+                return if (operator == '%') error.ModuloNotSupported else error.ExpressionInPredicate;
+            }
             const path = l.pathOf(node) catch return error.OutOfMemory;
             Diag.setColumn(l.b.programs.diag, std.mem.join(l.b.arena, ".", path.names) catch return error.OutOfMemory);
             return error.UnknownColumn;
@@ -2944,16 +2950,16 @@ const Binder = struct {
             const ref = node.u.column_ref;
             const column = std.mem.span(ref.column);
             var names: std.ArrayList([]const u8) = .empty;
-            if (ref.table == null and ref.quoted == 0) {
+            if (ref.table == null and (ref.quoted == 0 or tree.operatorIn(node) != null)) {
                 if (tree.isMultiSegmentQuotedPath(column))
                     return .{ .names = try tree.quotedPathSegments(l.b.arena, column), .quoted = true };
                 var each = std.mem.splitScalar(u8, column, '.');
                 while (each.next()) |name| try names.append(l.b.arena, name);
-            } else {
-                if (ref.schema) |name| try names.append(l.b.arena, std.mem.span(name));
-                if (ref.table) |name| try names.append(l.b.arena, std.mem.span(name));
-                try names.append(l.b.arena, column);
+                return .{ .names = names.items, .quoted = false };
             }
+            if (ref.schema) |name| try names.append(l.b.arena, std.mem.span(name));
+            if (ref.table) |name| try names.append(l.b.arena, std.mem.span(name));
+            try names.append(l.b.arena, column);
             return .{ .names = names.items, .quoted = ref.quoted != 0 };
         }
 

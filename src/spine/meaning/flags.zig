@@ -390,7 +390,7 @@ fn fromPredicate(arena: std.mem.Allocator, mem: Memory, pred: syntax.Predicate) 
             const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
             node.u = .{ .binary = .{
                 .op = if (nc.is_not) lp.LP_OP_ISNOT else lp.LP_OP_IS,
-                .left = try makeColumnRef(arena, mem, nc.column),
+                .left = try conditionColumn(arena, mem, nc.column),
                 .right = try allocNode(mem, lp.LP_EXPR_LITERAL_NULL),
                 .escape = null,
             } };
@@ -401,7 +401,7 @@ fn fromPredicate(arena: std.mem.Allocator, mem: Memory, pred: syntax.Predicate) 
             const like_node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
             like_node.u = .{ .binary = .{
                 .op = lp.LP_OP_LIKE,
-                .left = try makeColumnRef(arena, mem, lk.column),
+                .left = try conditionColumn(arena, mem, lk.column),
                 .right = try flagToken(arena, mem, lk.pattern),
                 .escape = null,
             } };
@@ -432,7 +432,7 @@ fn fromPredicate(arena: std.mem.Allocator, mem: Memory, pred: syntax.Predicate) 
             } };
             return node;
         },
-        .boolean => |col| return makeColumnRef(arena, mem, col),
+        .boolean => |col| return conditionColumn(arena, mem, col),
         .expr_compare => |ec| {
             const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
             node.u = .{ .binary = .{
@@ -519,7 +519,7 @@ fn fromAgg(arena: std.mem.Allocator, mem: Memory, call: syntax.Aggregate) !*Node
 }
 
 fn fromOperand(arena: std.mem.Allocator, mem: Memory, op: syntax.Operand) !*Node {
-    const col = try makeColumnRef(arena, mem, op.column);
+    const col = try conditionColumn(arena, mem, op.column);
     if (!op.make_date) return col;
     const node = try allocNode(mem, lp.LP_EXPR_FUNCTION);
     node.u = .{ .function = .{
@@ -543,6 +543,13 @@ fn flagToken(arena: std.mem.Allocator, mem: Memory, lit: syntax.Literal) !*Node 
     const node = try allocNode(mem, lp.LP_EXPR_FLAG_TOKEN);
     node.u = .{ .literal = .{ .value = (try arena.dupeSentinel(u8, lit.text(), 0)).ptr } };
     return node;
+}
+
+/// What a condition of a filter is about: a column. An expression is refused as one where no column is called so.
+fn conditionColumn(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {
+    const name = std.mem.trim(u8, raw, " \t\r\n");
+    const operator = try filter_parser.operatorOutsideQuotes(name) orelse return makeColumnRef(arena, mem, name);
+    return tree.columnOrExpression(mem, arena, name, operator);
 }
 
 fn makeColumnRef(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {

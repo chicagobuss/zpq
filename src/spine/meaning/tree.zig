@@ -13,6 +13,9 @@ pub const Memory = *lp.arena_t;
 /// Marks a column reference as a slot. The parser sets only the low bits.
 const slot_mark: c_uint = 1 << 16;
 
+/// Marks a column of a filter in flags whose name has an operator in it, and has that operator in the low bits.
+const operator_mark: c_uint = 1 << 17;
+
 /// Distinguishes scalar subquery slots from real input slots and grouped slots during binding.
 pub const scalar_slot: usize = 1 << 22;
 
@@ -28,6 +31,19 @@ pub fn columnRef(memory: Memory, arena: std.mem.Allocator, name: []const u8) !*N
     const column = try arena.dupeSentinel(u8, name, 0);
     node.u = .{ .column_ref = .{ .schema = null, .table = null, .column = column.ptr, .quoted = 0 } };
     return node;
+}
+
+/// The column of a filter in flags whose name has `operator` in it: an expression, unless a column is called so.
+pub fn columnOrExpression(memory: Memory, arena: std.mem.Allocator, name: []const u8, operator: u8) !*Node {
+    const node = try columnRef(memory, arena, name);
+    node.u.column_ref.quoted = operator_mark | operator;
+    return node;
+}
+
+/// The operator of a `columnOrExpression`.
+pub fn operatorIn(node: *const Node) ?u8 {
+    const quoted_ = node.u.column_ref.quoted;
+    return if (quoted_ & operator_mark != 0) @truncate(quoted_) else null;
 }
 
 pub fn slotOf(node: *const Node) ?usize {

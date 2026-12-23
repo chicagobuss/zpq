@@ -3804,6 +3804,38 @@ test "plan: flag quoted and dotted column names match SQL and never misread a tw
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
 
+    // An operator in a filter's name is part of the name if a column is called so. Else the filter is about an
+    // expression, and says that, unless the name is in quotes.
+    {
+        const p = try Helpers.writeFile(a, io, tmp.dir, "operators.parquet", &.{
+            .{ .name = "v", .meaning = c.Meaning.int64 },
+            .{ .name = "v % 3", .meaning = c.Meaning.int64 },
+            .{ .name = "unit price", .meaning = c.Meaning.int64 },
+        }, .{ .len = 2, .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2 } } },
+            .{ .data = .{ .int = &.{ 3, 4 } } },
+            .{ .data = .{ .int = &.{ 5, 6 } } },
+        } });
+        defer a.free(p);
+        for ([_][]const u8{ "v % 3 = 4", "\"v % 3\" = 4", "unit price > 5", "V % 3 IN (4, 5) AND \"unit price\" IS NOT NULL" }) |filter| {
+            const got = try Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "v", .filter = filter }, null);
+            defer a.free(got);
+            try t.expectEqualStrings("{\"v\":2}\n", got);
+        }
+        for ([_]struct { []const u8, anyerror, []const u8 }{
+            .{ "v % 20 = 10", error.ModuloNotSupported, "v % 20" },
+            .{ "v = 1 OR NOT (v%2 BETWEEN 0 AND 1)", error.ModuloNotSupported, "v%2" },
+            .{ "v // 10 = 2", error.ExpressionInPredicate, "v // 10" },
+            .{ "\"v\" + \"v\" IS NULL", error.ExpressionInPredicate, "\"v\" + \"v\"" },
+            .{ "\"v % 20\" = 10", error.UnknownColumn, "v % 20" },
+            .{ "w = 10", error.UnknownColumn, "w" },
+        }) |case| {
+            var diag: Diag = .{};
+            try t.expectError(case[1], Helpers.runFlags(a, .{ .inputs = &.{p}, .columns = "v", .filter = case[0] }, &diag));
+            try t.expectEqualStrings(case[2], diag.column.get());
+        }
+    }
+
     // 2. Literal-quoted top-level names beside plain and dotted names (`odd_names` shape).
     {
         const fields: c.Schema = &.{

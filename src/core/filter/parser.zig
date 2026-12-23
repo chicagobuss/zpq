@@ -666,7 +666,7 @@ fn resolveColWith(resolver: Resolver, name: []const u8, diag: ?*Diag) Error!reso
 
 /// An arithmetic operator or blank in `name` outside a quoted span, which no unquoted column name holds: `%` if there
 /// is one, else the first.
-fn operatorOutsideQuotes(name: []const u8) Error!?u8 {
+pub fn operatorOutsideQuotes(name: []const u8) Error!?u8 {
     var first: ?u8 = null;
     var i: usize = 0;
     while (i < name.len) : (i += 1) switch (name[i]) {

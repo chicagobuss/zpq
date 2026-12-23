@@ -12,14 +12,28 @@ pub const Source = struct {
     replayable: bool = false,
 };
 
-/// Expression and result IDs refer to the binder's immutable programs. Each use
-/// of a relation has its own ID, even when the underlying source is shared.
+/// root and inputs index relations. Expression IDs name immutable programs.
+/// A shared relation may feed several consumers, including both sides of a join.
 pub const Bound = struct {
     sources: []const Source,
     relations: []const Relation,
     evaluator: Evaluator,
     root: Id,
-    pub const Relation = struct { inputs: []const Id, schema: Schema, program: Id };
+    pub const Relation = struct {
+        inputs: []const Id,
+        schema: Schema,
+        /// Sources have no inputs. Joins take left then right. UNION ALL
+        /// concatenates its inputs in order. All other operations are unary.
+        does: union(enum) {
+            source: Id, // index into sources
+            rows: RowsPlan,
+            group: Grouping,
+            join: Join,
+            window: WindowPlan,
+            sort: SortPlan,
+            union_all,
+        },
+    };
 };
 
 pub const Plan = struct {
@@ -107,17 +121,43 @@ pub const Call = struct {
     arg: ?Id = null, // absent only for count(*)
 };
 /// Output columns are keys then calls, each in declaration order.
-pub const GroupPlan = struct {
+pub const Grouping = struct {
     keys: []const Id,
     calls: []const Call,
-    loop: enum { general, coded, candidates, recount } = .general,
+
+    pub fn plan(g: Grouping, loop: GroupPlan.Loop) GroupPlan {
+        return .{ .keys = g.keys, .calls = g.calls, .loop = loop };
+    }
+};
+pub const GroupPlan = struct {
+    pub const Loop = enum { general, coded, candidates, recount };
+    keys: []const Id,
+    calls: []const Call,
+    loop: Loop = .general,
+};
+/// Key programs see their own input. The residual sees left then right
+/// before padding. The current physical join probes left and builds right.
+pub const Join = struct {
+    pub const Kind = enum { inner, left, semi, anti, not_in };
+    kind: Kind,
+    left_keys: []const Id,
+    right_keys: []const Id,
+    residual: ?Id = null,
+
+    pub fn build(j: Join, unique: bool) BuildPlan {
+        return .{ .keys = j.right_keys, .unique = unique };
+    }
+
+    pub fn probe(j: Join, build_id: Id) ProbePlan {
+        return .{ .build = build_id, .keys = j.left_keys, .kind = j.kind, .residual = j.residual };
+    }
 };
 pub const BuildPlan = struct { keys: []const Id, unique: bool = false };
 pub const ProbePlan = struct {
     /// Probe consumes the sealed table even when its reader started early.
     build: Id,
     keys: []const Id,
-    kind: enum { inner, left, semi, anti, not_in },
+    kind: Join.Kind,
     /// Evaluate on candidate pairs (probe columns then build columns) before padding.
     residual: ?Id = null,
 };
@@ -448,4 +488,26 @@ test "equal sort keys keep segment order across reversed arrivals and fanout" {
     try std.testing.expect(resumed.before(try later.position(0)));
     earlier.first = std.math.maxInt(u64);
     try std.testing.expectError(error.Overflow, earlier.position(1));
+}
+
+test "choosing a loop preserves bound join sides, residual and aggregate arguments" {
+    const relation: Bound.Relation = .{
+        .inputs = &.{ 1, 2 },
+        .schema = &.{},
+        .does = .{ .join = .{ .kind = .left, .left_keys = &.{7}, .right_keys = &.{9}, .residual = 11 } },
+    };
+    const join = relation.does.join;
+    const build = join.build(false);
+    const probe = join.probe(5);
+    try std.testing.expectEqual(9, build.keys[0]);
+    try std.testing.expectEqual(7, probe.keys[0]);
+    try std.testing.expectEqual(5, probe.build);
+    try std.testing.expectEqual(.left, probe.kind);
+    try std.testing.expectEqual(11, probe.residual.?);
+
+    const group: Grouping = .{ .keys = &.{3}, .calls = &.{.{ .kind = .sum, .arg = 4 }} };
+    const chosen = group.plan(.coded);
+    try std.testing.expectEqual(.coded, chosen.loop);
+    try std.testing.expectEqual(3, chosen.keys[0]);
+    try std.testing.expectEqual(4, chosen.calls[0].arg.?);
 }

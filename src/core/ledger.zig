@@ -200,12 +200,14 @@ pub const Charged = struct {
     refusal_note: ?*Refusal = null,
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
-    /// Default false so arenas and ArrayLists draw the same peak bytes regardless of child allocator heap
-    /// history (`resize` declines growth in place; `remap` transiently charges the full replacement size `old + new`
-    /// and releases `old` on success so peak draw and budget refusal match a fallback `alloc + copy + free` while
-    /// preserving zero-copy `mremap` and in-place `realloc`). Callers that do not require heap-history
-    /// independence may opt in with `.grow_in_place = true`.
-    grow_in_place: bool = false,
+    /// Whether a block of `large` bytes or more is a mapping of its own instead of a part of `child`. It grows by
+    /// moving its pages, so the old one and the new one are never there together, and only the difference is drawn.
+    /// Set it before the first allocation. Without `mremap` it changes nothing.
+    maps_large: bool = false,
+
+    /// Heaps map blocks of this size anyway, but none says which ones, or whether growing one made a copy.
+    const large = 1 << 20;
+    const moves_pages = std.posix.MREMAP != void;
 
     /// Every block begins at a multiple of this. An arena pads for alignment by where its block begins, so otherwise the
     /// same work could take a few bytes more one time than another, or a whole block.
@@ -238,57 +240,53 @@ pub const Charged = struct {
         return false;
     }
 
+    fn isMapped(self: *const Charged, len: usize) bool {
+        return moves_pages and self.maps_large and len >= large;
+    }
+
+    fn home(self: *const Charged, len: usize) std.mem.Allocator {
+        return if (self.isMapped(len)) std.heap.page_allocator else self.child;
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (!self.take(len)) return null;
-        return self.child.rawAlloc(len, alignment.max(start), ret) orelse {
+        return self.home(len).rawAlloc(len, alignment.max(start), ret) orelse {
             self.budget.release(len);
             return null;
         };
     }
 
+    /// Never grows a block, although the heap may have room behind it: that depends on what the heap did before, and an
+    /// arena sizes its next block by what it could grow. So the same work draws the same.
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len and (!self.grow_in_place or !self.take(new_len - memory.len))) return false;
-        if (!self.child.rawResize(memory, alignment.max(start), new_len, ret)) {
-            if (new_len > memory.len) self.budget.release(new_len - memory.len);
-            return false;
-        }
-        if (new_len < memory.len) self.budget.release(memory.len - new_len);
+        if (new_len > memory.len or self.isMapped(new_len) != self.isMapped(memory.len)) return false;
+        if (!self.home(new_len).rawResize(memory, alignment.max(start), new_len, ret)) return false;
+        self.budget.release(memory.len - new_len);
         return true;
     }
 
+    /// A block that isn't mapped draws all of its new size before it gives back the old one, whether or not the heap
+    /// makes a copy: as much as a new block would take, for the same reason.
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        if (new_len > memory.len) {
-            if (!self.grow_in_place) {
-                // Charge the full replacement allocation (`old + new` live concurrently) before remapping, then
-                // release `old` on success (or `new` on decline). Peak draw and budget refusal match a fallback
-                // `alloc(new) + copy + free(old)` regardless of child heap history, while preserving zero-copy
-                // `mremap` and in-place `realloc`. Use `drawExact` (not `take`) so a decline here leaves
-                // `refused` to the caller's fallback `alloc(new)`.
-                if (self.budget.drawExact(new_len) == null) return null;
-                if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
-                const p = self.child.rawRemap(memory, alignment.max(start), new_len, ret) orelse {
-                    self.budget.release(new_len);
-                    return null;
-                };
-                self.budget.release(memory.len);
-                return p;
-            }
-            if (!self.take(new_len - memory.len)) return null;
-        }
-        const p = self.child.rawRemap(memory, alignment.max(start), new_len, ret) orelse {
-            if (new_len > memory.len) self.budget.release(new_len - memory.len);
+        const mapped = self.isMapped(memory.len);
+        if (self.isMapped(new_len) != mapped) return null;
+        const more = if (new_len <= memory.len) 0 else if (mapped) new_len - memory.len else new_len;
+        // Whoever is refused here asks for a new block next, which isn't smaller. That one is noted.
+        if (more > 0 and self.budget.drawExact(more) == null) return null;
+        const p = self.home(new_len).rawRemap(memory, alignment.max(start), new_len, ret) orelse {
+            self.budget.release(more);
             return null;
         };
-        if (new_len < memory.len) self.budget.release(memory.len - new_len);
+        self.budget.release(memory.len + more - new_len);
         return p;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment.max(start), ret);
+        self.home(memory.len).rawFree(memory, alignment.max(start), ret);
         self.budget.release(memory.len);
     }
 };
@@ -373,11 +371,10 @@ test "ArrayList over Charged draws identical peak bytes over fresh and fragmente
             kept_ptr: bool,
         };
 
-        fn growArrayList(buf: []u8, limit: usize, grow_in_place_override: ?bool, fragmented: bool) !Outcome {
+        fn growArrayList(buf: []u8, limit: usize, fragmented: bool) !Outcome {
             var fixed: std.heap.FixedBufferAllocator = .init(buf);
             var budget: SharedBudget = .{ .limit = limit };
             var c: Charged = .{ .child = fixed.allocator(), .budget = &budget };
-            if (grow_in_place_override) |g| c.grow_in_place = g;
             const a = c.allocator();
             var list: std.ArrayList(u64) = .empty;
             defer list.deinit(a);
@@ -402,28 +399,54 @@ test "ArrayList over Charged draws identical peak bytes over fresh and fragmente
     const buf = try std.testing.allocator.alloc(u8, 1 << 20);
     defer std.testing.allocator.free(buf);
 
-    const fresh = try H.growArrayList(buf, std.math.maxInt(usize), null, false);
-    const frag = try H.growArrayList(buf, std.math.maxInt(usize), null, true);
+    const fresh = try H.growArrayList(buf, std.math.maxInt(usize), false);
+    const frag = try H.growArrayList(buf, std.math.maxInt(usize), true);
     // Fresh child still remapped in place (`kept_ptr == true`), yet both drew the exact same peak (`old + new`).
     try std.testing.expect(fresh.kept_ptr);
     try std.testing.expect(!frag.kept_ptr);
     try std.testing.expectEqual(frag.peak, fresh.peak);
 
-    const false_fresh = try H.growArrayList(buf, std.math.maxInt(usize), false, false);
-    const false_frag = try H.growArrayList(buf, std.math.maxInt(usize), false, true);
-    try std.testing.expectEqual(false_frag.peak, false_fresh.peak);
-
-    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, null, false));
-    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, null, true));
-    const exact_fresh = try H.growArrayList(buf, frag.peak, null, false);
-    const exact_frag = try H.growArrayList(buf, frag.peak, null, true);
+    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, false));
+    try std.testing.expectError(error.ExceededMemoryBudget, H.growArrayList(buf, frag.peak - 1, true));
+    const exact_fresh = try H.growArrayList(buf, frag.peak, false);
+    const exact_frag = try H.growArrayList(buf, frag.peak, true);
     try std.testing.expectEqual(frag.peak, exact_fresh.peak);
     try std.testing.expectEqual(frag.peak, exact_frag.peak);
+}
 
-    // Explicit opt-in `.grow_in_place = true` draws only the delta on in-place remap.
-    const opt_in = try H.growArrayList(buf, std.math.maxInt(usize), true, false);
-    try std.testing.expect(opt_in.kept_ptr);
-    try std.testing.expect(opt_in.peak < frag.peak);
+test "a large block over Charged grows by what is new, and by nothing else" {
+    if (comptime !Charged.moves_pages) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]bool{ true, false }) |maps_large| {
+        var budget: SharedBudget = .{ .limit = 20 << 20 };
+        var charged: Charged = .{ .child = t.allocator, .budget = &budget, .maps_large = maps_large };
+        const a = charged.allocator();
+        var list: std.ArrayList(u64) = .empty;
+        defer list.deinit(a);
+        // It ends at 12 MiB. Beside that, 8 MiB and a half have no room in 20.
+        for ([_]usize{ 1 << 10, 1 << 16, 1 << 17, 3 << 17, 17 << 16, 3 << 19 }, 1..) |cells, step| {
+            const before = list.items.len;
+            const grown = list.ensureTotalCapacityPrecise(a, cells);
+            if (step == 6 and !maps_large) {
+                try t.expectError(error.OutOfMemory, grown);
+                try t.expectEqual(8 * before, budget.used.load(.monotonic));
+                break;
+            }
+            try grown;
+            try t.expectEqual(8 * cells, budget.used.load(.monotonic));
+            for (list.items, 0..) |x, i| try t.expectEqual(i, x);
+            for (before..cells) |i| list.appendAssumeCapacity(i);
+        } else {
+            try t.expectEqual(12 << 20, budget.peak.load(.monotonic));
+            try t.expect(!charged.refused.load(.monotonic));
+            // Down again, past the size where it goes back to the heap.
+            for ([_]usize{ 1 << 18, 1 << 17, 100 }) |cells| {
+                list.shrinkAndFree(a, cells);
+                try t.expectEqual(8 * cells, budget.used.load(.monotonic));
+                for (list.items, 0..) |x, i| try t.expectEqual(i, x);
+            }
+        }
+    }
 }
 
 test "Charged gives back the draw when its child fails" {

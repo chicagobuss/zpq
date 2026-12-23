@@ -317,8 +317,7 @@ const DistinctSet = struct {
     }
 
     fn grow(ds: *DistinctSet, a: Allocator) !void {
-        const slots = try a.alloc(u64, @max(64, ds.slots.len * 2));
-        @memset(slots, 0);
+        const slots = try twiceAsMany(a, &ds.slots, ds.groups.items.len);
         const mask = slots.len - 1;
         for (ds.groups.items, ds.val_hashes.items, 1..) |group, vh, number| {
             const h = mixGroup(group, vh);
@@ -326,8 +325,6 @@ const DistinctSet = struct {
             while (slots[slot & mask] != 0) slot +%= 1;
             slots[slot & mask] = h >> 32 << 32 | number;
         }
-        a.free(ds.slots);
-        ds.slots = slots;
     }
 
     /// Insert `(group, x)` if absent. Returns true iff the value was not yet seen for `group`.
@@ -390,6 +387,17 @@ const DistinctSet = struct {
         return true;
     }
 };
+
+/// Empty slots for `len` entries and as many more. The old ones go first: everything in them is known without them, and
+/// both together would be the most that a table ever holds. If there is no room for the new ones there are none, and
+/// the next entry tries again.
+fn twiceAsMany(a: Allocator, slots: *[]u64, len: usize) ![]u64 {
+    a.free(slots.*);
+    slots.* = &.{};
+    slots.* = try a.alloc(u64, @max(64, try std.math.ceilPowerOfTwo(usize, 2 * len + 2)));
+    @memset(slots.*, 0);
+    return slots.*;
+}
 
 /// A part's groups, share by share.
 pub const Shares = struct {
@@ -505,7 +513,7 @@ pub const Part = struct {
         @memset(found, false);
         // Most rows have a group that is there, in the first place where their hash fits. So that is looked at for all
         // of them, one step after the other, and only what is left goes the long way.
-        if (part.len() > 0) {
+        if (part.slots.len > 0) {
             const mask = part.slots.len - 1;
             for (hashes, groups, found) |hash, *group, *known| {
                 var slot: usize = @truncate(hash);
@@ -951,14 +959,95 @@ pub const Part = struct {
     };
 
     fn grow(part: *Part) !void {
-        const slots = try part.a.alloc(u64, @max(64, part.slots.len * 2));
-        @memset(slots, 0);
+        const slots = try twiceAsMany(part.a, &part.slots, part.len());
         for (part.hashes.items, 1..) |hash, number| {
             var slot: usize = @truncate(hash);
             while (slots[slot & (slots.len - 1)] != 0) slot +%= 1;
             slots[slot & (slots.len - 1)] = hash >> 32 << 32 | number;
         }
-        part.a.free(part.slots);
-        part.slots = slots;
     }
 };
+
+/// So many bytes, and no more.
+const Room = struct {
+    left: usize = std.math.maxInt(usize),
+
+    fn allocator(room: *Room) Allocator {
+        return .{ .ptr = room, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const room: *Room = @ptrCast(@alignCast(ctx));
+        if (len > room.left) return null;
+        const block = std.testing.allocator.rawAlloc(len, alignment, ret) orelse return null;
+        room.left -= len;
+        return block;
+    }
+
+    fn free(ctx: *anyopaque, block: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const room: *Room = @ptrCast(@alignCast(ctx));
+        std.testing.allocator.rawFree(block, alignment, ret);
+        room.left += block.len;
+    }
+};
+
+test "groups: a table grows in the room of its old slots and as much again, and goes on after there was none" {
+    const t = std.testing;
+    var room: Room = .{};
+    const a = room.allocator();
+    const layout: Layout = try .init(t.allocator, &.{.{ .name = "k", .meaning = .int64 }}, &.{}, &.{}, false);
+    defer layout.deinit(t.allocator);
+    var part: Part = .init(a, &layout);
+    defer part.deinit();
+    var ds: DistinctSet = .{};
+    defer ds.deinit(a);
+    var keys: [1500]i64 = undefined;
+    var hashes: [keys.len]u64 = undefined;
+    var lanes: [keys.len]u32 = undefined;
+    for (&keys, &hashes, &lanes, 0..) |*key, *hash, *lane, i| {
+        key.* = @intCast(i);
+        hash.* = std.hash.int(@as(u64, i));
+        lane.* = @intCast(i);
+    }
+    const columns: [1]c.Column = .{.{ .data = .{ .int = &keys } }};
+    const input: c.Tile = .{ .columns = &columns, .len = keys.len };
+    var groups: [100]u32 = undefined;
+    var refused: usize = 0;
+    // All keys twice, so the second time each is looked for in a table that grew after it came.
+    for (0..2 * keys.len) |n| {
+        const i = n % keys.len;
+        const first = i - i % groups.len;
+        const found = groups[0 .. i - first + 1];
+        const some: rows.Lanes = .of(lanes[first .. i + 1]);
+        const full = room.left;
+        if (part.len() * 2 >= part.slots.len) {
+            const more = @max(64, part.slots.len) * @sizeOf(u64);
+            room.left = more - 1;
+            try t.expectError(error.OutOfMemory, part.findAll(&columns, input, some, hashes[first .. i + 1], found));
+            refused += 1;
+            // The slots that were given up count as room now.
+            room.left += 1;
+            try part.grow();
+            try t.expectEqual(0, room.left);
+            room.left = full - more;
+        }
+        if (ds.groups.items.len * 2 >= ds.slots.len) {
+            const more = @max(64, ds.slots.len) * @sizeOf(u64);
+            const before = room.left;
+            room.left = more;
+            try ds.grow(a);
+            try t.expectEqual(0, room.left);
+            room.left = before - more;
+        }
+        try part.findAll(&columns, input, some, hashes[first .. i + 1], found);
+        for (found, first..) |group, key| try t.expectEqual(key, group);
+        try t.expectEqual(n < keys.len, try ds.insert(a, .int, @intCast(i % 7), keys[i], hashes[i]));
+    }
+    try t.expectEqual(keys.len, part.len());
+    try t.expect(refused > 5);
+}

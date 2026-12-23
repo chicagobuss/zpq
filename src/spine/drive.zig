@@ -94,7 +94,12 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     budget.force(host.held);
     var refusal: ledger.Refusal = .{};
-    var own: ledger.Charged = .{ .child = host.allocator, .budget = &budget, .refusal_note = &refusal };
+    var own: ledger.Charged = .{
+        .child = host.allocator,
+        .budget = &budget,
+        .refusal_note = &refusal,
+        .maps_large = true,
+    };
     defer std.debug.assert(budget.used.load(.monotonic) == host.held);
     defer r.peak = budget.peak.load(.monotonic);
     var arena: std.heap.ArenaAllocator = .init(own.allocator());
@@ -163,7 +168,12 @@ const RunningAttempt = struct {
 
     fn run(a: *RunningAttempt) !void {
         a.borrowed = try a.arena.alloc(ledger.Charged, a.spec.steps.len);
-        @memset(a.borrowed, .{ .child = a.host.allocator, .budget = a.own.budget, .refusal_note = a.own.refusal_note });
+        @memset(a.borrowed, .{
+            .child = a.host.allocator,
+            .budget = a.own.budget,
+            .refusal_note = a.own.refusal_note,
+            .maps_large = true,
+        });
         a.running = try a.arena.alloc(?c.RunningStep, a.spec.steps.len);
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);

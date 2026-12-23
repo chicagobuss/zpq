@@ -83,7 +83,7 @@ pub const Query = struct {
     ) !void {
         q.held = .{ .limit = settings.memory orelse std.math.maxInt(usize) };
         q.refused = .{};
-        q.charged = .{ .child = allocator, .budget = &q.held, .refusal_note = &q.refused };
+        q.charged = .{ .child = allocator, .budget = &q.held, .refusal_note = &q.refused, .maps_large = true };
         q.arena = .init(q.charged.allocator());
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();

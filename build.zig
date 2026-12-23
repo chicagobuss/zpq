@@ -1110,6 +1110,8 @@ fn generateTestRoots(b: *std.Build) void {
         const text = src.readFileAlloc(io, e.path, b.allocator, .limited(64 << 20)) catch @panic("src");
         if (@import("tools/check/import_order.zig").broken(b.allocator, e.path, text) catch @panic("OOM")) |target|
             std.process.fatal("src/{s} may not import src/{s}: tools/check/import_order.zig says what each part may use", .{ e.path, target });
+        if (@import("tools/check/import_order.zig").forbiddenDebugPrint(e.path, text)) |line|
+            std.process.fatal("src/{s}:{d} calls std.debug.print outside tests: use remote_url.redactPrintTo / stderrPrint / tracePrint instead", .{ e.path, line });
         if (!declaresTest(text)) continue;
         var owner: usize = 0;
         for (roots[1..], 1..) |r, i| if (std.mem.startsWith(u8, e.path, r.dir)) {

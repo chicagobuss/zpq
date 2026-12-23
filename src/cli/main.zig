@@ -77,22 +77,21 @@ fn captureSqlDiagnostic(message_in: []const u8) void {
 }
 
 pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    if (!machine_diagnostics) {
-        std.debug.print(fmt, args);
-        return;
-    }
-    var buf: [16 * 1024]u8 = undefined;
-    captureSqlDiagnostic(std.fmt.bufPrint(&buf, fmt, args) catch return);
+    zpq.core.remote_url.redactPrintTo(if (machine_diagnostics) captureSqlDiagnostic else null, fmt, args);
+}
+
+fn emitErrorTo(w: anytype, err: anyerror) !void {
+    try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
+    try engine.writeJsonString(w, @errorName(err));
+    try w.writeAll("\",\"message\":\"");
+    const said = std.mem.trimEnd(u8, diagnostic_buffer[0..diagnostic_len], "\n");
+    try engine.writeRedactedJsonString(w, if (said.len > 0) said else @errorName(err));
+    try w.writeAll("\"}\n");
 }
 
 fn emitError(err: anyerror) !void {
     var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
-    try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
-    try writeJsonString(&w, @errorName(err));
-    try w.writeAll("\",\"message\":\"");
-    const said = std.mem.trimEnd(u8, diagnostic_buffer[0..diagnostic_len], "\n");
-    try writeJsonString(&w, if (said.len > 0) said else @errorName(err));
-    try w.writeAll("\"}\n");
+    try emitErrorTo(&w, err);
     try w.flush();
 }
 
@@ -100,7 +99,7 @@ pub fn main(init: std.process.Init) void {
     zpq.core.expr.program_check.begin();
     runMain(init) catch |err| {
         if (err == error.BrokenPipe) exitWith(141);
-        std.debug.print("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
+        zpq.core.remote_url.stderrPrint("zpq: {s}\n", .{zpq.frontend.failureMessage(err)});
         exitWith(1);
     };
     zpq.core.expr.program_check.flush();
@@ -144,7 +143,7 @@ fn runMain(init: std.process.Init) !void {
     };
     if (std.mem.eql(u8, cmd, "fanout")) {
         const result = @import("fanout.zig").run(init, &iter, gpa) catch |err| {
-            std.debug.print("zpq fanout: {s}\n", .{@errorName(err)});
+            zpq.core.remote_url.stderrPrint("zpq fanout: {s}\n", .{@errorName(err)});
             return err;
         };
         defer gpa.free(result);
@@ -831,6 +830,12 @@ fn runQuery(
     defer pool.deinit();
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
     if (options.query != null) options.pool_registry = &registry;
+    if (options.output) |out_path| {
+        if (zpq.core.remote_url.classifyAzureOpenQuery(out_path) == .damaged_sas) {
+            zpq.core.diag.Diag.setInput(diag, out_path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        }
+    }
     if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, diag);
     try runParsed(init, &options, diag, arena);
 }
@@ -879,10 +884,7 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
         return error.BadArgs;
     }
     if (options.output) |path| {
-        const is_remote = std.mem.startsWith(u8, path, "s3://") or
-            std.mem.startsWith(u8, path, "az://") or
-            std.mem.startsWith(u8, path, "abfs://");
-        if (is_remote) {
+        if (zpq.core.remote_url.isRemoteUrl(path)) {
             if (fmt != .parquet) {
                 diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
                 return error.BadArgs;
@@ -1556,7 +1558,7 @@ fn runUpdate(
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");
     if (s.unchanged) try w.writeAll("null") else {
         try w.writeByte('"');
-        try writeJsonString(&w, zpq.core.remote_url.stripQuery(output orelse up.table));
+        try engine.writeRedactedJsonString(&w, zpq.core.remote_url.stripQuery(output orelse up.table));
         try w.writeByte('"');
     }
     try w.print(",\"rows_in\":{d},\"row_groups_pruned\":{d},\"rows_matched\":{d},\"values_changed\":{d},\"pages_rewritten\":{d},\"bytes_out\":{d}", .{
@@ -1634,7 +1636,7 @@ fn writeSummaryTo(w: anytype, output: ?[]const u8, rows: usize, s: SummaryStats,
     try w.print("{{\"type\":\"summary\",\"ok\":true,\"rows\":{d},\"output\":", .{rows});
     if (output) |path| {
         try w.writeByte('"');
-        try engine.writeJsonString(w, zpq.core.remote_url.stripQuery(path));
+        try engine.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
         try w.writeByte('"');
     } else try w.writeAll("null");
     try w.print(",\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"files_in\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":{d},\"codec\":", .{
@@ -2104,6 +2106,13 @@ fn printLogicalOrConverted(ws: *StdoutWriter, leaf: schema_tree.PrimitiveNode) !
 
 fn runSchema(init: std.process.Init, path: []const u8) !void {
     const gpa = zpq.core.memory.processAllocator(init.gpa);
+    runSchemaChecked(gpa, init.io, init.minimal.environ, path) catch |err| switch (err) {
+        error.SchemaFailed => exitWith(1),
+        else => return err,
+    };
+}
+
+fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ, path: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2116,22 +2125,22 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     if (zpq.core.remote_url.isRemoteUrl(path)) {
         meta = engine.fetchS3Schema(.{
             .gpa = gpa,
-            .env = init.minimal.environ,
-            .io = init.io,
+            .env = env,
+            .io = io,
         }, path, arena) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
-            exitWith(1);
+            return error.SchemaFailed;
         };
     } else {
         const bytes = local_fs.readFile(gpa, path) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
-            exitWith(1);
+            return error.SchemaFailed;
         };
         file_bytes = bytes;
 
         meta = metadata.open(arena, bytes) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
-            exitWith(1);
+            return error.SchemaFailed;
         };
     }
 
@@ -2149,7 +2158,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
 
     const tree = schema_tree.SchemaTree.build(arena, meta.schema.items) catch |err| {
         diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
-        exitWith(1);
+        return error.SchemaFailed;
     };
 
     for (tree.leaves) |leaf| {
@@ -2648,6 +2657,174 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
                 try std.testing.expect(std.mem.indexOf(u8, captured, failure.says) != null);
                 try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
             }
+        }
+    }
+}
+
+test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, schema, and --summary=json" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const marker = "OUTLET_MARKER_DO_NOT_PRINT";
+    const sas = "sv=2023-11-03&spr=https,http&sig=" ++ marker;
+
+    const StderrCap = struct {
+        var buf: [16 * 1024]u8 = undefined;
+        var len: usize = 0;
+        fn write(s: []const u8) void {
+            const n = @min(s.len, buf.len - len);
+            @memcpy(buf[len..][0..n], s[0..n]);
+            len += n;
+        }
+        fn text() []const u8 {
+            return buf[0..len];
+        }
+    };
+
+    const saved_stderr = zpq.core.remote_url.test_stderr_sink;
+    const saved_parser = zpq.core.expr.sql_parser.diagnostic_fn;
+    const saved_frontend = zpq.frontend.diagnostic_fn;
+    const saved_machine = machine_diagnostics;
+    zpq.core.remote_url.test_stderr_sink = StderrCap.write;
+    defer {
+        zpq.core.remote_url.test_stderr_sink = saved_stderr;
+        zpq.core.expr.sql_parser.diagnostic_fn = saved_parser;
+        zpq.frontend.diagnostic_fn = saved_frontend;
+        machine_diagnostics = saved_machine;
+        diagnostic_len = 0;
+    }
+
+    // 1. `zpq query --spine -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
+    {
+        var o: QueryOptions = .{
+            .spine = true,
+            .query = "SELECT * FROM 'az://c/p.parquet'",
+            .output = "az://c/o.parquet?" ++ sas,
+        };
+        machine_diagnostics = false;
+        StderrCap.len = 0;
+        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/o.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+
+        // And with `--summary=json`, `message` also hides the signature.
+        machine_diagnostics = true;
+        diagnostic_len = 0;
+        try std.testing.expectError(error.UnsupportedFormat, rejectUnsupportedSpineOptions(&o));
+        var json_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer json_aw.deinit();
+        try emitErrorTo(&json_aw.writer, error.UnsupportedFormat);
+        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), "az://c/o.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
+    }
+
+    // 2. `ZPQ_WINDOW_TRACE=1` with a window function over a signed Azure URL hides the SAS in stderr trace.
+    if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
+        const DummyStager = struct {
+            fn stage(_: *anyopaque, _: []const u8, _: []const u8, _: bool) anyerror!void {
+                return error.StopAfterTrace;
+            }
+            fn finish(_: *anyopaque, _: []const u8, _: setops.Origin) anyerror!void {
+                return error.StopAfterTrace;
+            }
+            fn say(_: []const u8) void {}
+        };
+        var dummy: u8 = 0;
+        const win_sql: [:0]const u8 = "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM 'az://c/p.parquet?" ++ sas ++ "'";
+        var refusal: zpq.core.expr.sql_windows.Refusal = .{};
+        const plan = try zpq.core.expr.sql_windows.build(a, win_sql, &refusal, null);
+        const env_lines = [_:null]?[*:0]const u8{"ZPQ_WINDOW_TRACE=1"};
+        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        machine_diagnostics = false;
+        StderrCap.len = 0;
+        try std.testing.expectError(
+            error.StopAfterTrace,
+            engine.windows.run(gpa, std.testing.io, env, plan, null, .{
+                .ptr = &dummy,
+                .stage = DummyStager.stage,
+                .finish = DummyStager.finish,
+                .say = DummyStager.say,
+            }, 64 << 20),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "window input:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/p.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+    }
+
+    // 3. `https://.../c/a.parquet%3Fsv=...&sig=MARKER` decoded and returning 404 hides the signature in stderr and JSON.
+    {
+        var fake: zpq.io.fake_azure.FakeAzure = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.auth_mode = .any;
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_ANONYMOUS=1",
+        };
+        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        const enc_url = "https://exampleaccount.blob.core.windows.net/c/a.parquet%3F" ++ sas;
+        var diag: Diag = .{};
+        const ctx: engine.Context = .{ .gpa = gpa, .env = env, .io = std.testing.io };
+        const err = if (engine.runPrintTo(ctx, .{ .inputs = &.{enc_url}, .diag = &diag }, .jsonl, null, -1, 0)) |_|
+            return error.TestUnexpectedResult
+        else |e|
+            e;
+        machine_diagnostics = false;
+        zpq.frontend.diagnostic_fn = null;
+        StderrCap.len = 0;
+        zpq.frontend.queryError(err, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "a.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "404") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+
+        machine_diagnostics = true;
+        zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
+        diagnostic_len = 0;
+        zpq.frontend.queryError(err, &diag);
+        var json_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer json_aw.deinit();
+        try emitErrorTo(&json_aw.writer, err);
+        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), "a.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
+    }
+
+    // 4. `zpq schema` with `AZ://`, `wasbs://`, and bare host address, plus `--summary=json` `message`.
+    {
+        const cases = [_]struct { path: []const u8, clean: []const u8 }{
+            .{ .path = "AZ://c/a.parquet?" ++ sas, .clean = "AZ://c/a.parquet" },
+            .{
+                .path = "wasbs://c@exampleaccount.blob.core.windows.net/a.parquet?" ++ sas,
+                .clean = "wasbs://c@exampleaccount.blob.core.windows.net/a.parquet",
+            },
+            .{
+                .path = "exampleaccount.blob.core.windows.net/c/a.parquet?" ++ sas,
+                .clean = "exampleaccount.blob.core.windows.net/c/a.parquet",
+            },
+        };
+        for (cases) |c| {
+            machine_diagnostics = false;
+            StderrCap.len = 0;
+            try std.testing.expectError(error.SchemaFailed, runSchemaChecked(gpa, std.testing.io, .empty, c.path));
+            try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), c.clean) != null);
+            try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+
+            // And `--summary=json` error message hides it too.
+            machine_diagnostics = true;
+            zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
+            diagnostic_len = 0;
+            var diag: Diag = .{};
+            Diag.setInput(&diag, c.path, error.FileNotFound);
+            zpq.frontend.queryError(error.FileNotFound, &diag);
+            var json_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer json_aw.deinit();
+            try emitErrorTo(&json_aw.writer, error.FileNotFound);
+            try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), c.clean) != null);
+            try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
         }
     }
 }

@@ -187,6 +187,10 @@ fn runWriteOver(
     var t: Timings = .{};
 
     if (args_in.select != null and args_in.columns != null) return error.AggregateMutexWithSelect;
+    if (@import("../core/remote_url.zig").classifyAzureOpenQuery(out_path) == .damaged_sas) {
+        Diag.setInput(args_in.diag orelse ctx.diag, out_path, error.DamagedAzureSas);
+        return error.DamagedAzureSas;
+    }
 
     // The write's ledger: any join builds, the local reader's row groups, the producers' decode and encode memory,
     // the row groups waiting for the writer and the filters the pool builds hold no more than the budget together.

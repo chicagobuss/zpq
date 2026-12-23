@@ -761,11 +761,43 @@ test "Azure Blob: percent-encoded HTTPS blob names, literal `?` in az:// names, 
         }
     }
 
-    // Zero network requests were sent for any of the five damaged SAS forms (note: the output test read az://ctr/report
-    // only after Output.open fails, or check heads/gets/lists/puts did not touch f.parquet; Output.open runs after
-    // input open in runQuery, so verify no PUT/LIST happened and f.parquet was never requested).
+    // Zero network requests were sent for any of the five damaged SAS forms — including damaged `-o`, which
+    // must be refused before opening or reading any input.
+    try testing.expectEqual(heads_before, fake.heads);
+    try testing.expectEqual(gets_before, fake.gets);
     try testing.expectEqual(lists_before, fake.lists);
     try testing.expectEqual(puts_before, fake.puts);
-    _ = heads_before;
-    _ = gets_before;
+}
+
+test "azure https URL with non-SAS query (?snapshot=...) keeps configured SharedKey" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var fake: fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.account = "exampleaccount";
+    fake.auth_mode = .shared_key;
+    fake.expected_shared_key = "dGVzdGtleQ==";
+
+    const bytes = try makeTestParquet(a, 1, 5, 1);
+    try fake.putBlob("ctr", "snap.parquet", bytes, null);
+
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const env_lines = [_:null]?[*:0]const u8{
+        ep,
+        "AZURE_STORAGE_ACCOUNT=exampleaccount",
+        "AZURE_STORAGE_KEY=dGVzdGtleQ==",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+    const ctx: types.Context = .{ .gpa = gpa, .env = env, .io = testing.io };
+    const url = "https://exampleaccount.blob.core.windows.net/ctr/snap.parquet?snapshot=2026-01-01T00:00:00.0000000Z";
+    const qargs = try test_query.queryArgs(a, .{ .inputs = &.{url}, .aggregate = "sum(id) AS total" });
+    var res = try engine.runQuery(ctx, qargs);
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(i128, 15), aggInt(res.aggregate.output.aggs[0].value));
+    try testing.expect(fake.gets > 0);
 }

@@ -35,7 +35,7 @@ pub fn run(
 ) !void {
     const to_stdout = options.output == null or std.mem.eql(u8, options.output.?, "-");
     if (to_stdout and options.format == .parquet and !options.explain and try std.Io.File.stdout().isTty(io)) {
-        std.debug.print("zpq query: refusing to write Parquet to a terminal\n", .{});
+        zpq.core.remote_url.stderrPrint("zpq query: refusing to write Parquet to a terminal\n", .{});
         return error.BadArgs;
     }
 
@@ -79,7 +79,7 @@ pub fn run(
         try toStdout(gpa, &q, options.format, diag)
     else
         try toFile(gpa, io, &q, options.output.?, options.format, options.fsync, diag);
-    if (options.summary) std.debug.print("{{\"attempt\":{d}}}\n", .{attempt});
+    if (options.summary) zpq.core.remote_url.stderrPrint("{{\"attempt\":{d}}}\n", .{attempt});
 }
 
 const FdWriter = struct {
@@ -223,8 +223,8 @@ fn toFile(
     defer publication.abort();
     _ = publication.prepare(io, path, inputs.items) catch |err| {
         switch (err) {
-            error.InputOutputSame => std.debug.print("zpq query: input and output must be different files\n", .{}),
-            error.OutputNotRegular => std.debug.print("zpq query: output must be a regular file\n", .{}),
+            error.InputOutputSame => zpq.core.remote_url.stderrPrint("zpq query: input and output must be different files\n", .{}),
+            error.OutputNotRegular => zpq.core.remote_url.stderrPrint("zpq query: output must be a regular file\n", .{}),
             else => {},
         }
         return err;

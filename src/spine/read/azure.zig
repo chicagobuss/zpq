@@ -173,7 +173,7 @@ pub const Object = struct {
     /// any inline SAS in `Transport` for `open` / `reopen`.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
         const pat_path, const pat_query = switch (remote_url.classifyAzureOpenQuery(path)) {
-            .sas => |sp| .{ sp.path, if (sp.path.len < path.len) path[sp.path.len..] else "" },
+            .sas => |sp| .{ sp.path, if (sp.query.len > 0) path[sp.path.len..] else "" },
             .literal => |p| .{ p, "" },
             .damaged_sas => return error.DamagedAzureSas,
         };

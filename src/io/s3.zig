@@ -1934,7 +1934,7 @@ pub fn refusal(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []const u8, r
         .provider = creds.provider(),
         .status = resp.status,
         .bucket = .of(bucket),
-        .key = .of(key),
+        .key = .of(remote_url.stripQuery(key)),
     };
     const code_raw = std.mem.trim(u8, extractTag(resp.body, "<Code>", "</Code>") orelse
         resp.header("x-ms-error-code") orelse
@@ -2017,7 +2017,7 @@ pub fn transportFailureFor(op: diag_mod.S3Failure.Op, provider: Provider, bucket
         .phase = if (before_send) .connect else .request,
         .provider = provider,
         .bucket = .of(bucket),
-        .key = .of(key),
+        .key = .of(remote_url.stripQuery(key)),
         .err = err,
     };
 }

@@ -168,7 +168,7 @@ pub fn open(q: sql_open.Open, memo: *frontend.JoinMemo) !?*Opened {
             try load(o, &plan, sides, first[0..loaded], i, threads);
         }
         if (!plan.inputs[i].null_supplied and sides[i].rows == 0) any_empty = true;
-        if (trace) std.debug.print("join load: {s}, {d} of {d} rows, {d:.1} ms\n", .{
+        if (trace) zpq.core.remote_url.tracePrint("join load: {s}, {d} of {d} rows, {d:.1} ms\n", .{
             std.fs.path.basename(sides[i].paths[0]),
             sides[i].rows,
             sides[i].table.rows,

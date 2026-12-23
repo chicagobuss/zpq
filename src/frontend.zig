@@ -304,9 +304,7 @@ test "frontend: an S3 refusal prints the request, status, code and message once"
 }
 
 pub fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    const report = diagnostic_fn orelse return std.debug.print(fmt, args);
-    var buf: [16 * 1024]u8 = undefined;
-    report(std.fmt.bufPrint(&buf, fmt, args) catch return);
+    zpq.core.remote_url.redactPrintTo(diagnostic_fn, fmt, args);
 }
 
 pub fn noSqlMatches(table_name: []const u8) void {
@@ -1219,7 +1217,7 @@ fn expandS3Glob(
 ) ![][]const u8 {
     // Strict opening classification: refuse damaged SAS queries before touching Azure or expanding globs.
     const pat_path, const pat_query = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
-        .sas => |sp| .{ sp.path, if (sp.path.len < pattern.len) pattern[sp.path.len..] else "" },
+        .sas => |sp| .{ sp.path, if (sp.query.len > 0) pattern[sp.path.len..] else "" },
         .literal => |p| .{ p, "" },
         .damaged_sas => |clean| {
             Diag.setInput(diag, clean, error.DamagedAzureSas);

@@ -968,13 +968,10 @@ pub fn enumName(comptime E: type, v: u64) []const u8 {
     return std.enums.tagName(E, e) orelse "?";
 }
 
-/// `s` as a quoted JSON string under the Lambda's JSON policy: escapes, and every byte
-/// that does not start valid UTF-8 written as U+FFFD. Names and the request echo are arbitrary bytes; the output
-/// must still parse.
+/// `s` as a quoted JSON string under the Lambda's JSON policy: escapes, redacts any embedded URL signatures, and
+/// replaces every byte that does not start valid UTF-8 with U+FFFD.
 pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    try json_string.writeJsonString(w, s);
-    try w.writeByte('"');
+    try json_string.writeRedactedJsonQuoted(w, s);
 }
 
 fn writeRedactedJsonString(w: *std.Io.Writer, s: []const u8, max_bytes: usize) !void {

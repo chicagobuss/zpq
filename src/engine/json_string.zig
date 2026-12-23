@@ -8,6 +8,19 @@ pub fn writeJsonString(writer: anytype, s: []const u8) !void {
     return escapeJson(writer, s, false);
 }
 
+/// The body of a JSON string with embedded URL queries / signatures redacted through `remote_url.RedactedSlices`.
+pub fn writeRedactedJsonString(writer: anytype, s: []const u8) !void {
+    var it: @import("../core/remote_url.zig").RedactedSlices = .{ .text = s };
+    while (it.next()) |chunk| try writeJsonString(writer, chunk);
+}
+
+/// `s` as a quoted, escaped JSON string with embedded URL queries / signatures redacted.
+pub fn writeRedactedJsonQuoted(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    try writeRedactedJsonString(writer, s);
+    try writer.writeByte('"');
+}
+
 /// A STRING value's JSON string body. Replacing a byte would print distinct values alike, so a value that is not
 /// UTF-8 fails with `InvalidUtf8` instead: a STRING column must hold UTF-8, and bytes are `TextKind.base64`.
 pub fn writeJsonText(writer: anytype, s: []const u8) !void {
@@ -339,4 +352,3 @@ test "writeJsonString: escapes, and replaces invalid UTF-8 with U+FFFD per byte"
         try std.testing.expect(std.unicode.utf8ValidateSlice(aw.written()));
     }
 }
-

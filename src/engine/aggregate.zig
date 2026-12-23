@@ -370,6 +370,13 @@ fn executeAggregateOver(
         c.ledger = null;
     };
     defer if (args_in.plan_cache) |c| c.releaseProgram();
+    if (args_in.output) |out_path| {
+        if (@import("../core/remote_url.zig").classifyAzureOpenQuery(out_path) == .damaged_sas) {
+            Diag.setInput(args_in.diag orelse ctx.diag, out_path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        }
+    }
+
     // A join reads its builds first, on this ledger; the probe binds against footers given the build columns.
     var args = args_in;
     const joined = try engine_join.prepare(ctx, arena, args_in, &ledger);
@@ -650,7 +657,7 @@ pub fn answerAggregate(
     defer {
         const start = if (trace_tail) nowMonoNs() else 0;
         r.state.deinit(ctx.gpa);
-        if (trace_tail) std.debug.print("join tail: state release {d:.2} ms\n", .{@as(f64, @floatFromInt(nowMonoNs() - start)) / 1e6});
+        if (trace_tail) @import("../core/remote_url.zig").tracePrint("join tail: state release {d:.2} ms\n", .{@as(f64, @floatFromInt(nowMonoNs() - start)) / 1e6});
     }
     errdefer r.output.deinit(ctx.gpa);
     // ORDER BY keys index the SELECT list then the hidden terms, which GROUP BY rows follow column for column; with
@@ -1087,6 +1094,6 @@ test "released group metadata never emits a scalar phantom row" {
 
 fn traceTail(label: []const u8, since: i64) i64 {
     const now = nowMonoNs();
-    std.debug.print("join tail: {s} {d:.2} ms\n", .{ label, @as(f64, @floatFromInt(now - since)) / 1e6 });
+    @import("../core/remote_url.zig").tracePrint("join tail: {s} {d:.2} ms\n", .{ label, @as(f64, @floatFromInt(now - since)) / 1e6 });
     return now;
 }

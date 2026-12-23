@@ -108,6 +108,123 @@ fn covers(list: []const []const u8, path: []const u8) bool {
     return false;
 }
 
+const debug_print_guarded = [_][]const u8{
+    "cli/",
+    "frontend.zig",
+    "engine/",
+    "io/",
+    "spine/",
+    "service/",
+    "lambda/",
+};
+
+fn isTestOnlyFile(path: []const u8) bool {
+    const base = std.fs.path.basenamePosix(path);
+    return std.mem.endsWith(u8, base, "_tests.zig") or std.mem.startsWith(u8, base, "tests_");
+}
+
+fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The 1-based line number of the first `std.debug.print` outside `test` blocks in a guarded file under `src/`,
+/// or null if none. Diagnostics and traces must go through the single redacting outlet in `src/core/remote_url.zig`.
+pub fn forbiddenDebugPrint(path: []const u8, text: []const u8) ?usize {
+    if (!covers(&debug_print_guarded, path) or isTestOnlyFile(path)) return null;
+    var i: usize = 0;
+    var line: usize = 1;
+    var depth: usize = 0;
+    var in_test = false;
+    var pending_test = false;
+
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\n') {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Line comment `//...`
+        if (c == '/' and i + 1 < text.len and text[i + 1] == '/') {
+            i += 2;
+            while (i < text.len and text[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        // Multiline string literal `\\...`
+        if (c == '\\' and i + 1 < text.len and text[i + 1] == '\\') {
+            i += 2;
+            while (i < text.len and text[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        // Quoted string or char literal
+        if (c == '"' or c == '\'') {
+            const q = c;
+            i += 1;
+            while (i < text.len) {
+                if (text[i] == '\\' and i + 1 < text.len) {
+                    if (text[i + 1] == '\n') line += 1;
+                    i += 2;
+                    continue;
+                }
+                if (text[i] == '\n') line += 1;
+                const ch = text[i];
+                i += 1;
+                if (ch == q) break;
+            }
+            continue;
+        }
+        if (c == '{') {
+            if (depth == 0 and pending_test) {
+                in_test = true;
+                pending_test = false;
+            }
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            depth -|= 1;
+            if (depth == 0) in_test = false;
+            i += 1;
+            continue;
+        }
+        if (c == ';') {
+            if (depth == 0) pending_test = false;
+            i += 1;
+            continue;
+        }
+        if (isIdentChar(c)) {
+            const start = i;
+            while (i < text.len and isIdentChar(text[i])) : (i += 1) {}
+            const word = text[start..i];
+            if (depth == 0 and std.mem.eql(u8, word, "test")) {
+                pending_test = true;
+                continue;
+            }
+            if (!in_test and std.mem.eql(u8, word, "std")) {
+                if (matchDotChain(text, i, &.{ "debug", "print" })) return line;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn matchDotChain(text: []const u8, from: usize, parts: []const []const u8) bool {
+    var i = from;
+    for (parts) |want| {
+        while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i >= text.len or text[i] != '.') return false;
+        i += 1;
+        while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i + want.len > text.len or !std.mem.eql(u8, text[i..][0..want.len], want)) return false;
+        i += want.len;
+        if (i < text.len and isIdentChar(text[i])) return false;
+    }
+    return true;
+}
+
 test "imports go one way" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -131,4 +248,23 @@ test "imports go one way" {
     try t.expectEqualStrings("core/expr/sql_literals.zig#text-pass", (try broken(arena, "core/expr/sql_lower.zig", "const x = try lits.rewrite(a, sql, &r);")).?);
     try t.expectEqualStrings("core/expr/sql_literals.zig#text-pass", (try broken(arena, "core/expr/sql_lower.zig", "const x = try lits.frameIntervals(a, sql, &r);")).?);
     try t.expectEqual(null, try broken(arena, "core/expr/sql_lower.zig", "// lits.rewrite(a, sql, &r)"));
+}
+
+test "std.debug.print is forbidden outside tests in guarded directories" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 2), forbiddenDebugPrint("cli/main.zig", "pub fn f() void {\n    std.debug.print(\"hi\", .{});\n}\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("frontend.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("engine/windows.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("io/s3.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("spine/drive.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("service/handler.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, 1), forbiddenDebugPrint("lambda/main.zig", "fn f() void { std.debug.print(\"x\", .{}); }\n"));
+    // Allowed inside `test` blocks, comments, string literals, `*_tests.zig`, `tests_*.zig`, and the outlet in `core/`.
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("cli/main.zig", "test \"ok\" {\n    std.debug.print(\"hi\", .{});\n}\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("cli/main.zig", "fn f() void {\n    // std.debug.print(\"hi\", .{});\n    _ = \"std.debug.print\";\n}\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("engine/tests_azure.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("spine/read/azure_tests.zig", "fn helper() void { std.debug.print(\"hi\", .{}); }\n"));
+    try t.expectEqual(@as(?usize, null), forbiddenDebugPrint("core/remote_url.zig", "fn f() void { std.debug.print(\"hi\", .{}); }\n"));
+    // Code AFTER a test block is still checked!
+    try t.expectEqual(@as(?usize, 4), forbiddenDebugPrint("engine/x.zig", "test \"ok\" {\n    std.debug.print(\"ok\", .{});\n}\nfn bad() void { std.debug.print(\"no\", .{}); }\n"));
 }

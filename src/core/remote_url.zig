@@ -162,8 +162,9 @@ pub const AzureOpenQuery = union(enum) {
 };
 
 /// Strict opening classification for Azure / HTTP(S) addresses:
-/// - `https://` / `http://`: splits at the first `?` (RFC 3986); if the query contains `sig=` without forming a
-///   complete SAS, returns `.damaged_sas` so damaged signatures are refused rather than sent on the wire.
+/// - `https://` / `http://`: splits at the first `?` (RFC 3986); a complete valid SAS goes into `.sas.query`,
+///   a query containing `sig=` without forming a complete SAS returns `.damaged_sas`, and any other query
+///   (such as `?snapshot=...`) returns `.sas` with an empty `query` so configured credentials stay in effect.
 /// - `az://`, `azure://`, `abfs://`, `abfss://`:
 ///   - complete valid SAS after the last `?` (and no `sig=` before it) -> `.sas`,
 ///   - any `?` followed anywhere by `sig=` that is not a complete valid SAS -> `.damaged_sas`,
@@ -174,10 +175,10 @@ pub fn classifyAzureOpenQuery(path: []const u8) AzureOpenQuery {
         const q = std.mem.indexOfScalar(u8, path, '?') orelse return .{ .literal = path };
         const query = path[q + 1 ..];
         if (query.len == 0) return .{ .sas = .{ .path = path[0..q], .query = "" } };
-        if (containsSigParam(query) and !looksLikeAzureSas(query)) {
-            return .{ .damaged_sas = path[0..q] };
-        }
-        return .{ .sas = .{ .path = path[0..q], .query = query } };
+        if (looksLikeAzureSas(query)) return .{ .sas = .{ .path = path[0..q], .query = query } };
+        if (containsSigParam(query)) return .{ .damaged_sas = path[0..q] };
+        // Non-SAS query parameters (e.g. `?snapshot=...`) are not a SAS token; preserve configured credentials.
+        return .{ .sas = .{ .path = path[0..q], .query = "" } };
     }
     if (isAzureUrl(path)) {
         const first_q = std.mem.indexOfScalar(u8, path, '?') orelse return .{ .literal = path };
@@ -194,50 +195,124 @@ pub fn classifyAzureOpenQuery(path: []const u8) AzureOpenQuery {
     return .{ .literal = path };
 }
 
+fn encodedQuestionLen(s: []const u8, idx: usize) usize {
+    if (s[idx] == '\\' and idx + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "\\u003f")) return 6;
+    if (s[idx] == '%' and idx + 3 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "%3f")) return 3;
+    return 0;
+}
+
 /// Generous hiding rule for diagnostics, summaries, responses, traces, and explain output:
-/// - `https://` and `http://`: cuts at the first `?`.
-/// - `az://`, `azure://`, `abfs://`, `abfss://`: cuts at the first `?` whenever `sig=` appears anywhere after it
-///   (any case, percent-encoded, or JSON-escaped), even if the SAS is damaged or incomplete; preserves literal `?`
-///   only when no `sig=` follows.
-/// - Non-matching paths (`s3://`, local files) are returned unchanged.
+/// - `https://` and `http://`: cuts at the first `?` (or at `%3f` / `\u003f` followed by `sig=`).
+/// - Any other path, regardless of scheme or prefix (`az://`, `AZ://`, `wasbs://`, bare keys, etc.): cuts at
+///   the first `?` (or `%3f` / `\u003f`) whenever `sig=` appears anywhere after it (any case, percent-encoded,
+///   or JSON-escaped), even if the SAS is damaged or incomplete; preserves literal `?` when no `sig=` follows.
 pub fn stripQuery(path: []const u8) []const u8 {
     if (std.ascii.startsWithIgnoreCase(path, "https://") or std.ascii.startsWithIgnoreCase(path, "http://")) {
-        return if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
-    }
-    if (isAzureUrl(path)) {
-        if (std.mem.indexOfScalar(u8, path, '?')) |q| {
-            if (containsSigParam(path[q + 1 ..])) return path[0..q];
+        const trimmed = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+        var i: usize = 0;
+        while (i < trimmed.len) : (i += 1) {
+            const ql = encodedQuestionLen(trimmed, i);
+            if (ql > 0 and containsSigParam(trimmed[i + ql ..])) return trimmed[0..i];
         }
+        return trimmed;
+    }
+    if (std.mem.indexOfScalar(u8, path, '?')) |q| {
+        if (containsSigParam(path[q + 1 ..])) return path[0..q];
+    }
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        const ql = encodedQuestionLen(path, i);
+        if (ql > 0 and containsSigParam(path[i + ql ..])) return path[0..i];
     }
     return path;
 }
 
 /// Yields consecutive slices of `text` with secrets omitted:
 /// 1. Signature-driven (generous, no scheme required): inside any quote-delimited span (`'...'` with SQL `''`
-///    ignored, `"..."`, `` `...` ``, or JSON `\"...\"`, or unquoted text), if `sig=` (`containsSigParam`) occurs
-///    anywhere after a `?` (or JSON `\u003f`), everything from that first `?` up to the next quote (or end of text)
-///    is omitted. This catches blob names containing spaces, parentheses, commas, or other punctuation, as well as
-///    spaces inside a damaged signature.
+///    ignored, `"..."` with `\"` / `\\` ignored, `` `...` ``, or `\"...\"`, ending ONLY at the same kind of
+///    quote it began with, otherwise at end of text; or unquoted text), if `sig=` (`containsSigParam`) occurs
+///    anywhere after a `?` (or JSON `\u003f` or percent-encoded `%3f`), everything from that first `?` up to the
+///    matching closing quote (or end of text) is omitted.
 /// 2. HTTP(S) without `sig=`: keeps cutting `?query` from `https://` / `http://` URLs up to whitespace or quote.
-/// Used to scrub free-form strings such as SQL diagnostics and profile metadata (`meta.query`) without allocating.
+/// Used to scrub free-form strings such as diagnostics, traces, summaries, and profile metadata without allocating.
 pub const RedactedSlices = struct {
     text: []const u8,
     pos: usize = 0,
-    in_single: bool = false,
+    quote: Quote = .none,
+    at_close: bool = false,
 
-    fn quoteLen(s: []const u8, idx: usize, in_single: bool) usize {
-        if (s[idx] == '\\' and idx + 1 < s.len and s[idx + 1] == '"') return 2;
-        if (s[idx] == '"' or s[idx] == '`') return 1;
-        if (s[idx] == '\'') {
-            if (in_single and idx + 1 < s.len and s[idx + 1] == '\'') return 0;
-            return 1;
+    const Quote = enum { none, single, double, backtick, escaped_double };
+
+    fn openQuoteAt(s: []const u8, idx: usize) ?struct { kind: Quote, len: usize } {
+        if (s[idx] == '\\' and idx + 1 < s.len and s[idx + 1] == '"') return .{ .kind = .escaped_double, .len = 2 };
+        return switch (s[idx]) {
+            '\'' => .{ .kind = .single, .len = 1 },
+            '"' => .{ .kind = .double, .len = 1 },
+            '`' => .{ .kind = .backtick, .len = 1 },
+            else => null,
+        };
+    }
+
+    fn closeQuoteLen(q: Quote) usize {
+        return switch (q) {
+            .none => 0,
+            .single, .double, .backtick => 1,
+            .escaped_double => 2,
+        };
+    }
+
+    fn scanSegmentEnd(s: []const u8, from: usize, q: Quote) usize {
+        var k = from;
+        switch (q) {
+            .none => {
+                while (k < s.len) : (k += 1) {
+                    if (openQuoteAt(s, k) != null) break;
+                }
+            },
+            .single => {
+                while (k < s.len) {
+                    if (s[k] == '\'') {
+                        if (k + 1 < s.len and s[k + 1] == '\'') {
+                            k += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    k += 1;
+                }
+            },
+            .double => {
+                while (k < s.len) {
+                    if (s[k] == '\\' and k + 1 < s.len) {
+                        k += 2;
+                        continue;
+                    }
+                    if (s[k] == '"') break;
+                    k += 1;
+                }
+            },
+            .backtick => {
+                while (k < s.len) : (k += 1) {
+                    if (s[k] == '`') break;
+                }
+            },
+            .escaped_double => {
+                while (k < s.len) : (k += 1) {
+                    if (s[k] == '\\' and k + 1 < s.len and s[k + 1] == '"') break;
+                }
+            },
         }
+        return k;
+    }
+
+    fn literalQuestionLen(s: []const u8, idx: usize) usize {
+        if (s[idx] == '?') return 1;
+        if (s[idx] == '\\' and idx + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "\\u003f")) return 6;
         return 0;
     }
 
-    fn questionLen(s: []const u8, idx: usize) usize {
-        if (s[idx] == '?') return 1;
-        if (s[idx] == '\\' and idx + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "\\u003f")) return 6;
+    fn percentQuestionLen(s: []const u8, idx: usize) usize {
+        if (s[idx] == '%' and idx + 3 <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], "%3f")) return 3;
         return 0;
     }
 
@@ -266,36 +341,45 @@ pub const RedactedSlices = struct {
         if (self.pos >= s.len) return null;
         const start = self.pos;
         var i = start;
+        if (self.at_close) {
+            self.at_close = false;
+            i += closeQuoteLen(self.quote);
+            self.quote = .none;
+        }
         while (i < s.len) {
-            const qlen = quoteLen(s, i, self.in_single);
-            if (qlen > 0) {
-                if (qlen == 1 and s[i] == '\'') {
-                    self.in_single = !self.in_single;
-                } else {
-                    self.in_single = false;
+            if (self.quote == .none) {
+                if (openQuoteAt(s, i)) |oq| {
+                    self.quote = oq.kind;
+                    i += oq.len;
                 }
-                i += qlen;
-                continue;
             }
 
-            // Scan one quote-delimited segment `[seg_start, seg_end)`.
+            // Scan one quote-delimited (or unquoted) segment `[seg_start, seg_end)`.
             const seg_start = i;
-            var seg_end = i;
-            while (seg_end < s.len) {
-                if (self.in_single and s[seg_end] == '\'' and seg_end + 1 < s.len and s[seg_end + 1] == '\'') {
-                    seg_end += 2;
-                    continue;
+            const seg_end = scanSegmentEnd(s, seg_start, self.quote);
+
+            // 1a. Signature-driven hiding on literal `?` / `\u003f`: cuts to `seg_end`.
+            const cut_end = if (self.quote == .none and seg_end == s.len and seg_end > seg_start and s[seg_end - 1] == '\n')
+                seg_end - 1
+            else
+                seg_end;
+            var j = seg_start;
+            while (j < cut_end) : (j += 1) {
+                const ql = literalQuestionLen(s, j);
+                if (ql > 0 and containsSigParam(s[j + ql .. cut_end])) {
+                    self.pos = cut_end;
+                    self.at_close = self.quote != .none and seg_end < s.len;
+                    return s[start..j];
                 }
-                if (quoteLen(s, seg_end, self.in_single) > 0) break;
-                seg_end += 1;
             }
 
-            // 1. Signature-driven hiding: any `?` followed anywhere in this segment by `sig=` cuts to `seg_end`.
-            var j = seg_start;
-            while (j < seg_end) : (j += 1) {
-                const ql = questionLen(s, j);
-                if (ql > 0 and containsSigParam(s[j + ql .. seg_end])) {
-                    self.pos = seg_end;
+            // 1b. Signature-driven hiding on percent-encoded `%3f` when no literal `?` cut above.
+            j = seg_start;
+            while (j < cut_end) : (j += 1) {
+                const ql = percentQuestionLen(s, j);
+                if (ql > 0 and containsSigParam(s[j + ql .. cut_end])) {
+                    self.pos = cut_end;
+                    self.at_close = self.quote != .none and seg_end < s.len;
                     return s[start..j];
                 }
             }
@@ -306,11 +390,12 @@ pub const RedactedSlices = struct {
                 if (matchHttpScheme(s, j)) |slen| {
                     var k = j + slen;
                     while (k < seg_end and !isHttpStop(s[k]) and !isBackslashStop(s, k)) {
-                        const ql = questionLen(s, k);
+                        const ql = literalQuestionLen(s, k);
                         if (ql > 0) {
                             var end = k + ql;
                             while (end < seg_end and !isHttpStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
                             self.pos = end;
+                            self.at_close = self.quote != .none and end == seg_end and seg_end < s.len;
                             return s[start..k];
                         }
                         k += 1;
@@ -322,11 +407,71 @@ pub const RedactedSlices = struct {
             }
 
             i = seg_end;
+            if (self.quote != .none and i < s.len) {
+                i += closeQuoteLen(self.quote);
+                self.quote = .none;
+            }
         }
         self.pos = s.len;
         return s[start..];
     }
 };
+
+/// Redact `buf` in place using `RedactedSlices` (redaction only preserves or shrinks length).
+pub fn redactInPlace(buf: []u8) []u8 {
+    var out_len: usize = 0;
+    var it: RedactedSlices = .{ .text = buf };
+    while (it.next()) |chunk| {
+        if (out_len != @intFromPtr(chunk.ptr) - @intFromPtr(buf.ptr)) {
+            std.mem.copyForwards(u8, buf[out_len..][0..chunk.len], chunk);
+        }
+        out_len += chunk.len;
+    }
+    return buf[0..out_len];
+}
+
+/// Redact a buffer that was truncated at its capacity: first apply normal redaction, then cut the trailing
+/// quote-delimited segment at its first `?`, `\u003f`, or `%3f` (even if `sig=` was truncated past the buffer's
+/// edge) so a signature straddling the truncation boundary can never leak.
+pub fn redactTruncatedInPlace(buf: []u8) []u8 {
+    const base = redactInPlace(buf);
+    // Find the start of the final quote-delimited (or unquoted) segment using the exact same quote rules.
+    var quote: RedactedSlices.Quote = .none;
+    var last_seg_start: usize = 0;
+    var i: usize = 0;
+    while (i < base.len) {
+        if (quote == .none) {
+            if (RedactedSlices.openQuoteAt(base, i)) |oq| {
+                quote = oq.kind;
+                i += oq.len;
+                last_seg_start = i;
+            } else {
+                last_seg_start = i;
+            }
+        }
+        const seg_end = RedactedSlices.scanSegmentEnd(base, i, quote);
+        i = seg_end;
+        if (quote != .none and i < base.len) {
+            i += RedactedSlices.closeQuoteLen(quote);
+            quote = .none;
+            last_seg_start = i;
+        }
+    }
+    var j = last_seg_start;
+    while (j < base.len) : (j += 1) {
+        if (RedactedSlices.literalQuestionLen(base, j) > 0 or RedactedSlices.percentQuestionLen(base, j) > 0) {
+            return base[0..j];
+        }
+    }
+    // Trim a partial `\u003f` or `%3f` prefix if truncation landed inside the escape itself.
+    const partial_escapes = [_][]const u8{ "\\u003", "\\u00", "\\u0", "\\u", "%3", "%" };
+    for (partial_escapes) |pfx| {
+        if (base.len >= last_seg_start + pfx.len and std.ascii.endsWithIgnoreCase(base, pfx)) {
+            return base[0 .. base.len - pfx.len];
+        }
+    }
+    return base;
+}
 
 /// Return a copy of `text` with `?query` removed from every embedded HTTP(S) or Azure Blob URL.
 pub fn redactQueriesAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -348,6 +493,142 @@ pub fn redactQueriesBuf(buf: []u8, text: []const u8) []const u8 {
         if (len == buf.len) break;
     }
     return buf[0..len];
+}
+
+pub const ReportFn = *const fn ([]const u8) void;
+
+const OUTLET_STACK_BYTES: usize = 16 * 1024;
+const MAX_HEAP_REDACT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Test-only stderr hook so CLI / trace tests can assert on real outlet output without spawning subprocesses.
+pub threadlocal var test_stderr_sink: ?ReportFn = null;
+
+fn outletHeapAllocator() std.mem.Allocator {
+    return if (@import("builtin").os.tag == .wasi) std.heap.wasm_allocator else std.heap.page_allocator;
+}
+
+fn emitRedacted(report: ?ReportFn, text: []const u8) void {
+    if (report) |r| {
+        r(text);
+        return;
+    }
+    if (@import("builtin").is_test) {
+        if (test_stderr_sink) |sink| {
+            sink(text);
+            return;
+        }
+    }
+    std.debug.print("{s}", .{text});
+}
+
+const CountingFixedWriter = struct {
+    buf: []u8,
+    copied: usize = 0,
+    total: usize = 0,
+    stage: [256]u8 = undefined,
+    writer: std.Io.Writer = undefined,
+
+    fn init(self: *CountingFixedWriter, buf: []u8) void {
+        self.* = .{
+            .buf = buf,
+            .writer = .{ .buffer = &self.stage, .vtable = &.{ .drain = drain } },
+        };
+    }
+
+    fn copy(self: *CountingFixedWriter, slice: []const u8) void {
+        if (self.copied < self.buf.len) {
+            const take = @min(slice.len, self.buf.len - self.copied);
+            @memcpy(self.buf[self.copied..][0..take], slice[0..take]);
+            self.copied += take;
+        }
+        self.total +|= slice.len;
+    }
+
+    fn finish(self: *CountingFixedWriter) void {
+        if (self.writer.end > 0) {
+            self.copy(self.writer.buffered());
+            self.writer.end = 0;
+        }
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CountingFixedWriter = @fieldParentPtr("writer", w);
+        if (w.end > 0) {
+            self.copy(w.buffered());
+            w.end = 0;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.copy(slice);
+            n += slice.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.copy(last);
+            n += last.len;
+        }
+        return n;
+    }
+};
+
+/// Redact already-formatted `text` and emit it to `report` (or stderr when `report == null`).
+/// Never emits unredacted bytes even when `text` exceeds the stack buffer.
+pub noinline fn redactEmit(report: ?ReportFn, text: []const u8) void {
+    var stack_buf: [OUTLET_STACK_BYTES]u8 = undefined;
+    if (text.len <= stack_buf.len) {
+        @memcpy(stack_buf[0..text.len], text);
+        emitRedacted(report, redactInPlace(stack_buf[0..text.len]));
+        return;
+    }
+    if (text.len <= MAX_HEAP_REDACT_BYTES) {
+        const alloc = outletHeapAllocator();
+        if (alloc.alloc(u8, text.len)) |full| {
+            defer alloc.free(full);
+            @memcpy(full, text);
+            emitRedacted(report, redactInPlace(full));
+            return;
+        } else |_| {}
+    }
+    @memcpy(&stack_buf, text[0..stack_buf.len]);
+    emitRedacted(report, redactTruncatedInPlace(&stack_buf));
+}
+
+/// The single redacting diagnostic / stderr / trace outlet.
+/// Formats into a 16 KiB stack buffer, falls back to a temporary heap allocation for longer messages so nothing
+/// gets dropped or escapes unredacted, and conservatively truncates at the final `?` on OOM so a signature
+/// straddling the buffer boundary can never leak.
+/// Never inlined so its 16 KiB buffer stays out of recursive callers' stack frames.
+pub noinline fn redactPrintTo(report: ?ReportFn, comptime fmt: []const u8, args: anytype) void {
+    var stack_buf: [OUTLET_STACK_BYTES]u8 = undefined;
+    var cw: CountingFixedWriter = undefined;
+    cw.init(&stack_buf);
+    cw.writer.print(fmt, args) catch {};
+    cw.finish();
+    if (cw.total <= stack_buf.len) {
+        emitRedacted(report, redactInPlace(stack_buf[0..cw.copied]));
+        return;
+    }
+    if (cw.total <= MAX_HEAP_REDACT_BYTES) {
+        const alloc = outletHeapAllocator();
+        if (alloc.alloc(u8, cw.total)) |full| {
+            defer alloc.free(full);
+            var fw: std.Io.Writer = .fixed(full);
+            fw.print(fmt, args) catch {};
+            emitRedacted(report, redactInPlace(full[0..fw.end]));
+            return;
+        } else |_| {}
+    }
+    emitRedacted(report, redactTruncatedInPlace(stack_buf[0..cw.copied]));
+}
+
+/// Redacting stderr print for CLI, Lambda, and runtime notices.
+pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+    redactPrintTo(null, fmt, args);
+}
+
+/// Redacting trace print for `ZPQ_*_TRACE` diagnostics.
+pub fn tracePrint(comptime fmt: []const u8, args: anytype) void {
+    redactPrintTo(null, fmt, args);
 }
 
 const testing = std.testing;
@@ -395,7 +676,7 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
     defer testing.allocator.free(redacted);
     try testing.expectEqualStrings(
         "{\"inputs\":[\"https://exampleaccount.blob.core.windows.net/c/a.parquet\"]," ++
-            "\"sql\":\"SELECT * FROM 'https://evil.example/b.parquet'\",\"keep\":\"s3://b/k?v=1\"}",
+            "\"sql\":\"SELECT * FROM 'https://evil.example/b.parquet\",\"keep\":\"s3://b/k?v=1\"}",
         redacted,
     );
 
@@ -524,7 +805,7 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         {
             const in = try std.fmt.allocPrint(testing.allocator, "{{\"url\":\"{s}\",\"sql\":\"FROM \\\"{s}\\\"\"}}", .{ fc.addr, fc.addr });
             defer testing.allocator.free(in);
-            const want = try std.fmt.allocPrint(testing.allocator, "{{\"url\":\"{s}\",\"sql\":\"FROM \\\"{s}\\\"\"}}", .{ fc.clean, fc.clean });
+            const want = try std.fmt.allocPrint(testing.allocator, "{{\"url\":\"{s}\",\"sql\":\"FROM \\\"{s}\"}}", .{ fc.clean, fc.clean });
             defer testing.allocator.free(want);
             const got = try redactQueriesAlloc(testing.allocator, in);
             defer testing.allocator.free(got);
@@ -563,5 +844,101 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
             got_two,
         );
         try testing.expect(std.mem.indexOf(u8, got_two, "MARKER") == null);
+    }
+
+    // 6. `stripQuery` hides `?` + `sig=` regardless of scheme/prefix, plus percent-encoded `%3F` + `sig=`.
+    try testing.expectEqualStrings("AZ://c/a.parquet", stripQuery("AZ://c/a.parquet?sv=2023-11-03&sig=MARKER"));
+    try testing.expectEqualStrings(
+        "wasbs://c@exampleaccount.blob.core.windows.net/a.parquet",
+        stripQuery("wasbs://c@exampleaccount.blob.core.windows.net/a.parquet?sv=2023-11-03&sig=MARKER"),
+    );
+    try testing.expectEqualStrings(
+        "exampleaccount.blob.core.windows.net/c/a.parquet",
+        stripQuery("exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&sig=MARKER"),
+    );
+    try testing.expectEqualStrings("a.parquet", stripQuery("a.parquet?sv=2023-11-03&sig=MARKER"));
+    try testing.expectEqualStrings(
+        "https://exampleaccount.blob.core.windows.net/c/a.parquet",
+        stripQuery("https://exampleaccount.blob.core.windows.net/c/a.parquet%3Fsv=2023-11-03&sig=MARKER"),
+    );
+    try testing.expectEqualStrings(
+        "https://exampleaccount.blob.core.windows.net/c/a%3Fv2.parquet",
+        stripQuery("https://exampleaccount.blob.core.windows.net/c/a%3Fv2.parquet?sv=2023-11-03&sig=MARKER"),
+    );
+
+    // 7. A quoted section ends ONLY at the same kind of quote it began with (otherwise at end of text).
+    {
+        const cases = [_]struct { in: []const u8, want: []const u8 }{
+            .{
+                .in = "SELECT * FROM 'az://c/a.parquet?sv=1&sig=AB\"MARKER' WHERE 1=1",
+                .want = "SELECT * FROM 'az://c/a.parquet' WHERE 1=1",
+            },
+            .{
+                .in = "SELECT * FROM 'az://c/a\"b.parquet?sv=1&sig=MARKER' WHERE 1=1",
+                .want = "SELECT * FROM 'az://c/a\"b.parquet' WHERE 1=1",
+            },
+            .{
+                .in = "path=\"az://c/a.parquet?sv=1&sig=AB'MARKER\" tail",
+                .want = "path=\"az://c/a.parquet\" tail",
+            },
+            .{
+                .in = "id=`az://c/a.parquet?sv=1&sig=AB'\"MARKER` tail",
+                .want = "id=`az://c/a.parquet` tail",
+            },
+            .{
+                .in = "SELECT * FROM 'az://c/a\"b.parquet?sv=1&sig=MARKER",
+                .want = "SELECT * FROM 'az://c/a\"b.parquet",
+            },
+            .{
+                .in = "404 https://exampleaccount.blob.core.windows.net/c/a.parquet%3Fsv=1&sig=MARKER",
+                .want = "404 https://exampleaccount.blob.core.windows.net/c/a.parquet",
+            },
+        };
+        for (cases) |c| {
+            const got = try redactQueriesAlloc(testing.allocator, c.in);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(c.want, got);
+            try testing.expect(std.mem.indexOf(u8, got, "MARKER") == null);
+        }
+    }
+
+    // 8. `https://` with `?` but without `sig=` (e.g. `?snapshot=...`) is NOT a SAS (keeps configured credentials).
+    switch (classifyAzureOpenQuery("https://exampleaccount.blob.core.windows.net/c/a.parquet?snapshot=2026-01-01T00:00:00.0000000Z")) {
+        .sas => |sp| {
+            try testing.expectEqualStrings("https://exampleaccount.blob.core.windows.net/c/a.parquet", sp.path);
+            try testing.expectEqualStrings("", sp.query);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 9. Outlet handles messages longer than the 16 KiB stack buffer AND signatures straddling the buffer edge.
+    {
+        const pad = try testing.allocator.alloc(u8, OUTLET_STACK_BYTES - 10);
+        defer testing.allocator.free(pad);
+        @memset(pad, 'x');
+        const Capture = struct {
+            var alloc: std.mem.Allocator = undefined;
+            var out: std.ArrayList(u8) = .empty;
+            fn write(s: []const u8) void {
+                out.appendSlice(alloc, s) catch unreachable;
+            }
+        };
+        Capture.alloc = testing.allocator;
+        Capture.out = .empty;
+        defer Capture.out.deinit(testing.allocator);
+
+        redactPrintTo(
+            Capture.write,
+            "{s}'az://c/edge.parquet?sv=2023-11-03&spr=https,http&sig=EDGE_MARKER' tail",
+            .{pad},
+        );
+        try testing.expect(Capture.out.items.len > OUTLET_STACK_BYTES);
+        try testing.expect(std.mem.indexOf(u8, Capture.out.items, "'az://c/edge.parquet' tail") != null);
+        try testing.expect(std.mem.indexOf(u8, Capture.out.items, "EDGE_MARKER") == null);
+
+        // Truncated fallback (OOM / >4 MiB): even when `sig=` was cut off past the buffer edge, the trailing `?` is cut.
+        const trunc = try testing.allocator.dupe(u8, "ok 'az://c/edge.parquet?sv=2023-11-03&sp=r&si");
+        defer testing.allocator.free(trunc);
+        try testing.expectEqualStrings("ok 'az://c/edge.parquet", redactTruncatedInPlace(trunc));
     }
 }

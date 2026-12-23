@@ -332,7 +332,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         defer if (profiler) |p| p.destroy();
         if (req.profile and zpq.profile.enabled) {
             var meta = zpq.profile.Meta.discover(env);
-            meta.query = zpq.profile.utf8Prefix(trimmed, MAX_PROFILE_QUERY);
+            var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
+            meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))
@@ -577,7 +578,7 @@ fn runSql(
             // A diagnostic ends with the newline the CLI prints it with; a JSON string has no use for it.
             const said = std.mem.trimEnd(u8, sql_message[0..sql_message_len], "\n");
             const message = if (said.len > 0) said else @errorName(err);
-            try engine.writeJsonQuoted(&out.writer, message);
+            try engine.writeRedactedJsonQuoted(&out.writer, message);
             try out.writer.writeByte('}');
             return out.toOwnedSlice();
         });
@@ -1098,7 +1099,7 @@ fn writeProfiled(
     }
     if (profile_url) |url_str| {
         try w.writeAll(",\"profile_trace\":{\"url\":");
-        try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(url_str));
+        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(url_str));
         if (uploadTrace(io, allocator, env, pool, p, url_str, zpq.profile.traceBytesFor(budget))) |st| {
             try w.print(",\"bytes\":{d},\"omitted_events\":{d}}}", .{ st.bytes, st.omitted });
         } else |err| {
@@ -1639,11 +1640,11 @@ fn engineError(allocator: std.mem.Allocator, err: anyerror, diag: *const Diag) !
     try w.print("{{\"error\":\"engine\",\"reason\":\"{s}\"", .{@errorName(public_err)});
     if (diag.column.len > 0) {
         try w.writeAll(",\"column\":");
-        try engine.writeJsonQuoted(w, diag.column.get());
+        try engine.writeRedactedJsonQuoted(w, diag.column.get());
     }
     if (diag.input) |input| {
         try w.writeAll(",\"input\":");
-        try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
+        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(input));
         if (diag.cause) |cause| try w.print(",\"cause\":\"{s}\"", .{@errorName(cause)});
     }
     if (diag.detail == .s3_request) try writeS3Failure(w, diag.detail.s3_request);
@@ -1663,23 +1664,23 @@ fn writeS3Failure(w: *std.Io.Writer, f: zpq.core.diag.S3Failure) !void {
     });
     if (f.bucket.len > 0) {
         try w.writeAll(",\"bucket\":");
-        try engine.writeJsonQuoted(w, f.bucket.get());
+        try engine.writeRedactedJsonQuoted(w, f.bucket.get());
     }
     if (f.key.len > 0) {
         try w.writeAll(",\"key\":");
-        try engine.writeJsonQuoted(w, f.key.get());
+        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(f.key.get()));
     }
     if (f.err) |e| try w.print(",\"error\":\"{s}\"", .{@errorName(e)});
     if (f.phase == .response) {
         try w.print(",\"status\":{d},\"code\":", .{f.status});
-        try engine.writeJsonQuoted(w, f.code.get());
+        try engine.writeRedactedJsonQuoted(w, f.code.get());
         if (f.message.len > 0) {
             try w.writeAll(",\"message\":");
-            try engine.writeJsonQuoted(w, f.message.get());
+            try engine.writeRedactedJsonQuoted(w, f.message.get());
         }
         if (f.region.len > 0) {
             try w.writeAll(",\"region\":");
-            try engine.writeJsonQuoted(w, f.region.get());
+            try engine.writeRedactedJsonQuoted(w, f.region.get());
         }
     }
     try w.writeByte('}');
@@ -1972,7 +1973,7 @@ fn writeResponse(
     defer aw.deinit();
     const w = &aw.writer;
     try w.writeAll("{\"ok\":true,\"output\":");
-    try engine.writeJsonQuoted(w, zpq.core.remote_url.stripQuery(output));
+    try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(output));
     try w.print(
         ",\"files_in\":{d},\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"row_groups_in\":{d},\"row_groups_kept\":{d},\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d},\"mp_await\":{d},\"mp_complete\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":0,\"encode\":{d},\"sink\":{d}}},\"meta_cache\":{{\"hits\":{d},\"misses\":{d},\"revalidations\":{d},\"invalidations\":{d},\"inserts\":{d},\"evictions\":{d}}},",
         .{
@@ -2057,7 +2058,7 @@ pub fn rejectResponse(
     defer aw.deinit();
     const w = &aw.writer;
     try w.print("{{\"error\":\"{s}\",\"reason\":\"{s}\",\"{s}\":", .{ kind, reason, key });
-    try engine.writeJsonQuoted(w, value);
+    try engine.writeRedactedJsonQuoted(w, value);
     try w.writeByte('}');
     return aw.toOwnedSlice();
 }

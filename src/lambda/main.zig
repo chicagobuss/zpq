@@ -72,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
     zpq.core.memory.fixHeapThreshold();
 
     var client = runtime.Client.fromEnv(allocator, env) catch |err| {
-        std.debug.print("zpq lambda: runtime client init failed: {s}\n", .{@errorName(err)});
+        zpq.core.remote_url.stderrPrint("zpq lambda: runtime client init failed: {s}\n", .{@errorName(err)});
         return err;
     };
     defer client.deinit();
@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
 
     while (true) {
         var inv = client.nextInvocation() catch |err| {
-            std.debug.print("zpq lambda: poll error {s}\n", .{@errorName(err)});
+            zpq.core.remote_url.stderrPrint("zpq lambda: poll error {s}\n", .{@errorName(err)});
             zpq.clock.sleepNs(std.time.ns_per_s);
             continue;
         };
@@ -109,13 +109,13 @@ pub fn main(init: std.process.Init) !void {
             var detail: [256]u8 = undefined;
             const message = if (coordinating) invoke_pool.errorMessage(io, err, &detail) else @errorName(err);
             if (watchdog.claim()) client.postError(inv.request_id, "HandlerError", message) catch |perr| {
-                std.debug.print("zpq lambda: postError failed: {s}\n", .{@errorName(perr)});
+                zpq.core.remote_url.stderrPrint("zpq lambda: postError failed: {s}\n", .{@errorName(perr)});
             };
             continue;
         };
         defer allocator.free(response);
         if (!watchdog.claim()) {
-            std.debug.print("zpq lambda: answered past the deadline; the invocation was failed already\n", .{});
+            zpq.core.remote_url.stderrPrint("zpq lambda: answered past the deadline; the invocation was failed already\n", .{});
             continue;
         }
 
@@ -129,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         client.postResponse(inv.request_id, response) catch |err| {
-            std.debug.print("zpq lambda: postResponse failed: {s}\n", .{@errorName(err)});
+            zpq.core.remote_url.stderrPrint("zpq lambda: postResponse failed: {s}\n", .{@errorName(err)});
             postFailure(&client, inv.request_id, "ResponseNotPosted", @errorName(err));
         };
     }
@@ -174,7 +174,7 @@ const Watchdog = struct {
 
 fn postFailure(client: *runtime.Client, request_id: []const u8, error_type: []const u8, message: []const u8) void {
     client.postError(request_id, error_type, message) catch |err| {
-        std.debug.print("zpq lambda: postError failed: {s}\n", .{@errorName(err)});
+        zpq.core.remote_url.stderrPrint("zpq lambda: postError failed: {s}\n", .{@errorName(err)});
     };
 }
 

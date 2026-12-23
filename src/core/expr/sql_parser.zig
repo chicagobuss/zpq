@@ -21,15 +21,19 @@ const KeyDomain = @import("../join/lookup.zig").KeyDomain;
 pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
 /// Never inlined: its buffers would be in the frame of every function that reports, and some of those nest.
 pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
+    if (sql_values.written.len == 0) {
+        remote_url.redactPrintTo(diagnostic_fn, fmt, args);
+        return;
+    }
     var buffer: [8192]u8 = undefined;
     var shown: [8192]u8 = undefined;
     var fw: std.Io.Writer = .fixed(&buffer);
-    fw.print(fmt, args) catch {};
-    const raw = fw.buffered();
-    const step = if (sql_values.written.len > 0) sql_values.asWritten(&shown, raw) else raw;
-    const dst = if (step.ptr == shown[0..].ptr) &buffer else &shown;
-    const text = remote_url.redactQueriesBuf(dst, step);
-    if (diagnostic_fn) |report| report(text) else std.debug.print("{s}", .{text});
+    fw.print(fmt, args) catch {
+        remote_url.redactPrintTo(diagnostic_fn, fmt, args);
+        return;
+    };
+    const step = sql_values.asWritten(&shown, fw.buffered());
+    remote_url.redactEmit(diagnostic_fn, step);
 }
 
 pub const parse_stack = parse_admit.parse_stack;

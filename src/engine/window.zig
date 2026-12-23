@@ -1959,7 +1959,7 @@ const PassTimings = struct {
 
 fn emitWindowTrace(tm: PassTimings, trace: bool) void {
     if (!trace) return;
-    std.debug.print(
+    @import("../core/remote_url.zig").tracePrint(
         "window_trace mode={s} workers={d} rn_only={} fused={} rows={d} load_ms={d:.2} sort_ms={d:.2} eval_ms={d:.2} scatter_ms={d:.2} build_ms={d:.2}\n",
         .{
             @tagName(tm.mode),

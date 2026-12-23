@@ -133,7 +133,9 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
         .literal => |p| .{ p, "" },
         .damaged_sas => return error.DamagedAzureSas,
     };
-    for (sas) |ch| if (ch < 0x20 or ch == 0x7f or ch == ' ') return error.BadAzureUrl;
+    if (base.len < s.len) {
+        for (s[base.len + 1 ..]) |ch| if (ch < 0x20 or ch == 0x7f or ch == ' ') return error.BadAzureUrl;
+    }
 
     const path_part = base["https://".len..];
     const slash1 = std.mem.indexOfScalar(u8, path_part, '/') orelse return error.BadAzureUrl;
@@ -1214,6 +1216,23 @@ test "parseUrl handles all supported Azure Blob URL forms" {
         "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sig=abc",
     }) |bad| {
         try testing.expectError(error.DamagedAzureSas, parseUrl(bad));
+    }
+
+    // `https://` with `?` but without `sig=` (e.g. `?snapshot=...`) is NOT treated as a SAS, so configured keys stay active.
+    const p_snap = try parseUrl("https://exampleaccount.blob.core.windows.net/ctr/f.parquet?snapshot=2026-01-01T00:00:00.0000000Z");
+    try testing.expectEqualStrings("f.parquet", p_snap.blob);
+    try testing.expectEqualStrings("", p_snap.sas);
+    {
+        var cfg_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer cfg_arena.deinit();
+        const env_lines = [_:null]?[*:0]const u8{
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_KEY=dGVzdGtleQ==",
+        };
+        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        const cfg = try Config.fromEnvForUrl(cfg_arena.allocator(), env, p_snap.account, p_snap.host, p_snap.sas);
+        try testing.expectEqual(AuthKind.shared_key, cfg.auth);
+        try testing.expectEqualStrings("dGVzdGtleQ==", cfg.shared_key);
     }
 }
 

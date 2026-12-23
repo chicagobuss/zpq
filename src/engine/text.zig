@@ -164,6 +164,8 @@ pub fn writeJsonQuoted(writer: anytype, s: []const u8) !void {
 }
 
 pub const writeJsonString = json_string.writeJsonString;
+pub const writeRedactedJsonString = json_string.writeRedactedJsonString;
+pub const writeRedactedJsonQuoted = json_string.writeRedactedJsonQuoted;
 pub const writeJsonText = json_string.writeJsonText;
 const escapeJson = json_string.escapeJson;
 

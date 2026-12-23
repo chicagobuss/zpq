@@ -661,7 +661,7 @@ pub const Prepared = struct {
         const start = if (trace) @import("../clock.zig").monoNs() else 0;
         for (self.tasks) |*t| t.release();
         self.tasks = &.{};
-        if (trace) std.debug.print("join tail: build release {d:.2} ms\n", .{
+        if (trace) @import("../core/remote_url.zig").tracePrint("join tail: build release {d:.2} ms\n", .{
             @as(f64, @floatFromInt(@import("../clock.zig").monoNs() - start)) / 1e6,
         });
     }

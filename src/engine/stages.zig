@@ -199,7 +199,7 @@ fn emitTrace(env: std.process.Environ, dec: stage_plan.Decision, elapsed_ns: i64
     const rule_name: []const u8 = if (dec.rule) |r| @tagName(r) else "none";
     const kind: []const u8 = if (dec.rule != null) "admit" else "decline";
     const rec_us = @divTrunc(elapsed_ns, std.time.ns_per_us);
-    std.debug.print(
+    zpq.core.remote_url.tracePrint(
         "stage_plan: decision={s} rule={s} reason={s} recognize_us={d}\n",
         .{ kind, rule_name, dec.reason, rec_us },
     );

@@ -108,7 +108,9 @@ const Columns = struct {
         for (all.fields, all.unsupported, next.fields, next.unsupported) |*f, *ty, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
             ty.* = ty.* orelse other;
-            if (ty.* == null and !f.meaning.eql(g.meaning)) return error.SchemaMismatch;
+            // Files whose column types cannot settle into one meaning mark the column unsupported
+            // so queries that do not read it still answer, and reading it refuses cleanly.
+            if (ty.* == null and !f.meaning.eql(g.meaning)) ty.* = "conflicting types";
             f.nullable = f.nullable or g.nullable;
         }
     }

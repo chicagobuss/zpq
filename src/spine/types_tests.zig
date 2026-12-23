@@ -576,7 +576,7 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
     defer a.free(got_signed);
     try t.expectEqualStrings("{\"u64\":0}\n", got_signed);
 
-    // 5. Parquet output preserves exact unsigned logical types (UINT8/16/32/64).
+    // 5. Parquet output preserves exact unsigned logical + legacy converted types (UINT_8/16/32/64).
     const sql_pq = try std.fmt.allocPrint(a, "SELECT u8, u16, u32, u64 FROM '{s}'", .{path});
     defer a.free(sql_pq);
     const pq = try runParquet(a, sql_pq, false, 2);
@@ -588,6 +588,10 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         try t.expect(schema.isUnsignedIntTo32(meta.schema.items[2]));
         try t.expect(schema.isUnsignedIntTo32(meta.schema.items[3]));
         try t.expect(schema.isUnsignedInt64(meta.schema.items[4]));
+        try t.expectEqual(schema.ConvertedType.UINT_8, meta.schema.items[1].converted_type.?);
+        try t.expectEqual(schema.ConvertedType.UINT_16, meta.schema.items[2].converted_type.?);
+        try t.expectEqual(schema.ConvertedType.UINT_32, meta.schema.items[3].converted_type.?);
+        try t.expectEqual(schema.ConvertedType.UINT_64, meta.schema.items[4].converted_type.?);
     }
 
     // 6. Drifted glob: UINT32 + UINT64 settles to UINT64; UINT64 (holding 2^63) + INT64 refuses IntegerNotBigint.
@@ -623,8 +627,14 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         defer a.free(dir_path);
         const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
         defer a.free(sql);
-        // column_types.settle refuses settling UINT64 (with stats >= 2^63) beside INT64 -> SchemaMismatch!
-        try t.expectError(error.SchemaMismatch, runJsonl(a, sql, 1));
+        // Unsettled UINT64 (with stats >= 2^63) beside INT64 marks `v` unsupported: reading it refuses,
+        // while a query that does not touch `v` still answers.
+        try t.expectError(error.UnsupportedColumn, runJsonl(a, sql, 1));
+        const sql_cnt = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql_cnt);
+        const got_cnt = try runJsonl(a, sql_cnt, 2);
+        defer a.free(got_cnt);
+        try t.expectEqualStrings("{\"c\":2}\n", got_cnt);
     }
 }
 
@@ -1082,5 +1092,117 @@ test "spine types: BINARY, BSON, FLBA, UUID, INTERVAL — JSONL, cuts, GROUP BY,
         const got = try runJsonl(a, sql, 2);
         defer a.free(got);
         try t.expectEqualStrings("{\"v\":\"ok\"}\n{\"v\":{\"base64\":\"/w==\"}}\n", got);
+    }
+}
+
+test "spine types: unused conflicting column, post-agg intdiv/overflow, and computed integer Parquet width" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Glob with an unused conflicting column (DECIMAL(9,2) vs BOOLEAN) still answers `count(*)` + `sum(v)`.
+    {
+        try tmp.dir.createDir(futex_io, "conflict", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "conflict", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{
+            .{ .name = "h", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } },
+            .{ .name = "v", .meaning = C.Meaning.int64 },
+        };
+        const s1 = [_]C.Field{
+            .{ .name = "h", .meaning = .boolean },
+            .{ .name = "v", .meaning = C.Meaning.int64 },
+        };
+        const h0 = [_]i64{ 123, 456 };
+        const v0 = [_]i64{ 10, 20 };
+        const h1 = [_]bool{ true, false };
+        const v1 = [_]i64{ 30, 40 };
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &h0 } }, .{ .data = .{ .int = &v0 } } } });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 2, .columns = &.{ .{ .data = .{ .boolean = &h1 } }, .{ .data = .{ .int = &v1 } } } });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "conflict", a);
+        defer a.free(dir_path);
+
+        const sql_ok = try std.fmt.allocPrint(a, "SELECT count(*) AS c, sum(v) AS s FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql_ok);
+        const got = try runJsonl(a, sql_ok, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"c\":4,\"s\":100}\n", got);
+
+        const sql_bad = try std.fmt.allocPrint(a, "SELECT h FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql_bad);
+        try t.expectError(error.UnsupportedColumn, runJsonl(a, sql_bad, 1));
+    }
+
+    // 2. Post-aggregate `sum(n) // 2` is integer division (6513, not 6513.5), `sum(w) * 3` overflows i64,
+    //    `sum(w) + 1` writes INT64 in Parquet (not DECIMAL(38,0)), and computed narrow integers write INT64.
+    {
+        const fields = [_]C.Field{
+            .{ .name = "k", .meaning = C.Meaning.int32 },
+            .{ .name = "n", .meaning = C.Meaning.int64 },
+            .{ .name = "w", .meaning = C.Meaning.int64 },
+            .{ .name = "s", .meaning = .text },
+        };
+        const ks = [_]i64{ 1, 1, 2 };
+        const ns = [_]i64{ 10000, 3027, 0 };
+        const ws = [_]i64{ 4_611_686_018_427_387_900, 7, 3 };
+        const ss = [_]C.Text{ "12", "-5", "42" };
+        try writeParquetFile(a, tmp.dir, "post.parquet", &fields, .{
+            .len = 3,
+            .columns = &.{
+                .{ .data = .{ .int = &ks } },
+                .{ .data = .{ .int = &ns } },
+                .{ .data = .{ .int = &ws } },
+                .{ .data = .{ .bytes = &ss } },
+            },
+        });
+        const path = try tmp.dir.realPathFileAlloc(futex_io, "post.parquet", a);
+        defer a.free(path);
+
+        const sql_div = try std.fmt.allocPrint(a, "SELECT sum(n) // 2 AS a FROM '{s}'", .{path});
+        defer a.free(sql_div);
+        const got_div = try runJsonl(a, sql_div, 2);
+        defer a.free(got_div);
+        try t.expectEqualStrings("{\"a\":6513}\n", got_div);
+
+        const sql_ovf = try std.fmt.allocPrint(
+            a,
+            "SELECT sum(x * 3) AS t FROM (SELECT k, sum(w) AS x FROM '{s}' GROUP BY k) t",
+            .{path},
+        );
+        defer a.free(sql_ovf);
+        try t.expectError(error.IntegerOverflowMul, runJsonl(a, sql_ovf, 2));
+
+        const sql_pa_pq = try std.fmt.allocPrint(a, "SELECT sum(n) + 1 AS s FROM '{s}'", .{path});
+        defer a.free(sql_pa_pq);
+        const pa_pq = try runParquet(a, sql_pa_pq, false, 1);
+        defer a.free(pa_pq.bytes);
+        {
+            var meta = try metadata.open(a, pa_pq.bytes);
+            defer meta.deinit(a);
+            try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
+            try t.expect(meta.schema.items[1].converted_type == null);
+            try t.expect(meta.schema.items[1].logical_type == null);
+        }
+
+        const sql_casts = try std.fmt.allocPrint(
+            a,
+            "SELECT k, TRY_CAST(s AS TINYINT) AS a, TRY_CAST(s AS SMALLINT) AS b, TRY_CAST(s AS INTEGER) AS c, k // 2 AS d FROM '{s}' ORDER BY k",
+            .{path},
+        );
+        defer a.free(sql_casts);
+        const cast_pq = try runParquet(a, sql_casts, false, 1);
+        defer a.free(cast_pq.bytes);
+        {
+            var meta = try metadata.open(a, cast_pq.bytes);
+            defer meta.deinit(a);
+            // Bare column `k` keeps INT32; all computed narrow integer expressions write INT64.
+            try t.expectEqual(schema.Type.INT32, meta.schema.items[1].type.?);
+            for (meta.schema.items[2..6]) |elem| {
+                try t.expectEqual(schema.Type.INT64, elem.type.?);
+                try t.expect(elem.converted_type == null);
+                try t.expect(elem.logical_type == null);
+            }
+        }
     }
 }

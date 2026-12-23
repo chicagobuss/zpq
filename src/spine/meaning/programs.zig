@@ -91,7 +91,7 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const meta = try p.footerFor(fields);
         const bound = try expressions.bindSyntax(p.arena, try lower.expression(node, 0), meta, p.diag);
-        const meaning = try exprMeaning(meta, bound, fields);
+        const meaning = try exprMeaning(meta, bound);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .value = bound },
@@ -391,16 +391,13 @@ pub const Programs = struct {
     }
 };
 
-fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr, fields: c.Schema) !c.Meaning {
+fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr) !c.Meaning {
     if (bound.isBoolean()) return .boolean;
     return switch (bound.typeOf()) {
         .dec => if (bound.isInt96())
             .int96
         else if (bound.decSpec()) |d|
-            if (d.scale == 0 and !hasDecimalSource(bound, fields))
-                c.Meaning.int128
-            else
-                .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
+            .{ .decimal = .{ .precision = d.precision, .scale = @intCast(d.scale) } }
         else
             return error.UnsupportedType,
         .i64 => if (bound.temporal()) |t| switch (t) {
@@ -412,15 +409,10 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr, fields: c.Sche
             .ts_us => .{ .timestamp = .{ .unit = .micros, .utc = bound.isUtc() } },
             .ts_ns => .{ .timestamp = .{ .unit = .nanos, .utc = bound.isUtc() } },
         } else if (expressions.intTypeOf(meta, bound)) |it| switch (it) {
-            .i8 => c.Meaning.int8,
-            .i16 => c.Meaning.int16,
-            .i32 => c.Meaning.int32,
-            .i64 => c.Meaning.int64,
-            .u8 => c.Meaning.uint8,
-            .u16 => c.Meaning.uint16,
-            .u32 => c.Meaning.uint32,
             .u64 => c.Meaning.uint64,
             .i128 => c.Meaning.int128,
+            // Computed narrow integers widen to INT64 (bare columns keep their source width via `p.column`).
+            else => c.Meaning.int64,
         } else c.Meaning.int64,
         .f64 => if (bound.isFloat16())
             c.Meaning.float16
@@ -438,25 +430,6 @@ fn exprMeaning(meta: *const schema.FileMetaData, bound: ast.Expr, fields: c.Sche
     };
 }
 
-/// True if `bound` mentions a real DECIMAL column, a decimal literal, or an explicit CAST AS DECIMAL.
-/// Keeps arithmetic over `int128` columns (e.g. `sum(i32) + 1`, presented to `core/expr` as DECIMAL(38,0))
-/// typed as `Meaning.int128` rather than DECIMAL(38,0).
-fn hasDecimalSource(e: ast.Expr, fields: c.Schema) bool {
-    return switch (e) {
-        .literal => |l| l == .dec,
-        .col_ref => |r| r.col_idx < fields.len and fields[r.col_idx].meaning == .decimal,
-        .binop => |b| hasDecimalSource(b.left.*, fields) or hasDecimalSource(b.right.*, fields),
-        .call => |call| call.func == .cast_dec or for (call.args) |arg| {
-            if (hasDecimalSource(arg.*, fields)) break true;
-        } else false,
-        .case_ => |cs| blk: {
-            for (cs.whens) |w| if (w.then) |then| if (hasDecimalSource(then.*, fields)) break :blk true;
-            if (cs.else_) |el| if (hasDecimalSource(el.*, fields)) break :blk true;
-            break :blk false;
-        },
-    };
-}
-
 fn elementFor(name: []const u8, field: c.Field) schema.SchemaElement {
     const rep: schema.FieldRepetitionType = if (field.nullable) .OPTIONAL else .REQUIRED;
     var one = element(name, null, rep, null);
@@ -464,11 +437,9 @@ fn elementFor(name: []const u8, field: c.Field) schema.SchemaElement {
         .boolean => one.type = .BOOLEAN,
         .int => |i| {
             if (i.bits > 64) {
-                one.type = .FIXED_LEN_BYTE_ARRAY;
-                one.type_length = 16;
-                one.precision = 38;
-                one.scale = 0;
-                one.logical_type = .{ .DECIMAL = .{ .scale = 0, .precision = 38 } };
+                // Wide integer sums enter `core/expr` as INT64 (never DECIMAL(38,0)), so `//` does
+                // integer division, `*` enforces 64-bit overflow, and Parquet writes INT64.
+                one.type = .INT64;
             } else {
                 one.type = if (i.bits <= 32) .INT32 else .INT64;
                 if (i.bits < 32 or !i.signed) {
@@ -783,6 +754,16 @@ fn view(
             }
         }
         return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
+    }
+    if (meaning == .int and meaning.int.bits > 64 and lane == .wide) {
+        const out = try a.alloc(i64, values.len);
+        for (out, values, 0..) |*dst, v, i| {
+            dst.* = if (c.isSet(valid, i))
+                std.math.cast(i64, v) orelse return error.AggIntTooWide
+            else
+                0;
+        }
+        return .{ .i64 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
     }
     if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and lane == .wide) {
         const out = try a.alloc(i64, values.len);

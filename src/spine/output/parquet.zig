@@ -568,6 +568,12 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
                 e.type = if (i.bits <= 32) .INT32 else .INT64;
                 if (i.bits < 32 or !i.signed) {
                     e.logical_type = .{ .INTEGER = .{ .bitWidth = @intCast(i.bits), .isSigned = i.signed } };
+                    e.converted_type = switch (i.bits) {
+                        8 => if (i.signed) .INT_8 else .UINT_8,
+                        16 => if (i.signed) .INT_16 else .UINT_16,
+                        32 => .UINT_32,
+                        else => .UINT_64,
+                    };
                 }
             },
             .float => |fl| switch (fl) {
@@ -625,10 +631,20 @@ fn buildSchemaElements(aa: Allocator, out_schema: C.Schema) ![]schema.SchemaElem
             .time => |cl| {
                 e.type = if (cl.unit == .millis) .INT32 else .INT64;
                 e.logical_type = .{ .TIME = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
+                if (cl.utc) e.converted_type = switch (cl.unit) {
+                    .millis => .TIME_MILLIS,
+                    .micros => .TIME_MICROS,
+                    .nanos => null,
+                };
             },
             .timestamp => |cl| {
                 e.type = .INT64;
                 e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
+                if (cl.utc) e.converted_type = switch (cl.unit) {
+                    .millis => .TIMESTAMP_MILLIS,
+                    .micros => .TIMESTAMP_MICROS,
+                    .nanos => null,
+                };
             },
             .int96 => {
                 e.type = .INT64;

@@ -240,3 +240,27 @@ test "join order: more rows than a tile, in the order of the file at any number 
     const large: Table = .{ .name = "b", .k = k, .v = v };
     try expect(&.{ some, large }, "SELECT a.v, b.v AS w FROM $a JOIN $b ON a.k = b.k", want.written());
 }
+
+test "join: a CAST that changes nothing is a key like any other, with missing values in only one of two row groups" {
+    // Without them the CAST gives the very column of the file, and with them a new one. Each worker has a row group.
+    var held: [2000]i64 = undefined;
+    var read: [3000]i64 = undefined;
+    var numbers: [3000]i64 = undefined;
+    for (&numbers, &read, 0..) |*n, *key, i| {
+        n.* = @intCast(i + 1);
+        key.* = @intCast(i % 2500 + 1);
+    }
+    for (&held, 1..) |*key, k| key.* = if (k > 1000 and k % 7 == 0) 0 else @intCast(k);
+    var rows: u64 = 0;
+    var sum: i64 = 0;
+    for (read) |key| if (key <= held.len and held[@intCast(key - 1)] != 0) {
+        rows += 1;
+        sum += key;
+    };
+    var buffer: [64]u8 = undefined;
+    try expect(
+        &.{ .{ .name = "a", .k = &read, .v = &numbers }, .{ .name = "b", .k = &held, .v = numbers[0..held.len] } },
+        "SELECT count(*) AS n, sum(b.v) AS s FROM $a JOIN $b ON a.k = CAST(b.k AS BIGINT)",
+        try std.fmt.bufPrint(&buffer, "{{\"n\":{d},\"s\":{d}}}\n", .{ rows, sum }),
+    );
+}

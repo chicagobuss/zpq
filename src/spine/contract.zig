@@ -339,15 +339,22 @@ pub const Join = struct {
     right_keys: []const ProgramId,
     residual: ?ProgramId = null,
 
-    pub fn build(j: Join) BuildPlan {
-        return .{ .keys = j.right_keys };
+    /// `key_slots` as in the plan.
+    pub fn build(j: Join, key_slots: []const ?usize) BuildPlan {
+        return .{ .keys = j.right_keys, .key_slots = key_slots };
     }
 
     pub fn probe(j: Join, table: StepId) ProbePlan {
         return .{ .build = table, .keys = j.left_keys, .kind = j.kind, .residual = j.residual };
     }
 };
-pub const BuildPlan = struct { keys: []const ProgramId };
+pub const BuildPlan = struct {
+    keys: []const ProgramId,
+    /// For each key the column of the step's input that it is, as that input stands here. Null for a key that has to
+    /// be worked out. A step keeps such a column only once. It never goes by a tile for this: a program may return the
+    /// memory of a column for one tile, where it changes nothing, and other memory for the next.
+    key_slots: []const ?usize,
+};
 pub const ProbePlan = struct {
     /// Probe consumes the sealed table even when its reader started early.
     build: StepId,
@@ -817,9 +824,10 @@ test "a physical join keeps the bound sides and the residual" {
         .does = .{ .join = .{ .kind = .left, .left_keys = &.{.of(7)}, .right_keys = &.{.of(9)}, .residual = .of(11) } },
     };
     const join = relation.does.join;
-    const build = join.build();
+    const build = join.build(&.{3});
     const probe = join.probe(.of(5));
     try std.testing.expectEqual(ProgramId.of(9), build.keys[0]);
+    try std.testing.expectEqual(3, build.key_slots[0]);
     try std.testing.expectEqual(ProgramId.of(7), probe.keys[0]);
     try std.testing.expectEqual(StepId.of(5), probe.build);
     try std.testing.expectEqual(.left, probe.kind);

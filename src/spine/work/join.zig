@@ -378,7 +378,9 @@ const BuildStore = struct {
     lease_bytes: usize,
     evaluator: C.Evaluator,
     schema: C.Schema,
-    key_ids: []const C.ProgramId,
+    plan: C.BuildPlan,
+    /// The keys that are no column of the rows, so they are kept beside them.
+    computed: []const C.ProgramId,
     workers: []Worker,
     sealed_index: ?*JT.JoinIndex = null,
     prepared: bool = false,
@@ -391,8 +393,6 @@ const BuildStore = struct {
     key_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
     runs: []Run = &.{},
     nrows: usize = 0,
-    keys_direct: bool = true,
-    key_slots: []const usize = &.{},
     payload_hold: ConcatHold = .{},
     keys_hold: ConcatHold = .{},
 
@@ -400,8 +400,8 @@ const BuildStore = struct {
         store: *BuildStore,
         n: usize,
         payload: HeldCols,
+        /// By `computed`.
         keys: ?HeldCols = null,
-        key_slots: []usize = &.{},
         runs: std.ArrayList(Run) = .empty,
         drains: usize = 0,
         eval_memory: Scratch,
@@ -418,7 +418,6 @@ const BuildStore = struct {
         fn deinit(w: *Worker) void {
             w.payload.deinit();
             if (w.keys) |*k| k.deinit();
-            if (w.key_slots.len > 0) w.store.alloc.free(w.key_slots);
             w.runs.deinit(w.store.alloc);
             w.eval_memory.deinit();
         }
@@ -436,17 +435,11 @@ const BuildStore = struct {
                 .allocator = w.eval_memory.allocator(),
                 .bytes = store.lease_bytes,
             };
-            const key_cols = try scratch.allocator.alloc(C.Column, store.key_ids.len);
-            for (store.key_ids, key_cols) |kid, *dst| {
+            const key_cols = try scratch.allocator.alloc(C.Column, store.computed.len);
+            for (store.computed, key_cols) |kid, *dst| {
                 dst.* = try store.evaluator.eval(kid, t, scratch);
             }
-            if (w.keys == null and w.key_slots.len == 0) {
-                if (directKeySlots(t, key_cols)) |slots| {
-                    w.key_slots = try store.alloc.dupe(usize, slots[0..key_cols.len]);
-                } else {
-                    w.keys = try HeldCols.initColumns(store.alloc, key_cols);
-                }
-            }
+            if (w.keys == null and key_cols.len > 0) w.keys = try HeldCols.initColumns(store.alloc, key_cols);
 
             const prev_len = w.payload.len;
             const added = try w.payload.appendTile(t.columns, t);
@@ -534,13 +527,6 @@ const BuildStore = struct {
             }
         }.lessThan);
 
-        s.keys_direct = true;
-        s.key_slots = &.{};
-        for (s.workers) |*w| {
-            if (w.payload.len == 0) continue;
-            if (w.keys != null) s.keys_direct = false;
-            if (w.key_slots.len > 0) s.key_slots = w.key_slots;
-        }
         s.runs = runs;
         s.nrows = nrows;
         if (nrows == 0) {
@@ -548,13 +534,17 @@ const BuildStore = struct {
             s.key_tile = .{ .columns = &.{}, .len = 0 };
         } else {
             s.payload_tile = try allocConcat(tiles, s.workers, runs, nrows, .payload, &s.payload_hold);
-            if (s.keys_direct) {
-                const kcols = try tiles.alloc(C.Column, s.key_slots.len);
-                for (s.key_slots, kcols) |slot, *dst| dst.* = s.payload_tile.columns[slot];
-                s.key_tile = .{ .columns = kcols, .len = nrows };
+            const computed: []const C.Column = if (s.computed.len == 0) &.{} else //
+                (try allocConcat(tiles, s.workers, runs, nrows, .keys, &s.keys_hold)).columns;
+            const keys = try tiles.alloc(C.Column, s.plan.keys.len);
+            var next: usize = 0;
+            for (s.plan.key_slots, keys) |slot, *key| if (slot) |column| {
+                key.* = s.payload_tile.columns[column];
             } else {
-                s.key_tile = try allocConcat(tiles, s.workers, runs, nrows, .keys, &s.keys_hold);
-            }
+                key.* = computed[next];
+                next += 1;
+            };
+            s.key_tile = .{ .columns = keys, .len = nrows };
         }
         s.concat_alloced = true;
         for (s.workers) |*w| w.eval_memory.release();
@@ -569,7 +559,7 @@ const BuildStore = struct {
         const end = @min(s.nrows, (worker + 1) * per * 64);
         if (begin < end) {
             copyConcatRange(s.workers, s.runs, &s.payload_hold, begin, end, .payload);
-            if (!s.keys_direct) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
+            if (s.computed.len > 0) copyConcatRange(s.workers, s.runs, &s.keys_hold, begin, end, .keys);
         }
     }
 
@@ -578,7 +568,7 @@ const BuildStore = struct {
         s.sealed_index = try JT.JoinIndex.create(
             s.alloc,
             s.schema,
-            s.key_ids.len,
+            s.plan.keys.len,
             s.payload_tile,
             s.key_tile,
             s.workers.len,
@@ -622,27 +612,10 @@ const BuildStore = struct {
     }
 };
 
-fn directKeySlots(tile: C.Tile, key_cols: []const C.Column) ?[8]usize {
-    if (key_cols.len == 0 or key_cols.len > 8) return null;
-    var slots: [8]usize = undefined;
-    for (key_cols, 0..) |kc, ki| {
-        var found: ?usize = null;
-        for (tile.columns, 0..) |pc, pi| {
-            // The very same memory. Other values under the same codes are another column.
-            if (std.meta.eql(kc, pc)) {
-                found = pi;
-                break;
-            }
-        }
-        slots[ki] = found orelse return null;
-    }
-    return slots;
-}
-
 fn heldOf(workers: []BuildStore.Worker, run: Run, from: ConcatFrom) !*const HeldCols {
     return switch (from) {
         .payload => &workers[run.worker].payload,
-        .keys => &(workers[run.worker].keys orelse return error.KeyCountMismatch),
+        .keys => &workers[run.worker].keys.?,
     };
 }
 
@@ -785,17 +758,6 @@ fn emptyTile(alloc: Allocator, schema: C.Schema) !C.Tile {
     return .{ .columns = cols, .len = 0 };
 }
 
-test "join: a key that keeps a column's codes but not its values is not that column" {
-    const t = std.testing;
-    const codes: []const u32 = &.{ 0, 1, 0 };
-    const stored: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 10, 20 } }, .codes = codes } } };
-    const scaled: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{ 100, 200 } }, .codes = codes } } };
-    const tile: C.Tile = .{ .columns = &.{stored}, .len = codes.len };
-    try t.expectEqual(0, directKeySlots(tile, &.{stored}).?[0]);
-    try t.expectEqual(null, directKeySlots(tile, &.{scaled}));
-    try t.expectEqual(null, directKeySlots(tile, &.{ stored, scaled }));
-}
-
 pub fn startBuild(
     step: C.Step,
     _: []const C.Product,
@@ -809,6 +771,8 @@ pub fn startBuild(
     };
     if (workers == 0) return error.ZeroWorkers;
     if (plan.keys.len == 0) return error.EmptyJoinKeys;
+    std.debug.assert(plan.key_slots.len == plan.keys.len);
+    for (plan.key_slots) |slot| std.debug.assert(slot == null or slot.? < step.schema.len);
 
     const alloc = lease.allocator;
     const store = try alloc.create(BuildStore);
@@ -818,11 +782,15 @@ pub fn startBuild(
         .lease_bytes = lease.bytes,
         .evaluator = evaluator,
         .schema = step.schema,
-        .key_ids = plan.keys,
+        .plan = plan,
+        .computed = &.{},
         .workers = &.{},
         .tile_arena = .init(alloc),
     };
     errdefer store.tile_arena.deinit();
+    var computed: std.ArrayList(C.ProgramId) = .empty;
+    for (plan.keys, plan.key_slots) |key, slot| if (slot == null) try computed.append(store.tile_arena.allocator(), key);
+    store.computed = computed.items;
     store.workers = try alloc.alloc(BuildStore.Worker, workers);
     var built: usize = 0;
     errdefer {
@@ -1531,6 +1499,70 @@ fn expectRowSetsEqual(alloc: Allocator, a: *const R.RowSet, b: *const R.RowSet) 
     }
 }
 
+/// Programs below 100 are columns. 100 + c is COALESCE(c, -1), which hands back the column's own memory if no value is
+/// missing in a tile.
+const Filled = struct {
+    const evaluator: C.Evaluator = .{ .ctx = undefined, .evaluate = eval };
+
+    fn eval(_: *const anyopaque, program: C.ProgramId, tile: C.Tile, scratch: C.Lease) anyerror!C.Column {
+        const column = tile.columns[program.index() % 100];
+        if (program.index() < 100 or column.valid.len == 0) return column;
+        const out = try scratch.allocator.dupe(i64, column.data.int);
+        for (out, 0..) |*value, lane| if (!C.isSet(column.valid, lane)) {
+            value.* = -1;
+        };
+        return .{ .data = .{ .int = out } };
+    }
+};
+
+test "join: a key is a column if the plan says so, not if it looks like one in a worker's first tile" {
+    const t = std.testing;
+    const held: C.Schema = &.{
+        .{ .name = "a", .meaning = .{ .int = .{} } },
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "n", .meaning = .{ .int = .{} } },
+    };
+    const sevens: C.Column = .{ .data = .{ .int = &.{ 7, 7, 7, 7 } } };
+    const whole: C.Column = .{ .data = .{ .int = &.{ 1, 2, 3 } } };
+    const gaps: C.Column = .{ .valid = &.{0b110}, .data = .{ .int = &.{ 0, 2, 5 } } };
+    for ([_]bool{ false, true }) |gaps_first| for ([_]usize{ 1, 2 }) |workers| {
+        const build = try startBuild(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = held,
+            .op = .{ .build = .{ .keys = &.{ .of(0), .of(101) }, .key_slots = &.{ 0, null } } },
+        }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, Filled.evaluator);
+        defer build.deinit(build.ctx);
+        for (0..2) |segment| {
+            const with_gaps = (segment == 0) == gaps_first;
+            const w = build.worker(build.ctx, segment % workers);
+            _ = try w.tile(w.ctx, .{ .segment = segment, .len = 3, .columns = &.{
+                sevens,
+                if (with_gaps) gaps else whole,
+                .{ .data = .{ .int = if (with_gaps) &.{ 4, 5, 6 } else &.{ 1, 2, 3 } } },
+            } });
+        }
+        const table = (try build.seal(build.ctx)).sealed;
+
+        const probe = try startProbe(.{
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
+            .schema = &(held[0..2].* ++ held[0..3].*),
+            .op = .{ .probe = .{ .build = .of(0), .keys = &.{ .of(0), .of(1) }, .kind = .inner } },
+        }, &.{table}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 1, Filled.evaluator);
+        defer probe.deinit(probe.ctx);
+        var out = try R.RowSet.initSchema(t.allocator, &(held[0..2].* ++ held[0..3].*));
+        defer out.deinit();
+        try driveWorkerTile(probe.worker(probe.ctx, 0), .{ .len = 4, .columns = &.{
+            sevens,
+            .{ .data = .{ .int = &.{ -1, 2, 3, 5 } } },
+        } }, &out);
+        const want: []const i64 = if (gaps_first) &.{ 4, 5, 2, 3, 6 } else &.{ 4, 2, 5, 3, 6 };
+        try t.expectEqual(want.len, out.len);
+        for (want, 0..) |n, row| try t.expectEqual(n, out.value(4, row).?.int);
+    };
+}
+
 test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget rollback" {
     const t = std.testing;
     const eval = TestEval.evaluator();
@@ -1542,7 +1574,7 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
         .relation = .of(0),
         .inputs = &.{},
         .schema = dim_schema,
-        .op = .{ .build = .{ .keys = &.{.of(0)} } },
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } },
     };
 
     const MemCase = struct { keys: []const i64, valid: []const u64, tag: ?std.meta.Tag(C.Membership) };
@@ -1727,7 +1759,7 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
         .relation = .of(0),
         .inputs = &.{},
         .schema = b_schema,
-        .op = .{ .build = .{ .keys = &.{.of(0)} } },
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } },
     };
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
     const bs = try startBuild(build_step, &.{}, bl.lease(), 2, eval);
@@ -1868,7 +1900,7 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
         .relation = .of(0),
         .inputs = &.{},
         .schema = s,
-        .op = .{ .build = .{ .keys = &.{.of(0)} } },
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } },
     }, &.{}, bl.lease(), 1, eval);
     defer {
         bs.deinit(bs.ctx);
@@ -1951,7 +1983,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
             .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
         };
-        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 3,
@@ -2005,7 +2037,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "a", .meaning = .{ .int = .{} }, .nullable = true },
             .{ .name = "b", .meaning = .text, .nullable = true },
         };
-        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1) } } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1) }, .key_slots = &.{ 0, 1 } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 2,
@@ -2041,7 +2073,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .{ .name = "b", .meaning = .boolean, .nullable = false },
             .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = false },
         };
-        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1), .of(102) } } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1), .of(102) }, .key_slots = &.{ 0, 1, null } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         const nan = std.math.nan(f64);
         _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
@@ -2076,7 +2108,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{.{ .name = "s", .meaning = .text, .nullable = true }};
-        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
             .len = 3,
@@ -2111,7 +2143,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }};
-        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } };
+        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } } };
         const bs1 = try startBuild(step, &.{}, bl.lease(), 1, eval);
         defer bs1.deinit(bs1.ctx);
         _ = try bs1.worker(bs1.ctx, 0).tile(bs1.worker(bs1.ctx, 0).ctx, .{
@@ -2123,7 +2155,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} } }};
-        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
+        const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .rows = 0, .format = "", .retain = undefined }));
     }
@@ -2182,7 +2214,7 @@ test "join: nullable keys stay null past 64 rows, 1 and 3 workers, dirty allocat
             .relation = .of(0),
             .inputs = &.{},
             .schema = schema,
-            .op = .{ .build = .{ .keys = &.{.of(0)} } },
+            .op = .{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } },
         }, &.{}, bl.lease(), nw, eval);
         defer {
             bs.deinit(bs.ctx);

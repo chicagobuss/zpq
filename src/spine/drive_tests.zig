@@ -39,7 +39,7 @@ const steps = [_]c.Step{
     step(.{ .group = .{ .keys = &.{}, .totals = &.{} } }, &.{}),
     step(.{ .sort = .{} }, &.{.of(6)}),
     // 8 is a table of keys, and 9 reads only where those are
-    step(.{ .build = .{ .keys = &.{.of(0)} } }, &.{}),
+    step(.{ .build = .{ .keys = &.{.of(0)}, .key_slots = &.{0} } }, &.{}),
     step(.{ .read = .{ .source = .of(1), .columns = &.{.of(0)}, .cuts = &.{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
         .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },

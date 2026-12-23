@@ -163,6 +163,26 @@ fn refusal(sql: []const u8, want: anyerror) !Diag {
     return diag;
 }
 
+test "plan: the table of a join knows which of its keys are columns, and where they stand in its input" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+    // Of the table only its third column is read. One CAST changes values and the other doesn't, but both are worked out.
+    const sql = "SELECT count(*) AS n FROM far JOIN t ON far.d = t.d AND far.a = CAST(t.d AS BIGINT) AND far.d = CAST(t.d AS DOUBLE)";
+    const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+    const bound = try joins.ordered(arena.allocator(), &programs, written);
+    const plan = try choose.choose(arena.allocator(), &bound, &programs, .{});
+    for (plan.attempts) |attempt| {
+        const build = for (attempt.steps) |step| {
+            if (step.op == .build) break step;
+        } else return error.NoTable;
+        try t.expectEqual(1, build.schema.len);
+        try t.expectEqualSlices(?usize, &.{ 0, null, null }, build.op.build.key_slots);
+    }
+}
+
 test "plan: every comparison with a constant is a cut, on any type" {
     try expect(
         "SELECT a FROM t WHERE a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL",

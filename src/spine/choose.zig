@@ -192,6 +192,16 @@ const Planner = struct {
         return p.arm(sealed.*.?);
     }
 
+    /// Which of these keys are a column of their input just as it is.
+    fn slotsOf(p: *const Planner, keys: []const c.ProgramId) ![]const ?usize {
+        const slots = try p.arena.alloc(?usize, keys.len);
+        for (slots, keys) |*slot, key| slot.* = switch (p.programs.of(key).does) {
+            .column => |column| column,
+            else => null,
+        };
+        return slots;
+    }
+
     /// The arms of a relation that needs no more than one row, or one row and a join's table, at a time.
     fn passing(p: *Planner, id: c.RelationId) ![]Draft {
         const relation = p.relationAt(id);
@@ -208,7 +218,7 @@ const Planner = struct {
             },
             .join => |join| {
                 const right = relation.inputs[1];
-                const table = try p.phase(try p.arms(right), right, &.{}, .{ .build = join.build() });
+                const table = try p.phase(try p.arms(right), right, &.{}, .{ .build = join.build(try p.slotsOf(join.right_keys)) });
                 const from = try p.arms(relation.inputs[0]);
                 if (!p.scan_all and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                     const key = p.programs.of(join.left_keys[0]);

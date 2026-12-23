@@ -2,6 +2,7 @@
 //!
 //! All workers put the rows of their shares into one table, so each row is hashed once. As long as no key has come
 //! twice, a key's number is its row. If one has, the keys are counted and `Rows` says which rows each has.
+const builtin = @import("builtin");
 const std = @import("std");
 const C = @import("../contract.zig");
 const K = @import("keys.zig");
@@ -97,10 +98,11 @@ pub const Table = struct {
                 with_key += 1;
                 const new = hash & half | row + 1;
                 var at: usize = @intCast(hash & mask);
+                // A build for one thread may be for a processor that has no such operations for 64 bits.
                 while (true) : (at = (at + 1) & mask) {
-                    var slot = @atomicLoad(u64, &t.slots[at], .monotonic);
+                    var slot = if (builtin.single_threaded) t.slots[at] else @atomicLoad(u64, &t.slots[at], .monotonic);
                     if (slot == 0) {
-                        if (alone) t.slots[at] = new else slot = @cmpxchgStrong(u64, &t.slots[at], 0, new, .monotonic, .monotonic) orelse 0;
+                        if (builtin.single_threaded or alone) t.slots[at] = new else slot = @cmpxchgStrong(u64, &t.slots[at], 0, new, .monotonic, .monotonic) orelse 0;
                         if (slot == 0) break;
                     }
                     if ((slot ^ hash) & half == 0 and same.equal(row, numberIn(slot))) {

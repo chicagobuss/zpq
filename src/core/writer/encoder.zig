@@ -190,6 +190,8 @@ pub const ColumnInput = struct {
     /// path_in_schema for the resulting ColumnMetaData. Typically a
     /// one-element list [name] for flat schemas.
     path_in_schema: []const []const u8,
+    /// A group around the column may be missing, so its pages have definition levels even if it is REQUIRED itself.
+    in_optional_group: bool = false,
     /// Output codec for this column's pages. SNAPPY is the default
     /// (small overhead, ~250 MB/s); ZSTD is a higher-ratio option
     /// (~30% smaller output, ~400 MB/s encode at level 3).
@@ -208,17 +210,21 @@ pub const ColumnInput = struct {
     /// The default dictionary row target may grow under its byte budgets; a non-default target remains a hard limit.
     page_bytes: usize = default_page_bytes,
     page_rows: usize = default_page_rows,
+
+    fn hasLevels(in: ColumnInput) bool {
+        return in.in_optional_group or in.schema_elem.repetition_type == .OPTIONAL;
+    }
 };
 
 /// Encode one column chunk: optional dictionary page, then data pages of at most the page target, and the chunk's
 /// ColumnMetaData. The caller fills in the absolute file offset on data_page_offset after concatenating into the
 /// output file.
 ///
-/// For OPTIONAL leaves (max_def == 1), each data page carries a definition-level prefix using RLE/bit-packed-hybrid
+/// For leaves that are OPTIONAL or in an optional group, each data page carries a definition-level prefix using RLE/bit-packed-hybrid
 /// before its values. Two cases:
 ///
 /// 1. Input column has no `def_levels` (REQUIRED column or filter
-///    survivors that are guaranteed non-null): emit all-1s def levels
+///    survivors that are guaranteed non-null): emit the highest level for all
 ///    (~3 bytes regardless of N), and PLAIN bytes carry every value.
 /// 2. Input column has `def_levels` (projected-through nullable
 ///    column): emit the actual def levels via hybrid_rle.encode, and
@@ -281,7 +287,7 @@ pub const Plan = struct {
         return self.ends.len;
     }
 
-    /// A page's definition-level stream, for an OPTIONAL leaf; empty for a REQUIRED one.
+    /// A page's definition-level stream, for a leaf that has one, else empty.
     fn pageDefPrefix(self: *const Plan, arena: std.mem.Allocator, def_levels: ?[]const u32, rows: i64) ![]const u8 {
         return if (self.optional) try defLevelPrefix(arena, def_levels, self.max_def, rows) else &.{};
     }
@@ -881,7 +887,7 @@ fn planValues(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
         .num_values = num_values,
         .def_levels = if (nested) null else src_def_levels,
         .max_def = src_max_def,
-        .optional = elem.repetition_type == .OPTIONAL,
+        .optional = in.hasLevels(),
     };
 }
 
@@ -1054,7 +1060,7 @@ fn planDecimalFlba(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
         .num_values = @intCast(col.values.len),
         .def_levels = def_levels,
         .max_def = max_def,
-        .optional = schema_elem.repetition_type == .OPTIONAL,
+        .optional = in.hasLevels(),
     };
 }
 
@@ -1608,7 +1614,7 @@ fn planDictionary(
         .num_values = num_values,
         .def_levels = def_levels,
         .max_def = max_def,
-        .optional = in.schema_elem.repetition_type == .OPTIONAL,
+        .optional = in.hasLevels(),
     };
 }
 
@@ -1630,12 +1636,12 @@ fn levelPrefix(arena: std.mem.Allocator, levels: []const u32, bit_width: u8) Err
 }
 
 /// Def-level stream for a column that carries one. Without source levels every slot is present, so the stream is
-/// all ones: a few bytes of RLE however many values there are.
+/// the highest level only: a few bytes of RLE however many values there are.
 pub fn defLevelPrefix(arena: std.mem.Allocator, def_levels: ?[]const u32, max_def: u32, num_values: i64) Error![]const u8 {
     const levels = def_levels orelse blk: {
-        const ones = try arena.alloc(u32, @intCast(num_values));
-        @memset(ones, 1);
-        break :blk ones;
+        const highest = try arena.alloc(u32, @intCast(num_values));
+        @memset(highest, @max(max_def, 1));
+        break :blk highest;
     };
     return levelPrefix(arena, levels, bitWidthFor(@max(max_def, 1)));
 }

@@ -676,11 +676,12 @@ pub const Part = struct {
     /// By group of one part, what it is called among those of all shares.
     pub const Names = struct { by_group: []u32, share: usize, shares: usize };
 
-    /// A group of share `n`, in one number that no group of another share has.
+    /// A group of share `n`, in one number that no group of another share has. It is never the largest there is, which
+    /// stands for no group.
     pub fn nameOf(n: usize, shares: usize, group: u32) !u32 {
         const bits = std.math.log2_int(usize, shares);
-        if (@as(u64, group) >> @intCast(32 - bits) != 0) return error.TooManyGroups;
-        return group << @intCast(bits) | @as(u32, @intCast(n));
+        const name = @as(u64, group) << bits | n;
+        return if (name < std.math.maxInt(u32)) @intCast(name) else error.TooManyGroups;
     }
 
     fn fetch(part: *const Part, group: usize) void {
@@ -791,6 +792,19 @@ const Room = struct {
         room.left += block.len;
     }
 };
+
+test "groups: no group of any share is called what stands for none" {
+    const t = std.testing;
+    const none = std.math.maxInt(u32);
+    for ([_]usize{ 1, 2, 128 }) |shares| {
+        const last: u32 = @intCast(none / shares);
+        try t.expectError(error.TooManyGroups, Part.nameOf(shares - 1, shares, last));
+        try t.expectEqual(none - shares, try Part.nameOf(shares - 1, shares, last - 1));
+        // The one before it in number is a group of another share.
+        if (shares > 1) try t.expectEqual(none - 1, try Part.nameOf(shares - 2, shares, last));
+        try t.expectError(error.TooManyGroups, Part.nameOf(0, shares, if (shares > 1) last + 1 else none));
+    }
+}
 
 test "groups: a table grows in the room of its old slots and as much again, and goes on after there was none" {
     const t = std.testing;

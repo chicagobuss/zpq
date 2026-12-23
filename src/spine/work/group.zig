@@ -1,8 +1,8 @@
 //! GROUP BY with any keys and any number of groups: the general loop.
 //!
 //! Every worker keeps groups of its own while the input comes in. In the drain, worker n puts together the groups
-//! whose hash falls to it, from all workers, so no two threads touch the same group. The parts, one after another,
-//! are the result.
+//! whose hash falls to it, from all workers, so no two threads touch the same group. The parts together are the
+//! result, in order of first appearance.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -16,11 +16,23 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     const plan = step.op.group;
     const s = try a.create(Group);
     errdefer a.destroy(s);
-    s.* = .{ .plan = plan, .schema = step.schema, .evaluator = evaluator, .lease = lease, .workers = &.{}, .parts = .{ .schema = step.schema } };
+    s.* = .{
+        .plan = plan,
+        .schema = step.schema,
+        .evaluator = evaluator,
+        .lease = lease,
+        .workers = &.{},
+        .parts = .{ .schema = step.schema },
+    };
     errdefer s.free();
     s.workers = try a.alloc(Group.Worker, workers);
     for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n, .scratch = .init(a), .own = .{} };
     for (s.workers) |*w| w.own = try .init(a, plan, step.schema);
+    // Without keys there is one group, even over no rows at all.
+    if (plan.keys.len == 0) {
+        const nothing: rows.Source = .{ .columns = &.{} };
+        _ = try s.workers[0].own.find(nothing, 0, rows.hashKey(&.{}, 0), .{ .segment = 0, .row = 0 });
+    }
     return stage.store(Group, s);
 }
 
@@ -54,12 +66,12 @@ const Group = struct {
             var n: usize = 0;
             for (0..input.len) |row| if (rows.isKept(input.keep, row)) {
                 lanes[n] = @intCast(row);
-                groups[n] = try w.own.find(.{ .columns = keys }, row, rows.hashKey(keys, row));
+                groups[n] = try w.own.find(.{ .columns = keys }, row, rows.hashKey(keys, row), try input.position(row));
                 n += 1;
             };
             for (s.plan.calls, w.own.totals) |call, *totals| {
                 const arg: ?c.Column = if (call.arg) |program| try s.evaluator.eval(program, input, lease) else null;
-                totals.add(groups[0..n], lanes[0..n], arg);
+                try totals.add(s.lease.allocator, groups[0..n], lanes[0..n], arg);
             }
             return .{};
         }
@@ -72,12 +84,9 @@ const Group = struct {
                 w.own = .{};
             } else {
                 w.done = try .init(s.lease.allocator, s.plan, s.schema);
-                for (s.workers) |*from| for (from.own.hashes.items, 0..) |hash, group| {
-                    if (@as(u128, hash) * s.workers.len >> 64 != w.n) continue;
-                    const to = try w.done.find(.{ .set = &from.own.keys }, group, hash);
-                    for (w.done.totals, from.own.totals) |*totals, more| totals.merge(to, more, group);
-                };
+                for (s.workers) |*from| try w.done.take(&from.own, w.n, s.workers.len);
             }
+            try w.done.sort();
             for (w.done.totals) |totals| try totals.check();
             return .{};
         }
@@ -91,11 +100,7 @@ const Group = struct {
             part.* = w.done;
             w.done = .{};
         }
-        const table = groups_of.table(&s.parts);
-        if (s.plan.keys.len > 0 or table.len > 0) return .{ .sealed = .{ .groups = table } };
-        // Without keys there is one group, even over no rows at all.
-        _ = try s.parts.list[0].find(.{ .columns = &.{} }, 0, 0);
-        return .{ .sealed = .{ .groups = groups_of.table(&s.parts) } };
+        return .{ .sealed = .{ .groups = try s.parts.table(a) } };
     }
 
     pub fn deinit(s: *Group) void {
@@ -111,7 +116,6 @@ const Group = struct {
             w.done.deinit();
         }
         a.free(s.workers);
-        for (s.parts.list) |*part| part.deinit();
-        a.free(s.parts.list);
+        s.parts.deinit(a);
     }
 };

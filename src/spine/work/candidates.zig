@@ -15,7 +15,13 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     const a = lease.allocator;
     const s = try a.create(Candidates);
     errdefer a.destroy(s);
-    s.* = .{ .plan = step.op.group, .evaluator = evaluator, .lease = lease, .workers = &.{}, .kept = .{ .schema = step.schema } };
+    s.* = .{
+        .plan = step.op.group,
+        .evaluator = evaluator,
+        .lease = lease,
+        .workers = &.{},
+        .kept = .{ .schema = step.schema },
+    };
     errdefer s.free();
     s.workers = try a.alloc(Candidates.Worker, workers);
     for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .init(a) };
@@ -69,19 +75,22 @@ const Candidates = struct {
             const order = try a.alloc(u32, counts.len);
             for (order, 0..) |*code, i| code.* = @intCast(i);
             std.mem.sortUnstable(u32, order, counts, more);
+            // The order of candidates is of no use to anyone, so all that a tile keeps begin where it does.
+            const at: c.Position = .{ .segment = input.segment, .row = input.first };
             // Some more than are wanted: a key can be large in all without being among the largest everywhere.
             const room = @min(order.len, s.plan.loop.candidates *| 4 +| 64);
-            for (order[0..room]) |code| if (counts[code] > 0) try w.keep(.{ .columns = &texts }, code, hashes[code], counts[code]);
+            for (order[0..room]) |code|
+                if (counts[code] > 0) try w.keep(.{ .columns = &texts }, code, hashes[code], counts[code], at);
             if (room < order.len) w.missed += counts[order[room]];
             if (nulls > 0) {
                 const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .text = &.{""} } }};
-                try w.keep(.{ .columns = &absent }, 0, rows.hashKey(&absent, 0), nulls);
+                try w.keep(.{ .columns = &absent }, 0, rows.hashKey(&absent, 0), nulls, at);
             }
             return .{};
         }
 
-        fn keep(w: *Worker, source: rows.Source, row: usize, hash: u64, count: u64) !void {
-            const group = try w.kept.find(source, row, hash);
+        fn keep(w: *Worker, source: rows.Source, row: usize, hash: u64, count: u64, at: c.Position) !void {
+            const group = try w.kept.find(source, row, hash, at);
             w.kept.totals[0].seen.items[group] += count;
         }
     };
@@ -91,10 +100,7 @@ const Candidates = struct {
         var missed: u64 = 0;
         for (s.workers) |*w| {
             missed += w.missed;
-            for (w.kept.hashes.items, 0..) |hash, group| {
-                const to = try all.find(.{ .set = &w.kept.keys }, group, hash);
-                all.totals[0].merge(to, w.kept.totals[0], group);
-            }
+            try all.take(&w.kept, 0, 1);
         }
         if (missed > 0) {
             const wanted = s.plan.loop.candidates;
@@ -103,7 +109,8 @@ const Candidates = struct {
             std.mem.sortUnstable(u64, sure, {}, std.sort.desc(u64));
             if (sure.len < wanted or sure[wanted - 1] <= missed) return .{ .not_proven = .proof };
         }
-        return .{ .sealed = .{ .groups = groups.table(&s.kept) } };
+        try all.sort();
+        return .{ .sealed = .{ .groups = try s.kept.table(s.lease.allocator) } };
     }
 
     pub fn deinit(s: *Candidates) void {
@@ -118,8 +125,7 @@ const Candidates = struct {
             w.kept.deinit();
         }
         a.free(s.workers);
-        for (s.kept.list) |*part| part.deinit();
-        a.free(s.kept.list);
+        s.kept.deinit(a);
     }
 };
 

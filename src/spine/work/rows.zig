@@ -10,6 +10,9 @@ const hash_seed: u64 = 0x9e37_79b9_7f4a_7c15;
 const null_hash: u64 = 0x517c_c1b7_2722_0a95;
 const dict_hash_stack_max: usize = 1024;
 
+/// How many rows a loop takes at a time, so that what it needs for each has room on the stack.
+pub const block = 1024;
+
 pub const Nulls = enum { equal, distinct };
 
 pub const Value = union(C.Type) {
@@ -549,8 +552,6 @@ pub const Hashes = struct {
     to: usize = 0,
     hashes: [block]u64 = undefined,
     whole: [block]bool = undefined,
-
-    const block = 1024;
 
     /// The hash of the key in `row`. Null if a part of the key is NULL.
     pub fn at(h: *Hashes, row: usize) ?u64 {

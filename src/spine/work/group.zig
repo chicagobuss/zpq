@@ -12,8 +12,6 @@ const coded = @import("group_coded.zig");
 const Part = groups_of.Part;
 const stage = @import("../stage.zig");
 
-const block_rows: usize = 1024;
-
 pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
     const plan = step.op.group;
@@ -24,6 +22,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
         .schema = step.schema,
         .evaluator = evaluator,
         .lease = lease,
+        .most_slots = coded.mostSlots(plan.calls.len, workers, lease.bytes),
         .workers = &.{},
         .parts = .{ .schema = step.schema },
     };
@@ -41,12 +40,28 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     return stage.running(Group, s);
 }
 
+/// The next kept rows of a tile from `from` on, at most a block of them.
+fn nextBlock(input: c.Tile, from: *usize, buffer: *[rows.block]u32) ?[]const u32 {
+    var n: usize = 0;
+    if (input.keep.len == 0) {
+        n = @min(buffer.len, input.len - from.*);
+        for (buffer[0..n], from.*..) |*lane, row| lane.* = @intCast(row);
+        from.* += n;
+    } else while (from.* < input.len and n < buffer.len) : (from.* += 1) {
+        buffer[n] = @intCast(from.*);
+        n += @intFromBool(rows.valid(input.keep, from.*));
+    }
+    return if (n > 0) buffer[0..n] else null;
+}
+
 const Group = struct {
     plan: c.GroupPlan,
     /// The keys, then the calls.
     schema: c.Schema,
     evaluator: c.Evaluator,
     lease: c.Lease,
+    /// Of the coded loop, for one worker.
+    most_slots: usize,
     workers: []Worker,
     /// The finished groups. Part n was put together by worker n.
     parts: groups_of.Parts,
@@ -71,49 +86,42 @@ const Group = struct {
                 arg.* = if (call.arg) |program| try s.evaluator.eval(program, input, lease) else null;
             }
 
-            if (s.plan.loop == .coded) {
-                if (try coded.add(&w.own, s.lease.allocator, a, s.plan, input, keys, args)) return .{};
-            }
-
-            var lanes: [block_rows]u32 = undefined;
-            var groups: [block_rows]u32 = undefined;
-            var hashes: [block_rows]u64 = undefined;
+            const alloc = s.lease.allocator;
+            var slots: ?coded.Slots = if (s.plan.loop == .coded)
+                try .init(a, keys, args, w.own.totals, input.len, s.most_slots)
+            else
+                null;
             const source: rows.Source = .{ .columns = keys };
             const match = rows.Source.Matcher.init(.{ .set = &w.own.keys }, source, .equal);
 
-            var row: usize = 0;
-            while (row < input.len) {
-                var n: usize = 0;
-                if (input.keep.len == 0) {
-                    n = @min(block_rows, input.len - row);
-                    for (0..n) |i| lanes[i] = @intCast(row + i);
-                    rows.hash(source, .{ .range = .{ .start = row, .len = n } }, .equal, hashes[0..n], null);
-                    row += n;
-                } else {
-                    while (row < input.len and n < block_rows) : (row += 1) {
-                        if (rows.valid(input.keep, row)) {
-                            lanes[n] = @intCast(row);
-                            n += 1;
-                        }
-                    }
-                    if (n == 0) break;
-                    rows.hash(source, .{ .lanes = lanes[0..n] }, .equal, hashes[0..n], null);
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (nextBlock(input, &from, &buffer)) |lanes| {
+                _ = try input.position(lanes[lanes.len - 1]); // the largest, so none of the others overflows either
+                if (slots) |*by_code| {
+                    try by_code.add(&w.own, alloc, input, args, lanes);
+                    continue;
                 }
-                // No other row's position in this block is larger, so none overflows either.
-                _ = try input.position(lanes[n - 1]);
-                for (lanes[0..n], hashes[0..n], groups[0..n]) |lane, h, *g| {
-                    g.* = try w.own.findMatched(&match, lane, h, .{ .segment = input.segment, .row = input.first + lane });
+                var hashes: [rows.block]u64 = undefined;
+                var groups: [rows.block]u32 = undefined;
+                rows.hash(source, if (input.keep.len == 0)
+                    .{ .range = .{ .start = lanes[0], .len = lanes.len } }
+                else
+                    .{ .lanes = lanes }, .equal, hashes[0..lanes.len], null);
+                for (lanes, hashes[0..lanes.len], groups[0..lanes.len]) |lane, hash, *group| {
+                    const at: c.Position = .{ .segment = input.segment, .row = input.first + lane };
+                    group.* = try w.own.findMatched(&match, lane, hash, at);
                 }
-                for (args, w.own.totals) |arg, *totals| {
-                    try totals.add(s.lease.allocator, groups[0..n], lanes[0..n], arg);
-                }
+                for (args, w.own.totals) |arg, *totals| try totals.add(alloc, groups[0..lanes.len], lanes, arg);
             }
+            if (slots) |*by_code| try by_code.finish(&w.own, alloc);
             return .{};
         }
 
         /// Called once every worker has seen its last tile.
         pub fn drain(w: *Worker) !c.Reply {
             const s = w.shared;
+            _ = w.scratch.reset(.free_all);
             if (s.workers.len == 1) {
                 w.done = w.own;
                 w.own = .{};

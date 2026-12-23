@@ -494,8 +494,8 @@ const BuildStore = struct {
             w.drains += 1;
             if (round > 0 and s.filled) return .done;
             const again = try s.oneRound(round, .{ .n = w.n, .of = s.workers.len });
-            const by_one = s.nrows <= few_rows or !K.whole_words;
-            if (round == 0 and w.n == 0 and s.workers.len > 1 and by_one) try s.fillAlone(1);
+            // How many rows there are only the first worker knows yet.
+            if (round == 0 and w.n == 0 and s.workers.len > 1 and (!K.whole_words or s.nrows <= few_rows)) try s.fillAlone(1);
             return if (again) .again else .done;
         }
     };

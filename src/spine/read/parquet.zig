@@ -174,6 +174,21 @@ pub const RowGroup = struct {
         n: usize,
     ) !C.Column {
         if (g.omits(plan, id)) return .{ .data = .omitted };
+        const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+        const settled = g.meta.settledSchema(cm.path_in_schema.items) orelse return error.BadMetadata;
+        const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
+        return as(meaning, try g.decodeColumn(a, plan, parts, id, from, n));
+    }
+
+    fn decodeColumn(
+        g: RowGroup,
+        a: A,
+        plan: C.ReadPlan,
+        parts: []const []const u8,
+        id: C.ColumnId,
+        from: usize,
+        n: usize,
+    ) !C.Column {
         const codes = plan.mode == .codes;
         const options: DecodeOptions = .{ .encoded = codes, .any_dictionary = codes };
         const want = try g.chunk(plan, id, std.math.maxInt(usize)) orelse return error.BadColumn;
@@ -304,6 +319,16 @@ pub const RowGroup = struct {
     }
 };
 
+/// The steps go by the lane that a column's meaning has, and read no other. So none leaves the reader in another one.
+fn as(meaning: C.Meaning, col: C.Column) !C.Column {
+    const lane: C.Lane = switch (col.data) {
+        .dictionary => |d| std.meta.activeTag(d.values),
+        .omitted => return error.BadColumn,
+        inline else => |_, tag| @field(C.Lane, @tagName(tag)),
+    };
+    return if (lane == meaning.lane()) col else error.BadColumn;
+}
+
 /// `n` rows that are all NULL.
 fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
     const valid = try a.alloc(u64, (n + 63) / 64);
@@ -422,4 +447,15 @@ test "spine read: a column gets bits only if one of its rows is NULL" {
         }
     }
     try t.expectError(error.BadColumn, validity(arena.allocator(), &levels, 2, 129));
+}
+
+test "spine read: a column leaves the reader only in the lane of its type" {
+    const t = std.testing;
+    const int: C.Column = .{ .data = .{ .int = &.{1} } };
+    const codes: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &.{1} }, .codes = &.{0} } } };
+    for ([_]C.Column{ int, codes }) |col| {
+        try t.expectEqual(col, try as(.date, col));
+        try t.expectError(error.BadColumn, as(.int96, col));
+        try t.expectError(error.BadColumn, as(.text, col));
+    }
 }

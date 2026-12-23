@@ -832,6 +832,23 @@ const Planner = struct {
                 });
                 answer.* = .{ .of = of, .as = .{ .joined = call.sep } };
             },
+            .var_samp, .var_pop, .stddev_samp, .stddev_pop => {
+                const arg_id = call.arg orelse return error.UnsupportedAggregate;
+                if (call.distinct) return error.UnsupportedAggregate;
+                if (p.programs.of(arg_id).field.lane() != .double) return error.UnsupportedAggregate;
+                const of = try addTotal(&totals, p.arena, .{
+                    .keep = .variance,
+                    .arg = arg_id,
+                    .filter = call.filter,
+                });
+                answer.* = .{ .of = of, .as = switch (call.kind) {
+                    .var_samp => .var_samp,
+                    .var_pop => .var_pop,
+                    .stddev_samp => .stddev_samp,
+                    .stddev_pop => .stddev_pop,
+                    else => unreachable,
+                } };
+            },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }

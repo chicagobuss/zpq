@@ -425,7 +425,7 @@ pub const WindowTotal = struct {
     as: @FieldType(Answer, "as") = .itself,
 };
 pub const Call = struct {
-    kind: enum { count, sum, min, max, avg, avg_state_sum, avg_state_count, arg_min, arg_max, approx_count_distinct, quantile_cont, string_agg },
+    kind: enum { count, sum, min, max, avg, avg_state_sum, avg_state_count, arg_min, arg_max, approx_count_distinct, quantile_cont, string_agg, var_samp, var_pop, stddev_samp, stddev_pop },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
@@ -481,6 +481,7 @@ pub const Total = struct {
         quantile_wide,
         quantile_double,
         text_list,
+        variance,
     },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
@@ -511,6 +512,10 @@ pub const Answer = struct {
         /// Exact `i192` decimal sum encoded as 24 signed LE two's-complement bytes; NULL when count == 0.
         /// Never calls `fit38` during `Part.finish` (only Parquet output enforces 38 digits on emitted rows).
         dec_sum_bytes,
+        var_samp,
+        var_pop,
+        stddev_samp,
+        stddev_pop,
     } = .itself,
 };
 pub const GroupPlan = struct {

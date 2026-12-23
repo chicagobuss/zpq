@@ -300,6 +300,7 @@ pub const Explain = struct {
                 .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => "approx_count_distinct",
                 .quantile_int, .quantile_wide, .quantile_double => "quantile_cont",
                 .text_list => "string_agg",
+                .variance => "variance",
             };
             const is_distinct = if (@TypeOf(call) == c.Call) call.distinct else call.distinct != null;
             try e.out.print("{s}{s}({s}{s}", .{

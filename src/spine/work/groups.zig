@@ -691,6 +691,10 @@ pub const Part = struct {
                 const di = part.layout.dec_sum_index[answer_idx].?;
                 return .{ .bytes = &part.dec_sums[di * part.len() + group] };
             },
+            .var_samp => part.total(.variance, answer.of, group).answer(.var_samp),
+            .var_pop => part.total(.variance, answer.of, group).answer(.var_pop),
+            .stddev_samp => part.total(.variance, answer.of, group).answer(.stddev_samp),
+            .stddev_pop => part.total(.variance, answer.of, group).answer(.stddev_pop),
         };
     }
 
@@ -711,6 +715,7 @@ pub const Part = struct {
             .arg_min => try part.foldArg(false, which, groups, lanes, arg orelse return, arg2 orelse return, base),
             .arg_max => try part.foldArg(true, which, groups, lanes, arg orelse return, arg2 orelse return, base),
             .text_list => try part.foldTextList(which, groups, lanes, arg orelse return, base),
+            .variance => try part.foldVariance(which, groups, lanes, arg orelse return),
             inline else => |keep| {
                 const Total = totals_of.Of(keep);
                 switch (Block(Total.Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
@@ -729,6 +734,7 @@ pub const Part = struct {
             .arg_min => try part.foldArgInto(false, which, group, lanes, arg orelse return, arg2 orelse return, base),
             .arg_max => try part.foldArgInto(true, which, group, lanes, arg orelse return, arg2 orelse return, base),
             .text_list => try part.foldTextListInto(which, group, lanes, arg orelse return, base),
+            .variance => try part.foldVarianceInto(which, group, lanes, arg orelse return),
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 const kept = part.total(keep, which, group);
@@ -757,6 +763,12 @@ pub const Part = struct {
                 const before = into.byteSize();
                 try into.merge(part.a, donor);
                 part.extra_bytes +|= into.byteSize() -| before;
+            },
+            .variance => for (lanes.each, 0..) |lane, i| {
+                const into = part.total(.variance, which, if (groups) |of| of[i] else 0);
+                const before = into.extraBytes();
+                try into.merge(part.a, other.total(.variance, which, first + lane));
+                adjustExtraBytes(&part.extra_bytes, before, into.extraBytes());
             },
             inline else => |keep| for (lanes.each, 0..) |lane, i| {
                 const into = part.total(keep, which, if (groups) |of| of[i] else 0);
@@ -883,6 +895,56 @@ pub const Part = struct {
         }
     }
 
+    fn foldVariance(
+        part: *Part,
+        which: usize,
+        groups: []const u32,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+    ) !void {
+        const kept = part.field(part.layout.totals[which].in);
+        switch (Block(f64).of(arg_col, lanes)) {
+            inline else => |from| for (groups, 0..) |group, i| if (from.at(i)) |x| {
+                const into: *totals_of.Variance = @ptrCast(kept.in(group));
+                const before = into.extraBytes();
+                try into.add(part.a, x);
+                adjustExtraBytes(&part.extra_bytes, before, into.extraBytes());
+            },
+        }
+    }
+
+    fn foldVarianceInto(
+        part: *Part,
+        which: usize,
+        group: usize,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+    ) !void {
+        const into = part.total(.variance, which, group);
+        const before = into.extraBytes();
+        switch (Block(f64).of(arg_col, lanes)) {
+            .plain => |from| try into.addAll(part.a, from.each),
+            inline else => |from| {
+                var buffer: [rows.block]f64 = undefined;
+                var n: usize = 0;
+                for (0..lanes.each.len) |i| if (from.at(i)) |x| {
+                    buffer[n] = x;
+                    n += 1;
+                };
+                try into.addAll(part.a, buffer[0..n]);
+            },
+        }
+        adjustExtraBytes(&part.extra_bytes, before, into.extraBytes());
+    }
+
+    fn adjustExtraBytes(extra: *usize, before: usize, after: usize) void {
+        if (after >= before) {
+            extra.* +|= after - before;
+        } else {
+            extra.* -|= before - after;
+        }
+    }
+
     /// Values that their groups haven't had yet go to the totals of one DISTINCT argument.
     pub fn foldDistinct(
         part: *Part,
@@ -893,7 +955,7 @@ pub const Part = struct {
         rests: []const distinct.Rest(lane),
     ) !void {
         for (spec.totals) |which| switch (part.layout.totals[which].keep) {
-            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double, .text_list => unreachable,
+            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double, .text_list, .variance => unreachable,
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 if (Arg != void and Arg != rows.Of(lane)) unreachable;
@@ -976,6 +1038,12 @@ pub const Part = struct {
                 const donor = other.total(.text_list, which, group);
                 try part.total(.text_list, which, to).merge(part.a, donor);
                 part.extra_bytes +|= donor.byteSize();
+            },
+            .variance => {
+                const dst = part.total(.variance, which, to);
+                const before = dst.extraBytes();
+                try dst.merge(part.a, other.total(.variance, which, group));
+                adjustExtraBytes(&part.extra_bytes, before, dst.extraBytes());
             },
             inline else => |keep| try part.total(keep, which, to).merge(part.a, other.total(keep, which, group)),
         };

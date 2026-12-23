@@ -2701,3 +2701,191 @@ test "ROLLUP regroup merges string_agg preserving original Position order withou
     const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
     for (0..3) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
 }
+
+test "spine group: exact variance and stddev stay bit-identical across workers, wide merges, filters, and OOM" {
+    const a = t.allocator;
+    const inf = std.math.inf(f64);
+    const nan = std.math.nan(f64);
+    // Group 0: (1e16, 1e16 + 2), Group 1: (1e200, 1e200), Group 2: (1e200, -1e200),
+    // Group 3: (1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.4), Group 4: single NaN, Group 5: (1.0, +Inf),
+    // Group 6: NULL only.
+    const ks = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 5, 3 };
+    const vs = [_]f64{
+        1e16,       1e200, 1e200,  1e9 + 0.1, nan, 1.0,       99.0,
+        1e16 + 2.0, 1e200, -1e200, 1e9 + 0.2, inf, 1e9 + 0.4,
+    };
+    const valid = [_]u64{0b1_1111_1011_1111}; // lane 6 (group 6) is NULL
+
+    const var_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "vp", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "vs", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "sp", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "ss", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    const step: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = var_schema,
+        .op = .{ .group = .{
+            .keys = &.{.of(0)},
+            .totals = &.{.{ .keep = .variance, .arg = .of(1) }},
+            .answers = &.{
+                .{ .of = 0, .as = .var_pop },
+                .{ .of = 0, .as = .var_samp },
+                .{ .of = 0, .as = .stddev_pop },
+                .{ .of = 0, .as = .stddev_samp },
+            },
+        } },
+    };
+
+    var first_bits: [7][4]?u64 = undefined;
+    for ([_]usize{ 1, 3, 8 }, 0..) |workers, wi| {
+        const st = try group.start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, evaluator);
+        defer st.deinit(st.ctx);
+        // Feed one row per tile across workers to force cross-worker merges in different orders.
+        for (0..ks.len) |i| {
+            const w_id = if (wi == 1) (ks.len - 1 - i) % workers else i % workers;
+            const w = st.worker(st.ctx, w_id);
+            const row_valid = [_]u64{@intFromBool(c.isSet(&valid, i))};
+            _ = try w.tile(w.ctx, .{
+                .columns = &.{
+                    .{ .data = .{ .int = ks[i..][0..1] } },
+                    .{ .valid = &row_valid, .data = .{ .double = vs[i..][0..1] } },
+                },
+                .len = 1,
+                .segment = @intCast(i),
+            });
+        }
+        try drain(st, workers);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        try t.expectEqual(@as(usize, 7), tbl.len);
+        var brief: std.heap.ArenaAllocator = .init(a);
+        defer brief.deinit();
+        const got = try tbl.gather(tbl.ctx, &.{ 0, 1, 2, 3, 4, 5, 6 }, .{ .allocator = brief.allocator(), .bytes = 0 });
+        for (0..7) |gi| {
+            const g: usize = @intCast(rows.value(got.columns[0], gi).?.int);
+            for (0..4) |ai| {
+                const bits: ?u64 = if (rows.value(got.columns[1 + ai], gi)) |v| @bitCast(v.double) else null;
+                if (wi == 0) first_bits[g][ai] = bits else try t.expectEqual(first_bits[g][ai], bits);
+            }
+        }
+    }
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 1.0))), first_bits[0][0]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 2.0))), first_bits[0][1]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 1.0))), first_bits[0][2]);
+    try t.expectEqual(@as(?u64, @bitCast(@sqrt(@as(f64, 2.0)))), first_bits[0][3]);
+    for (0..4) |ai| try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.0))), first_bits[1][ai]);
+    try t.expectEqual(@as(?u64, @bitCast(inf)), first_bits[2][0]);
+    try t.expectEqual(@as(?u64, @bitCast(inf)), first_bits[2][1]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 1e200))), first_bits[2][2]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.015555549727546728))), first_bits[3][0]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.023333324591320093))), first_bits[3][1]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.12472188952844937))), first_bits[3][2]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.1527524945502367))), first_bits[3][3]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.0))), first_bits[4][0]);
+    try t.expectEqual(@as(?u64, null), first_bits[4][1]);
+    try t.expectEqual(@as(?u64, @bitCast(@as(f64, 0.0))), first_bits[4][2]);
+    try t.expectEqual(@as(?u64, null), first_bits[4][3]);
+    for (0..4) |ai| try t.expect(std.math.isNan(@as(f64, @bitCast(first_bits[5][ai].?))));
+    for (0..4) |ai| try t.expectEqual(@as(?u64, null), first_bits[6][ai]);
+
+    // Tight lease OOM on widening across 2 workers.
+    const RunOom = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const st = try group.start(step, &.{}, .{ .allocator = alloc, .bytes = 1 << 20 }, 2, evaluator);
+            defer st.deinit(st.ctx);
+            const k0 = [_]i64{ 0, 0 };
+            const v0 = [_]f64{ 1e10, 1.0 };
+            const k1 = [_]i64{ 0, 0 };
+            const v1 = [_]f64{ 1e200, 2.0 };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &k0 } }, .{ .data = .{ .double = &v0 } } },
+                .len = 2,
+                .segment = 0,
+            });
+            _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &k1 } }, .{ .data = .{ .double = &v1 } } },
+                .len = 2,
+                .segment = 1,
+            });
+            try drain(st, 2);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 1), tbl.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+test "ROLLUP regroup merges exact variance without mutating donor" {
+    const a = t.allocator;
+    const lease: c.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+    const ks = [_]i64{ 1, 2, 1, 2 };
+    const vs = [_]f64{ 1e16, 1e16 + 2.0, 1e16, 1e16 + 2.0 };
+    const tile: c.Tile = .{
+        .len = ks.len,
+        .segment = 0,
+        .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .data = .{ .double = &vs } } },
+    };
+    const fine_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "vp", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "vs", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    const coarse_schema: c.Schema = &.{
+        .{ .name = "vp", .meaning = c.Meaning.float64, .nullable = true },
+        .{ .name = "vs", .meaning = c.Meaning.float64, .nullable = true },
+    };
+    const totals_spec: []const c.Total = &.{.{ .keep = .variance, .arg = .of(1) }};
+    const answers: []const c.Answer = &.{
+        .{ .of = 0, .as = .var_pop },
+        .{ .of = 0, .as = .var_samp },
+    };
+
+    const direct = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = coarse_schema,
+        .op = .{ .group = .{ .keys = &.{}, .totals = totals_spec, .answers = answers } },
+    }, &.{}, lease, 1, evaluator);
+    defer direct.deinit(direct.ctx);
+    _ = try direct.worker(direct.ctx, 0).tile(direct.worker(direct.ctx, 0).ctx, tile);
+    try drain(direct, 1);
+    const want = (try direct.seal(direct.ctx)).sealed.groups;
+
+    const fine = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = fine_schema,
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .for_regroup = true } },
+    }, &.{}, lease, 1, evaluator);
+    defer fine.deinit(fine.ctx);
+    _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
+    try drain(fine, 1);
+    const fine_prod = (try fine.seal(fine.ctx)).sealed;
+
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const some: c.Lease = .{ .allocator = arena.allocator(), .bytes = 0 };
+    const before_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1 }, some);
+
+    const coarse = try group.startAgain(.{
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
+        .schema = coarse_schema,
+        .op = .{ .regroup = .{ .groups = .{ .step = .of(0) }, .keys = &.{}, .calls = &.{ 1, 2 } } },
+    }, &.{fine_prod}, lease, 1, evaluator);
+    defer coarse.deinit(coarse.ctx);
+    try drain(coarse, 1);
+    const got = (try coarse.seal(coarse.ctx)).sealed.groups;
+
+    const want_t = try want.gather(want.ctx, &.{0}, some);
+    const got_t = try got.gather(got.ctx, &.{0}, some);
+    try t.expectEqual(@as(u64, @bitCast(want_t.columns[0].data.double[0])), @as(u64, @bitCast(got_t.columns[0].data.double[0])));
+    try t.expectEqual(@as(u64, @bitCast(want_t.columns[1].data.double[0])), @as(u64, @bitCast(got_t.columns[1].data.double[0])));
+    try t.expectEqual(@as(f64, 1.0), got_t.columns[0].data.double[0]);
+    try t.expectEqual(@as(f64, 4.0 / 3.0), got_t.columns[1].data.double[0]);
+
+    const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1 }, some);
+    for (0..2) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
+}

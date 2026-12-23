@@ -2126,6 +2126,11 @@ const Binder = struct {
             .sum => if (arg_meaning == .null_only) c.Meaning.int128 else try sumMeaning(arg_meaning, rules, diag),
             .avg => if (arg_meaning == .null_only) c.Meaning.float64 else try avgMeaning(arg_meaning, rules, diag),
             .avg_state_sum, .avg_state_count => unreachable,
+            .var_samp, .var_pop, .stddev_samp, .stddev_pop => blk: {
+                try checkAggTypes(diag, @tagName(of.kind), .variance, b.programs.of(arg.?), null);
+                arg = try b.programs.coerce(arg.?, c.Meaning.float64);
+                break :blk c.Meaning.float64;
+            },
             .min, .max => meaning: {
                 if (of.boolean_only and arg_meaning != .boolean) {
                     setBoolAggMismatch(diag, if (of.kind == .min) "bool_and" else "bool_or", arg_meaning);
@@ -3273,6 +3278,17 @@ const Binder = struct {
                 .sep = sep,
             };
         }
+        if (entry.kind == .var_samp or entry.kind == .var_pop or entry.kind == .stddev_samp or entry.kind == .stddev_pop) {
+            if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
+            if (args.len != 1) return error.WrongArity;
+            if (is_distinct) return error.DistinctNotSupported;
+            return .{
+                .kind = entry.kind,
+                .arg = args[0],
+                .filter = f.filter,
+                .distinct = false,
+            };
+        }
         if (entry.kind == .approx_count_distinct) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len != 1) return error.WrongArity;
@@ -3398,12 +3414,12 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "bool_and", AggEntry{ .kind = .min, .boolean_only = true } },
     .{ "bool_or", AggEntry{ .kind = .max, .boolean_only = true } },
     .{ "avg_state", AggEntry{ .kind = .avg } },
-    .{ "var_samp", null },
-    .{ "var_pop", null },
-    .{ "variance", null },
-    .{ "stddev", null },
-    .{ "stddev_samp", null },
-    .{ "stddev_pop", null },
+    .{ "var_samp", AggEntry{ .kind = .var_samp } },
+    .{ "var_pop", AggEntry{ .kind = .var_pop } },
+    .{ "variance", AggEntry{ .kind = .var_samp } },
+    .{ "stddev", AggEntry{ .kind = .stddev_samp } },
+    .{ "stddev_samp", AggEntry{ .kind = .stddev_samp } },
+    .{ "stddev_pop", AggEntry{ .kind = .stddev_pop } },
     .{ "approx_count_distinct", AggEntry{ .kind = .approx_count_distinct } },
     .{ "median", AggEntry{ .kind = .quantile_cont, .is_median = true } },
     .{ "quantile_cont", AggEntry{ .kind = .quantile_cont } },
@@ -3491,7 +3507,7 @@ fn extractQuantileQ(node: *const Node) ?f64 {
 }
 
 const AggRefusal = struct {
-    func: enum { arg_minmax, approx_count_distinct, quantile, string_agg },
+    func: enum { arg_minmax, approx_count_distinct, quantile, string_agg, variance },
     role: enum { arg, val, either },
     kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only, float32_any, temporal, bytes_any, not_text_or_binary },
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
@@ -3523,6 +3539,11 @@ const agg_type_refusals = [_]AggRefusal{
     .{ .func = .string_agg, .role = .arg, .kind = .int96, .err = .int96_mismatch },
     .{ .func = .string_agg, .role = .arg, .kind = .uuid, .err = .unsupported_agg },
     .{ .func = .string_agg, .role = .arg, .kind = .not_text_or_binary, .err = .unsupported_agg },
+    .{ .func = .variance, .role = .arg, .kind = .interval, .err = .interval_mismatch },
+    .{ .func = .variance, .role = .arg, .kind = .int96, .err = .int96_mismatch },
+    .{ .func = .variance, .role = .arg, .kind = .temporal, .err = .unsupported_agg },
+    .{ .func = .variance, .role = .arg, .kind = .boolean, .err = .unsupported_agg },
+    .{ .func = .variance, .role = .arg, .kind = .bytes_any, .err = .unsupported_agg },
 };
 
 fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Program) bool {

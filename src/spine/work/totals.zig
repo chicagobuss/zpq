@@ -12,6 +12,7 @@ const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
 const hll = @import("hll.zig");
 const rows = @import("rows.zig");
+const variance = @import("variance.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Keep = @FieldType(c.Total, "keep");
@@ -47,6 +48,7 @@ pub fn Of(comptime keep: Keep) type {
         .quantile_wide => Quantile(.wide),
         .quantile_double => Quantile(.double),
         .text_list => TextList,
+        .variance => Variance,
     };
 }
 
@@ -748,7 +750,7 @@ pub fn Moving(comptime keep: Keep) type {
                     .double => unreachable,
                     else => comptime unreachable,
                 },
-                .quantile, .joined, .double_sum, .wide_count, .dec_sum_bytes => unreachable,
+                .quantile, .joined, .double_sum, .wide_count, .dec_sum_bytes, .var_samp, .var_pop, .stddev_samp, .stddev_pop => unreachable,
             }
         }
 
@@ -1414,6 +1416,33 @@ pub const TextList = struct {
     }
 
     pub fn value(_: TextList) !?rows.Value {
+        unreachable;
+    }
+};
+
+pub const Variance = struct {
+    acc: variance.Accumulator = .{},
+
+    pub const Arg = f64;
+    pub fn deinit(t: *Variance, a: Allocator) void {
+        t.acc.deinit(a);
+    }
+    pub fn add(t: *Variance, a: Allocator, x: f64) !void {
+        try t.acc.add(a, x);
+    }
+    pub fn addAll(t: *Variance, a: Allocator, values: []const f64) !void {
+        try t.acc.addAll(a, values);
+    }
+    pub fn merge(t: *Variance, a: Allocator, more: *const Variance) !void {
+        try t.acc.merge(a, &more.acc);
+    }
+    pub fn extraBytes(t: *const Variance) usize {
+        return t.acc.extraBytes();
+    }
+    pub fn answer(t: Variance, kind: variance.Kind) ?rows.Value {
+        return if (t.acc.answer(kind)) |v| .{ .double = v } else null;
+    }
+    pub fn value(_: Variance) !?rows.Value {
         unreachable;
     }
 };

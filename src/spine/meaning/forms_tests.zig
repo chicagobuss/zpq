@@ -116,8 +116,8 @@ test "an input is CSV if one of them is called so, or if whoever asks says so" {
 }
 
 test "an exception is a function that the new engine lacks, or a form that is no function" {
-    for ([_][]const u8{ "median", "MEDIAN", "string_agg", "rollup" }) |name| try t.expect((Form{ .function = name }).missing());
-    for ([_][]const u8{ "sum", "count", "no_such_function" }) |name| try t.expect(!(Form{ .function = name }).missing());
+    try t.expect((Form{ .function = "rollup" }).missing());
+    for ([_][]const u8{ "sum", "COUNT", "median", "string_agg", "no_such_function" }) |name| try t.expect(!(Form{ .function = name }).missing());
     try t.expect((@as(Form, .update)).missing());
 }
 

@@ -3335,3 +3335,224 @@ test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide
         try std.testing.expectError(bc.err, Helpers.runSpineFmt(a, io, .{ .sql = sql, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false }));
     }
 }
+
+test "spine cli: exact variance and stddev cover all types, Astra edge cases, workers, flags, and refusals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+            rg_rows: usize,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            ps.rg_rows_limit = rg_rows;
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const p_num = try std.fmt.allocPrint(a, "{s}/num.parquet", .{dir_path});
+    defer a.free(p_num);
+    const p_edge = try std.fmt.allocPrint(a, "{s}/edge.parquet", .{dir_path});
+    defer a.free(p_edge);
+    const p_int96 = "ci/fixtures/parquet/mixed_int96.parquet";
+
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Numeric fixture with all accepted numeric types, singletons, NULLs, NaN, Inf.
+    const num_schema: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "i8", .meaning = .{ .int = .{ .bits = 8, .signed = true } }, .nullable = true },
+        .{ .name = "i64", .meaning = spine.contract.Meaning.int64, .nullable = false },
+        .{ .name = "u64", .meaning = .{ .int = .{ .bits = 64, .signed = false } }, .nullable = false },
+        .{ .name = "fl", .meaning = .{ .float = .f32 }, .nullable = true },
+        .{ .name = "v", .meaning = spine.contract.Meaning.float64, .nullable = true },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 3 } }, .nullable = true },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .nullable = true },
+        .{ .name = "dt", .meaning = .date, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = false },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    };
+    const n: usize = 128;
+    const g_col = try aa.alloc(i64, n);
+    const i8_col = try aa.alloc(i64, n);
+    const i64_col = try aa.alloc(i64, n);
+    const u64_col = try aa.alloc(i128, n);
+    const fl_col = try aa.alloc(f64, n);
+    const v_col = try aa.alloc(f64, n);
+    const d9_col = try aa.alloc(i64, n);
+    const d18_col = try aa.alloc(i64, n);
+    const d38_col = try aa.alloc(i128, n);
+    const dt_col = try aa.alloc(i64, n);
+    const b_col = try aa.alloc(bool, n);
+    const s_col = try aa.alloc(spine.contract.Text, n);
+    var v_valid = [_]u64{ ~@as(u64, 0), ~@as(u64, 0) };
+    for (0..n) |i| {
+        const ki: i64 = @intCast(i);
+        g_col[i] = @intCast(i % 8);
+        i8_col[i] = @as(i64, @intCast(i % 40)) - 20;
+        i64_col[i] = 1_000_000_000_000 + @as(i64, @intCast(i % 19));
+        u64_col[i] = @as(i128, 9223372036854775808) + @as(i128, @intCast(i % 23));
+        fl_col[i] = @as(f64, @floatFromInt(i % 17)) * 0.5 - 4.0;
+        v_col[i] = switch (i % 8) {
+            0 => 1e9 + @as(f64, @floatFromInt((i / 8) % 5)) * 0.1,
+            1 => if (i == 1) std.math.nan(f64) else 0.0,
+            2 => if (i == 2) std.math.inf(f64) else 1.5,
+            3 => 99.0,
+            4 => 42.5,
+            else => @as(f64, @floatFromInt(i % 13)) + 0.25,
+        };
+        if (i % 8 == 1 and i > 1) v_valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+        if (i % 8 == 3) v_valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+        if (i % 8 == 4 and i > 4) v_valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+        d9_col[i] = ki * 13 - 500;
+        d18_col[i] = ki * 1009 - 50_000;
+        d38_col[i] = @as(i128, 12345678901234567890) + @as(i128, ki) * 977;
+        dt_col[i] = 19000 + ki;
+        b_col[i] = (i % 2) == 0;
+        s_col[i] = "x";
+    }
+    try writeRg(a, io, tmp.dir, "num.parquet", num_schema, &.{.{
+        .len = n,
+        .columns = &.{
+            .{ .data = .{ .int = g_col } },
+            .{ .data = .{ .int = i8_col } },
+            .{ .data = .{ .int = i64_col } },
+            .{ .data = .{ .wide = u64_col } },
+            .{ .data = .{ .double = fl_col } },
+            .{ .valid = &v_valid, .data = .{ .double = v_col } },
+            .{ .data = .{ .int = d9_col } },
+            .{ .data = .{ .int = d18_col } },
+            .{ .data = .{ .wide = d38_col } },
+            .{ .data = .{ .int = dt_col } },
+            .{ .data = .{ .boolean = b_col } },
+            .{ .data = .{ .bytes = s_col } },
+        },
+    }}, 32);
+
+    // Edge-case fixture matching Astra's pinned cases + (1e9 + 0.1, 1e9 + 0.2, 1e9 + 0.4) + (2,4,4,4,5,5,7,9).
+    const edge_schema: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "v", .meaning = spine.contract.Meaning.float64, .nullable = true },
+    };
+    const eg = [_]i64{ 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5 };
+    const ev = [_]f64{
+        1e16,       1e16 + 2.0,
+        1e16 + 2.0, 1e16,
+        1e200,      1e200,
+        1e200,      -1e200,
+        1e9 + 0.1,  1e9 + 0.2,
+        1e9 + 0.4,  2.0,
+        4.0,        4.0,
+        4.0,        5.0,
+        5.0,        7.0,
+        9.0,
+    };
+    try writeRg(a, io, tmp.dir, "edge.parquet", edge_schema, &.{.{
+        .len = eg.len,
+        .columns = &.{
+            .{ .data = .{ .int = @constCast(&eg) } },
+            .{ .data = .{ .double = @constCast(&ev) } },
+        },
+    }}, 4);
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            if (opts.sql) |sql| {
+                try q.initSource(alloc, .{ .sql = sql }, opts.limit, .{ .workers = opts.workers, .memory = opts.memory }, &tr, &dg);
+            } else {
+                try q.initSource(alloc, .{ .flags = opts.flags.? }, opts.limit, .{ .workers = opts.workers, .memory = opts.memory }, &tr, &dg);
+            }
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+    };
+
+    // 1. Exact edge cases across 1, 3, and 8 workers (verify JSONL matches exact rounded-once values & worker invariance).
+    const esql = try std.fmt.allocPrint(
+        a,
+        "SELECT g, var_pop(v) AS vp, var_samp(v) AS vs, stddev_pop(v) AS sp, stddev_samp(v) AS ss, variance(v) AS vr, stddev(v) AS sd FROM '{s}' GROUP BY g ORDER BY g",
+        .{p_edge},
+    );
+    defer a.free(esql);
+    const e1 = try Helpers.runSpineJsonl(a, io, .{ .sql = esql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false });
+    defer a.free(e1);
+    for ([_]usize{ 3, 8 }) |workers| {
+        const ew = try Helpers.runSpineJsonl(a, io, .{ .sql = esql, .output = null, .workers = workers, .memory = null, .explain = false, .summary = false });
+        defer a.free(ew);
+        try std.testing.expectEqualStrings(e1, ew);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, e1, "\"g\":0,\"vp\":1,\"vs\":2,\"sp\":1,\"ss\":1.4142135623730951") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e1, "\"g\":1,\"vp\":1,\"vs\":2,\"sp\":1,\"ss\":1.4142135623730951") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e1, "\"g\":2,\"vp\":0,\"vs\":0,\"sp\":0,\"ss\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e1, "\"g\":4,\"vp\":0.015555549727546728,\"vs\":0.023333324591320093,\"sp\":0.12472188952844937,\"ss\":0.1527524945502367") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e1, "\"g\":5,\"vp\":4,\"vs\":4.571428571428571,\"sp\":2,\"ss\":2.138089935299395") != null);
+
+    // 2. Worker-invariance across all numeric types, NULL/NaN/Inf, FILTER, HAVING, ORDER BY, empty, and flags.
+    const sql_cases = [_][]u8{
+        try std.fmt.allocPrint(a, "SELECT g, var_samp(v) AS vs, var_pop(v) AS vp, stddev_samp(v) AS ss, stddev_pop(v) AS sp FROM '{s}' GROUP BY g ORDER BY g", .{p_num}),
+        try std.fmt.allocPrint(a, "SELECT var_samp(i8) AS a, var_pop(i64) AS b, stddev_samp(u64) AS c, stddev_pop(fl) AS d, var_pop(d9) AS e, var_samp(d18) AS f, stddev_pop(d38) AS h FROM '{s}'", .{p_num}),
+        try std.fmt.allocPrint(a, "SELECT var_samp(v) FILTER (WHERE g = 0) AS a, stddev_pop(i8) FILTER (WHERE g < 2) AS b, var_pop(v) FILTER (WHERE g < 0) AS e FROM '{s}'", .{p_num}),
+        try std.fmt.allocPrint(a, "SELECT g, stddev(i8) AS sd FROM '{s}' GROUP BY g HAVING var_pop(i8) > 10 ORDER BY sd DESC, g", .{p_num}),
+        try std.fmt.allocPrint(a, "SELECT var_samp(v) AS vs, var_pop(v) AS vp FROM '{s}' WHERE g < 0", .{p_num}),
+    };
+    defer for (sql_cases) |sql| a.free(sql);
+    for (sql_cases) |sql| {
+        const w1 = try Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(w1);
+        for ([_]usize{ 3, 8 }) |workers| {
+            const ww = try Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = workers, .memory = null, .explain = false, .summary = false });
+            defer a.free(ww);
+            try std.testing.expectEqualStrings(w1, ww);
+        }
+    }
+
+    // Flags binding matches SQL across workers.
+    const fq: spine.FlagQuery = .{ .inputs = &.{p_edge}, .group_by = "g", .aggregate = "var_pop(v) AS vp, stddev_samp(v) AS ss" };
+    const f1 = try Helpers.runSpineJsonl(a, io, .{ .flags = fq, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false });
+    defer a.free(f1);
+    const f3 = try Helpers.runSpineJsonl(a, io, .{ .flags = fq, .output = null, .workers = 3, .memory = null, .explain = false, .summary = false });
+    defer a.free(f3);
+    try std.testing.expectEqualStrings(f1, f3);
+
+    // Refusals matching today.
+    for ([_]struct { path: []const u8, expr: []const u8, err: anyerror }{
+        .{ .path = p_num, .expr = "var_pop(*)", .err = error.StarOnlyValidInCount },
+        .{ .path = p_num, .expr = "var_samp(DISTINCT i8)", .err = error.DistinctNotSupported },
+        .{ .path = p_num, .expr = "stddev(dt)", .err = error.UnsupportedAggType },
+        .{ .path = p_num, .expr = "var_pop(b)", .err = error.UnsupportedAggType },
+        .{ .path = p_num, .expr = "stddev_samp(s)", .err = error.UnsupportedAggType },
+        .{ .path = p_int96, .expr = "var_samp(h)", .err = error.TypeMismatch },
+    }) |bc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM '{s}'", .{ bc.expr, bc.path });
+        defer a.free(sql);
+        try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false }));
+    }
+}

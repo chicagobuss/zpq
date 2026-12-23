@@ -1592,8 +1592,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
-        .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
-        .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
         .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
         .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
         .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
@@ -2868,14 +2866,17 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     diag = .{};
     try t.expectError(error.GroupKeyAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1", .aggregate = "count(*)" }, &diag));
 
-    // 6. Unbuilt aggregates remain refused by name.
+    // 6. Variance and stddev bind via flags as nullable float64.
     for ([_][]const u8{
         "var_samp(v)",
         "stddev_pop(v)",
     }) |agg_spec| {
         diag = .{};
-        try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
-        try t.expect(diag.detail == .unsupported);
+        const vb = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag);
+        const vs = vb.bound.relations[vb.bound.root.index()].schema;
+        try t.expectEqual(@as(usize, 1), vs.len);
+        try t.expect(vs[0].meaning.eql(c.Meaning.float64));
+        try t.expect(vs[0].nullable);
     }
 
     // 7. --limit attaches LP_LIMIT to SQL and reports LimitConflict when SQL already has LIMIT.
@@ -4799,4 +4800,128 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
     try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(b) AS m FROM tbl", .{}));
     diag = .{};
     try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT DISTINCT avg_state(x) AS m FROM tbl", .{}));
+}
+
+test "plan: variance and stddev bind, share one total, coerce ints and decimals, and enforce refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "u", .meaning = .{ .int = .{ .bits = 64, .signed = false } }, .nullable = true },
+            .{ .name = "v", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "fl", .meaning = .{ .float = .f32 }, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "tm", .meaning = .{ .time = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "bin", .meaning = .{ .binary = .{} }, .nullable = true },
+            .{ .name = "uu", .meaning = .uuid, .nullable = true },
+            .{ .name = "nl", .meaning = .null_only, .nullable = true },
+        };
+        const cf_schema: c.Schema = &.{.{ .name = "bad", .meaning = .int64, .nullable = true }};
+        const cf_u: []const c.Source.Unsupported = &.{
+            .{ .column = .of(0), .reason = .{ .mismatch = .{ .type = .int64, .other = 1, .other_type = .text } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "cf")) return .{
+                .name = "cf",
+                .schema = cf_schema,
+                .versions = &.{ "1", "2" },
+                .replayable = true,
+                .paths = &.{ "a.parquet", "b.parquet" },
+                .unsupported = cf_u,
+            };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // All 6 SQL names on v share 1 total; id (coerced int) shares 1 total; d9 (coerced decimal) shares 1 total;
+    // filtered v gets its own total; null_only coerces cleanly to float64.
+    const sql =
+        \\SELECT
+        \\  var_samp(v) AS vs,
+        \\  variance(v) AS vr,
+        \\  var_pop(v) AS vp,
+        \\  stddev_samp(v) AS ss,
+        \\  stddev(v) AS sd,
+        \\  stddev_pop(v) AS sp,
+        \\  var_samp(id) AS ivs,
+        \\  stddev_pop(id) AS isp,
+        \\  var_pop(d9) AS dvp,
+        \\  stddev(d9) AS dsd,
+        \\  var_samp(v) FILTER (WHERE id > 0) AS fvs,
+        \\  var_pop(nl) AS nvp
+        \\FROM tbl
+    ;
+    var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+    const out_s = bound.relations[bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 12), out_s.len);
+    for (out_s) |f| {
+        try t.expect(f.meaning.eql(c.Meaning.float64));
+        try t.expect(f.nullable);
+    }
+    const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+    var gp: ?c.GroupPlan = null;
+    for (planned.attempts[0].steps) |st| {
+        if (st.op == .group) gp = st.op.group;
+    }
+    try t.expectEqual(@as(usize, 12), gp.?.answers.len);
+    try t.expectEqual(@as(usize, 5), gp.?.totals.len);
+    for (0..6) |i| try t.expectEqual(@as(u32, 0), gp.?.answers[i].of);
+    try t.expectEqual(@as(u32, 1), gp.?.answers[6].of);
+    try t.expectEqual(@as(u32, 1), gp.?.answers[7].of);
+    try t.expectEqual(@as(u32, 2), gp.?.answers[8].of);
+    try t.expectEqual(@as(u32, 2), gp.?.answers[9].of);
+    try t.expectEqual(@as(u32, 3), gp.?.answers[10].of);
+    try t.expectEqual(@as(u32, 4), gp.?.answers[11].of);
+
+    // Flags binding works.
+    const flags = @import("meaning/flags.zig");
+    const fb = try flags.build(a, parse, .{ .inputs = &.{"tbl"}, .aggregate = "var_samp(id), variance(d38), stddev(fl), stddev_pop(u)" }, &diag);
+    const fb_bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, fb.node, fb.column_set, false);
+    const fb_s = fb_bound.relations[fb_bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 4), fb_s.len);
+    for (fb_s) |f| {
+        try t.expect(f.meaning.eql(c.Meaning.float64));
+        try t.expect(f.nullable);
+    }
+
+    // `prune` demands `.value`, so conflicting column triggers SchemaMismatch.
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT var_pop(bad) FROM cf", .{}));
+
+    // Refusals matching today's engine.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT var_pop(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT stddev(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT var_samp(v, id) FROM tbl", error.WrongArity },
+        .{ "SELECT var_samp(DISTINCT v) FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT stddev(dt) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_samp(tm) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_pop(ts) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_pop(b) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT stddev_samp(s) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT stddev_pop(bin) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_samp(uu) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT var_samp(t96) FROM tbl", error.TypeMismatch },
+        .{ "SELECT stddev_pop(t96) FROM tbl", error.TypeMismatch },
+        .{ "SELECT var_pop(iv) FROM tbl", error.TypeMismatch },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
 }

@@ -494,6 +494,11 @@ pub const Programs = struct {
     pub fn coerceWith(p: *Programs, input: c.ProgramId, to: c.Meaning, beyond: Beyond) !c.ProgramId {
         const src = p.of(input);
         if (!needsCoerce(src.field.meaning, to)) return input;
+        for (p.list.items, 0..) |existing, i| {
+            if (existing.does == .coerce and existing.does.coerce.input == input and existing.does.coerce.to.eql(to)) {
+                return .of(i);
+            }
+        }
         return p.add(.{
             .does = .{ .coerce = .{ .input = input, .from = src.field.meaning, .to = to, .beyond = beyond } },
             .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable },
@@ -1746,6 +1751,10 @@ fn coercePlain(
         },
         .float => |width| {
             const out = try a.alloc(f64, plainLen(src));
+            if (from == .null_only) {
+                @memset(out, 0);
+                return .{ .double = out };
+            }
             for (out, 0..) |*dst, i| {
                 dst.* = 0;
                 if (!c.isSet(keep, i) or !c.isSet(valid, i)) continue;

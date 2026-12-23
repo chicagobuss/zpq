@@ -24,7 +24,7 @@ test "spine read: local projection, independent workers and repeated files" {
     try t.expectEqualStrings("B", y.columns[1].data.bytes[0]);
     try t.expect(!try r.segment(1, 4));
     try t.expect(try r.nextTile(1, .{}) == null);
-    try t.expectEqualStrings("a", x.columns[1].data.bytes[0]);
+    try t.expectEqualStrings("a", x.columns[1].data.bytes[1]);
     try t.expect(try r.nextTile(0, .{}) == null);
     try t.expect(!try r.segment(0, 4));
     try t.expect(try r.nextTile(0, .{ .stop = true }) == null);

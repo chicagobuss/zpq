@@ -73,7 +73,11 @@ const Text = struct {
                     continue;
                 };
                 switch (v) {
-                    .bytes => |b| try d.out.print(a, "{x}|", .{b}),
+                    // In one file every row has 100 KB of text.
+                    .bytes => |b| if (b.len > 256)
+                        try d.out.print(a, "{d}:{x}|", .{ b.len, std.hash.Wyhash.hash(0, b) })
+                    else
+                        try d.out.print(a, "{x}|", .{b}),
                     .double => |f| try d.out.print(a, "{x}|", .{@as(u64, @bitCast(f))}),
                     inline else => |other| try d.out.print(a, "{}|", .{other}),
                 }
@@ -142,7 +146,7 @@ fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
         break :blk .{ .i128 = if (g.meta.widened(path)) |w| try decode.liftLevels(a, col, w.lift) else col };
     } else blk: {
         const all: RGSrc = .{ .bytes = f.bytes, .byte_origin = 0 };
-        break :blk try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, all, id.index(), .{}, null);
+        break :blk try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, all, id.index(), .{ .encoded = false }, null);
     };
     switch (col) {
         inline else => |c, tag| {

@@ -82,6 +82,9 @@ pub const ParquetSink = struct {
     rows: ?typed.Rows = null,
     /// Whether all bounds so far are in the order that their type defines. A copied row group has them as its file says.
     type_ordered: bool = true,
+    /// Whose row groups these are. Readers judge bounds by who wrote a file, so one that has nothing but copies from one
+    /// writer keeps its name.
+    writer: union(enum) { nobody, other: ?[]const u8, zpq } = .nobody,
 
     /// Per-attempt streaming state.
     bytes_written: usize = 0,
@@ -196,6 +199,7 @@ pub const ParquetSink = struct {
         if (self.footer_arena) |*fa| fa.deinit();
         self.footer_arena = null;
         self.out_elems = null;
+        self.writer = .nobody;
         self.lease = null;
     }
 
@@ -334,13 +338,20 @@ pub const ParquetSink = struct {
             }
         }
 
+        switch (self.writer) {
+            .nobody => {
+                const name = if (g.meta.created_by) |name| try fa.dupe(u8, name) else null;
+                self.writer = .{ .other = name };
+            },
+            .other => |name| if (!std.mem.eql(u8, name orelse "", g.meta.created_by orelse "")) {
+                self.writer = .zpq;
+            },
+            .zpq => {},
+        }
+
         // Pass 2: stream every chunk directly to the output target without buffering the row group in memory.
         try self.ensureHeader();
-        for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| {
-            try self.copyChunk(f, g, src_col, dst_col);
-            // The file will say that zpq wrote it, and that is what readers judge the old kind of bounds by.
-            schema.dropForeignDeprecatedBounds(dst_col);
-        }
+        for (src_cols, rg_clone.columns.items) |*src_col, *dst_col| try self.copyChunk(f, g, src_col, dst_col);
         const orders = if (g.meta.column_orders) |orders| orders.items else &.{};
         if (orders.len != self.leaves.len) self.type_ordered = false;
         for (orders) |order| if (order != schema.COLUMN_ORDER_TYPE_DEFINED) {
@@ -503,6 +514,7 @@ pub const ParquetSink = struct {
         try self.ensureHeader();
         for (encoded) |enc| try self.emitBytes(enc.bytes);
         self.row_groups.appendAssumeCapacity(group);
+        self.writer = .zpq;
         self.total_rows += @intCast(n);
         self.tile_rgs_encoded += 1;
     }
@@ -535,6 +547,9 @@ pub const ParquetSink = struct {
         try page_index.placeCarried(&out, self.row_groups.items);
 
         const out_elems = try self.resolvedSchema();
+        if (self.writer == .zpq) for (self.row_groups.items) |*group| {
+            for (group.columns.items) |*chunk| schema.dropForeignDeprecatedBounds(chunk);
+        };
 
         var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
         defer footer_buf_arena.deinit();
@@ -542,7 +557,10 @@ pub const ParquetSink = struct {
             .version = 2,
             .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(out_elems),
             .num_rows = self.total_rows,
-            .created_by = schema.ZPQ_CREATED_BY,
+            .created_by = switch (self.writer) {
+                .other => |name| name,
+                .nobody, .zpq => schema.ZPQ_CREATED_BY,
+            },
             .row_groups = self.row_groups,
             .column_orders = if (self.type_ordered)
                 try schema.FileMetaData.outputColumnOrders(footer_buf_arena.allocator(), self.leaves.len, null, &.{})
@@ -1798,6 +1816,52 @@ test "parquet output: raw copy rejects truncated pages and strips untrusted page
         var src_r = thrift.Reader.init(good[src_rng.start .. src_rng.start + src_rng.len]);
         _ = try schema.PageHeader.read(&src_r);
         try t.expect(hdr_r.pos < src_r.pos);
+    }
+}
+
+test "parquet output: a file of nothing but copies keeps the name of its writer, and its old kind of bounds" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out_schema = [_]C.Field{ .{ .name = "rg_id", .meaning = .int64 }, .{ .name = "tag", .meaning = .text, .nullable = true } };
+    const source = try makeTestParquet3Rgs(a, &out_schema);
+    const tile: C.Tile = .{ .len = 1, .columns = &.{ .{ .data = .{ .int = &.{7} } }, .{ .data = .{ .bytes = &.{"x"} } } } };
+    const one = "parquet-mr version 1.10.1 (build abc)";
+    const another = "parquet-cpp version 1.5.1-SNAPSHOT";
+    for ([_]struct { copied: []const ?[]const u8, tile: bool = false, name: ?[]const u8, bounds: bool }{
+        .{ .copied = &.{ one, one }, .name = one, .bounds = true },
+        .{ .copied = &.{ null, null }, .name = null, .bounds = true },
+        .{ .copied = &.{ one, another }, .name = schema.ZPQ_CREATED_BY, .bounds = false },
+        .{ .copied = &.{ null, one, one }, .name = schema.ZPQ_CREATED_BY, .bounds = false },
+        .{ .copied = &.{one}, .tile = true, .name = schema.ZPQ_CREATED_BY, .bounds = false },
+        .{ .copied = &.{}, .name = schema.ZPQ_CREATED_BY, .bounds = false },
+    }) |case| {
+        const ps = try ParquetSink.init(t.allocator, &out_schema, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        for (0..2) |_| { // the second time after an attempt that was given up
+            s.abort(s.ctx);
+            for (case.copied, 0..) |name, i| {
+                const meta = try a.create(schema.FileMetaData);
+                meta.* = try metadata.open(a, source);
+                meta.created_by = name;
+                meta.row_groups.items[i].columns.items[0].meta_data.?.statistics = .{ .min = &@as([8]u8, @splat(0)), .max = &@as([8]u8, @splat(1)) };
+                const f = try makeFrameForRg(source, meta, i);
+                var offer = f.offer;
+                offer.frame.metadata = &f.desc;
+                try s.write(s.ctx, offer);
+            }
+            if (case.tile) try s.write(s.ctx, .{ .tile = tile });
+        }
+        try s.commit(s.ctx);
+        const got = try metadata.open(a, ps.committed);
+        try t.expectEqual(case.copied.len + @intFromBool(case.tile), got.row_groups.items.len);
+        if (case.name) |name| try t.expectEqualStrings(name, got.created_by.?) else try t.expectEqual(null, got.created_by);
+        for (got.row_groups.items[0..case.copied.len]) |group| {
+            const bounds = group.columns.items[0].meta_data.?.statistics.?;
+            try t.expectEqual(case.bounds, bounds.min != null and bounds.max != null);
+        }
     }
 }
 

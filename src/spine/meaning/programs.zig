@@ -454,6 +454,16 @@ pub const Programs = struct {
         });
     }
 
+    /// The same whole number for every row.
+    pub fn constant(p: *Programs, number: i64) !c.ProgramId {
+        return p.add(.{
+            .does = .{ .value = .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = number }, .int_lit = number } } },
+            .field = .{ .name = try std.fmt.allocPrint(p.arena, "{d}", .{number}), .meaning = c.Meaning.int64 },
+            .reads = &.{},
+            .read_meanings = &.{},
+        });
+    }
+
     pub fn coerce(p: *Programs, input: c.ProgramId, to: c.Meaning) !c.ProgramId {
         return p.coerceWith(input, to, .fails);
     }
@@ -771,7 +781,8 @@ pub const Programs = struct {
         const program = p.of(id);
         return switch (program.does) {
             .column, .scalar => false,
-            .coerce, .value => true,
+            .value => |bound| bound != .literal,
+            .coerce => true,
             .condition => |filter| computes(filter, program.read_meanings),
         };
     }

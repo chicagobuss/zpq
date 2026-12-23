@@ -2248,9 +2248,18 @@ test "plan: comma joins bind in FROM order with WHERE equalities attached when t
 
     // Mixed INNER JOIN + comma and comma + EXISTS.
     _ = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja JOIN jb ON ja.ax = jb.bx, jc WHERE jb.by = jc.cy");
+    // An equality that every branch of an OR has is the key, whichever side it is written from.
+    const swapped = try Extra.bindOne(a, parse, "SELECT ja.ax FROM ja, jb WHERE (ja.ax = jb.bx AND jb.by = 1) OR (jb.bx = ja.ax AND jb.by = 2)");
+    var joins_seen: usize = 0;
+    for (swapped.relations) |relation| if (relation.does == .join) {
+        joins_seen += 1;
+        try t.expectEqual(1, relation.does.join.left_keys.len);
+    };
+    try t.expectEqual(1, joins_seen);
+
     _ = try Extra.bindOne(a, parse, "SELECT ja.ax FROM ja, jb WHERE ja.ax = jb.bx AND EXISTS (SELECT 1 FROM jc WHERE jc.cx = ja.ax)");
 
-    // Unconnected comma joins leave bind as empty-key inner joins; joins.ordered refuses them afterwards.
+    // Unconnected comma joins leave bind without a key. joins.ordered gives them one that all rows share.
     for ([_][]const u8{
         "SELECT * FROM ja, jb WHERE ja.ax = 1",
         "SELECT * FROM ja, jb",

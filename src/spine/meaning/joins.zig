@@ -10,7 +10,6 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const order = @import("../../core/expr/join_order.zig");
 const bind = @import("bind.zig");
-const Diag = @import("../../core/diag.zig").Diag;
 const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
@@ -19,11 +18,15 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
     } else return bound;
-    const out = try inOrder(arena, programs, bound);
-    for (out.relations) |relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
-        Diag.set(programs.diag, "", .{ .unsupported = .of("A join without an equality between its tables") });
-        return error.UnsupportedQuery;
+    var out = try inOrder(arena, programs, bound);
+    const relations = try arena.dupe(c.Bound.Relation, out.relations);
+    for (relations) |*relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
+        // Without an equality every row of the other side is a match, and so it is with a key that all rows share.
+        const join = &relation.does.join;
+        join.left_keys = try arena.dupe(c.ProgramId, &.{try programs.constant(1)});
+        join.right_keys = join.left_keys;
     };
+    out.relations = relations;
     return bind.narrowed(arena, programs, out);
 }
 

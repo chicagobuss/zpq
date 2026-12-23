@@ -911,13 +911,19 @@ const Binder = struct {
         }
     }
 
+    /// An inner join, with or without ON. A CROSS JOIN is one without, as a comma is.
+    fn isPlain(j: @FieldType(@FieldType(Node, "u"), "join")) bool {
+        if (j.using_columns.count != 0) return false;
+        return j.join_type == lp.LP_JOIN_INNER or (j.join_type == lp.LP_JOIN_CROSS and j.on_expr == null);
+    }
+
     fn isCommaCluster(b: *Binder, root: *Node) !bool {
         var stack: Nodes = .empty;
         try stack.append(b.arena, root);
         while (stack.pop()) |cur| {
             if (cur.kind != lp.LP_JOIN_CLAUSE) continue;
             const j = cur.u.join;
-            if (j.join_type != lp.LP_JOIN_INNER or j.using_columns.count != 0) continue;
+            if (!isPlain(j)) continue;
             if (j.on_expr == null) return true;
             try stack.append(b.arena, j.left);
             try stack.append(b.arena, j.right);
@@ -1024,15 +1030,14 @@ const Binder = struct {
     }
 
     /// Flatten a contiguous INNER join cluster containing at least one comma join (`on_expr == null`) and emit
-    /// inner joins in `FROM` order with no top projection. `joins.ordered` chooses the execution order and refuses
-    /// any join that remains without a key.
+    /// inner joins in `FROM` order with no top projection. `joins.ordered` chooses the execution order.
     fn commaJoin(b: *Binder, root: *Node, where_conj: []const *Node, used_where: []bool) !Table {
         var stack: Nodes = .empty;
         var factor_nodes: Nodes = .empty;
         var inner_on: Nodes = .empty;
         try stack.append(b.arena, root);
         while (stack.pop()) |cur| {
-            if (cur.kind == lp.LP_JOIN_CLAUSE and cur.u.join.join_type == lp.LP_JOIN_INNER and cur.u.join.using_columns.count == 0) {
+            if (cur.kind == lp.LP_JOIN_CLAUSE and isPlain(cur.u.join)) {
                 const j = try b.parts(cur.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
                 if (j.on_expr != null) try b.conjuncts(j.on_expr, &inner_on);
                 try stack.append(b.arena, j.right);
@@ -1363,7 +1368,12 @@ const Binder = struct {
             if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("A set operation in EXISTS");
             // DISTINCT doesn't change whether there is a row.
             const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct" });
-            const right = try b.from(sub.from orelse return b.unsupported("SELECT without FROM"));
+            var asks: Nodes = .empty;
+            if (sub.where != null) try b.conjuncts(sub.where, &asks);
+            // What connects the subquery's own tables joins them.
+            const used = try b.arena.alloc(bool, asks.items.len);
+            @memset(used, false);
+            const right = try b.fromWithWhere(sub.from orelse return b.unsupported("SELECT without FROM"), asks.items, used);
             for (list(sub.result_columns)) |column| {
                 const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
                 switch (expr.kind) {
@@ -1378,7 +1388,7 @@ const Binder = struct {
                 }
             }
             var on: Nodes = .empty;
-            if (sub.where != null) try b.conjuncts(sub.where, &on);
+            for (asks.items, used) |one, is_used| if (!is_used) try on.append(b.arena, one);
             return (try b.join(if (negated) .anti else .semi, table, right, on.items, &.{})).relation;
         }
         if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
@@ -2522,6 +2532,15 @@ const Binder = struct {
         return text.items;
     }
 
+    /// Two conditions with the same text ask the same. An equality asks the same from either side.
+    fn conditionText(b: *Binder, node: *Node) ![]const u8 {
+        if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return b.textOf(node);
+        const x = try b.textOf(node.u.binary.left);
+        const y = try b.textOf(node.u.binary.right);
+        const swap = std.mem.order(u8, x, y) == .gt;
+        return std.fmt.allocPrint(b.arena, "=\n{s}\n{s}", if (swap) .{ y, x } else .{ x, y });
+    }
+
     fn same(b: *Binder, x: *Node, y: *Node) !bool {
         return std.mem.eql(u8, try b.textOf(x), try b.textOf(y));
     }
@@ -2572,7 +2591,7 @@ const Binder = struct {
             var all: Nodes = .empty;
             try b.conjuncts(branch, &all);
             own.* = .empty;
-            for (all.items) |one| try own.put(b.arena, try b.textOf(one), one);
+            for (all.items) |one| try own.put(b.arena, try b.conditionText(one), one);
             // By itself a condition is asked of more rows, also of some that no other table matches. It mustn't fail there.
             if (n == 0) for (own.keys(), own.values()) |text, one| {
                 if (try tree.neverFails(one)) try common.append(b.arena, text);

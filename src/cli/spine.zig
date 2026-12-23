@@ -648,7 +648,9 @@ test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
 
     const sql_cartesian = try std.fmt.allocPrint(a, "SELECT a.ax FROM '{s}' a, '{s}' b WHERE a.ax = 10", .{ a_path, b_path });
     defer a.free(sql_cartesian);
-    try std.testing.expectError(error.UnsupportedQuery, runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag));
+    const out_cartesian = try runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag);
+    defer a.free(out_cartesian);
+    try std.testing.expectEqualStrings("{\"ax\":10}\n{\"ax\":10}\n", out_cartesian);
 
     // 4. INNER and LEFT JOIN ... USING including SELECT * and qualified/unqualified key refs.
     const sql_using_star = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });

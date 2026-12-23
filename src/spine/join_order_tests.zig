@@ -186,6 +186,56 @@ test "join order: a key made of two tables leaves everything as it is written" {
     );
 }
 
+test "join: without an equality every row of the other table is a match" {
+    const a: Table = .{ .name = "a", .k = &.{ 2, 1, 3 }, .v = &.{ 10, 20, 99 } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 2 }, .v = &.{ 5, 15, 25 } };
+    const of_c: Table = .{ .name = "c", .k = &.{ 2, 9 }, .v = &.{ 1, 1 } };
+    const tables: []const Table = &.{ a, b, of_c };
+    for ([_][2][]const u8{
+        // The larger table is read here too.
+        .{ "SELECT c.k, b.v FROM $c CROSS JOIN $b", "2:5 9:5 2:15 9:15 2:25 9:25 " },
+        .{ "SELECT c.k, b.v FROM $c, $b WHERE b.v > 5 AND c.k > 2", "9:15 9:25 " },
+        .{ "SELECT c.k, b.v FROM $c JOIN $b ON c.k < b.v AND b.k = 1", "2:5 " },
+        .{ "SELECT a.v AS k, b.v FROM $a LEFT JOIN $b ON a.v < b.v", "10:15 10:25 20:25 99:null " },
+        .{ "SELECT a.v AS k, b.v FROM $a LEFT JOIN $b ON b.v > 99", "10:null 20:null 99:null " },
+        // One table that nothing connects, beside an outer join.
+        .{ "SELECT b.v AS k, c.v FROM $a CROSS JOIN $b LEFT JOIN $c ON a.k = c.k WHERE a.v < 99", "5:1 15:1 25:1 5:null 15:null 25:null " },
+        // The key stands in one branch only. In the second query it stands in both, once from either side.
+        .{ "SELECT a.v AS k, b.v FROM $a, $b WHERE (a.k = b.k AND b.v = 15) OR (b.v = 5 AND a.v < 99)", "10:5 10:15 20:5 " },
+        .{ "SELECT a.v AS k, b.v FROM $a, $b WHERE (a.k = b.k AND a.v = 10) OR (b.k = a.k AND b.v = 5)", "10:15 10:25 20:5 " },
+        // Whether there is a row at all, one that is smaller, and one of two tables that belong together.
+        .{ "SELECT k, v FROM $c WHERE EXISTS (SELECT 1 FROM $b WHERE b.v > 20)", "2:1 9:1 " },
+        .{ "SELECT k, v FROM $c WHERE EXISTS (SELECT 1 FROM $b WHERE b.v > 99)", "" },
+        .{ "SELECT k, v FROM $c WHERE NOT EXISTS (SELECT 1 FROM $b WHERE b.v > 99)", "2:1 9:1 " },
+        .{ "SELECT k, v FROM $a WHERE EXISTS (SELECT 1 FROM $b WHERE b.v = 15 AND b.v < a.v)", "1:20 3:99 " },
+        .{ "SELECT k, v FROM $a WHERE NOT EXISTS (SELECT 1 FROM $b WHERE b.v = 15 AND b.v < a.v)", "2:10 " },
+        .{ "SELECT k, v FROM $a WHERE EXISTS (SELECT 1 FROM $b, $c WHERE b.k = a.k AND c.k = b.k)", "2:10 " },
+        .{ "SELECT k, v FROM $a WHERE NOT EXISTS (SELECT 1 FROM $b, $c WHERE b.k = a.k AND c.k = b.k)", "1:20 3:99 " },
+        .{ "SELECT count(*) AS k, sum(b.v) AS v FROM $a CROSS JOIN $b WHERE b.v > 99", "0:null " },
+        .{ "SELECT count(*) AS k, sum(b.v) AS v FROM $a CROSS JOIN $b", "9:135 " },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(t.allocator);
+        var rows = std.mem.tokenizeScalar(u8, case[1], ' ');
+        while (rows.next()) |row| {
+            const k, const v = std.mem.cutScalar(u8, row, ':').?;
+            try want.print(t.allocator, "{{\"k\":{s},\"v\":{s}}}\n", .{ k, v });
+        }
+        try expect(tables, case[0], want.items);
+    }
+}
+
+test "join: without an equality there are many more rows than a tile holds" {
+    var keys: [3000]i64 = undefined;
+    for (&keys, 1..) |*key, i| key.* = @intCast(i);
+    const many: Table = .{ .name = "a", .k = &keys, .v = &keys };
+    const few: Table = .{ .name = "b", .k = keys[0..70], .v = keys[0..70] };
+    try expect(&.{ many, few }, "SELECT count(*) AS n, sum(a.v) AS s, sum(b.v) AS u FROM $a, $b", "{\"n\":210000,\"s\":315105000,\"u\":7455000}\n");
+    try expect(&.{ many, few }, "SELECT count(*) AS n, min(a.v) AS s FROM $a, $b WHERE a.v < b.v", "{\"n\":2415,\"s\":1}\n");
+    try expect(&.{ many, few }, "SELECT a.k, b.k AS v FROM $a CROSS JOIN $b LIMIT 2 OFFSET 100000", "{\"k\":1429,\"v\":41}\n{\"k\":1429,\"v\":42}\n");
+}
+
 test "join order: the sizes of tables have no say in whether a query fails" {
     const most = std.math.maxInt(i64);
     const a: Table = .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ most, 1 } };

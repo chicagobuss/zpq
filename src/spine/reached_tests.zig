@@ -7,7 +7,7 @@ const query = @import("query.zig");
 const shapes = @import("shapes.zig");
 const Settings = @import("choose.zig").Settings;
 
-const Case = struct {
+pub const Case = struct {
     sql: []const u8,
     /// What DuckDB says.
     answer: []const u8,
@@ -23,7 +23,7 @@ const Case = struct {
     tries: usize = 1,
 };
 
-const Reached = union(enum) {
+pub const Reached = union(enum) {
     by: Case,
     /// No query gets there yet, and why.
     not_yet: []const u8,
@@ -32,7 +32,7 @@ const Reached = union(enum) {
 const F = "'ci/fixtures/parquet/";
 const T = "'src/engine/rebuild/testdata/seven/";
 
-fn reached(path: shapes.Path) Reached {
+pub fn reached(path: shapes.Path) Reached {
     const no_codes = "only GROUP BY gets its keys as codes";
     return switch (path) {
         .group_by_key => .{ .by = .{
@@ -379,7 +379,7 @@ fn reached(path: shapes.Path) Reached {
     };
 }
 
-fn answer(a: std.mem.Allocator, case: Case) ![]const u8 {
+pub fn answer(a: std.mem.Allocator, case: Case) ![]const u8 {
     const settings: Settings = .{ .workers = case.workers, .memory = case.memory, .all_workers = true };
     const what = case.written orelse return lines(a, case.sql, settings);
     var tmp = t.tmpDir(.{});

@@ -14,6 +14,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const spawn = @import("../core/spawn.zig");
 const ledger = @import("../core/ledger.zig");
+const blocking = @import("../core/blocking.zig");
 const stored = @import("stored.zig");
 
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
@@ -251,10 +252,14 @@ const Phase = struct {
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
     /// so this error doesn't go by segment: it always counts.
     unwritten: ?anyerror = null,
+    /// A sink gets one offer at a time. The keeper decides whether they come in order: rows do, whole row groups say
+    /// themselves where they belong.
+    writing: std.Io.Mutex = .init,
 
-    /// The keeper sees to it that one worker at a time gets here.
     fn publish(p: *Phase, offer: c.Offer) !void {
         const a = p.output orelse return error.OutputBeforeLastPhase;
+        p.writing.lockUncancelable(blocking.io);
+        defer p.writing.unlock(blocking.io);
         a.query.published = true;
         a.sink.write(a.sink.ctx, offer) catch |err| {
             p.unwritten = err;

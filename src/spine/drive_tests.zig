@@ -783,13 +783,14 @@ test "rows that are out stay out, and the next attempt writes only what comes af
                 try std.testing.expectEqual(3, bench.last_steps);
             }
         };
-        // It has to be certain that they are the same rows: the plan says so, and the source has a known version.
+        // It has to be certain that they are the same rows: the plan says so, and the source has a known version. Without
+        // a version none of these can follow another, and only the last is run. Nothing is left if that one fails.
         const other = [_]c.Attempt{ attemptOf(in_order, workers, &.{.{ .reason = .capacity, .target = 1 }}), attempts[2] };
         for ([_]usize{ 0, 4 }) |first| for ([_]bool{ true, false }) |promised| {
             var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .runs_out_after = &.{first} };
             if (promised) bench.sources = &unpinned;
             bench.out.staged = staged;
-            const want: anyerror![]const i64 = if (first > 0 and !staged) error.OutOfMemory else all;
+            const want: anyerror![]const i64 = if (!staged and (promised or first > 0)) error.OutOfMemory else all;
             try often(&bench, if (promised) &attempts else &other, want);
         };
         // What fails in the middle of a write leaves nothing to go on from, unless all of it can be taken back.
@@ -851,6 +852,7 @@ test "whether an answer fits the limit doesn't depend on which segment was read 
         bench = .{ .disk = bench.disk, .sources = case.sources, .out = case.out };
         bench.disk.finished_early = 0;
         attempts = .{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
+        for (&attempts) |*one| one.budget.peak = case.limit;
         try often(&bench, &attempts, &.{28});
         try std.testing.expectEqual(@as(usize, if (case.ahead_before) 2 else slow), bench.disk.finished_early);
     };

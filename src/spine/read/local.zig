@@ -12,7 +12,7 @@ const Worker = struct {
     scratch: Arena,
     n: usize = 0,
     from: usize = 0,
-    offered: bool = false,
+    offered: bool = true,
 };
 const Local = struct {
     arena: Arena,
@@ -21,6 +21,7 @@ const Local = struct {
     workers: []Worker = &.{},
     plan: C.ReadPlan,
     initial: C.Feedback,
+    paused: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
 
     fn get(ctx: *anyopaque) *Local {
@@ -28,6 +29,11 @@ const Local = struct {
     }
     fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
         const r = get(ctx);
+        if (r.paused.load(.acquire)) {
+            _ = r.workers[id].scratch.reset(.free_all);
+            r.workers[id].offered = true;
+            return true;
+        }
         if (n >= r.pieces.len or r.closed.load(.acquire)) return false;
         const w = &r.workers[id];
         const p = &r.pieces[n];
@@ -43,21 +49,23 @@ const Local = struct {
         const r = get(ctx);
         const w = &r.workers[id];
         _ = w.scratch.reset(.free_all);
-        if (fb.stop) return null;
-        if (r.closed.load(.acquire) or fb.serial or w.offered) return null;
+        const done = w.offered;
+        w.offered = true;
+        if (fb.stop or done or r.closed.load(.acquire) or r.paused.load(.acquire)) return null;
         const p = &r.pieces[w.n];
         if (p.csv) |b| {
             if (w.from == b.rows) return null;
             try p.file.map.intact(p.file.path);
-            w.offered = true;
             return try b.offer(w.scratch.allocator(), r.plan, w.from);
         }
         const g = p.group;
         if (w.from == g.rg.num_rows or g.skip(r.plan.key, r.initial) or g.skip(r.plan.key, fb)) return null;
         try p.file.map.intact(p.file.path);
-        w.offered = true;
         const bytes = p.file.map.bytes[g.bytes.start..][0..g.bytes.len];
         return try g.offer(w.scratch.allocator(), r.plan, bytes, w.n, w.from, if (fb.text_keys != null) fb else r.initial);
+    }
+    fn pause(ctx: *anyopaque, on: bool) void {
+        get(ctx).paused.store(on, .release);
     }
     fn close(ctx: *anyopaque) void {
         get(ctx).closed.store(true, .release);
@@ -110,5 +118,5 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
     }
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
-    return .{ .ctx = r, .vtable = &.{ .segment = Local.segment, .nextTile = Local.next, .close = Local.close, .deinit = Local.deinit } };
+    return .{ .ctx = r, .vtable = &.{ .segment = Local.segment, .nextTile = Local.next, .pause = Local.pause, .close = Local.close, .deinit = Local.deinit } };
 }

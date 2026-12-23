@@ -17,10 +17,17 @@ test "spine read: local projection, resume, pause, independent workers and repea
     try t.expect(try r.segment(1, 2, 0));
     const y = (try r.nextTile(1, .{})).?.tile;
     try t.expectEqualStrings("B", y.columns[1].data.text[0]);
-    try t.expect(try r.nextTile(1, .{ .serial = true }) == null);
+    r.pause(true);
+    try t.expect(try r.segment(1, 4, 0));
+    try t.expect(try r.nextTile(1, .{}) == null);
     try t.expectEqualStrings("a", x.columns[1].data.text[0]);
     try t.expect(try r.nextTile(0, .{}) == null);
+    r.pause(false);
     try t.expect(!try r.segment(0, 4, 0));
+    try t.expectError(error.BadCursor, r.segment(0, 0, 4));
+    try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
+    r.close();
+    try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
     r.close();
 }
 test "spine read: dictionary, definition levels, raw bytes and bad footer" {
@@ -54,4 +61,15 @@ test "spine read: text candidate holes preserve the physical cursor" {
     const tile = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(3, tile.first + tile.len);
     try t.expectEqual(2, tile.keep[0]);
+}
+
+test "spine read: code requests allow plain fallback" {
+    const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
+    const r = try read.open(null, lease, src, .{ .source = 0, .columns = &.{0}, .mode = .codes }, 1, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0, 0));
+    const col = (try r.nextTile(0, .{})).?.tile.columns[0];
+    try t.expect(col.data == .int);
+    try t.expectEqual(-32767, col.data.int[1]);
 }

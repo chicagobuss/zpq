@@ -274,13 +274,22 @@ pub fn retain(f: C.Frame, a: A) !C.Frame {
 pub fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
     const def = levels orelse return &.{};
     if (def.len != n) return error.BadColumn;
-    if (n == 0 or std.mem.min(u32, def) >= present) return &.{};
-    const bits = try a.alloc(u64, (n + 63) / 64);
-    for (bits, 0..) |*word, k| {
-        word.* = 0;
-        for (def[k * 64 .. @min(n, (k + 1) * 64)], 0..) |d, i| {
-            word.* |= @as(u64, @intFromBool(d >= present)) << @intCast(i);
+    const Lanes = @Vector(64, u32);
+    var bits: []u64 = &.{};
+    for (0..(n + 63) / 64) |k| {
+        const rest = def[k * 64 ..];
+        var some: [64]u32 = @splat(0);
+        const all = rest.len >= 64;
+        if (!all) @memcpy(some[0..rest.len], rest);
+        const lanes: Lanes = if (all) rest[0..64].* else some;
+        const word: u64 = @bitCast(lanes >= @as(Lanes, @splat(present)));
+        if (bits.len == 0) {
+            // The first with a NULL in it. Before it there was none.
+            if (@popCount(word) == @min(64, rest.len)) continue;
+            bits = try a.alloc(u64, (n + 63) / 64);
+            @memset(bits[0..k], ~@as(u64, 0));
         }
+        bits[k] = word;
     }
     return bits;
 }

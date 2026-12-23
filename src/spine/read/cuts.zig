@@ -115,24 +115,36 @@ fn both(keep: []u64, more: []u64) []u64 {
     return keep;
 }
 
+/// A NULL's lane can hold anything, a code too that no dictionary has.
 fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64 {
     const bits = try a.alloc(u64, (len + 63) / 64);
-    @memset(bits, 0);
-    // A dictionary's entries are tested once each, not once per row.
-    const entries: ?[]const u64 = switch (col.data) {
-        .dictionary => |d| try match(a, d.values, &.{}, keys),
-        inline .boolean, .int, .wide, .double, .bytes => |v, tag| blk: {
+    switch (col.data) {
+        // A dictionary's entries are tested once each, not once per row.
+        .dictionary => |d| {
+            const hits = try match(a, d.values, &.{}, keys);
+            const entries: u32 = switch (d.values) {
+                inline else => |all| @intCast(all.len),
+            };
+            // One more, for the codes that aren't in it.
+            const hit = try a.alloc(u8, entries + 1);
+            for (hit[0..entries], 0..) |*h, i| h.* = @intFromBool(C.isSet(hits, i));
+            hit[entries] = 0;
+            for (bits, 0..) |*word, k| {
+                word.* = 0;
+                for (d.codes[k * 64 .. @min(len, (k + 1) * 64)], 0..) |code, i|
+                    word.* |= @as(u64, hit[@min(code, entries)]) << @intCast(i);
+            }
+        },
+        inline .boolean, .int, .wide, .double, .bytes => |v, tag| {
             const hits = try match(a, @unionInit(C.Plain, @tagName(tag), v), col.valid, keys);
-            @memcpy(bits, hits);
-            break :blk null;
+            @memcpy(bits, hits[0..bits.len]);
         },
         .omitted => return error.BadColumn,
+    }
+    if (col.valid.len > 0) for (bits, col.valid[0..bits.len]) |*word, valid| {
+        word.* = (word.* & valid) | if (keep_null) ~valid else 0;
     };
-    for (0..len) |i| if (!C.isSet(col.valid, i)) {
-        if (keep_null) set(bits, i);
-    } else if (entries) |hits| {
-        if (C.isSet(hits, col.data.dictionary.codes[i])) set(bits, i);
-    };
+    if (len % 64 > 0) bits[bits.len - 1] &= (@as(u64, 1) << @intCast(len % 64)) - 1;
     return bits;
 }
 

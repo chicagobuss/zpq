@@ -180,6 +180,48 @@ test "spine read: keys the plan waited for keep their rows in values and codes a
     }
 }
 
+test "spine read: every lane is asked by itself, however many there are and whatever a NULL holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.of(7)},
+        .cuts = &.{.{ .keys_of = .{ .producer = .of(1), .column = .of(7) } }},
+    };
+    var random: std.Random.DefaultPrng = .init(7);
+    const r = random.random();
+    const entries: []const i64 = &.{ 40, 10, 30, 20, 50 };
+    for ([_]usize{ 1, 63, 64, 65, 200 }) |len| for ([_]bool{ false, true }) |keep_null| for (0..3) |nulls| {
+        const values = try a.alloc(i64, len);
+        const coded = try a.alloc(u32, len);
+        const valid = try a.alloc(u64, (len + 63) / 64);
+        // What the bits after the last lane say means nothing.
+        for (valid) |*word| word.* = if (nulls == 0) 0 else r.int(u64);
+        for (values, coded, 0..) |*v, *code, i| {
+            code.* = r.uintLessThan(u32, entries.len);
+            v.* = entries[code.*];
+            if (nulls > 0 and !C.isSet(valid, i)) code.* = if (r.boolean()) std.math.maxInt(u32) else entries.len;
+        }
+        const bits: []const u64 = if (nulls == 0) &.{} else valid;
+        const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .int = &.{ 10, 25, 40 } } }, .keep_null = keep_null } }};
+        for ([_]C.Column{
+            .{ .valid = bits, .data = .{ .int = values } },
+            .{ .valid = bits, .data = .{ .dictionary = .{ .values = .{ .int = entries }, .codes = coded } } },
+        }) |col| {
+            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys);
+            for (values, 0..) |v, i| {
+                const want = if (C.isSet(bits, i)) v == 10 or v == 40 else keep_null;
+                try std.testing.expectEqual(want, C.isSet(keep, i));
+            }
+            var count: usize = 0;
+            for (keep) |word| count += @popCount(word);
+            for (0..len) |i| count -= @intFromBool(C.isSet(keep, i));
+            try std.testing.expectEqual(0, count);
+        }
+    };
+}
+
 test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 modern bounds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

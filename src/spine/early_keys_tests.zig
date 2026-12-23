@@ -1,0 +1,183 @@
+//! A reader that asks a join's other side in the place of the probe: the same rows as from one that can't, and no key is
+//! asked for twice.
+const std = @import("std");
+const t = std.testing;
+const query = @import("query.zig");
+const shapes = @import("shapes.zig");
+const counts = @import("read/counts.zig");
+
+const file = "ci/fixtures/parquet/dictionary_fallback.parquet";
+const rows = 6000;
+
+/// `k` in row `id` of the file: in the first of two row groups partly in plain pages, in the second all in a dictionary.
+fn kOf(id: usize) ?usize {
+    if (id % 7 == 0) return null;
+    return 2 * (if (id < 3000) id else id % 50);
+}
+
+const Case = struct {
+    /// After SELECT id, k FROM {s} WHERE. `{k}` is the Parquet file, also where the other side is read from.
+    where: []const u8,
+    first: *const fn (usize) bool,
+    /// What each probe lets through of the rows it is asked for, in order.
+    probes: []const *const fn (usize) bool,
+    /// With no key at all there is no row group to read.
+    unread: bool = false,
+};
+
+const Of = struct {
+    fn all(_: usize) bool {
+        return true;
+    }
+    fn none(_: usize) bool {
+        return false;
+    }
+    fn after100(id: usize) bool {
+        return id > 100;
+    }
+    /// The even numbers below 1000 but for those of multiples of 7: `k` of the first 500 rows.
+    fn early(id: usize) bool {
+        const k = kOf(id) orelse return false;
+        return k < 1000 and k / 2 % 7 != 0;
+    }
+    fn notEarly(id: usize) bool {
+        return kOf(id) != null and !early(id);
+    }
+    fn missing(id: usize) bool {
+        return !early(id);
+    }
+    fn lowOfFive(id: usize) bool {
+        return id % 5 < 3;
+    }
+};
+
+fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = workers, .memory = memory, .all_workers = true }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return out.written();
+}
+
+test "spine read: a probe that the reader asked for isn't asked again, and any other is" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The same rows from a reader that can't ask for keys.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.writeAll("id,k\n");
+    for (0..rows) |id| {
+        if (kOf(id)) |k| try text.writer.print("{d},{d}\n", .{ id, k }) else try text.writer.print("{d},\n", .{id});
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.csv", .data = text.written() });
+    const csv = try tmp.dir.realPathFileAlloc(t.io, "f.csv", a);
+
+    for ([_]Case{
+        // The second key is worked out, so the reader can ask only for the first.
+        .{
+            .where = "id > 100 AND k IN (SELECT k FROM {k} WHERE id < 500) " ++
+                "AND id % 5 IN (SELECT id FROM {k} WHERE id < 3)",
+            .first = Of.after100,
+            .probes = &.{ Of.early, Of.lowOfFive },
+        },
+        .{ .where = "k IN (SELECT k FROM {k} WHERE id < 500)", .first = Of.all, .probes = &.{Of.early} },
+        .{ .where = "k IN (SELECT id FROM {k} WHERE id < 0)", .first = Of.all, .probes = &.{Of.none}, .unread = true },
+        // A NULL among the others leaves every answer open, and with no others at all even NULL isn't among them.
+        .{ .where = "k NOT IN (SELECT k FROM {k} WHERE id < 500)", .first = Of.all, .probes = &.{Of.none} },
+        .{ .where = "k NOT IN (SELECT id FROM {k} WHERE id < 0)", .first = Of.all, .probes = &.{Of.all} },
+        .{
+            .where = "k NOT IN (SELECT k FROM {k} WHERE id < 500 AND k IS NOT NULL)",
+            .first = Of.all,
+            .probes = &.{Of.notEarly},
+        },
+        .{
+            .where = "id > 100 AND NOT EXISTS (SELECT 1 FROM {k} b WHERE b.k = a.k AND b.id < 500)",
+            .first = Of.after100,
+            .probes = &.{Of.missing},
+        },
+    }) |case| for ([_][]const u8{ file, csv }) |path| {
+        const other = try std.fmt.allocPrint(a, "'{s}'", .{file});
+        const where = try std.mem.replaceOwned(u8, a, case.where, "{k}", other);
+        const sql = try std.fmt.allocPrint(a, "SELECT id, k FROM '{s}' a WHERE {s} ORDER BY id", .{ path, where });
+        errdefer std.debug.print("{s}\n", .{sql});
+        var want: std.Io.Writer.Allocating = .init(a);
+        var asked: usize = 0;
+        for (0..rows) |id| {
+            if (!case.first(id)) continue;
+            const stays = for (case.probes) |lets| {
+                asked += 1;
+                if (!lets(id)) break false;
+            } else true;
+            if (!stays) continue;
+            // `k` was asked for and goes out too: as codes at first, then from plain pages, and with NULLs.
+            if (kOf(id)) |k| {
+                try want.writer.print("{{\"id\":{d},\"k\":{d}}}\n", .{ id, k });
+            } else try want.writer.print("{{\"id\":{d},\"k\":null}}\n", .{id});
+        }
+        for ([_]usize{ 1, 4 }) |workers| for ([_]?usize{ null, 64 << 20 }) |memory| {
+            _ = counts.take(.keys_asked);
+            try t.expectEqualStrings(want.written(), try run(a, sql, workers, memory));
+            try t.expectEqual(path.ptr == csv.ptr or case.unread, counts.take(.keys_asked) == 0);
+            // NOT IN knows without looking what becomes of a NULL, and of any row if there is nothing or a NULL.
+            const looked = shapes.rowsBy(.join_passes_on);
+            const all = !case.unread and std.mem.indexOf(u8, sql, "NOT IN") == null;
+            if (all) try t.expectEqual(asked, looked) else try t.expect(looked <= asked);
+        };
+    };
+}
+
+test "spine read: a dictionary without any of a join's keys rules its row group out, whoever asks for them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // No `k` is odd. Only the second row group has all of them in its dictionary.
+    const sql = "SELECT id, k FROM '" ++ file ++ "' WHERE k IN (SELECT id FROM '" ++ file ++ "' WHERE id < 90 AND id % 2 = 1)";
+    for ([_]usize{ 1, 4 }) |workers| {
+        _ = counts.take(.ruled_out_by_dictionary);
+        _ = counts.take(.keys_asked);
+        try t.expectEqualStrings("", try run(arena.allocator(), sql, workers, null));
+        try t.expectEqual(1, counts.take(.ruled_out_by_dictionary));
+        try t.expect(counts.take(.keys_asked) > 0);
+    }
+}
+
+test "spine read: each arm of a UNION ALL asks with its own lookup" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sql = "SELECT count(*) AS n, sum(k) AS s FROM (SELECT id, k FROM '" ++ file ++ "' UNION ALL SELECT k, id FROM '" ++
+        file ++ "') u (id, k) WHERE k IN (SELECT id FROM '" ++ file ++ "' WHERE id < 90)";
+    var n: usize = 0;
+    var sum: usize = 0;
+    for (0..rows) |id| {
+        if (kOf(id)) |k| if (k < 90) {
+            n += 1;
+            sum += k;
+        };
+        if (id < 90) {
+            n += 1;
+            sum += id;
+        }
+    }
+    const want = try std.fmt.allocPrint(a, "{{\"n\":{d},\"s\":{d}}}\n", .{ n, sum });
+    for ([_]usize{ 1, 4 }) |workers| try t.expectEqualStrings(want, try run(a, sql, workers, null));
+}
+
+test "spine read: a row that a join leaves out still fails where a step before the join does" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `x` can't be worked out for row 4000, and that row has no partner.
+    for ([_][]const u8{ "x", "id" }) |key| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM (SELECT id, 1 // (id - 4000) AS x FROM '{s}') a " ++
+            "WHERE {s} IN (SELECT id FROM '{s}' WHERE id < 3)", .{ file, key, file });
+        errdefer std.debug.print("{s}\n", .{sql});
+        _ = counts.take(.keys_asked);
+        const got = run(a, sql, 1, null);
+        if (std.mem.eql(u8, key, "x")) try t.expectError(error.DivisionByZero, got) else _ = got catch {};
+        try t.expectEqual(0, counts.take(.keys_asked));
+    }
+}

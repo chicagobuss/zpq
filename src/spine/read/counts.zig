@@ -7,6 +7,8 @@ pub const What = enum {
     footer_entries,
     /// Row groups that no tile was made of, because a dictionary has none of the wanted values.
     ruled_out_by_dictionary,
+    /// Tiles whose rows were looked up in the other side of a join.
+    keys_asked,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

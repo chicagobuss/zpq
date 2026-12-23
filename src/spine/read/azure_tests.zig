@@ -167,7 +167,7 @@ const Dump = struct {
         src: C.Source,
         p: C.ReadPlan,
     ) !void {
-        const r = try read.open(ctx, lease, src, p, 1, &.{}, none);
+        const r = try read.open(ctx, lease, src, p, 1, &.{}, none, .{});
         defer r.deinit();
         defer r.close();
         var n: usize = 0;
@@ -273,7 +273,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         p.columns = &.{};
         const before_heads = f.server.heads;
         const before_gets = f.server.gets;
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{}, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{}, none, .{});
         defer r.deinit();
         defer r.close();
         try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
@@ -295,7 +295,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     // Cuts leave row groups 2..5: exactly 4 data GETs.
     {
         const all = [_]C.Cut{ within(7986, null), within(null, 11), within(7988, null) };
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, plan(8), 1, &all, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, plan(8), 1, &all, none, .{});
         defer r.deinit();
         defer r.close();
         const before = f.requests();
@@ -317,7 +317,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         var p = plan(1);
         p.window.jobs = 1;
         p.best_first = .{ .column = .of(0), .direction = .desc, .nulls = .last };
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts, none, .{});
         defer r.deinit();
         defer r.close();
         const before = f.requests();
@@ -373,7 +373,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     pf.columns = &.{ .of(1), .of(0) };
     pf.cuts = &cuts;
     pf.filter = .{ .program = .of(9), .reads = &.{.of(0)}, .only = &.{.of(0)}, .implied = true };
-    const rf = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, pf, 1, &cuts, all_pass);
+    const rf = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, pf, 1, &cuts, all_pass, .{});
     defer rf.deinit();
     defer rf.close();
     for (0..8) |g| {
@@ -485,7 +485,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         var src = try read.describe(&f.transport, a, t.allocator, az_url);
         src.opened = null;
         try f.server.putBlob("ctr", "obj", "", null);
-        try t.expectError(error.SourceChanged, read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(2), 1, &.{}, none));
+        try t.expectError(error.SourceChanged, read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(2), 1, &.{}, none, .{}));
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
     }
 }
@@ -538,7 +538,7 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
     try t.expectEqual(@as(u32, 2), f.server.gets);
 
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
-    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none);
+    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
     defer r.deinit();
     defer r.close();
     try t.expectEqual(@as(u32, 3), f.requests());
@@ -556,14 +556,14 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
 
     // Open without cached footers sends described ETag on HEAD (0 payload bytes on 412).
     src.opened = null;
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
     try t.expectEqual(before_bytes, f.server.get_bytes);
 
     // Server ignoring If-Match still fails with SourceChanged via ETag verification.
     f.server.lock();
     f.server.ignore_if_match = true;
     f.server.unlock();
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
     f.server.lock();
     f.server.ignore_if_match = false;
     f.server.unlock();
@@ -930,7 +930,7 @@ test "spine azure: running out of memory, what a read needs, and tile lending ba
             }
         };
         for ([_]usize{ one * 2, one * 100 }, [_]bool{ true, false }) |free, waits| {
-            const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{}, none);
+            const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{}, none, .{});
             defer r.deinit();
             defer r.close();
             for (0..2) |w| try t.expect(try r.segment(w, w));

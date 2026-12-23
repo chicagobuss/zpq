@@ -120,6 +120,7 @@ pub const Asking = struct {
         const asked: C.Tile = .{ .columns = keys, .len = len, .keep = keep };
         var from: usize = 0;
         while (R.nextBlock(asked, &from, &a.room)) |lanes| {
+            mark(.join_passes_on, lanes.each.len);
             a.finder.find(.keys, lanes, &a.hits);
             const hits = a.hits.lanes[0..a.hits.len];
             // `nextBlock` never comes back to a lane that it has been to.
@@ -138,7 +139,14 @@ pub fn start(step: C.Step, products: []const C.Product, lease: C.Lease, workers:
     const a = lease.allocator;
     const s = try a.create(Keep);
     errdefer a.destroy(s);
-    s.* = .{ .a = a, .keys = plan.keys, .evaluator = evaluator, .bytes = lease.bytes, .workers = try a.alloc(Keep.Worker, workers) };
+    s.* = .{
+        .a = a,
+        .step = keep.step,
+        .keys = plan.keys,
+        .evaluator = evaluator,
+        .bytes = lease.bytes,
+        .workers = try a.alloc(Keep.Worker, workers),
+    };
     for (s.workers) |*w| w.* = .{
         .shared = s,
         .asking = .init(a, keys, keep.when, workers, lease.bytes),
@@ -150,6 +158,7 @@ pub fn start(step: C.Step, products: []const C.Product, lease: C.Lease, workers:
 const Keep = struct {
     const Reply = stage.Reply(@This());
     a: Allocator,
+    step: ?C.StepId,
     keys: []const C.ProgramId,
     evaluator: C.Evaluator,
     bytes: usize,
@@ -161,15 +170,23 @@ const Keep = struct {
         /// The keys and the `keep` of the last tile.
         scratch: Scratch,
 
+        pub fn lookup(w: *Worker) C.Lookup {
+            return w.asking.lookup();
+        }
+
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.shared;
+            if (s.step) |own| if (std.mem.indexOfScalar(C.StepId, input.asked, own) != null) {
+                var out = input;
+                out.passed_filter = null;
+                return .{ .output = .{ .tile = out } };
+            };
             w.scratch.clear();
             const a = w.scratch.allocator();
             const keys = try a.alloc(C.Column, s.keys.len);
             for (keys, s.keys) |*key, program| key.* = try s.evaluator.eval(program, input, .{ .allocator = a, .bytes = s.bytes });
             const stay: Bits = try .of(a, input);
             try w.asking.ask(keys, input.len, input.segment, stay.words);
-            mark(.join_passes_on, input.len);
             var out = input;
             out.passed_filter = null;
             out.keep = stay.keep(input.len) orelse return .{};

@@ -66,6 +66,10 @@ pub const Tiles = struct {
     /// What evaluates the plan's filter, and the bytes it may take.
     evaluator: C.Evaluator,
     bytes: usize,
+    /// What to ask with for each of the plan's tests. Without them those are left to their steps.
+    lookups: []const C.Lookup = &.{},
+    /// How many segments the arms before this one had.
+    before: u64 = 0,
     /// The tile that was looked for last, undivided.
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
 
@@ -92,6 +96,12 @@ pub const Tiles = struct {
         t.close();
         t.pages.deinit();
         t.group.deinit();
+    }
+
+    /// See `Lent`.
+    pub fn lend(t: *Tiles, lookups: []const C.Lookup, before: u64) void {
+        t.lookups = lookups;
+        t.before = before;
     }
 
     /// The row group is done with.
@@ -195,7 +205,7 @@ pub const Tiles = struct {
         const chunk = t.group.allocator();
         const cols = try a.alloc(C.Column, plan.columns.len);
         @memset(cols, .{ .data = .omitted });
-        try t.fill(cols, true, a, chunk, g.segment.n, n);
+        try t.fill(cols, 0, a, chunk, g.segment.n, n);
         var out: C.Tile = .{
             .columns = cols,
             .len = n,
@@ -212,21 +222,45 @@ pub const Tiles = struct {
             out.keep = keep;
             out.passed_filter = filter.program;
         };
+        var turn: usize = 1;
+        for (plan.tests[0..t.lookups.len], t.lookups) |one, lookup| {
+            if (!any) break;
+            try t.fill(cols, turn, a, chunk, g.segment.n, n);
+            turn += 1;
+            const keys = try a.alloc(C.Column, one.columns.len);
+            for (keys, one.columns) |*key, id| key.* = for (plan.columns, cols) |slot, col| {
+                if (slot.column == id and slot.wants == .value) break col;
+            } else return error.BadColumn;
+            const keep = try a.alloc(u64, (n + 63) / 64);
+            if (out.keep.len > 0) @memcpy(keep, out.keep) else {
+                @memset(keep, ~@as(u64, 0));
+                if (n % 64 > 0) keep[keep.len - 1] = (@as(u64, 1) << @intCast(n % 64)) - 1;
+            }
+            try lookup.ask(lookup.ctx, keys, n, t.before + g.segment.n, keep);
+            counts.add(.keys_asked);
+            any = std.mem.indexOfNone(u64, keep, &.{0}) != null;
+            out.keep = keep;
+        }
+        if (any and t.lookups.len > 0) {
+            const asked = try a.alloc(C.StepId, t.lookups.len);
+            for (asked, plan.tests) |*step, one| step.* = one.step;
+            out.asked = asked;
+        }
         if (any) {
-            try t.fill(cols, false, a, chunk, g.segment.n, n);
-        } else for (t.columns) |*col| if (!col.decides) {
+            try t.fill(cols, turn, a, chunk, g.segment.n, n);
+        } else for (t.columns) |*col| if (col.turn >= turn) {
             col.behind += n;
         };
         t.at = from + n;
         return if (any) out else null;
     }
 
-    /// The columns that decide which rows are wanted, or the others.
-    fn fill(t: *Tiles, cols: []C.Column, decide: bool, a: A, chunk: A, segment: usize, n: usize) !void {
-        for (cols, t.columns) |*to, *col| if (col.decides == decide and col.leader == null) {
+    /// The columns whose turn it is.
+    fn fill(t: *Tiles, cols: []C.Column, turn: usize, a: A, chunk: A, segment: usize, n: usize) !void {
+        for (cols, t.columns) |*to, *col| if (col.turn == turn and col.leader == null) {
             to.* = try col.next(a, chunk, segment, n);
         };
-        for (cols, t.columns) |*to, *col| if (col.decides == decide) if (col.leader) |leader| {
+        for (cols, t.columns) |*to, *col| if (col.turn == turn) if (col.leader) |leader| {
             to.* = .{
                 .valid = try parquet.validity(a, t.columns[leader].levels, col.level, n),
                 .data = .{ .boolean = parquet.trues(n) },
@@ -254,14 +288,23 @@ pub const Tiles = struct {
         t.columns = columns;
         for (columns, plan.columns) |*col, slot| {
             col.wants = slot.wants;
-            col.decides = judging.decides(plan, slot.column, g.passed != null);
+            col.turn = t.turnOf(plan, slot.column, g.passed != null);
         }
         try t.openThose(true, g, file, plan, from);
         if (from == 0) for (columns, plan.columns) |*col, slot| {
-            if (try ruledOut(scratch, col, slot.column, g, cuts)) return false;
+            if (col.turn <= t.lookups.len and try ruledOut(scratch, col, slot.column, g, cuts)) return false;
         };
         try t.openThose(false, g, file, plan, from);
         return true;
+    }
+
+    /// 0 for a column that the filter or a cut needs, then one more for each test, and the last for all others.
+    fn turnOf(t: *const Tiles, plan: C.ReadPlan, id: C.ColumnId, passed: bool) usize {
+        if (judging.decides(plan, id, passed)) return 0;
+        for (plan.tests[0..t.lookups.len], 1..) |one, turn| {
+            if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) return turn;
+        }
+        return t.lookups.len + 1;
     }
 
     /// Whether every value of a column is in its dictionary, and a cut leaves none of those. Its page is the next that
@@ -273,7 +316,7 @@ pub const Tiles = struct {
         g: parquet.RowGroup,
         cuts: []const C.Cut,
     ) !bool {
-        if (!col.decides or col.wants != .value or col.null_type) return false;
+        if (col.wants != .value or col.null_type) return false;
         const r = if (col.reader) |*r| r else return false;
         defer scratch.clear();
         const a = scratch.allocator();
@@ -292,12 +335,16 @@ pub const Tiles = struct {
         return !judging.leavesAny(sets.items, entries);
     }
 
-    /// Open the readers of the columns that decide which rows are wanted, or of the others.
+    /// Open the readers of the columns that decide which rows are wanted, or of the others, whose turn is the last.
     fn openThose(t: *Tiles, decide: bool, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         const a = t.group.allocator();
-        const codes = plan.mode == .codes;
-        for (t.columns, plan.columns, 0..) |*col, slot, i| if (col.decides == decide) {
+        for (t.columns, plan.columns, 0..) |*col, slot, i| if ((col.turn <= t.lookups.len) == decide) {
             const id = slot.column;
+            // A test asks once for an entry of a dictionary, however many rows have it.
+            const asked = for (plan.tests[0..t.lookups.len]) |one| {
+                if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) break true;
+            } else false;
+            const codes = plan.mode == .codes or slot.wants == .value and asked;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
                 col.full = try g.full(slot);
@@ -386,8 +433,8 @@ const Column = struct {
     full: bool = false,
     /// Whether what it has are texts that lie in its pages.
     texts: bool = false,
-    /// Whether it takes this column to say which rows are wanted. The others are read after that.
-    decides: bool = false,
+    /// When it is read: only if a row is still wanted after the turns before.
+    turn: usize = 0,
     /// Where its pages end, if it has texts and they are all here.
     text: ?Pages = null,
     /// Where its pages come from if they aren't.

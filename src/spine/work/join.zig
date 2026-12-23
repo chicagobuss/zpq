@@ -914,6 +914,7 @@ const ProbeStore = struct {
         out.columns = room;
         out.len = lanes.len;
         out.keep = &.{};
+        out.asked = &.{};
         return out;
     }
 

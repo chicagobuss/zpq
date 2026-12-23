@@ -5,6 +5,7 @@
 //!     Shared.seal(s) !Outcome      only in a keeper: once, after every worker has drained
 //!     Worker.tile(w, Tile) !Reply
 //!     Worker.frame(w, Frame) !Reply                  only if the step takes undecoded chunks
+//!     Worker.lookup(w) Lookup                        only a probe that a reader can ask in its place
 //!     Worker.more(w) !Reply                          only if it ever answers `more`
 //!     Worker.endSegment(w, segment, ?Rest) !Reply    if there is something to do then
 //!     Worker.drain(w) !Drained                       the same, only in a keeper
@@ -86,6 +87,7 @@ fn workerOf(comptime Shared: type, worker: *Shared.Worker) c.StepWorker {
     };
     return .{
         .ctx = worker,
+        .lookup = if (@hasDecl(Worker, "lookup")) worker.lookup() else null,
         .tile = Of.tile,
         .frame = Of.frame,
         .more = Of.more,

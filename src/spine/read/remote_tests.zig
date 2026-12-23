@@ -177,7 +177,7 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     defer f.deinit();
     var p = plan(8);
     p.columns = &.{};
-    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{}, none);
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, &.{}, none, .{});
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
@@ -202,7 +202,7 @@ test "spine read: S3 fetches only the row groups that every cut leaves" {
     // Group g holds 2g to 7984 + 2g: the first cut leaves 1 to 7, the second 0 to 5, and the third 2 to 7.
     const all = [_]C.Cut{ within(7986, null), within(null, 11), within(7988, null) };
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
-    const r = try read.open(&f.transport, lease, source, plan(8), 1, &all, none);
+    const r = try read.open(&f.transport, lease, source, plan(8), 1, &all, none, .{});
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
@@ -228,7 +228,7 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
     var p = plan(1);
     p.window.jobs = 1; // else a row group comes in two parts
     p.best_first = .{ .column = .of(0), .direction = .desc, .nulls = .last };
-    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts, none);
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &cuts, none, .{});
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
@@ -265,7 +265,7 @@ test "spine read: S3 fetches nothing ahead of time that may not be needed, and a
         var p = plan(8);
         p.window.jobs = 1;
         p.best_first = .{ .column = .of(0), .direction = .asc, .nulls = .last, .wanted = wanted };
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{}, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{}, none, .{});
         defer r.deinit();
         try t.expectEqual(promising, r.promising);
         const before = f.server.gets;
@@ -305,7 +305,7 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     // A source that comes without its footers reads them at the version it names.
     src.opened = null;
     for (0..2) |_| {
-        const r = try read.open(&f.transport, lease, src, plan(2), 1, &.{}, none);
+        const r = try read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{});
         defer r.deinit();
         defer r.close();
         try t.expect(try r.segment(0, 0));
@@ -314,13 +314,13 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     // The fake server uses object length as its ETag. A 412 must cost no payload.
     try f.server.serveBytes("obj", f.bytes[1..]);
     const before = f.server.get_bytes;
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
     try t.expectEqual(before, f.server.get_bytes);
     // An endpoint that ignores If-Match must still return the same validator.
     f.server.lock();
     f.server.ignore_if_match = true;
     f.server.unlock();
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none));
+    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
 }
 
 test "spine read: learning asks for a footer again only if there was no room for it, and only at its version" {
@@ -342,7 +342,7 @@ test "spine read: learning asks for a footer again only if there was no room for
         try t.expectEqual(0, f.transport.footers.count());
         try t.expectEqual(if (room) before_room else 0, f.transport.room);
         const learned = f.server.gets;
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, known, plan(2), 1, &.{}, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, known, plan(2), 1, &.{}, none, .{});
         r.close();
         r.deinit();
         try t.expectEqual(learned, f.server.gets);
@@ -395,10 +395,10 @@ test "spine read: a described S3 source opens without a request and never mixes 
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
     var count = plan(8);
     count.columns = &.{};
-    const rows = try read.open(&f.transport, lease, src, count, 1, &.{}, none);
+    const rows = try read.open(&f.transport, lease, src, count, 1, &.{}, none, .{});
     defer rows.deinit();
     defer rows.close();
-    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none);
+    const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
     defer r.deinit();
     defer r.close();
     try t.expectEqual(2, f.server.gets);
@@ -411,7 +411,7 @@ test "spine read: a described S3 source opens without a request and never mixes 
     try f.server.serveBytes("obj", f.bytes[1..]);
     try t.expect(try r.segment(0, 1));
     try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
-    const late = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none);
+    const late = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
     defer late.deinit();
     defer late.close();
     try t.expect(try late.segment(0, 0));
@@ -472,7 +472,7 @@ const Dump = struct {
         src: C.Source,
         p: C.ReadPlan,
     ) !void {
-        const r = try read.open(ctx, lease, src, p, 1, &.{}, none);
+        const r = try read.open(ctx, lease, src, p, 1, &.{}, none, .{});
         defer r.deinit();
         defer r.close();
         var n: usize = 0;
@@ -655,7 +655,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
         p.filter = .{ .program = .of(9), .reads = &.{.of(0)}, .only = &.{.of(0)}, .implied = true };
         if (fed) p.window.bytes = 100;
         const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
-        const r = try read.open(&f.transport, lease, src, p, 1, &cuts, all_pass);
+        const r = try read.open(&f.transport, lease, src, p, 1, &cuts, all_pass, .{});
         defer r.deinit();
         defer r.close();
         for (0..8) |g| {
@@ -739,7 +739,7 @@ test "spine read: no more tiles are lent at once than leave room for the steps" 
     };
     // Room for one with something to spare, and for all.
     for ([_]usize{ one * 2, one * 100 }, [_]bool{ true, false }) |free, waits| {
-        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{}, none);
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{}, none, .{});
         defer r.deinit();
         defer r.close();
         for (0..2) |w| try t.expect(try r.segment(w, w));
@@ -837,7 +837,7 @@ test "spine read: without pumps nothing is fetched before a worker comes to it" 
     var p = plan(1);
     p.window = .{ .jobs = 0, .segments = 1, .bytes = 1 << 20 };
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = C.Lease.least_bytes, .rows = C.Lease.least_rows };
-    const r = try read.open(&f.transport, lease, source, p, 1, &.{}, none);
+    const r = try read.open(&f.transport, lease, source, p, 1, &.{}, none, .{});
     defer r.deinit();
     defer r.close();
     const before = f.server.gets;
@@ -900,7 +900,7 @@ test "spine read: S3 comes back after each tile without a wanted row, and stops 
     p.window = plan(1).window;
     var rejects: Rejects = .{};
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20, .rows = 64 };
-    const r = try read.open(&f.transport, lease, src, p, 1, &.{}, rejects.evaluator());
+    const r = try read.open(&f.transport, lease, src, p, 1, &.{}, rejects.evaluator(), .{});
     defer r.deinit();
     defer r.close();
     try rejects.check(r, 8);

@@ -124,10 +124,11 @@ const Crowd = struct {
         workers: usize,
         cuts: []const c.Cut,
         evaluator: c.Evaluator,
+        lent: c.Lent,
     ) !c.Reader {
         const r = try t.allocator.create(Crowd);
         errdefer t.allocator.destroy(r);
-        const inner = try read.open(transport, lease, source, plan, workers, cuts, evaluator);
+        const inner = try read.open(transport, lease, source, plan, workers, cuts, evaluator, lent);
         r.* = .{ .inner = inner, .workers = workers, .vtable = .{
             .segment = segment,
             .nextTile = nextTile,

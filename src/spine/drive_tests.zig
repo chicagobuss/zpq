@@ -115,7 +115,7 @@ const Disk = struct {
     /// Workers that hold a tile.
     holding: std.atomic.Value(u32) = .init(0),
 
-    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, _: c.Evaluator) anyerror!c.Reader {
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, _: c.Evaluator, _: c.Lent) anyerror!c.Reader {
         const disk: *Disk = @ptrCast(@alignCast(ctx.?));
         for (cuts) |cut| if (cut.column.set == .keys) {
             disk.key = cut.column.set.keys.int[0];

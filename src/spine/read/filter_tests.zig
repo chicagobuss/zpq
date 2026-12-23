@@ -13,6 +13,7 @@ const Page = @import("feed.zig").Page;
 const Feeds = @import("feed.zig").Feeds;
 const From = @import("tiles.zig").From;
 const Tiles = @import("tiles.zig").Tiles;
+const values = @import("../work/rows.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const File = helpers.File;
 
@@ -294,7 +295,7 @@ test "spine read: a reader comes back after each tile without a wanted row, and 
     const src = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20, .rows = 64 };
     var f: Rejects = .{};
-    const r = try read.open(null, lease, src, Rejects.plan, 1, &.{}, f.evaluator());
+    const r = try read.open(null, lease, src, Rejects.plan, 1, &.{}, f.evaluator(), .{});
     defer r.deinit();
     defer r.close();
     try f.check(r, 8);
@@ -476,4 +477,137 @@ test "spine read: a chunk outside of its file is refused before the first row, a
         if (case[2] == null) try t.expectError(error.InvalidColumnOffsets, ran) else _ = try ran;
         try t.expectEqualStrings(case[2] orelse "", to.written());
     }
+}
+
+/// A join's other side that has some of the values, picked by what they are.
+const Some = struct {
+    /// Of 100.
+    share: u64,
+    asked: usize = 0,
+    dictionaries: usize = 0,
+
+    fn has(s: *const Some, value: ?values.Value) bool {
+        const v = value orelse return false;
+        const hash = switch (v) {
+            .bytes => |b| std.hash.Wyhash.hash(1, b),
+            inline else => |other| std.hash.Wyhash.hash(1, std.mem.asBytes(&other)),
+        };
+        return hash % 100 < s.share;
+    }
+    fn lookup(s: *Some) C.Lookup {
+        return .{ .ctx = s, .ask = ask };
+    }
+    fn ask(ctx: *anyopaque, keys: []const C.Column, len: usize, segment: u64, keep: []u64) anyerror!void {
+        const s: *Some = @ptrCast(@alignCast(ctx));
+        try t.expectEqual((len + 63) / 64, keep.len);
+        try t.expectEqual(3, segment); // row group 0, after three segments of other arms
+        try t.expect(std.mem.indexOfNone(u64, keep, &.{0}) != null);
+        if (len % 64 > 0) try t.expectEqual(0, keep[keep.len - 1] >> @intCast(len % 64));
+        s.asked += 1;
+        if (keys[0].data == .dictionary) s.dictionaries += 1;
+        for (0..len) |lane| if (C.isSet(keep, lane)) for (keys) |key| {
+            if (!s.has(values.value(key, lane))) keep[lane / 64] &= ~(@as(u64, 1) << @intCast(lane % 64));
+        };
+    }
+};
+
+test "spine read: rows whose keys a join has no partner for are left out, and what only they need isn't read" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rng: std.Random.DefaultPrng = .init(t.random_seed);
+    const random = rng.random();
+    var dictionaries: usize = 0;
+    var untouched: usize = 0;
+    for (0..40) |round| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const file: File = if (round % 4 == 0) try .open(a, helpers.texts) else try helpers.paged(a);
+        const most = file.columns.len;
+        const slot = random.uintLessThan(usize, most);
+        var x: Case = try .init(a, file, 0, slot);
+        const n = x.group.segment.rows;
+        // One table is asked for one column, and the other for two. They may be the same, or the filter's.
+        const picks = [_]usize{ random.uintLessThan(usize, most), random.uintLessThan(usize, most), random.uintLessThan(usize, most) };
+        const share: u64 = if (round % 5 == 0) 0 else random.intRangeAtMost(u64, 20, 100);
+        var some = [_]Some{ .{ .share = share }, .{ .share = 80 } };
+        const ids = [_]C.ColumnId{ file.columns[picks[0]].column, file.columns[picks[1]].column, file.columns[picks[2]].column };
+        x.plan.tests = &.{
+            .{ .step = .of(7), .held = .of(1), .columns = ids[0..1] },
+            .{ .step = .of(9), .held = .of(2), .columns = ids[1..3] },
+        };
+        const lookups = [_]C.Lookup{ some[0].lookup(), some[1].lookup() };
+        const keep = try a.alloc(bool, n);
+        for (keep) |*k| k.* = round % 3 == 0 or random.uintLessThan(u32, 100) < 50;
+        const f: ByRow = .{ .keep = keep, .slot = slot };
+
+        // What should come out, from all the rows.
+        const columns = try a.alloc(C.Column, 3);
+        const wanted = try a.dupe(bool, keep);
+        for (columns, picks, 0..) |*col, pick, i| {
+            const slots = try a.dupe(C.ReadSlot, file.columns[pick..][0..1]);
+            const plan: C.ReadPlan = .{ .source = .of(0), .columns = slots };
+            var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 1 << 10 }, 1, helpers.none);
+            defer tiles.deinit();
+            var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+            defer scratch.deinit();
+            var row: usize = 0;
+            while (row < n) {
+                scratch.clear();
+                const step = try tiles.offer(&scratch, try file.group(a, plan, 0), file.parts(), plan, row, &.{});
+                col.* = step.next.offer.tile.columns[0];
+                for (0..step.rows) |lane| if (!some[@min(i, 1)].has(values.value(col.*, lane))) {
+                    wanted[row + lane] = false;
+                };
+                row += step.rows;
+            }
+        }
+        // Nobody comes to a column that has no part in this, so a damaged one is no error.
+        const none = std.mem.indexOfScalar(bool, wanted, true) == null;
+        if (none) for (0..most) |other| {
+            if (other == slot or std.mem.indexOfScalar(usize, &picks, other) != null) continue;
+            _ = try x.damage(other, 0);
+            untouched += 1;
+        };
+
+        for ([_]usize{ 16 << 10, 1 << 10, 64 }) |rows_of_tile| for ([_]bool{ false, true }) |fed| {
+            errdefer std.debug.print("round {d}, {s}, slot {d}, keys {any}, tiles of {d}, fed: {}\n", .{
+                round, file.name, slot, picks, rows_of_tile, fed,
+            });
+            const feeds: *Feeds = try .init(t.allocator, .{ .mapped = file.bytes }, x.group, x.plan, 1);
+            defer feeds.deinit();
+            const from: From = if (fed) .{ .feeds = feeds } else file.parts();
+            // The filter of these tests wants to see its own column and no other.
+            var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = rows_of_tile }, 1, f.evaluator());
+            tiles.lend(&lookups, 3);
+            defer tiles.deinit();
+            var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+            defer scratch.deinit();
+            var row: usize = 0;
+            while (row < n) {
+                scratch.clear();
+                const step = try tiles.offer(&scratch, x.group, from, x.plan, row, &.{});
+                defer row += step.rows;
+                const tile = if (step.next == .offer) step.next.offer.tile else {
+                    try t.expect(std.mem.indexOfScalar(bool, wanted[row..][0..step.rows], true) == null);
+                    continue;
+                };
+                try t.expectEqualSlices(C.StepId, &.{ .of(7), .of(9) }, tile.asked);
+                var one: helpers.Text = .{};
+                try one.starts.appendNTimes(a, 0, row);
+                try one.add(a, tile);
+                const starts = one.starts.items;
+                const good = x.good.starts.items;
+                for (row.., 0..tile.len) |at, lane| {
+                    try t.expectEqual(wanted[at], C.isSet(tile.keep, lane));
+                    if (!wanted[at]) continue;
+                    const stop = if (at + 1 < starts.len) starts[at + 1] else one.out.items.len;
+                    const end = if (at + 1 < good.len) good[at + 1] else x.good.out.items.len;
+                    try t.expectEqualStrings(x.good.out.items[good[at]..end], one.out.items[starts[at]..stop]);
+                }
+            }
+        };
+        for (some) |one| dictionaries += one.dictionaries;
+    }
+    try t.expect(dictionaries > 0 and untouched > 0);
+    try t.expect(counts.take(.keys_asked) > 0);
 }

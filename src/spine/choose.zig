@@ -211,11 +211,20 @@ const Planner = struct {
                 const probe: c.ProbePlan = .{ .keys = join.left_keys, .does = does };
                 const held = probe.held();
                 const from = try p.arms(relation.inputs[0]);
-                if (!p.scan_all and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
-                    const key = p.programs.of(join.left_keys[0]);
-                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .keys_of = held });
+                for (from) |*one| {
+                    const asks = try p.step(id, &.{held}, .{ .probe = probe });
+                    // What the read leaves out never comes to the steps in between, so they can't fail on it either.
+                    const early = !p.scan_all and for (one.steps.items) |before| {
+                        if (p.canFail(p.stepAt(before).op)) break false;
+                    } else true;
+                    if (early and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
+                        const key = p.programs.of(join.left_keys[0]);
+                        const less: Less = .{ .keys_of = held };
+                        if (key.does == .column) try p.narrow(one[0..1], relation.inputs[0], key.does.column, less);
+                    }
+                    if (early and does == .keep) try p.askEarly(one.read, relation.inputs[0], join.left_keys, asks);
+                    try one.steps.append(p.arena, asks);
                 }
-                for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{held}, .{ .probe = probe }));
                 return from;
             },
             .union_all => {
@@ -420,6 +429,27 @@ const Planner = struct {
             if (less == .keys_of) target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{less.keys_of} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
+    }
+
+    /// Tell the read `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
+    fn askEarly(p: *Planner, from: c.StepId, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId) !void {
+        const target = p.stepAt(from);
+        if (target.op != .read) return;
+        const plan = &target.op.read;
+        const columns = try p.arena.alloc(c.ColumnId, keys.len);
+        for (columns, keys) |*column, key| {
+            const program = p.programs.of(key);
+            if (program.does != .column) return;
+            const place = p.origin(id, program.does.column) orelse return;
+            if (target.relation != place.relation) return;
+            column.* = for (plan.columns) |slot| {
+                if (slot.column == place.column and slot.wants == .value) break place.column;
+            } else return;
+        }
+        const keep = &p.stepAt(probe).op.probe.does.keep;
+        keep.step = probe;
+        const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns };
+        plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
     }
 
     fn narrowScalar(p: *Planner, from: []const Draft, id: c.RelationId, d: Programs.ScalarDemand) !void {

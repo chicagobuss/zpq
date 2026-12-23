@@ -216,6 +216,7 @@ pub fn open(
     workers: usize,
     cuts: []const C.Cut,
     evaluator: C.Evaluator,
+    lent: C.Lent,
 ) !C.Reader {
     const r = try lease.allocator.create(Local);
     r.* = .{
@@ -292,6 +293,7 @@ pub fn open(
         .tiles = .init(lease, workers, evaluator),
         .group_arena = .init(lease.allocator),
     };
+    if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| w.tiles.lend(own, lent.before);
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
     return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };
 }

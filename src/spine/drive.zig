@@ -252,10 +252,15 @@ const RunningAttempt = struct {
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
         @memcpy(steps[spec.steps.len..], ends);
 
-        const reader = try a.open(spec.read);
+        const workers = try a.arena.alloc(Worker, a.workers);
+        for (workers, 0..) |*w, n| {
+            const states = try a.arena.alloc(c.StepWorker, steps.len);
+            for (states, steps) |*state, step| state.* = step.worker(step.ctx, n);
+            w.* = .{ .arm = undefined, .n = n, .states = states };
+        }
+        const reader = try a.open(spec, workers, phase.before);
         defer reader.deinit();
         defer reader.close();
-        const workers = try a.arena.alloc(Worker, a.workers);
         var shared: RunningArm = .{
             .reader = reader,
             .read = switch (a.spec.steps[spec.read.index()].op) {
@@ -266,11 +271,7 @@ const RunningAttempt = struct {
             .workers = workers,
             .busy = .init(workers.len),
         };
-        for (workers, 0..) |*w, n| {
-            const states = try a.arena.alloc(c.StepWorker, steps.len);
-            for (states, steps) |*state, step| state.* = step.worker(step.ctx, n);
-            w.* = .{ .arm = &shared, .n = n, .states = states };
-        }
+        for (workers) |*w| w.arm = &shared;
         const pumps = if (reader.vtable.pump == null) 0 else a.window(spec.read).jobs;
         const tasks = try a.arena.alloc(Task, workers.len + pumps);
         for (tasks[0..workers.len], workers) |*task, *w| task.* = .{ .work = w };
@@ -335,7 +336,8 @@ const RunningAttempt = struct {
     }
 
     /// An arm reads a source, or what an earlier phase sealed.
-    fn open(a: *RunningAttempt, id: c.StepId) !c.Reader {
+    fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64) !c.Reader {
+        const id = spec.read;
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
             else => return stored.open(a.products[id.index()].?, a.lease(id), a.workers),
@@ -362,7 +364,25 @@ const RunningAttempt = struct {
             .column => {},
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator);
+        const lent_ = try a.lent(spec, plan, workers, before);
+        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
+    }
+
+    /// For each worker what its own steps ask with, for the tests that the read can make in their place.
+    fn lent(a: *RunningAttempt, spec: c.Arm, plan: c.ReadPlan, workers: []const Worker, before: u64) !c.Lent {
+        if (plan.tests.len == 0) return .{};
+        const all = try a.arena.alloc([]const c.Lookup, workers.len);
+        for (all, workers) |*one, w| {
+            const lookups = try a.arena.alloc(c.Lookup, plan.tests.len);
+            for (lookups, plan.tests) |*lookup, key_test| {
+                const at = std.mem.indexOfScalar(c.StepId, spec.steps, key_test.step) orelse return error.InvalidPlan;
+                const keep = a.spec.steps[key_test.step.index()].op.probe.does.keep;
+                if (keep.step != key_test.step) return error.InvalidPlan; // its mark would mean nothing to the step
+                lookup.* = w.states[at].lookup orelse return error.InvalidPlan;
+            }
+            one.* = lookups;
+        }
+        return .{ .lookups = all, .before = before };
     }
 
     fn write(a: *RunningAttempt, offer: c.Offer) !void {

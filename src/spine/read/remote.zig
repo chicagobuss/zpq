@@ -481,6 +481,7 @@ pub fn open(
     workers: usize,
     cuts: []const C.Cut,
     evaluator: C.Evaluator,
+    lent: C.Lent,
 ) !C.Reader {
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
@@ -547,6 +548,7 @@ pub fn open(
         .tiles = .init(lease, workers, evaluator),
         .group_arena = .init(lease.allocator),
     };
+    if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| w.tiles.lend(own, lent.before);
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;
     return .{ .ctx = r, .vtable = &Remote.best_first, .promising = visits.promising };

@@ -4312,8 +4312,9 @@ test "spine types: scalar subquery cut skips row groups and tiles identically to
             workers: usize,
             cuts: []const C.Cut,
             evaluator: C.Evaluator,
+            lent: C.Lent,
         ) !C.Reader {
-            const inner = try read.open(null, lease, source, plan, workers, cuts, evaluator);
+            const inner = try read.open(null, lease, source, plan, workers, cuts, evaluator, lent);
             if (!std.mem.endsWith(u8, source.name, "a.parquet")) return inner;
             const r = try t.allocator.create(@This());
             errdefer t.allocator.destroy(r);

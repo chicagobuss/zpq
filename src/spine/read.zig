@@ -18,15 +18,16 @@ fn dispatch(
     workers: usize,
     cuts: []const C.Cut,
     evaluator: C.Evaluator,
+    lent: C.Lent,
 ) !C.Reader {
     if (comptime has_host) {
         if (src.versions.len != 0 and src.versions.len != @max(1, src.paths.len)) return error.InvalidSourceVersions;
         // What the caller holds in memory may have any name, so a source that was described knows better.
         const path = if (src.paths.len == 0) src.name else src.paths[0];
         const far = if (src.opened != null) src.remote else @import("read/object.zig").isRemote(path);
-        if (far) return @import("read/remote.zig").open(ctx, lease, src, plan, workers, cuts, evaluator);
+        if (far) return @import("read/remote.zig").open(ctx, lease, src, plan, workers, cuts, evaluator, lent);
     }
-    return local.open(ctx, lease, src, plan, workers, cuts, evaluator);
+    return local.open(ctx, lease, src, plan, workers, cuts, evaluator, lent);
 }
 
 pub fn describe(transport: ?*anyopaque, arena: std.mem.Allocator, brief: std.mem.Allocator, name: []const u8) !C.Source {

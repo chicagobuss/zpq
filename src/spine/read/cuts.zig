@@ -90,7 +90,12 @@ pub fn decides(plan: C.ReadPlan, id: C.ColumnId, passed: bool) bool {
 
 /// Whether keys of column `id` that the plan waited for are matched here.
 fn awaited(plan: C.ReadPlan, id: C.ColumnId) bool {
-    for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) return true;
+    for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) {
+        // Whoever makes that test looks at the same keys, and at each row that the filter leaves.
+        for (plan.tests) |one| {
+            if (one.held == cut.keys_of.producer and one.columns.len == 1 and one.columns[0] == id) break;
+        } else return true;
+    };
     return false;
 }
 

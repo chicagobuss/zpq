@@ -457,7 +457,12 @@ pub const ProbePlan = struct {
 
     pub const Does = union(enum) {
         /// A row stays or goes, by whether its key is there.
-        keep: struct { table: Sealed(Keys), when: When },
+        keep: struct {
+            table: Sealed(Keys),
+            when: When,
+            /// This step, if the read of its arm may ask in its place. A tile that it asked for says so.
+            step: ?StepId = null,
+        },
         /// The same, by whether `also` is true for the row with any that has its key.
         keep_if: struct { table: Sealed(Matches), when: When, also: ?ProgramId = null },
         /// A row goes out once with each that has its key and that `also` is true for.
@@ -531,8 +536,16 @@ pub const ReadPlan = struct {
         /// omit the filter-only columns, or forward a raw frame.
         implied: bool,
     } = null,
+    /// Probes of this arm that ask a join's other side only for keys, and those are columns of this read, in the order
+    /// they come in. READ may ask in their place, after its filter and with the lookup that it is lent for each, and
+    /// leave the other columns undecoded where no row stays. It marks a tile with those that it has asked for.
+    tests: []const KeyTest = &.{},
     /// Raw is for identity copies. Forward a filtered frame only with proof
     /// of the whole predicate, including NULLs. Otherwise send tiles.
+    ///
+    /// On tiles, any value column may be plain or dictionary-coded, even in
+    /// decoded mode. The form may change between tiles. Codes asks READ to
+    /// preserve available codes. Every consumer must also handle plain values.
     mode: enum { decoded, codes, raw } = .decoded,
     /// Read first the segments that can hold the best values of this column,
     /// and tell the keeper what is still to come. Only for a sort with a limit
@@ -541,6 +554,14 @@ pub const ReadPlan = struct {
     /// fails. A reader that knows no bounds may ignore it.
     best_first: ?BestFirst = null,
     window: Window = .{},
+};
+pub const KeyTest = struct {
+    /// The probe. No step before it can fail on a row.
+    step: StepId,
+    /// The step that holds the other side.
+    held: StepId,
+    /// One for each key. The read has a slot for each that wants its value.
+    columns: []const ColumnId,
 };
 pub const BestFirst = struct {
     column: ColumnId,
@@ -643,6 +664,10 @@ pub const Tile = struct {
     /// This filter is true for every kept lane. The matching rows step skips it
     /// and clears the mark on use.
     passed_filter: ?ProgramId = null,
+    /// Steps in this arm whose exact keep test has already been applied to every surviving lane. Only the named step can
+    /// skip its lookup. It stays with the tile as long as each lane is the same row with the same keys, and `keep` loses
+    /// lanes but gets none.
+    asked: []const StepId = &.{},
 
     pub fn position(t: Tile, lane: usize) !Position {
         std.debug.assert(lane < t.len);
@@ -815,7 +840,17 @@ pub const Open = *const fn (
     initial: []const Cut,
     /// For ReadPlan.filter, by any worker. It outlives the reader.
     evaluator: Evaluator,
+    lent: Lent,
 ) anyerror!Reader;
+/// What the steps after a reader lend it, to ask in their place.
+pub const Lent = struct {
+    /// For each worker, a lookup for each of ReadPlan.tests. Only that worker may use it, and only in nextTile. Without
+    /// them the reader leaves the tests to their steps.
+    lookups: []const []const Lookup = &.{},
+    /// How many segments the arms before this one had. A tile goes on with a number that counts them too, and a lookup
+    /// has to hear the same one from the reader as from the step.
+    before: u64 = 0,
+};
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -992,6 +1027,8 @@ pub const RunningStep = struct {
 /// One worker's state in one step.
 pub const StepWorker = struct {
     ctx: *anyopaque,
+    /// What this worker asks a join's other side with, for a reader that does it in this step's place.
+    lookup: ?Lookup = null,
     tile: *const fn (*anyopaque, Tile) anyerror!Reply,
     /// Only a step that can use undecoded chunks takes one.
     frame: *const fn (*anyopaque, Frame) anyerror!Reply,

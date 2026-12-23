@@ -521,7 +521,7 @@ test "plan: NOT IN and EXISTS are joins, and only EXISTS can narrow the read" {
         \\    [3] select k
         \\    =>    [4] which k there are
         \\  phase 2
-        \\    from [5] t (a, b), b only as found in [1]
+        \\    from [5] t (a, b), b only as found in [1]; asks for the keys of [6] itself; asks for the keys of [7] itself
         \\    [6] not_in join with [4] on a
         \\    [7] semi join with [1] on b
         \\    [8] select a

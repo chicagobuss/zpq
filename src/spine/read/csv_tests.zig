@@ -38,7 +38,7 @@ test "spine read: CSV projection through the driver contract" {
         .{ .name = "u", .meaning = .{ .int = .{} } },  .{ .name = "f", .meaning = .{ .float = .f64 } },                .{ .name = "dec", .meaning = .text },
         .{ .name = "ts", .meaning = .text },           .{ .name = "c", .meaning = .text },
     };
-    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{}, @import("tiles_tests.zig").none);
+    const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{}, @import("tiles_tests.zig").none, .{});
     defer r.deinit();
     defer r.close();
     try t.expect(try r.segment(0, 0));

@@ -90,8 +90,8 @@ pub fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt
 
 // ---- the disk ----
 
-/// `passed` rows were read and none of them is wanted.
-const Piece = union(enum) { rows: []const i64, damage, passed };
+/// `passed` rows were read and none of them is wanted. While somebody has the `changing` ones, the file changes.
+const Piece = union(enum) { rows: []const i64, changing: []const i64, damage, passed };
 pub const File = []const []const Piece;
 
 const Disk = struct {
@@ -169,6 +169,7 @@ const Input = struct {
         buffer: [8]i64 = undefined,
         column: [1]c.Column = undefined,
         holds: bool = false,
+        changed: bool = false,
     };
 
     fn of(ctx: *anyopaque) *Input {
@@ -191,6 +192,11 @@ const Input = struct {
         const lane = &in.lanes[worker];
         in.giveBack(lane);
         const n = lane.segment orelse return null;
+        if (lane.changed) {
+            in.finished(n);
+            lane.* = .{};
+            return error.SourceChanged;
+        }
         while (!feedback.stop and in.oldest() +| in.disk.window < n)
             std.Thread.yield() catch {};
         if (in.disk.slow) |slow| if (slow.segment == n and lane.piece == 0) {
@@ -216,7 +222,8 @@ const Input = struct {
                 _ = in.disk.passed.fetchAdd(1, .monotonic);
                 return .passed;
             },
-            .rows => |rows| {
+            .rows, .changing => |rows, kind| {
+                lane.changed = kind == .changing;
                 @memcpy(lane.buffer[0..rows.len], rows);
                 defer lane.row += rows.len;
                 lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
@@ -652,6 +659,27 @@ test "a damaged page after a LIMIT is never an error, and one before it always i
             try often(&bench, &.{attemptOf(shape, workers, &.{})}, error.DamagedPage);
         }
     };
+}
+
+test "a file that changes under the rows that a LIMIT takes is an error, and one that changes later isn't" {
+    const used: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{ .{ .changing = &.{ 3, 4, 5 } }, rowsOf(&.{6}) }, &.{rowsOf(&.{7})} };
+    const last: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{ rowsOf(&.{3}), .{ .changing = &.{ 4, 5 } } }, &.{.damage} };
+    const earlier: File = &.{ &.{.{ .changing = &.{ 1, 2 } }}, &.{rowsOf(&.{ 3, 4, 5 })}, &.{.damage} };
+    const later: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{rowsOf(&.{ 3, 4, 5 })}, &.{.{ .changing = &.{ 6, 7 } }}, &.{.damage} };
+    for (each_worker_count) |workers| for ([_]Shape{ limited, limited_with_pumps }) |shape| for ([_]usize{ 1, none }) |window| {
+        for ([_]File{ used, last, earlier }) |file| {
+            var bench: Bench = .{ .disk = .{ .files = &.{file}, .window = window } };
+            try often(&bench, &.{attemptOf(shape, workers, &.{})}, error.SourceChanged);
+        }
+        var bench: Bench = .{ .disk = .{ .files = &.{later}, .window = window } };
+        try often(&bench, &.{attemptOf(shape, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+    };
+    // A step that has no memory for changed rows needs no other attempt.
+    const again: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    for (each_worker_count) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{used} }, .holds = 2 };
+        try often(&bench, &.{ attemptOf(limited, workers, again), attemptOf(limited, 1, &.{}) }, error.SourceChanged);
+    }
 }
 
 test "rows that aren't wanted reach no step, and their segment ends like any other" {

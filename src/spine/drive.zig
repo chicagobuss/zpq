@@ -312,12 +312,14 @@ const RunningAttempt = struct {
 
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
-        if (failed < phase.enough.load(.monotonic)) {
-            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) {
+        const enough = phase.enough.load(.monotonic);
+        for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) {
+            // A LIMIT that was met in this segment has used rows of it, and they may be the changed ones.
+            if (failed < enough or (failed == enough and err == error.SourceChanged)) {
                 a.misread(spec.read, w.place);
                 return err;
-            };
-        }
+            }
+        };
         phase.before +|= shared.count.load(.monotonic);
     }
 
@@ -514,7 +516,8 @@ const RunningPhase = struct {
     before: usize = 0,
     /// The first segment a LIMIT was met in, and the first that failed. Neither needs what comes after it, but all that
     /// comes before it still counts, and a failure counts only if the rows before it were not enough. So the answer or
-    /// the error is the same with any number of workers.
+    /// the error is the same with any number of workers. Only that the source has changed counts in the segment with the
+    /// last row too.
     enough: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     failed: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Where the last phase's keeper sends its rows. No other keeper has an output.
@@ -612,7 +615,10 @@ const Worker = struct {
             w.failure = err;
             w.place = arm.places[w.n];
             _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?, .monotonic);
-            _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
+            // Give back what this worker still borrows. If that has changed meanwhile, nothing else it met counts.
+            _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch |late| if (late == error.SourceChanged) {
+                w.failure = late;
+            };
         };
         arm.leave(w);
         // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.

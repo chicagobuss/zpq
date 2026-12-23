@@ -12,8 +12,8 @@
 
 const std = @import("std");
 const posix = if (@import("builtin").os.tag == .windows) @import("win_test_socket.zig") else std.posix;
-const invalid_socket: posix.fd_t = if (@import("builtin").os.tag == .windows) std.math.maxInt(usize) else -1;
 const Md5 = std.crypto.hash.Md5;
+const Connections = @import("fake_connections.zig").Connections;
 
 pub const Upload = struct {
     key: []u8,
@@ -33,19 +33,14 @@ pub const Object = struct {
 };
 
 pub const FakeS3 = struct {
-    /// Lifetime accepts. A finished connection keeps its slot until `deinit`. One query opens at most its pool and
-    /// reuses those connections across row-group windows; a test runs many queries on one server. 64 is enough when
-    /// every query opens a couple, and not when an up-front fetch fills the pool.
-    const MAX_CONNS = 256;
-
     allocator: std.mem.Allocator,
     listen_fd: posix.fd_t,
     port: u16,
     /// `deinit` writes to `stop[0]`; the accept thread polls `stop[1]`, and writes to it once it has stopped.
     stop: [2]posix.fd_t,
     accept_thread: std.Thread = undefined,
-    conn_fds: [MAX_CONNS]posix.fd_t = @splat(invalid_socket),
-    conn_threads: [MAX_CONNS]?std.Thread = @splat(null),
+    connections: Connections = .{},
+    /// How many there ever were.
     conns: usize = 0,
 
     /// Guards everything below.
@@ -172,11 +167,7 @@ pub const FakeS3 = struct {
         if (!waitReadable(self.stop[0], stop_timeout_ms))
             std.debug.panic("fake_s3 on port {d}: the accept thread has not stopped {d} ms after deinit()", .{ self.port, stop_timeout_ms });
         self.accept_thread.join();
-        for (self.conn_fds[0..self.conns], self.conn_threads[0..self.conns]) |fd, thread| {
-            _ = posix.system.shutdown(fd, posix.SHUT.RDWR);
-            if (thread) |t| t.join();
-            _ = posix.system.close(fd);
-        }
+        self.connections.deinit();
         _ = posix.system.close(self.listen_fd);
         for (self.stop) |fd| _ = posix.system.close(fd);
         for (self.uploads.items) |*u| self.freeUpload(u);
@@ -245,25 +236,7 @@ pub const FakeS3 = struct {
 
     fn acceptLoop(self: *FakeS3) void {
         defer _ = posix.system.write(self.stop[1], "d", 1);
-        while (self.conns < MAX_CONNS) {
-            var pfd = [_]posix.pollfd{
-                .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.stop[1], .events = posix.POLL.IN, .revents = 0 },
-            };
-            switch (posix.errno(posix.system.poll(&pfd, pfd.len, -1))) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return,
-            }
-            // Stopped, and no connection waiting.
-            if (pfd[0].revents & posix.POLL.IN == 0) return;
-            const rc = posix.system.accept(self.listen_fd, null, null);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR, .CONNABORTED, .AGAIN => continue,
-                else => return,
-            }
-            const fd: posix.fd_t = @intCast(rc);
+        while (Connections.next(self.listen_fd, self.stop[1])) |fd| {
             if (self.stall != null and self.stall_at == .request_body) {
                 // A small receive buffer, so a body this server does not read soon blocks the client's send.
                 const small: c_int = 16 * 1024;
@@ -275,13 +248,12 @@ pub const FakeS3 = struct {
             _ = posix.system.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
             if (@hasDecl(posix.SO, "NOSIGPIPE"))
                 _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
-            self.conn_fds[self.conns] = fd;
-            self.conn_threads[self.conns] = std.Thread.spawn(.{}, serveConn, .{ self, fd }) catch null;
             self.conns += 1;
+            self.connections.serve(self, fd);
         }
     }
 
-    fn serveConn(self: *FakeS3, fd: posix.fd_t) void {
+    pub fn serveConn(self: *FakeS3, fd: posix.fd_t) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         while (true) {
@@ -331,15 +303,14 @@ pub const FakeS3 = struct {
         return true;
     }
 
-    /// Say nothing more on `fd`, without reading from it, until the server stops; the client gives up and closes its
-    /// end in the meantime.
+    /// Say nothing more on `fd`, without reading from it, until the client gives up and closes its end, or the server
+    /// stops.
     fn holdSilent(self: *FakeS3, fd: posix.fd_t) void {
         if (self.expire_virtual_deadline) {
             const tls = @import("tls.zig");
             tls.expireNextTestWait();
         }
-        _ = fd;
-        while (!self.stopping.load(.acquire)) sleepMs(5);
+        Connections.hold(fd, &self.stopping);
     }
 
     /// Apply one request and answer it; false when the connection is to be dropped instead.

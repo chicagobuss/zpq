@@ -14,9 +14,9 @@
 
 const std = @import("std");
 const posix = if (@import("builtin").os.tag == .windows) @import("win_test_socket.zig") else std.posix;
-const invalid_socket: posix.fd_t = if (@import("builtin").os.tag == .windows) std.math.maxInt(usize) else -1;
 const http = @import("http.zig");
 const azure_auth = @import("azure_auth.zig");
+const Connections = @import("fake_connections.zig").Connections;
 
 pub const AuthMode = enum {
     any,
@@ -40,7 +40,6 @@ const StagedBlock = struct {
 };
 
 pub const FakeAzure = struct {
-    const MAX_CONNS = 256;
     const stop_timeout_ms: u32 = 5_000;
 
     pub const ReplaceAfterHead = struct {
@@ -55,8 +54,8 @@ pub const FakeAzure = struct {
     port: u16,
     stop: [2]posix.fd_t,
     accept_thread: std.Thread = undefined,
-    conn_fds: [MAX_CONNS]posix.fd_t = @splat(invalid_socket),
-    conn_threads: [MAX_CONNS]?std.Thread = @splat(null),
+    connections: Connections = .{},
+    /// How many there ever were.
     conns: usize = 0,
     stopping: std.atomic.Value(bool) = .init(false),
 
@@ -121,11 +120,7 @@ pub const FakeAzure = struct {
         if (!waitReadable(self.stop[0], stop_timeout_ms))
             std.debug.panic("fake_azure on port {d}: accept thread stuck", .{self.port});
         self.accept_thread.join();
-        for (self.conn_fds[0..self.conns], self.conn_threads[0..self.conns]) |fd, thread| {
-            _ = posix.system.shutdown(fd, posix.SHUT.RDWR);
-            if (thread) |t| t.join();
-            _ = posix.system.close(fd);
-        }
+        self.connections.deinit();
         _ = posix.system.close(self.listen_fd);
         for (self.stop) |fd| _ = posix.system.close(fd);
         for (self.blobs.items) |b| {
@@ -201,32 +196,13 @@ pub const FakeAzure = struct {
 
     fn acceptLoop(self: *FakeAzure) void {
         defer _ = posix.system.write(self.stop[1], "d", 1);
-        while (self.conns < MAX_CONNS) {
-            var pfd = [_]posix.pollfd{
-                .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.stop[1], .events = posix.POLL.IN, .revents = 0 },
-            };
-            switch (posix.errno(posix.system.poll(&pfd, pfd.len, -1))) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => return,
-            }
-            if (pfd[0].revents & posix.POLL.IN == 0) return;
-            const rc = posix.system.accept(self.listen_fd, null, null);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR, .CONNABORTED, .AGAIN => continue,
-                else => return,
-            }
-            const client_fd: posix.fd_t = @intCast(rc);
-            const idx = self.conns;
-            self.conn_fds[idx] = client_fd;
+        while (Connections.next(self.listen_fd, self.stop[1])) |fd| {
             self.conns += 1;
-            self.conn_threads[idx] = std.Thread.spawn(.{}, serveConn, .{ self, client_fd }) catch null;
+            self.connections.serve(self, fd);
         }
     }
 
-    fn serveConn(self: *FakeAzure, fd: posix.fd_t) void {
+    pub fn serveConn(self: *FakeAzure, fd: posix.fd_t) void {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         while (!self.stopping.load(.acquire)) {

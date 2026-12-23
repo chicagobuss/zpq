@@ -392,7 +392,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         // A repeated field has several values in a row, so its own type doesn't matter.
         const repeated = leaf.max_rep > 0;
         const meaning: ?C.Meaning = if (repeated) null else meaningOf(leaf.element);
-        // Only two columns with the same path have no name of their own. Then naming either is ambiguous.
+        // Two columns with the same path have no name of their own, and naming either is ambiguous.
         const label = labels.names[i] orelse try std.mem.join(a, ".", leaf.path);
         out.fields[i] = .{
             .name = try a.dupe(u8, label),
@@ -411,7 +411,8 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
                 may_lack.* = own > level;
                 level = own;
             }
-            try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated });
+            const nameless = if (labels.names[i] == null and labels.taken[i]) try metadata.quotePath(a, leaf.path) else null;
+            try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated, .nameless = nameless });
         }
     }
     out.nested = nested.items;

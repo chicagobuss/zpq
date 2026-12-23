@@ -520,6 +520,9 @@ pub const LeafLabels = struct {
     names: []const ?[]const u8,
     /// Whether each leaf sits in a group, so is not a top-level column.
     nested: []const bool,
+    /// Whether a leaf with another path spells it as this one's dotted path. Only then would a leaf without a name go
+    /// by one that isn't its own if its dotted path were shown.
+    taken: []const bool,
 };
 
 /// `leafLabel` of every leaf, null for a leaf that has none (`DuplicateOutputColumn` from `leafLabel`). One schema
@@ -556,8 +559,10 @@ pub fn leafLabels(arena: std.mem.Allocator, file: *const schema.FileMetaData) !L
 
     const labels = try arena.alloc(?[]const u8, segments.items.len);
     const nested = try arena.alloc(bool, segments.items.len);
-    for (labels, nested, segments.items, dotted.items, 0..) |*label, *in_group, path, joined, i| {
+    const taken = try arena.alloc(bool, segments.items.len);
+    for (labels, nested, taken, segments.items, dotted.items, 0..) |*label, *in_group, *by_another, path, joined, i| {
         in_group.* = path.len > 1;
+        by_another.* = spelled.get(joined).? > paths.get(path).?.n;
         label.* = label: {
             if (path.len == 1) break :label joined;
             if (!isQuotedPath(joined)) {
@@ -572,7 +577,7 @@ pub fn leafLabels(arena: std.mem.Allocator, file: *const schema.FileMetaData) !L
             break :label null;
         };
     }
-    return .{ .names = labels, .nested = nested };
+    return .{ .names = labels, .nested = nested, .taken = taken };
 }
 
 /// Hashes a schema path segment by segment, so paths that join alike stay distinct.
@@ -1303,9 +1308,17 @@ test "leafLabel: a nested leaf whose dotted path is taken prints as a quoted pat
     });
     try testing.expectError(error.DuplicateOutputColumn, leafLabel(arena, &meta, 2));
     try testing.expectEqualStrings("\"a\".\"b\"", (try leafLabel(arena, &meta, 1)).?);
-    const all = (try leafLabels(arena, &meta)).names;
-    try testing.expectEqualStrings("a.b", all[0].?);
-    try testing.expectEqual(@as(?[]const u8, null), all[2]);
+    const all = try leafLabels(arena, &meta);
+    try testing.expectEqualStrings("a.b", all.names[0].?);
+    try testing.expectEqual(@as(?[]const u8, null), all.names[2]);
+    try testing.expect(all.taken[2]);
+
+    // Two leaves with one path have no name of their own either, but nobody else is called that.
+    meta = emptyMetaForTest();
+    try meta.schema.appendSlice(arena, &.{ groupForTest("root", 1), groupForTest("a", 2), leafForTest("b"), leafForTest("b") });
+    const twice = try leafLabels(arena, &meta);
+    for (twice.names) |name| try testing.expect(name == null);
+    try testing.expectEqualSlices(bool, &.{ false, false }, twice.taken);
 }
 
 test "quoted paths: parse, unquote, and bind by segments" {
@@ -1473,8 +1486,19 @@ test "leafLabels agrees with leafLabel on random schemas of colliding names" {
                 try pending.append(arena, n);
             } else try meta.schema.append(arena, leafForTest(name));
         }
-        const all = (try leafLabels(arena, &meta)).names;
+        const labels = try leafLabels(arena, &meta);
+        const all = labels.names;
         try testing.expectEqual(leafCount(&meta), all.len);
+        for (labels.taken, 0..) |got, i| {
+            const path = (try leafPathSegments(arena, &meta, i)).?;
+            const dotted = try std.mem.join(arena, ".", path);
+            var want = false;
+            for (0..all.len) |k| {
+                const other = (try leafPathSegments(arena, &meta, k)).?;
+                want = want or !schema.pathEql(path, other) and std.mem.eql(u8, dotted, try std.mem.join(arena, ".", other));
+            }
+            try testing.expectEqual(want, got);
+        }
         for (all, 0..) |got, i| {
             const want = leafLabel(arena, &meta, i) catch |err| switch (err) {
                 error.DuplicateOutputColumn => null,

@@ -96,7 +96,10 @@ pub fn bindNode(
 ) !c.Bound {
     var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set, .as_rows = !groups, .is_root = true };
     const table = try b.query(root);
-    if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
+    if (!groups) for (table.columns) |name| {
+        if (name.whole) return b.isGroup(table.columns, name);
+        if (name.nameless) |path| return b.hasNoName(path);
+    };
     // Whether the answer is a copy is for the planner to say. It refuses such a column if not.
     for (table.columns) |name| if (!groups or !name.copy_only) try b.use(name, .presence);
     try b.bindFilters(table.relation, b.scalars.items);
@@ -498,6 +501,8 @@ pub const Name = struct {
     there: bool = false,
     /// The SELECT that made this table named the whole group.
     whole: bool = false,
+    /// See `Source.Nested.nameless`.
+    nameless: ?[]const u8 = null,
     /// It was in a group, but those that UNION ALL put together had different ones.
     lost: bool = false,
     repeated: bool = false,
@@ -1298,6 +1303,7 @@ const Binder = struct {
                 .lacks = if (place) |one| if (one.optional.len > 0) one.optional else try b.allTrue(path.len) else &.{},
                 .group = b.groups,
                 .repeated = if (place) |one| one.repeated else false,
+                .nameless = if (place) |one| one.nameless else null,
                 .unsupported = if (refused) |one| if (one.reason != .mismatch) one.type else null else null,
                 .copy_only = if (refused) |one| one.reason == .copy_only else false,
                 .conflicting = if (refused) |one| if (one.reason == .mismatch) .{ .its = one.reason.mismatch, .paths = described.paths } else null else null,
@@ -1353,6 +1359,7 @@ const Binder = struct {
             const first = table.columns[i];
             if (first.path.len == 0) {
                 columns[i].column = alias;
+                columns[i].nameless = null;
                 i += 1;
                 continue;
             }
@@ -1360,6 +1367,7 @@ const Binder = struct {
             for (columns, table.columns, 0..) |*name, before, slot| if (before.isIn(first, 1)) {
                 name.path = try b.under(alias, before.path);
                 name.column = try std.mem.join(b.arena, ".", name.path);
+                name.nameless = null;
                 if (!name.there) i = slot + 1;
             };
         }
@@ -2549,6 +2557,7 @@ const Binder = struct {
                 if (!std.mem.eql(u8, one.top, name.path[0])) {
                     name.path = try g.b.under(one.top, name.path);
                     name.column = try std.mem.join(g.b.arena, ".", name.path);
+                    name.nameless = null;
                 }
                 name.group = one.number;
             }
@@ -2629,7 +2638,9 @@ const Binder = struct {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
                 item.name = try b.textOf(node);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
-                item.name = try known.label(node) orelse std.mem.span(node.u.column_ref.column);
+                const slot = try known.find(node);
+                if (slot) |found| if (input.columns[found].nameless) |path| return b.hasNoName(path);
+                item.name = if (slot) |found| input.columns[found].column else std.mem.span(node.u.column_ref.column);
                 if (starred) {
                     item.column = item.name;
                     item.name = try b.freeName(items.items, null, item.name);
@@ -3033,6 +3044,12 @@ const Binder = struct {
             return error.UnsupportedColumn;
         }
         if (name.conflicting) |one| if (wants == .value) return disagree(b.programs.diag, name.column, one.paths, one.its);
+    }
+
+    /// The answer would show the column by a name that is another one's.
+    fn hasNoName(b: *Binder, path: []const u8) error{UnlabelledColumn} {
+        Diag.setColumn(b.programs.diag, path);
+        return error.UnlabelledColumn;
     }
 
     /// A query wants a value where it names `group`, or rows can't show it. The first field that can be read is an

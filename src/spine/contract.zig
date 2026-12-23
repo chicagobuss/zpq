@@ -103,6 +103,10 @@ pub const Source = struct {
         optional: []const bool = &.{},
         /// It lies in a LIST or MAP, or is one.
         repeated: bool = false,
+        /// Set if other columns of the file have every name it could be shown
+        /// by. Then this is its path in quotes, to say so with: only a group
+        /// that is handed on as one, or an alias, tells it from the others.
+        nameless: ?[]const u8 = null,
     };
 
     /// A later scan may rely on earlier results only for the same input.

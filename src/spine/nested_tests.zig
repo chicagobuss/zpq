@@ -131,6 +131,39 @@ test "spine nested: a field is called by its path, its group is none, and quotes
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], twin) }, .{}, null));
     }
+    // Here both names of field `b` are columns at the top.
+    const nameless = dir ++ "dotted_triplet.parquet";
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM $", "UnlabelledColumn" },
+        .{ "SELECT * FROM (SELECT * FROM $) q", "UnlabelledColumn" },
+        .{ "SELECT b FROM $", "UnlabelledColumn" },
+        .{ "SELECT DISTINCT b FROM $", "UnlabelledColumn" },
+        .{ "SELECT b, count(*) AS n FROM $ GROUP BY b", "UnlabelledColumn" },
+        .{ "SELECT b AS ab, \"a.b\", sum(b) OVER () AS s FROM $", "{\"ab\":3,\"a.b\":1,\"s\":3}\n" },
+        .{ "SELECT * FROM (SELECT * FROM $) q(x, y, z)", "{\"x\":1,\"y\":2,\"z.b\":3}\n" },
+        .{ "SELECT count(*) AS n, max(b) AS m FROM (SELECT * FROM $) q WHERE b = 3", "{\"n\":1,\"m\":3}\n" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var said: Diag = .{};
+        try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], nameless) }, .{}, &said));
+        if (case[1][0] == 'U') try t.expectEqualStrings("\"a\".\"b\"", said.column.get());
+    }
+    // Here two fields have the same path and nobody else is called that, so they are told apart like two such columns
+    // at the top.
+    const same = dir ++ "same_path.parquet";
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM $", "{\"a.b\":1,\"a.b_1\":2,\"n\":3}\n" },
+        .{ "SELECT n FROM (SELECT * FROM $) q", "{\"n\":3}\n" },
+        .{ "SELECT b FROM $", "AmbiguousColumn" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqualStrings(case[1], try answer(a, .{ .sql = try over(a, case[0], same) }, .{}, null));
+    }
+    // A Parquet file has the field in its group, so there it needs no other name.
+    var q: query.Query = undefined;
+    try q.init(t.allocator, "SELECT * FROM '" ++ nameless ++ "'", .{ .copies = true }, null, null);
+    q.deinit();
+    try t.expectError(error.UnlabelledColumn, q.init(t.allocator, "SELECT b FROM '" ++ nameless ++ "'", .{ .copies = true }, null, null));
     // The message says what to write instead.
     var diag: Diag = .{};
     try t.expectEqualStrings("NestedColumnSelected", try answer(a, .{ .sql = "SELECT st FROM '" ++ nested ++ "'" }, .{}, &diag));

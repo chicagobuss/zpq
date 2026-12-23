@@ -353,6 +353,8 @@
     {"id": "cli:contract:sql-refused:0", "fixture": "input", "cli": ["query", "--query", "SELECT * FROM '{path}'; SELECT * FROM '{path}'", "--summary=json"], "refuse": {"error": "MultipleStatements", "exit": 2}},
     {"id": "cli:contract:sql-refused:1", "fixture": "input", "cli": ["query", "--query", "WITH RECURSIVE x AS (SELECT * FROM '{path}') SELECT * FROM x", "--summary=json"], "refuse": {"error": "CteRecursive", "exit": 2}},
     {"id": "cli:contract:sql-refused:2", "fixture": "input", "cli": ["query", "--query", "SELECT * FROM '{path}' WHERE count(*) > 0", "--summary=json"], "refuse": {"error": "AggregateInWhere", "exit": 2}},
+    {"id": "cli:contract:sql-refused:on-without-join", "fixture": "input", "cli": ["query", "--query", "SELECT * FROM '{path}' ON id = 1", "--summary=json"], "refuse": {"error": "SqlParseError", "diag": "a JOIN is required before ON or USING", "exit": 2, "no_output": true}},
+    {"id": "cli:contract:sql-refused:using-without-join", "fixture": "input", "cli": ["query", "--query", "SELECT * FROM '{path}' USING (id)", "--summary=json"], "refuse": {"error": "SqlParseError", "diag": "a JOIN is required before ON or USING", "exit": 2, "no_output": true}},
     {"id": "cli:contract:schema-without-path", "fixture": "input", "cli": ["schema", "--summary=json"], "refuse": {"error": "exit 2"}},
     {"id": "cli:contract:query-flag-without-sql", "fixture": "input", "cli": ["query", "--query", "--summary=json"], "refuse": {"error": "exit 2"}},
     {"id": "cli:contract:malformed:decimal_precision0", "input": "ci/fixtures/parquet/decimal_precision0.parquet", "cli": ["query", "{path}", "--summary=json"], "refuse": {"error": "NotParquet"}},

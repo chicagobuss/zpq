@@ -16,8 +16,14 @@ const Allocator = std.mem.Allocator;
 /// rows is small, and one of many is never more than a chunk larger than its rows. How many come at once makes no
 /// difference, here and for texts: the same rows take the same memory however long the tiles are.
 const first_rows = 64;
-/// The same for a block of texts, in bytes.
-const first_bytes = 1 << 10;
+/// Texts are put together in blocks of about this many bytes. Such a block is a mapping of its own, so what it takes is
+/// what was asked for. Many small blocks of as many sizes would leave holes between them in the heap of every worker.
+const block_bytes = 64 << 10;
+/// A longer text that has no room in the last block gets one for itself, and the last one stays for others. So no block
+/// loses more than an eighth.
+const long_text = block_bytes / 8;
+/// From this size on a block is sure to be a mapping, and can become smaller where it is.
+const mapped_bytes = block_bytes / 2;
 
 /// Rows that lie next to each other in a chunk and come from one segment, in the order of the input. Of the rows that
 /// were between them there, some may be missing.
@@ -106,6 +112,7 @@ pub const Rows = struct {
             };
             k.latest = last;
             chunk.len += count;
+            if (chunk.len == chunk.room) for (k.columns) |*column| if (column.lane == .bytes) column.texts.items[n].trim(k.a);
             k.len += count;
             left = left[count..];
         }
@@ -420,7 +427,7 @@ const Column = struct {
     nulls: bool = false,
     /// Whether texts outlive their chunk.
     lends: bool = false,
-    /// How long all texts are together that came here, and those for which there is room now.
+    /// How long all texts are together that came here, and those for which there is room now. Without the long ones.
     bytes: usize = 0,
     coming: usize = 0,
 
@@ -477,20 +484,28 @@ const Column = struct {
         switch (Block(C.Text).of(from, some)) {
             inline else => |given| {
                 var bytes: usize = 0;
-                for (0..some.each.len) |i| bytes += if (given.at(i)) |text| text.len else 0;
-                if (bytes > texts.left.len) {
+                var long: usize = 0;
+                for (0..some.each.len) |i| {
+                    const len = if (given.at(i)) |text| text.len else 0;
+                    (if (len > long_text) &long else &bytes).* += len;
+                }
+                if (bytes + long > texts.left.len) {
                     var left = texts.left.len;
                     var sum = column.bytes;
                     for (0..some.each.len) |i| {
                         const len = if (given.at(i)) |text| text.len else 0;
-                        sum += len;
                         if (len > left) {
+                            if (len > long_text) {
+                                _ = try texts.addBlock(a, len);
+                                continue;
+                            }
                             // As much as the rest of the chunk will need, if its texts are as long as those before.
-                            const each = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(before + i + 1));
-                            const rest = each * @as(f64, @floatFromInt(chunk.room - chunk.len - i));
-                            left = try texts.addBlock(a, len, @intFromFloat(@ceil(rest)));
+                            const each = @as(f64, @floatFromInt(sum + len)) / @as(f64, @floatFromInt(before + i + 1));
+                            const rest: usize = @intFromFloat(@ceil(each * @as(f64, @floatFromInt(chunk.room - chunk.len - i))));
+                            left = try texts.addBlock(a, @max(len, if (rest < block_bytes * 3 / 2) rest else block_bytes));
                         }
                         left -= len;
+                        if (len <= long_text) sum += len;
                     }
                 }
                 column.coming = bytes;
@@ -597,10 +612,10 @@ const Column = struct {
 /// What a chunk's texts are made of, in blocks that don't move either. No text goes across two of them.
 const Texts = struct {
     blocks: std.ArrayList([]u8) = .empty,
-    /// So many of them have texts. What the last of those still has room for is `left`.
+    /// So many of them have texts. What is left of `open`, one of those, is for the next ones.
     used: usize = 0,
+    open: usize = 0,
     left: []u8 = &.{},
-    bytes: usize = 0,
 
     fn deinit(own: *Texts, a: Allocator) void {
         for (own.blocks.items) |some| a.free(some);
@@ -608,29 +623,28 @@ const Texts = struct {
         own.* = .{};
     }
 
-    /// One more block, for a text of `len` bytes and what comes after it, about `rest` in all. It is no larger than an
-    /// eighth of what the chunk has already, so little is lost if what comes is shorter than that. Returns its size.
-    fn addBlock(own: *Texts, a: Allocator, len: usize, rest: usize) !usize {
+    fn addBlock(own: *Texts, a: Allocator, bytes: usize) !usize {
         try own.blocks.ensureUnusedCapacity(a, 1);
-        const new = try a.alloc(u8, @max(len, @min(rest, @max(first_bytes, own.bytes / 8))));
-        own.blocks.appendAssumeCapacity(new);
-        own.bytes += new.len;
-        return new.len;
+        own.blocks.appendAssumeCapacity(try a.alloc(u8, bytes));
+        return bytes;
     }
 
     fn dropUnused(own: *Texts, a: Allocator) void {
-        while (own.blocks.items.len > own.used) {
-            const last = own.blocks.pop().?;
-            own.bytes -= last.len;
-            a.free(last);
-        }
+        while (own.blocks.items.len > own.used) a.free(own.blocks.pop().?);
     }
 
+    /// Goes through the blocks as `prepare` made them.
     fn put(own: *Texts, text: C.Text) C.Text {
         if (text.len == 0) return "";
         if (text.len > own.left.len) {
-            own.left = own.blocks.items[own.used];
+            const block = own.blocks.items[own.used];
             own.used += 1;
+            if (text.len > long_text) {
+                @memcpy(block, text);
+                return block;
+            }
+            own.open = own.used - 1;
+            own.left = block;
         }
         const to = own.left[0..text.len];
         @memcpy(to, text);
@@ -638,24 +652,34 @@ const Texts = struct {
         return to;
     }
 
-    /// The last block has only what these texts of the chunk need of it.
+    /// The chunk is full. What the open block has left goes back if no text has to move for that.
+    fn trim(own: *Texts, a: Allocator) void {
+        if (own.left.len == 0) return;
+        const block = &own.blocks.items[own.open];
+        const len = @max(mapped_bytes, block.len - own.left.len);
+        if (len >= block.len or !a.resize(block.*, len)) return;
+        block.len = len;
+        own.left = &.{};
+    }
+
+    /// The open block has only what these texts of the chunk need of it.
     fn fit(own: *Texts, a: Allocator, texts: []C.Text) !void {
         if (own.left.len == 0) return;
-        const block = &own.blocks.items[own.used - 1];
+        const block = &own.blocks.items[own.open];
         const len = block.len - own.left.len;
         const old = @intFromPtr(block.ptr);
         const room = block.len;
         block.* = try a.realloc(block.*, len);
         own.left = &.{};
-        own.bytes -= room - len;
-        // Those in it are the last ones, but for some without a byte.
+        // Those in it are the last ones, but for long ones and some without a byte.
+        var more = len;
         var i = texts.len;
-        while (i > 0) {
+        while (more > 0) {
             i -= 1;
-            if (texts[i].len == 0) continue;
             const at = @intFromPtr(texts[i].ptr) -% old;
-            if (at >= room) break;
+            if (texts[i].len == 0 or at >= room) continue;
             texts[i] = block.*[at..][0..texts[i].len];
+            more -= texts[i].len;
         }
     }
 };
@@ -690,7 +714,7 @@ fn example(a: Allocator, which: Example) !C.Tile {
             0 => "",
             1 => try std.fmt.allocPrint(a, "{d}", .{i % 90}),
             2 => "the same for many",
-            else => try std.fmt.allocPrint(a, "{d} and a good deal longer than any of the others{d}", .{ i, i }),
+            else => if (i % 400 == 3) try a.dupe(u8, &@as([long_text + 1]u8, @splat('y'))) else try std.fmt.allocPrint(a, "{d} and a good deal longer than most of the others{d}", .{ i, i }),
         };
         for (bits) |*word| if (which == .some_null and r.uintLessThan(u8, 9) > 0) {
             word[i / 64] |= @as(u64, 1) << @truncate(i);
@@ -918,11 +942,16 @@ test "spine kept: the same rows take the same memory however long the tiles are,
     @memset(bits, std.math.maxInt(u64));
     bits[70] = 5;
     var random: std.Random.DefaultPrng = .init(3);
-    const long: [3000]u8 = @splat('x');
+    const long: [20_000]u8 = @splat('x');
     var exact: usize = 0;
     for (ints, texts, 0..) |*x, *text, i| {
         x.* = @intCast(i);
-        text.* = long[0..if (i == 2500) long.len else random.random().uintLessThan(usize, 40)];
+        text.* = long[0..switch (i) {
+            2500 => 3000,
+            2510, 4000, 9000 => long_text + 1,
+            2511, 7000 => long.len,
+            else => random.random().uintLessThan(usize, 40),
+        }];
         exact += text.len;
     }
     const columns = [_]C.Column{ .{ .valid = bits, .data = .{ .int = ints } }, .{ .data = .{ .bytes = texts } } };

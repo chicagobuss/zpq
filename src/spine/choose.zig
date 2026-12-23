@@ -1,6 +1,6 @@
 //! From what a query means to how it runs: `Bound` in, `Plan` out. Which steps run, in which order, over which cuts and
 //! with which way out if one fails, is decided here and nowhere else. What is left to others is how each does its own
-//! part: the driver when to pause, a join's table which form its keys take, a reader how to split its requests.
+//! part: a join's table which form its keys take, a reader how to split its requests.
 //!
 //! Every relation is a list of arms: reads whose rows, one arm after another, are the relation's rows. A step that
 //! passes rows on goes to the end of each arm. A step that must see all rows first takes the arms into a phase of

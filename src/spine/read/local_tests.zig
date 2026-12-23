@@ -9,27 +9,24 @@ fn between(id: C.ColumnId, lower: i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = id, .set = .{ .range = range }, .keep_null = false } };
 }
-test "spine read: local projection, resume, pause, independent workers and repeated files" {
+test "spine read: local projection, independent workers and repeated files" {
     const r = try read.open(null, lease, .{ .name = file, .schema = &.{}, .paths = &.{ file, file } }, .{ .source = .of(0), .columns = &.{ .of(1), .of(0) } }, 2, &.{});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 1));
+    try t.expect(try r.segment(0, 0));
     const x = (try r.nextTile(0, .{})).?.tile;
-    try t.expectEqual(1, x.first);
-    try t.expectEqual(2, x.len);
-    try t.expectEqualSlices(i64, &.{ 2, 3 }, x.columns[0].data.int);
+    try t.expectEqual(0, x.first);
+    try t.expectEqual(3, x.len);
+    try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
     try t.expect(try r.nextTile(1, .{ .stop = true }) == null);
-    try t.expect(try r.segment(1, 2, 0));
+    try t.expect(try r.segment(1, 2));
     const y = (try r.nextTile(1, .{})).?.tile;
     try t.expectEqualStrings("B", y.columns[1].data.bytes[0]);
-    r.pause(true);
-    try t.expect(try r.segment(1, 4, 0));
+    try t.expect(!try r.segment(1, 4));
     try t.expect(try r.nextTile(1, .{}) == null);
     try t.expectEqualStrings("a", x.columns[1].data.bytes[0]);
     try t.expect(try r.nextTile(0, .{}) == null);
-    r.pause(false);
-    try t.expect(!try r.segment(0, 4, 0));
-    try t.expectError(error.BadCursor, r.segment(0, 0, 4));
+    try t.expect(!try r.segment(0, 4));
     try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
     r.close();
     try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
@@ -41,7 +38,7 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
         const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(1)}, .mode = if (codes) .codes else .raw }, 1, &.{});
         defer r.deinit();
         defer r.close();
-        try t.expect(try r.segment(0, 0, 0));
+        try t.expect(try r.segment(0, 0));
         const offer = (try r.nextTile(0, .{})).?;
         if (codes) {
             const x = offer.tile.columns[0];
@@ -64,7 +61,7 @@ test "spine read: text candidate holes preserve the physical cursor" {
     const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key);
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     const tile = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(3, tile.first + tile.len);
     try t.expectEqual(2, tile.keep[0]);
@@ -75,7 +72,7 @@ test "spine read: code requests allow plain fallback" {
     const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .codes }, 1, &.{});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     const col = (try r.nextTile(0, .{})).?.tile.columns[0];
     try t.expect(col.data == .int);
     try t.expectEqual(-32767, col.data.int[1]);
@@ -105,7 +102,7 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const r = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 1, 3)});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     const f = (try r.nextTile(0, .{})).?.frame;
     try t.expectEqualStrings(frame.format, f.format);
     const desc: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
@@ -116,13 +113,13 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
         try t.expect(span.start >= desc.byte_origin);
     }
     try t.expect(try r.nextTile(0, .{}) == null);
-    try t.expect(try r.segment(0, 1, 0));
+    try t.expect(try r.segment(0, 1));
     try t.expect(try r.nextTile(0, .{}) == null);
 
     const boundary = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 2, null)});
     defer boundary.deinit();
     defer boundary.close();
-    try t.expect(try boundary.segment(0, 0, 0));
+    try t.expect(try boundary.segment(0, 0));
     const x = (try boundary.nextTile(0, .{})).?.tile;
     try t.expectEqual(1, x.columns.len);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
@@ -134,7 +131,7 @@ test "spine read: a NULL prevents raw copy even inside the widest integer bounds
     const r = try read.open(null, lease, src, plan, 1, &.{between(.of(0), std.math.minInt(i64), null)});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     const x = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(0, x.columns[0].valid[0] & 1);
 }
@@ -145,14 +142,14 @@ test "spine read: local count uses only footer or CSV record boundaries" {
     for ([_]C.Source{
         .{ .name = file, .schema = fields },
         .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = &csv_fields },
-    }, [_]usize{ 2, 9 }) |src, expected| {
+    }, [_]usize{ 3, 10 }) |src, expected| {
         const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{} }, 1, &.{});
         defer r.deinit();
         defer r.close();
-        try t.expect(try r.segment(0, 0, 1));
+        try t.expect(try r.segment(0, 0));
         const x = (try r.nextTile(0, .{})).?.tile;
         try t.expectEqual(0, x.columns.len);
-        try t.expectEqual(1, x.first);
+        try t.expectEqual(0, x.first);
         try t.expectEqual(expected, x.len);
     }
 }
@@ -175,7 +172,7 @@ test "spine read: pin every path including a same-size replacement on the second
         const r = try read.open(null, lease, src, plan, 1, &.{});
         defer r.deinit();
         defer r.close();
-        try t.expect(try r.segment(0, 1, 0));
+        try t.expect(try r.segment(0, 1));
         try t.expectEqual(2, (try r.nextTile(0, .{})).?.tile.columns[0].data.int[0]);
     }
     try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = "k\n3\n" });
@@ -311,7 +308,7 @@ test "spine read: columns behind one of an unknown type are read from their own 
     const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     const x = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(60, x.len);
     try t.expectEqualSlices(f64, &.{ 0.5, 1.5, 2.5, 0.5 }, x.columns[0].data.double[0..4]);

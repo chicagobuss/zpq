@@ -1,7 +1,8 @@
 //! A Parquet row group a tile at a time. Each column has a reader that keeps its place, also inside a page, so a worker
 //! holds one page and the dictionary of each column, and the values of one tile, however large the row group is.
 //!
-//! Where tiles end depends on the file alone, never on how many workers there are. Less memory only divides them.
+//! Where tiles end depends on the file, on the most rows a lease allows and on whether the pages are all here or come
+//! one at a time. It never depends on how many workers there are. The rows and their order are always the same.
 const std = @import("std");
 const C = @import("../contract.zig");
 const Cast = @import("cast.zig").Cast;
@@ -51,7 +52,8 @@ pub const Tiles = struct {
     columns: []Column = &.{},
     /// The row the readers are at. Null when there are none.
     at: ?usize = null,
-    /// The most rows in a tile, a power of two. With fewer than `grid` its tiles are divided, and all their ends stay.
+    /// The most rows in a tile, a power of two. If it is less than `grid`, tiles of a row group that is all here are
+    /// divided, and all their ends stay.
     most: usize,
     /// The same, but less where a page is damaged.
     rows: usize,
@@ -119,7 +121,7 @@ pub const Tiles = struct {
                 scratch.clear();
                 // A smaller tile doesn't help with a store that fails.
                 if (file == .feeds) if (file.feeds.failure()) |why| return why;
-                // Memory that is short is for the driver, which starts again with less of everything.
+                // A lack of memory ends the attempt.
                 if (err == error.OutOfMemory or n == 1) return err;
                 t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
                 continue;

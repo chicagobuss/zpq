@@ -1,4 +1,4 @@
-//! Row groups from any store: fetched ahead under one window, paused and taken up again. What a store is, object.zig
+//! Row groups from any store: fetched ahead under one window, What a store is, object.zig
 //! says.
 //!
 //! Requests go out in the order of the pieces, which is the file's unless the best row groups go first, and come back in
@@ -75,14 +75,12 @@ const Remote = struct {
     cuts: []const C.Cut,
     /// If it goes best first.
     visits: ?best.Visits = null,
-    /// What its sizes come from, and the most rows in a tile. See `C.Lease`.
+    /// See `C.Lease`. How much is fetched ahead, and in which pieces, follows from the plan's window alone.
     free: usize,
     rows: usize,
     lock: std.Io.Mutex = .init,
     change: std.Io.Condition = .init,
-    /// After a pause the driver runs one worker at a time and no pump: nothing is fetched ahead, and what was may be
-    /// dropped to make room.
-    mode: enum { parallel, paused, alone, closed } = .parallel,
+    closed: bool = false,
     /// The first piece that may still have something to ask for.
     front: usize = 0,
     /// Nothing from here on is asked for ahead of time. No limit once a worker has come this far.
@@ -118,33 +116,9 @@ const Remote = struct {
         const r = get(ctx);
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
-        r.mode = .closed;
+        r.closed = true;
         r.change.broadcast(io);
     }
-    fn pause(ctx: *anyopaque, on: bool) void {
-        const r = get(ctx);
-        r.lock.lockUncancelable(io);
-        defer r.lock.unlock(io);
-        if (r.mode != .closed) if (on) {
-            r.mode = .paused;
-        } else r.goOnAlone();
-        r.change.broadcast(io);
-    }
-    /// Everybody has stopped, and from now on one worker at a time asks. Versions, failures and what has been fetched
-    /// stay. Only a request that ran out of memory says nothing about the data.
-    fn goOnAlone(r: *Remote) void {
-        r.mode = .alone;
-        // From here on nothing is kept that isn't in use.
-        for (r.workers) |*w| {
-            w.scratch.most = 0;
-            w.tiles.group.most = 0;
-        }
-        for (r.pieces) |*p| if (p.state == .failed and p.err.? == error.OutOfMemory) r.drop(p, .waiting);
-    }
-    fn running(r: *const Remote) bool {
-        return r.mode == .parallel or r.mode == .alone;
-    }
-
     // The transitions of a piece. All run under the lock.
 
     /// Pay for a piece and make room for its bytes. False if the window has none now. A piece without bytes, or one too
@@ -155,7 +129,7 @@ const Remote = struct {
         if (r.tooLarge(p.group)) {
             // It takes the whole window, and only when a worker wants it. Until then nothing passes it.
             if (!wanted or r.held > 0) return false;
-            const feeds = Feeds.init(r.memory(), .{ .object = p.object }, p.group, r.plan, r.room()) catch |err| {
+            const feeds = Feeds.init(r.memory(), .{ .object = p.object }, p.group, r.plan, window.bytes) catch |err| {
                 r.fail(p, err);
                 return true;
             };
@@ -176,23 +150,18 @@ const Remote = struct {
         r.change.broadcast(io);
         return true;
     }
-    /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them: a
-    /// reader that finds no room can try with less, but a step can't.
+    /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
+    /// It decides when a tile is lent, never how large it is.
     fn cap(r: *const Remote) usize {
         return r.free - r.free / 4;
     }
-    /// Whether to fetch only the pages that are due: if it is over the window, or would by itself take more than `cap`.
+    /// Whether to fetch only the pages that are due.
     fn tooLarge(r: *const Remote, g: RowGroup) bool {
-        const n = g.size();
-        return n > r.plan.window.bytes or n +| r.decoded(g) > r.cap();
+        return g.size() > r.plan.window.bytes;
     }
     /// Copying a row group whole decodes nothing.
     fn decoded(r: *const Remote, g: RowGroup) usize {
         return if (r.plan.mode == .raw) 0 else g.held(r.plan, r.rows);
-    }
-    /// For the pages of a row group too large to hold.
-    fn room(r: *const Remote) usize {
-        return @min(r.plan.window.bytes, r.free / 2);
     }
     fn pay(r: *Remote, p: *Piece, n: usize) void {
         p.paid = n;
@@ -200,7 +169,7 @@ const Remote = struct {
         r.held += 1;
     }
     fn fail(r: *Remote, p: *Piece, err: anyerror) void {
-        r.drop(p, .waiting);
+        r.drop(p);
         p.err = err;
         p.state = .failed;
     }
@@ -215,18 +184,17 @@ const Remote = struct {
         };
         if (p.active == 0) {
             if (p.state == .leaving) {
-                r.drop(p, .gone);
+                r.drop(p);
             } else if (p.err) |err| {
                 r.fail(p, err);
             } else if (p.asked == p.bytes.len) p.state = .here;
         }
         r.change.broadcast(io);
     }
-    /// Let go of all a piece holds. `waiting`: as if it had never been asked for.
-    fn drop(r: *Remote, p: *Piece, then: enum { waiting, gone }) void {
+    /// Let go of all a piece holds. Nobody wants it any more.
+    fn drop(r: *Remote, p: *Piece) void {
         r.change.broadcast(io);
         if (p.active > 0) {
-            std.debug.assert(then == .gone); // whoever asks again is alone, with no request under way
             p.state = .leaving;
             return;
         }
@@ -234,9 +202,7 @@ const Remote = struct {
         r.memory().free(p.bytes);
         if (p.paid > 0) r.held -= 1;
         r.paid -= p.paid;
-        p.* = .{ .object = p.object, .file = p.file, .group = p.group };
-        if (then == .gone) p.state = .gone;
-        if (then == .waiting) r.front = @min(r.front, p - r.pieces.ptr);
+        p.* = .{ .object = p.object, .file = p.file, .group = p.group, .state = .gone };
     }
     /// The worker is through with its tile. A piece that has rows left stays.
     fn takeBack(r: *Remote, w: *Worker) void {
@@ -251,7 +217,7 @@ const Remote = struct {
     /// The worker wants no more of a piece.
     fn leave(r: *Remote, w: *Worker, p: *Piece) void {
         w.tiles.close();
-        r.drop(p, .gone);
+        r.drop(p);
     }
     fn giveBack(r: *Remote, p: *Piece) void {
         r.tiles -= p.tile;
@@ -261,16 +227,10 @@ const Remote = struct {
 
     // What the transitions are used for.
 
-    /// Make room for the only worker, at the price of asking again later. False if nothing was held for later.
-    fn dropOthers(r: *Remote, mine: *const Piece) bool {
-        const before = r.held;
-        for (r.pieces) |*p| if (p != mine and (p.state == .here or p.state == .coming)) r.drop(p, .waiting);
-        return r.held < before;
-    }
     /// The next request to send, or null if there is none now. A worker that waits for piece `mine` asks for no other.
     fn claim(r: *Remote, mine: ?usize) ?Request {
         const window = r.plan.window;
-        const parallel = if (r.mode == .alone) 1 else @max(1, window.jobs);
+        const parallel = @max(1, window.jobs);
         if (r.requests >= parallel) return null;
         while (r.front < r.pieces.len) : (r.front += 1) {
             const p = &r.pieces[r.front];
@@ -331,50 +291,26 @@ const Remote = struct {
             return o;
         } else |err| {
             r.giveBack(p);
-            p.state = .here; // nothing was handed out, so it can be decoded again
-            if (err != error.OutOfMemory or r.mode != .alone) return err;
-            w.release();
-            if (r.dropOthers(p)) return null;
-            if (p.feeds != null or p.bytes.len == 0) return err;
-            try r.divide(p);
-            return null;
+            p.state = .here; // nothing was handed out
+            return err;
         }
     }
-    /// A row group that fits the window can be too large for memory, by itself or with its decoded values beside it.
-    /// Then its pages are fetched one by one.
-    fn divide(r: *Remote, p: *Piece) !void {
-        const most = @min(p.group.size() / 2, r.room());
-        const feeds: *Feeds = try .init(r.memory(), .{ .object = p.object }, p.group, r.plan, most);
-        r.drop(p, .waiting);
-        r.pay(p, r.plan.window.bytes);
-        p.feeds = feeds;
-        p.state = .here;
-    }
-
     // What the driver calls.
 
-    fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
+    fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
         const r = get(ctx);
         const w = &r.workers[id];
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
-        if (r.mode == .paused) {
-            w.release();
-            r.takeBack(w);
-            w.n = null;
-            return true;
-        }
         if (w.lent) return error.UnreleasedTile;
         w.n = null;
         w.tiles.close();
-        if (n >= r.pieces.len or r.mode == .closed) {
+        if (n >= r.pieces.len or r.closed) {
             w.release();
             return false;
         }
-        if (row > r.pieces[n].group.segment.rows) return error.BadCursor;
         w.n = n;
-        w.from = @intCast(row);
-        if (r.mode == .alone) r.front = n;
+        w.from = 0;
         if (n >= r.ahead) {
             r.ahead = std.math.maxInt(usize);
             r.change.broadcast(io);
@@ -391,24 +327,16 @@ const Remote = struct {
         const p = &r.pieces[n];
         r.takeBack(w);
         if (fb.stop or w.from == p.group.segment.rows) r.leave(w, p);
-        while (r.running()) switch (p.state) {
+        while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
             .here => if (try r.lend(w, p)) |offer| return offer,
-            .failed => {
-                const err = p.err.?;
-                if (err != error.OutOfMemory or r.mode != .alone) return err;
-                if (r.dropOthers(p)) r.drop(p, .waiting) else try r.divide(p);
-            },
+            .failed => return p.err.?,
             .waiting, .coming => {
                 if (r.claim(n)) |q| {
                     r.send(q);
                     continue;
                 }
                 if (p.state != .waiting and p.state != .coming) continue;
-                if (r.mode == .alone) {
-                    if (r.dropOthers(p)) continue;
-                    return error.OutOfMemory; // nobody is left to wait for
-                }
                 r.change.waitUncancelable(io, &r.lock);
             },
             .lent => return error.UnreleasedTile,
@@ -423,7 +351,7 @@ const Remote = struct {
         const r = get(ctx);
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
-        while (r.mode == .parallel) {
+        while (!r.closed) {
             if (r.claim(null)) |q| {
                 r.send(q);
             } else if (r.front == r.pieces.len) {
@@ -435,7 +363,6 @@ const Remote = struct {
         .segment = segment,
         .nextTile = next,
         .pump = pump,
-        .pause = pause,
         .close = close,
         .deinit = deinit,
     };
@@ -448,7 +375,7 @@ const Remote = struct {
 
 fn decode(p: *Piece, w: *Worker, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
     if (plan.mode == .raw and p.feeds == null)
-        if (try p.group.whole(w.scratch.allocator(), p.bytes, w.from, cuts)) |frame| return frame;
+        if (try p.group.whole(w.scratch.allocator(), p.bytes, cuts)) |frame| return frame;
     const from: tiles.From = if (p.feeds) |feeds|
         .{ .feeds = feeds }
     else
@@ -517,8 +444,7 @@ pub fn open(
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(Remote);
     r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes, .rows = lease.rows };
-    const window = &r.plan.window.bytes;
-    window.* = if (window.* == 0) lease.bytes else @min(window.*, lease.bytes);
+    if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();
     const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;

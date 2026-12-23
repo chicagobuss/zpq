@@ -150,30 +150,35 @@ const Dump = struct {
         }
     }
 
-    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
+    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan) !Dump {
         const room = if (p.window.bytes > 0) p.window.bytes else 64 << 20;
-        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = room }, src, p, 1, &.{});
+        var d: Dump = .{};
+        try d.one(a, ctx, .{ .allocator = t.allocator, .bytes = room }, src, p);
+        return d;
+    }
+    fn one(
+        d: *Dump,
+        a: std.mem.Allocator,
+        ctx: ?*anyopaque,
+        lease: C.Lease,
+        src: C.Source,
+        p: C.ReadPlan,
+    ) !void {
+        const r = try read.open(ctx, lease, src, p, 1, &.{});
         defer r.deinit();
         defer r.close();
-        var d: Dump = .{};
         var n: usize = 0;
-        while (try r.segment(0, n, 0)) : (n += 1) {
+        while (try r.segment(0, n)) : (n += 1) {
             var row: usize = 0;
             while (try r.nextTile(0, .{})) |offer| {
                 try d.add(a, offer.tile, row);
                 row += offer.tile.len;
-                if (!again) continue;
-                r.pause(true);
-                try t.expectEqual(null, try r.nextTile(0, .{}));
-                r.pause(false);
-                try t.expect(try r.segment(0, n, row));
             }
         }
-        return d;
     }
 };
 
-test "spine azure: driver pauses with 1 segment of credit, joins pumps and resumes at 1, 3 and 8 workers" {
+test "spine azure: a driver reads with room for one segment ahead at 1, 3 and 8 workers" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     var f: Fixture = undefined;
     try f.start();
@@ -227,10 +232,8 @@ test "spine azure: workers take turns under tight memory with S3 + 1 HEAD reques
             if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged })) {
                 try t.expectEqual(4000, total);
                 // With tail = 8: 1 HEAD + 2 footer GETs + 8 row-group GETs (S3's 10 GETs + 1 HEAD).
-                if (peak >= 128 << 10) {
-                    try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
-                    try t.expectEqual(@as(u32, 10), f.server.gets - before_gets);
-                }
+                try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
+                try t.expectEqual(@as(u32, 10), f.server.gets - before_gets);
                 least = peak;
             } else |err| {
                 try t.expectEqual(error.ExceededMemoryBudget, err);
@@ -267,7 +270,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         r.pump();
         var rows: usize = 0;
         for (0..8) |i| {
-            try t.expect(try r.segment(0, i, 0));
+            try t.expect(try r.segment(0, i));
             const x = (try r.nextTile(0, .{})).?.tile;
             try t.expectEqual(0, x.columns.len);
             rows += x.len;
@@ -285,7 +288,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         defer r.close();
         const before = f.requests();
         for (0..8) |i| {
-            try t.expect(try r.segment(0, i, 0));
+            try t.expect(try r.segment(0, i));
             const got = try r.nextTile(0, .{});
             try t.expectEqual(i >= 2 and i <= 5, got != null);
             if (got) |x| try t.expectEqual(@as(i64, @intCast(2 * i)), x.tile.columns[0].data.int[0]);
@@ -307,7 +310,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         defer r.close();
         const before = f.requests();
         for (0..8) |n| {
-            try t.expect(try r.segment(0, n, 0));
+            try t.expect(try r.segment(0, n));
             const offer = try r.nextTile(0, .{});
             try t.expectEqual(n < 6, offer != null);
             if (offer) |o| {
@@ -320,7 +323,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
             const left: ?i64 = if (n < 5) @intCast(7984 + 2 * (4 - n)) else null;
             try t.expectEqual(left, if (best) |one| one.data.int[0] else null);
         }
-        try t.expect(!try r.segment(0, 8, 0));
+        try t.expect(!try r.segment(0, 8));
     }
 
     // Coalescing and gap bridging match S3 GET counts and byte bounds.
@@ -343,8 +346,8 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
         }
         const reqs = f.requests();
         const bytes = f.server.get_bytes;
-        const want: Dump = try .all(a, null, near, p, false);
-        const got: Dump = try .all(a, &f.transport, src, p, false);
+        const want: Dump = try .all(a, null, near, p);
+        const got: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(want.text.items, got.text.items);
         try t.expectEqual(case.gets, f.requests() - reqs);
         const read_bytes = f.server.get_bytes - bytes;
@@ -363,7 +366,7 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     defer rf.close();
     for (0..8) |g| {
         const before = f.server.get_bytes;
-        try t.expect(try rf.segment(0, g, 0));
+        try t.expect(try rf.segment(0, g));
         while (try rf.nextTile(0, .{})) |offer| {
             try t.expectEqual(@as(?C.ProgramId, if (g >= 3) .of(9) else null), offer.tile.passed_filter);
             try t.expectEqual(g >= 3, offer.tile.columns[1].data == .omitted);
@@ -397,8 +400,8 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         var p = plan(8);
         p.window.jobs = 1;
         const file = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
-        const near: Dump = try .all(a, null, file, p, false);
-        const far: Dump = try .all(a, &f.transport, src, p, false);
+        const near: Dump = try .all(a, null, file, p);
+        const far: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(near.text.items, far.text.items);
         try t.expectEqual(case.open_heads, f.server.heads);
         try t.expectEqual(case.all_gets, f.server.gets);
@@ -428,8 +431,8 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         const cols = try a.alloc(C.ColumnId, near.schema.len);
         for (cols, 0..) |*id, i| id.* = .of(i);
         const p: C.ReadPlan = .{ .source = .of(0), .columns = cols, .window = .{ .bytes = 1 << 20, .segments = 4, .jobs = 1 } };
-        const want: Dump = try .all(a, null, near, p, false);
-        const got: Dump = try .all(a, &f.transport, far, p, false);
+        const want: Dump = try .all(a, null, near, p);
+        const got: Dump = try .all(a, &f.transport, far, p);
         try t.expectEqualStrings(want.text.items, got.text.items);
         // Zero additional requests: served straight from obj.whole.
         try t.expectEqual(@as(u32, 1), f.server.heads);
@@ -473,7 +476,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
     }
 }
 
-test "spine azure: row groups page by page with pause/resume match local output across codecs and dictionaries" {
+test "spine azure: row groups page by page match local output across codecs and dictionaries" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     for ([_][]const u8{
         "census_dictionary_review",
@@ -494,11 +497,11 @@ test "spine azure: row groups page by page with pause/resume match local output 
         const far = try read.describe(&f.transport, a, az_url);
         const columns = try a.alloc(C.ColumnId, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
-        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns }, false);
+        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            const fed = try Dump.all(a, &f.transport, far, p, bytes == 700);
+            const fed = try Dump.all(a, &f.transport, far, p);
             try t.expectEqualStrings(whole.text.items, fed.text.items);
         };
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
@@ -525,7 +528,7 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
     defer r.deinit();
     defer r.close();
     try t.expectEqual(@as(u32, 3), f.requests());
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
     try t.expectEqual(@as(u32, 4), f.requests());
     try t.expect(try r.nextTile(0, .{}) == null);
@@ -533,7 +536,7 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
     // Replace blob mid-query: next range fails with SourceChanged (412 costs 0 payload bytes).
     const before_bytes = f.server.get_bytes;
     try f.server.putBlob("ctr", "obj", f.bytes[1..], null);
-    try t.expect(try r.segment(0, 1, 0));
+    try t.expect(try r.segment(0, 1));
     try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
     try t.expectEqual(before_bytes, f.server.get_bytes);
 
@@ -805,11 +808,11 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
     }
 }
 
-test "spine azure: OOM retry between pages, tight memory, and tile lending backpressure match S3" {
+test "spine azure: running out of memory, what a read needs, and tile lending backpressure match S3" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     const ledger = @import("../../core/ledger.zig");
 
-    // 1. OOM at every allocation point resumes from the same row.
+    // 1. Memory that runs out at any point.
     {
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
@@ -818,44 +821,27 @@ test "spine azure: OOM retry between pages, tight memory, and tile lending backp
         defer arena.deinit();
         const a = arena.allocator();
         const src = try read.describe(&f.transport, a, az_url);
-        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 5000 } };
-        const want: Dump = try .all(a, &f.transport, src, p, false);
-        var failed: usize = 0;
-        var after: usize = 0;
-        while (true) : (after += 1) {
-            var short = std.testing.FailingAllocator.init(t.allocator, .{});
-            const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, &.{});
-            defer r.deinit();
-            defer r.close();
-            if (after % 2 == 1) {
-                r.pause(true);
-                r.pause(false);
+        // Page by page, and whole.
+        for ([_]usize{ 5000, 64 << 20 }) |bytes| {
+            const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = bytes } };
+            const want: Dump = try .all(a, &f.transport, src, p);
+            var after: usize = 0;
+            while (true) : (after += 1) {
+                var short = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = after });
+                var got: Dump = .{};
+                const err = got.one(a, &f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p);
+                try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+                if (!short.has_induced_failure) {
+                    try err;
+                    break;
+                }
+                try t.expectError(error.OutOfMemory, err);
             }
-            short.fail_index = short.alloc_index + after / 2;
-            var got: Dump = .{};
-            var row: usize = 0;
-            try t.expect(try r.segment(0, 0, 0));
-            while (true) {
-                const offer = r.nextTile(0, .{}) catch |err| {
-                    try t.expectEqual(error.OutOfMemory, err);
-                    short.fail_index = std.math.maxInt(usize);
-                    r.pause(true);
-                    r.pause(false);
-                    try t.expect(try r.segment(0, 0, row));
-                    continue;
-                } orelse break;
-                try got.add(a, offer.tile, row);
-                row += offer.tile.len;
-            }
-            try t.expectEqual(@as(usize, 2048), row);
-            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
-            if (!short.has_induced_failure) break;
-            failed += 1;
+            try t.expect(after > 20);
         }
-        try t.expect(failed > 20);
     }
 
-    // 2. Tight memory budget on topn_descending goes page by page.
+    // 2. What a read needs with fixed sizes, at every limit.
     {
         var f: Fixture = undefined;
         try f.serve("ci/fixtures/parquet/topn_descending.parquet");
@@ -864,49 +850,39 @@ test "spine azure: OOM retry between pages, tight memory, and tile lending backp
         defer arena.deinit();
         const a = arena.allocator();
         const src = try read.describe(&f.transport, a, az_url);
-        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
-        const want: Dump = try .all(a, &f.transport, src, p, false);
-        var whole: usize = 0;
-        var fed: usize = 0;
-        var refused: usize = 0;
-        var limit: usize = 4 << 20;
-        while (limit > 0) : (limit -= 128 << 10) {
-            var budget: ledger.SharedBudget = .{ .limit = limit };
-            var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-            const before = f.server.get_bytes;
-            defer std.debug.assert(budget.used.load(.monotonic) == 0);
-            const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
-            const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
-                try t.expectEqual(error.OutOfMemory, err);
-                refused += 1;
-                continue;
-            };
-            defer r.deinit();
-            defer r.close();
-            r.pause(true);
-            r.pause(false);
-            var got: Dump = .{};
-            var planned = true; // page by page there are others
-            var row: usize = 0;
-            try t.expect(try r.segment(0, 0, 0));
-            const full = while (r.nextTile(0, .{})) |offer| {
-                const x = (offer orelse break true).tile;
-                try got.add(a, x, row);
-                row += x.len;
-                planned = planned and (row % (16 << 10) == 0 or row == 100_000);
-                if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
-            } else |err| blk: {
-                try t.expectEqual(error.OutOfMemory, err);
-                try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
-                r.close();
-                break :blk false;
-            };
-            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
-            try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-            if (!full) refused += 1 else if (planned) whole += 1 else fed += 1;
-            if (full) try t.expectEqual(@as(usize, 100_000), row);
+        var peaks: [2]usize = undefined;
+        // Whole, and page by page.
+        for ([_]usize{ 64 << 20, 100 << 10 }, &peaks) |bytes, *peak| {
+            const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = bytes } };
+            const want: Dump = try .all(a, &f.transport, src, p);
+            var fetched: ?usize = null;
+            peak.* = 64 << 20;
+            for (0..3) |round| {
+                const limit = if (round < 2) peak.* else peak.* - 1;
+                var budget: ledger.SharedBudget = .{ .limit = limit };
+                var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+                const before = f.server.get_bytes;
+                var got: Dump = .{};
+                const ran = got.one(a, &f.transport, .{
+                    .allocator = charged.allocator(),
+                    .bytes = C.Lease.least_bytes,
+                    .rows = C.Lease.least_rows,
+                }, src, p);
+                try t.expectEqual(0, budget.used.load(.monotonic));
+                if (round == 2) {
+                    try t.expectError(error.OutOfMemory, ran);
+                    continue;
+                }
+                try ran;
+                try t.expectEqualStrings(want.text.items, got.text.items);
+                if (fetched) |n| try t.expectEqual(n, f.server.get_bytes - before);
+                fetched = f.server.get_bytes - before;
+                try t.expect(fetched.? <= f.bytes.len); // nothing twice
+                if (round == 1) try t.expectEqual(limit, budget.peak.load(.monotonic));
+                peak.* = budget.peak.load(.monotonic);
+            }
         }
-        try t.expect(whole > 0 and fed > 0 and refused > 0);
+        try t.expect(peaks[1] < peaks[0] / 2);
     }
 
     // 3. Tile lending backpressure between 2 workers.
@@ -936,7 +912,7 @@ test "spine azure: OOM retry between pages, tight memory, and tile lending backp
             const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{});
             defer r.deinit();
             defer r.close();
-            for (0..2) |w| try t.expect(try r.segment(w, w, 0));
+            for (0..2) |w| try t.expect(try r.segment(w, w));
             try t.expect(try r.nextTile(0, .{}) != null);
             var other: Other = .{ .reader = r };
             const thread = try std.Thread.spawn(.{}, Other.run, .{&other});

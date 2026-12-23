@@ -117,11 +117,9 @@ const Crowd = struct {
         r.* = .{ .inner = inner, .columns = columns, .vtable = .{
             .segment = segment,
             .nextTile = nextTile,
-            .pause = pause,
             .close = close,
             .deinit = deinit,
             .rest = if (inner.vtable.rest == null) null else rest,
-            .need = need,
         } };
         return .{ .ctx = r, .vtable = &r.vtable, .promising = inner.promising };
     }
@@ -129,8 +127,8 @@ const Crowd = struct {
     fn get(ctx: *anyopaque) *Crowd {
         return @ptrCast(@alignCast(ctx));
     }
-    fn segment(ctx: *anyopaque, worker: usize, n: usize, row: u64) !bool {
-        return get(ctx).inner.segment(worker, n, row);
+    fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
+        return get(ctx).inner.segment(worker, n);
     }
     fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
         const r = get(ctx);
@@ -146,15 +144,9 @@ const Crowd = struct {
         for (0..50) |_| if (r.came.load(.monotonic) < all) std.Thread.yield() catch {} else break;
         return offer;
     }
-    fn pause(ctx: *anyopaque, on: bool) void {
-        get(ctx).inner.pause(on);
-    }
     fn rest(ctx: *anyopaque, n: usize) c.Rest {
         const inner = get(ctx).inner;
         return inner.vtable.rest.?(inner.ctx, n);
-    }
-    fn need(ctx: *anyopaque, worker: usize) usize {
-        return get(ctx).inner.need(worker);
     }
     fn close(ctx: *anyopaque) void {
         get(ctx).inner.close();

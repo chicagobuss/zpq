@@ -54,12 +54,12 @@ pub const Batch = struct {
         if (rows > 0) try list.append(a, .{ .bytes = bytes[start..], .rows = rows, .schema = schema, .dialect = cfg.dialect, .nulls = cfg.nulls });
         return list.items;
     }
-    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, from: usize, cuts: []const C.Cut) !C.Offer {
+    pub fn offer(b: Batch, a: A, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
         if (plan.mode == .raw) return error.UnsupportedFormat;
-        const n = b.rows - from;
+        const n = b.rows;
         // split already framed and counted every record, including quoted newlines.
         if (plan.columns.len == 0) {
-            return .{ .tile = .{ .columns = &.{}, .first = from, .len = n } };
+            return .{ .tile = .{ .columns = &.{}, .len = n } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (plan.columns, cols) |id, *col| {
@@ -81,8 +81,8 @@ pub const Batch = struct {
         while (try s.next()) |f| {
             if (row >= b.rows or ci >= b.schema.len) return error.CsvWidth;
             const v = try scan.decodeField(b.bytes[f.start..f.end], b.dialect.quote, &scratch, a);
-            if (row >= from and !isNullValue(v.quoted, v.bytes, b.nulls)) {
-                const i = row - from;
+            if (!isNullValue(v.quoted, v.bytes, b.nulls)) {
+                const i = row;
                 // These slices belong to this tile and are immutable once offered.
                 for (plan.columns, cols) |id, *col| if (id.index() == ci) {
                     @constCast(col.valid)[i / 64] |= @as(u64, 1) << @intCast(i % 64);
@@ -103,6 +103,6 @@ pub const Batch = struct {
         }
         if (row != b.rows) return error.CsvWidth;
         const keep = try lanesKept(a, plan, cols, n, cuts);
-        return .{ .tile = .{ .columns = cols, .len = n, .first = from, .keep = keep } };
+        return .{ .tile = .{ .columns = cols, .len = n, .keep = keep } };
     }
 };

@@ -19,7 +19,7 @@ fn check(a: A, src: C.Source, by: C.BestFirst, cuts: []const C.Cut, seen: *Seen)
     var places: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
     var bests: std.ArrayList(?C.Column) = .empty; // as told after each visit
     var n: usize = 0;
-    while (try r.segment(0, n, 0)) : (n += 1) {
+    while (try r.segment(0, n)) : (n += 1) {
         while (try r.nextTile(0, .{})) |offer| {
             const x = offer.tile;
             const been = try places.getOrPut(a, x.segment);

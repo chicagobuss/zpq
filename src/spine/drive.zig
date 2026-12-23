@@ -464,7 +464,7 @@ const Worker = struct {
         const arm = w.arm;
         while (arm.take(w)) |segment| {
             w.at = segment;
-            if (!try arm.reader.segment(w.n, segment, 0)) {
+            if (!try arm.reader.segment(w.n, segment)) {
                 _ = arm.count.fetchMin(segment, .monotonic);
                 return;
             }

@@ -54,25 +54,21 @@ const Local = struct {
     cuts: []const C.Cut,
     /// If it goes best first.
     visits: ?best.Visits = null,
-    paused: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
 
     fn get(ctx: *anyopaque) *Local {
         return @ptrCast(@alignCast(ctx));
     }
-    fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
+    fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
         const r = get(ctx);
         const w = &r.workers[id];
         w.letGo();
-        const paused = r.paused.load(.acquire);
-        if (paused or n >= r.pieces.len or r.closed.load(.acquire)) {
+        if (n >= r.pieces.len or r.closed.load(.acquire)) {
             w.release();
-            return paused;
+            return false;
         }
-        const p = &r.pieces[n];
-        if (row > p.segment.rows) return error.BadCursor;
         w.n = n;
-        w.from = @intCast(row);
+        w.from = 0;
         w.len = 0;
         w.idle = false;
         return true;
@@ -85,11 +81,9 @@ const Local = struct {
         w.from += w.len;
         w.len = 0;
         const p = &r.pieces[w.n];
-        if (fb.stop or r.closed.load(.acquire) or r.paused.load(.acquire) or
-            w.from == p.segment.rows or p.segment.judge(r.cuts) == .none)
-        {
+        const over = fb.stop or r.closed.load(.acquire) or w.from == p.segment.rows;
+        if (over or p.segment.judge(r.cuts) == .none) {
             w.letGo();
-            if (r.paused.load(.acquire)) w.release();
             return null;
         }
         try p.file.map.intact(p.file.path);
@@ -98,12 +92,12 @@ const Local = struct {
         return offer;
     }
     fn decode(r: *Local, w: *Worker, p: *const Piece) !C.Offer {
-        if (p.csv) |b| return b.offer(w.scratch.allocator(), r.plan, w.from, r.cuts);
+        if (p.csv) |b| return b.offer(w.scratch.allocator(), r.plan, r.cuts);
         const bytes = p.file.map.bytes;
         if (r.plan.mode == .raw) {
             const span = p.group.spans[0];
             const part = bytes[span.start..][0..span.len];
-            if (try p.group.whole(w.scratch.allocator(), part, w.from, r.cuts)) |frame| return frame;
+            if (try p.group.whole(w.scratch.allocator(), part, r.cuts)) |frame| return frame;
         }
         const all: P.Span = .{ .start = 0, .len = bytes.len };
         return w.tiles.offer(&w.scratch, p.group, .{ .parts = .{ .spans = &.{all}, .bytes = bytes } }, r.plan, w.from, r.cuts);
@@ -111,25 +105,12 @@ const Local = struct {
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);
     }
-    fn pause(ctx: *anyopaque, on: bool) void {
-        const r = get(ctx);
-        if (!on) {
-            // The driver runs one worker at a time now.
-            // From here on nothing is kept that isn't in use.
-            for (r.workers) |*w| {
-                w.scratch.most = 0;
-                w.tiles.group.most = 0;
-            }
-        }
-        r.paused.store(on, .release);
-    }
     fn close(ctx: *anyopaque) void {
         get(ctx).closed.store(true, .release);
     }
     const vtable: C.Reader.VTable = .{
         .segment = segment,
         .nextTile = next,
-        .pause = pause,
         .close = close,
         .deinit = deinit,
     };

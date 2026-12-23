@@ -121,8 +121,8 @@ pub const RowGroup = struct {
     }
 
     /// For a raw copy: the row group as it is in the file, if every row of it is wanted. `bytes` are those of its span.
-    pub fn whole(g: RowGroup, a: A, bytes: []const u8, from: usize, cuts: []const C.Cut) !?C.Offer {
-        if (from != 0 or g.segment.judge(cuts) != .every or column_types.converted(g.meta, null)) return null;
+    pub fn whole(g: RowGroup, a: A, bytes: []const u8, cuts: []const C.Cut) !?C.Offer {
+        if (g.segment.judge(cuts) != .every or column_types.converted(g.meta, null)) return null;
         const raw = try a.create(frame.RawRowGroup);
         raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
         return .{ .frame = .{

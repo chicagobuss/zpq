@@ -3,6 +3,7 @@ const t = std.testing;
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const drive = @import("../drive.zig");
+const query = @import("../query.zig");
 
 const url = "s3://bkt/obj";
 const Fixture = struct {
@@ -99,7 +100,7 @@ const Count = struct {
     fn abort(_: *anyopaque) void {}
 };
 
-test "spine read: driver pauses S3 with one segment of credit, joins pumps and resumes once" {
+test "spine read: a driver reads S3 with room for one segment ahead" {
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
@@ -148,9 +149,8 @@ test "spine read: S3 workers without room to decode side by side take turns and 
             const before = f.server.gets;
             if (drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .mode = .staged })) {
                 try t.expectEqual(4000, total);
-                // The footer in two requests, and each row group in one. With less room, what was fetched ahead of
-                // time may have to go and be fetched again.
-                if (peak >= 128 << 10) try t.expectEqual(10, f.server.gets - before);
+                // The footer in two requests, and each row group in one.
+                try t.expectEqual(10, f.server.gets - before);
                 least = peak;
             } else |err| {
                 try t.expectEqual(error.ExceededMemoryBudget, err);
@@ -175,7 +175,7 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     r.pump();
     var rows: usize = 0;
     for (0..8) |i| {
-        try t.expect(try r.segment(0, i, 0));
+        try t.expect(try r.segment(0, i));
         const x = (try r.nextTile(0, .{})).?.tile;
         try t.expectEqual(0, x.columns.len);
         rows += x.len;
@@ -197,7 +197,7 @@ test "spine read: S3 fetches only the row groups that every cut leaves" {
     defer r.close();
     const before = f.server.gets;
     for (0..8) |i| {
-        try t.expect(try r.segment(0, i, 0));
+        try t.expect(try r.segment(0, i));
         const got = try r.nextTile(0, .{});
         try t.expectEqual(i >= 2 and i <= 5, got != null);
         if (got) |x| try t.expectEqual(@as(i64, @intCast(2 * i)), x.tile.columns[0].data.int[0]);
@@ -223,7 +223,7 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
     defer r.close();
     const before = f.server.gets;
     for (0..8) |n| {
-        try t.expect(try r.segment(0, n, 0));
+        try t.expect(try r.segment(0, n));
         const offer = try r.nextTile(0, .{});
         try t.expectEqual(n < 6, offer != null);
         if (offer) |o| {
@@ -237,7 +237,7 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
         const left: ?i64 = if (n < 5) @intCast(7984 + 2 * (4 - n)) else null;
         try t.expectEqual(left, if (best) |one| one.data.int[0] else null);
     }
-    try t.expect(!try r.segment(0, 8, 0));
+    try t.expect(!try r.segment(0, 8));
 }
 
 test "spine read: S3 fetches nothing ahead of time that may not be needed, and all of it once it is" {
@@ -265,7 +265,7 @@ test "spine read: S3 fetches nothing ahead of time that may not be needed, and a
             pump.join();
         }
         for (0..8) |n| {
-            try t.expect(try r.segment(0, n, 0));
+            try t.expect(try r.segment(0, n));
             try t.expectEqual(n, (try r.nextTile(0, .{})).?.tile.segment);
             try t.expect(try r.nextTile(0, .{}) == null);
             if (n + 1 == promising) {
@@ -298,7 +298,7 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
         const r = try read.open(&f.transport, lease, src, plan(2), 1, &.{});
         defer r.deinit();
         defer r.close();
-        try t.expect(try r.segment(0, 0, 0));
+        try t.expect(try r.segment(0, 0));
         try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
     }
     // The fake server uses object length as its ETag. A 412 must cost no payload.
@@ -331,26 +331,26 @@ test "spine read: a described S3 source opens without a request and never mixes 
     defer r.deinit();
     defer r.close();
     try t.expectEqual(2, f.server.gets);
-    try t.expect(try r.segment(0, 0, 0));
+    try t.expect(try r.segment(0, 0));
     try t.expectEqual(500, (try r.nextTile(0, .{})).?.tile.len);
     try t.expectEqual(3, f.server.gets);
     try t.expect(try r.nextTile(0, .{}) == null);
 
     // The object is replaced between two ranges, and then between describe and the first range.
     try f.server.serveBytes("obj", f.bytes[1..]);
-    try t.expect(try r.segment(0, 1, 0));
+    try t.expect(try r.segment(0, 1));
     try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
     const late = try read.open(&f.transport, lease, src, plan(8), 1, &.{});
     defer late.deinit();
     defer late.close();
-    try t.expect(try late.segment(0, 0, 0));
+    try t.expect(try late.segment(0, 0));
     try t.expectError(error.SourceChanged, late.nextTile(0, .{}));
 
     // The footer is one version whole: what it alone answers needs no request, before or after.
     const before = f.server.gets;
     var n: usize = 0;
     for (0..8) |i| {
-        try t.expect(try rows.segment(0, i, 0));
+        try t.expect(try rows.segment(0, i));
         n += (try rows.nextTile(0, .{})).?.tile.len;
         try t.expect(try rows.nextTile(0, .{}) == null);
     }
@@ -387,27 +387,31 @@ const Dump = struct {
             try d.text.append(a, '\n');
         }
     }
-    /// `again`: pause after each tile, and come back to the row after it.
-    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan, again: bool) !Dump {
+    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan) !Dump {
         const room = if (p.window.bytes > 0) p.window.bytes else 64 << 20;
-        const r = try read.open(ctx, .{ .allocator = t.allocator, .bytes = room }, src, p, 1, &.{});
+        var d: Dump = .{};
+        try d.one(a, ctx, .{ .allocator = t.allocator, .bytes = room }, src, p);
+        return d;
+    }
+    fn one(
+        d: *Dump,
+        a: std.mem.Allocator,
+        ctx: ?*anyopaque,
+        lease: C.Lease,
+        src: C.Source,
+        p: C.ReadPlan,
+    ) !void {
+        const r = try read.open(ctx, lease, src, p, 1, &.{});
         defer r.deinit();
         defer r.close();
-        var d: Dump = .{};
         var n: usize = 0;
-        while (try r.segment(0, n, 0)) : (n += 1) {
+        while (try r.segment(0, n)) : (n += 1) {
             var row: usize = 0;
             while (try r.nextTile(0, .{})) |offer| {
                 try d.add(a, offer.tile, row);
                 row += offer.tile.len;
-                if (!again) continue;
-                r.pause(true);
-                try t.expectEqual(null, try r.nextTile(0, .{}));
-                r.pause(false);
-                try t.expect(try r.segment(0, n, row));
             }
         }
-        return d;
     }
 };
 
@@ -444,8 +448,8 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
         }
         const gets = f.server.gets;
         const bytes = f.server.get_bytes;
-        const want: Dump = try .all(a, null, near, p, false);
-        const got: Dump = try .all(a, &f.transport, src, p, false);
+        const want: Dump = try .all(a, null, near, p);
+        const got: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(want.text.items, got.text.items);
         try t.expectEqual(case.gets, f.server.gets - gets);
         const read_bytes = f.server.get_bytes - bytes;
@@ -477,24 +481,20 @@ test "spine read: a row group too large to hold comes page by page with every va
         const far = try read.describe(&f.transport, a, url);
         const columns = try a.alloc(C.ColumnId, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
-        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns }, false);
+        const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
         for ([_]usize{ 1, 700, 5000 }) |bytes| for ([_]bool{ false, true }) |codes| {
             var p: C.ReadPlan = .{ .source = .of(0), .columns = columns, .window = .{ .bytes = bytes } };
             if (codes) p.mode = .codes;
-            const fed = try Dump.all(a, &f.transport, far, p, false);
+            const fed = try Dump.all(a, &f.transport, far, p);
             try t.expectEqualStrings(whole.text.items, fed.text.items);
             whole_tiles += whole.tiles;
             fed_tiles += fed.tiles;
-            if (bytes == 700) {
-                const paused = try Dump.all(a, &f.transport, far, p, true);
-                try t.expectEqualStrings(whole.text.items, paused.text.items);
-            }
         };
     }
     try t.expect(fed_tiles > whole_tiles / 2);
 }
 
-test "spine read: after memory ran out between two pages, the same row is asked for again" {
+test "spine read: a read that runs out of memory at any point says so and gives all of it back" {
     var f: Fixture = undefined;
     try f.serve("ci/fixtures/parquet/count_certificate_dict.parquet");
     defer f.deinit();
@@ -502,102 +502,68 @@ test "spine read: after memory ran out between two pages, the same row is asked 
     defer arena.deinit();
     const a = arena.allocator();
     const src = try read.describe(&f.transport, a, url);
-    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = 5000 } };
-    const want: Dump = try .all(a, &f.transport, src, p, false);
-    var failed: usize = 0;
-    var after: usize = 0;
-    while (true) : (after += 1) {
-        var short = std.testing.FailingAllocator.init(t.allocator, .{});
-        const r = try read.open(&f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p, 1, &.{});
-        defer r.deinit();
-        defer r.close();
-        if (after % 2 == 1) {
-            // Alone after a pause, the reader first tries with less.
-            r.pause(true);
-            r.pause(false);
+    // Page by page, and whole.
+    for ([_]usize{ 5000, 64 << 20 }) |bytes| {
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = bytes } };
+        const want: Dump = try .all(a, &f.transport, src, p);
+        var after: usize = 0;
+        while (true) : (after += 1) {
+            var short = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = after });
+            var got: Dump = .{};
+            const err = got.one(a, &f.transport, .{ .allocator = short.allocator(), .bytes = 64 << 20 }, src, p);
+            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
+            if (!short.has_induced_failure) {
+                try err;
+                break;
+            }
+            try t.expectError(error.OutOfMemory, err);
         }
-        short.fail_index = short.alloc_index + after / 2;
-        var got: Dump = .{};
-        var row: usize = 0;
-        try t.expect(try r.segment(0, 0, 0));
-        while (true) {
-            const offer = r.nextTile(0, .{}) catch |err| {
-                try t.expectEqual(error.OutOfMemory, err);
-                short.fail_index = std.math.maxInt(usize);
-                r.pause(true);
-                r.pause(false);
-                try t.expect(try r.segment(0, 0, row));
-                continue;
-            } orelse break;
-            try got.add(a, offer.tile, row);
-            row += offer.tile.len;
-        }
-        try t.expectEqual(2048, row);
-        try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
-        if (!short.has_induced_failure) break;
-        failed += 1;
+        try t.expect(after > 20);
     }
-    try t.expect(failed > 20);
 }
 
-test "spine read: short of memory, a row group comes page by page, and none of it is fetched over and over" {
+test "spine read: what a read needs with fixed sizes is the same at every limit, whole and page by page" {
     const ledger = @import("../../core/ledger.zig");
     var f: Fixture = undefined;
-    const path = "ci/fixtures/parquet/topn_descending.parquet";
-    try f.serve(path);
+    try f.serve("ci/fixtures/parquet/topn_descending.parquet");
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    {
-        const src = try read.describe(&f.transport, a, url);
-        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = 64 << 20 } };
-        const want: Dump = try .all(a, &f.transport, src, p, false);
-        var whole: usize = 0;
-        var fed: usize = 0;
-        var refused: usize = 0;
-        // From plenty down to nothing. The window always has room for the whole row group.
-        var limit: usize = 4 << 20;
-        while (limit > 0) : (limit -= 128 << 10) {
+    const src = try read.describe(&f.transport, a, url);
+    var peaks: [2]usize = undefined;
+    // Whole, and page by page.
+    for ([_]usize{ 64 << 20, 100 << 10 }, &peaks) |bytes, *peak| {
+        const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .bytes = bytes } };
+        const want: Dump = try .all(a, &f.transport, src, p);
+        var fetched: ?usize = null;
+        peak.* = 64 << 20;
+        for (0..3) |round| {
+            const limit = if (round < 2) peak.* else peak.* - 1;
             var budget: ledger.SharedBudget = .{ .limit = limit };
             var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
             const before = f.server.get_bytes;
-            defer std.debug.assert(budget.used.load(.monotonic) == 0);
-            const lease: C.Lease = .{ .allocator = charged.allocator(), .bytes = limit };
-            const r = read.open(&f.transport, lease, src, p, 1, &.{}) catch |err| {
-                try t.expectEqual(error.OutOfMemory, err);
-                refused += 1;
-                continue;
-            };
-            defer r.deinit();
-            defer r.close();
-            r.pause(true);
-            r.pause(false);
             var got: Dump = .{};
-            var planned = true; // page by page there are others
-            var row: usize = 0;
-            try t.expect(try r.segment(0, 0, 0));
-            const full = while (r.nextTile(0, .{})) |offer| {
-                const x = (offer orelse break true).tile;
-                try got.add(a, x, row);
-                row += x.len;
-                planned = planned and (row % (16 << 10) == 0 or row == 100_000);
-                // What uses the tile needs memory too.
-                if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
-            } else |err| blk: {
-                try t.expectEqual(error.OutOfMemory, err);
-                // The driver asks when everybody has let go.
-                try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
-                r.close();
-                break :blk false;
-            };
-            try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
-            try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
-            if (!full) refused += 1 else if (planned) whole += 1 else fed += 1;
-            if (full) try t.expectEqual(100_000, row);
+            const ran = got.one(a, &f.transport, .{
+                .allocator = charged.allocator(),
+                .bytes = C.Lease.least_bytes,
+                .rows = C.Lease.least_rows,
+            }, src, p);
+            try t.expectEqual(0, budget.used.load(.monotonic));
+            if (round == 2) {
+                try t.expectError(error.OutOfMemory, ran);
+                continue;
+            }
+            try ran;
+            try t.expectEqualStrings(want.text.items, got.text.items);
+            if (fetched) |n| try t.expectEqual(n, f.server.get_bytes - before);
+            fetched = f.server.get_bytes - before;
+            try t.expect(fetched.? <= f.bytes.len); // nothing twice
+            if (round == 1) try t.expectEqual(limit, budget.peak.load(.monotonic));
+            peak.* = budget.peak.load(.monotonic);
         }
-        try t.expect(whole > 0 and fed > 0 and refused > 0);
     }
+    try t.expect(peaks[1] < peaks[0] / 2);
 }
 
 test "spine read: a column only the filter needs is not fetched where the whole row group passes" {
@@ -622,7 +588,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
         defer r.close();
         for (0..8) |g| {
             const before = f.server.get_bytes;
-            try t.expect(try r.segment(0, g, 0));
+            try t.expect(try r.segment(0, g));
             var rows: usize = 0;
             while (try r.nextTile(0, .{})) |offer| {
                 const x = offer.tile;
@@ -701,7 +667,7 @@ test "spine read: no more tiles are lent at once than leave room for the steps" 
         const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{});
         defer r.deinit();
         defer r.close();
-        for (0..2) |w| try t.expect(try r.segment(w, w, 0));
+        for (0..2) |w| try t.expect(try r.segment(w, w));
         try t.expect(try r.nextTile(0, .{}) != null);
         var other: Other = .{ .reader = r };
         const thread = try std.Thread.spawn(.{}, Other.run, .{&other});
@@ -735,9 +701,79 @@ test "spine read: a footer takes one request, and a small object no other" {
         var p = plan(8);
         p.window.jobs = 1;
         const file = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
-        const near: Dump = try .all(a, null, file, p, false);
-        const far: Dump = try .all(a, &f.transport, src, p, false);
+        const near: Dump = try .all(a, null, file, p);
+        const far: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(near.text.items, far.text.items);
         try t.expectEqual(case.all, f.server.gets);
     }
+}
+
+/// Runs one of a query's attempts by itself and without pumps, over `bytes` of window. Returns the most memory it held.
+fn runOne(a: std.mem.Allocator, q: *const query.Query, n: usize, bytes: usize, out: *std.Io.Writer) !usize {
+    var one = q.plan.attempts[n];
+    one.edges = &.{};
+    const steps = try a.dupe(C.Step, one.steps);
+    for (steps) |*step| if (step.op == .read) {
+        step.op.read.window = .{ .jobs = 0, .segments = 1, .bytes = bytes };
+    };
+    one.steps = steps;
+    const spec: C.Plan = .{ .bound = q.plan.bound, .attempts = &.{one} };
+    var run: C.Run = .{ .plan = &spec };
+    var sink: query.jsonl.Sink = .init(q.schema(), out, null);
+    const start = @import("../work.zig").start;
+    try drive.run(
+        .{ .allocator = t.allocator, .open = read.open, .transport = q.transport, .start = start },
+        &run,
+        sink.sink(),
+    );
+    return run.peak;
+}
+
+test "spine read: an attempt with fixed sizes needs the same memory every time" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var q: query.Query = undefined;
+    const sql = "SELECT count(*) AS n, sum(id) AS s FROM '" ++ url ++ "' WHERE id % 3 = 1";
+    try q.init(t.allocator, sql, .{ .memory = 64 << 20 }, &f.transport, null);
+    defer q.deinit();
+    var seen: usize = 0;
+    // Row groups whole, and page by page.
+    for (q.plan.attempts, 0..) |one, n| if (one.budget.fixed) for ([_]usize{ 1 << 20, 100 }) |bytes| {
+        var first: ?usize = null;
+        for (0..20) |_| {
+            var out: std.Io.Writer.Discarding = .init(&.{});
+            const peak = try runOne(a, &q, n, bytes, &out.writer);
+            if (first) |x| try t.expectEqual(x, peak);
+            first = peak;
+            seen += 1;
+        }
+    };
+    try t.expect(seen > 0);
+}
+
+test "spine read: without pumps nothing is fetched before a worker comes to it" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var p = plan(1);
+    p.window = .{ .jobs = 0, .segments = 1, .bytes = 1 << 20 };
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = C.Lease.least_bytes, .rows = C.Lease.least_rows };
+    const r = try read.open(&f.transport, lease, source, p, 1, &.{});
+    defer r.deinit();
+    defer r.close();
+    const before = f.server.gets;
+    for (0..8) |n| {
+        try t.expect(try r.segment(0, n));
+        const tile = (try r.nextTile(0, .{})).?.tile;
+        try t.expectEqual(500, tile.len);
+        // One request for this row group, and none for the next while its tile is lent.
+        try t.expectEqual(n + 1, f.server.gets - before);
+        try t.expectEqual(null, try r.nextTile(0, .{}));
+        try t.expectEqual(n + 1, f.server.gets - before);
+    }
+    try t.expect(!try r.segment(0, 8));
 }

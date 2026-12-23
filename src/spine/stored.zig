@@ -66,7 +66,6 @@ pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
     return .{ .ctx = s, .vtable = &.{
         .segment = segment,
         .nextTile = nextTile,
-        .pause = pause,
         .close = close,
         .deinit = deinit,
     } };
@@ -78,18 +77,16 @@ const Stored = struct {
     product: c.Product,
     lease: c.Lease,
     at: []Place,
-    paused: std.atomic.Value(bool) = .init(false),
 };
 
 fn of(ctx: *anyopaque) *Stored {
     return @ptrCast(@alignCast(ctx));
 }
 
-fn segment(ctx: *anyopaque, worker: usize, n: usize, from_row: u64) !bool {
+fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
     const s = of(ctx);
     if (n >= segmentsOf(s.product)) return false;
-    // A segment is one tile, so one that was begun has been read in full.
-    s.at[worker].segment = if (from_row == 0) n else null;
+    s.at[worker].segment = n;
     return true;
 }
 
@@ -98,7 +95,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Offer {
     const at = &s.at[worker];
     const n = at.segment orelse return null;
     at.segment = null;
-    if (feedback.stop or s.paused.load(.acquire)) return null;
+    if (feedback.stop) return null;
     var tile = switch (s.product) {
         .rows => |rows| rows.tiles[n],
         .lookup => |table| table.rows.tiles[n],
@@ -117,10 +114,6 @@ fn gather(groups: c.GroupTable, from: usize, len: usize, lease: c.Lease) !c.Tile
     const indices = try lease.allocator.alloc(usize, len);
     for (indices, from..) |*index, i| index.* = i;
     return groups.gather(groups.ctx, indices, lease);
-}
-
-fn pause(ctx: *anyopaque, on: bool) void {
-    of(ctx).paused.store(on, .release); // whoever sees it also sees why
 }
 
 fn close(_: *anyopaque) void {}

@@ -9,7 +9,7 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     const fields: C.Schema = &.{ .{ .name = "k", .meaning = .{ .int = .{} } }, .{ .name = "t", .meaning = .text, .nullable = true } };
     const batches = try csv.Batch.split(a, "k,t\r\n1,\"a,b\"\"c\"\r\n2,\r\n3,\"\"\r\n4,\"d\ne\"", fields);
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
-    const tile = (try batches[0].offer(a, plan, 0, &.{})).tile;
+    const tile = (try batches[0].offer(a, plan, &.{})).tile;
     try t.expectEqual(4, tile.len);
     try t.expectEqual(13, tile.columns[0].valid[0]);
     try t.expectEqualStrings("a,b\"c", tile.columns[0].data.bytes[0]);
@@ -26,11 +26,11 @@ test "spine read: CSV projection through the driver contract" {
     const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{});
     defer r.deinit();
     defer r.close();
-    try t.expect(try r.segment(0, 0, 1));
+    try t.expect(try r.segment(0, 0));
     const tile = (try r.nextTile(0, .{})).?.tile;
-    try t.expectEqual(44, tile.columns[0].data.int[0]);
-    try t.expectEqual(0, tile.columns[1].valid[0] & 1);
-    try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.bytes[0]);
+    try t.expectEqual(44, tile.columns[0].data.int[1]);
+    try t.expectEqual(0, tile.columns[1].valid[0] & 2);
+    try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.bytes[1]);
     try t.expect(try r.nextTile(0, .{}) == null);
 }
 
@@ -45,7 +45,7 @@ test "spine read: CSV custom delimiter, no header, and null tokens" {
         .nulls = &.{"NA"},
     });
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(0), .of(1) } };
-    const tile = (try batches[0].offer(a, plan, 0, &.{})).tile;
+    const tile = (try batches[0].offer(a, plan, &.{})).tile;
     try t.expectEqual(3, tile.len);
     try t.expectEqual(@as(u64, 0b011), tile.columns[0].valid[0]);
     try t.expectEqual(@as(u64, 0b110), tile.columns[1].valid[0]);

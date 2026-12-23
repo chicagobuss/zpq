@@ -135,7 +135,6 @@ const Disk = struct {
     const without: c.Reader.VTable = .{
         .segment = Input.segment,
         .nextTile = Input.nextTile,
-        .pause = Input.pause,
         .close = Input.close,
         .deinit = Input.deinit,
     };
@@ -243,10 +242,6 @@ const Input = struct {
     fn pump(ctx: *anyopaque) void {
         const in = of(ctx);
         while (!in.over.load(.acquire)) std.Thread.yield() catch {};
-    }
-
-    fn pause(_: *anyopaque, _: bool) void {
-        unreachable;
     }
 
     fn close(ctx: *anyopaque) void {

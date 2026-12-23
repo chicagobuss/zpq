@@ -6,7 +6,6 @@
 //!     keeper    the step a phase ends in. It alone sees all of the phase's rows, or hands them out in order
 //!     drain     once every segment is in, each worker finishes its share of what the keeper holds
 //!     seal      then the keeper turns what it holds into a product that later phases read
-//!     tight     memory is nearly used up. The driver sees it, pauses the reader and lets one worker finish at a time
 //!     cut       something a reader may leave out. SQL's LIMIT and OFFSET go by their own names
 const std = @import("std");
 
@@ -521,11 +520,10 @@ pub const Tile = struct {
     /// Driver stamps the phase-wide segment before the first take, including
     /// the arm offset. Only a reader that has Reader.VTable.rest says itself
     /// where a segment stands in the input: once for each place over all of the
-    /// source's files, and the same again after a pause. Streaming steps
-    /// preserve it. A tile never spans segments.
+    /// source's files. Streaming steps preserve it. A tile never spans segments.
     segment: u64 = 0,
     /// Offset within this segment, including masked lanes. Fanout assigns
-    /// consecutive output ordinals across tiles, resumes and padded rows.
+    /// consecutive output ordinals across tiles and padded rows.
     first: u64 = 0,
     /// Empty means all lanes are kept. Excluded lanes must contain initialized values of their Zig storage type. Flat
     /// text slices must remain readable for the tile's lifetime (use ""). Regardless of valid, an excluded lane may
@@ -657,10 +655,6 @@ pub const Feedback = struct {
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
 };
-/// The next physical row of this reader's segment. Advance only after
-/// consuming the whole offer, including every match and LEFT pad. Use
-/// first + len for masked tiles too.
-pub const Cursor = struct { segment: usize, row: u64 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
 /// The driver resolves plan.cuts before opening the reader. The resolved
 /// cuts stay immutable through deinit, including all workers and pumps.
@@ -683,10 +677,9 @@ pub const Reader = struct {
     /// follow as usual if the keeper still needs them. Null is no hint.
     promising: ?usize = null,
     pub const VTable = struct {
-        segment: *const fn (*anyopaque, usize, usize, u64) anyerror!bool,
+        segment: *const fn (*anyopaque, usize, usize) anyerror!bool,
         nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Offer,
         pump: ?*const fn (*anyopaque) void = null,
-        pause: *const fn (*anyopaque, bool) void,
         close: *const fn (*anyopaque) void,
         deinit: *const fn (*anyopaque) void,
         /// Only from a reader that goes best first. Then segment n is the nth
@@ -694,57 +687,30 @@ pub const Reader = struct {
         /// file, which decides between equal rows. The answer is about every
         /// segment after n and lives as long as the reader.
         rest: ?*const fn (*anyopaque, usize) Rest = null,
-        need: ?*const fn (*anyopaque, usize) usize = null,
     };
     /// Assign consecutive segments from zero, keeping the head active.
     /// False means past EOF. A skipped segment succeeds with zero tiles.
-    /// Start at zero unless resuming a paused segment under the same
-    /// object validator and size. A changed object ends the query.
-    pub fn segment(r: Reader, worker: usize, n: usize, from_row: u64) !bool {
-        return r.vtable.segment(r.ctx, worker, n, from_row);
+    /// A changed object ends the query.
+    pub fn segment(r: Reader, worker: usize, n: usize) !bool {
+        return r.vtable.segment(r.ctx, worker, n);
     }
     /// Consume through null or close. An offer expires on this worker's next
     /// call. Copy anything retained. Other workers cannot expire this tile.
     /// On stop, release this worker's borrow and credits and return null.
     /// This is safe repeatedly, between segments, after errors and after close.
-    /// OutOfMemory is allowed only before handoff. Resuming at the same
-    /// cursor must reproduce the same rows. A partially applied step cannot
-    /// resume this way and must use the attempt's capacity edge.
+    /// Propagate OutOfMemory to the driver without shrinking the tile or
+    /// retrying locally.
     pub fn nextTile(r: Reader, worker: usize, feedback: Feedback) !?Offer {
         return r.vtable.nextTile(r.ctx, worker, feedback);
     }
     /// One synchronous range at a time per caller. Refill on completion until
-    /// EOF, pause or close. Save range errors for the worker that demands
+    /// EOF or close. Save range errors for the worker that demands
     /// the failed input. Unused lookahead cannot fail a LIMIT. READ owns
     /// each credit until I/O completes and the last borrow ends. The head
     /// worker can claim unclaimed work under the same credits if pumps fail
     /// to start. Reserve head progress independently of lookahead.
     pub fn pump(r: Reader) void {
         if (r.vtable.pump) |f| f(r.ctx);
-    }
-    /// The driver sets its tight flag before calling pause(true) once. The reader must
-    /// store its pause flag with .release, and workers and pumps must load it
-    /// with .acquire, or protect all accesses with the same mutex. Observing
-    /// the pause then makes prior writes visible, including the driver's
-    /// .monotonic tight update. Otherwise a worker could mistake null for
-    /// the end of a segment and discard its unread rows.
-    ///
-    /// Wake all waiters, stop admitting ranges and let pumps exit. Preserve
-    /// active borrows until returned. While paused, segment and nextTile
-    /// release the caller's borrow and return true and null respectively.
-    /// Neither reply establishes EOF. Save cursors without calling endSegment.
-    /// After joining workers and pumps, call pause(false) once. Resume in
-    /// segment order without lookahead or pumps. A tentative segment resumed
-    /// from zero can be past EOF. A cursor at segment end yields null again.
-    pub fn pause(r: Reader, on: bool) void {
-        r.vtable.pause(r.ctx, on);
-    }
-    /// After nextTile's last word to this worker was OutOfMemory: the least
-    /// memory its next tile can do with, and 0 if that is unknown. It counts
-    /// only what must be held at the same time, so any plan that decodes the
-    /// same pages together needs as much. Survives stop and close.
-    pub fn need(r: Reader, worker: usize) usize {
-        return if (r.vtable.need) |f| f(r.ctx, worker) else 0;
     }
     /// Idempotent cancellation wakes waiters without invalidating borrowed data.
     pub fn close(r: Reader) void {

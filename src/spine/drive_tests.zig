@@ -73,6 +73,10 @@ const Disk = struct {
     window: usize = none,
     /// How many workers can hold a tile at once before there is no memory for one more.
     room: usize = none,
+    /// Reading this segment takes until so many others have been read, or until nobody reads on for a while.
+    slow: ?struct { segment: usize, others: usize } = null,
+    /// How many segments were finished when the slow one went on.
+    finished_early: usize = 0,
     opened: std.atomic.Value(u32) = .init(0),
     pauses: u32 = 0,
     /// Workers that hold a tile, and the most there have been since the last pause ended.
@@ -153,6 +157,11 @@ const Input = struct {
         const n = lane.segment orelse return null;
         while (in.state.load(.acquire) == running and !feedback.stop and in.oldest() +| in.disk.window < n)
             std.Thread.yield() catch {};
+        if (in.disk.slow) |slow| if (slow.segment == n and lane.piece == 0) {
+            var patience: usize = 2000;
+            while (in.closed() < slow.others and patience > 0) : (patience -= 1) std.Thread.yield() catch {};
+            in.disk.finished_early = @max(in.disk.finished_early, in.closed());
+        };
         if (feedback.stop or lane.piece == in.file[n].len) {
             in.finished(n);
             lane.segment = null;
@@ -190,6 +199,12 @@ const Input = struct {
         in.lock.lockUncancelable(blocking.io);
         defer in.lock.unlock(blocking.io);
         return std.mem.indexOfScalar(bool, in.done, false) orelse in.done.len;
+    }
+
+    fn closed(in: *Input) usize {
+        in.lock.lockUncancelable(blocking.io);
+        defer in.lock.unlock(blocking.io);
+        return std.mem.countScalar(bool, in.done, true);
     }
 
     fn finished(in: *Input, n: usize) void {
@@ -581,6 +596,21 @@ test "the second file is numbered after the first, and not opened when the first
         bench = .{ .disk = .{ .files = &.{ numbers, &.{&.{.damage}} } } };
         try often(&bench, &.{attemptOf(both_files, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
         try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
+    }
+}
+
+test "nobody runs further ahead of a slow segment than two segments for each worker" {
+    const file: File = &@as([40][]const Piece, @splat(&.{rowsOf(&.{1})}));
+    for ([_]usize{ 2, 3, 8 }) |workers| {
+        var bench: Bench = .{ .disk = .{ .files = &.{file}, .slow = .{ .segment = 0, .others = 39 } } };
+        try often(&bench, &.{attemptOf(in_order, workers, &.{})}, &@as([40]i64, @splat(1)));
+        try std.testing.expect(bench.disk.finished_early < 2 * workers);
+        // A slow segment that fails, or a pause, lets the waiting workers go.
+        const sound: [39][]const Piece = @splat(&.{rowsOf(&.{1})});
+        bench = .{ .disk = .{ .files = &.{&(.{&.{.damage}} ++ sound)}, .slow = .{ .segment = 0, .others = 39 } } };
+        try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
+        bench = .{ .disk = .{ .files = &.{file}, .slow = .{ .segment = 0, .others = 39 } }, .tight_after = 0 };
+        try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{40});
     }
 }
 

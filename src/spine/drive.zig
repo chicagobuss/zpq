@@ -128,8 +128,14 @@ const Attempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        var shared: Arm = .{ .reader = reader, .phase = phase, .budget = a.budget, .busy = .init(a.spec.workers) };
         const workers = try a.arena.alloc(Worker, a.spec.workers);
+        var shared: Arm = .{
+            .reader = reader,
+            .phase = phase,
+            .budget = a.budget,
+            .workers = workers,
+            .busy = .init(workers.len),
+        };
         for (workers, 0..) |*w, n| {
             const steps = try a.arena.alloc(c.Worker, stores.len);
             for (steps, stores) |*step, store| step.* = store.worker(store.ctx, n);
@@ -142,7 +148,7 @@ const Attempt = struct {
 
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
-        if (shared.tight.load(.monotonic)) shared.serially(workers);
+        if (shared.tight.load(.monotonic)) shared.serially();
 
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
@@ -273,8 +279,13 @@ const Arm = struct {
     reader: c.Reader,
     phase: *Phase,
     budget: *const ledger.SharedBudget,
-    /// The next segment nobody has taken, and how many there are once a worker has asked for one too many.
-    next: std.atomic.Value(usize) = .init(0),
+    workers: []Worker,
+    /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
+    lock: std.Io.Mutex = .init,
+    next: usize = 0,
+    /// A worker has finished its segment, or has left.
+    moved: std.Io.Condition = .init,
+    /// How many segments there are, once a worker has asked for one too many.
     count: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Workers that are not through yet, counted before any has started.
     busy: std.atomic.Value(usize),
@@ -288,7 +299,8 @@ const Arm = struct {
 
     /// One worker at a time from here on, each with the state it has: first the segments that were begun, in order,
     /// then the rest.
-    fn serially(arm: *Arm, workers: []Worker) void {
+    fn serially(arm: *Arm) void {
+        const workers = arm.workers;
         arm.tight.store(false, .monotonic);
         arm.reader.pause(false);
         arm.mode = .begun;
@@ -296,6 +308,33 @@ const Arm = struct {
         for (workers) |*w| if (w.at != null and w.failure == null) w.run();
         arm.mode = .rest;
         for (workers) |*w| if (w.at == null) return w.run();
+    }
+
+    /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
+    /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker.
+    fn take(arm: *Arm, w: *Worker) ?usize {
+        arm.lock.lockUncancelable(blocking.io);
+        defer arm.lock.unlock(blocking.io);
+        while (true) {
+            if (arm.mode == .begun or arm.tight.load(.monotonic) or !arm.needs(arm.next)) return null;
+            var oldest = arm.next;
+            for (arm.workers) |other| if (other.taken) |segment| {
+                oldest = @min(oldest, segment);
+            };
+            if (arm.next - oldest < 2 * arm.workers.len) break;
+            arm.moved.waitUncancelable(blocking.io, &arm.lock);
+        }
+        w.taken = arm.next;
+        arm.next += 1;
+        return w.taken;
+    }
+
+    /// Worker `w` is through with its segment, or gives up on it.
+    fn leave(arm: *Arm, w: *Worker) void {
+        arm.lock.lockUncancelable(blocking.io);
+        defer arm.lock.unlock(blocking.io);
+        w.taken = null;
+        arm.moved.broadcast(blocking.io);
     }
 
     fn needs(arm: *const Arm, segment: usize) bool {
@@ -313,6 +352,8 @@ const Worker = struct {
     steps: []const c.Worker,
     /// The segment it is in. Every row before `row` has been through all steps.
     at: ?c.Cursor = null,
+    /// The same segment, for the others to see.
+    taken: ?usize = null,
     feedback: c.Feedback = .{},
     failure: ?anyerror = null,
 
@@ -323,6 +364,7 @@ const Worker = struct {
             _ = arm.phase.failed.fetchMin(arm.phase.first + w.at.?.segment, .monotonic);
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
         };
+        arm.leave(w);
         // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.
         if (arm.mode == .parallel and arm.busy.fetchSub(1, .acq_rel) == 1 and !arm.tight.load(.monotonic)) arm.reader.close();
     }
@@ -342,6 +384,7 @@ const Worker = struct {
             if (arm.tight.load(.monotonic)) return;
             for (w.steps, 0..) |step, i| try w.follow(i, try step.endBlock(step.ctx, n));
             w.at = null;
+            arm.leave(w);
         }
     }
 
@@ -359,10 +402,7 @@ const Worker = struct {
     /// Go back into the segment a pause left open, or take the next one. Null when there is nothing left to do.
     fn enter(w: *Worker) !?usize {
         const arm = w.arm;
-        const at = w.at orelse at: {
-            if (arm.mode == .begun or arm.tight.load(.monotonic)) return null;
-            break :at c.Cursor{ .segment = arm.next.fetchAdd(1, .monotonic), .row = 0 };
-        };
+        const at = w.at orelse c.Cursor{ .segment = arm.take(w) orelse return null, .row = 0 };
         w.at = at;
         if (!arm.needs(at.segment)) return null;
         if (try arm.reader.segment(w.n, at.segment, at.row)) return at.segment;

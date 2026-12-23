@@ -39,6 +39,10 @@ const steps = [_]c.Step{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
         .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },
     } } }, &.{.of(8)}),
+    // 10 is 0 with a cut
+    step(.{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &.{
+        .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
+    } } }, &.{}),
 };
 
 fn step(op: c.Step.Op, inputs: []const c.StepId) c.Step {
@@ -84,6 +88,8 @@ const Disk = struct {
     window: usize = none,
     /// How many workers can hold a tile at once before there is no memory for one more.
     room: usize = none,
+    /// What a tile needs at least, for when there was no room.
+    need: usize = 0,
     /// Reading this segment takes until so many others have been read, or until nobody reads on for a while.
     slow: ?struct { segment: usize, others: usize } = null,
     /// How many segments were finished when the slow one went on.
@@ -121,6 +127,7 @@ const Disk = struct {
         .pause = Input.pause,
         .close = Input.close,
         .deinit = Input.deinit,
+        .need = Input.need,
     };
     const with_pump = with: {
         var v = without;
@@ -201,6 +208,12 @@ const Input = struct {
                 return .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } };
             },
         }
+    }
+
+    fn need(ctx: *anyopaque, worker: usize) usize {
+        const in = of(ctx);
+        std.debug.assert(in.lanes[worker].segment == null); // the worker has given back what it borrowed
+        return in.disk.need;
     }
 
     /// What was lent is gone: a step that kept it instead of copying it reads nonsense.
@@ -665,6 +678,25 @@ test "a reader with no memory for one more tile gets its workers one after anoth
     // Not even one tile fits: that is no reason to go on for ever.
     var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .room = 0 } };
     try often(&bench, &.{attemptOf(summed, 3, &.{})}, error.OutOfMemory);
+}
+
+test "a page that is too large for the limit isn't read again the same way" {
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    const other_file: Shape = &.{.{ .arms = &.{.{ .read = .of(2), .steps = &.{} }}, .into = .of(4) }};
+    const one_more_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(10), .steps = &.{} }}, .into = .of(4) }};
+    const peak = attemptOf(summed, 1, &.{}).budget.peak;
+    for (each_worker_count) |workers| for ([_]struct { usize, Shape, u32 }{
+        .{ peak + 1, summed, 1 },
+        .{ peak + 1, other_file, 2 },
+        .{ peak, summed, 2 }, // it can still fit when it is alone
+        .{ 0, summed, 2 }, // nobody knows
+        .{ peak + 1, one_more_cut, 2 },
+    }) |case| {
+        const need, const then, const opened = case;
+        var bench: Bench = .{ .disk = .{ .files = &.{ numbers, numbers }, .room = 0, .need = need } };
+        try often(&bench, &.{ attemptOf(summed, workers, edges), attemptOf(then, 1, &.{}) }, error.OutOfMemory);
+        try std.testing.expectEqual(opened, bench.disk.opened.load(.monotonic));
+    };
 }
 
 test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {

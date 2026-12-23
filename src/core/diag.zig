@@ -102,6 +102,8 @@ pub const Detail = union(enum) {
     unsupported_type: Text,
     /// The query asks for something that can't be run yet: a clause or a function, by its name in SQL.
     unsupported: Text,
+    /// The pages a row is in are decoded together, and that takes more bytes than the query may use.
+    page_memory: struct { needed: usize, limit: usize },
     /// A TIME column holds a value outside 00:00:00..24:00:00 in its unit.
     invalid_time: struct { value: i128 },
     /// Where this thread last decoded when the query failed: input `input`, row group `row_group` (0 the first), leaf

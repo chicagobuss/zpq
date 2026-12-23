@@ -30,25 +30,40 @@ pub const Host = struct {
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
+        r.short = null;
         if (attempt(host, r, spec, sink)) |_| {
             return sink.commit(sink.ctx);
         } else |err| {
             sink.abort(sink.ctx);
             if (r.published and !sink.staged) return err;
-            r.attempt = next(spec, err) orelse return err;
+            r.attempt = next(r, spec, err) orelse return err;
             r.published = false;
         }
     }
 }
 
-fn next(spec: *const c.Attempt, err: anyerror) ?usize {
+fn next(r: *const c.Run, spec: *const c.Attempt, err: anyerror) ?usize {
     const reason: c.Reason = switch (err) {
         error.OutOfMemory, error.ExceededMemoryBudget => .capacity,
         error.NotProven => .proof,
         else => return null,
     };
-    for (spec.edges) |edge| if (edge.reason == reason) return edge.target;
+    for (spec.edges) |edge| if (edge.reason == reason) return if (hopeless(r, spec, edge.target)) null else edge.target;
     return null;
+}
+
+/// Whether the attempt `to` would only come to the same pages, which don't fit its limit either. The same columns with
+/// as many cuts are the same read: attempts differ in the workers, or have a cut more.
+fn hopeless(r: *const c.Run, spec: *const c.Attempt, to: usize) bool {
+    const other = &r.plan.attempts[to];
+    if (r.beyond(other) == null) return false;
+    const failed = spec.steps[r.short.?.read.index()].op.read;
+    for (other.phases) |phase| for (phase.arms) |arm| switch (other.steps[arm.read.index()].op) {
+        .read => |plan| if (plan.source == failed.source and plan.mode == failed.mode and
+            plan.cuts.len == failed.cuts.len and std.mem.eql(c.ColumnId, plan.columns, failed.columns)) return true,
+        else => {},
+    };
+    return false;
 }
 
 fn setback(reason: c.Reason) anyerror {
@@ -149,7 +164,11 @@ const RunningAttempt = struct {
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
         if (failed < phase.enough.load(.monotonic)) {
-            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.?.segment == failed) return err;
+            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.?.segment == failed) {
+                const need = reader.need(w.n);
+                if (err == error.OutOfMemory and need > 0) a.query.short = .{ .bytes = need, .read = spec.read };
+                return err;
+            };
         }
         phase.before +|= shared.count.load(.monotonic);
     }

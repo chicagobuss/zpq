@@ -58,7 +58,20 @@ pub const Query = struct {
     /// Run it, and say which of the plan's attempts gave the answer.
     pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !usize {
         var state: c.Run = .{ .plan = &q.plan };
-        try drive.run(.{ .allocator = allocator, .open = read.open, .transport = q.transport, .start = work.start }, &state, sink);
+        const host: drive.Host = .{
+            .allocator = allocator,
+            .open = read.open,
+            .transport = q.transport,
+            .start = work.start,
+        };
+        drive.run(host, &state, sink) catch |err| {
+            const last = &q.plan.attempts[state.attempt];
+            if (state.beyond(last)) |bytes| Diag.set(q.programs.diag, "", .{ .page_memory = .{
+                .needed = bytes,
+                .limit = last.budget.peak,
+            } });
+            return err;
+        };
         return state.attempt;
     }
 };

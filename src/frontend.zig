@@ -1095,6 +1095,10 @@ fn printDetail(diag: *const Diag) void {
             .{name},
         ),
         .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
+        .page_memory => |m| diagnosticPrint(
+            "a row's pages are too large: decoding them takes at least {d} bytes, and --max-memory is {d}\n",
+            .{ m.needed, m.limit },
+        ),
         .unsupported => |what| diagnosticPrint("{s} can't be run here yet\n", .{what.get()}),
         // Printed with the error itself.
         .nested_selected, .type_mismatch, .invalid_time => {},

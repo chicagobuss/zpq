@@ -136,7 +136,21 @@ pub const Budget = struct {
 /// The driver charges the allocator to one query budget. bytes promises
 /// nothing: it is all that is free at the moment the borrower starts.
 pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
-pub const Run = struct { plan: *const Plan, attempt: usize = 0, published: bool = false };
+pub const Run = struct {
+    plan: *const Plan,
+    attempt: usize = 0,
+    published: bool = false,
+    /// Set if this attempt ended in OutOfMemory where a reader could say how
+    /// much it needs at least, and which step of the attempt read there.
+    short: ?struct { bytes: usize, read: StepId } = null,
+
+    /// The bytes a reader needs at least, if no limit this attempt has allows
+    /// them. Then it was that, and not what else the query holds.
+    pub fn beyond(r: *const Run, attempt_: *const Attempt) ?usize {
+        const short = r.short orelse return null;
+        return if (short.bytes > attempt_.budget.peak) short.bytes else null;
+    }
+};
 
 /// Arms concatenate in plan order. The driver numbers their segments in that
 /// order, including empty ones, so gaps cannot hold up LIMIT or error reporting.

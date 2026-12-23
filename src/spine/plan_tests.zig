@@ -1880,6 +1880,7 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
             .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true },
             .{ .name = "bad", .meaning = .text, .nullable = true },
             .{ .name = "conflict", .meaning = .text, .nullable = true },
+            .{ .name = "day_i32", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = true },
         };
         const unsup: []const c.Source.Unsupported = &.{
             .{ .column = .of(6), .type = "MAP", .reason = .unsupported },
@@ -1924,9 +1925,11 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     try t.expectError(error.SelectAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "id + 1" }, &diag));
     _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "v, id + 1 AS x" }, &diag);
 
-    // 3. --filter supports bare words, quoted strings, VARCHAR vs int, FLOAT32 rounding, DATE raw ticks, make_date,
-    //    and refuses unquoted/double-quoted RHS matching a column name on text columns.
-    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "s = foo AND s != 123 AND d >= 19000 AND make_date(id) >= 19000" }, &diag);
+    // 3. --filter supports bare words, quoted strings, VARCHAR vs int, FLOAT32 rounding, DATE raw ticks, make_date(i32),
+    //    and refuses make_date(i64) as well as unquoted/double-quoted RHS matching a column name on text columns.
+    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "s = foo AND s != 123 AND d >= 19000 AND make_date(day_i32) >= '2022-01-09'" }, &diag);
+    diag = .{};
+    try t.expectError(error.UnsupportedType, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "make_date(id) >= '2022-01-09'" }, &diag));
 
     const f32_res = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "f32 = 0.1" }, &diag);
     var saw_f32_leaf = false;
@@ -1948,7 +1951,7 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     {
         var p_sql: Programs = .{ .arena = a, .parse = parse, .diag = &diag, .rules = Rules.sql };
         try t.expectError(error.TypeMismatch, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT id FROM ft WHERE d >= 19000", .{}));
-        try t.expectError(error.UnsupportedType, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT sum(d) FROM ft", .{}));
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT sum(d) FROM ft", .{}));
     }
     const date_sum = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = "sum(d)" }, &diag);
     const date_sum_schema = date_sum.bound.relations[date_sum.bound.root.index()].schema;
@@ -2081,7 +2084,8 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
         .{ "SELECT min(iv) FROM tbl", error.TypeMismatch },
         .{ "SELECT max(iv) FROM tbl", error.TypeMismatch },
         .{ "SELECT count(DISTINCT iv) FROM tbl", error.TypeMismatch },
-        .{ "SELECT count(DISTINCT *) FROM tbl", error.WrongArity },
+        .{ "SELECT count(DISTINCT *) FROM tbl", error.SqlParseError },
+        .{ "SELECT min(i, i) FROM tbl", error.WrongArity },
         .{ "SELECT sum(*) FROM tbl", error.WrongArity },
         .{ "SELECT min(*) FROM tbl", error.WrongArity },
         .{ "SELECT sum(count(i)) FROM tbl", error.UnsupportedQuery },
@@ -2166,8 +2170,8 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     var saw_semi = false;
     for (b_in.relations) |rel| if (rel.does == .join and rel.does.join.kind == .semi) {
         saw_semi = true;
-        try t.expect(p_in.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int64));
-        try t.expect(p_in.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int64));
+        try t.expectEqual(c.Lane.int, p_in.of(rel.does.join.left_keys[0]).field.meaning.lane());
+        try t.expectEqual(c.Lane.int, p_in.of(rel.does.join.right_keys[0]).field.meaning.lane());
     };
     try t.expect(saw_semi);
 
@@ -2177,7 +2181,9 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     for (b_nin.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
         saw_nin = true;
         try t.expect(p_nin.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int128));
-        try t.expect(p_nin.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int128));
+        try t.expectEqual(c.Lane.wide, p_nin.of(rel.does.join.left_keys[0]).field.meaning.lane());
+        try t.expect(p_nin.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.uint64));
+        try t.expectEqual(c.Lane.wide, p_nin.of(rel.does.join.right_keys[0]).field.meaning.lane());
     };
     try t.expect(saw_nin);
 
@@ -2189,7 +2195,8 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     for (b_dec.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
         saw_dec = true;
         try t.expect(p_dec.of(rel.does.join.left_keys[0]).field.meaning.eql(want_dec));
-        try t.expect(p_dec.of(rel.does.join.right_keys[0]).field.meaning.eql(want_dec));
+        try t.expect(p_dec.of(rel.does.join.right_keys[0]).field.meaning.eql(.{ .decimal = .{ .precision = 9, .scale = 2 } }));
+        try t.expectEqual(c.Lane.int, p_dec.of(rel.does.join.right_keys[0]).field.meaning.lane());
     };
     try t.expect(saw_dec);
 

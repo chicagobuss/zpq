@@ -53,7 +53,7 @@ pub const Cast = struct {
     }
 
     /// The lane of `values`, which are as the file has them. It is `values` itself where nothing changes. What a row
-    /// without a value gets has no meaning.
+    /// without a value gets has no meaning, but it is set.
     pub fn of(c: Cast, a: A, values: anytype, valid: []const u64) !C.Plain {
         const T = @TypeOf(values[0]);
         switch (c.lane) {
@@ -82,7 +82,10 @@ pub const Cast = struct {
             return out;
         };
         for (out, values, 0..) |*o, v, i| {
-            if (!C.isSet(valid, i)) continue;
+            if (!C.isSet(valid, i)) {
+                o.* = 0; // it may be loaded along with others
+                continue;
+            }
             const exact = try c.integer(v);
             const scaled = std.math.mul(i128, exact, c.up) catch return c.outside;
             if (scaled < c.least or scaled > c.most) {
@@ -102,7 +105,10 @@ pub const Cast = struct {
         if (T == f32) {
             for (out, values) |*o, v| o.* = v;
         } else for (out, values, 0..) |*o, v, i| {
-            if (!C.isSet(valid, i)) continue;
+            if (!C.isSet(valid, i)) {
+                o.* = 0; // it may be loaded along with others
+                continue;
+            }
             if (T == C.Text) {
                 if (v.len != 2) return error.BadColumn;
                 o.* = @as(f16, @bitCast(std.mem.readInt(u16, v[0..2], .little)));
@@ -134,3 +140,17 @@ pub const Cast = struct {
         }
     }
 };
+
+test "spine read: converting a lane without a value leaves one that can be loaded" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // The first lane has no value, and what is stored there would not fit.
+    const valid: []const u64 = &.{0b10};
+    var cast: Cast = .{ .lane = .int, .null_type = false, .bytes = .text, .unsigned = false, .up = 100, .most = 500 };
+    const ints = try cast.of(arena.allocator(), @as([]const i64, &.{ 77, 5 }), valid);
+    try t.expectEqualSlices(i64, &.{ 0, 500 }, ints.int);
+    cast = .{ .lane = .double, .null_type = false, .bytes = .text, .unsigned = false };
+    const doubles_of = try cast.of(arena.allocator(), @as([]const i64, &.{ std.math.maxInt(i64), 5 }), valid);
+    try t.expectEqualSlices(f64, &.{ 0, 5 }, doubles_of.double);
+}

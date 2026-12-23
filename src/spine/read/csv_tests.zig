@@ -54,3 +54,23 @@ test "spine read: CSV custom delimiter, no header, and null tokens" {
     try t.expectEqualStrings("NA", tile.columns[1].data.bytes[1]);
     try t.expectEqualStrings("ok", tile.columns[1].data.bytes[2]);
 }
+test "spine read: a CSV lane without a value has one that can be loaded, whatever its type" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields: C.Schema = &.{
+        .{ .name = "i", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "d", .meaning = .{ .float = .f64 }, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "t", .meaning = .text, .nullable = true },
+    };
+    const batches = try csv.Batch.split(a, "i,d,b,t\n,,,\n7,0.5,true,x\n", fields);
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2), .of(3) } };
+    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    for (tile.columns) |col| try t.expectEqual(0b10, col.valid[0]);
+    try t.expectEqualSlices(i64, &.{ 0, 7 }, tile.columns[0].data.int);
+    try t.expectEqualSlices(f64, &.{ 0, 0.5 }, tile.columns[1].data.double);
+    try t.expectEqualSlices(bool, &.{ false, true }, tile.columns[2].data.boolean);
+    try t.expectEqualStrings("", tile.columns[3].data.bytes[0]);
+    try t.expectEqualStrings("x", tile.columns[3].data.bytes[1]);
+}

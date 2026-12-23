@@ -67,10 +67,10 @@ pub const Batch = struct {
             const bits = try a.alloc(u64, (n + 63) / 64);
             @memset(bits, 0);
             col.* = .{ .valid = bits, .data = switch (b.schema[id.index()].lane()) {
-                .int => .{ .int = try a.alloc(i64, n) },
-                .double => .{ .double = try a.alloc(f64, n) },
-                .bytes => .{ .bytes = try a.alloc(C.Text, n) },
-                .boolean => .{ .boolean = try a.alloc(bool, n) },
+                .int => .{ .int = try filled(i64, a, n, 0) },
+                .double => .{ .double = try filled(f64, a, n, 0) },
+                .bytes => .{ .bytes = try filled(C.Text, a, n, "") },
+                .boolean => .{ .boolean = try filled(bool, a, n, false) },
                 .wide => return error.UnsupportedColumn,
             } };
         }
@@ -106,3 +106,10 @@ pub const Batch = struct {
         return .{ .tile = .{ .columns = cols, .len = n, .keep = keep } };
     }
 };
+
+/// A step may load the value of a lane that is NULL along with others, as long as it doesn't go by it.
+fn filled(comptime T: type, a: A, n: usize, x: T) ![]const T {
+    const out = try a.alloc(T, n);
+    @memset(out, x);
+    return out;
+}

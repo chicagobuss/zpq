@@ -96,21 +96,16 @@ pub const JoinIndex = struct {
         @memset(next, NONE);
 
         const ksrc: R.Source = .{ .columns = idx.key_tile.columns };
-        const row_hashes = try alloc.alloc(u64, row_count);
-        defer alloc.free(row_hashes);
-        const row_valid = try alloc.alloc(bool, row_count);
-        defer alloc.free(row_valid);
-        R.hash(ksrc, .{ .range = .{ .start = 0, .len = row_count } }, .distinct, row_hashes, row_valid);
         const match = R.Source.Matcher.init(ksrc, ksrc, .distinct);
 
         var num_groups: usize = 0;
         const mask = grp_cap - 1;
+        var hashes: R.Hashes = .{ .source = ksrc, .len = row_count };
         for (0..row_count) |r| {
-            if (!row_valid[r]) {
+            const h = hashes.at(r) orelse {
                 idx.has_null_key = true;
                 continue;
-            }
-            const h = row_hashes[r];
+            };
             idx.non_null_key_rows += 1;
             var slot: usize = @intCast(h & mask);
             while (true) {
@@ -211,22 +206,22 @@ pub const JoinIndex = struct {
         return self.key_count == 1 and self.key_types.len == 1 and self.key_types[0] == .text;
     }
 
-    /// Lock-free lookup returning matching build row indices in build input order.
-    /// Uses a precomputed probe hash/non-null flag and a `Matcher` resolved once per probe tile.
+    /// The build rows whose key equals that of `probe_row`, in the order of the input. `hash` is null for a key with a
+    /// NULL, which equals none. `match` compares the probe's keys with those of the build.
     pub fn findMatches(
         self: *const JoinIndex,
         match: *const R.Source.Matcher,
-        hash_val: u64,
-        is_non_null: bool,
+        hash: ?u64,
         probe_row: usize,
     ) []const u32 {
-        if (self.buckets.len == 0 or !is_non_null) return &.{};
+        const h = hash orelse return &.{};
+        if (self.buckets.len == 0) return &.{};
         const mask = self.buckets.len - 1;
-        var slot: usize = @intCast(hash_val & mask);
+        var slot: usize = @intCast(h & mask);
         while (true) {
             const b = self.buckets[slot];
             if (b.count == 0) return &.{};
-            if (b.hash == hash_val and match.equal(probe_row, self.order[b.first_pos])) {
+            if (b.hash == h and match.equal(probe_row, self.order[b.first_pos])) {
                 return self.order[b.first_pos..][0..b.count];
             }
             slot = (slot + 1) & mask;

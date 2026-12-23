@@ -231,8 +231,7 @@ const ProbeStore = struct {
         /// `emit()`, never in `finishTile()`, so the reply stays valid downstream.
         out_arena: std.heap.ArenaAllocator,
         probe_key_cols: []C.Column = &.{},
-        probe_hashes: []u64 = &.{},
-        probe_non_null: []bool = &.{},
+        probe_hashes: R.Hashes = undefined,
         probe_matcher: R.Source.Matcher = undefined,
         borrowed: ?C.Tile = null,
         current_segment: ?u64 = null,
@@ -319,14 +318,9 @@ const ProbeStore = struct {
                 }
             }
 
-            const p_hashes = try key_scratch.allocator.alloc(u64, t.len);
-            const p_non_null = try key_scratch.allocator.alloc(bool, t.len);
             const psrc: R.Source = .{ .columns = pkeys };
-            R.hash(psrc, .{ .range = .{ .start = 0, .len = t.len } }, .distinct, p_hashes, p_non_null);
-
             w.probe_key_cols = pkeys;
-            w.probe_hashes = p_hashes;
-            w.probe_non_null = p_non_null;
+            w.probe_hashes = .{ .source = psrc, .len = t.len };
             w.probe_matcher = R.Source.Matcher.init(psrc, .{ .columns = store.index.key_tile.columns }, .distinct);
             w.borrowed = t;
             w.probe_row = 0;
@@ -383,6 +377,11 @@ const ProbeStore = struct {
             return false;
         }
 
+        /// The build rows with the key of probe row `p_row`.
+        fn matchesOf(w: *Worker, p_row: usize) []const u32 {
+            return w.store.index.findMatches(&w.probe_matcher, w.probe_hashes.at(p_row), p_row);
+        }
+
         /// SQL NOT IN semantics: empty build keeps all rows; non-NULL build and
         /// probe use hash lookup; otherwise any row matching non-NULL columns
         /// (with NULL treated as wildcard) and passing the residual eliminates it.
@@ -390,8 +389,8 @@ const ProbeStore = struct {
             const store = w.store;
             const index = store.index;
             if (store.table.build_empty) return false;
-            if (!store.table.build_has_null and w.probe_non_null[p_row]) {
-                return w.hasPassingMatch(t, p_row, index.findMatches(&w.probe_matcher, w.probe_hashes[p_row], true, p_row));
+            if (!store.table.build_has_null and w.probe_hashes.at(p_row) != null) {
+                return w.hasPassingMatch(t, p_row, w.matchesOf(p_row));
             }
             if (store.plan.residual == null and store.plan.keys.len == 1 and store.table.build_has_null) {
                 return true;
@@ -447,8 +446,6 @@ const ProbeStore = struct {
         fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !C.Reply {
             w.borrowed = null;
             w.probe_key_cols = &.{};
-            w.probe_hashes = &.{};
-            w.probe_non_null = &.{};
             _ = w.key_arena.reset(.retain_capacity);
             _ = w.eval_arena.reset(.retain_capacity);
             return w.emit(t, out_len, false);
@@ -463,7 +460,6 @@ const ProbeStore = struct {
         fn step(w: *Worker) !C.Reply {
             const store = w.store;
             const t = w.borrowed.?;
-            const index = store.index;
             const cap = store.out_cap;
             var out_len: usize = 0;
 
@@ -477,7 +473,7 @@ const ProbeStore = struct {
                 const p_row = w.probe_row;
                 switch (store.plan.kind) {
                     .inner, .left => {
-                        const matches = index.findMatches(&w.probe_matcher, w.probe_hashes[p_row], w.probe_non_null[p_row], p_row);
+                        const matches = w.matchesOf(p_row);
                         while (w.match_idx < matches.len) {
                             const room = cap - out_len;
                             if (room == 0) return w.emit(t, out_len, true);
@@ -513,8 +509,8 @@ const ProbeStore = struct {
                     },
                     .semi, .anti, .not_in => {
                         const emit_probe = switch (store.plan.kind) {
-                            .semi => try w.hasPassingMatch(t, p_row, index.findMatches(&w.probe_matcher, w.probe_hashes[p_row], w.probe_non_null[p_row], p_row)),
-                            .anti => !try w.hasPassingMatch(t, p_row, index.findMatches(&w.probe_matcher, w.probe_hashes[p_row], w.probe_non_null[p_row], p_row)),
+                            .semi => try w.hasPassingMatch(t, p_row, w.matchesOf(p_row)),
+                            .anti => !try w.hasPassingMatch(t, p_row, w.matchesOf(p_row)),
                             .not_in => !try w.notInEliminated(t, p_row),
                             else => unreachable,
                         };

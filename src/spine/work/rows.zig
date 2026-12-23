@@ -347,6 +347,41 @@ inline fn rowOfIndex(indices: Indices, comptime idx_tag: std.meta.Tag(Indices), 
     };
 }
 
+fn hashLoop(
+    comptime first: bool,
+    comptime nulls: Nulls,
+    reader: anytype,
+    indices: Indices,
+    out: []u64,
+    valid_out: ?[]bool,
+) void {
+    const n = indices.count();
+    switch (indices) {
+        inline else => |_, idx_tag| {
+            if (!reader.hasNulls()) {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    writeHash(first, &out[i], reader.hashAt(r));
+                }
+            } else {
+                for (0..n) |i| {
+                    const r = rowOfIndex(indices, idx_tag, i);
+                    if (!reader.isValid(r)) {
+                        if (nulls == .distinct) {
+                            if (valid_out) |vo| vo[i] = false;
+                            if (first) out[i] = 0;
+                        } else {
+                            writeHash(first, &out[i], null_hash);
+                        }
+                    } else {
+                        writeHash(first, &out[i], reader.hashAt(r));
+                    }
+                }
+            }
+        },
+    }
+}
+
 fn hashPlainCol(
     comptime ty: C.Type,
     comptime first: bool,
@@ -357,31 +392,20 @@ fn hashPlainCol(
     out: []u64,
     valid_out: ?[]bool,
 ) void {
-    const n = indices.count();
-    switch (indices) {
-        inline else => |_, idx_tag| {
-            if (valid_bits.len == 0) {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    writeHash(first, &out[i], hashScalar(ty, vals[r]));
-                }
-            } else {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    if (!valid(valid_bits, r)) {
-                        if (nulls == .distinct) {
-                            if (valid_out) |vo| vo[i] = false;
-                            if (first) out[i] = 0;
-                        } else {
-                            writeHash(first, &out[i], null_hash);
-                        }
-                    } else {
-                        writeHash(first, &out[i], hashScalar(ty, vals[r]));
-                    }
-                }
-            }
-        },
-    }
+    const Reader = struct {
+        vals: []const @FieldType(Value, @tagName(ty)),
+        valid_bits: []const u64,
+        inline fn hasNulls(r: @This()) bool {
+            return r.valid_bits.len != 0;
+        }
+        inline fn isValid(r: @This(), row: usize) bool {
+            return valid(r.valid_bits, row);
+        }
+        inline fn hashAt(r: @This(), row: usize) u64 {
+            return hashScalar(ty, r.vals[row]);
+        }
+    };
+    hashLoop(first, nulls, Reader{ .vals = vals, .valid_bits = valid_bits }, indices, out, valid_out);
 }
 
 fn hashDictCol(
@@ -395,61 +419,43 @@ fn hashDictCol(
     out: []u64,
     valid_out: ?[]bool,
 ) void {
-    const n = indices.count();
-    if (dict_vals.len <= dict_hash_stack_max) {
+    // Not for a few rows of a large dictionary: most of its values may not be among them.
+    if (dict_vals.len <= @min(dict_hash_stack_max, indices.count())) {
         var table: [dict_hash_stack_max]u64 = undefined;
         for (dict_vals, 0..) |v, c| table[c] = hashScalar(ty, v);
-        switch (indices) {
-            inline else => |_, idx_tag| {
-                if (valid_bits.len == 0) {
-                    for (0..n) |i| {
-                        const r = rowOfIndex(indices, idx_tag, i);
-                        writeHash(first, &out[i], table[codes[r]]);
-                    }
-                } else {
-                    for (0..n) |i| {
-                        const r = rowOfIndex(indices, idx_tag, i);
-                        if (!valid(valid_bits, r)) {
-                            if (nulls == .distinct) {
-                                if (valid_out) |vo| vo[i] = false;
-                                if (first) out[i] = 0;
-                            } else {
-                                writeHash(first, &out[i], null_hash);
-                            }
-                        } else {
-                            writeHash(first, &out[i], table[codes[r]]);
-                        }
-                    }
-                }
-            },
-        }
+        const TableReader = struct {
+            table: *const [dict_hash_stack_max]u64,
+            codes: []const u32,
+            valid_bits: []const u64,
+            inline fn hasNulls(r: @This()) bool {
+                return r.valid_bits.len != 0;
+            }
+            inline fn isValid(r: @This(), row: usize) bool {
+                return valid(r.valid_bits, row);
+            }
+            inline fn hashAt(r: @This(), row: usize) u64 {
+                return r.table[r.codes[row]];
+            }
+        };
+        hashLoop(first, nulls, TableReader{ .table = &table, .codes = codes, .valid_bits = valid_bits }, indices, out, valid_out);
         return;
     }
 
-    switch (indices) {
-        inline else => |_, idx_tag| {
-            if (valid_bits.len == 0) {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    writeHash(first, &out[i], hashScalar(ty, dict_vals[codes[r]]));
-                }
-            } else {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    if (!valid(valid_bits, r)) {
-                        if (nulls == .distinct) {
-                            if (valid_out) |vo| vo[i] = false;
-                            if (first) out[i] = 0;
-                        } else {
-                            writeHash(first, &out[i], null_hash);
-                        }
-                    } else {
-                        writeHash(first, &out[i], hashScalar(ty, dict_vals[codes[r]]));
-                    }
-                }
-            }
-        },
-    }
+    const DirectReader = struct {
+        dict_vals: []const @FieldType(Value, @tagName(ty)),
+        codes: []const u32,
+        valid_bits: []const u64,
+        inline fn hasNulls(r: @This()) bool {
+            return r.valid_bits.len != 0;
+        }
+        inline fn isValid(r: @This(), row: usize) bool {
+            return valid(r.valid_bits, row);
+        }
+        inline fn hashAt(r: @This(), row: usize) u64 {
+            return hashScalar(ty, r.dict_vals[r.codes[row]]);
+        }
+    };
+    hashLoop(first, nulls, DirectReader{ .dict_vals = dict_vals, .codes = codes, .valid_bits = valid_bits }, indices, out, valid_out);
 }
 
 fn hashSetCol(
@@ -462,32 +468,20 @@ fn hashSetCol(
     out: []u64,
     valid_out: ?[]bool,
 ) void {
-    const n = indices.count();
-    const col = &set.cols[ci];
-    switch (indices) {
-        inline else => |_, idx_tag| {
-            if (!col.has_null) {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    writeHash(first, &out[i], hashScalar(ty, readTyped(.set, ty, .{ .set = set }, ci, r)));
-                }
-            } else {
-                for (0..n) |i| {
-                    const r = rowOfIndex(indices, idx_tag, i);
-                    if (!col.isValidAt(r)) {
-                        if (nulls == .distinct) {
-                            if (valid_out) |vo| vo[i] = false;
-                            if (first) out[i] = 0;
-                        } else {
-                            writeHash(first, &out[i], null_hash);
-                        }
-                    } else {
-                        writeHash(first, &out[i], hashScalar(ty, readTyped(.set, ty, .{ .set = set }, ci, r)));
-                    }
-                }
-            }
-        },
-    }
+    const SetReader = struct {
+        set: *const RowSet,
+        ci: usize,
+        inline fn hasNulls(r: @This()) bool {
+            return r.set.cols[r.ci].has_null;
+        }
+        inline fn isValid(r: @This(), row: usize) bool {
+            return r.set.cols[r.ci].isValidAt(row);
+        }
+        inline fn hashAt(r: @This(), row: usize) u64 {
+            return hashScalar(ty, readTyped(.set, ty, .{ .set = r.set }, r.ci, row));
+        }
+    };
+    hashLoop(first, nulls, SetReader{ .set = set, .ci = ci }, indices, out, valid_out);
 }
 
 fn hashOneColumn(
@@ -545,6 +539,29 @@ pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: 
         for (1..n_cols) |ci| hashOneColumn(false, .distinct, src, ci, indices, out, valid_out);
     }
 }
+
+/// The hashes of `len` rows for somebody who goes through them in order. They are worked out in blocks, which take the
+/// same room however many rows there are.
+pub const Hashes = struct {
+    source: Source,
+    len: usize,
+    from: usize = 0,
+    to: usize = 0,
+    hashes: [block]u64 = undefined,
+    whole: [block]bool = undefined,
+
+    const block = 1024;
+
+    /// The hash of the key in `row`. Null if a part of the key is NULL.
+    pub fn at(h: *Hashes, row: usize) ?u64 {
+        if (row < h.from or row >= h.to) {
+            h.from = row;
+            h.to = @min(h.len, row + block);
+            rows.hash(h.source, .{ .range = .{ .start = row, .len = h.to - row } }, .distinct, &h.hashes, &h.whole);
+        }
+        return if (h.whole[row - h.from]) h.hashes[row - h.from] else null;
+    }
+};
 
 const ColumnBuf = union(C.Type) {
     boolean: std.ArrayList(bool),

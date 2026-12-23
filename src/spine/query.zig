@@ -254,6 +254,11 @@ pub const Query = struct {
         return q.answer;
     }
 
+    /// Output shape when the answer carries `avg_state` pairs or nested groups.
+    pub fn shape(q: *const Query) ?[]const c.Bound.Shape {
+        return q.bound.shape;
+    }
+
     /// Fixed Parquet schema settled before the first row from `q.schema()` and pass-through source storage.
     pub fn parquetLayout(q: *const Query) parquet.Layout {
         return q.parquet_layout;

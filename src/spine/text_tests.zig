@@ -19,10 +19,10 @@ const List = struct {
     pub const between = ", ";
     var unwritable: ?i64 = null;
 
-    pub fn open(w: *std.Io.Writer, _: c.Schema) !void {
+    pub fn open(w: *std.Io.Writer, _: c.Schema, _: ?[]const c.Bound.Shape) !void {
         try w.writeAll("[");
     }
-    pub fn row(w: *std.Io.Writer, _: c.Schema, tile: c.Tile, lane: usize, diag: ?*Diag) !void {
+    pub fn row(w: *std.Io.Writer, _: c.Schema, _: ?[]const c.Bound.Shape, tile: c.Tile, lane: usize, diag: ?*Diag) !void {
         const column = tile.columns[0];
         if (!c.isSet(column.valid, lane)) return w.writeAll("null");
         const n = column.data.int[lane];

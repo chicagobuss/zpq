@@ -135,15 +135,15 @@ const FdWriter = struct {
 fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag) !usize {
     return switch (format) {
         .jsonl => blk: {
-            var out = spine.jsonl.Sink.init(q.schema(), writer, null);
+            var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, null);
             break :blk q.run(gpa, out.sink());
         },
         .json => blk: {
-            var out = spine.json.Sink.init(q.schema(), writer, diag);
+            var out = spine.json.Sink.initShape(q.schema(), q.shape(), writer, diag);
             break :blk q.run(gpa, out.sink());
         },
         .csv => blk: {
-            var out = spine.csv.Sink.init(q.schema(), writer, diag);
+            var out = spine.csv.Sink.initShape(q.schema(), q.shape(), writer, diag);
             break :blk q.run(gpa, out.sink());
         },
         .parquet => unreachable,
@@ -3093,5 +3093,245 @@ test "spine cli: string_agg matches today across row groups, files, joins, empty
         const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM '{s}'", .{ bc.expr, bc.path });
         defer a.free(sql);
         try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false }));
+    }
+}
+
+test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide decimals, ORDER BY mean, HAVING/LIMIT, flags, and refusals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+            rg_rows: usize,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            ps.rg_rows_limit = rg_rows;
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const p_avg = try std.fmt.allocPrint(a, "{s}/avg.parquet", .{dir_path});
+    defer a.free(p_avg);
+    const p_wide = try std.fmt.allocPrint(a, "{s}/wide.parquet", .{dir_path});
+    defer a.free(p_wide);
+    const p_ord = try std.fmt.allocPrint(a, "{s}/ord.parquet", .{dir_path});
+    defer a.free(p_ord);
+    const p_int96 = "ci/fixtures/parquet/mixed_int96.parquet";
+
+    // Regular multi-type fixture (scale 0, scale 2, ints, floats, NULLs).
+    {
+        const g_vals = [_]i64{ 0, 1, 0, 1, 2, 0 };
+        const i_vals = [_]i64{ 10, -5, 20, 7, 0, 30 };
+        const f_vals = [_]f64{ 1.5, -2.5, 3.0, 4.5, 0.0, 5.0 };
+        const d0_vals = [_]i128{ 100, 200, 300, 400, 0, 500 };
+        const d2_vals = [_]i128{ 125, 250, 375, 500, 0, 625 };
+        const dt_vals = [_]i64{ 19000, 19001, 19002, 19003, 19004, 19005 };
+        const s_vals = [_]spine.contract.Text{ "a", "b", "c", "d", "e", "f" };
+        const v_mask = [_]u64{0b10_1111}; // row 4 NULL
+        const schema: spine.contract.Schema = &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "i64", .meaning = spine.contract.Meaning.int64, .nullable = true },
+            .{ .name = "f64", .meaning = spine.contract.Meaning.float64, .nullable = true },
+            .{ .name = "d0", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+            .{ .name = "d2", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+        };
+        try writeRg(a, io, tmp.dir, "avg.parquet", schema, &.{.{
+            .len = 6,
+            .columns = &.{
+                .{ .data = .{ .int = &g_vals } },
+                .{ .valid = &v_mask, .data = .{ .int = &i_vals } },
+                .{ .valid = &v_mask, .data = .{ .double = &f_vals } },
+                .{ .valid = &v_mask, .data = .{ .wide = &d0_vals } },
+                .{ .valid = &v_mask, .data = .{ .wide = &d2_vals } },
+                .{ .data = .{ .int = &dt_vals } },
+                .{ .data = .{ .bytes = &s_vals } },
+            },
+        }}, 2);
+    }
+
+    // Wide 39-digit fixture: group 0 sums to +3.1e38, group 1 to -3.1e38, group 2 fits 38 digits (sum=10, mean=10).
+    const big_pos: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+    {
+        const g_vals = [_]i64{ 0, 0, 0, 0, 1, 1, 1, 1, 2 };
+        const w_vals = [_]i128{ big_pos, big_pos, big_pos, 40_000_000_000_000_000_000_000_000_000_000_000_000, -big_pos, -big_pos, -big_pos, -40_000_000_000_000_000_000_000_000_000_000_000_000, 10 };
+        try writeRg(a, io, tmp.dir, "wide.parquet", &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = false },
+        }, &.{.{
+            .len = 9,
+            .columns = &.{
+                .{ .data = .{ .int = &g_vals } },
+                .{ .data = .{ .wide = &w_vals } },
+            },
+        }}, 3);
+    }
+
+    // Ordering fixture where mean and sum disagree: group A=[10] (sum=10, mean=10), group B=[6,6] (sum=12, mean=6).
+    {
+        const g_vals = [_]i64{ 1, 2, 2 };
+        const d_vals = [_]i128{ 10, 6, 6 };
+        try writeRg(a, io, tmp.dir, "ord.parquet", &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 10, .scale = 0 } }, .nullable = false },
+        }, &.{.{
+            .len = 3,
+            .columns = &.{
+                .{ .data = .{ .int = &g_vals } },
+                .{ .data = .{ .wide = &d_vals } },
+            },
+        }}, 10);
+    }
+
+    const Helpers = struct {
+        fn runSpineFmt(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            if (opts.sql) |sql| {
+                try q.initSource(alloc, .{ .sql = sql }, opts.limit, .{ .workers = opts.workers, .copies = opts.format == .parquet }, &tr, &dg);
+            } else {
+                try q.initSource(alloc, .{ .flags = opts.flags.? }, opts.limit, .{ .workers = opts.workers, .copies = opts.format == .parquet }, &tr, &dg);
+            }
+            defer q.deinit();
+            if (opts.format == .parquet) {
+                const ps = try spine.parquet.ParquetSink.init(alloc, q.schema(), q.parquetLayout());
+                defer ps.deinit();
+                _ = try q.run(alloc, ps.sink());
+                return alloc.dupe(u8, ps.committed);
+            }
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg);
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodayFmt(alloc: std.mem.Allocator, io_: std.Io, path: []const u8, sql: []const u8, fmt: zpq.engine.PrintFormat) ![]u8 {
+            var arena_ = std.heap.ArenaAllocator.init(alloc);
+            defer arena_.deinit();
+            const aa_ = arena_.allocator();
+            const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa_, sql);
+            defer pq.deinit(aa_);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = &.{path},
+                .plan_source = try zpq.engine.meaning_plan.sqlSource(aa_, pq.syntax.?, pq.result_order),
+                .select_cols = pq.select_cols,
+                .text_output = .{ .format = fmt, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    // Match today across JSON, NDJSON, CSV, workers 1/3/8.
+    const queries = [_][]u8{
+        try std.fmt.allocPrint(a, "SELECT avg(i64) AS ai, avg_state(i64) AS si, avg_state(f64) AS sf, avg_state(d0) AS sd0, avg_state(d2) AS sd2 FROM '{s}'", .{p_avg}),
+        try std.fmt.allocPrint(a, "SELECT avg_state(i64) AS si, avg_state(d2) AS sd2 FROM '{s}' WHERE g < 0", .{p_avg}),
+        try std.fmt.allocPrint(a, "SELECT g, avg_state(i64) AS si, avg_state(d0) AS sd0, avg_state(d2) AS sd2 FROM '{s}' GROUP BY g ORDER BY g", .{p_avg}),
+        try std.fmt.allocPrint(a, "SELECT g, avg_state(i64) FILTER (WHERE g = 0) AS si FROM '{s}' GROUP BY g ORDER BY g", .{p_avg}),
+        try std.fmt.allocPrint(a, "SELECT g, avg_state(w) AS st FROM '{s}' GROUP BY g ORDER BY g", .{p_wide}),
+    };
+    defer for (queries) |sql| a.free(sql);
+
+    for (queries, 0..) |sql, qi| {
+        const path = if (qi == 4) p_wide else p_avg;
+        for ([_]struct { s: Format, t: zpq.engine.PrintFormat }{
+            .{ .s = .jsonl, .t = .jsonl },
+            .{ .s = .json, .t = .json },
+            .{ .s = .csv, .t = .csv },
+        }) |f| {
+            const want = try Helpers.runTodayFmt(a, io, path, sql, f.t);
+            defer a.free(want);
+            for ([_]usize{ 1, 3, 8 }) |workers| {
+                const got = try Helpers.runSpineFmt(a, io, .{ .sql = sql, .output = null, .format = f.s, .workers = workers, .memory = null, .explain = false, .summary = false });
+                defer a.free(got);
+                try std.testing.expectEqualStrings(want, got);
+            }
+        }
+    }
+
+    // ORDER BY st where mean and sum disagree (group 2 has sum=12, mean=6 -> comes before group 1 with sum=10, mean=10).
+    {
+        const osql = try std.fmt.allocPrint(a, "SELECT g, avg_state(d) AS st FROM '{s}' GROUP BY g ORDER BY st, g", .{p_ord});
+        defer a.free(osql);
+        const got = try Helpers.runSpineFmt(a, io, .{ .sql = osql, .output = null, .format = .jsonl, .workers = 3, .memory = null, .explain = false, .summary = false });
+        defer a.free(got);
+        try std.testing.expectEqualStrings(
+            "{\"g\":2,\"st\":{\"sum\":12,\"count\":2}}\n{\"g\":1,\"st\":{\"sum\":10,\"count\":1}}\n",
+            got,
+        );
+    }
+
+    // Wide 39-digit group in Parquet fails DecimalOverflow; removed by HAVING or ORDER BY/LIMIT succeeds!
+    {
+        const w_fail = try std.fmt.allocPrint(a, "SELECT g, avg_state(w) AS st FROM '{s}' GROUP BY g", .{p_wide});
+        defer a.free(w_fail);
+        try std.testing.expectError(error.DecimalOverflow, Helpers.runSpineFmt(a, io, .{ .sql = w_fail, .output = null, .format = .parquet, .workers = 2, .memory = null, .explain = false, .summary = false }));
+
+        const w_having = try std.fmt.allocPrint(a, "SELECT g, avg_state(w) AS st FROM '{s}' GROUP BY g HAVING avg_state(w) = 10", .{p_wide});
+        defer a.free(w_having);
+        const p1 = try Helpers.runSpineFmt(a, io, .{ .sql = w_having, .output = null, .format = .parquet, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(p1);
+        try std.testing.expect(p1.len > 8);
+
+        const w_limit = try std.fmt.allocPrint(a, "SELECT g, avg_state(w) AS st FROM '{s}' GROUP BY g ORDER BY g DESC LIMIT 1", .{p_wide});
+        defer a.free(w_limit);
+        const p2 = try Helpers.runSpineFmt(a, io, .{ .sql = w_limit, .output = null, .format = .parquet, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(p2);
+        try std.testing.expect(p2.len > 8);
+    }
+
+    // Flags path matches SQL JSONL (grouped order follows first appearance).
+    {
+        const got = try Helpers.runSpineFmt(a, io, .{
+            .flags = .{ .inputs = &.{p_avg}, .group_by = "g", .aggregate = "avg_state(i64) AS si" },
+            .output = null,
+            .format = .jsonl,
+            .workers = 3,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        });
+        defer a.free(got);
+        try std.testing.expectEqualStrings(
+            "{\"g\":0,\"si\":{\"sum\":60,\"count\":3}}\n{\"g\":1,\"si\":{\"sum\":2,\"count\":2}}\n{\"g\":2,\"si\":{\"sum\":null,\"count\":0}}\n",
+            got,
+        );
+    }
+
+    // Refusals match today.
+    for ([_]struct { path: []const u8, col: []const u8, err: anyerror }{
+        .{ .path = p_avg, .col = "dt", .err = error.TypeMismatch },
+        .{ .path = p_int96, .col = "h", .err = error.TypeMismatch },
+        .{ .path = p_avg, .col = "s", .err = error.UnsupportedAggType },
+    }) |bc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT avg_state({s}) AS st FROM '{s}'", .{ bc.col, bc.path });
+        defer a.free(sql);
+        try std.testing.expectError(bc.err, Helpers.runSpineFmt(a, io, .{ .sql = sql, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false }));
     }
 }

@@ -164,6 +164,11 @@ pub const Bound = struct {
             /// `there`: the BOOLEAN slot that is TRUE where the group exists.
             /// Null if it does wherever what is around it does.
             group: struct { there: ?usize, fields: []const Shape },
+            /// `avg_state(x)`: emitted as `{"sum":..,"count":..}` in JSON/NDJSON and as
+            /// `<name>__sum`, `<name>__count` in CSV and Parquet. `decimal_scale` is null for
+            /// DOUBLE sum, or the argument's scale (including 0) when `sum` carries 24 signed
+            /// two's-complement little-endian bytes (`binary(fixed_len=24)`) encoding an `i192`.
+            avg_state: struct { sum: usize, count: usize, decimal_scale: ?i8 = null },
         },
     };
 
@@ -420,7 +425,7 @@ pub const WindowTotal = struct {
     as: @FieldType(Answer, "as") = .itself,
 };
 pub const Call = struct {
-    kind: enum { count, sum, min, max, avg, arg_min, arg_max, approx_count_distinct, quantile_cont, string_agg },
+    kind: enum { count, sum, min, max, avg, avg_state_sum, avg_state_count, arg_min, arg_max, approx_count_distinct, quantile_cont, string_agg },
     arg: ?ProgramId = null, // absent only for count(*)
     arg2: ?ProgramId = null, // ordering argument for arg_min/arg_max
     filter: ?ProgramId = null,
@@ -499,6 +504,13 @@ pub const Answer = struct {
         quantile: f64,
         /// Non-NULL texts from a `text_list` total joined in input order with this separator.
         joined: []const u8,
+        /// Floating-point sum before division (same numerator as `mean`); NULL when count == 0.
+        double_sum,
+        /// Non-null row count from a `.wide` (`DecSum`) total; 0 when empty.
+        wide_count,
+        /// Exact `i192` decimal sum encoded as 24 signed LE two's-complement bytes; NULL when count == 0.
+        /// Never calls `fit38` during `Part.finish` (only Parquet output enforces 38 digits on emitted rows).
+        dec_sum_bytes,
     } = .itself,
 };
 pub const GroupPlan = struct {

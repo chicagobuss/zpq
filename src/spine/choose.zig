@@ -737,6 +737,49 @@ const Planner = struct {
                     else => return error.UnsupportedAggregate,
                 }
             },
+            .avg_state_sum => {
+                const meaning = p.programs.of(call.arg.?).field.meaning;
+                const distinct_lane: ?c.Lane = if (call.distinct) meaning.lane() else null;
+                switch (meaning) {
+                    .decimal => {
+                        if (meaning.lane() == .int) {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .int, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            answer.* = .{ .of = of, .count = cnt, .as = .dec_sum_bytes };
+                        } else {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .wide, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            answer.* = .{ .of = of, .as = .dec_sum_bytes };
+                        }
+                    },
+                    .int, .date, .time, .timestamp, .int96 => {
+                        if (meaning.lane() == .wide) {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .wide, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            answer.* = .{ .of = of, .as = .double_sum };
+                        } else {
+                            const of = try addTotal(&totals, p.arena, .{ .keep = .int, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                            answer.* = .{ .of = of, .count = cnt, .as = .double_sum };
+                        }
+                    },
+                    .float => {
+                        const of = try addTotal(&totals, p.arena, .{ .keep = .double, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                        const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                        answer.* = .{ .of = of, .count = cnt, .as = .double_sum };
+                    },
+                    else => return error.UnsupportedAggregate,
+                }
+            },
+            .avg_state_count => {
+                const meaning = p.programs.of(call.arg.?).field.meaning;
+                const distinct_lane: ?c.Lane = if (call.distinct) meaning.lane() else null;
+                if (meaning.lane() == .wide) {
+                    const of = try addTotal(&totals, p.arena, .{ .keep = .wide, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                    answer.* = .{ .of = of, .as = .wide_count };
+                } else {
+                    const of = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = call.arg, .filter = call.filter, .distinct = distinct_lane });
+                    answer.* = .{ .of = of, .as = .itself };
+                }
+            },
             .arg_min, .arg_max => {
                 const arg_id = call.arg orelse return error.UnsupportedAggregate;
                 const arg2_id = call.arg2 orelse return error.UnsupportedAggregate;
@@ -1145,6 +1188,7 @@ const Planner = struct {
                 for (group.fields) |field| if (!try p.addColumns(root, field, depth + 1, to)) return false;
                 return true;
             },
+            .avg_state => return false,
         }
     }
 

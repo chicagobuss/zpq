@@ -102,7 +102,7 @@ const Window = struct {
                             .boolean => @field(Keep, @tagName(kind) ++ "_bool"),
                             inline else => |own| @field(Keep, @tagName(kind) ++ "_" ++ @tagName(own)),
                         },
-                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont, .string_agg => unreachable,
+                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont, .string_agg, .avg_state_sum, .avg_state_count => unreachable,
                     }, .as = if (one.kind == .avg) .mean else .itself };
                     field.nullable = one.kind != .count;
                     field.meaning = switch (one.kind) {
@@ -110,7 +110,7 @@ const Window = struct {
                         .avg => .float64,
                         .sum => if (lane == .double) .float64 else .int128,
                         .min, .max => from,
-                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont, .string_agg => unreachable,
+                        .arg_min, .arg_max, .approx_count_distinct, .quantile_cont, .string_agg, .avg_state_sum, .avg_state_count => unreachable,
                     };
                 },
             }
@@ -294,7 +294,7 @@ fn answerOf(
                     .wide => totals.decMeanWide(sum, mean.shift, mean.narrow),
                     else => unreachable,
                 },
-                .quantile, .joined => unreachable,
+                .quantile, .joined, .double_sum, .wide_count, .dec_sum_bytes => unreachable,
             };
         },
     }

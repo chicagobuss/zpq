@@ -13,7 +13,7 @@ const Format = struct {
     pub const name = "json";
     pub const between = ",";
 
-    pub fn open(w: *std.Io.Writer, _: C.Schema) !void {
+    pub fn open(w: *std.Io.Writer, _: C.Schema, _: ?[]const C.Bound.Shape) !void {
         try w.writeByte('[');
     }
 
@@ -93,4 +93,44 @@ test "json: empty writes []\\n, invalid UTF-8 sets diag, frames and schema misma
         .len = 1,
     } }));
     try std.testing.expectEqualStrings("s", diag.column.get());
+}
+
+test "json: avg_state shape emits object with double, negative 39-digit decimal, and null/zero" {
+    const dec_sum = @import("../../core/dec_sum.zig");
+    const schema = [_]C.Field{
+        .{ .name = "__sum", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "__sum", .meaning = .{ .binary = .{ .fixed_len = 24 } }, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const shape = [_]C.Bound.Shape{
+        .{ .name = "f", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = null } } },
+        .{ .name = "d", .is = .{ .avg_state = .{ .sum = 2, .count = 3, .decimal_scale = 2 } } },
+    };
+    var neg_buf: [24]u8 = undefined;
+    dec_sum.writeI192Le(&neg_buf, -309_999_999_999_999_999_999_999_999_999_999_999_999);
+    const f_sums = [_]f64{ 7.5, 0.0 };
+    const f_cnts = [_]i64{ 2, 0 };
+    const d_sums = [_]C.Text{ &neg_buf, "" };
+    const d_cnts = [_]i64{ 4, 0 };
+    const v1 = [_]u64{0b01};
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var out = Sink.initShape(&schema, &shape, &aw.writer, null);
+    const s = out.sink();
+    try s.write(s.ctx, .{ .tile = .{
+        .len = 2,
+        .columns = &.{
+            .{ .valid = &v1, .data = .{ .double = &f_sums } },
+            .{ .data = .{ .int = &f_cnts } },
+            .{ .valid = &v1, .data = .{ .bytes = &d_sums } },
+            .{ .data = .{ .int = &d_cnts } },
+        },
+    } });
+    try s.commit(s.ctx);
+    try std.testing.expectEqualStrings(
+        "[{\"f\":{\"sum\":7.5,\"count\":2},\"d\":{\"sum\":-3099999999999999999999999999999999999.99,\"count\":4}}," ++
+            "{\"f\":{\"sum\":null,\"count\":0},\"d\":{\"sum\":null,\"count\":0}}]\n",
+        aw.written(),
+    );
 }

@@ -6,6 +6,7 @@ const work = @import("../work/rows.zig");
 const schema = @import("../../core/schema.zig");
 const encoder = @import("../../core/writer/encoder.zig");
 const compression = @import("../../core/parquet/compression.zig");
+const dec_sum = @import("../../core/dec_sum.zig");
 /// Some values of a column, as the encoder takes them.
 pub const Encoded = @import("../../core/filter/eval.zig").Batch.Column;
 const Allocator = std.mem.Allocator;
@@ -36,6 +37,8 @@ pub const Leaf = struct {
     nullable: bool,
     /// A row can have several values of it. Such a column comes in whole row groups alone.
     repeated: bool = false,
+    /// Non-null for an `avg_state` decimal `__sum` leaf carrying 24 LE two's-complement `i192` bytes.
+    avg_decimal_scale: ?i8 = null,
 
     pub fn maxLevel(leaf: Leaf) u32 {
         return @intCast(leaf.around.len + @intFromBool(leaf.nullable));
@@ -111,6 +114,7 @@ const Form = enum {
     boolean,
     nothing,
     decimal,
+    decimal_wide_24,
     int32,
     uint32,
     int64,
@@ -145,7 +149,7 @@ const Form = enum {
     fn stored(form: Form) std.meta.Tag(Encoded) {
         return switch (form) {
             .boolean => .boolean,
-            .decimal => .i128,
+            .decimal, .decimal_wide_24 => .i128,
             .nothing, .int32, .uint32 => .i32,
             .int64, .uint64, .int64_from_wide, .instant96 => .i64,
             .float => .f32,
@@ -243,7 +247,8 @@ pub const Rows = struct {
         errdefer a.free(columns);
         for (columns, file.leaves) |*column, leaf| {
             const elem = &file.elements[leaf.element];
-            column.* = .init(try .of(file.out_schema[leaf.slot], elem), leaf.maxLevel(), elem);
+            const form: Form = if (leaf.avg_decimal_scale != null) .decimal_wide_24 else try .of(file.out_schema[leaf.slot], elem);
+            column.* = .init(form, leaf.maxLevel(), elem);
         }
         return .{ .allocator = a, .leaves = file.leaves, .cuts = file.options.cuts, .columns = columns, .text = .init(a) };
     }
@@ -398,6 +403,20 @@ pub const Rows = struct {
                 .int => try r.each(&column.values.i128, .int, from, lanes, exactly(i128)),
                 .wide => try r.each(&column.values.i128, .wide, from, lanes, exactly(i128)),
                 else => return error.SchemaMismatch,
+            },
+            .decimal_wide_24 => {
+                var buffer: [work.block]C.Text = undefined;
+                const values = try valuesOf(.bytes, from, lanes, &buffer);
+                try r.room(&column.values.i128, values.len);
+                const out = column.values.i128.addManyAsSliceAssumeCapacity(values.len);
+                errdefer column.values.i128.items.len -= values.len;
+                for (out, values, lanes.each) |*to, bytes, lane| {
+                    if (!C.isSet(from.valid, lane)) {
+                        to.* = 0;
+                        continue;
+                    }
+                    to.* = try dec_sum.fit38(try dec_sum.readI192Le(bytes));
+                }
             },
             .int32 => try r.each(&column.values.i32, .int, from, lanes, within(i32, i32, error.Overflow)),
             .uint32 => try r.each(&column.values.i32, .int, from, lanes, within(u32, i32, error.Overflow)),

@@ -19,6 +19,7 @@ const typed = @import("parquet_rows.zig");
 const keeper = @import("parquet_keeper.zig");
 const copied = @import("parquet_copied.zig");
 const frame = @import("../../core/parquet/frame.zig");
+const dec_sum = @import("../../core/dec_sum.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
@@ -644,7 +645,9 @@ pub fn buildLayout(
             one.* = .{ .name = field.name, .is = .{ .column = .{ .slot = slot, .nullable = field.nullable } } };
         break :flat all;
     };
-    try build.elements.append(arena, groupElement("schema", null, all.len));
+    var root_children: usize = 0;
+    for (all) |one| root_children += if (one.is == .avg_state) 2 else 1;
+    try build.elements.append(arena, groupElement("schema", null, root_children));
     for (all) |one| _ = try build.add(one);
     return .{ .elements = build.elements.items, .leaves = build.leaves.items, .coalesce = plain_copy };
 }
@@ -690,6 +693,34 @@ const Build = struct {
                 element.name = one.name;
                 try b.elements.append(b.arena, element);
                 return column.slot;
+            },
+            .avg_state => |as| {
+                const sum_name = try std.fmt.allocPrint(b.arena, "{s}__sum", .{one.name});
+                const count_name = try std.fmt.allocPrint(b.arena, "{s}__count", .{one.name});
+                const sum_field: C.Field = .{
+                    .name = sum_name,
+                    .meaning = if (as.decimal_scale) |scale| .{ .decimal = .{ .precision = 38, .scale = scale } } else C.Meaning.float64,
+                    .nullable = true,
+                };
+                try b.leaves.append(b.arena, .{
+                    .slot = as.sum,
+                    .element = b.elements.items.len,
+                    .path = try b.arena.dupe([]const u8, &.{sum_name}),
+                    .around = try b.arena.dupe(usize, b.around.items),
+                    .nullable = true,
+                    .avg_decimal_scale = as.decimal_scale,
+                });
+                try b.elements.append(b.arena, buildSchemaElement(sum_field));
+                const count_field: C.Field = .{ .name = count_name, .meaning = C.Meaning.int64, .nullable = false };
+                try b.leaves.append(b.arena, .{
+                    .slot = as.count,
+                    .element = b.elements.items.len,
+                    .path = try b.arena.dupe([]const u8, &.{count_name}),
+                    .around = try b.arena.dupe(usize, b.around.items),
+                    .nullable = false,
+                });
+                try b.elements.append(b.arena, buildSchemaElement(count_field));
+                return as.sum;
             },
             .group => |group| {
                 if (group.fields.len == 0) return error.BadColumn;
@@ -2182,5 +2213,71 @@ test "parquet output: --codec refuses unsupported source codec before writing an
         const got = try readInt64Chunk(a, ps.committed, &dm, 0, 0);
         defer a.free(got);
         try t.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, got);
+    }
+}
+
+test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow before writing header" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{
+        .{ .name = "__sum", .meaning = .{ .binary = .{ .fixed_len = 24 } }, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const shape = [_]C.Bound.Shape{
+        .{ .name = "st", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = 2 } } },
+    };
+    const layout = try buildLayout(a, &out_schema, &shape, &.{ &.{}, &.{} }, false);
+    defer {
+        a.free(layout.elements);
+        for (layout.leaves) |leaf| {
+            a.free(leaf.path);
+            a.free(leaf.around);
+        }
+        a.free(layout.leaves);
+    }
+    try t.expectEqual(@as(usize, 3), layout.elements.len);
+    try t.expectEqualStrings("st__sum", layout.elements[1].name);
+    try t.expectEqual(@as(?i32, 38), layout.elements[1].precision);
+    try t.expectEqual(@as(?i32, 2), layout.elements[1].scale);
+    try t.expectEqual(schema.FieldRepetitionType.OPTIONAL, layout.elements[1].repetition_type.?);
+    try t.expectEqualStrings("st__count", layout.elements[2].name);
+    try t.expectEqual(schema.Type.INT64, layout.elements[2].type.?);
+    try t.expectEqual(schema.FieldRepetitionType.REQUIRED, layout.elements[2].repetition_type.?);
+
+    var ok_buf: [24]u8 = undefined;
+    dec_sum.writeI192Le(&ok_buf, 12345);
+    var big_buf: [24]u8 = undefined;
+    dec_sum.writeI192Le(&big_buf, 309_999_999_999_999_999_999_999_999_999_999_999_999);
+    const cnts = [_]i64{ 2, 0 };
+    const v1 = [_]u64{0b01};
+
+    // Valid value succeeds.
+    {
+        const ps = try ParquetSink.init(a, &out_schema, layout);
+        defer ps.deinit();
+        const s = ps.sink();
+        const ok_sums = [_]C.Text{ &ok_buf, "" };
+        try s.write(s.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+            .{ .valid = &v1, .data = .{ .bytes = &ok_sums } },
+            .{ .data = .{ .int = &cnts } },
+        } } });
+        try s.commit(s.ctx);
+        var dm = try metadata.open(a, ps.committed);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(i64, 2), dm.num_rows);
+    }
+
+    // 39-digit value fails with DecimalOverflow and zero bytes written.
+    {
+        const ps = try ParquetSink.init(a, &out_schema, layout);
+        defer ps.deinit();
+        const s = ps.sink();
+        const big_sums = [_]C.Text{ &big_buf, "" };
+        try s.write(s.ctx, .{ .tile = .{ .len = 2, .columns = &.{
+            .{ .valid = &v1, .data = .{ .bytes = &big_sums } },
+            .{ .data = .{ .int = &cnts } },
+        } } });
+        try t.expectError(error.DecimalOverflow, s.commit(s.ctx));
+        try t.expectEqual(@as(usize, 0), ps.bytes_written);
     }
 }

@@ -558,14 +558,48 @@ pub fn ArgExtreme(comptime is_max: bool) type {
 
 // ---- Derived answers (e.g. AVG from sum + count) ----
 
-pub fn meanInt(t: Int, count: u64) ?rows.Value {
+pub fn sumIntAsDouble(t: Int, count: u64) ?f64 {
     if (count == 0) return null;
-    return .{ .double = @as(f64, @floatFromInt(t.twice >> 1)) / @as(f64, @floatFromInt(count)) };
+    return @floatFromInt(t.twice >> 1);
+}
+
+pub fn sumWideAsDouble(t: Wide) ?f64 {
+    if (t.sum.n == 0) return null;
+    return nearest(t.sum.get());
+}
+
+pub fn sumDouble(t: Double, count: u64) ?f64 {
+    if (count == 0) return null;
+    return t.sum.value().?;
+}
+
+pub fn meanInt(t: Int, count: u64) ?rows.Value {
+    const sum = sumIntAsDouble(t, count) orelse return null;
+    return .{ .double = sum / @as(f64, @floatFromInt(count)) };
 }
 
 pub fn meanWide(t: Wide) ?rows.Value {
-    if (t.sum.n == 0) return null;
-    return .{ .double = nearest(t.sum.get()) / @as(f64, @floatFromInt(t.sum.n)) };
+    const sum = sumWideAsDouble(t) orelse return null;
+    return .{ .double = sum / @as(f64, @floatFromInt(t.sum.n)) };
+}
+
+pub fn doubleSumInt(t: Int, count: u64) ?rows.Value {
+    const sum = sumIntAsDouble(t, count) orelse return null;
+    return .{ .double = sum };
+}
+
+pub fn doubleSumWide(t: Wide) ?rows.Value {
+    const sum = sumWideAsDouble(t) orelse return null;
+    return .{ .double = sum };
+}
+
+pub fn doubleSumDouble(t: Double, count: u64) ?rows.Value {
+    const sum = sumDouble(t, count) orelse return null;
+    return .{ .double = sum };
+}
+
+pub fn wideCount(t: Wide) ?rows.Value {
+    return .{ .int = @intCast(t.sum.n) };
 }
 
 /// The double nearest to `x`, or the even one of two. Needed until Zig 0.17.1 is replaced: its compiler aborts on such a
@@ -611,8 +645,8 @@ test "totals: a sum past 128 bits becomes the nearest double" {
 }
 
 pub fn meanDouble(t: Double, count: u64) ?rows.Value {
-    if (count == 0) return null;
-    return .{ .double = t.sum.value().? / @as(f64, @floatFromInt(count)) };
+    const sum = sumDouble(t, count) orelse return null;
+    return .{ .double = sum / @as(f64, @floatFromInt(count)) };
 }
 
 pub fn decMeanInt(t: Int, count: u64, shift: u8, narrow: bool) !?rows.Value {
@@ -714,7 +748,7 @@ pub fn Moving(comptime keep: Keep) type {
                     .double => unreachable,
                     else => comptime unreachable,
                 },
-                .quantile, .joined => unreachable,
+                .quantile, .joined, .double_sum, .wide_count, .dec_sum_bytes => unreachable,
             }
         }
 

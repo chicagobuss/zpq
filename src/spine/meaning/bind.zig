@@ -92,7 +92,7 @@ pub fn bindNode(
     column_set: ?[]const []const u8,
     groups: bool,
 ) !c.Bound {
-    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set, .as_rows = !groups };
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set, .as_rows = !groups, .is_root = true };
     const table = try b.query(root);
     if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
     // Whether the answer is a copy is for the planner to say. It refuses such a column if not.
@@ -110,7 +110,7 @@ pub fn bindNode(
         .scalars = b.scalars.items,
         .evaluator = programs.evaluator(),
         .root = kept.root,
-        .shape = if (groups) try shape.of(arena, programs.diag, table.columns, answer, slots) else null,
+        .shape = try shape.of(arena, programs.diag, table.columns, answer, slots, groups),
     };
 }
 
@@ -513,6 +513,12 @@ pub const Name = struct {
     optional: bool = false,
     /// True when this column comes strictly from a bare SQL `NULL` literal (no type of its own until unified).
     bare_null: bool = false,
+    /// Bare `avg_state(x)` output item pointing to its hidden `(sum, count)` output slots.
+    avg_state: ?AvgState = null,
+    /// Hidden `(sum, count)` column appended after shown outputs for an `avg_state` item.
+    avg_state_hidden: bool = false,
+
+    pub const AvgState = struct { sum: usize, count: usize, decimal_scale: ?i8 = null };
 
     fn readable(name: Name) bool {
         return name.unsupported == null and name.conflicting == null;
@@ -553,6 +559,8 @@ const Binder = struct {
     root_columns: ?[]const []const u8 = null,
     /// The answer goes to a format without groups.
     as_rows: bool,
+    /// True only while binding the outermost SELECT (not CTEs, UNION ALL arms, or subqueries).
+    is_root: bool = false,
     groups: usize = 0,
     next_origin: usize = 0,
 
@@ -633,6 +641,9 @@ const Binder = struct {
                 try leaves.append(b.arena, cur);
             }
         }
+        const saved_root = b.is_root;
+        b.is_root = false;
+        defer b.is_root = saved_root;
         var acc = try b.query(leaves.items[0]);
         for (leaves.items[1..]) |leaf| {
             const right = try b.query(leaf);
@@ -781,6 +792,9 @@ const Binder = struct {
             const saved_unnamed = b.unnamed_select;
             b.unnamed_select = false;
             defer b.unnamed_select = saved_unnamed;
+            const saved_root = b.is_root;
+            b.is_root = false;
+            defer b.is_root = saved_root;
             named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
             try b.shared.put(b.arena, named.table.relation, {});
             b.with = named;
@@ -879,7 +893,7 @@ const Binder = struct {
 
         const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
         var relation = input.relation;
-        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items)) |grouped| relation = grouped;
+        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items)) |grouped| relation = grouped;
         const having: ?c.ProgramId = if (s.having != null) try b.condition(relation, s.having) else null;
         _ = if (s.having != null) after.pop();
         if (having) |program| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = program } });
@@ -890,26 +904,48 @@ const Binder = struct {
                 return b.refusedWindow("a window function must appear in the select list or in QUALIFY", .{});
             relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
         }
-        if (s.distinct != 0) relation = try b.distinct(relation, items, order);
+        if (s.distinct != 0) {
+            for (items) |item| if (item.avg_state != null) return b.unsupported("DISTINCT with avg_state");
+            relation = try b.distinct(relation, items, order);
+        }
 
         return b.result(relation, items, order, s.limit);
     }
 
     /// The SELECT list, then ORDER BY and LIMIT over it. A term ORDER BY needs and the list lacks travels as one more
-    /// column and is dropped at the end.
+    /// column and is dropped at the end. Bare `avg_state` items also append their hidden `(sum, count)` pair so the
+    /// pair survives sorting with its selected group while `ORDER BY` / aliases still read the ordinary mean.
     fn result(b: *Binder, input: c.RelationId, items: []const Item, order: []const *Node, limit: ?*Node) !Table {
         var project: std.ArrayList(c.ProgramId) = .empty;
         var fields: std.ArrayList(c.Field) = .empty;
-        const names = try b.arena.alloc(Name, items.len);
-        for (items, names) |item, *name| {
+        var names: std.ArrayList(Name) = .empty;
+        const in_schema = b.schemaOf(input);
+        for (items) |item| {
             const program = try b.value(input, item.node);
             var field = b.programs.of(program).field;
             field.name = item.name;
-            name.* = item.from orelse .{ .column = "" };
+            var name: Name = item.from orelse .{ .column = "" };
             name.column = item.name;
             try project.append(b.arena, program);
             try fields.append(b.arena, field);
+            try names.append(b.arena, name);
         }
+        for (items, 0..) |item, i| if (item.avg_state) |as| {
+            const sum_slot = project.items.len;
+            const sum_prog = try b.programs.column(in_schema, as.sum_slot);
+            try project.append(b.arena, sum_prog);
+            try fields.append(b.arena, b.programs.of(sum_prog).field);
+            try names.append(b.arena, .{ .column = "__sum", .avg_state_hidden = true });
+
+            const count_slot = project.items.len;
+            const count_prog = try b.programs.column(in_schema, as.count_slot);
+            try project.append(b.arena, count_prog);
+            try fields.append(b.arena, b.programs.of(count_prog).field);
+            try names.append(b.arena, .{ .column = "__count", .avg_state_hidden = true });
+
+            names.items[i].avg_state = .{ .sum = sum_slot, .count = count_slot, .decimal_scale = as.decimal_scale };
+        };
+        const kept_count = project.items.len;
         const places = try b.arena.alloc(usize, order.len);
         for (order, places) |term, *slot| slot.* = for (items, 0..) |item, i| {
             if (try b.same(item.node, term.u.order_term.expr)) break i;
@@ -921,7 +957,7 @@ const Binder = struct {
         };
         const all: []const c.Field = fields.items;
         var relation = try b.add(&.{input}, all, .{ .rows = .{ .project = project.items } });
-        if (order.len == 0 and limit == null) return .{ .relation = relation, .columns = names };
+        if (order.len == 0 and limit == null) return .{ .relation = relation, .columns = names.items };
 
         const sort_keys = try b.arena.alloc(c.SortKey, order.len);
         for (order, sort_keys, places) |term, *key, slot| {
@@ -940,12 +976,12 @@ const Binder = struct {
             if (how.offset != null) sort.offset = try b.count(how.offset);
         }
         relation = try b.add(&.{relation}, all, .{ .sort = sort });
-        if (all.len > items.len) {
-            const shown = try b.arena.alloc(c.ProgramId, items.len);
+        if (all.len > kept_count) {
+            const shown = try b.arena.alloc(c.ProgramId, kept_count);
             for (shown, 0..) |*program, slot| program.* = try b.programs.column(all, slot);
-            relation = try b.add(&.{relation}, all[0..items.len], .{ .rows = .{ .project = shown } });
+            relation = try b.add(&.{relation}, all[0..kept_count], .{ .rows = .{ .project = shown } });
         }
-        return .{ .relation = relation, .columns = names };
+        return .{ .relation = relation, .columns = names.items };
     }
 
     // ---- tables and joins ----
@@ -974,6 +1010,9 @@ const Binder = struct {
                 const saved_unnamed = b.unnamed_select;
                 b.unnamed_select = false;
                 defer b.unnamed_select = saved_unnamed;
+                const saved_root = b.is_root;
+                b.is_root = false;
+                defer b.is_root = saved_root;
                 const table = if (isFrom(inner.select)) try b.from(inner.select) else try b.query(inner.select);
                 return b.aliasColumns(try b.rename(table, if (inner.alias) |alias| try b.unquoted(alias) else ""), inner.columns);
             },
@@ -1573,7 +1612,7 @@ const Binder = struct {
             try tree.setSlot(b.arena, key.*, slot);
         }
         const keyed = try b.add(&.{inner.relation}, fields, .{ .rows = .{ .project = project } });
-        const grouped = (try b.group(keyed, keys, null, &.{given})).?;
+        const grouped = (try b.group(keyed, keys, null, &.{given}, &.{})).?;
 
         const groups = b.schemaOf(grouped);
         const beside = try b.arena.dupe(c.Field, groups);
@@ -1654,6 +1693,9 @@ const Binder = struct {
             return (try b.join(if (negated) .anti else .semi, table, right, on.items, &.{})).relation;
         }
         if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
+            const saved_root = b.is_root;
+            b.is_root = false;
+            defer b.is_root = saved_root;
             const right = try b.query(inner.u.in.select);
             if (right.columns.len != 1) return b.unsupported("IN over several columns");
             try b.use(right.columns[0], .value);
@@ -1741,7 +1783,7 @@ const Binder = struct {
     /// The grouped relation, or null when the query has neither keys nor aggregates. In `after`, every key and every
     /// aggregate call becomes the slot that holds it. A column that is left over has no one value in a group.
     /// `several`: the sets of `keys` that rows are grouped by, one after the other, if it isn't once by all of them.
-    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node) !?c.RelationId {
+    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node, items: []Item) !?c.RelationId {
         const fields = b.schemaOf(input);
         var out: std.ArrayList(c.Field) = .empty;
         var key_ids: std.ArrayList(c.ProgramId) = .empty;
@@ -1847,6 +1889,54 @@ const Binder = struct {
             try walk(node, &replace);
         }
         for (after) |node| try b.renumber(node, grouped_slot);
+        // Derive bare `avg_state` hidden `(sum, count)` slots from the exact same `.avg` call (`arg`, `filter`, `distinct`).
+        // Slots sit past `replace.before` (keys plus any ROLLUP `GROUPING(...)` marks).
+        for (items) |*item| if (item.avg_state_bare) {
+            const mean_slot = slotOf(item.node).?;
+            const mc = calls.items[mean_slot - replace.before];
+            std.debug.assert(mc.kind == .avg);
+            const arg_m = b.programs.of(mc.arg.?).field.meaning;
+            const dec_scale: ?i8 = if (arg_m == .decimal) arg_m.decimal.scale else null;
+            const sum_ci = for (calls.items, 0..) |existing, ci| {
+                if (existing.kind == .avg_state_sum and existing.arg == mc.arg and existing.filter == mc.filter and existing.distinct == mc.distinct) break ci;
+            } else added: {
+                const ci = calls.items.len;
+                try out.append(b.arena, .{
+                    .name = "__sum",
+                    .meaning = if (dec_scale != null) .{ .binary = .{ .fixed_len = 24 } } else c.Meaning.float64,
+                    .nullable = true,
+                });
+                try calls.append(b.arena, .{
+                    .kind = .avg_state_sum,
+                    .arg = mc.arg,
+                    .filter = mc.filter,
+                    .distinct = mc.distinct,
+                });
+                break :added ci;
+            };
+            const cnt_ci = for (calls.items, 0..) |existing, ci| {
+                if (existing.kind == .avg_state_count and existing.arg == mc.arg and existing.filter == mc.filter and existing.distinct == mc.distinct) break ci;
+            } else added: {
+                const ci = calls.items.len;
+                try out.append(b.arena, .{
+                    .name = "__count",
+                    .meaning = c.Meaning.int64,
+                    .nullable = false,
+                });
+                try calls.append(b.arena, .{
+                    .kind = .avg_state_count,
+                    .arg = mc.arg,
+                    .filter = mc.filter,
+                    .distinct = mc.distinct,
+                });
+                break :added ci;
+            };
+            item.avg_state = .{
+                .sum_slot = replace.before + sum_ci,
+                .count_slot = replace.before + cnt_ci,
+                .decimal_scale = dec_scale,
+            };
+        };
         const wanted = several orelse
             return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids.items, .calls = calls.items } });
         const sets = try b.arena.alloc(sets_.Set, wanted.len);
@@ -2035,6 +2125,7 @@ const Binder = struct {
             },
             .sum => if (arg_meaning == .null_only) c.Meaning.int128 else try sumMeaning(arg_meaning, rules, diag),
             .avg => if (arg_meaning == .null_only) c.Meaning.float64 else try avgMeaning(arg_meaning, rules, diag),
+            .avg_state_sum, .avg_state_count => unreachable,
             .min, .max => meaning: {
                 if (of.boolean_only and arg_meaning != .boolean) {
                     setBoolAggMismatch(diag, if (of.kind == .min) "bool_and" else "bool_or", arg_meaning);
@@ -2394,6 +2485,9 @@ const Binder = struct {
         given: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
+        /// Bare `avg_state(x)` in the outermost SELECT list (never expressions or subqueries).
+        avg_state_bare: bool = false,
+        avg_state: ?struct { sum_slot: usize, count_slot: usize, decimal_scale: ?i8 = null } = null,
 
         fn isThere(item: Item) bool {
             return if (item.from) |one| one.there else false;
@@ -2501,6 +2595,11 @@ const Binder = struct {
             };
             var item: Item = .{ .node = node, .name = undefined };
             var dflt: ?[]const u8 = null;
+            if (b.is_root and node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
+                std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), "avg_state"))
+            {
+                item.avg_state_bare = true;
+            }
             if (alias) |given| {
                 item.name = try b.unquoted(given);
                 item.given = true;
@@ -2517,11 +2616,12 @@ const Binder = struct {
             } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
                 aggregates.get(std.mem.span(node.u.function.name)) != null)
             {
+                const fn_name = std.mem.span(node.u.function.name);
                 const text = try b.textOf(node);
                 if (has_group_by) {
                     item.name = text;
                 } else {
-                    item.name = std.mem.span(node.u.function.name);
+                    item.name = fn_name;
                     dflt = text;
                 }
             } else {
@@ -3018,6 +3118,9 @@ const Binder = struct {
         const saved_unnamed = b.unnamed_select;
         b.unnamed_select = true;
         defer b.unnamed_select = saved_unnamed;
+        const saved_root = b.is_root;
+        b.is_root = false;
+        defer b.is_root = saved_root;
 
         const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
         const sub = try b.query(inner_copy);
@@ -3294,7 +3397,7 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "avg", AggEntry{ .kind = .avg } },
     .{ "bool_and", AggEntry{ .kind = .min, .boolean_only = true } },
     .{ "bool_or", AggEntry{ .kind = .max, .boolean_only = true } },
-    .{ "avg_state", null },
+    .{ "avg_state", AggEntry{ .kind = .avg } },
     .{ "var_samp", null },
     .{ "var_pop", null },
     .{ "variance", null },

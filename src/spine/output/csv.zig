@@ -5,28 +5,85 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const dec_sum = @import("../../core/dec_sum.zig");
 const json_string = @import("../../engine/json_string.zig");
 const cells = @import("cells.zig");
 const text = @import("text.zig");
 
 pub const Sink = text.Sink(Format);
 
+fn writeCsvSuffixed(w: *std.Io.Writer, name: []const u8, suffix: []const u8) !void {
+    if (std.mem.indexOfAny(u8, name, ",\"\r\n") == null) {
+        try w.writeAll(name);
+        try w.writeAll(suffix);
+        return;
+    }
+    try w.writeByte('"');
+    for (name) |b| {
+        if (b == '"') try w.writeAll("\"\"") else try w.writeByte(b);
+    }
+    try w.writeAll(suffix);
+    try w.writeByte('"');
+}
+
 const Format = struct {
     pub const name = "csv";
     pub const between = "";
 
-    pub fn open(w: *std.Io.Writer, schema: C.Schema) !void {
-        for (schema, 0..) |field, i| {
-            if (i > 0) try w.writeByte(',');
-            try json_string.writeCsvField(w, field.name);
+    pub fn open(w: *std.Io.Writer, schema: C.Schema, shape: ?[]const C.Bound.Shape) !void {
+        if (shape) |all| {
+            for (all, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                switch (item.is) {
+                    .column => try json_string.writeCsvField(w, item.name),
+                    .avg_state => {
+                        try writeCsvSuffixed(w, item.name, "__sum");
+                        try w.writeByte(',');
+                        try writeCsvSuffixed(w, item.name, "__count");
+                    },
+                    .group => return error.SchemaMismatch,
+                }
+            }
+        } else {
+            for (schema, 0..) |field, i| {
+                if (i > 0) try w.writeByte(',');
+                try json_string.writeCsvField(w, field.name);
+            }
         }
         try w.writeByte('\n');
     }
 
-    pub fn row(w: *std.Io.Writer, schema: C.Schema, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
-        for (schema, tile.columns, 0..) |field, column, i| {
-            if (i > 0) try w.writeByte(',');
-            if (C.isSet(column.valid, lane)) try cells.write(Style, w, field, column, lane, diag);
+    pub fn row(w: *std.Io.Writer, schema: C.Schema, shape: ?[]const C.Bound.Shape, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
+        if (shape) |all| {
+            for (all, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                switch (item.is) {
+                    .column => |col| {
+                        const column = tile.columns[col.slot];
+                        if (C.isSet(column.valid, lane)) try cells.write(Style, w, schema[col.slot], column, lane, diag);
+                    },
+                    .avg_state => |as| {
+                        const sum_col = tile.columns[as.sum];
+                        if (C.isSet(sum_col.valid, lane)) {
+                            if (as.decimal_scale) |scale| {
+                                const wide = try dec_sum.readI192Le(try cells.bytesAt(sum_col, lane));
+                                try json_string.writeDecimal(w, wide, scale);
+                            } else {
+                                try cells.write(Style, w, schema[as.sum], sum_col, lane, diag);
+                            }
+                        }
+                        try w.writeByte(',');
+                        const cnt_col = tile.columns[as.count];
+                        if (C.isSet(cnt_col.valid, lane)) try cells.write(Style, w, schema[as.count], cnt_col, lane, diag);
+                    },
+                    .group => return error.SchemaMismatch,
+                }
+            }
+        } else {
+            for (schema, tile.columns, 0..) |field, column, i| {
+                if (i > 0) try w.writeByte(',');
+                if (C.isSet(column.valid, lane)) try cells.write(Style, w, field, column, lane, diag);
+            }
         }
         try w.writeByte('\n');
     }
@@ -185,6 +242,46 @@ test "csv: DATE, TIME, TIMESTAMP, INT96, BINARY, BSON, UUID, and INTERVAL format
     try std.testing.expectEqualStrings(
         "d,tm,ts,i96,bin,u,iv\n" ++
             "2024-01-01,01:02:03.456,2024-01-01 00:00:00.000000Z,2024-01-01 00:00:00.000000000,\"{\"\"base64\"\":\"\"/w==\"\"}\",00010203-0405-0607-0809-0a0b0c0dfeff,\"{\"\"months\"\":2,\"\"days\"\":5,\"\"millis\"\":1000}\"\n",
+        aw.written(),
+    );
+}
+
+test "csv: avg_state shape emits __sum/__count headers, exact negative 39-digit decimal, and null/zero" {
+    const schema = [_]C.Field{
+        .{ .name = "__sum", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "__sum", .meaning = .{ .binary = .{ .fixed_len = 24 } }, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const shape = [_]C.Bound.Shape{
+        .{ .name = "a,b", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = null } } },
+        .{ .name = "d", .is = .{ .avg_state = .{ .sum = 2, .count = 3, .decimal_scale = 0 } } },
+    };
+    var neg_buf: [24]u8 = undefined;
+    dec_sum.writeI192Le(&neg_buf, -309_999_999_999_999_999_999_999_999_999_999_999_999);
+    const f_sums = [_]f64{ 7.5, 0.0 };
+    const f_cnts = [_]i64{ 2, 0 };
+    const d_sums = [_]C.Text{ &neg_buf, "" };
+    const d_cnts = [_]i64{ 4, 0 };
+    const v1 = [_]u64{0b01};
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var out = Sink.initShape(&schema, &shape, &aw.writer, null);
+    const s = out.sink();
+    try s.write(s.ctx, .{ .tile = .{
+        .len = 2,
+        .columns = &.{
+            .{ .valid = &v1, .data = .{ .double = &f_sums } },
+            .{ .data = .{ .int = &f_cnts } },
+            .{ .valid = &v1, .data = .{ .bytes = &d_sums } },
+            .{ .data = .{ .int = &d_cnts } },
+        },
+    } });
+    try s.commit(s.ctx);
+    try std.testing.expectEqualStrings(
+        "\"a,b__sum\",\"a,b__count\",d__sum,d__count\n" ++
+            "7.5,2,-309999999999999999999999999999999999999,4\n" ++
+            ",0,,0\n",
         aw.written(),
     );
 }

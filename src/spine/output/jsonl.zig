@@ -11,10 +11,10 @@ const Format = struct {
     pub const name = "jsonl";
     pub const between = "";
 
-    pub fn open(_: *std.Io.Writer, _: C.Schema) !void {}
+    pub fn open(_: *std.Io.Writer, _: C.Schema, _: ?[]const C.Bound.Shape) !void {}
 
-    pub fn row(w: *std.Io.Writer, schema: C.Schema, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
-        try cells.object(w, schema, tile, lane, diag);
+    pub fn row(w: *std.Io.Writer, schema: C.Schema, shape: ?[]const C.Bound.Shape, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
+        try cells.object(w, schema, shape, tile, lane, diag);
         try w.writeByte('\n');
     }
 

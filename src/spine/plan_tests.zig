@@ -1594,7 +1594,9 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
         .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
         .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
-        .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
+        .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
+        .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
+        .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
             "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",
@@ -2868,7 +2870,6 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
 
     // 6. Unbuilt aggregates remain refused by name.
     for ([_][]const u8{
-        "avg_state(v)",
         "var_samp(v)",
         "stddev_pop(v)",
     }) |agg_spec| {
@@ -4698,4 +4699,104 @@ test "plan: string_agg, group_concat, and listagg share one text_list total, cle
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT string_agg(iv, ',') FROM tbl", .{}));
     try t.expectEqualStrings("string_agg(INTERVAL)", diag.detail.type_mismatch.what.get());
+}
+
+test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, keeps SQL references on mean, and enforces refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "x", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "v", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "d0", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
+            .{ .name = "d2", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+            .{ .name = "tsns", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // Both text (groups=false) and Parquet (groups=true) emit Bound.Shape.is.avg_state, with scale 0 distinct from null.
+    const sql =
+        \\SELECT g, avg_state(x) AS sx, avg(x) AS mx, avg_state(d0) AS sd0, avg_state(d2) AS sd2, avg_state(v) + 1 AS ev
+        \\FROM tbl
+        \\GROUP BY g
+        \\HAVING avg_state(d2) > 1
+        \\ORDER BY sd0 DESC, sx ASC
+    ;
+    for ([_]bool{ false, true }) |groups_mode| {
+        const admit = @import("meaning/admit.zig");
+        const root = try admit.parseOne(a, parse, sql, .{});
+        var bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, root, null, groups_mode);
+        const sh = bound.shape.?;
+        try t.expectEqual(@as(usize, 6), sh.len);
+        try t.expect(sh[0].is == .column);
+        try t.expectEqualStrings("sx", sh[1].name);
+        try t.expectEqual(@as(?i8, null), sh[1].is.avg_state.decimal_scale);
+        try t.expect(sh[2].is == .column);
+        try t.expectEqualStrings("sd0", sh[3].name);
+        try t.expectEqual(@as(?i8, 0), sh[3].is.avg_state.decimal_scale);
+        try t.expectEqualStrings("sd2", sh[4].name);
+        try t.expectEqual(@as(?i8, 2), sh[4].is.avg_state.decimal_scale);
+        try t.expect(sh[5].is == .column); // expression stays ordinary mean column
+
+        // avg_state(x) and avg(x) share totals (no duplicate int/count totals).
+        const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+        var gp: ?c.GroupPlan = null;
+        for (planned.attempts[0].steps) |st| {
+            if (st.op == .group) gp = st.op.group;
+        }
+        var x_int_totals: usize = 0;
+        var x_cnt_totals: usize = 0;
+        for (gp.?.totals) |tot| {
+            if (tot.arg) |aid| {
+                const f = programs.of(aid).field;
+                if (std.mem.eql(u8, f.name, "x")) {
+                    if (tot.keep == .int) x_int_totals += 1;
+                    if (tot.keep == .count) x_cnt_totals += 1;
+                }
+            }
+        }
+        try t.expectEqual(@as(usize, 1), x_int_totals);
+        try t.expectEqual(@as(usize, 1), x_cnt_totals);
+    }
+
+    // Subquery avg_state stays an ordinary mean column (no shape on outer SELECT).
+    {
+        const sub_sql = "SELECT q.m FROM (SELECT avg_state(x) AS m FROM tbl) q";
+        const sub_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sub_sql, .{});
+        try t.expect(sub_bound.shape == null);
+        try t.expect(sub_bound.relations[sub_bound.root.index()].schema[0].meaning.eql(c.Meaning.float64));
+    }
+
+    // Refusals match today's engine (temporal errors name avg(...)).
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT avg_state(dt) AS m FROM tbl", "avg(DATE)" },
+        .{ "SELECT avg_state(t96) AS m FROM tbl", "avg(INT96)" },
+        .{ "SELECT avg_state(tsns) AS m FROM tbl", "avg(TIMESTAMP)" },
+    }) |case| {
+        diag = .{};
+        try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+    }
+    diag = .{};
+    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(s) AS m FROM tbl", .{}));
+    diag = .{};
+    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT avg_state(b) AS m FROM tbl", .{}));
+    diag = .{};
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT DISTINCT avg_state(x) AS m FROM tbl", .{}));
 }

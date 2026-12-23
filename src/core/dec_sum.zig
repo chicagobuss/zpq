@@ -97,6 +97,23 @@ pub fn fit38(v: i192) error{DecimalOverflow}!i128 {
     return @intCast(v);
 }
 
+/// Encode `v` as 24 signed two's-complement little-endian bytes (portable wire form, no native memory layout leak).
+pub fn writeI192Le(out: *[24]u8, v: i192) void {
+    const u: u192 = @bitCast(v);
+    std.mem.writeInt(u64, out[0..8], @truncate(u), .little);
+    std.mem.writeInt(u64, out[8..16], @truncate(u >> 64), .little);
+    std.mem.writeInt(u64, out[16..24], @truncate(u >> 128), .little);
+}
+
+/// Decode 24 signed two's-complement little-endian bytes into `i192`.
+pub fn readI192Le(bytes: []const u8) error{SchemaMismatch}!i192 {
+    if (bytes.len != 24) return error.SchemaMismatch;
+    const w0: u192 = std.mem.readInt(u64, bytes[0..8], .little);
+    const w1: u192 = std.mem.readInt(u64, bytes[8..16], .little);
+    const w2: u192 = std.mem.readInt(u64, bytes[16..24], .little);
+    return @bitCast(w0 | (w1 << 64) | (w2 << 128));
+}
+
 test "DecSum: intermediate past i128 recovers on SUM and AVG" {
     const t = std.testing;
     const m: i128 = 9 * pow10(37); // 9e37, fits DECIMAL(38, 0)
@@ -113,4 +130,34 @@ test "DecSum: intermediate past i128 recovers on SUM and AVG" {
     neg.add(-1, 1);
     neg.add(0, 1);
     try t.expectEqual(@as(?i128, -1), try neg.meanAt(0));
+}
+
+test "DecSum: writeI192Le and readI192Le round-trip portably including 39-digit values" {
+    const t = std.testing;
+    const big: i192 = 309_999_999_999_999_999_999_999_999_999_999_999_999;
+    const values = [_]i192{
+        0,
+        1,
+        -1,
+        std.math.minInt(i128),
+        std.math.maxInt(i128),
+        big,
+        -big,
+        std.math.minInt(i192),
+        std.math.maxInt(i192),
+    };
+    var buf: [24]u8 = undefined;
+    for (values) |v| {
+        writeI192Le(&buf, v);
+        try t.expectEqual(v, try readI192Le(&buf));
+    }
+    writeI192Le(&buf, -1);
+    const all_ff: [24]u8 = @splat(0xff);
+    try t.expectEqualSlices(u8, &all_ff, &buf);
+    writeI192Le(&buf, 0x01020304);
+    try t.expectEqualSlices(u8, &.{ 0x04, 0x03, 0x02, 0x01 }, buf[0..4]);
+    const zeros: [20]u8 = @splat(0);
+    try t.expectEqualSlices(u8, &zeros, buf[4..24]);
+    try t.expectError(error.SchemaMismatch, readI192Le(buf[0..23]));
+    try t.expectError(error.SchemaMismatch, readI192Le(&.{}));
 }

@@ -5,8 +5,8 @@
 //!
 //!     name: []const u8                             what its frames are marked with
 //!     between: []const u8                          before every row but the first
-//!     open(w, schema) !void                        before the first row, or at the end if there is none
-//!     row(w, schema, tile, lane, ?*Diag) !void     one row
+//!     open(w, schema, shape) !void                        before the first row, or at the end if there is none
+//!     row(w, schema, shape, tile, lane, ?*Diag) !void     one row
 //!     close(w) !void                               after the last
 const std = @import("std");
 const C = @import("../contract.zig");
@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 pub fn Sink(comptime Format: type) type {
     return struct {
         schema: C.Schema,
+        shape: ?[]const C.Bound.Shape = null,
         writer: *std.Io.Writer,
         diag: ?*Diag,
         opened: bool = false,
@@ -27,7 +28,11 @@ pub fn Sink(comptime Format: type) type {
         const Self = @This();
 
         pub fn init(schema: C.Schema, writer: *std.Io.Writer, diag: ?*Diag) Self {
-            return .{ .schema = schema, .writer = writer, .diag = diag };
+            return initShape(schema, null, writer, diag);
+        }
+
+        pub fn initShape(schema: C.Schema, shape: ?[]const C.Bound.Shape, writer: *std.Io.Writer, diag: ?*Diag) Self {
+            return .{ .schema = schema, .shape = shape, .writer = writer, .diag = diag };
         }
 
         pub fn sink(s: *Self) C.Sink {
@@ -43,7 +48,7 @@ pub fn Sink(comptime Format: type) type {
                     for (0..tile.len) |lane| if (C.isSet(tile.keep, lane)) {
                         try s.open();
                         if (s.begun) try w.writeAll(Format.between);
-                        try Format.row(w, s.schema, tile, lane, s.diag);
+                        try Format.row(w, s.schema, s.shape, tile, lane, s.diag);
                         s.begun = true;
                     };
                 },
@@ -59,7 +64,7 @@ pub fn Sink(comptime Format: type) type {
 
         fn open(s: *Self) !void {
             if (s.opened) return;
-            try Format.open(s.writer, s.schema);
+            try Format.open(s.writer, s.schema, s.shape);
             s.opened = true;
         }
 
@@ -74,7 +79,7 @@ pub fn Sink(comptime Format: type) type {
 
         fn encode(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!C.RunningStep {
             const s: *const Self = @ptrCast(@alignCast(ctx));
-            return Rows(Format).start(s.schema, lease, workers);
+            return Rows(Format).start(s.schema, s.shape, lease, workers);
         }
     };
 }
@@ -92,18 +97,20 @@ const small_part = 32;
 fn Rows(comptime Format: type) type {
     return struct {
         allocator: Allocator,
+        shape: ?[]const C.Bound.Shape,
         enough: usize,
         workers: []Worker,
 
         const Shared = @This();
         const Reply = stage.Reply(Shared);
 
-        fn start(schema: C.Schema, lease: C.Lease, workers: usize) !C.RunningStep {
+        fn start(schema: C.Schema, shape: ?[]const C.Bound.Shape, lease: C.Lease, workers: usize) !C.RunningStep {
             const a = lease.allocator;
             const s = try a.create(Shared);
             errdefer a.destroy(s);
             s.* = .{
                 .allocator = a,
+                .shape = shape,
                 .enough = @min(enough_text, lease.bytes / small_part / workers),
                 .workers = try a.alloc(Worker, workers),
             };
@@ -174,7 +181,7 @@ fn Rows(comptime Format: type) type {
 
             fn write(w: *Worker, lane: usize) !void {
                 try w.text.writer.writeAll(Format.between);
-                try Format.row(&w.text.writer, w.schema, w.input, lane, null);
+                try Format.row(&w.text.writer, w.schema, w.shared.shape, w.input, lane, null);
             }
 
             fn reuse(w: *Worker) void {

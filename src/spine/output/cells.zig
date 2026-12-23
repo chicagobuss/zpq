@@ -3,7 +3,21 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const dec_sum = @import("../../core/dec_sum.zig");
 const json_string = @import("../../engine/json_string.zig");
+
+/// Read a non-NULL byte slice from a `.bytes` or dictionary-encoded `.bytes` column.
+pub fn bytesAt(column: c.Column, row: usize) !c.Text {
+    return switch (column.data) {
+        .bytes => |vals| vals[row],
+        .dictionary => |d| switch (d.values) {
+            .bytes => |vals| vals[d.codes[row]],
+            else => error.SchemaMismatch,
+        },
+        .omitted => error.ColumnNotRead,
+        else => error.SchemaMismatch,
+    };
+}
 
 /// The value in `row`, which must not be NULL. If it can't be written, `diag` gets the column's name.
 pub fn write(
@@ -26,14 +40,49 @@ pub fn write(
 }
 
 /// A row as a JSON object.
-pub fn object(w: *std.Io.Writer, schema: c.Schema, tile: c.Tile, row: usize, diag: ?*Diag) !void {
+pub fn object(w: *std.Io.Writer, schema: c.Schema, shape: ?[]const c.Bound.Shape, tile: c.Tile, row: usize, diag: ?*Diag) !void {
     try w.writeByte('{');
-    for (schema, tile.columns, 0..) |field, column, i| {
-        if (i > 0) try w.writeByte(',');
-        try w.writeByte('"');
-        try json_string.writeJsonString(w, field.name);
-        try w.writeAll("\":");
-        if (c.isSet(column.valid, row)) try write(Json, w, field, column, row, diag) else try w.writeAll("null");
+    if (shape) |all| {
+        for (all, 0..) |item, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeByte('"');
+            try json_string.writeJsonString(w, item.name);
+            try w.writeAll("\":");
+            switch (item.is) {
+                .column => |col| {
+                    const field = schema[col.slot];
+                    const column = tile.columns[col.slot];
+                    if (c.isSet(column.valid, row)) try write(Json, w, field, column, row, diag) else try w.writeAll("null");
+                },
+                .avg_state => |as| {
+                    const sum_col = tile.columns[as.sum];
+                    const cnt_col = tile.columns[as.count];
+                    try w.writeAll("{\"sum\":");
+                    if (c.isSet(sum_col.valid, row)) {
+                        if (as.decimal_scale) |scale| {
+                            const wide = try dec_sum.readI192Le(try bytesAt(sum_col, row));
+                            try json_string.writeDecimal(w, wide, scale);
+                        } else {
+                            try write(Json, w, schema[as.sum], sum_col, row, diag);
+                        }
+                    } else {
+                        try w.writeAll("null");
+                    }
+                    try w.writeAll(",\"count\":");
+                    if (c.isSet(cnt_col.valid, row)) try write(Json, w, schema[as.count], cnt_col, row, diag) else try w.writeAll("null");
+                    try w.writeByte('}');
+                },
+                .group => return error.SchemaMismatch,
+            }
+        }
+    } else {
+        for (schema, tile.columns, 0..) |field, column, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeByte('"');
+            try json_string.writeJsonString(w, field.name);
+            try w.writeAll("\":");
+            if (c.isSet(column.valid, row)) try write(Json, w, field, column, row, diag) else try w.writeAll("null");
+        }
     }
     try w.writeByte('}');
 }

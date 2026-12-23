@@ -11,6 +11,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
+const dec_sum = @import("../../core/dec_sum.zig");
 const distinct = @import("distinct.zig");
 const hll = @import("hll.zig");
 const rows = @import("rows.zig");
@@ -160,6 +161,9 @@ pub const Layout = struct {
     joined_index: []const ?usize = &.{},
     /// Keep raw `text_list` buffers after `finish` so a coarser ROLLUP `regroup` step can merge them.
     for_regroup: bool = false,
+    /// Number of `.dec_sum_bytes` answers, and each answer's slot in `Part.dec_sums`.
+    dec_sum_count: usize = 0,
+    dec_sum_index: []const ?usize = &.{},
     /// How long a group's records are.
     words: [2]usize,
 
@@ -231,6 +235,22 @@ pub const Layout = struct {
         };
         errdefer if (joined_index.len > 0) a.free(joined_index);
 
+        var dec_sum_count: usize = 0;
+        for (answer_list) |ans| if (ans.as == .dec_sum_bytes) {
+            dec_sum_count += 1;
+        };
+        const dec_sum_index: []const ?usize = if (dec_sum_count == 0) &.{} else blk: {
+            const idx = try a.alloc(?usize, answer_list.len);
+            @memset(idx, null);
+            var next: usize = 0;
+            for (answer_list, idx) |ans, *slot| if (ans.as == .dec_sum_bytes) {
+                slot.* = next;
+                next += 1;
+            };
+            break :blk idx;
+        };
+        errdefer if (dec_sum_index.len > 0) a.free(dec_sum_index);
+
         if (!any_distinct) {
             return .{
                 .keys = key_list,
@@ -239,6 +259,8 @@ pub const Layout = struct {
                 .hll_count = hll_count,
                 .joined_count = joined_count,
                 .joined_index = joined_index,
+                .dec_sum_count = dec_sum_count,
+                .dec_sum_index = dec_sum_index,
                 .words = words,
             };
         }
@@ -282,6 +304,8 @@ pub const Layout = struct {
             .hll_count = hll_count,
             .joined_count = joined_count,
             .joined_index = joined_index,
+            .dec_sum_count = dec_sum_count,
+            .dec_sum_index = dec_sum_index,
             .words = words,
         };
     }
@@ -301,6 +325,7 @@ pub const Layout = struct {
         a.free(layout.totals);
         a.free(layout.answers);
         if (layout.joined_index.len > 0) a.free(layout.joined_index);
+        if (layout.dec_sum_index.len > 0) a.free(layout.dec_sum_index);
         for (layout.distinct) |spec| a.free(spec.totals);
         a.free(layout.distinct);
         a.free(layout.total_distinct);
@@ -363,6 +388,8 @@ pub const Part = struct {
     extra_bytes: usize = 0,
     /// Materialized `string_agg` outputs indexed by `joined_idx * part.len() + group`, built once in `finish`.
     joined: []?[]u8 = &.{},
+    /// Portable 24-byte signed LE two's-complement `i192` sums for `.dec_sum_bytes` answers, built in `finish`.
+    dec_sums: [][24]u8 = &.{},
 
     pub fn init(a: Allocator, layout: *const Layout) Part {
         return .{ .a = a, .layout = layout };
@@ -377,6 +404,7 @@ pub const Part = struct {
         };
         for (part.joined) |maybe_s| if (maybe_s) |s| if (s.len > 0) a.free(s);
         if (part.joined.len > 0) a.free(part.joined);
+        if (part.dec_sums.len > 0) a.free(part.dec_sums);
         a.free(part.slots);
         for (&part.records) |*list| list.deinit(a);
         part.nulls.deinit(a);
@@ -642,6 +670,26 @@ pub const Part = struct {
                 const ji = part.layout.joined_index[answer_idx].?;
                 const s = part.joined[ji * part.len() + group] orelse return null;
                 return .{ .bytes = s };
+            },
+            .double_sum => switch (keep) {
+                .int => totals_of.doubleSumInt(part.total(.int, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                .wide => totals_of.doubleSumWide(part.total(.wide, answer.of, group).*),
+                .double => totals_of.doubleSumDouble(part.total(.double, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                else => unreachable,
+            },
+            .wide_count => switch (keep) {
+                .wide => totals_of.wideCount(part.total(.wide, answer.of, group).*),
+                else => unreachable,
+            },
+            .dec_sum_bytes => {
+                const empty = switch (keep) {
+                    .int => part.total(.count, answer.count.?, group).n == 0,
+                    .wide => part.total(.wide, answer.of, group).sum.n == 0,
+                    else => unreachable,
+                };
+                if (empty) return null;
+                const di = part.layout.dec_sum_index[answer_idx].?;
+                return .{ .bytes = &part.dec_sums[di * part.len() + group] };
             },
         };
     }
@@ -977,6 +1025,26 @@ pub const Part = struct {
                 };
                 part.extra_bytes = 0;
             }
+        }
+        if (part.layout.dec_sum_count > 0 and part.len() > 0) {
+            const total_slots = try std.math.mul(usize, part.layout.dec_sum_count, part.len());
+            part.dec_sums = try part.a.alloc([24]u8, total_slots);
+            for (part.layout.answers, 0..) |answer, ai| if (answer.as == .dec_sum_bytes) {
+                const di = part.layout.dec_sum_index[ai].?;
+                const base = di * part.len();
+                const keep = part.layout.totals[answer.of].keep;
+                for (0..part.len()) |group| {
+                    const wide: ?i192 = switch (keep) {
+                        .int => if (part.total(.count, answer.count.?, group).n == 0)
+                            null
+                        else
+                            @as(i192, part.total(.int, answer.of, group).twice >> 1),
+                        .wide => part.total(.wide, answer.of, group).sum.wide(),
+                        else => unreachable,
+                    };
+                    if (wide) |v| dec_sum.writeI192Le(&part.dec_sums[base + group], v);
+                }
+            };
         }
         for (part.layout.answers, 0..) |answer, ai| {
             const can_fail = answer.as == .dec_mean or

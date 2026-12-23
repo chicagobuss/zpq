@@ -551,7 +551,7 @@ fn doUploadPart(ctx: *PartTaskCtx, arena: std.mem.Allocator, conn: *tls.Connecti
     const url = ctx.sink.url;
     const creds = try s3.sessionCredentialsWithIo(ctx.sink.io, arena, ctx.sink.creds, url.bucket, .read_write);
     const host = try s3.hostFor(arena, creds, url.bucket);
-    const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+    const path = try s3.pathForUrl(arena, creds, url);
 
     if (creds.azure) |az| {
         // Fixed 15-byte raw ID: 10 random per-sink bytes + 5-digit part number (up to 50,000 blocks).
@@ -622,7 +622,7 @@ fn createMultipartUpload(
 ) ![]const u8 {
     const creds = try s3.sessionCredentialsWithIo(io, arena, base, url.bucket, .read_write);
     const host = try s3.hostFor(arena, creds, url.bucket);
-    const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+    const path = try s3.pathForUrl(arena, creds, url);
     const query = "uploads=";
     const path_with_query = try std.fmt.allocPrint(arena, "{s}?{s}", .{ path, query });
 
@@ -712,7 +712,7 @@ fn completeMultipartUpload(
 ) !void {
     const creds = try s3.sessionCredentialsWithIo(io, arena, base, url.bucket, .read_write);
     const host = try s3.hostFor(arena, creds, url.bucket);
-    const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+    const path = try s3.pathForUrl(arena, creds, url);
 
     if (creds.azure) |az| {
         const query = "comp=blocklist";
@@ -900,7 +900,7 @@ fn completedObjectMatches(arena: std.mem.Allocator, creds: s3.Credentials, url: 
 
 fn headObject(arena: std.mem.Allocator, creds: s3.Credentials, url: s3.Url) !http.Response {
     const host = try s3.hostFor(arena, creds, url.bucket);
-    const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+    const path = try s3.pathForUrl(arena, creds, url);
     const connect_host = try s3.connectHostFor(arena, creds, url.bucket);
     const addrs = try s3.resolveIpv4(arena, connect_host);
     var conn = try s3.connect(arena, creds, addrs, host);
@@ -939,7 +939,7 @@ fn abortMultipartUpload(
 ) !void {
     const creds = try s3.sessionCredentials(arena, base, url.bucket, .read_write);
     const host = try s3.hostFor(arena, creds, url.bucket);
-    const path = try s3.pathFor(arena, creds, url.bucket, url.key);
+    const path = try s3.pathForUrl(arena, creds, url);
     const query = try std.fmt.allocPrint(arena, "uploadId={s}", .{try uriEncodeQueryValue(arena, upload_id)});
     const path_with_query = try std.fmt.allocPrint(arena, "{s}?{s}", .{ path, query });
 

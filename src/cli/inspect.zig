@@ -31,7 +31,7 @@ const Source = struct {
         var self: Source = .{ .arena = arena };
         errdefer self.close();
         if (s3.isRemoteUrl(path)) {
-            const url = try s3.Url.parse(path);
+            const url = try (try s3.Url.parse(path)).decode(arena);
             self.key = url.key;
             self.client = try s3.Client.init(arena, try s3.Credentials.fromEnvForUrl(arena, env, url), url.bucket);
             const r = try self.client.?.head(arena, self.key);

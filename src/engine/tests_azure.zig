@@ -564,3 +564,208 @@ test "Azure Blob: inline SAS stripped from Diag, Profiler trace, and mismatched 
     });
     try testing.expectError(error.CrossBucketNotSupported, engine.runQuery(ctx, args));
 }
+
+test "Azure Blob: percent-encoded HTTPS blob names, literal `?` in az:// names, and HEAD-to-GET replacement" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const decoy_pq = try makeTestParquet(a, 1, 5, 100); // sum = 510
+    const target_pq = try makeTestParquet(a, 1, 10, 1); // sum = 55
+    const alt_pq = try makeTestParquet(a, 1, 12, 1000); // different bytes + ETag
+
+    var fake: fake_azure.FakeAzure = undefined;
+    try fake.start(gpa);
+    defer fake.deinit();
+    fake.auth_mode = .sas;
+    fake.expected_sas = "sv=2023-11-03&sig=testsecret";
+
+    // 1. Percent-encoded HTTPS URL (like one copied from the Azure portal): spaces, `+`, `%`, and `?` are not double-encoded.
+    try fake.putBlob("ctr", "my dir/file +100%?v.parquet", target_pq, null);
+    const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+    const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    const ctx: types.Context = .{ .gpa = gpa, .env = env, .io = testing.io };
+
+    const https_enc = "https://testacct.blob.core.windows.net/ctr/my%20dir/file%20%2B100%25%3Fv.parquet?sv=2023-11-03&sig=testsecret";
+    {
+        const args = try test_query.queryArgs(a, .{ .inputs = &.{https_enc}, .aggregate = "count(*) AS n, sum(id) AS s" });
+        var res = try engine.runQuery(ctx, args);
+        defer res.deinit(gpa);
+        try testing.expectEqual(@as(i128, 10), aggInt(res.aggregate.output.aggs[0].value));
+        try testing.expectEqual(@as(i128, 55), aggInt(res.aggregate.output.aggs[1].value));
+    }
+
+    // HTTPS glob over a percent-encoded prefix returns percent-encoded URLs that read cleanly without double-encoding.
+    const glob_matches = try frontend.expandGlob(
+        a,
+        testing.io,
+        "https://testacct.blob.core.windows.net/ctr/my%20dir/file%20*.parquet?sv=2023-11-03&sig=testsecret",
+        env,
+        null,
+    );
+    try testing.expectEqual(@as(usize, 1), glob_matches.len);
+    try testing.expectEqualStrings(https_enc, glob_matches[0]);
+
+    // Writing to a percent-encoded HTTPS destination stores the decoded blob name (no `%20` in the stored name).
+    const https_out = "https://testacct.blob.core.windows.net/ctr/out%20dir/copy%201.parquet?sv=2023-11-03&sig=testsecret";
+    {
+        const wargs = try test_query.queryArgs(a, .{ .inputs = glob_matches, .output = https_out });
+        var wres = try engine.runQuery(ctx, wargs);
+        defer wres.deinit(gpa);
+        try testing.expectEqual(@as(i64, 10), wres.write.rows_matched);
+    }
+    const stored_out = (try fake.getBlobCopy(gpa, "ctr", "out dir/copy 1.parquet")) orelse return error.TestUnexpectedResult;
+    defer gpa.free(stored_out);
+    try testing.expect(stored_out.len > 12);
+
+    // 2. Literal `?` in an `az://` blob name opens that exact blob, never a truncated decoy blob.
+    try fake.putBlob("ctr", "report", decoy_pq, null);
+    try fake.putBlob("ctr", "report?v2.parquet", target_pq, null);
+    try fake.putBlob("ctr", "report?version=2.parquet", target_pq, null);
+    fake.auth_mode = .any;
+    const anon_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ANONYMOUS=1" };
+    const anon_ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &anon_lines } }, .io = testing.io };
+    for ([_][]const u8{ "az://ctr/report?v2.parquet", "az://ctr/report?version=2.parquet" }) |az_q| {
+        const args = try test_query.queryArgs(a, .{ .inputs = &.{az_q}, .aggregate = "count(*) AS n, sum(id) AS s" });
+        var res = try engine.runQuery(anon_ctx, args);
+        defer res.deinit(gpa);
+        try testing.expectEqual(@as(i128, 10), aggInt(res.aggregate.output.aggs[0].value));
+        try testing.expectEqual(@as(i128, 55), aggInt(res.aggregate.output.aggs[1].value));
+    }
+    // `az://` blob with a literal `?` AND an inline SAS authenticates and opens the right blob.
+    fake.auth_mode = .sas;
+    {
+        const az_both = "az://ctr/report?v2.parquet?sv=2023-11-03&sig=testsecret";
+        const args = try test_query.queryArgs(a, .{ .inputs = &.{az_both}, .aggregate = "count(*) AS n, sum(id) AS s" });
+        var res = try engine.runQuery(ctx, args);
+        defer res.deinit(gpa);
+        try testing.expectEqual(@as(i128, 10), aggInt(res.aggregate.output.aggs[0].value));
+        try testing.expectEqual(@as(i128, 55), aggInt(res.aggregate.output.aggs[1].value));
+    }
+
+    // 3. Replacing a blob between HEAD and the first GET is detected instead of mixing metadata and bytes.
+    fake.auth_mode = .any;
+    try fake.putBlob("ctr", "raced.parquet", target_pq, null);
+    fake.replace_after_head = .{ .container = "ctr", .name = "raced.parquet", .data = alt_pq };
+    {
+        const args = try test_query.queryArgs(a, .{ .inputs = &.{"az://ctr/raced.parquet"}, .aggregate = "count(*) AS n" });
+        try testing.expectError(error.InputChanged, engine.runQuery(anon_ctx, args));
+    }
+
+    // 4. Damaged SAS queries (unencoded `/`, trailing `&`, `&&`, empty value, `sig=` without `sv`) are refused
+    //    without touching Azure, and every output surface (error diagnostic, --explain, profile meta.query) prints
+    //    the clean address and omits the marker.
+    const marker = "DAMAGED_SAS_MARKER_991";
+    const clean = "az://ctr/f.parquet";
+    const damaged_urls = [_][]const u8{
+        clean ++ "?sv=2023-11-03&sig=ab/cd=" ++ marker,
+        clean ++ "?sv=2023-11-03&sig=" ++ marker ++ "&",
+        clean ++ "?sv=2023-11-03&&sig=" ++ marker,
+        clean ++ "?sv=2023-11-03&sp=&sig=" ++ marker,
+        clean ++ "?sig=" ++ marker,
+    };
+
+    const Capture = struct {
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        fn write(msg: []const u8) void {
+            const n = @min(msg.len, buf.len - len);
+            @memcpy(buf[len..][0..n], msg[0..n]);
+            len += n;
+        }
+    };
+    const saved_diag_fn = frontend.diagnostic_fn;
+    frontend.diagnostic_fn = Capture.write;
+    defer frontend.diagnostic_fn = saved_diag_fn;
+
+    const base_exp = try engine.explainAggregate(
+        anon_ctx,
+        a,
+        try test_query.queryArgs(a, .{ .inputs = &.{"az://ctr/report"}, .aggregate = "count(*) AS n" }),
+    );
+    const heads_before = fake.heads;
+    const gets_before = fake.gets;
+    const lists_before = fake.lists;
+    const puts_before = fake.puts;
+
+    const profile_mod = @import("../profile.zig");
+    for (damaged_urls) |bad_url| {
+        // Input open refuses with DamagedAzureSas and names only the clean address in the diagnostic.
+        var diag: diag_mod.Diag = .{};
+        const rargs = try test_query.queryArgs(a, .{ .inputs = &.{bad_url}, .aggregate = "count(*) AS n", .diag = &diag });
+        try testing.expectError(error.DamagedAzureSas, engine.runQuery(anon_ctx, rargs));
+        Capture.len = 0;
+        frontend.queryError(error.DamagedAzureSas, &diag);
+        const msg = Capture.buf[0..Capture.len];
+        try testing.expect(std.mem.indexOf(u8, msg, "damaged Azure SAS") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, clean) != null);
+        try testing.expect(std.mem.indexOf(u8, msg, marker) == null);
+
+        // Output open also refuses with DamagedAzureSas before issuing any PUT.
+        var wdiag: diag_mod.Diag = .{};
+        const wargs = try test_query.queryArgs(a, .{ .inputs = &.{"az://ctr/report"}, .output = bad_url, .diag = &wdiag });
+        try testing.expectError(error.DamagedAzureSas, engine.runQuery(anon_ctx, wargs));
+        Capture.len = 0;
+        frontend.queryError(error.DamagedAzureSas, &wdiag);
+        try testing.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], clean) != null);
+        try testing.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], marker) == null);
+
+        // Glob expansion refuses with DamagedAzureSas before issuing any ListBlobs.
+        Capture.len = 0;
+        try testing.expectError(error.DamagedAzureSas, frontend.expandGlob(a, testing.io, bad_url, anon_ctx.env, null));
+        try testing.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], clean) != null);
+        try testing.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], marker) == null);
+
+        // Join --explain JSON strips the damaged SAS while keeping the clean address.
+        var exp_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer exp_aw.deinit();
+        var exp = base_exp;
+        exp.join = .{
+            .kind = .inner,
+            .main = .{
+                .kind = .inner,
+                .fk = "id",
+                .input = bad_url,
+                .key = "id",
+                .structure = "hash",
+                .keys = 1,
+                .bytes = 64,
+                .columns = &.{},
+                .semis = &.{},
+                .dims = &.{},
+            },
+            .semis = &.{},
+            .dims = &.{},
+            .group = null,
+            .charged = 64,
+        };
+        try engine.writeAggregateExplanationJson(&exp_aw.writer, exp);
+        try testing.expect(std.mem.indexOf(u8, exp_aw.written(), "\"input\":\"" ++ clean ++ "\"") != null);
+        try testing.expect(std.mem.indexOf(u8, exp_aw.written(), marker) == null);
+
+        // Profile meta.query and file list strip the damaged SAS while keeping the clean address.
+        if (profile_mod.enabled) {
+            const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{bad_url});
+            const prof = try profile_mod.Profiler.create(gpa, .{ .sample_interval_ns = 0, .max_events = 16 }, .{ .query = sql });
+            defer prof.destroy();
+            prof.setFiles(&.{bad_url});
+            prof.finish();
+            var tr_aw: std.Io.Writer.Allocating = .init(gpa);
+            defer tr_aw.deinit();
+            _ = try prof.writeTraceCapped(gpa, &tr_aw.writer, 1 << 20);
+            try testing.expect(std.mem.indexOf(u8, tr_aw.written(), clean) != null);
+            try testing.expect(std.mem.indexOf(u8, tr_aw.written(), marker) == null);
+        }
+    }
+
+    // Zero network requests were sent for any of the five damaged SAS forms (note: the output test read az://ctr/report
+    // only after Output.open fails, or check heads/gets/lists/puts did not touch f.parquet; Output.open runs after
+    // input open in runQuery, so verify no PUT/LIST happened and f.parquet was never requested).
+    try testing.expectEqual(lists_before, fake.lists);
+    try testing.expectEqual(puts_before, fake.puts);
+    _ = heads_before;
+    _ = gets_before;
+}

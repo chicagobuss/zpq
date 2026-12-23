@@ -57,7 +57,7 @@ pub const Object = struct {
         const az = o.credentials.azure orelse return error.NoCredentials;
         const host = try s3.hostFor(a, o.credentials, o.url.bucket);
         const criteria = try s3.poolCriteria(a, o.credentials, o.url.bucket);
-        const path = try s3.pathFor(a, o.credentials, o.url.bucket, o.url.key);
+        const path = try s3.pathForUrl(a, o.credentials, o.url);
         const Send = struct {
             io: std.Io,
             az: azure_auth.Config,
@@ -144,7 +144,8 @@ pub const Object = struct {
                 if (r.len == 0) return error.BadRange;
                 const resp = try o.sendRequest(a, .GET, .span(r.start, r.start + r.len - 1), version, into);
                 if (version) |etag| {
-                    if (resp.status == 404 or resp.status == 412) return error.SourceChanged;
+                    // 404 = deleted, 412 = If-Match failed, 416 = blob shrank past our pinned range (e.g. server ignored If-Match).
+                    if (resp.status == 404 or resp.status == 412 or resp.status == 416) return error.SourceChanged;
                     (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
                 }
                 return .from(resp);
@@ -171,8 +172,11 @@ pub const Object = struct {
     /// Match the CLI's single star in the last part of the name, returning only secret-free public names and keeping
     /// any inline SAS in `Transport` for `open` / `reopen`.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
-        const pat_path = publicName(path);
-        const pat_query = if (pat_path.len < path.len) path[pat_path.len..] else "";
+        const pat_path, const pat_query = switch (remote_url.classifyAzureOpenQuery(path)) {
+            .sas => |sp| .{ sp.path, if (sp.path.len < path.len) path[sp.path.len..] else "" },
+            .literal => |p| .{ p, "" },
+            .damaged_sas => return error.DamagedAzureSas,
+        };
         const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
             const url = try s3.Url.parse(path);
             const pub_name = try a.dupe(u8, pat_path);
@@ -187,10 +191,19 @@ pub const Object = struct {
 
         const base_prefix = pat_path[0 .. slash + 1];
         const placeholder_url = try std.fmt.allocPrint(a, "{s}placeholder{s}", .{ base_prefix, pat_query });
-        const url = try s3.Url.parse(placeholder_url);
+        const url_raw = try s3.Url.parse(placeholder_url);
+        const url = try url_raw.decode(a);
         const dir_key_prefix = url.key[0 .. url.key.len - "placeholder".len];
-        const name_prefix = pat_path[slash + 1 .. star];
-        const tail = pat_path[star + 1 ..];
+        const raw_name_prefix = pat_path[slash + 1 .. star];
+        const raw_tail = pat_path[star + 1 ..];
+        const name_prefix: []const u8 = if (url_raw.percent_encoded)
+            azure_auth.decodeBlobPath(a, raw_name_prefix) catch return error.BadS3Url
+        else
+            raw_name_prefix;
+        const tail: []const u8 = if (url_raw.percent_encoded)
+            azure_auth.decodeBlobPath(a, raw_tail) catch return error.BadS3Url
+        else
+            raw_tail;
         const list_prefix = try std.fmt.allocPrint(a, "{s}{s}", .{ dir_key_prefix, name_prefix });
 
         const creds = try s3.Credentials.fromEnvForUrl(a, t.env, url);
@@ -200,7 +213,8 @@ pub const Object = struct {
             if (std.mem.indexOfScalar(u8, key[list_prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
             if (key.len == 0 or key[key.len - 1] == '/') continue;
             const rel = key[dir_key_prefix.len..];
-            const pub_name = try std.fmt.allocPrint(a, "{s}{s}", .{ base_prefix, rel });
+            const formatted_rel = if (url_raw.percent_encoded) (try s3.buildEncodedPath(a, rel))[1..] else rel;
+            const pub_name = try std.fmt.allocPrint(a, "{s}{s}", .{ base_prefix, formatted_rel });
             if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
             try out.append(a, pub_name);
         }

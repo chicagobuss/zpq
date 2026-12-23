@@ -43,6 +43,13 @@ pub const FakeAzure = struct {
     const MAX_CONNS = 256;
     const stop_timeout_ms: u32 = 5_000;
 
+    pub const ReplaceAfterHead = struct {
+        container: []const u8,
+        name: []const u8,
+        data: []const u8,
+        etag: ?[]const u8 = null,
+    };
+
     allocator: std.mem.Allocator,
     listen_fd: posix.fd_t,
     port: u16,
@@ -84,6 +91,9 @@ pub const FakeAzure = struct {
     fail_next_status: u16 = 0,
     fail_next_code: []const u8 = "ServerBusy",
     fail_next_count: u32 = 0,
+    /// When set, replaces the matching blob immediately after answering its next `200 OK` HEAD request
+    /// (simulating an overwrite between HEAD and the first GET). Cleared after firing once.
+    replace_after_head: ?ReplaceAfterHead = null,
 
     pub fn start(self: *FakeAzure, allocator: std.mem.Allocator) !void {
         var stop: [2]posix.fd_t = undefined;
@@ -373,6 +383,17 @@ pub const FakeAzure = struct {
             }
         }
         const clen = std.fmt.allocPrint(a, "{d}", .{size}) catch return false;
+        self.lock();
+        if (self.replace_after_head) |rep| {
+            if (std.mem.eql(u8, rep.container, container) and std.mem.eql(u8, rep.name, name)) {
+                self.replace_after_head = null;
+                self.putBlobLocked(rep.container, rep.name, rep.data, rep.etag) catch {
+                    self.unlock();
+                    return false;
+                };
+            }
+        }
+        self.unlock();
         return sendHeadOk(a, fd, &.{
             .{ .name = "Content-Length", .value = clen },
             .{ .name = "ETag", .value = etag },

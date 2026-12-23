@@ -69,19 +69,152 @@ pub fn isRemoteUrl(path: []const u8) bool {
     return providerOf(path) != null;
 }
 
-/// Strip any query string from an Azure Blob or HTTP(S) URL so inline SAS credentials (including on unrecognized
-/// `https://` addresses) are never printed in diagnostics, service responses, traces, or explain output.
-/// Non-matching paths (such as `s3://` or local files) are returned unchanged.
-pub fn stripQuery(path: []const u8) []const u8 {
-    if (!isAzureUrl(path) and !std.ascii.startsWithIgnoreCase(path, "https://") and !std.ascii.startsWithIgnoreCase(path, "http://")) {
-        return path;
-    }
-    return if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
 }
 
-/// Yields consecutive slices of `text` with `?query` omitted from every embedded HTTP(S) or Azure Blob URL
-/// (`https://`, `http://`, `az://`, `azure://`, `abfs://`, `abfss://`). Used to scrub free-form strings such as
-/// profile metadata (`meta.query`) without allocating.
+fn nextDecodedByte(s: []const u8, pos: usize) ?struct { ch: u8, next: usize } {
+    if (pos >= s.len) return null;
+    if (s[pos] == '%' and pos + 2 < s.len) {
+        if (hexNibble(s[pos + 1])) |hi| if (hexNibble(s[pos + 2])) |lo| {
+            return .{ .ch = (hi << 4) | lo, .next = pos + 3 };
+        };
+    }
+    if (s[pos] == '\\' and pos + 6 <= s.len and
+        (s[pos + 1] == 'u' or s[pos + 1] == 'U') and s[pos + 2] == '0' and s[pos + 3] == '0')
+    {
+        if (hexNibble(s[pos + 4])) |hi| if (hexNibble(s[pos + 5])) |lo| {
+            return .{ .ch = (hi << 4) | lo, .next = pos + 6 };
+        };
+    }
+    return .{ .ch = s[pos], .next = pos + 1 };
+}
+
+/// Generous predicate for hiding and refusal: true whenever `s` contains `sig=` anywhere (case-insensitive,
+/// including percent-encoded `%XX` and JSON `\u00XX` spellings). Hiding uses this so damaged, partially encoded,
+/// or incomplete SAS tokens are never printed.
+pub fn containsSigParam(s: []const u8) bool {
+    const needle = "sig=";
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        var cur = i;
+        var matched = true;
+        for (needle) |want| {
+            const step = nextDecodedByte(s, cur) orelse {
+                matched = false;
+                break;
+            };
+            if (std.ascii.toLower(step.ch) != want) {
+                matched = false;
+                break;
+            }
+            cur = step.next;
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+/// Strict predicate for opening: true iff `query` (the slice after `?`) is a complete, well-formed Azure Storage SAS
+/// token — non-empty `&`-delimited `key=value` pairs with no whitespace, control bytes, or `/`, non-empty keys and
+/// values, and containing both `sv` and `sig` (required on every Account, Service, and User Delegation SAS).
+pub fn looksLikeAzureSas(query: []const u8) bool {
+    if (query.len == 0) return false;
+    var has_sv = false;
+    var has_sig = false;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |part| {
+        if (part.len == 0) return false;
+        const eq = std.mem.indexOfScalar(u8, part, '=') orelse return false;
+        const key = part[0..eq];
+        const val = part[eq + 1 ..];
+        if (key.len == 0 or val.len == 0) return false;
+        for (key) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+        }
+        for (val) |c| {
+            if (c <= 0x20 or c == 0x7f or c == '/') return false;
+        }
+        if (std.mem.eql(u8, key, "sv")) has_sv = true;
+        if (std.mem.eql(u8, key, "sig")) has_sig = true;
+    }
+    return has_sv and has_sig;
+}
+
+pub const AzureQuerySplit = struct {
+    path: []const u8,
+    query: []const u8,
+};
+
+pub const AzureOpenQuery = union(enum) {
+    /// Complete valid SAS query string (without leading `?`).
+    sas: AzureQuerySplit,
+    /// No `sig=` in any query portion; `?` on `az://`/`abfs://` stays part of the literal blob name.
+    literal: []const u8,
+    /// Contains `sig=` after a `?`, but is not a complete valid SAS (for example unencoded `/` in base64,
+    /// trailing `&`, `&&`, empty parameter value, or missing `sv`). Carries the secret-free prefix before `?`.
+    damaged_sas: []const u8,
+};
+
+/// Strict opening classification for Azure / HTTP(S) addresses:
+/// - `https://` / `http://`: splits at the first `?` (RFC 3986); if the query contains `sig=` without forming a
+///   complete SAS, returns `.damaged_sas` so damaged signatures are refused rather than sent on the wire.
+/// - `az://`, `azure://`, `abfs://`, `abfss://`:
+///   - complete valid SAS after the last `?` (and no `sig=` before it) -> `.sas`,
+///   - any `?` followed anywhere by `sig=` that is not a complete valid SAS -> `.damaged_sas`,
+///   - no `sig=` after any `?` -> `.literal` (`?` stays part of the blob name).
+/// - All other paths (`s3://`, local files) -> `.literal`.
+pub fn classifyAzureOpenQuery(path: []const u8) AzureOpenQuery {
+    if (std.ascii.startsWithIgnoreCase(path, "https://") or std.ascii.startsWithIgnoreCase(path, "http://")) {
+        const q = std.mem.indexOfScalar(u8, path, '?') orelse return .{ .literal = path };
+        const query = path[q + 1 ..];
+        if (query.len == 0) return .{ .sas = .{ .path = path[0..q], .query = "" } };
+        if (containsSigParam(query) and !looksLikeAzureSas(query)) {
+            return .{ .damaged_sas = path[0..q] };
+        }
+        return .{ .sas = .{ .path = path[0..q], .query = query } };
+    }
+    if (isAzureUrl(path)) {
+        const first_q = std.mem.indexOfScalar(u8, path, '?') orelse return .{ .literal = path };
+        const last_q = std.mem.lastIndexOfScalar(u8, path, '?').?;
+        const tail = path[last_q + 1 ..];
+        if (looksLikeAzureSas(tail) and !containsSigParam(path[0..last_q])) {
+            return .{ .sas = .{ .path = path[0..last_q], .query = tail } };
+        }
+        if (containsSigParam(path[first_q + 1 ..])) {
+            return .{ .damaged_sas = path[0..first_q] };
+        }
+        return .{ .literal = path };
+    }
+    return .{ .literal = path };
+}
+
+/// Generous hiding rule for diagnostics, summaries, responses, traces, and explain output:
+/// - `https://` and `http://`: cuts at the first `?`.
+/// - `az://`, `azure://`, `abfs://`, `abfss://`: cuts at the first `?` whenever `sig=` appears anywhere after it
+///   (any case, percent-encoded, or JSON-escaped), even if the SAS is damaged or incomplete; preserves literal `?`
+///   only when no `sig=` follows.
+/// - Non-matching paths (`s3://`, local files) are returned unchanged.
+pub fn stripQuery(path: []const u8) []const u8 {
+    if (std.ascii.startsWithIgnoreCase(path, "https://") or std.ascii.startsWithIgnoreCase(path, "http://")) {
+        return if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+    }
+    if (isAzureUrl(path)) {
+        if (std.mem.indexOfScalar(u8, path, '?')) |q| {
+            if (containsSigParam(path[q + 1 ..])) return path[0..q];
+        }
+    }
+    return path;
+}
+
+/// Yields consecutive slices of `text` with `?query` omitted from every embedded HTTP(S) URL and with everything from
+/// the first `?` omitted from any embedded Azure scheme URL (`az://`, `azure://`, `abfs://`, `abfss://`) when `sig=`
+/// appears anywhere after it. Used to scrub free-form strings such as profile metadata (`meta.query`) without allocating.
 pub const RedactedSlices = struct {
     text: []const u8,
     pos: usize = 0,
@@ -105,12 +238,16 @@ pub const RedactedSlices = struct {
     fn isBackslashStop(s: []const u8, idx: usize) bool {
         if (s[idx] != '\\') return false;
         // Keep scanning across JSON `\uXXXX` and `\/` escapes inside a URL query, but stop before `\"`, `\'`, `\\`, etc.
-        return idx + 1 >= s.len or (s[idx + 1] != 'u' and s[idx + 1] != '/');
+        return idx + 1 >= s.len or (s[idx + 1] != 'u' and s[idx + 1] != 'U' and s[idx + 1] != '/');
     }
 
-    fn matchScheme(s: []const u8, idx: usize) ?usize {
-        for (schemes) |scheme| {
-            if (idx + scheme.len <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], scheme)) return scheme.len;
+    const SchemeMatch = struct { len: usize, is_http: bool };
+
+    fn matchScheme(s: []const u8, idx: usize) ?SchemeMatch {
+        for (schemes, 0..) |scheme, si| {
+            if (idx + scheme.len <= s.len and std.ascii.startsWithIgnoreCase(s[idx..], scheme)) {
+                return .{ .len = scheme.len, .is_http = si < 2 };
+            }
         }
         return null;
     }
@@ -121,16 +258,21 @@ pub const RedactedSlices = struct {
         const s = self.text;
         var i = start;
         while (i < s.len) {
-            if (matchScheme(s, i)) |slen| {
-                var j = i + slen;
+            if (matchScheme(s, i)) |m| {
+                var j = i + m.len;
                 while (j < s.len and !isStop(s[j]) and !isBackslashStop(s, j)) {
                     const is_q = s[j] == '?';
                     const is_u_q = s[j] == '\\' and j + 6 <= s.len and std.ascii.startsWithIgnoreCase(s[j..], "\\u003f");
                     if (is_q or is_u_q) {
-                        var end = if (is_u_q) j + 6 else j + 1;
+                        const q_start = if (is_u_q) j + 6 else j + 1;
+                        var end = q_start;
                         while (end < s.len and !isQueryStop(s[end]) and !isBackslashStop(s, end)) : (end += 1) {}
-                        self.pos = end;
-                        return s[start..j];
+                        if (m.is_http or containsSigParam(s[q_start..end])) {
+                            self.pos = end;
+                            return s[start..j];
+                        }
+                        j = q_start;
+                        continue;
                     }
                     j += 1;
                 }
@@ -221,4 +363,71 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
     );
     defer testing.allocator.free(repro);
     try testing.expectEqualStrings("FROM 'https://exampleaccount.blob.core.windows.net/c/a.parquet' x", repro);
+
+    // Literal `?` in `az://` / `abfs://` blob names is preserved unless `sig=` follows.
+    try testing.expect(looksLikeAzureSas("sv=2023-11-03&spr=https,http&sig=abc%3D"));
+    try testing.expect(!looksLikeAzureSas("v2.parquet"));
+    try testing.expect(!looksLikeAzureSas("version=2.parquet"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03"));
+    try testing.expect(!looksLikeAzureSas("sig=only"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=ab/cd=MARKER"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sig=MARKER&"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&&sig=MARKER"));
+    try testing.expect(!looksLikeAzureSas("sv=2023-11-03&sp=&sig=MARKER"));
+    try testing.expect(!looksLikeAzureSas(""));
+
+    // Generous hiding cuts from the FIRST `?` whenever `sig=` appears anywhere after it (any case,
+    // percent-encoded, JSON-escaped, or damaged SAS), while literal `?` without `sig=` is preserved.
+    const damaged_forms = [_][]const u8{
+        "az://ctr/f.parquet?sv=2023-11-03&sig=ab/cd=MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=MARKER&",
+        "az://ctr/f.parquet?sv=2023-11-03&&sig=MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&sp=&sig=MARKER",
+        "az://ctr/f.parquet?sig=MARKER",
+        "az://ctr/f.parquet?SIG=MARKER",
+        "az://ctr/f.parquet?%73ig=MARKER",
+        "az://ctr/f.parquet?sv=2023-11-03&%53%49%47%3DMARKER",
+    };
+    for (damaged_forms) |u| {
+        try testing.expectEqualStrings("az://ctr/f.parquet", stripQuery(u));
+        switch (classifyAzureOpenQuery(u)) {
+            .damaged_sas => |clean| try testing.expectEqualStrings("az://ctr/f.parquet", clean),
+            else => return error.TestUnexpectedResult,
+        }
+        const wrapped = try std.fmt.allocPrint(testing.allocator, "FROM '{s}' x", .{u});
+        defer testing.allocator.free(wrapped);
+        const scrubbed = try redactQueriesAlloc(testing.allocator, wrapped);
+        defer testing.allocator.free(scrubbed);
+        try testing.expectEqualStrings("FROM 'az://ctr/f.parquet' x", scrubbed);
+        try testing.expect(std.mem.indexOf(u8, scrubbed, "MARKER") == null);
+    }
+
+    try testing.expectEqualStrings("az://c/report?v2.parquet", stripQuery("az://c/report?v2.parquet"));
+    try testing.expectEqualStrings("az://c/report?version=2.parquet", stripQuery("az://c/report?version=2.parquet"));
+    // Generous hiding cuts at the FIRST `?` when `sig=` appears anywhere after it.
+    try testing.expectEqualStrings(
+        "az://c/report",
+        stripQuery("az://c/report?v2.parquet?sv=2023-11-03&sig=SECRET"),
+    );
+    switch (classifyAzureOpenQuery("az://c/report?v2.parquet?sv=2023-11-03&sig=SECRET")) {
+        .sas => |sp| {
+            try testing.expectEqualStrings("az://c/report?v2.parquet", sp.path);
+            try testing.expectEqualStrings("sv=2023-11-03&sig=SECRET", sp.query);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqualStrings(
+        "abfss://c@exampleaccount.dfs.core.windows.net/a?b.parquet",
+        stripQuery("abfss://c@exampleaccount.dfs.core.windows.net/a?b.parquet"),
+    );
+
+    const az_redacted = try redactQueriesAlloc(
+        testing.allocator,
+        "{\"literal\":\"az://c/report?v2.parquet\",\"signed\":\"az://c/f.parquet?sv=2023-11-03\\u0026\\u0073ig\\u003dSECRET\",\"u3f\":\"az://c/f.parquet\\u003f%73ig=SECRET2\"}",
+    );
+    defer testing.allocator.free(az_redacted);
+    try testing.expectEqualStrings(
+        "{\"literal\":\"az://c/report?v2.parquet\",\"signed\":\"az://c/f.parquet\",\"u3f\":\"az://c/f.parquet\"}",
+        az_redacted,
+    );
 }

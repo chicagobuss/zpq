@@ -863,6 +863,13 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         error.CrossBucketNotSupported => diagnosticPrint("zpq query: cross-bucket queries are not supported\n", .{}),
         error.BadInputUrl => diagnosticPrint("zpq query: invalid input S3 URL\n", .{}),
         error.BadOutputUrl => diagnosticPrint("zpq query: invalid output S3 URL\n", .{}),
+        error.DamagedAzureSas => if (diag.input) |in| diagnosticPrint(
+            "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
+            .{zpq.core.remote_url.stripQuery(in)},
+        ) else diagnosticPrint(
+            "zpq query: damaged Azure SAS query (the signature looks incomplete or contains unencoded characters)\n",
+            .{},
+        ),
         error.NoCredentials => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
         error.NoRegion => diagnosticPrint("zpq query: no S3 region; set AWS_REGION (or S3_REGION)\n", .{}),
         error.BadResponse => diagnosticPrint("zpq query: bad S3 HTTP response\n", .{}),
@@ -1210,11 +1217,19 @@ fn expandS3Glob(
     env: std.process.Environ,
     diag: ?*Diag,
 ) ![][]const u8 {
-    // Preserve any trailing `?sas` query string on Azure HTTPS URLs across glob expansion.
-    const is_https = std.mem.startsWith(u8, pattern, "https://");
-    const qmark = if (is_https) std.mem.indexOfScalar(u8, pattern, '?') else null;
-    const pat_path = if (qmark) |q| pattern[0..q] else pattern;
-    const pat_query = if (qmark) |q| pattern[q..] else "";
+    // Strict opening classification: refuse damaged SAS queries before touching Azure or expanding globs.
+    const pat_path, const pat_query = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
+        .sas => |sp| .{ sp.path, if (sp.path.len < pattern.len) pattern[sp.path.len..] else "" },
+        .literal => |p| .{ p, "" },
+        .damaged_sas => |clean| {
+            Diag.setInput(diag, clean, error.DamagedAzureSas);
+            diagnosticPrint(
+                "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
+                .{clean},
+            );
+            return error.DamagedAzureSas;
+        },
+    };
 
     if (std.mem.indexOfScalar(u8, pat_path, '*') == null) {
         const single = try arena.alloc([]const u8, 1);
@@ -1234,13 +1249,21 @@ fn expandS3Glob(
         return error.BadArgs;
     }
     const prefix_part = pat_path[0 .. last_slash + 1]; // includes trailing '/'
-    const basename_glob = pat_path[last_slash + 1 ..];
+    const raw_basename_glob = pat_path[last_slash + 1 ..];
 
     const url_for_prefix = try std.fmt.allocPrint(arena, "{s}placeholder{s}", .{ prefix_part, pat_query });
-    const url = s3.Url.parse(url_for_prefix) catch |err| {
+    const url_raw = s3.Url.parse(url_for_prefix) catch |err| {
         diagnosticPrint("zpq query: bad remote url {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(pattern), @errorName(err) });
         return err;
     };
+    const url = try url_raw.decode(arena);
+    const basename_glob: []const u8 = if (url_raw.percent_encoded)
+        zpq.io.azure_auth.decodeBlobPath(arena, raw_basename_glob) catch {
+            diagnosticPrint("zpq query: bad remote url {s}: BadS3Url\n", .{zpq.core.remote_url.stripQuery(pattern)});
+            return error.BadS3Url;
+        }
+    else
+        raw_basename_glob;
     const list_prefix = url.key[0 .. url.key.len - "placeholder".len];
 
     const creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| {
@@ -1260,7 +1283,8 @@ fn expandS3Glob(
     for (entries) |e| {
         if (!s3GlobMatches(list_prefix, basename_glob, e.key)) continue;
         const rel = e.key[list_prefix.len..];
-        const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix_part, rel, pat_query });
+        const formatted_rel = if (url_raw.percent_encoded) (try s3.buildEncodedPath(arena, rel))[1..] else rel;
+        const full = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix_part, formatted_rel, pat_query });
         try out.append(arena, full);
     }
     if (out.items.len == 0) {

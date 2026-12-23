@@ -353,7 +353,13 @@ pub fn fetchS3Schema(
     path: []const u8,
     arena: std.mem.Allocator,
 ) !schema.FileMetaData {
-    const url = s3.Url.parse(path) catch return error.BadInputUrl;
+    const url = try (s3.Url.parse(path) catch |err| {
+        if (err == error.DamagedAzureSas) {
+            Diag.setInput(ctx.diag, path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        }
+        return error.BadInputUrl;
+    }).decode(arena);
     const creds = try credentialsFromEnvForUrl(arena, ctx.env, url);
 
     const pool = try arena.create(s3.Pool(POOL_SIZE));
@@ -551,7 +557,13 @@ const RemoteInputs = struct {
         var s3_urls = try self.arena.alloc(s3.Url, self.s3_indices.items.len);
         var bucket: []const u8 = undefined;
         for (self.s3_indices.items, 0..) |idx, k| {
-            s3_urls[k] = s3.Url.parse(self.paths[idx]) catch return error.BadInputUrl;
+            s3_urls[k] = try (s3.Url.parse(self.paths[idx]) catch |err| {
+                if (err == error.DamagedAzureSas) {
+                    Diag.setInput(self.args.diag orelse self.ctx.diag, self.paths[idx], error.DamagedAzureSas);
+                    return error.DamagedAzureSas;
+                }
+                return error.BadInputUrl;
+            }).decode(self.arena);
             if (k == 0) bucket = s3_urls[k].bucket;
             if (!s3_urls[k].sameTarget(s3_urls[0])) return error.CrossBucketNotSupported;
         }

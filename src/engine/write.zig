@@ -1174,7 +1174,13 @@ pub const Output = struct {
 
     pub fn open(o: *Output, ctx: Context, arena: std.mem.Allocator, args: QueryArgs, local: Local) !void {
         if (s3.isRemoteUrl(o.path)) {
-            const out_url = s3.Url.parse(o.path) catch return error.BadOutputUrl;
+            const out_url = try (s3.Url.parse(o.path) catch |err| {
+                if (err == error.DamagedAzureSas) {
+                    Diag.setInput(args.diag orelse ctx.diag, o.path, error.DamagedAzureSas);
+                    return error.DamagedAzureSas;
+                }
+                return error.BadOutputUrl;
+            }).decode(arena);
             const creds = input.credentialsFromEnvForUrl(arena, ctx.env, out_url) catch |err| switch (err) {
                 error.BadInputUrl => return error.BadOutputUrl,
                 else => |e| return e,

@@ -1673,27 +1673,27 @@ fn queryExitCode(err: anyerror, execution_started: bool) u8 {
     if (err == error.BrokenPipe) return 141;
     if (execution_started) return 1;
     const usage = [_][]const u8{
-        "BadArgs",                     "NoInputs",              "NoMatches",                    "SqlNotCompiledIn",            "UnknownColumn",              "UnknownFunction",
-        "UnknownAggFunc",              "WrongArity",            "EmptyExpr",                    "EmptyAggregate",              "EmptyColumnList",            "UnexpectedChar",
-        "UnexpectedEnd",               "BadNumber",             "UnterminatedString",           "TypeMismatch",                "ExpectedLParen",             "ExpectedRParen",
-        "ExpectedIdentifier",          "ExpectedWhere",         "ExpectedAggFunc",              "StarOnlyValidInCount",        "TrailingTokens",             "BadAggArg",
-        "AggregateMutexWithSelect",    "DuplicateOutputColumn", "AmbiguousOutputColumn",        "AmbiguousColumn",             "ExpressionTooDeep",          "GroupKeyAliasRequired",
-        "SqlParseError",               "OrderByNotSupported",   "LimitNotSupported",            "DistinctNotSupported",        "HavingNotSupported",         "MixedSelectNotSupported",
-        "UnsupportedStatement",        "SubqueryNotSupported",  "WindowNotSupported",           "ColumnMustBeGrouped",         "BadOutputUrl",               "BadOperator",
-        "BadValue",                    "BloomFilterNeedsRows",  "BloomFilterUnsupportedColumn", "Unsigned64Operand",           "NullableNotSupported",       "NestedNotSupported",
-        "NestedRowOutputNotSupported", "UnbalancedParentheses", "FilterTooDeep",                "AggregateInGroupBy",          "HavingTypeMismatch",         "UnsupportedCase",
-        "UnsupportedType",             "DecimalScaleTooLarge",  "AvgDecimalScaleTooLarge",      "MissingOutputOrAggregate",    "SelectAliasRequired",        "ColumnsNotSupported",
-        "ColumnsNoMatch",              "ColumnsExcludeMissing", "WindowArgumentType",           "MultipleStatements",          "CteNotSupported",            "AggregateInWhere",
-        "WindowRangeKey",              "WindowRangeCast",       "MissingFromClause",            "MissingTableName",            "UnsupportedFromClause",      "UnsupportedAggType",
-        "UnsupportedCoalesce",         "UnsupportedColumnType", "UnlabelledColumn",             "INT96ReencodeNotSupported",   "NestedReencodeNotSupported", "NestedFilterNotSupported",
-        "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported", "UnsupportedDatePart",
-        "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",                "IntervalNotSupported",
-        "TemporalOutOfRange",          "IlikePatternNotAscii",  "PostAggNotSupported",          "UpdateWithoutWhere",          "UnparseError",               "SetOperationAll",
-        "SetOperationByName",          "SetOperationOrder",     "SetOperationNesting",          "SetOperationColumns",         "SetOperationTypes",          "SetOperationNullability",
-        "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",        "CteRecursive",
-        "CteDuplicate",                "CteCircular",           "LateralNotSupported",          "JoinRowsNotSupported",        "JoinRowsShape",              "StarWithItemsNotSupported",
-        "GroupingSetsQualify",         "QueryTooDeep",          "PostAggregateTooDeep",         "UnsupportedQuery",            "UnsupportedFormat",          "UnsupportedColumn",
-        "UnsupportedStep",             "InputOutputSame",       "OutputNotRegular",
+        "BadArgs",                   "NoInputs",                    "NoMatches",             "SqlNotCompiledIn",             "UnknownColumn",               "UnknownFunction",
+        "UnknownAggFunc",            "WrongArity",                  "EmptyExpr",             "EmptyAggregate",               "EmptyColumnList",             "UnexpectedChar",
+        "UnexpectedEnd",             "BadNumber",                   "UnterminatedString",    "TypeMismatch",                 "ExpectedLParen",              "ExpectedRParen",
+        "ExpectedIdentifier",        "ExpectedWhere",               "ExpectedAggFunc",       "StarOnlyValidInCount",         "TrailingTokens",              "BadAggArg",
+        "AggregateMutexWithSelect",  "DuplicateOutputColumn",       "AmbiguousOutputColumn", "AmbiguousColumn",              "ExpressionTooDeep",           "GroupKeyAliasRequired",
+        "SqlParseError",             "OrderByNotSupported",         "LimitNotSupported",     "DistinctNotSupported",         "HavingNotSupported",          "MixedSelectNotSupported",
+        "UnsupportedStatement",      "SubqueryNotSupported",        "WindowNotSupported",    "ColumnMustBeGrouped",          "BadOutputUrl",                "DamagedAzureSas",
+        "BadOperator",               "BadValue",                    "BloomFilterNeedsRows",  "BloomFilterUnsupportedColumn", "Unsigned64Operand",           "NullableNotSupported",
+        "NestedNotSupported",        "NestedRowOutputNotSupported", "UnbalancedParentheses", "FilterTooDeep",                "AggregateInGroupBy",          "HavingTypeMismatch",
+        "UnsupportedCase",           "UnsupportedType",             "DecimalScaleTooLarge",  "AvgDecimalScaleTooLarge",      "MissingOutputOrAggregate",    "SelectAliasRequired",
+        "ColumnsNotSupported",       "ColumnsNoMatch",              "ColumnsExcludeMissing", "WindowArgumentType",           "MultipleStatements",          "CteNotSupported",
+        "AggregateInWhere",          "WindowRangeKey",              "WindowRangeCast",       "MissingFromClause",            "MissingTableName",            "UnsupportedFromClause",
+        "UnsupportedAggType",        "UnsupportedCoalesce",         "UnsupportedColumnType", "UnlabelledColumn",             "INT96ReencodeNotSupported",   "NestedReencodeNotSupported",
+        "NestedFilterNotSupported",  "ModuloNotSupported",          "ExpressionInPredicate", "NestedColumnSelected",         "NestedAggregateNotSupported", "NestedGroupKeyNotSupported",
+        "UnsupportedDatePart",       "InvalidRegex",                "UnsupportedRegex",      "RegexTooBig",                  "TypedLiteralColumn",          "BadInterval",
+        "IntervalNotSupported",      "TemporalOutOfRange",          "IlikePatternNotAscii",  "PostAggNotSupported",          "UpdateWithoutWhere",          "UnparseError",
+        "SetOperationAll",           "SetOperationByName",          "SetOperationOrder",     "SetOperationNesting",          "SetOperationColumns",         "SetOperationTypes",
+        "SetOperationNullability",   "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",
+        "CteRecursive",              "CteDuplicate",                "CteCircular",           "LateralNotSupported",          "JoinRowsNotSupported",        "JoinRowsShape",
+        "StarWithItemsNotSupported", "GroupingSetsQualify",         "QueryTooDeep",          "PostAggregateTooDeep",         "UnsupportedQuery",            "UnsupportedFormat",
+        "UnsupportedColumn",         "UnsupportedStep",             "InputOutputSame",       "OutputNotRegular",
     };
     for (usage) |name| if (std.mem.eql(u8, name, @errorName(err))) return 2;
     return 1;
@@ -2452,6 +2452,25 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     const json = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"output\":\"" ++ clean_url ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, marker) == null);
+    try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.DamagedAzureSas, false));
+
+    // All five damaged az:// SAS forms are stripped in --summary=json and quoted SQL diagnostics
+    // (each output asserts the clean prefix IS present, so turning off hiding would leak `marker` and fail).
+    const az_clean = "az://ctr/f.parquet";
+    const damaged_az_urls = [_][]const u8{
+        az_clean ++ "?sv=2023-11-03&sig=ab/cd=" ++ marker,
+        az_clean ++ "?sv=2023-11-03&sig=" ++ marker ++ "&",
+        az_clean ++ "?sv=2023-11-03&&sig=" ++ marker,
+        az_clean ++ "?sv=2023-11-03&sp=&sig=" ++ marker,
+        az_clean ++ "?sig=" ++ marker,
+    };
+    for (damaged_az_urls) |bad_az| {
+        var sum_aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sum_aw.deinit();
+        try writeSummaryTo(&sum_aw.writer, bad_az, 10, .{}, 1000);
+        try std.testing.expect(std.mem.indexOf(u8, sum_aw.written(), "\"output\":\"" ++ az_clean ++ "\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sum_aw.written(), marker) == null);
+    }
 
     // SQL syntax errors quoting a signed address and unknown-column diagnostics through the CLI's capture hook.
     if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
@@ -2486,6 +2505,19 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
             zpq.frontend.queryError(err, &diag);
             const captured = diagnostic_buffer[0..diagnostic_len];
             try std.testing.expect(captured.len > 0);
+            try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        }
+        for (damaged_az_urls) |bad_az| {
+            diagnostic_len = 0;
+            const sql_text = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_az});
+            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text)) |_|
+                return error.TestUnexpectedResult
+            else |e|
+                e;
+            var diag: Diag = .{};
+            zpq.frontend.queryError(err, &diag);
+            const captured = diagnostic_buffer[0..diagnostic_len];
+            try std.testing.expect(std.mem.indexOf(u8, captured, az_clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         }
 

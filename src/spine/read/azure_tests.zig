@@ -942,3 +942,199 @@ test "spine azure: running out of memory, what a read needs, and tile lending ba
         }
     }
 }
+
+test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and HEAD-to-GET replacement" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+
+    const sas = "sv=2023-11-03&spr=https,http&sig=REVIEW_FINDING_SAS_MARKER";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const target_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/bloom_keys.parquet", t.allocator, .limited(64 << 20));
+    defer t.allocator.free(target_bytes);
+    const decoy_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/dict_index_ok.parquet", t.allocator, .limited(64 << 20));
+    defer t.allocator.free(decoy_bytes);
+
+    // 1. Percent-encoded HTTPS blob name (single file + glob) is not double-encoded and never leaks SAS.
+    {
+        var fake: FakeAzure = undefined;
+        try fake.start(t.allocator);
+        defer fake.deinit();
+        fake.auth_mode = .sas;
+        fake.expected_sas = sas;
+        try fake.putBlob("ctr", "my dir/part +100%?v.parquet", target_bytes, null);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+        var tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
+        defer tr.deinit();
+
+        const https_clean = "https://testacct.blob.core.windows.net/ctr/my%20dir/part%20%2B100%25%3Fv.parquet";
+        const https_signed = try std.fmt.allocPrint(a, "{s}?{s}", .{ https_clean, sas });
+        const glob_signed = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/my%20dir/part%20*.parquet?{s}", .{sas});
+
+        const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const far_single = try read.describe(&tr, a, https_signed);
+        try t.expectEqualStrings(https_clean, far_single.name);
+        try t.expectEqual(near.facts.?.rows, far_single.facts.?.rows);
+
+        const far_glob = try read.describe(&tr, a, glob_signed);
+        try t.expectEqual(@as(usize, 1), far_glob.paths.len);
+        try t.expectEqualStrings(https_clean, far_glob.paths[0]);
+        const p = plan(8);
+        const want: Dump = try .all(a, null, near, p, false);
+        const got: Dump = try .all(a, &tr, far_glob, p, false);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        try t.expectEqual(@as(u32, 0), fake.suffix_rejections);
+    }
+
+    // 2. Literal `?` in `az://` blob names opens the exact blob rather than truncating to a decoy blob,
+    //    and an inline SAS after a literal `?` still authenticates and is stripped from the public name.
+    {
+        var fake: FakeAzure = undefined;
+        try fake.start(t.allocator);
+        defer fake.deinit();
+        try fake.putBlob("ctr", "report", decoy_bytes, null);
+        try fake.putBlob("ctr", "report?v2.parquet", target_bytes, null);
+        try fake.putBlob("ctr", "report?version=2.parquet", target_bytes, null);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const anon_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ANONYMOUS=1" };
+        var anon_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &anon_lines } } };
+        defer anon_tr.deinit();
+
+        const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const want: Dump = try .all(a, null, near, plan(8), false);
+
+        for ([_][]const u8{ "az://ctr/report?v2.parquet", "az://ctr/report?version=2.parquet" }) |az_q| {
+            const far = try read.describe(&anon_tr, a, az_q);
+            try t.expectEqualStrings(az_q, far.name);
+            try t.expectEqual(near.facts.?.rows, far.facts.?.rows);
+            const got: Dump = try .all(a, &anon_tr, far, plan(8), false);
+            try t.expectEqualStrings(want.text.items, got.text.items);
+        }
+
+        // With SAS auth enabled, `az://ctr/report?v2.parquet?<sas>` strips only the SAS and opens `report?v2.parquet`.
+        fake.auth_mode = .sas;
+        fake.expected_sas = sas;
+        const sas_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+        var sas_tr: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &sas_lines } } };
+        defer sas_tr.deinit();
+        const az_both = try std.fmt.allocPrint(a, "az://ctr/report?v2.parquet?{s}", .{sas});
+        const far_sas = try read.describe(&sas_tr, a, az_both);
+        // Generous hiding cuts `Source.name` at the first `?` when `sig=` follows; `paths[0]` keeps the clean blob path.
+        try t.expectEqualStrings("az://ctr/report", far_sas.name);
+        try t.expectEqualStrings("az://ctr/report?v2.parquet", far_sas.paths[0]);
+        try t.expectEqual(near.facts.?.rows, far_sas.facts.?.rows);
+        const got_sas: Dump = try .all(a, &sas_tr, far_sas, plan(8), false);
+        try t.expectEqualStrings(want.text.items, got_sas.text.items);
+
+        // 2b. Damaged SAS queries (all five forms) are refused with DamagedAzureSas with zero requests to Azure,
+        //     and hidden by publicName, SQL diagnostics, and spine Explain (each prints the clean prefix, never marker).
+        const dmg_marker = "DAMAGED_SAS_MARKER_991";
+        const dmg_clean = "az://ctr/f.parquet";
+        const damaged_forms = [_][]const u8{
+            dmg_clean ++ "?sv=2023-11-03&sig=ab/cd=" ++ dmg_marker,
+            dmg_clean ++ "?sv=2023-11-03&sig=" ++ dmg_marker ++ "&",
+            dmg_clean ++ "?sv=2023-11-03&&sig=" ++ dmg_marker,
+            dmg_clean ++ "?sv=2023-11-03&sp=&sig=" ++ dmg_marker,
+            dmg_clean ++ "?sig=" ++ dmg_marker,
+        };
+        const Capture = struct {
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            fn write(msg: []const u8) void {
+                const n = @min(msg.len, buf.len - len);
+                @memcpy(buf[len..][0..n], msg[0..n]);
+                len += n;
+            }
+        };
+        const saved_fn = frontend.diagnostic_fn;
+        frontend.diagnostic_fn = Capture.write;
+        defer frontend.diagnostic_fn = saved_fn;
+
+        const heads0 = fake.heads;
+        const gets0 = fake.gets;
+        const lists0 = fake.lists;
+        for (damaged_forms) |bad_url| {
+            try t.expectEqualStrings(dmg_clean, azure.Object.publicName(bad_url));
+            try t.expectError(error.DamagedAzureSas, read.describe(&sas_tr, a, bad_url));
+
+            var q_bad: query.Query = undefined;
+            const sql_open = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{bad_url});
+            var diag: Diag = .{};
+            try t.expectError(error.DamagedAzureSas, q_bad.init(t.allocator, sql_open, .{ .workers = 1 }, &sas_tr, &diag));
+            Capture.len = 0;
+            frontend.queryError(error.DamagedAzureSas, &diag);
+            try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], "damaged Azure SAS") != null);
+            try t.expect(std.mem.indexOf(u8, Capture.buf[0..Capture.len], dmg_marker) == null);
+
+            // SQL syntax error quoting the damaged URL prints the clean address and hides the marker.
+            const sql_parser = @import("../../core/expr/sql_parser.zig");
+            const saved_parser_fn = sql_parser.diagnostic_fn;
+            sql_parser.diagnostic_fn = Capture.write;
+            defer sql_parser.diagnostic_fn = saved_parser_fn;
+            const sql_syn = try std.fmt.allocPrint(a, "SELECT * '{s}'", .{bad_url});
+            Capture.len = 0;
+            const serr = if (sql_parser.parseSqlQuery(a, sql_syn)) |_|
+                return error.TestUnexpectedResult
+            else |e|
+                e;
+            var sdiag: Diag = .{};
+            frontend.queryError(serr, &sdiag);
+            const smsg = Capture.buf[0..Capture.len];
+            try t.expect(std.mem.indexOf(u8, smsg, dmg_clean) != null);
+            try t.expect(std.mem.indexOf(u8, smsg, dmg_marker) == null);
+
+            // Spine Explain prints the publicName (clean address), never the marker.
+            var exp_aw: std.Io.Writer.Allocating = .init(t.allocator);
+            defer exp_aw.deinit();
+            var dummy_progs: @import("../meaning/programs.zig").Programs = .{ .arena = a, .parse = undefined, .diag = null };
+            const explain: query.Explain = .{ .out = &exp_aw.writer, .programs = &dummy_progs };
+            const rels = [_]C.Bound.Relation{.{
+                .inputs = &.{},
+                .schema = &.{},
+                .does = .{ .source = .{ .id = .of(0), .columns = &.{} } },
+            }};
+            const srcs = [_]C.Source{.{ .name = azure.Object.publicName(bad_url), .schema = &.{} }};
+            try explain.meaning(.{
+                .sources = &srcs,
+                .relations = &rels,
+                .evaluator = .{ .ctx = undefined, .evaluate = undefined },
+                .root = .of(0),
+            });
+            try t.expect(std.mem.indexOf(u8, exp_aw.written(), dmg_clean) != null);
+            try t.expect(std.mem.indexOf(u8, exp_aw.written(), dmg_marker) == null);
+        }
+        try t.expectEqual(heads0, fake.heads);
+        try t.expectEqual(gets0, fake.gets);
+        try t.expectEqual(lists0, fake.lists);
+    }
+
+    // 3. Blob replaced between HEAD and the first GET fails with SourceChanged under both 412 and ignore_if_match,
+    //    whether the replacement is smaller (416 on ignore_if_match) or same size (206 with mismatched ETag).
+    const same_size_alt = try a.dupe(u8, target_bytes);
+    same_size_alt[0] ^= 0xff;
+    for ([_][]const u8{ decoy_bytes, same_size_alt }) |replacement| {
+        for ([_]bool{ false, true }) |ignore_im| {
+            var f: Fixture = undefined;
+            try f.start();
+            defer f.deinit();
+            f.transport.tail = 64 << 10;
+            f.server.ignore_if_match = ignore_im;
+            f.server.replace_after_head = .{
+                .container = "ctr",
+                .name = "obj",
+                .data = replacement,
+                .etag = "\"0xREPLACED_AFTER_HEAD\"",
+            };
+
+            try t.expectError(error.SourceChanged, read.describe(&f.transport, a, az_url));
+            try t.expectEqual(@as(u32, 1), f.server.heads);
+            try t.expectEqual(@as(u32, 1), f.server.gets);
+            if (!ignore_im) try t.expectEqual(@as(u64, 0), f.server.get_bytes);
+            try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
+        }
+    }
+}

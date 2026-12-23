@@ -43,32 +43,44 @@ pub const ParsedUrl = struct {
     account: []const u8 = "",
     /// Normalized `.blob.core.<suffix>` host when the URL carried one (empty for `az://<container>/<blob>`).
     host: []const u8 = "",
-    /// Raw SAS query string without leading `?`, if carried on an `https://` URL.
+    /// Raw SAS query string without leading `?`, if carried on an `https://` URL or as a SAS on an `az://` URL.
     sas: []const u8 = "",
+    /// True when `blob` came from an `https://` URL and is already percent-encoded per RFC 3986.
+    percent_encoded: bool = false,
 };
 
-pub const ParseError = error{BadAzureUrl};
+pub const ParseError = error{ BadAzureUrl, DamagedAzureSas };
 
 /// Parse an Azure Blob URL in any supported scheme:
-///   - `az://<container>/<blob>` (or `azure://`)
-///   - `az://<container>@<account>.<host>/<blob>`
-///   - `az://<account>.blob.core.<suffix>/<container>/<blob>`
-///   - `abfs[s]://<container>@<account>.dfs.core.<suffix>/<blob>` (normalized to `.blob.`)
+///   - `az://<container>/<blob>[?<sas>]` (or `azure://`)
+///   - `az://<container>@<account>.<host>/<blob>[?<sas>]`
+///   - `az://<account>.blob.core.<suffix>/<container>/<blob>[?<sas>]`
+///   - `abfs[s]://<container>@<account>.dfs.core.<suffix>/<blob>[?<sas>]` (normalized to `.blob.`)
 ///   - `https://<account>.blob.core.<suffix>/<container>/<blob>[?<sas>]`
+///
+/// Strict opening rule:
+///   - A complete valid SAS is split off into `sas`.
+///   - On `az://`/`azure://`/`abfs://`/`abfss://`, a `?` with no `sig=` stays part of the literal blob name.
+///   - Any `?` followed by `sig=` that is not a complete valid SAS is refused with `error.DamagedAzureSas`.
 pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
     if (std.mem.startsWith(u8, s, "https://")) return parseHttpsUrl(s);
-    const rest = if (std.mem.startsWith(u8, s, "az://"))
-        s["az://".len..]
-    else if (std.mem.startsWith(u8, s, "azure://"))
-        s["azure://".len..]
-    else if (std.mem.startsWith(u8, s, "abfss://"))
-        s["abfss://".len..]
-    else if (std.mem.startsWith(u8, s, "abfs://"))
-        s["abfs://".len..]
+    const base, const sas = switch (remote_url.classifyAzureOpenQuery(s)) {
+        .sas => |sp| .{ sp.path, sp.query },
+        .literal => |p| .{ p, "" },
+        .damaged_sas => return error.DamagedAzureSas,
+    };
+    const rest = if (std.mem.startsWith(u8, base, "az://"))
+        base["az://".len..]
+    else if (std.mem.startsWith(u8, base, "azure://"))
+        base["azure://".len..]
+    else if (std.mem.startsWith(u8, base, "abfss://"))
+        base["abfss://".len..]
+    else if (std.mem.startsWith(u8, base, "abfs://"))
+        base["abfs://".len..]
     else
         return error.BadAzureUrl;
 
-    const abfs = std.mem.startsWith(u8, s, "abfs://") or std.mem.startsWith(u8, s, "abfss://");
+    const abfs = std.mem.startsWith(u8, base, "abfs://") or std.mem.startsWith(u8, base, "abfss://");
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.BadAzureUrl;
     if (slash == 0 or slash + 1 >= rest.len) return error.BadAzureUrl;
     const authority = rest[0..slash];
@@ -86,6 +98,7 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
             .blob = after_auth,
             .account = host[0..dot],
             .host = host,
+            .sas = sas,
         };
     }
 
@@ -104,22 +117,25 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
             .blob = blob,
             .account = host[0..dot],
             .host = host,
+            .sas = sas,
         };
     }
 
     // `az://<container>/<blob>` (or `abfs://<container>/<blob>` with account from environment).
     try validateContainer(authority);
     try validateBlob(after_auth);
-    return .{ .container = authority, .blob = after_auth };
+    return .{ .container = authority, .blob = after_auth, .sas = sas };
 }
 
 fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
-    const rest = s["https://".len..];
-    const qmark = std.mem.indexOfScalar(u8, rest, '?');
-    const path_part = if (qmark) |q| rest[0..q] else rest;
-    const sas = if (qmark) |q| rest[q + 1 ..] else "";
+    const base, const sas = switch (remote_url.classifyAzureOpenQuery(s)) {
+        .sas => |sp| .{ sp.path, sp.query },
+        .literal => |p| .{ p, "" },
+        .damaged_sas => return error.DamagedAzureSas,
+    };
     for (sas) |ch| if (ch < 0x20 or ch == 0x7f or ch == ' ') return error.BadAzureUrl;
 
+    const path_part = base["https://".len..];
     const slash1 = std.mem.indexOfScalar(u8, path_part, '/') orelse return error.BadAzureUrl;
     if (slash1 == 0 or slash1 + 1 >= path_part.len) return error.BadAzureUrl;
     const host = try validateAzureHostAuthority(path_part[0..slash1]);
@@ -130,7 +146,7 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
     const container = after_host[0..slash2];
     const blob = after_host[slash2 + 1 ..];
     try validateContainer(container);
-    try validateBlob(blob);
+    try validatePercentEncodedBlob(blob);
 
     const dot = std.mem.indexOfScalar(u8, host, '.') orelse return error.BadAzureUrl;
     return .{
@@ -139,6 +155,7 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
         .account = host[0..dot],
         .host = host,
         .sas = sas,
+        .percent_encoded = true,
     };
 }
 
@@ -180,6 +197,37 @@ fn validateAzureHostAuthority(authority: []const u8) ParseError![]const u8 {
 fn validateBlob(blob: []const u8) ParseError!void {
     if (blob.len == 0) return error.BadAzureUrl;
     for (blob) |ch| if (ch < 0x20 or ch == 0x7f) return error.BadAzureUrl;
+}
+
+/// Validate a percent-encoded HTTPS blob path segment (may be empty for glob prefixes/tails when checked directly).
+/// Rejects malformed `%` escapes and raw or decoded control characters.
+pub fn validatePercentEncodedSegment(segment: []const u8) ParseError!void {
+    var i: usize = 0;
+    while (i < segment.len) {
+        const ch = segment[i];
+        if (ch < 0x20 or ch == 0x7f) return error.BadAzureUrl;
+        if (ch == '%') {
+            if (i + 2 >= segment.len) return error.BadAzureUrl;
+            const hi = hexNibble(segment[i + 1]) orelse return error.BadAzureUrl;
+            const lo = hexNibble(segment[i + 2]) orelse return error.BadAzureUrl;
+            const decoded = (hi << 4) | lo;
+            if (decoded < 0x20 or decoded == 0x7f) return error.BadAzureUrl;
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn validatePercentEncodedBlob(blob: []const u8) ParseError!void {
+    if (blob.len == 0) return error.BadAzureUrl;
+    return validatePercentEncodedSegment(blob);
+}
+
+/// Validate and decode a percent-encoded HTTPS blob path or glob fragment into its raw Azure blob bytes.
+pub fn decodeBlobPath(arena: std.mem.Allocator, segment: []const u8) (ParseError || std.mem.Allocator.Error)![]u8 {
+    try validatePercentEncodedSegment(segment);
+    return urlDecode(arena, segment);
 }
 
 /// Normalize an ADLS `.dfs.core.` hostname to `.blob.core.` so Blob REST API calls hit the Blob endpoint.
@@ -1123,6 +1171,50 @@ test "parseUrl handles all supported Azure Blob URL forms" {
     try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net:8443/c/x.parquet"));
     const p443 = try parseUrl("az://c@exampleaccount.blob.core.windows.net:443/x.parquet");
     try testing.expectEqualStrings("exampleaccount.blob.core.windows.net", p443.host);
+
+    // Percent-encoded HTTPS blob names stay marked as percent-encoded and malformed escapes / control bytes fail.
+    const p_enc = try parseUrl("https://exampleaccount.blob.core.windows.net/ctr/my%20dir/a%2B1%25%3Fv.parquet?sv=2023-11-03&sig=abc%3D");
+    try testing.expect(p_enc.percent_encoded);
+    try testing.expectEqualStrings("my%20dir/a%2B1%25%3Fv.parquet", p_enc.blob);
+    try testing.expectEqualStrings("sv=2023-11-03&sig=abc%3D", p_enc.sas);
+    var dec_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer dec_arena.deinit();
+    try testing.expectEqualStrings("my dir/a+1%?v.parquet", try decodeBlobPath(dec_arena.allocator(), p_enc.blob));
+    try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net/ctr/bad%2.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net/ctr/bad%ZZ.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net/ctr/bad%0D%0A.parquet"));
+    try testing.expectError(error.BadAzureUrl, parseUrl("https://exampleaccount.blob.core.windows.net/ctr/bad%00.parquet"));
+
+    // Literal `?` in `az://` / `abfss://` blob names stays part of the blob unless followed by a real Azure SAS.
+    const p_q_lit = try parseUrl("az://ctr/report?v2.parquet");
+    try testing.expect(!p_q_lit.percent_encoded);
+    try testing.expectEqualStrings("report?v2.parquet", p_q_lit.blob);
+    try testing.expectEqualStrings("", p_q_lit.sas);
+
+    const p_q_kv = try parseUrl("az://ctr/report?version=2.parquet");
+    try testing.expectEqualStrings("report?version=2.parquet", p_q_kv.blob);
+    try testing.expectEqualStrings("", p_q_kv.sas);
+
+    const p_q_sas = try parseUrl("az://ctr/report.parquet?sv=2023-11-03&sig=abc%3D");
+    try testing.expectEqualStrings("report.parquet", p_q_sas.blob);
+    try testing.expectEqualStrings("sv=2023-11-03&sig=abc%3D", p_q_sas.sas);
+
+    const p_q_both = try parseUrl("az://ctr/report?v2.parquet?sv=2023-11-03&sig=abc%3D");
+    try testing.expectEqualStrings("report?v2.parquet", p_q_both.blob);
+    try testing.expectEqualStrings("sv=2023-11-03&sig=abc%3D", p_q_both.sas);
+
+    // Damaged SAS queries (containing `sig=` but not a complete valid SAS) are refused with DamagedAzureSas.
+    for ([_][]const u8{
+        "az://ctr/f.parquet?sv=2023-11-03&sig=ab/cd=",
+        "az://ctr/f.parquet?sv=2023-11-03&sig=abc&",
+        "az://ctr/f.parquet?sv=2023-11-03&&sig=abc",
+        "az://ctr/f.parquet?sv=2023-11-03&sp=&sig=abc",
+        "az://ctr/f.parquet?sig=abc",
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sv=2023-11-03&sig=ab/cd=",
+        "https://exampleaccount.blob.core.windows.net/ctr/f.parquet?sig=abc",
+    }) |bad| {
+        try testing.expectError(error.DamagedAzureSas, parseUrl(bad));
+    }
 }
 
 test "fmtRfc1123 formats known epoch timestamps" {

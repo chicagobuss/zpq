@@ -1171,7 +1171,13 @@ fn openRemote(t: *Task, b: syntax.Build, aligned: ?types.AlignedJoin) !Opened {
     const metas = try input.materializeMetas(t.arena.allocator(), opened, &t.diag, null);
     const snapshot = opened.snapshots[0] orelse return error.JoinBuildNoSnapshot;
     if (snapshot.etag.len == 0 or std.mem.startsWith(u8, snapshot.etag, "W/")) return error.JoinBuildNoSnapshot;
-    const parsed_url = s3.Url.parse(b.path) catch return error.BadInputUrl;
+    const parsed_url = s3.Url.parse(b.path) catch |err| {
+        if (err == error.DamagedAzureSas) {
+            Diag.setInput(&t.diag, b.path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        }
+        return error.BadInputUrl;
+    };
     const creds = try s3.Credentials.fromEnvForUrl(t.arena.allocator(), t.ctx.env, parsed_url);
     snapshotObject(&t.snapshot, creds.endpoint orelse creds.region, b.path, snapshot.etag, snapshot.size);
     try t.opened.append(t.arena.allocator(), opened);

@@ -126,6 +126,7 @@ pub const Error = error{
     NoCredentials,
     NoRegion,
     BadS3Url,
+    DamagedAzureSas,
     DnsFailed,
     /// The endpoint host is an IPv4 address in a spelling other than a canonical dotted quad (`127.1`, `0x7f.0.0.1`,
     /// `010.0.0.1`), which the resolver and the certificate check would read differently.
@@ -459,6 +460,16 @@ pub fn pathFor(
     return std.fmt.allocPrint(arena, "/{s}{s}", .{ bucket, encoded_key });
 }
 
+/// Like `pathFor`, decoding `url.key` once first when `url.percent_encoded` is set (an Azure `https://` URL whose
+/// blob path was already percent-encoded) so it is never double-encoded on the wire.
+pub fn pathForUrl(
+    arena: std.mem.Allocator,
+    creds: Credentials,
+    url: Url,
+) ![]u8 {
+    return pathFor(arena, creds, url.bucket, try url.decodedKey(arena));
+}
+
 pub const Url = struct {
     provider: Provider = .s3,
     bucket: []const u8,
@@ -467,13 +478,33 @@ pub const Url = struct {
     account: []const u8 = "",
     /// Azure host when carried in the URL (e.g. `acct.blob.core.windows.net`).
     host: []const u8 = "",
-    /// Inline SAS query string (without leading `?`), if present on an Azure HTTPS URL.
+    /// Inline SAS query string (without leading `?`), if present on an Azure HTTPS or `az://` URL.
     sas: []const u8 = "",
+    /// True when `key` came from an Azure `https://` URL and is already percent-encoded.
+    percent_encoded: bool = false,
+
+    /// Return the raw (unencoded) object key, decoding percent escapes once if `percent_encoded` is set.
+    pub fn decodedKey(self: Url, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (!self.percent_encoded) return self.key;
+        return azure_auth.urlDecode(arena, self.key);
+    }
+
+    /// Return a copy of `self` with `key` decoded into raw object bytes and `percent_encoded` cleared.
+    pub fn decode(self: Url, arena: std.mem.Allocator) std.mem.Allocator.Error!Url {
+        if (!self.percent_encoded) return self;
+        var out = self;
+        out.key = try azure_auth.urlDecode(arena, self.key);
+        out.percent_encoded = false;
+        return out;
+    }
 
     /// Parse an `s3://bucket/key` or Azure Blob URL (`az://`, `azure://`, `abfs://`, `abfss://`, `https://*.blob.core.*`).
     pub fn parse(s: []const u8) Error!Url {
         if (remote_url.isAzureUrl(s)) {
-            const az = azure_auth.parseUrl(s) catch return error.BadS3Url;
+            const az = azure_auth.parseUrl(s) catch |err| return switch (err) {
+                error.DamagedAzureSas => error.DamagedAzureSas,
+                error.BadAzureUrl => error.BadS3Url,
+            };
             return .{
                 .provider = .azure,
                 .bucket = az.container,
@@ -481,6 +512,7 @@ pub const Url = struct {
                 .account = az.account,
                 .host = az.host,
                 .sas = az.sas,
+                .percent_encoded = az.percent_encoded,
             };
         }
         const prefix = "s3://";
@@ -903,7 +935,7 @@ pub fn get(
 ) Error!http.Response {
     var client = try Client.init(arena, creds, url.bucket);
     defer client.deinit();
-    return try client.get(arena, url.key, range);
+    return try client.get(arena, try url.decodedKey(arena), range);
 }
 
 /// Single-shot S3 PUT. Body must fit in one HTTP request — S3's per-PUT
@@ -924,7 +956,7 @@ pub fn put(
     const addrs = try resolveIpv4(arena, connect_host);
     var conn = try connect(arena, creds, addrs, host);
     defer conn.deinit();
-    return try sendPut(arena, &conn, request_creds, host, url.bucket, url.key, body);
+    return try sendPut(arena, &conn, request_creds, host, url.bucket, try url.decodedKey(arena), body);
 }
 
 /// Same as `get`, but acquires a connection from the supplied pool
@@ -1074,7 +1106,7 @@ pub fn getViaPoolWithOpts(
         opts: GetOpts,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_only);
-            return buildAndSend(a, self.io, conn, request_creds, self.host, self.url.bucket, self.url.key, self.opts);
+            return buildAndSend(a, self.io, conn, request_creds, self.host, self.url.bucket, try self.url.decodedKey(a), self.opts);
         }
     };
     // A suffix range has no start until the object's size is known: its span shows [0, n).
@@ -1309,7 +1341,7 @@ pub fn putViaPool(
         body: []const u8,
         fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
             const request_creds = try sessionCredentialsWithIo(self.io, a, self.creds, self.url.bucket, .read_write);
-            return sendPutWithIo(a, self.io, conn, request_creds, self.host, self.url.bucket, self.url.key, self.body);
+            return sendPutWithIo(a, self.io, conn, request_creds, self.host, self.url.bucket, try self.url.decodedKey(a), self.body);
         }
     };
     return requestViaPool(io, p, arena, criteria, .{ .idempotent = true }, Put{ .io = io, .creds = creds, .host = host, .url = url, .body = body }, Put.send);
@@ -2462,6 +2494,22 @@ test "a dotted AWS bucket is addressed path-style, so its host stays inside AWS'
 
     try testing.expectEqualStrings("logs.s3.us-west-2.amazonaws.com", try hostFor(a, aws, "logs"));
     try testing.expectEqualStrings("/k.parquet", try pathFor(a, aws, "logs", "k.parquet"));
+
+    const az_creds: Credentials = .{
+        .access_key = "",
+        .secret_key = "",
+        .region = "azure",
+        .azure = .{
+            .account = "exampleaccount",
+            .host = "exampleaccount.blob.core.windows.net",
+            .connect_host = "exampleaccount.blob.core.windows.net",
+            .auth = .anonymous,
+        },
+    };
+    const enc_url = try Url.parse("https://exampleaccount.blob.core.windows.net/ctr/my%20dir/a%20b%2B1%25%3Fv.parquet?sv=2023-11-03&sig=abc%3D");
+    try testing.expectEqualStrings("/ctr/my%20dir/a%20b%2B1%25%3Fv.parquet", try pathForUrl(a, az_creds, enc_url));
+    const q_url = try Url.parse("az://ctr/report?v2.parquet");
+    try testing.expectEqualStrings("/ctr/report%3Fv2.parquet", try pathForUrl(a, az_creds, q_url));
 
     var path_style = aws;
     path_style.path_style = true;

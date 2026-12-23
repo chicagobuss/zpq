@@ -48,6 +48,7 @@ pub const Error = error{
     CrossBucketNotSupported,
     BadInputUrl,
     BadOutputUrl,
+    DamagedAzureSas,
     NoCredentials,
     /// Neither `AWS_REGION` nor `S3_REGION` is set; signed and anonymous S3 requests both need one.
     NoRegion,

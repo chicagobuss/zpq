@@ -678,8 +678,10 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
 
 const engine_switch = "ZPQ_ENGINE";
 
-/// The sizes of the processor's caches, which `core/hw.zig` reads for every engine. No other switch in the cases is.
-const switches_of_both = "ZPQ_HW_";
+/// The switches that both engines read: the sizes of the processor's caches, and whether a copied file may share blocks.
+fn readByBoth(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "ZPQ_HW_") or std.mem.eql(u8, name, "ZPQ_SHARE_BLOCKS");
+}
 
 /// Some cases were written for the earlier engine: they set switches (`force`), name its fast paths or read its traces.
 /// Such a case becomes two. `ID` runs as a user runs it: without all that, except for the switches both engines read,
@@ -763,7 +765,7 @@ fn forBoth(arena: std.mem.Allocator, force: ?Force) !?Force {
     var kept: Force = .{ .map = .empty };
     var it = (force orelse return null).map.iterator();
     while (it.next()) |e| {
-        if (std.mem.startsWith(u8, e.key_ptr.*, switches_of_both)) try kept.map.put(arena, e.key_ptr.*, e.value_ptr.*);
+        if (readByBoth(e.key_ptr.*)) try kept.map.put(arena, e.key_ptr.*, e.value_ptr.*);
     }
     return if (kept.map.count() == 0) null else kept;
 }
@@ -1719,7 +1721,7 @@ fn runCli(
     for (forcing.cli_overrides) |entry| {
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
-        if (!std.mem.startsWith(u8, entry, switches_of_both)) for_earlier = true;
+        if (!readByBoth(entry[0..at])) for_earlier = true;
     }
     if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
     // A switch for the whole run means the earlier engine if that alone reads it.

@@ -83,6 +83,13 @@ pub const Type = struct {
         return o.bounded();
     }
 
+    /// True only if joining `b` changes nothing. Of two different kinds that isn't said.
+    pub fn holds(a: Type, b: Type) bool {
+        return a.kind == b.kind and a.tz == b.tz and
+            b.int_digits <= a.int_digits and b.scale <= a.scale and b.sig <= a.sig and
+            (a.nanos or !b.nanos) and (a.out_of_ns or !b.out_of_ns);
+    }
+
     fn bounded(t: Type) Type {
         var o = t;
         // Nanoseconds for one value and a range past them for another: no timestamp unit holds both.
@@ -135,13 +142,53 @@ pub fn parseInt(s: []const u8) ?i64 {
     return std.math.cast(i64, v);
 }
 
-/// Whether `s` is a whole number above 0 with so few digits that any of them fits. Most integers are, and this is told
-/// without their value.
-pub inline fn isPlainInt(s: []const u8) bool {
-    if (s.len == 0 or s.len > 18 or s[0] -% '1' > 8) return false;
-    var other: u8 = 0;
-    for (s[1..]) |c| other |= @intFromBool(c -% '0' > 9);
-    return other == 0;
+/// The value of up to 8 digits, the last `len` of these bytes, or null if one isn't a digit.
+inline fn lastDigits(bytes: *const [8]u8, len: usize) ?u64 {
+    std.debug.assert(len > 0 and len <= 8);
+    // Those before them become zeros. The first digit is in the lowest byte.
+    var x = std.mem.readInt(u64, bytes, .little) ^ 0x3030303030303030;
+    x &= ~@as(u64, 0) << @intCast(64 - 8 * len);
+    if ((x | x +% 0x7676767676767676) & 0x8080808080808080 != 0) return null;
+    // Two neighbours become one number, three times.
+    x = (x * 10 + (x >> 8)) & 0x00ff00ff00ff00ff;
+    x = (x * 100 + (x >> 16)) & 0x0000ffff0000ffff;
+    return (x * 10_000 + (x >> 32)) & 0xffffffff;
+}
+
+const powers = blk: {
+    var out: [9]u64 = undefined;
+    for (&out, 0..) |*to, i| to.* = std.math.powi(u64, 10, i) catch unreachable;
+    break :blk out;
+};
+
+/// `parseInt(bytes[start..end])`, eight digits at a time. For that it loads bytes before the number too.
+pub inline fn parseIntAt(bytes: []const u8, start: usize, end: usize) ?i64 {
+    const len = end - start;
+    if (len -% 1 < 16 and end >= 8 and (bytes[start] != '0' or len == 1)) {
+        if (len <= 8) {
+            if (lastDigits(bytes[end - 8 ..][0..8], len)) |v| return @intCast(v);
+        } else if (lastDigits(bytes[start..][0..8], 8)) |first| {
+            if (lastDigits(bytes[end - 8 ..][0..8], len - 8)) |rest| return @intCast(first * powers[len - 8] + rest);
+        }
+    }
+    return parseInt(bytes[start..end]);
+}
+
+/// `parseDecimal(bytes[start..end], scale, max_int)`, quick for a value above 0 with as many digits behind the point as
+/// the column has.
+pub inline fn parseDecimalAt(bytes: []const u8, start: usize, end: usize, scale: u8, max_int: u8) ?i128 {
+    const len = end - start;
+    if (scale -% 1 < 8 and len > @as(usize, scale) + 1 and len <= 17 and end >= 8) {
+        const point = end - scale - 1;
+        if (bytes[point] == '.' and bytes[start] != '-' and point - start <= max_int) {
+            if (parseIntAt(bytes, start, point)) |whole| {
+                if (lastDigits(bytes[end - 8 ..][0..8], scale)) |part| {
+                    return @as(u64, @intCast(whole)) * powers[scale] + part;
+                }
+            }
+        }
+    }
+    return parseDecimal(bytes[start..end], scale, max_int);
 }
 
 pub const DecimalShape = struct { int_digits: u8, frac_digits: u8, sig: u8 };
@@ -496,17 +543,30 @@ pub fn classify(s: []const u8, utf8: bool) Type {
             return .{ .kind = .decimal, .int_digits = d.int_digits, .scale = d.frac_digits, .sig = d.sig };
         if (floatShape(s)) |sig| return .{ .kind = .float64, .sig = sig };
         if (parseDate(s)) |days| return .{ .kind = .date, .out_of_ns = !dateInNanos(days) };
-        if (parseTimestamp(s)) |t| {
-            const in_ns = t.nanosSinceEpoch() != null;
-            // Its own digits need nanoseconds it cannot have: no timestamp type holds it.
-            if (t.sub_micro and !in_ns) return .{ .kind = .string };
-            return .{ .kind = .timestamp, .nanos = t.sub_micro, .tz = t.tz, .out_of_ns = !in_ns };
-        }
+        if (parseTimestamp(s)) |t| return typeOfInstant(t);
         return .{ .kind = .string };
     }
     if (floatShape(s)) |sig| return .{ .kind = .float64, .sig = sig };
     if (parseBool(s)) |_| return .{ .kind = .boolean };
     return .{ .kind = .string };
+}
+
+/// `classify`, which first tries the kind that others of the same column had. No text is of two of these kinds.
+pub fn classifyAs(kind: Kind, s: []const u8, utf8: bool) Type {
+    if (utf8) switch (kind) {
+        .date => if (parseDate(s)) |days| return .{ .kind = .date, .out_of_ns = !dateInNanos(days) },
+        .timestamp => if (parseTimestamp(s)) |t| return typeOfInstant(t),
+        .boolean => if (parseBool(s) != null) return .{ .kind = .boolean },
+        else => {},
+    };
+    return classify(s, utf8);
+}
+
+fn typeOfInstant(t: Instant) Type {
+    const in_ns = t.nanosSinceEpoch() != null;
+    // Its own digits need nanoseconds it cannot have: no timestamp type holds it.
+    if (t.sub_micro and !in_ns) return .{ .kind = .string };
+    return .{ .kind = .timestamp, .nanos = t.sub_micro, .tz = t.tz, .out_of_ns = !in_ns };
 }
 
 /// Whether `s` is a value of `t` (the converters accept exactly this).
@@ -675,21 +735,47 @@ test "csv integers are canonical text only" {
         try testing.expectEqual(@as(?i64, null), parseInt(s));
 }
 
-test "csv integers that are told by their form are integers, with all of their digits counted" {
-    var buf: [24]u8 = undefined;
-    for ([_]u64{ 1, 9, 10, 42, 99_999_999, 100_000_000, 123_456_789, 999_999_999_999_999_999 }) |x| {
-        const s = try std.fmt.bufPrint(&buf, "{d}", .{x});
-        try testing.expect(isPlainInt(s));
-        try testing.expectEqual(Type{ .kind = .int64, .int_digits = @intCast(s.len), .sig = @intCast(s.len) }, classify(s, true));
-        // One other character anywhere makes it something else.
-        for (0..s.len) |i| for ([_]u8{ '/', ':', ' ', '.', 'e', '-', 0, 0xff }) |c| {
-            const was = s[i];
-            s[i] = c;
-            try testing.expect(!isPlainInt(s));
-            s[i] = was;
-        };
+test "csv numbers read many digits at a time are those read digit by digit, whatever stands around them" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    var bytes: [64]u8 = undefined;
+    for (0..200_000) |_| {
+        random.bytes(&bytes);
+        const start = random.uintLessThan(usize, 20);
+        const end = start + random.uintLessThan(usize, 24);
+        for (bytes[start..end]) |*c| c.* = '0' + random.uintLessThan(u8, 10);
+        const scale = random.uintLessThan(u8, 10);
+        if (random.boolean() and end - start > scale) bytes[end - scale - @intFromBool(scale > 0)] = '.';
+        // Now and then one other character, anywhere.
+        if (end > start and random.uintLessThan(u8, 4) == 0) {
+            const others = "/:-.e \x00\xff\xb00";
+            bytes[start + random.uintLessThan(usize, end - start)] = others[random.uintLessThan(usize, others.len)];
+        }
+        const s = bytes[start..end];
+        const max_int = random.uintLessThan(u8, 19);
+        errdefer std.debug.print("{s} {d} {d}\n", .{ s, scale, max_int });
+        try testing.expectEqual(parseInt(s), parseIntAt(&bytes, start, end));
+        try testing.expectEqual(parseDecimal(s, scale, max_int), parseDecimalAt(&bytes, start, end, scale, max_int));
     }
-    for ([_][]const u8{ "", "0", "01", "-1", "1000000000000000000" }) |s| try testing.expect(!isPlainInt(s));
+}
+
+test "csv a value that a type holds changes nothing, and the kind tried first is the kind it has" {
+    const texts = [_][]const u8{
+        "0",          "9223372036854775808", "-7",                   "123456789012345678",            "7",
+        "0.5",        "-0.05",               "12.25",                "1e2",                           "1e400",
+        "2024-02-29", "2023-02-29",          "0001-01-01",           "2024-02-29 01:02:03.123456789", "true",
+        "",           "2024-02-29 01:02:03", "2024-02-29T01:02:03Z", "0001-01-01T00:00:00Z",          "FALSE",
+        "nan",        "a",                   "-",                    "0001-01-01 00:00",              "00",
+    };
+    for (texts) |x| for (texts) |y| {
+        const both = classify(x, true).join(classify(y, true));
+        for (texts) |z| {
+            const one = classify(z, true);
+            try testing.expectEqual(one, classifyAs(both.kind, z, true));
+            if (both.holds(one)) try testing.expectEqual(both, both.join(one));
+        }
+    };
+    try testing.expectEqual(Kind.binary, classifyAs(.date, "2024-02-29", false).kind);
 }
 
 test "csv decimals are exact at the column's scale; anything else widens" {

@@ -78,6 +78,7 @@ pub const Part = struct { start: usize, end: usize, rows: usize };
 /// Goes over records field by field.
 pub const Records = struct {
     s: scan.Scanner,
+    marks: scan.Marks = .{},
     quote: u8,
     /// Where the last record ends.
     end: usize,
@@ -89,7 +90,7 @@ pub const Records = struct {
     /// Up to `most` records, and how many there were. `to` takes each field of a column that is read, with the number
     /// of its record among these. `unread` says of each column how many from it on are not read. Of those only the
     /// quotes are looked at, since a record with quotes that don't pair up is refused whatever a query reads.
-    fn take(r: *Records, a: A, unread: []const u32, to: anytype, most: usize) !usize {
+    fn take(r: *Records, a: A, unread: []const u32, to: *const Fill, most: usize) !usize {
         const columns = unread.len;
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(a);
@@ -110,9 +111,10 @@ pub const Records = struct {
             const field = try nextField(&r.s) orelse return error.CsvMalformed;
             if (blank(field, column, columns)) continue;
             if (column == columns) return error.CsvFieldCount;
-            const raw = r.s.bytes[field.start..field.end];
-            const text = scan.fieldText(field, raw, r.quote, &scratch, a) catch |err| return named(err);
-            if (unread[column] == 0) try to.take(rows, column, text, text.bytes.ptr == scratch.items.ptr);
+            if (field.has_quote) {
+                const text = try r.decoded(field, &scratch, a);
+                if (run == 0) try to.take(rows, column, text, text.bytes.ptr == scratch.items.ptr);
+            } else if (run == 0) try to.plain(rows, column, field.start, field.end);
             column += 1;
             if (!field.last) continue;
             if (column != columns) return error.CsvFieldCount;
@@ -120,6 +122,37 @@ pub const Records = struct {
             rows += 1;
         }
         return rows;
+    }
+
+    /// Tell `into` what fields the records have, up to `most` records, and return how many those are. Most fields add
+    /// nothing to what it knows already, and those are gone past many at a time.
+    fn learn(r: *Records, a: A, into: *Types, most: usize) !usize {
+        const columns = into.seen.len;
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(a);
+        var rows: usize = 0;
+        var column: usize = 0;
+        while (rows < most and (column > 0 or r.s.position() < r.end)) {
+            if (column < columns and most == std.math.maxInt(usize)) {
+                rows += r.s.skim(&r.marks, into.seen, &column, r.end);
+                if (column == 0 and r.s.position() >= r.end) break;
+            }
+            const field = try nextField(&r.s) orelse return error.CsvMalformed;
+            if (blank(field, column, columns)) continue;
+            if (column == columns) return error.CsvFieldCount;
+            try into.take(column, try r.decoded(field, &scratch, a));
+            column += 1;
+            if (!field.last) continue;
+            if (column != columns) return error.CsvFieldCount;
+            column = 0;
+            rows += 1;
+        }
+        return rows;
+    }
+
+    inline fn decoded(r: *const Records, field: scan.Field, scratch: *std.ArrayList(u8), a: A) !scan.Text {
+        const raw = r.s.bytes[field.start..field.end];
+        return scan.fieldText(field, raw, r.quote, scratch, a) catch |err| return named(err);
     }
 };
 
@@ -200,7 +233,8 @@ pub fn survey(a: A, brief: A, bytes: []const u8, look_: Look) !Survey {
             first.* = first.join(w.early.types[i]);
             whole.* = whole.join(w.all.types[i]);
         }
-        whole.* = whole.join(first.*);
+        whole.* = plainest(whole.join(first.*));
+        first.* = plainest(first.*);
     }
     var parts: std.ArrayList(Part) = .empty;
     try parts.ensureTotalCapacityPrecise(a, count);
@@ -212,6 +246,14 @@ pub fn survey(a: A, brief: A, bytes: []const u8, look_: Look) !Survey {
     return .{ .types = all, .early = early, .parts = parts.items, .broken = broken };
 }
 
+/// Whatever was seen before a column turned out to be text says nothing any more, and depends on who saw it.
+fn plainest(t: types.Type) types.Type {
+    return switch (t.kind) {
+        .string, .binary => .{ .kind = t.kind },
+        else => t,
+    };
+}
+
 /// `cfg` with the parts of a file that nobody has described.
 pub fn framed(a: A, brief: A, bytes: []const u8, columns: usize, cfg: CsvConfig) !CsvConfig {
     var out = cfg;
@@ -220,23 +262,22 @@ pub fn framed(a: A, brief: A, bytes: []const u8, columns: usize, cfg: CsvConfig)
     defer arena.deinit();
     const nothing = try arena.allocator().alloc(bool, columns);
     @memset(nothing, false);
-    if (cfg.header) {
-        const unread = try arena.allocator().alloc(u32, columns);
-        settleRuns(unread, nothing);
-        var records: Records = .init(bytes, from, bytes.len, cfg.dialect);
-        const none: struct {
-            fn take(_: @This(), _: usize, _: usize, _: scan.Text, _: bool) !void {}
-        } = .{};
-        if (try records.take(brief, unread, none, 1) == 0) return error.MissingHeader;
-        from = records.s.position();
-    }
-    const found = try survey(a, brief, bytes, .{
+    var look_: Look = .{
         .dialect = cfg.dialect,
         .nulls = cfg.nulls,
         .from = from,
         .columns = columns,
         .asked = nothing,
-    });
+    };
+    if (cfg.header) {
+        var into: Types = try .init(arena.allocator(), look_, nothing);
+        into.begin(true);
+        var records: Records = .init(bytes, from, bytes.len, cfg.dialect);
+        if (try records.learn(brief, &into, 1) == 0) return error.MissingHeader;
+        from = records.s.position();
+        look_.from = from;
+    }
+    const found = try survey(a, brief, bytes, look_);
     out.parts = found.parts;
     out.broken = found.broken;
     return out;
@@ -275,84 +316,110 @@ const Surveyor = struct {
         fn after(s: *const Shared, at: usize, inside: u1) usize {
             return scan.recordStart(s.bytes, at, inside == 1, s.look.dialect.quote) orelse s.bytes.len;
         }
+        /// How many records begin from `start` to `end`. The last one ends at `stop`.
+        fn learn(s: *const Shared, into: *Types, start: usize, end: usize, stop: *usize) !usize {
+            // Where all bytes are UTF-8 every field is. No character is cut in two for that.
+            var whole = end;
+            while (whole > start and whole < s.bytes.len and s.bytes[whole] & 0xc0 == 0x80) whole -= 1;
+            var utf8 = std.unicode.utf8ValidateSlice(s.bytes[start..whole]);
+            while (true) {
+                into.begin(utf8);
+                var records: Records = .init(s.bytes, start, end, s.look.dialect);
+                const rows = try records.learn(s.brief, into, std.math.maxInt(usize));
+                stop.* = records.s.position();
+                // How far the last record goes is only known now. What `into` has learned stays right.
+                if (!utf8 or std.unicode.utf8ValidateSlice(s.bytes[whole..@max(whole, stop.*)])) return rows;
+                utf8 = false;
+            }
+        }
     };
 
     fn run(w: *Surveyor) void {
         const s = w.shared;
         var inside: u1 = 0;
         var at: usize = 0;
+        // Whoever has read a part to its end knows where the next one begins.
+        var follows: usize = 0;
+        var start = s.look.from;
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.parts.len) return;
-            const own = s.odd(i);
-            while (at < i) : (at += 1) inside ^= s.odd(at);
-            const start = if (i == 0) s.look.from else s.after(s.bound(i), inside);
-            const end = if (i + 1 == s.parts.len) s.bytes.len else s.after(s.bound(i + 1), inside ^ own);
-            s.parts[i] = .{ .start = start, .end = end, .rows = 0 };
-            if (start == end) continue;
-            // Where all of it is UTF-8 every field is.
-            const utf8 = std.unicode.utf8ValidateSlice(s.bytes[start..end]);
+            if (i != follows) {
+                while (at < i) : (at += 1) inside ^= s.odd(at);
+                start = s.after(s.bound(i), inside);
+            }
+            // A record that begins right at the next bound is the last one of this part, see `after`.
+            const end = @min(s.bound(i + 1) + 1, s.bytes.len);
+            s.parts[i] = .{ .start = start, .end = start, .rows = 0 };
+            follows = i + 1;
+            if (start >= end) continue;
             const into = if (s.bound(i) < s.look.early) &w.early else &w.all;
-            into.begin(utf8);
-            var records: Records = .init(s.bytes, start, end, s.look.dialect);
-            s.parts[i].rows = records.take(s.brief, into.unread, into, std.math.maxInt(usize)) catch |err| {
+            s.parts[i].rows = s.learn(into, start, end, &s.parts[i].end) catch |err| {
                 s.failures[i] = err;
+                follows = s.parts.len;
                 continue;
             };
+            start = s.parts[i].end;
         }
     }
+};
 
-    /// The types of the columns, as far as a worker has seen them.
-    const Types = struct {
-        types: []types.Type,
-        asked: ?[]const bool,
-        /// Whose next value may still change something.
-        reads: []bool,
-        unread: []u32,
-        nulls: []const []const u8,
-        utf8: bool = true,
+/// The types of a file's columns, as far as a worker has seen them.
+const Types = struct {
+    types: []types.Type,
+    asked: ?[]const bool,
+    /// By column: which fields still have to be looked at.
+    seen: []scan.Seen,
+    nulls: []const []const u8,
+    /// Whether a field that is no more than looked past is certain to be UTF-8.
+    utf8: bool = true,
 
-        fn init(a: A, look_: Look, asked: ?[]const bool) !Types {
-            const own: Types = .{
-                // No two workers write to the same line of the cache.
-                .types = try a.alignedAlloc(types.Type, .fromByteUnits(std.atomic.cache_line), look_.columns),
-                .asked = asked,
-                .reads = try a.alloc(bool, look_.columns),
-                .unread = try a.alloc(u32, look_.columns),
-                .nulls = look_.nulls,
-            };
-            @memset(own.types, .{});
-            return own;
-        }
-        fn begin(own: *Types, utf8: bool) void {
-            own.utf8 = utf8;
-            for (own.reads, own.types, 0..) |*reads, its, i| {
-                reads.* = (if (own.asked) |asked| asked[i] else true) and !own.isSettled(its);
-            }
-            settleRuns(own.unread, own.reads);
-        }
-        /// A text stays one, whatever else comes, unless a value isn't even UTF-8.
-        fn isSettled(own: *const Types, its: types.Type) bool {
-            return its.kind == .binary or its.kind == .string and own.utf8;
-        }
-        inline fn take(own: *Types, _: usize, column: usize, text: scan.Text, _: bool) !void {
-            if (isNullValue(text.quoted, text.bytes, own.nulls)) return;
-            const its = &own.types[column];
-            if (its.kind == .int64 and types.isPlainInt(text.bytes)) {
-                if (text.bytes.len <= @min(its.int_digits, its.sig)) return;
-                its.int_digits = @max(its.int_digits, @as(u8, @intCast(text.bytes.len)));
-                its.sig = @max(its.sig, @as(u8, @intCast(text.bytes.len)));
-                return;
-            }
-            const next = its.join(types.classify(text.bytes, own.utf8 or std.unicode.utf8ValidateSlice(text.bytes)));
-            if (std.meta.eql(next, its.*)) return;
-            its.* = next;
-            if (own.isSettled(next)) {
-                own.reads[column] = false;
-                settleRuns(own.unread, own.reads);
-            }
-        }
-    };
+    fn init(a: A, look_: Look, asked: ?[]const bool) !Types {
+        const own: Types = .{
+            // No two workers write to the same line of the cache.
+            .types = try a.alignedAlloc(types.Type, .fromByteUnits(std.atomic.cache_line), look_.columns),
+            .asked = asked,
+            .seen = try a.alignedAlloc(scan.Seen, .fromByteUnits(std.atomic.cache_line), look_.columns),
+            .nulls = look_.nulls,
+        };
+        @memset(own.types, .{});
+        return own;
+    }
+
+    fn begin(own: *Types, utf8: bool) void {
+        own.utf8 = utf8;
+        for (0..own.types.len) |column| own.settle(column);
+    }
+
+    fn settle(own: *Types, column: usize) void {
+        const its = own.types[column];
+        const asked = if (own.asked) |asked| asked[column] else true;
+        own.seen[column] = if (!asked) .{ .at = .quotes } else switch (its.kind) {
+            .binary => .{ .at = .quotes },
+            // A text stays one, whatever else comes, unless a value isn't even UTF-8.
+            .string => .{ .at = if (own.utf8) .quotes else .all },
+            // Only up to 18 digits are certain to fit.
+            .int64 => .{ .at = .numbers, .plain = @min(its.int_digits, its.sig, 18) },
+            .decimal => .{
+                .at = .numbers,
+                .plain = @min(its.int_digits, its.sig),
+                .whole = its.int_digits,
+                .part = its.scale,
+                .digits = its.sig,
+            },
+            else => .{ .at = .all },
+        };
+    }
+
+    inline fn take(own: *Types, column: usize, text: scan.Text) !void {
+        if (own.seen[column].at == .quotes or isNullValue(text.quoted, text.bytes, own.nulls)) return;
+        const its = &own.types[column];
+        const utf8 = own.utf8 or std.unicode.utf8ValidateSlice(text.bytes);
+        const one = types.classifyAs(its.kind, text.bytes, utf8);
+        if (its.holds(one)) return;
+        its.* = its.join(one);
+        own.settle(column);
+    }
 };
 
 /// What a query reads of the records of a file, for all workers.
@@ -409,11 +476,12 @@ pub const Reading = struct {
         for (r.plan.columns, r.leads, columns, 0..) |slot, lead, *column, i| {
             if (lead == i) column.* = try fill.begin(slot, n);
         }
-        for (r.plan.columns, r.leads, columns, 0..) |slot, lead, *column, i| if (lead != i) {
-            column.* = columns[lead];
-            if (slot.wants == .presence) column.data = .{ .boolean = trues(n) };
-        };
         if (try from.take(a, r.unread, &fill, n) != n) return error.CsvFieldCount;
+        for (r.plan.columns, r.leads, columns, 0..) |slot, lead, *column, i| {
+            if (lead != i) column.data = if (slot.wants == .presence) .{ .boolean = trues(n) } else columns[lead].data;
+            const into = fill.into[slot.column.index()];
+            column.valid = if (into.nulls) into.valid else &.{};
+        }
         const keep = try lanesKept(a, r.plan, columns, n, cuts);
         return .{ .tile = .{ .columns = columns, .len = n, .first = first, .keep = keep } };
     }
@@ -439,7 +507,8 @@ const Fill = struct {
     /// By column of the file. Those that aren't read have none.
     into: []Into,
 
-    const Into = struct { valid: []u64, to: To };
+    /// `valid` says that all have a value until one comes that has none.
+    const Into = struct { valid: []u64, nulls: bool = false, to: To };
     /// A lane without a value gets one too: a step may load it along with others, as long as it doesn't go by it.
     const To = union(enum) {
         presence,
@@ -458,7 +527,8 @@ const Fill = struct {
     fn begin(f: *const Fill, slot: C.ReadSlot, n: usize) !C.Column {
         const i = slot.column.index();
         const valid = try f.a.alloc(u64, (n + 63) / 64);
-        @memset(valid, 0);
+        @memset(valid, std.math.maxInt(u64));
+        if (n % 64 != 0) valid[n / 64] = (@as(u64, 1) << @intCast(n % 64)) - 1;
         const its = typeOf(f.reading.schema[i].meaning);
         const to: To, const data: @FieldType(C.Column, "data") = if (slot.wants == .presence)
             .{ .presence, .{ .boolean = trues(n) } }
@@ -494,20 +564,42 @@ const Fill = struct {
         return .{ .valid = valid, .data = data };
     }
 
+    /// A field without quotes, which is most of them. Numbers are the quicker for what stands before them.
+    inline fn plain(f: *const Fill, row: usize, column: usize, start: usize, end: usize) !void {
+        const bytes = f.reading.bytes;
+        if (f.reading.cfg.nulls.len == 0 and start < end) switch (f.into[column].to) {
+            .whole => |x| {
+                x[row] = types.parseIntAt(bytes, start, end) orelse return f.unfit(column);
+                return;
+            },
+            .narrow => |to| {
+                const its = to.its;
+                const x = types.parseDecimalAt(bytes, start, end, its.scale, its.int_digits);
+                to.x[row] = @intCast(x orelse return f.unfit(column));
+                return;
+            },
+            else => {},
+        };
+        return f.take(row, column, .{ .bytes = bytes[start..end], .quoted = false }, false);
+    }
+
     /// `brief`: the text is gone when the next one comes.
-    inline fn take(f: *const Fill, row: usize, column: usize, text: scan.Text, brief: bool) !void {
+    fn take(f: *const Fill, row: usize, column: usize, text: scan.Text, brief: bool) !void {
         const into = &f.into[column];
         const bytes = text.bytes;
-        if (isNullValue(text.quoted, bytes, f.reading.cfg.nulls)) return switch (into.to) {
-            .presence => {},
-            .whole, .date => |x| x[row] = 0,
-            .narrow, .instant => |to| to.x[row] = 0,
-            .wide => |to| to.x[row] = 0,
-            .boolean => |x| x[row] = false,
-            .double => |x| x[row] = 0,
-            .text => |x| x[row] = "",
-        };
-        into.valid[row / 64] |= @as(u64, 1) << @intCast(row % 64);
+        if (isNullValue(text.quoted, bytes, f.reading.cfg.nulls)) {
+            into.nulls = true;
+            into.valid[row / 64] &= ~(@as(u64, 1) << @intCast(row % 64));
+            return switch (into.to) {
+                .presence => {},
+                .whole, .date => |x| x[row] = 0,
+                .narrow, .instant => |to| to.x[row] = 0,
+                .wide => |to| to.x[row] = 0,
+                .boolean => |x| x[row] = false,
+                .double => |x| x[row] = 0,
+                .text => |x| x[row] = "",
+            };
+        }
         switch (into.to) {
             .presence => {},
             .whole => |x| x[row] = types.parseInt(bytes) orelse return f.unfit(column),

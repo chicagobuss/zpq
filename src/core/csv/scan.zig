@@ -130,6 +130,71 @@ pub const Field = struct {
     has_quote: bool,
 };
 
+/// What the fields of a column have been so far, for `Scanner.skim`.
+pub const Seen = struct {
+    /// Which fields to stop at: those with a quote; those that aren't a number as small as the others; or all.
+    at: enum { quotes, numbers, all } = .all,
+    /// How many digits a number without a point has at most. Of one with a point: before it, behind it and in all.
+    plain: u32 = 0,
+    whole: u32 = 0,
+    part: u32 = 0,
+    digits: u32 = 0,
+
+    /// Whether the field from `from` to `end` of a block is one to go past.
+    inline fn passes(seen: *const Seen, marks: *const Marks, quotes: u64, from: u32, end: u32) bool {
+        const mask = (@as(u64, 1) << @intCast(end)) - (@as(u64, 1) << @intCast(from));
+        if (quotes & mask != 0) return false;
+        switch (seen.at) {
+            .quotes => return true,
+            .all => return mask == 0,
+            .numbers => {
+                if (mask == 0) return true;
+                const sign: u32 = @intCast(marks.signs >> @intCast(from) & 1);
+                const first = from + sign;
+                const len = end - first;
+                if (len == 0 or marks.bare >> @intCast(first) & 1 != 0) return false;
+                const odd = mask & marks.strange & ~(marks.signs & @as(u64, 1) << @intCast(from));
+                if (odd == 0) return len <= seen.plain;
+                if (odd & (odd - 1) != 0 or odd & marks.points == 0) return false;
+                const point: u32 = @ctz(odd);
+                // A 0 before the point isn't counted.
+                const zero: u32 = @intCast(marks.zeros >> @intCast(first) & 1);
+                return point > first and end - point -% 2 < seen.part and point - first - zero <= seen.whole and
+                    len - 1 - zero <= seen.digits;
+            },
+        }
+    }
+};
+
+/// What says in a block which fields are numbers.
+pub const Marks = struct {
+    block: usize = std.math.maxInt(usize),
+    /// Bytes that are no digits.
+    strange: u64 = 0,
+    zeros: u64 = 0,
+    points: u64 = 0,
+    signs: u64 = 0,
+    returns: u64 = 0,
+    /// A 0 that no number begins with: a digit comes after it, or a sign before it.
+    bare: u64 = 0,
+
+    fn of(bytes: []const u8, block: usize) Marks {
+        const v: V = bytes[block..][0..64].*;
+        const strange: u64 = @bitCast(v -% @as(V, @splat('0')) > @as(V, @splat(9)));
+        const zeros = eqMask(v, '0');
+        const signs = eqMask(v, '-');
+        return .{
+            .block = block,
+            .strange = strange,
+            .zeros = zeros,
+            .points = eqMask(v, '.'),
+            .signs = signs,
+            .returns = eqMask(v, '\r'),
+            .bare = zeros & (~strange >> 1 | signs << 1),
+        };
+    }
+};
+
 /// Fields of the records in `bytes` from `start` on, in order. The caller decides where to stop (a chunk stops at
 /// the first record that ends at or past its successor's first record) and checks field counts.
 pub const Scanner = struct {
@@ -228,6 +293,45 @@ pub const Scanner = struct {
             s.in_record = !last;
         }
         return k;
+    }
+
+    /// Go past all fields that `seen` has nothing to stop at, from field `column` of a record on, up to the first
+    /// record that begins at `end` or later. Returns how many records ended. What it stops at is left for `next`, as
+    /// are a field longer than a block, the last bytes, and a record with more or fewer fields than there are columns.
+    pub fn skim(s: *Scanner, marks: *Marks, seen: []const Seen, column: *usize, end: usize) usize {
+        var records: usize = 0;
+        if (s.span_quote) return 0;
+        while (true) {
+            if (s.pending == 0 or s.field_start < s.block) {
+                // A field begins outside of quotes, so a block can begin with one. Then no field is cut in two but a
+                // long one.
+                if (s.field_start == s.block or s.field_start + 64 > s.bytes.len) return records;
+                s.block = s.field_start;
+                s.carry = 0;
+                s.load();
+                if (s.pending == 0) return records;
+            }
+            if (s.block + 64 > s.bytes.len) return records;
+            if (marks.block != s.block) marks.* = .of(s.bytes, s.block);
+            var from: u32 = @intCast(s.field_start - s.block);
+            var i = column.*;
+            const stops = while (s.pending != 0) {
+                const bit: u32 = @ctz(s.pending);
+                const last = s.newline_bits >> @intCast(bit) & 1 != 0;
+                if (last != (i + 1 == seen.len)) break true;
+                const returned = last and bit > from and marks.returns >> @intCast(bit - 1) & 1 != 0;
+                if (!seen[i].passes(marks, s.quote_bits, from, bit - @intFromBool(returned))) break true;
+                s.pending &= s.pending - 1;
+                from = bit + 1;
+                i = if (last) 0 else i + 1;
+                records += @intFromBool(last);
+                if (last and s.block + from >= end) break true;
+            } else false;
+            s.field_start = s.block + from;
+            s.in_record = i > 0;
+            column.* = i;
+            if (stops) return records;
+        }
     }
 
     fn atEnd(s: *Scanner) Error!?Field {

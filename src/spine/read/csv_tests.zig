@@ -14,6 +14,10 @@ inline fn times(comptime text: []const u8, comptime n: usize) []const u8 {
     };
 }
 
+fn hasValue(column: C.Column, lane: usize) bool {
+    return column.valid.len == 0 or column.valid[lane / 64] >> @intCast(lane % 64) & 1 == 1;
+}
+
 /// The first tile of a file whose records are in one part.
 fn tileOf(a: std.mem.Allocator, bytes: []const u8, fields: C.Schema, given: CsvConfig, plan: C.ReadPlan) !C.Tile {
     const cfg = try csv.framed(a, t.allocator, bytes, fields.len, given);
@@ -247,8 +251,7 @@ test "spine read: a CSV file has the same types, rows and first error however it
                     try t.expectEqual(from, tile.first);
                     for (0..tile.len) |lane| {
                         for (tile.columns, left.items[row]) |column, text| {
-                            const there = column.valid[lane / 64] >> @intCast(lane % 64) & 1 == 1;
-                            try t.expectEqual(text.quoted or text.bytes.len > 0, there);
+                            try t.expectEqual(text.quoted or text.bytes.len > 0, hasValue(column, lane));
                             try t.expectEqualStrings(text.bytes, column.data.bytes[lane]);
                         }
                         row += 1;
@@ -258,6 +261,117 @@ test "spine read: a CSV file has the same types, rows and first error however it
             }
             try t.expectEqual(left.items.len, row);
         }
+    }
+}
+
+/// A field like others of its column, but now and then one that isn't.
+fn writeField(out: *std.Io.Writer, random: std.Random, usual: usize) !void {
+    const kind = if (random.uintLessThan(u8, 60) == 0) random.uintLessThan(usize, 9) else usual;
+    if (random.uintLessThan(u8, 12) == 0) return;
+    const quoted = random.uintLessThan(u8, 12) == 0;
+    if (quoted) try out.writeByte('"');
+    const digits = random.uintLessThan(u8, 19);
+    const x = random.int(u64) % (std.math.powi(u64, 10, digits) catch unreachable);
+    if (kind < 5 and random.uintLessThan(u8, 6) == 0) try out.writeByte('-');
+    switch (kind) {
+        0 => try out.print("{d}", .{x % 100}),
+        1, 2 => try out.print("{d}", .{x}),
+        3 => try out.print("{d}.{d:0>2}", .{ x % 1000, x / 1000 % 100 }),
+        4 => try out.print("{d}.{d}", .{ x % 100_000, x % 7919 }),
+        5 => try out.print("20{d:0>2}-0{d}-1{d}", .{ x % 100, 1 + x % 9, x % 10 }),
+        6 => for (0..x % 90) |i| {
+            const some = [_][]const u8{ "a", "0", "\u{e9}", "\u{4e16}", ".", " " };
+            try out.writeAll(some[(x >> @intCast(i % 50)) % some.len]);
+        },
+        7 => if (random.uintLessThan(u8, 20) == 0) try out.writeAll("\xffq") else try out.writeAll("\u{1f600}"),
+        else => if (quoted) try out.writeAll("1,\"\"\n,2") else try out.writeAll("007"),
+    }
+    if (quoted) try out.writeByte('"');
+}
+
+test "spine read: a CSV file's columns have the least types of their values, and exactly those values" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    for (0..300) |file| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const columns = random.intRangeAtMost(usize, 1, 7);
+        var usual: [7]usize = undefined;
+        for (&usual) |*one| one.* = random.uintLessThan(usize, 8);
+        const rows = random.uintLessThan(usize, 120);
+        const returns = random.boolean();
+        var written: std.Io.Writer.Allocating = .init(a);
+        const out = &written.writer;
+        for (0..rows) |row| {
+            if (random.uintLessThan(u8, 40) == 0) try out.writeAll(if (returns) "\r\n" else "\n");
+            for (0..columns) |i| {
+                if (i > 0) try out.writeByte(',');
+                try writeField(out, random, usual[i]);
+            }
+            if (row + 1 < rows or random.boolean()) try out.writeAll(if (returns) "\r\n" else "\n");
+        }
+        const text = written.written();
+        errdefer std.debug.print("file {d}, {d} columns:\n{s}\n", .{ file, columns, text });
+
+        var records: std.ArrayList(scan.reference.Record) = .empty;
+        for ((try scan.reference.parse(a, text, .{})).records) |record| {
+            const blank = record.len == 1 and columns > 1;
+            if (!blank) try records.append(a, record);
+        }
+        const wanted = try a.alloc(types.Type, columns);
+        for (wanted, 0..) |*its, i| {
+            its.* = .{};
+            for (records.items) |record| if (record[i].quoted or record[i].bytes.len > 0) {
+                its.* = its.join(types.classify(record[i].bytes, std.unicode.utf8ValidateSlice(record[i].bytes)));
+            };
+            if (its.kind == .string or its.kind == .binary) its.* = .{ .kind = its.kind };
+        }
+        const fields = try a.alloc(C.Field, columns);
+        for (fields, wanted) |*f, its| f.* = .{ .name = "", .meaning = csv.meaningOf(its), .nullable = true };
+        var slots: std.ArrayList(C.ReadSlot) = .empty;
+        for (0..columns) |i| if (random.uintLessThan(u8, 4) > 0) try slots.append(a, .of(@intCast(i)));
+
+        for ([_]usize{ 1, 9, 64, 65, 300, 5000 }) |part| for ([_]usize{ 1, 3 }) |workers| {
+            const look: csv.Look = .{ .from = 0, .columns = columns, .part = part, .workers = workers };
+            const found = try csv.survey(a, t.allocator, text, look);
+            try t.expectEqual(null, found.broken);
+            try t.expectEqualSlices(types.Type, wanted, found.types);
+            if (workers > 1 or slots.items.len == 0) continue;
+            const plan: C.ReadPlan = .{ .source = .of(0), .columns = slots.items };
+            const reading: csv.Reading = try .init(a, text, fields, .{ .parts = found.parts }, plan);
+            var row: usize = 0;
+            for (found.parts) |own| {
+                var at = reading.records(own);
+                var from: usize = 0;
+                while (from < own.rows) {
+                    const tile = (try reading.offer(a, &at, from, own.rows - from, 70, &.{})).tile;
+                    for (tile.columns, slots.items) |column, slot| for (0..tile.len) |lane| {
+                        const i = slot.column.index();
+                        const value = records.items[row + lane][i];
+                        const there = value.quoted or value.bytes.len > 0;
+                        try t.expectEqual(there, hasValue(column, lane));
+                        if (!there) continue;
+                        const its = csv.typeOf(fields[i].meaning);
+                        switch (its.kind) {
+                            .int64 => try t.expectEqual(types.parseInt(value.bytes).?, column.data.int[lane]),
+                            .decimal => {
+                                const data = column.data;
+                                const x: i128 = if (data == .int) data.int[lane] else data.wide[lane];
+                                try t.expectEqual(types.parseDecimal(value.bytes, its.scale, its.int_digits).?, x);
+                            },
+                            .date => try t.expectEqual(types.parseDate(value.bytes).?, column.data.int[lane]),
+                            .float64 => try t.expectEqual(types.parseFloat(value.bytes).?, column.data.double[lane]),
+                            .string, .binary => try t.expectEqualStrings(value.bytes, column.data.bytes[lane]),
+                            else => {},
+                        }
+                    };
+                    row += tile.len;
+                    from += tile.len;
+                }
+            }
+            try t.expectEqual(records.items.len, row);
+        };
     }
 }
 

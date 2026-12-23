@@ -503,7 +503,7 @@ test "spine nested: a field is written as a flat column where it is named, and a
         .{ "SELECT st, id AS st FROM $", error.DuplicateOutputColumn },
         .{ "SELECT max(st) AS m FROM $", error.NestedColumnSelected },
         .{ "SELECT st, (SELECT req FROM $) AS m FROM $", error.NestedColumnSelected },
-        .{ "SELECT id, (SELECT max(k) FROM (SELECT id AS k FROM $) q WHERE k = req.n) AS m FROM $", error.UnsupportedQuery },
+        .{ "SELECT id, (SELECT max(k) FROM (SELECT id AS k FROM $) q WHERE k = req.n) AS m FROM $", error.SubqueryNotSupported },
         .{ "SELECT st, count(*) AS n FROM $ GROUP BY st", error.NestedColumnSelected },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

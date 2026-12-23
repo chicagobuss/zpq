@@ -540,6 +540,8 @@ const Binder = struct {
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
     with: ?*const With = null,
     outer_scope: ?*const OuterScope = null,
+    /// A name inside a subquery was found only in the query around it.
+    reads_outer: bool = false,
     unnamed_select: bool = false,
     /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
     root_columns: ?[]const []const u8 = null,
@@ -559,6 +561,13 @@ const Binder = struct {
 
     fn unquoted(b: *Binder, name: [*:0]const u8) ![]const u8 {
         return tree.unquoted(b.arena, name);
+    }
+
+    /// A subquery for a value reads the query around it where that isn't possible yet.
+    fn correlated(b: *Binder) error{SubqueryNotSupported} {
+        b.reads_outer = true;
+        Diag.set(b.programs.diag, "", .{ .unsupported = .of("A correlated scalar subquery") });
+        return error.SubqueryNotSupported;
     }
 
     fn unsupported(b: *Binder, what: []const u8) error{UnsupportedQuery} {
@@ -1456,6 +1465,7 @@ const Binder = struct {
     // ---- conditions ----
 
     fn whereList(b: *Binder, table: Table, all: []const *Node) !c.RelationId {
+        // Subqueries may put more columns beside those of `table`. Nobody can name them.
         var now = table;
         for (all) |one| {
             const negated = one.kind == lp.LP_EXPR_UNARY_OP and one.u.unary.op == lp.LP_UOP_NOT;
@@ -1464,11 +1474,142 @@ const Binder = struct {
             if (is_subquery) {
                 now.relation = try b.whereOne(now, one);
             } else {
+                for (try b.subqueries(one)) |node| {
+                    b.reads_outer = false;
+                    if (b.bindScalarSubquery(node, now.columns)) |_| continue else |err| if (!b.reads_outer) return err;
+                    // It isn't refused yet, so nothing may say so.
+                    Diag.set(b.programs.diag, "", .none);
+                    now = try b.withValue(now, node);
+                }
                 try b.resolve(one, now.columns, &.{});
                 now.relation = try b.filter(now.relation, one);
             }
         }
-        return now.relation;
+        if (now.columns.len == table.columns.len) return now.relation;
+        const fields = b.schemaOf(now.relation)[0..table.columns.len];
+        const project = try b.arena.alloc(c.ProgramId, fields.len);
+        for (project, 0..) |*program, slot| program.* = try b.programs.column(fields, slot);
+        return b.add(&.{now.relation}, fields, .{ .rows = .{ .project = project } });
+    }
+
+    /// The subqueries in `node` that stand for a value.
+    fn subqueries(b: *Binder, node: *Node) ![]const *Node {
+        const Find = struct {
+            b: *Binder,
+            found: Nodes = .empty,
+            pub fn enter(f: *@This(), one: *Node) !Walk {
+                if (one.kind != lp.LP_EXPR_SUBQUERY) return .children;
+                try f.found.append(f.b.arena, one);
+                return .skip;
+            }
+        };
+        var find: Find = .{ .b = b };
+        try walk(node, &find);
+        return find.found.items;
+    }
+
+    /// `now` with the value beside each row that the subquery `node` has for it, which then stands for that value. What
+    /// the subquery compares its rows with by `=` are keys: its rows are grouped by them, and a row finds its group by a
+    /// LEFT JOIN. So no row is lost or comes twice. The groups hold only the aggregates. The expression around them is
+    /// worked out above the join, where a row without a group has what an aggregate gives for no rows.
+    fn withValue(b: *Binder, now: Table, node: *Node) !Table {
+        const asked: *Node = (try b.parts(node.u.subquery, &.{"select"})).select;
+        if (asked.kind != lp.LP_STMT_SELECT) return b.correlated();
+        const sub = asked.u.select;
+        if (tree.unread(sub, &.{ "result_columns", "from", "where" }) != null or sub.from == null) return b.correlated();
+        const shown = list(sub.result_columns);
+        if (shown.len != 1) return b.correlated();
+        const given: *Node = expression(shown[0]);
+        if (!try b.anyAggregate(&.{given}) or try hasWindow(given) or try hasSubquery(given)) return b.correlated();
+
+        const width = now.columns.len;
+        std.debug.assert(width == b.schemaOf(now.relation).len);
+        var asks: Nodes = .empty;
+        if (sub.where != null) try b.conjuncts(sub.where, &asks);
+        const used = try b.arena.alloc(bool, asks.items.len);
+        @memset(used, false);
+        var inner = try b.fromWithWhere(sub.from, asks.items, used);
+        const names = try std.mem.concat(b.arena, Name, &.{ now.columns, inner.columns });
+        var ties: std.ArrayList([2]*Node) = .empty;
+        for (asks.items, used) |ask, is_used| if (!is_used) {
+            if (try hasSubquery(ask)) return b.correlated();
+            try b.resolveInner(ask, names, width);
+            const reads = try b.slots(ask);
+            if (reads.len == 0 or reads[0] >= width) {
+                inner.relation = try b.filter(inner.relation, try b.shifted(ask, width));
+            } else try ties.append(b.arena, try b.equality(ask, width) orelse return b.correlated());
+        };
+        if (ties.items.len == 0) return b.correlated();
+        const scope: OuterScope = .{ .names = now.columns, .parent = b.outer_scope };
+        b.outer_scope = &scope;
+        defer b.outer_scope = scope.parent;
+        try b.resolve(given, inner.columns, &.{});
+
+        // Both sides of a tie as the join compares them. Two rows whose keys only become equal by that are in one group.
+        const left_keys = try b.arena.alloc(c.ProgramId, ties.items.len);
+        const right_keys = try b.arena.alloc(c.ProgramId, ties.items.len);
+        const keys = try b.arena.alloc(*Node, ties.items.len);
+        const before = b.schemaOf(inner.relation);
+        const fields = try b.arena.alloc(c.Field, before.len + keys.len);
+        const project = try b.arena.alloc(c.ProgramId, fields.len);
+        @memcpy(fields[0..before.len], before);
+        for (project[0..before.len], 0..) |*program, slot| program.* = try b.programs.column(before, slot);
+        for (ties.items, left_keys, keys, before.len..) |tie, *left, *key, slot| {
+            left.*, project[slot] = try b.alignKeys(
+                try b.value(now.relation, tie[0]),
+                try b.value(inner.relation, try b.shifted(tie[1], width)),
+            );
+            fields[slot] = b.programs.of(project[slot]).field;
+            key.* = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            try tree.setSlot(b.arena, key.*, slot);
+        }
+        const keyed = try b.add(&.{inner.relation}, fields, .{ .rows = .{ .project = project } });
+        const grouped = (try b.group(keyed, keys, null, &.{given})).?;
+
+        const groups = b.schemaOf(grouped);
+        const beside = try b.arena.dupe(c.Field, groups);
+        for (beside) |*field| field.nullable = true;
+        for (right_keys, 0..) |*key, slot| key.* = try b.programs.column(groups, slot);
+        try b.besideRows(given, width, groups);
+        node.* = given.*;
+        const unnamed = try b.arena.alloc(Name, groups.len);
+        @memset(unnamed, .{ .column = "", .there = true });
+        return .{
+            .relation = try b.add(
+                &.{ now.relation, grouped },
+                try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(now.relation), beside }),
+                .{ .join = .{ .kind = .left, .left_keys = left_keys, .right_keys = right_keys } },
+            ),
+            .columns = try std.mem.concat(b.arena, Name, &.{ now.columns, unnamed }),
+        };
+    }
+
+    /// `node` reads groups. Now it reads them where they stand beside other rows, from column `at` on. A row without a
+    /// group has a NULL there. That is what an aggregate gives for no rows, but for one that is never NULL: it counts.
+    fn besideRows(b: *Binder, node: *Node, at: usize, groups: c.Schema) !void {
+        const Move = struct {
+            b: *Binder,
+            at: usize,
+            groups: c.Schema,
+            pub fn enter(m: *@This(), one: *Node) !Walk {
+                const slot = slotOf(one) orelse return .children;
+                if (slot >= scalar_slot) return .skip;
+                if (m.groups[slot].nullable) return m.b.becomes(one, m.at + slot);
+                const memory = m.b.programs.parse;
+                const counted: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+                const zero: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_LITERAL_INT) orelse return error.OutOfMemory;
+                try tree.setSlot(m.b.arena, counted, m.at + slot);
+                zero.u = .{ .literal = .{ .value = try m.b.arena.dupeSentinel(u8, "0", 0) } };
+                const args = try m.b.arena.dupe([*c]Node, &.{ counted, zero });
+                one.kind = lp.LP_EXPR_FUNCTION;
+                one.u = .{ .function = std.mem.zeroes(@FieldType(@FieldType(Node, "u"), "function")) };
+                one.u.function.name = try m.b.arena.dupeSentinel(u8, "coalesce", 0);
+                one.u.function.args = .{ .items = args.ptr, .count = 2, .capacity = 2 };
+                return .skip;
+            }
+        };
+        var move: Move = .{ .b = b, .at = at, .groups = groups };
+        try walk(node, &move);
     }
 
     /// One condition of a WHERE. A subquery in it is a join that keeps or drops rows and adds no column.
@@ -2514,12 +2655,12 @@ const Binder = struct {
                     const hit = outer_lookup.find(node) catch |err| {
                         l.b.programs.diag = saved_diag;
                         return switch (err) {
-                            error.AmbiguousColumn, error.NestedColumnSelected => l.b.unsupported("A correlated scalar subquery"),
+                            error.AmbiguousColumn, error.NestedColumnSelected => l.b.correlated(),
                             else => err,
                         };
                     };
                     l.b.programs.diag = saved_diag;
-                    if (hit != null) return l.b.unsupported("A correlated scalar subquery");
+                    if (hit != null) return l.b.correlated();
                 }
                 return l.unknown(node);
             };

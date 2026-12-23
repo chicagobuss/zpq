@@ -1,0 +1,95 @@
+//! Subqueries that give one value and read the query around them.
+const std = @import("std");
+const files = @import("join_order_tests.zig");
+const t = std.testing;
+
+/// A key of 0 stands for NULL. Of the subquery's table, key 1 has 20 and key 2 has 10 and 40. Nothing has key 3.
+const o: files.Table = .{ .name = "o", .k = &.{ 1, 2, 2, 0, 3 }, .v = &.{ 5, 10, 30, 7, 9 } };
+const s: files.Table = .{ .name = "s", .k = &.{ 2, 1, 2, 0 }, .v = &.{ 10, 20, 40, 100 } };
+const most = std.math.maxInt(i64);
+
+/// Which `v` of `o` this condition leaves, in this order.
+fn expectLeft(comptime where: []const u8, want: []const i64) !void {
+    errdefer std.debug.print("{s}\n", .{where});
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    for (want) |v| try out.print("{{\"v\":{d}}}\n", .{v});
+    try files.expect(&.{ o, s }, "SELECT o.v FROM $o WHERE " ++ where, out.buffered());
+}
+
+test "correlated subquery: a row has its key's value, and without one what an aggregate gives for no rows" {
+    const avg = "(SELECT avg(s.v) FROM $s WHERE s.k = o.k)";
+    try expectLeft("o.v < " ++ avg, &.{ 5, 10 });
+    try expectLeft("NOT (o.v < " ++ avg ++ ")", &.{30});
+    try expectLeft("o.k = 3 OR o.v < " ++ avg, &.{ 5, 10, 9 });
+    try expectLeft(avg ++ " IS NULL", &.{ 7, 9 });
+    try expectLeft("coalesce(" ++ avg ++ ", 0) = 0", &.{ 7, 9 });
+    try expectLeft("(SELECT coalesce(max(s.v) - min(s.v), -1) FROM $s WHERE s.k = o.k) = -1", &.{ 7, 9 });
+    // No rows are 0 rows, and that goes into the expression around the count.
+    try expectLeft("(SELECT count(*) FROM $s WHERE s.k = o.k) = 0", &.{ 7, 9 });
+    try expectLeft("(SELECT count(*) + 1 FROM $s WHERE s.k = o.k) = 1", &.{ 7, 9 });
+    try expectLeft("(SELECT count(s.v) FROM $s WHERE s.k = o.k AND s.v > 10) = 1", &.{ 5, 10, 30 });
+    // The equality can stand the other way round and on expressions, and there can be several.
+    try expectLeft("o.v < (SELECT sum(s.v) FROM $s WHERE o.k + 1 = s.k AND s.v > 5)", &.{5});
+    try expectLeft("(SELECT max(s.v) FROM $s WHERE s.k = o.k AND s.v = o.v) = o.v", &.{10});
+}
+
+test "correlated subquery: several, in another subquery, and beside other conditions" {
+    const avg = "(SELECT avg(s.v) FROM $s WHERE s.k = o.k)";
+    try expectLeft("o.v < " ++ avg ++ " AND (SELECT count(*) FROM $s WHERE s.k = o.k) = 2 AND o.v > 1", &.{10});
+    try expectLeft("o.v + 0.0 BETWEEN (SELECT min(s.v) FROM $s WHERE s.k = o.k) AND " ++ avg, &.{10});
+    try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v > (SELECT max(o.v) FROM $o WHERE o.k = s.k))", &.{ 5, 10, 30 });
+    try expectLeft("o.v >= (SELECT min(s.v) FROM $s) AND o.v < " ++ avg, &.{10});
+    try expectLeft("EXISTS (SELECT 1 FROM $s WHERE s.k = o.k AND s.v > 20) AND o.v < " ++ avg, &.{10});
+    // Nobody sees the columns that stand beside the rows meanwhile.
+    try files.expect(&.{ o, s }, "SELECT * FROM $o WHERE o.v < " ++ avg, "{\"k\":1,\"v\":5}\n{\"k\":2,\"v\":10}\n");
+    try files.expect(&.{ o, s }, "SELECT k, count(*) AS n FROM $o WHERE " ++ avg ++ " > 0 GROUP BY k ORDER BY k", "{\"k\":1,\"n\":1}\n{\"k\":2,\"n\":2}\n");
+    // A table that an outer join fills with NULLs has no key there.
+    try files.expect(
+        &.{ o, s },
+        "SELECT o.v FROM $o LEFT JOIN $s ON o.k = s.k AND s.v > 15 WHERE (SELECT count(*) FROM (SELECT k FROM $o) AS x WHERE x.k = s.k) = 0",
+        "{\"v\":7}\n{\"v\":9}\n",
+    );
+}
+
+test "correlated subquery: what fails is what the rows ask for" {
+    // Key 1 has only one value, so the expression can't be worked out for it. Whether that matters goes by the rows.
+    const spread = "SELECT o.v FROM $o WHERE (SELECT 60 // (max(s.v) - min(s.v)) FROM $s WHERE s.k = o.k) = 2";
+    try files.expect(&.{ .{ .name = "o", .k = &.{ 3, 2 }, .v = &.{ 1, 4 } }, s }, spread, "{\"v\":4}\n");
+    try files.expectFailure(&.{ o, s }, spread, error.DivisionByZero);
+    // The rest of the condition is worked out for a row without a group too.
+    const last: files.Table = .{ .name = "o", .k = &.{3}, .v = &.{most} };
+    try files.expectFailure(&.{ last, s }, "SELECT o.v FROM $o WHERE o.v * 2 < (SELECT max(s.v) FROM $s WHERE s.k = o.k)", error.IntegerOverflowMul);
+}
+
+test "correlated subquery: the rows come in the order they have without it" {
+    // The larger file is read, though a filter leaves less of it. The subquery's table is larger still.
+    const a: files.Table = .{ .name = "a", .k = &.{ 1, 2 }, .v = &.{ 1, 1 } };
+    const b: files.Table = .{ .name = "b", .k = &.{ 2, 1, 3 }, .v = &.{ 1, 1, 99 } };
+    const all = "SELECT a.k FROM $a JOIN $b ON a.k = b.k WHERE b.v < 50";
+    for ([_][]const u8{ "", " AND b.v < (SELECT sum(s.v) FROM $s WHERE s.k = a.k)", " AND b.v < (SELECT sum(s.v) FROM $s WHERE s.k = b.k)" }) |more| {
+        const sql = try std.mem.concat(t.allocator, u8, &.{ all, more, " LIMIT 1" });
+        defer t.allocator.free(sql);
+        try files.expect(&.{ a, b, s }, sql, "{\"k\":2}\n");
+    }
+}
+
+test "correlated subquery: refused by name where it isn't possible yet" {
+    for ([_][]const u8{
+        "SELECT o.v, (SELECT max(s.v) FROM $s WHERE s.k = o.k) AS m FROM $o",
+        "SELECT o.k FROM $o GROUP BY o.k HAVING (SELECT max(s.v) FROM $s WHERE s.k = o.k) > 1",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT s.v FROM $s WHERE s.k = o.k)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k < o.k)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) + o.v FROM $s WHERE s.k = o.k)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k AND o.v > 1)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k GROUP BY s.k)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k HAVING count(*) > 0)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k ORDER BY 1)",
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k LIMIT 1)",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectError(error.SubqueryNotSupported, files.expect(&.{ o, s }, sql, ""));
+    }
+    // A name that nobody has is still unknown.
+    try t.expectError(error.UnknownColumn, files.expect(&.{ o, s }, "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.w) FROM $s WHERE s.k = o.k)", ""));
+}

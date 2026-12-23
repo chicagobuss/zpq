@@ -3947,13 +3947,19 @@ test "plan: uncorrelated scalar subqueries bind typed slots, show in explain, an
     {
         var diag: Diag = .{};
         var p1: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
-        try t.expectError(error.UnsupportedQuery, bind.bind(aa, &p1, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k = t.a)", .{}));
+        try t.expectError(error.SubqueryNotSupported, bind.bind(aa, &p1, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k < t.a)", .{}));
         try t.expect(std.mem.indexOf(u8, diag.detail.unsupported.get(), "correlated") != null);
 
         diag = .{};
         var p2: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
-        try t.expectError(error.UnsupportedQuery, bind.bind(aa, &p2, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k = a)", .{}));
+        try t.expectError(error.SubqueryNotSupported, bind.bind(aa, &p2, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k < a)", .{}));
         try t.expect(std.mem.indexOf(u8, diag.detail.unsupported.get(), "correlated") != null);
+
+        // One whose rows are found by `=` is answered, and leaves no word of a refusal.
+        diag = .{};
+        var p6: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };
+        _ = try bind.bind(aa, &p6, .{ .describe = describe }, "SELECT a FROM t WHERE a > (SELECT max(k) FROM dim WHERE k = t.a)", .{});
+        try t.expect(diag.detail == .none);
 
         diag = .{};
         var p3: Programs = .{ .arena = aa, .parse = parse, .diag = &diag };

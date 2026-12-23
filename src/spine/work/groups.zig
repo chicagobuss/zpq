@@ -495,10 +495,11 @@ pub const Part = struct {
         part: *Part,
         keys: []const c.Column,
         input: c.Tile,
-        lanes: []const u32,
+        some: rows.Lanes,
         hashes: []const u64,
         groups: []u32,
     ) !void {
+        const lanes = some.each;
         var buffer: [rows.block]bool = undefined;
         const found = buffer[0..lanes.len];
         @memset(found, false);
@@ -528,7 +529,7 @@ pub const Part = struct {
             const row: Lent = .{ .row = .{ .columns = keys, .lane = lane } };
             group.* = try part.find(row, hash, try input.position(lane));
         };
-        if (lanes.len > 0 and (try input.position(lanes[0])).before(part.latest)) {
+        if ((try input.position(lanes[0])).before(part.latest)) {
             for (lanes, groups) |lane, group| part.beginsBy(group, try input.position(lane));
         }
     }
@@ -613,14 +614,19 @@ pub const Part = struct {
     const Field = struct {
         first: [*]u64,
         words: usize,
+        /// Of all groups together.
+        end: usize,
 
         inline fn in(f: Field, group: usize) [*]u64 {
+            // A number of another part's group would write into memory that belongs to somebody else.
+            if (std.debug.runtime_safety) std.debug.assert((group + 1) * f.words <= f.end);
             return f.first + group * f.words;
         }
     };
 
     inline fn field(part: *const Part, place: Layout.Words) Field {
-        return .{ .first = part.records[place.record].items.ptr + place.at, .words = part.layout.words[place.record] };
+        const all = part.records[place.record].items;
+        return .{ .first = all.ptr + place.at, .words = part.layout.words[place.record], .end = all.len };
     }
 
     /// Room for one more group, and its records: the key, and totals of nothing.
@@ -719,8 +725,8 @@ pub const Part = struct {
         return @ptrCast(part.field(part.layout.totals[which].in).in(group));
     }
 
-    /// Lane `lanes[i]` of `arg` goes to one total of group `groups[i]`. Without an argument every row counts.
-    pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: []const u32, arg: ?c.Column) !void {
+    /// Each lane of `arg` goes to one total of its group. Without an argument every row counts.
+    pub fn fold(part: *Part, which: usize, groups: []const u32, lanes: rows.Lanes, arg: ?c.Column) !void {
         const own = part.layout.totals[which];
         const kept = part.field(own.in);
         switch (own.keep) {
@@ -728,7 +734,7 @@ pub const Part = struct {
                 const Total = totals_of.Of(keep);
                 const values: rows.Values(Total.Arg) = .of(arg orelse .{ .data = .omitted });
                 switch (values) {
-                    inline else => |from| for (groups, lanes) |group, lane| if (rows.valid(from.valid, lane)) {
+                    inline else => |from| for (groups, lanes.each) |group, lane| if (rows.valid(from.valid, lane)) {
                         const into: *Total = @ptrCast(kept.in(group));
                         try into.add(part.a, from.at(lane));
                     },
@@ -738,21 +744,19 @@ pub const Part = struct {
     }
 
     /// The same with one group for all lanes, of which there are some and at most a block.
-    pub fn foldInto(part: *Part, which: usize, group: usize, lanes: []const u32, arg: ?c.Column) !void {
+    pub fn foldInto(part: *Part, which: usize, group: usize, lanes: rows.Lanes, arg: ?c.Column) !void {
         switch (part.layout.totals[which].keep) {
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 const values: rows.Values(Arg) = .of(arg orelse .{ .data = .omitted });
                 const kept = part.total(keep, which, group);
-                const first = lanes[0];
-                const together = lanes[lanes.len - 1] - first + 1 == lanes.len;
-                if (Arg != void and together and values == .plain and values.plain.valid.len == 0) {
-                    return kept.addAll(part.a, values.plain.values[first..][0..lanes.len]);
+                if (Arg != void and lanes.run and values == .plain and values.plain.valid.len == 0) {
+                    return kept.addAll(part.a, values.plain.values[lanes.each[0]..][0..lanes.each.len]);
                 }
                 var buffer: [rows.block]Arg = undefined;
                 var n: usize = 0;
                 switch (values) {
-                    inline else => |from| for (lanes) |lane| if (rows.valid(from.valid, lane)) {
+                    inline else => |from| for (lanes.each) |lane| if (rows.valid(from.valid, lane)) {
                         buffer[n] = from.at(lane);
                         n += 1;
                     },
@@ -768,28 +772,28 @@ pub const Part = struct {
         part: *Part,
         ds_idx: usize,
         groups: ?[]const u32,
-        lanes: []const u32,
+        lanes: rows.Lanes,
         arg: c.Column,
     ) !void {
         var lane_buf: [rows.block]u32 = undefined;
         var group_buf: [rows.block]u32 = undefined;
-        var eff_lanes: []const u32 = lanes;
+        var eff_lanes = lanes;
         var eff_groups: ?[]const u32 = groups;
         if (arg.valid.len > 0) {
             var m: usize = 0;
-            for (lanes, 0..) |lane, i| if (rows.valid(arg.valid, lane)) {
+            for (lanes.each, 0..) |lane, i| if (rows.valid(arg.valid, lane)) {
                 lane_buf[m] = lane;
                 if (groups) |gs| group_buf[m] = gs[i];
                 m += 1;
             };
             if (m == 0) return;
-            eff_lanes = lane_buf[0..m];
+            eff_lanes = .of(lane_buf[0..m]);
             eff_groups = if (groups != null) group_buf[0..m] else null;
         }
         var hash_buf: [rows.block]u64 = undefined;
-        const val_hashes = hash_buf[0..eff_lanes.len];
+        const val_hashes = hash_buf[0..eff_lanes.each.len];
         const cols: [1]c.Column = .{arg};
-        rows.hash(.{ .columns = &cols }, .{ .lanes = eff_lanes }, .equal, val_hashes, null);
+        rows.hash(.{ .columns = &cols }, eff_lanes.indices(), .equal, val_hashes, null);
         try part.ensureDistinct();
         const spec = part.layout.distinct[ds_idx];
         const ds = &part.distinct[ds_idx];
@@ -797,8 +801,9 @@ pub const Part = struct {
             inline else => |lane| {
                 const values: rows.Values(rows.Of(lane)) = .of(arg);
                 switch (values) {
-                    inline else => |from| for (eff_lanes, val_hashes, 0..) |at, vh, i| {
+                    inline else => |from| for (eff_lanes.each, val_hashes, 0..) |at, vh, i| {
                         const group: u32 = if (eff_groups) |gs| gs[i] else 0;
+                        std.debug.assert(group < part.len());
                         const x = from.at(at);
                         if (try ds.insert(part.a, lane, group, x, vh)) {
                             // Pass the canonicalized value that `DistinctSet` stored (e.g. +0.0 for -0.0) so

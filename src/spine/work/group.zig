@@ -70,11 +70,6 @@ pub fn start(
     return stage.running(Group, s);
 }
 
-/// The same lanes for whoever is faster with a range.
-fn lanesOf(input: c.Tile, lanes: []const u32) rows.Indices {
-    return if (input.keep.len == 0) .{ .range = .{ .start = lanes[0], .len = lanes.len } } else .{ .lanes = lanes };
-}
-
 const Group = struct {
     const Reply = stage.Reply(@This());
     plan: c.GroupPlan,
@@ -181,7 +176,7 @@ const Group = struct {
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             while (rows.nextBlock(left, &from, &buffer)) |lanes| {
-                _ = try left.position(lanes[lanes.len - 1]); // the largest, so none of the others overflows either
+                _ = try left.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
                 if (keys.len == 0) {
                     try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
                     const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
@@ -192,7 +187,7 @@ const Group = struct {
                     continue;
                 }
                 var room: [rows.block]u32 = undefined;
-                const groups = room[0..lanes.len];
+                const groups = room[0..lanes.each.len];
                 try w.find(by_code, keys, left, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
@@ -256,20 +251,21 @@ const Group = struct {
             const waiting = try a.alloc(u32, s.locks.len);
             var from = first;
             while (rows.nextBlock(input, &from, lanes)) |some| {
-                _ = try input.position(some[some.len - 1]);
+                _ = try input.position(some.each[some.each.len - 1]);
+                const theirs = hashes[0..some.each.len];
                 if (codes) |known|
-                    known.hashAll(keys[0], input, some, hashes[0..some.len])
+                    known.hashAll(keys[0], some, theirs)
                 else
-                    rows.hash(.{ .columns = keys }, lanesOf(input, some), .equal, hashes[0..some.len], null);
+                    rows.hash(.{ .columns = keys }, some.indices(), .equal, theirs, null);
                 @memset(ends, 0);
-                for (hashes[0..some.len]) |hash| ends[Part.shareOf(hash, ends.len)] += 1;
+                for (theirs) |hash| ends[Part.shareOf(hash, ends.len)] += 1;
                 var begin: u32 = 0;
                 for (ends) |*end| {
                     const n = end.*;
                     end.* = begin; // which moves to the end while the share fills
                     begin += n;
                 }
-                for (some, hashes[0..some.len]) |lane, hash| {
+                for (some.each, theirs) |lane, hash| {
                     const end = &ends[Part.shareOf(hash, ends.len)];
                     sorted_lanes[end.*] = lane;
                     sorted_hashes[end.*] = hash;
@@ -309,7 +305,7 @@ const Group = struct {
             by_code: bool,
             keys: []const c.Column,
             input: c.Tile,
-            lanes: []const u32,
+            lanes: rows.Lanes,
             groups: []u32,
         ) !void {
             if (by_code) if (w.codes) |*codes| {
@@ -318,8 +314,8 @@ const Group = struct {
                 w.codes = null;
             };
             var room: [rows.block]u64 = undefined;
-            const hashes = room[0..lanes.len];
-            rows.hash(.{ .columns = keys }, lanesOf(input, lanes), .equal, hashes, null);
+            const hashes = room[0..lanes.each.len];
+            rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes, null);
             try w.own.findAll(keys, input, lanes, hashes, groups);
         }
 
@@ -392,12 +388,13 @@ const Group = struct {
             const to = @min(lanes.len, from + rows.block);
             var room: [rows.block]u32 = undefined;
             const groups = room[0 .. to - from];
+            const some: rows.Lanes = .of(lanes[from..to]);
             // With one key there is no grid that could become too large.
             if (codes) |known|
-                std.debug.assert(try known.findAll(part, keys, input, lanes[from..to], groups))
+                std.debug.assert(try known.findAll(part, keys, input, some, groups))
             else
-                try part.findAll(keys, input, lanes[from..to], hashes[from..to], groups);
-            try s.foldBlock(part, groups, lanes[from..to], args, filter_keeps);
+                try part.findAll(keys, input, some, hashes[from..to], groups);
+            try s.foldBlock(part, groups, some, args, filter_keeps);
         }
     }
 
@@ -405,7 +402,7 @@ const Group = struct {
         s: *const Group,
         part: *Part,
         groups: ?[]const u32,
-        lanes: []const u32,
+        lanes: rows.Lanes,
         args: []const ?c.Column,
         filter_keeps: []const []const u64,
     ) !void {
@@ -431,13 +428,13 @@ const Group = struct {
     fn applyMask(
         mask: []const u64,
         groups: ?[]const u32,
-        lanes: []const u32,
+        lanes: rows.Lanes,
         group_buf: *[rows.block]u32,
         lane_buf: *[rows.block]u32,
-    ) ?struct { groups: ?[]const u32, lanes: []const u32 } {
+    ) ?struct { groups: ?[]const u32, lanes: rows.Lanes } {
         if (mask.len == 0) return .{ .groups = groups, .lanes = lanes };
         var n: usize = 0;
-        for (lanes, 0..) |lane, i| if (c.isSet(mask, lane)) {
+        for (lanes.each, 0..) |lane, i| if (c.isSet(mask, lane)) {
             lane_buf[n] = lane;
             if (groups) |gs| group_buf[n] = gs[i];
             n += 1;
@@ -445,7 +442,7 @@ const Group = struct {
         if (n == 0) return null;
         return .{
             .groups = if (groups != null) group_buf[0..n] else null,
-            .lanes = lane_buf[0..n],
+            .lanes = .of(lane_buf[0..n]),
         };
     }
 

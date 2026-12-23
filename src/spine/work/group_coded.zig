@@ -147,7 +147,7 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         var from: usize = 0;
         while (rows.nextBlock(input, &from, &lanes_buffer)) |lanes| {
-            const places = placesOf(key, known.by_code, input, lanes, &buffer);
+            const places = placesOf(key, known.by_code, lanes, &buffer);
             var first = false;
             for (places) |place| {
                 const n = known.counts[place];
@@ -155,7 +155,7 @@ pub const Codes = struct {
                 known.counts[place] = n + 1;
             }
             // A group that isn't known has no count to begin with, so it is among these.
-            if (first) for (places, lanes) |place, lane| if (known.by_code[place] == 0) {
+            if (first) for (places, lanes.each) |place, lane| if (known.by_code[place] == 0) {
                 known.counts[place] -= 1;
                 others[lane >> 6] |= @as(u64, 1) << @truncate(lane);
                 any = true;
@@ -177,13 +177,13 @@ pub const Codes = struct {
     }
 
     /// The hashes of some rows' only key.
-    pub fn hashAll(codes: *const Codes, key: c.Column, input: c.Tile, lanes: []const u32, out: []u64) void {
+    pub fn hashAll(codes: *const Codes, key: c.Column, lanes: rows.Lanes, out: []u64) void {
         const known = &codes.known[0];
         var buffer: [rows.block]u32 = undefined;
         var from: usize = 0;
-        while (from < lanes.len) : (from += rows.block) {
-            const some = lanes[from..@min(lanes.len, from + rows.block)];
-            const places = placesOf(key, known.by_code, input, some, &buffer);
+        while (from < lanes.each.len) : (from += rows.block) {
+            const some = lanes.each[from..@min(lanes.each.len, from + rows.block)];
+            const places = placesOf(key, known.by_code, .of(some), &buffer);
             for (places, out[from..][0..some.len]) |place, *hash| hash.* = known.hashes[place];
         }
     }
@@ -195,28 +195,28 @@ pub const Codes = struct {
         part: *Part,
         keys: []const c.Column,
         input: c.Tile,
-        lanes: []const u32,
+        lanes: rows.Lanes,
         groups: []u32,
     ) !bool {
         var buffer: [rows.block]u32 = undefined;
         if (keys.len == 1) {
             const by_code = codes.known[0].by_code;
-            try lookUp(by_code, placesOf(keys[0], by_code, input, lanes, &buffer), part, keys, input, lanes, groups);
+            try lookUp(by_code, placesOf(keys[0], by_code, lanes, &buffer), part, keys, input, lanes, groups);
             return true;
         }
         var numbers: [most_keys][rows.block]u32 = undefined;
         var fits = true;
         for (keys, codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |key, *number, known, *into, i| {
-            const places = placesOf(key, known.by_code, input, lanes, &buffer);
-            try lookUp(known.by_code, places, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.len]);
+            const places = placesOf(key, known.by_code, lanes, &buffer);
+            try lookUp(known.by_code, places, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.each.len]);
             fits = fits and number.values.len() <= number.side;
         }
         if (!fits and !try codes.widen(input.len)) return false;
-        const places = buffer[0..lanes.len];
-        @memcpy(places, numbers[0][0..lanes.len]);
+        const places = buffer[0..lanes.each.len];
+        @memcpy(places, numbers[0][0..lanes.each.len]);
         for (codes.numbers[1..], numbers[1..keys.len]) |number, *more| {
             const side: u32 = @intCast(number.side);
-            for (places, more[0..lanes.len]) |*place, n| place.* = place.* * side + n;
+            for (places, more[0..lanes.each.len]) |*place, n| place.* = place.* * side + n;
         }
         try lookUp(codes.grid, places, part, keys, input, lanes, groups);
         return true;
@@ -237,19 +237,13 @@ pub const Codes = struct {
         return true;
     }
 
-    /// Each lane's code. A key without NULLs in a tile that is kept whole has them already.
-    fn placesOf(
-        key: c.Column,
-        by_code: []const u32,
-        input: c.Tile,
-        lanes: []const u32,
-        buffer: *[rows.block]u32,
-    ) []const u32 {
+    /// Each lane's code. Where the key has no NULLs and the lanes follow one another, they stand in the column like that.
+    fn placesOf(key: c.Column, by_code: []const u32, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
         const codes = key.data.dictionary.codes;
-        if (key.valid.len == 0 and input.keep.len == 0) return codes[lanes[0]..][0..lanes.len];
+        if (key.valid.len == 0 and lanes.run) return codes[lanes.each[0]..][0..lanes.each.len];
         const none: u32 = @intCast(by_code.len - 1);
-        const places = buffer[0..lanes.len];
-        for (places, lanes) |*place, lane| place.* = if (rows.valid(key.valid, lane)) codes[lane] else none;
+        const places = buffer[0..lanes.each.len];
+        for (places, lanes.each) |*place, lane| place.* = if (rows.valid(key.valid, lane)) codes[lane] else none;
         return places;
     }
 };
@@ -261,7 +255,7 @@ fn lookUp(
     part: *Part,
     keys: []const c.Column,
     input: c.Tile,
-    lanes: []const u32,
+    lanes: rows.Lanes,
     out: []u32,
 ) !void {
     var missing: u32 = 0;
@@ -275,7 +269,7 @@ fn lookUp(
     var new_places: [rows.block]u32 = undefined;
     var new_lanes: [rows.block]u32 = undefined;
     var n: usize = 0;
-    for (places, lanes) |place, lane| if (known[place] == 0) {
+    for (places, lanes.each) |place, lane| if (known[place] == 0) {
         known[place] = std.math.maxInt(u32); // so that a second row doesn't ask for it too
         new_places[n] = place;
         new_lanes[n] = lane;
@@ -283,8 +277,9 @@ fn lookUp(
     };
     var hashes: [rows.block]u64 = undefined;
     var found: [rows.block]u32 = undefined;
-    rows.hash(.{ .columns = keys }, .{ .lanes = new_lanes[0..n] }, .equal, hashes[0..n], null);
-    try part.findAll(keys, input, new_lanes[0..n], hashes[0..n], found[0..n]);
+    const new: rows.Lanes = .of(new_lanes[0..n]);
+    rows.hash(.{ .columns = keys }, new.indices(), .equal, hashes[0..n], null);
+    try part.findAll(keys, input, new, hashes[0..n], found[0..n]);
     for (new_places[0..n], found[0..n]) |place, number| known[place] = number + 1;
     for (places, out) |place, *number| number.* = known[place] - 1;
 }

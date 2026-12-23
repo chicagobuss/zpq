@@ -138,6 +138,25 @@ pub const Indices = union(enum) {
     }
 };
 
+/// Some rows of a tile, at least one, in ascending order. Whoever works on rows is given these and not a bare list, so
+/// that nobody has to guess from the tile whether they follow one another: they don't once they are sorted by something.
+pub const Lanes = struct {
+    each: []const u32,
+    /// Whether none is left out between the first and the last.
+    run: bool,
+
+    pub fn of(each: []const u32) Lanes {
+        if (std.debug.runtime_safety) for (each[0 .. each.len - 1], each[1..]) |one, next| std.debug.assert(one < next);
+        return .{ .each = each, .run = each[each.len - 1] - each[0] == each.len - 1 };
+    }
+
+    /// The same rows, as a range if they are one.
+    pub fn indices(lanes: Lanes) Indices {
+        if (!lanes.run) return .{ .lanes = lanes.each };
+        return .{ .range = .{ .start = lanes.each[0], .len = lanes.each.len } };
+    }
+};
+
 pub const Gather = struct {
     segment: u64 = 0,
     first: u64 = 0,
@@ -709,7 +728,7 @@ pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: 
 }
 
 /// The next kept rows of a tile from `from` on, at most a block of them.
-pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?[]const u32 {
+pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
     var n: usize = 0;
     if (input.keep.len == 0) {
         n = @min(buffer.len, input.len - from.*);
@@ -719,7 +738,7 @@ pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?[]const u32 {
         buffer[n] = @intCast(from.*);
         n += @intFromBool(valid(input.keep, from.*));
     }
-    return if (n > 0) buffer[0..n] else null;
+    return if (n > 0) .of(buffer[0..n]) else null;
 }
 
 /// What a key of one column has as its hash where it is NULL.

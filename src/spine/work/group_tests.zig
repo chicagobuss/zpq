@@ -44,7 +44,8 @@ fn setBit(bits: []u64, i: usize) void {
 }
 
 /// Some rows as one tile, with a dictionary of their own for the names, and in every other segment for the sizes too.
-/// The bytes are gone once `scratch` is.
+/// As from a reader, no bits come with a column without NULLs or with a tile that is kept whole. The bytes are gone once
+/// `scratch` is.
 fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u64) !c.Tile {
     const n = input.len;
     const words = wordCount(n);
@@ -72,17 +73,25 @@ fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u
     }
     // Tiles of a segment have the same one, so it can have a name. Every segment uses the same name.
     const id: ?u64 = if (segment % 3 == 0) null else 5;
+    var given: [4][]const u64 = undefined;
+    for (&given, 0..) |*some, k| {
+        some.* = valid[k * words ..][0..words];
+        const all = for (0..n) |i| {
+            if (!c.isSet(some.*, i)) break false;
+        } else true;
+        if (all) some.* = &.{};
+    }
     const texts: c.Dictionary = .{ .values = .{ .bytes = values }, .codes = codes, .id = id };
     const columns = try scratch.dupe(c.Column, &.{
-        .{ .valid = valid[0..words], .data = .{ .dictionary = texts } },
-        .{ .valid = valid[words..][0..words], .data = if (segment % 2 == 0)
+        .{ .valid = given[0], .data = .{ .dictionary = texts } },
+        .{ .valid = given[1], .data = if (segment % 2 == 0)
             .{ .dictionary = .{ .values = .{ .double = &sizes_of }, .codes = size_codes, .id = id } }
         else
             .{ .double = sizes } },
-        .{ .valid = valid[2 * words ..][0..words], .data = .{ .int = v } },
+        .{ .valid = given[2], .data = .{ .int = v } },
         .{ .data = .{ .double = d } },
     });
-    return .{ .columns = columns, .len = n, .segment = segment, .first = first, .keep = valid[3 * words ..][0..words] };
+    return .{ .columns = columns, .len = n, .segment = segment, .first = first, .keep = given[3] };
 }
 
 /// Feed segments of up to `per` rows to the workers, each worker's own in order, and seal.
@@ -141,12 +150,22 @@ fn sameKey(a: Row, b: Row, keys: usize) bool {
 test "groups come in order of first appearance with the same totals for any number of workers" {
     var prng = std.Random.DefaultPrng.init(3);
     const random = prng.random();
-    var input: [5000]Row = undefined;
-    for (&input) |*row| row.* = randomRow(random, true);
+    var some_left_out: [5000]Row = undefined;
+    for (&some_left_out) |*row| row.* = randomRow(random, true);
+    var all_there = some_left_out;
+    for (&all_there) |*row| row.* = .{
+        .name = row.name orelse 0,
+        .size = row.size orelse 0,
+        .v = row.v orelse 0,
+        .d = row.d,
+        .kept = true,
+    };
     // The last size makes two tiles of three blocks each.
     const sizes = [_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 64, 1 }, .{ 600, 7 }, .{ 600, 100 }, .{ 5000, 5000 } };
     const all_steps = [_]c.Step{ by(2, .general), by(2, .coded), by(1, .general), by(1, .coded) };
-    for (all_steps) |step| for (sizes) |size| for ([_]usize{ 1, 2, 3, 8 }) |workers| for (0..3) |much| {
+    for ([_][]const Row{ &some_left_out, &all_there }) |input| for (all_steps) |step| for (sizes) |size| for ([_]usize{
+        1, 2, 3, 8,
+    }) |workers| for (0..3) |much| {
         const n, const per = size;
         // With little memory the workers have their groups in common after the first block of rows, else never. In
         // between there is room for what a worker then knows of each name's code, and NULL's: its group and its hash.
@@ -340,14 +359,17 @@ test "pairs of codes find their groups in every tile, with a grid, with one that
 test "rows only counted by code give the same groups, in the same order, as rows that are looked up" {
     var prng = std.Random.DefaultPrng.init(11);
     const random = prng.random();
-    var input: [5000]Row = undefined;
-    for (&input) |*row| row.* = randomRow(random, true);
+    var some_left_out: [5000]Row = undefined;
+    for (&some_left_out) |*row| row.* = randomRow(random, true);
+    var all_there = some_left_out;
+    for (&all_there) |*row| row.* = .{ .name = row.name orelse 0, .size = null, .v = null, .d = 0, .kept = true };
     var general = withoutKeys(0, 1);
     general.schema = &.{ schema[0], schema[2] };
     general.op.group.keys = by_two.op.group.keys[0..1];
     var coded = general;
     coded.op.group.loop = .coded;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 600, 7 }, .{ 5000, 100 }, .{ 5000, 5000 } }) |size| {
+    const sizes = [_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 600, 7 }, .{ 5000, 100 }, .{ 5000, 5000 } };
+    for ([_][]const Row{ &some_left_out, &all_there }) |input| for (sizes) |size| {
         const n, const per = size;
         for ([_]usize{ 1, 3, 8 }) |workers| for (0..3) |much| {
             // As above: with the first two the workers' groups become common ones, the second time with codes.
@@ -371,7 +393,90 @@ test "rows only counted by code give the same groups, in the same order, as rows
             for (0..got[0].len) |i| for (got[0].columns, got[1].columns) |want, is|
                 try expectValue(rows.value(want, i), is, i);
         };
+    };
+}
+
+test "a key in codes has the right totals once there are too many groups for each worker to have its own" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const len = 8192;
+    const different = 4000;
+    // Every segment has all the keys, each time with other codes, and no NULL. No row is left out.
+    const segments = 16;
+    const tiles = try a.alloc(c.Tile, segments);
+    const names_ = try a.alloc(c.Text, different);
+    for (names_, 0..) |*name, i| name.* = try std.fmt.allocPrint(a, "key number {d}", .{i});
+    var count: [different]i64 = @splat(0);
+    var sum: [different]i128 = @splat(0);
+    var in_order: std.ArrayList(usize) = .empty;
+    var prng = std.Random.DefaultPrng.init(5);
+    for (tiles, 0..) |*tile, segment| {
+        const codes = try a.alloc(u32, len);
+        const v = try a.alloc(i64, len);
+        const values = try a.dupe(c.Text, names_);
+        std.mem.rotate(c.Text, values, segment);
+        for (codes, v, 0..) |*code, *x, i| {
+            code.* = prng.random().uintLessThan(u32, different);
+            x.* = @intCast(segment * len + i);
+            const key = (code.* + segment) % different;
+            if (count[key] == 0) try in_order.append(a, key);
+            count[key] += 1;
+            sum[key] += x.*;
+        }
+        tile.* = .{ .segment = segment, .len = len, .columns = try a.dupe(c.Column, &.{
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = codes, .id = 0 } } },
+            .{ .data = .omitted },
+            .{ .data = .{ .int = v } },
+        }) };
     }
+    var plans: [2]c.Step = .{ by(1, .coded), by(1, .coded) };
+    for (&plans, [_]struct { usize, usize }{ .{ 0, 1 }, .{ 0, 3 } }) |*plan, range| {
+        plan.schema = try std.mem.concat(a, c.Field, &.{ schema[0..1], schema[2 + range[0] .. 2 + range[1]] });
+        plan.op.group.totals = by_two.op.group.totals[range[0]..range[1]];
+    }
+    // The first is enough for the codes and not for the groups, the second for both.
+    for (plans) |plan| for ([_]usize{ 1, 2, 8, 32 }) |workers| for ([_]usize{ workers << 19, 1 << 40 }) |bytes| {
+        const store = try group.start(plan, &.{}, .{ .allocator = t.allocator, .bytes = bytes }, workers, evaluator);
+        defer store.deinit(store.ctx);
+        for (tiles, 0..) |tile, segment| {
+            const worker = store.worker(store.ctx, segment % workers);
+            // In halves, since a worker notices only within a tile that it has too many.
+            for ([_]usize{ 0, len / 2 }) |from| {
+                const some = halfOf(try a.create([3]c.Column), tile, from);
+                _ = try worker.tile(worker.ctx, some);
+            }
+            _ = try worker.endSegment(worker.ctx, segment, null);
+        }
+        try drain(store, workers);
+        const table = (try store.seal(store.ctx)).sealed.groups;
+        try t.expectEqual(different, table.len);
+        const indices = try a.alloc(usize, table.len);
+        for (indices, 0..) |*index, i| index.* = i;
+        const got = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+        for (in_order.items, 0..) |key, i| {
+            try expectValue(.{ .bytes = names_[key] }, got.columns[0], i);
+            try expectValue(.{ .int = count[key] }, got.columns[1], i);
+            if (got.columns.len > 2) try expectValue(.{ .wide = sum[key] }, got.columns[3], i);
+        }
+    };
+}
+
+/// Half of a tile of that test, from a row on.
+fn halfOf(columns: *[3]c.Column, tile: c.Tile, from: usize) c.Tile {
+    const n = tile.len / 2;
+    var out = tile;
+    var codes = tile.columns[0].data.dictionary;
+    codes.codes = codes.codes[from..][0..n];
+    columns.* = .{
+        .{ .data = .{ .dictionary = codes } },
+        .{ .data = .omitted },
+        .{ .data = .{ .int = tile.columns[2].data.int[from..][0..n] } },
+    };
+    out.columns = columns;
+    out.len = n;
+    out.first = from;
+    return out;
 }
 
 test "a dictionary that goes on in the next tile keeps its groups, but no other does" {

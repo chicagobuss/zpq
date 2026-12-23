@@ -14,16 +14,21 @@ const sql_names = @import("sql_names.zig");
 const sql_values = @import("sql_values.zig");
 const schema = @import("../schema.zig");
 const metadata = @import("../parquet/metadata.zig");
+const remote_url = @import("../remote_url.zig");
 const KeyDomain = @import("../join/lookup.zig").KeyDomain;
 
 // CLI machine diagnostics use the same parser messages without mixing prose into JSON stderr.
 pub threadlocal var diagnostic_fn: ?*const fn ([]const u8) void = null;
 /// Never inlined: its buffers would be in the frame of every function that reports, and some of those nest.
 pub noinline fn diagnosticPrint(comptime fmt: []const u8, args: anytype) void {
-    if (diagnostic_fn == null and sql_values.written.len == 0) return std.debug.print(fmt, args);
     var buffer: [8192]u8 = undefined;
     var shown: [8192]u8 = undefined;
-    const text = sql_values.asWritten(&shown, std.fmt.bufPrint(&buffer, fmt, args) catch return);
+    var fw: std.Io.Writer = .fixed(&buffer);
+    fw.print(fmt, args) catch {};
+    const raw = fw.buffered();
+    const step = if (sql_values.written.len > 0) sql_values.asWritten(&shown, raw) else raw;
+    const dst = if (step.ptr == shown[0..].ptr) &buffer else &shown;
+    const text = remote_url.redactQueriesBuf(dst, step);
     if (diagnostic_fn) |report| report(text) else std.debug.print("{s}", .{text});
 }
 
@@ -4065,4 +4070,42 @@ test "a reduction's IN needs unique keys, and the query's own IN takes repeats" 
         try std.testing.expectEqualStrings("c.parquet", aj.semis[0].build.path);
         try std.testing.expect(aj.semis[1].unique);
     }
+}
+
+test "sql_parser: diagnosticPrint prints what fits above 8 KiB and still scrubs inline SAS (P1-1)" {
+    const Capture = struct {
+        var bytes: [8192]u8 = undefined;
+        var len: usize = 0;
+        fn write(message: []const u8) void {
+            const n = @min(message.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], message[0..n]);
+            len += n;
+        }
+    };
+    const saved = diagnostic_fn;
+    diagnostic_fn = Capture.write;
+    defer diagnostic_fn = saved;
+
+    const a = std.testing.allocator;
+    const pad = try a.alloc(u8, 9000);
+    defer a.free(pad);
+    @memset(pad, 'x');
+
+    // Over-8 KiB diagnostic is truncated to what fits rather than dropped.
+    Capture.len = 0;
+    diagnosticPrint("sql parse error: near '{s}'\n", .{pad});
+    try std.testing.expectEqual(@as(usize, 8192), Capture.len);
+    try std.testing.expect(std.mem.startsWith(u8, Capture.bytes[0..Capture.len], "sql parse error: near 'xxxx"));
+
+    // Over-8 KiB diagnostic with a signed URL still strips the comma-bearing SAS query.
+    Capture.len = 0;
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    diagnosticPrint(
+        "sql parse error: near 'https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http&sig={s}' {s}\n",
+        .{ marker, pad },
+    );
+    const out = Capture.bytes[0..Capture.len];
+    try std.testing.expect(out.len > 4096);
+    try std.testing.expect(std.mem.startsWith(u8, out, "sql parse error: near 'https://exampleaccount.blob.core.windows.net/c/a.parquet' xxx"));
+    try std.testing.expect(std.mem.indexOf(u8, out, marker) == null);
 }

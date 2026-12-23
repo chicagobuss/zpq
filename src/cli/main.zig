@@ -1121,7 +1121,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         // Glob patterns (`data/*.parquet`) expand sorted within each pattern; literal paths pass through.
         const matches = try expandGlob(arena, io, pat, env, diag);
         if (matches.len == 0) {
-            diagnosticPrint("zpq query: no files matched: {s}\n", .{pat});
+            diagnosticPrint("zpq query: no files matched: {s}\n", .{zpq.core.remote_url.stripQuery(pat)});
             return error.NoMatches;
         }
         for (matches) |m| try inputs_list.append(arena, m);
@@ -1129,7 +1129,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     const inputs = if (sql) |b| b.inputs else inputs_list.items;
     if (options.collect_inputs) |list| if (mem_input_tbl == null) for (inputs) |p| try list.append(arena, p);
     if (options.refuse_output) |out| if (mem_input_tbl == null) for (inputs) |in| {
-        if (std.mem.startsWith(u8, in, "s3://")) continue;
+        if (zpq.core.remote_url.isRemoteUrl(in)) continue;
         if (local_fs.sameFile(in, out) catch false) {
             diagnosticPrint("zpq query: input and output must be different files\n", .{});
             return error.BadArgs;
@@ -1210,8 +1210,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
         return error.BadArgs;
     }
-    if (!explain and fmt != .parquet and output != null and std.mem.startsWith(u8, output.?, "s3://")) {
-        diagnosticPrint("zpq query: text output does not support S3 destinations\n", .{});
+    if (!explain and fmt != .parquet and output != null and zpq.core.remote_url.isRemoteUrl(output.?)) {
+        diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
         return error.BadArgs;
     }
     if (!explain and (fmt == .parquet or fmt == .arrow) and to_stdout and try std.Io.File.stdout().isTty(io)) {
@@ -1435,8 +1435,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
             _ = try options.mem_store.?.materializeToDisk(io, inputs[0], eff_threads);
             mem_input_tbl = null;
         }
-        if (!to_stdout and std.mem.startsWith(u8, engine_output.?, "s3://")) {
-            diagnosticPrint("zpq query: this output format does not support S3 destinations\n", .{});
+        if (!to_stdout and zpq.core.remote_url.isRemoteUrl(engine_output.?)) {
+            diagnosticPrint("zpq query: this output format does not support remote destinations\n", .{});
             return error.BadArgs;
         }
         const fd: local_fs.fd_t = if (to_stdout) (if (@import("builtin").os.tag == .windows) std.Io.File.stdout().handle else 1) else publication.fd orelse return error.BadOutputUrl;
@@ -1527,7 +1527,7 @@ fn runUpdate(
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");
     if (s.unchanged) try w.writeAll("null") else {
         try w.writeByte('"');
-        try writeJsonString(&w, output orelse up.table);
+        try writeJsonString(&w, zpq.core.remote_url.stripQuery(output orelse up.table));
         try w.writeByte('"');
     }
     try w.print(",\"rows_in\":{d},\"row_groups_pruned\":{d},\"rows_matched\":{d},\"values_changed\":{d},\"pages_rewritten\":{d},\"bytes_out\":{d}", .{
@@ -1571,7 +1571,7 @@ const SummaryStats = struct {
 };
 
 /// A CSV input's `"csv"` object: how it was read, the restarts its types and its budget took, and the types written.
-fn writeCsvSummary(w: *StdoutWriter, r: *const engine.csv_write.Report) !void {
+fn writeCsvSummary(w: anytype, r: *const engine.csv_write.Report) !void {
     const read: []const u8 = if (r.io) |c| @tagName(c.mode) else "mmap";
     try w.print("\"csv\":{{\"read\":\"{s}\",\"chunks\":{d},\"restarts\":{d},\"narrowed\":{d},\"widened\":[", .{
         read, r.chunks, r.restarts, r.narrowed,
@@ -1581,7 +1581,7 @@ fn writeCsvSummary(w: *StdoutWriter, r: *const engine.csv_write.Report) !void {
         if (!first) try w.writeByte(',');
         first = false;
         try w.writeByte('"');
-        try writeJsonString(w, r.names[i]);
+        try engine.writeJsonString(w, r.names[i]);
         try w.writeByte('"');
     };
     try w.writeAll("],\"types\":{");
@@ -1589,7 +1589,7 @@ fn writeCsvSummary(w: *StdoutWriter, r: *const engine.csv_write.Report) !void {
         if (i > 0) try w.writeByte(',');
         var buf: [64]u8 = undefined;
         try w.writeByte('"');
-        try writeJsonString(w, n);
+        try engine.writeJsonString(w, n);
         try w.print("\":\"{s}\"", .{t.name(&buf)});
     }
     try w.writeAll("}},");
@@ -1597,10 +1597,15 @@ fn writeCsvSummary(w: *StdoutWriter, r: *const engine.csv_write.Report) !void {
 
 fn writeSummary(output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64) !void {
     var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
+    try writeSummaryTo(&w, output, rows, s, elapsed);
+    try w.flush();
+}
+
+fn writeSummaryTo(w: anytype, output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64) !void {
     try w.print("{{\"type\":\"summary\",\"ok\":true,\"rows\":{d},\"output\":", .{rows});
     if (output) |path| {
         try w.writeByte('"');
-        try writeJsonString(&w, path);
+        try engine.writeJsonString(w, zpq.core.remote_url.stripQuery(path));
         try w.writeByte('"');
     } else try w.writeAll("null");
     try w.print(",\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"files_in\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":{d},\"codec\":", .{
@@ -1608,11 +1613,11 @@ fn writeSummary(output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64)
         s.files_in, s.row_groups_in, s.row_groups_pruned, s.row_groups_full_match, s.cols_stat_pruned,
     });
     if (s.codec) |codec| try w.print("\"{s}\",", .{@tagName(codec)}) else try w.writeAll(if (s.codec_applicable) "\"MIXED\"," else "null,");
-    if (s.csv) |r| try writeCsvSummary(&w, r);
-    try engine.writeMembershipJson(&w, s.membership);
+    if (s.csv) |r| try writeCsvSummary(w, r);
+    try engine.writeMembershipJson(w, s.membership);
     const c = s.timings.core;
     try w.writeAll(",\"paths\":");
-    try c.paths.writeJson(&w);
+    try c.paths.writeJson(w);
     try w.print(",\"max_memory\":{d},\"funded_workers\":{d}", .{ s.max_memory, c.funded_workers });
     if (c.copied_bytes > 0) {
         // Kernel bytes were shared with the input (a reflink filesystem) or copied without user space; nothing here
@@ -1633,7 +1638,6 @@ fn writeSummary(output: ?[]const u8, rows: usize, s: SummaryStats, elapsed: i64)
         s.timings.footer_ns / ms,                 c.decode_ns / ms,                         c.eval_ns / ms,
         if (s.aggregate) c.encode_ns / ms else 0, if (s.aggregate) 0 else c.encode_ns / ms, c.sink_ns / ms,
     });
-    try w.flush();
 }
 
 fn queryExitCode(err: anyerror, execution_started: bool) u8 {
@@ -1684,18 +1688,19 @@ const ProfileOut = struct {
 
     fn open(self: *ProfileOut, io: std.Io) !void {
         const path = self.trace_path orelse return;
+        const display_path = zpq.core.remote_url.stripQuery(path);
         // The trace replaces what is at its path only after the query, so anything a rename can't sensibly replace is
         // refused now, before the query has side effects. An unwritable directory fails creating the temporary below.
         if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| {
             if (st.kind != .file) {
                 const why = if (st.kind == .directory) "IsDir" else "NotAFile";
-                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ path, why });
+                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ display_path, why });
                 return error.BadArgs;
             }
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => {
-                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ path, @errorName(err) });
+                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ display_path, @errorName(err) });
                 return error.BadArgs;
             },
         }
@@ -1704,11 +1709,11 @@ const ProfileOut = struct {
         else
             @bitCast(std.posix.system.getpid());
         const tmp = std.fmt.bufPrint(&self.tmp_buf, "{s}.{d}.zpq-tmp", .{ path, pid }) catch {
-            diagnosticPrint("zpq query: cannot write profile {s}: NameTooLong\n", .{path});
+            diagnosticPrint("zpq query: cannot write profile {s}: NameTooLong\n", .{display_path});
             return error.BadArgs;
         };
         self.trace_fd = local_fs.createNewFile(tmp) catch |err| {
-            diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ path, @errorName(err) });
+            diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ display_path, @errorName(err) });
             return error.BadArgs;
         };
         self.tmp_len = tmp.len;
@@ -1737,7 +1742,7 @@ const ProfileOut = struct {
             const wrote = if (p.writeTrace(gpa, &fw.interface)) fw.interface.flush() else |err| err;
             wrote catch |err| {
                 const why = if (fw.err) |e| @errorName(e) else @errorName(err);
-                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ self.trace_path.?, why });
+                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(self.trace_path.?), why });
                 return error.ProfileWriteFailed;
             };
             self.trace_fd = null;
@@ -1747,7 +1752,7 @@ const ProfileOut = struct {
             };
             local_fs.rename(self.tmpPath(), self.trace_path.?) catch |err| {
                 local_fs.removeFile(self.tmpPath());
-                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ self.trace_path.?, @errorName(err) });
+                diagnosticPrint("zpq query: cannot write profile {s}: {s}\n", .{ zpq.core.remote_url.stripQuery(self.trace_path.?), @errorName(err) });
                 return error.ProfileWriteFailed;
             };
         }
@@ -1813,8 +1818,9 @@ const expandGlob = zpq.frontend.expandGlob;
 /// status (ok/error). Output goes to stdout. Caller (Python harness)
 /// compares against pyarrow.
 fn runConform(gpa: std.mem.Allocator, path: []const u8) !bool {
+    const display_path = zpq.core.remote_url.stripQuery(path);
     const file_bytes = readFile(gpa, path) catch |err| {
-        diagnosticPrint("zpq conform: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+        diagnosticPrint("zpq conform: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
         try jsonFatal(gpa, "open_failed", err);
         return false;
     };
@@ -1825,7 +1831,7 @@ fn runConform(gpa: std.mem.Allocator, path: []const u8) !bool {
     const arena = arena_state.allocator();
 
     const meta = metadata.open(arena, file_bytes) catch |err| {
-        diagnosticPrint("zpq conform: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+        diagnosticPrint("zpq conform: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
         try jsonFatal(gpa, "metadata_open_failed", err);
         return false;
     };
@@ -1834,7 +1840,7 @@ fn runConform(gpa: std.mem.Allocator, path: []const u8) !bool {
     defer w.flush() catch {};
 
     try w.writeAll("{\"path\":\"");
-    try writeJsonString(&w, path);
+    try writeJsonString(&w, display_path);
     try w.print("\",\"num_rows\":{d},\"num_row_groups\":{d},\"num_schema_elems\":{d},\"created_by\":\"", .{ meta.num_rows, meta.row_groups.items.len, meta.schema.items.len });
     if (meta.created_by) |cb| try writeJsonString(&w, cb);
 
@@ -2076,25 +2082,26 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     var file_bytes: ?[]u8 = null;
     defer if (file_bytes) |fb| gpa.free(fb);
 
+    const display_path = zpq.core.remote_url.stripQuery(path);
     var meta: schema.FileMetaData = undefined;
-    if (std.mem.startsWith(u8, path, "s3://")) {
+    if (zpq.core.remote_url.isRemoteUrl(path)) {
         meta = engine.fetchS3Schema(.{
             .gpa = gpa,
             .env = init.minimal.environ,
             .io = init.io,
         }, path, arena) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
     } else {
         const bytes = local_fs.readFile(gpa, path) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
         file_bytes = bytes;
 
         meta = metadata.open(arena, bytes) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             exitWith(1);
         };
     }
@@ -2112,7 +2119,7 @@ fn runSchema(init: std.process.Init, path: []const u8) !void {
     try ws.print("rows: {d}, row_groups: {d}, codec: {s}\n", .{ meta.num_rows, meta.row_groups.items.len, codec_name });
 
     const tree = schema_tree.SchemaTree.build(arena, meta.schema.items) catch |err| {
-        diagnosticPrint("zpq schema: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+        diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
         exitWith(1);
     };
 
@@ -2155,7 +2162,7 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         } else {
             const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null);
             if (expanded.len == 0) {
-                diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{arg});
+                diagnosticPrint("zpq inspect: no matches for {s}; check the basename wildcard\n", .{zpq.core.remote_url.stripQuery(arg)});
                 return error.BadArgs;
             }
             try paths.appendSlice(arena, expanded);
@@ -2169,24 +2176,25 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         if (json and i != 0) try ws.writeByte(',');
         var file_arena = std.heap.ArenaAllocator.init(zpq.core.memory.processAllocator(init.gpa));
         defer file_arena.deinit();
+        const display_path = zpq.core.remote_url.stripQuery(path);
         const report = @import("inspect.zig").inspect(file_arena.allocator(), init.minimal.environ, path, detail) catch |err| {
             failures += 1;
-            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             if (json) {
                 try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), .{
-                    .path = path,
+                    .path = display_path,
                     .status = "error",
                     .cause = @errorName(err),
                     .message = zpq.frontend.failureMessage(err),
                 }, .{}));
-            } else try ws.print("{s}: {s}\n", .{ path, zpq.frontend.failureMessage(err) });
+            } else try ws.print("{s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
             continue;
         };
         if (json) {
             try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), report, .{}));
         } else {
             try ws.print("{s}: Parquet v{d}, {d} rows, {d} bytes, {d} row groups\n", .{
-                path, report.parquet_version, report.rows, report.bytes, report.row_groups.len,
+                display_path, report.parquet_version, report.rows, report.bytes, report.row_groups.len,
             });
             try ws.print("  created_by: {s}; sorting_columns: unsupported\n", .{report.created_by orelse "unknown"});
             for (report.row_groups) |group| {
@@ -2382,6 +2390,130 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.InputOutputSame, false));
     try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.OutputNotRegular, false));
     try std.testing.expectEqual(@as(u8, 1), queryExitCode(error.UnsupportedQuery, true));
+}
+
+test "CLI summary JSON and SQL diagnostics strip inline SAS query (P1-1)" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    const sas = "sv=2023-11-03&spr=https,http&sig=" ++ marker;
+    const sas_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet?" ++ sas;
+    const clean_url = "https://exampleaccount.blob.core.windows.net/ctr/out.parquet";
+    try writeSummaryTo(&aw.writer, sas_url, 10, .{}, 1000);
+    const json = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"output\":\"" ++ clean_url ++ "\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, marker) == null);
+
+    // SQL syntax errors quoting a signed address and unknown-column diagnostics through the CLI's capture hook.
+    if (comptime @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        const saved_parser = zpq.core.expr.sql_parser.diagnostic_fn;
+        const saved_frontend = zpq.frontend.diagnostic_fn;
+        const saved_machine = machine_diagnostics;
+        zpq.core.expr.sql_parser.diagnostic_fn = captureSqlDiagnostic;
+        zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
+        machine_diagnostics = true;
+        defer {
+            zpq.core.expr.sql_parser.diagnostic_fn = saved_parser;
+            zpq.frontend.diagnostic_fn = saved_frontend;
+            machine_diagnostics = saved_machine;
+            diagnostic_len = 0;
+        }
+
+        const sql_syntax_cases = [_][]const u8{
+            try std.fmt.allocPrint(a, "SELECT count(*) FROM '{s}' WHERE", .{sas_url}),
+            try std.fmt.allocPrint(a, "SELECT * '{s}'", .{sas_url}),
+        };
+        for (sql_syntax_cases) |sql_text| {
+            diagnostic_len = 0;
+            const err = if (zpq.core.expr.sql_parser.parseSqlQuery(a, sql_text, .{})) |_|
+                return error.TestUnexpectedResult
+            else |e|
+                e;
+            var diag: Diag = .{};
+            zpq.frontend.queryError(err, &diag);
+            const captured = diagnostic_buffer[0..diagnostic_len];
+            try std.testing.expect(captured.len > 0);
+            try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        }
+
+        // Unknown column in a SQL query naming the signed address against a real Azure blob.
+        if (comptime !zpq.test_skip.lacks(.posix)) {
+            const schema_mod = zpq.core.schema;
+            const thrift = zpq.core.thrift;
+            const encoder = zpq.core.writer.encoder;
+            const id_elem: schema_mod.SchemaElement = .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "id",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            var root = id_elem;
+            root.type = null;
+            root.repetition_type = null;
+            root.name = "root";
+            root.num_children = 1;
+            var meta: schema_mod.FileMetaData = .{ .version = 1, .schema = .empty, .num_rows = 2, .row_groups = .empty, .created_by = null };
+            try meta.schema.append(a, root);
+            try meta.schema.append(a, id_elem);
+            var pq: std.ArrayList(u8) = .empty;
+            try pq.appendSlice(a, "PAR1");
+            const ids = [_]i64{ 1, 2 };
+            const enc = try encoder.encodeColumn(a, .{
+                .values = .{ .i64 = .{ .values = &ids } },
+                .schema_elem = &id_elem,
+                .path_in_schema = &.{"id"},
+                .codec = .UNCOMPRESSED,
+            });
+            var rg: schema_mod.RowGroup = .{ .columns = .empty, .total_byte_size = enc.meta.total_uncompressed_size, .num_rows = 2 };
+            var cm = enc.meta;
+            cm.path_in_schema = .empty;
+            try cm.path_in_schema.append(a, "id");
+            cm.data_page_offset += 4;
+            try pq.appendSlice(a, enc.bytes);
+            try rg.columns.append(a, .{ .file_path = null, .file_offset = cm.data_page_offset, .meta_data = cm });
+            try meta.row_groups.append(a, rg);
+            var footer: thrift.Writer = .init(a);
+            try meta.write(&footer);
+            try pq.appendSlice(a, footer.bytes());
+            var len_buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_buf, @intCast(footer.bytes().len), .little);
+            try pq.appendSlice(a, &len_buf);
+            try pq.appendSlice(a, "PAR1");
+
+            var fake: zpq.io.fake_azure.FakeAzure = undefined;
+            try fake.start(std.testing.allocator);
+            defer fake.deinit();
+            fake.expected_sas = sas;
+            try fake.putBlob("ctr", "out.parquet", pq.items, null);
+
+            const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+            const env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+            const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+
+            diagnostic_len = 0;
+            const bad_col_sql = try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{sas_url});
+            const parsed = try zpq.core.expr.sql_parser.parseSqlQuery(a, bad_col_sql, .{});
+            var diag: Diag = .{};
+            const ctx: engine.Context = .{ .gpa = std.testing.allocator, .env = env, .io = std.testing.io };
+            const err = if (engine.runPrintTo(ctx, .{
+                .inputs = &.{sas_url},
+                .plan_source = engine.meaning_plan.source(&parsed.meaning),
+                .diag = &diag,
+            }, .jsonl, null, -1, 0)) |_| return error.TestUnexpectedResult else |e| e;
+            zpq.frontend.queryError(err, &diag);
+            const captured = diagnostic_buffer[0..diagnostic_len];
+            try std.testing.expect(std.mem.indexOf(u8, captured, "no_such_col") != null);
+            try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        }
+    }
 }
 
 test {

@@ -217,7 +217,7 @@ pub fn sampledPassShare(
         if (decision == .skip) continue;
         const in = inputs[item.file];
         const bytes = in.plan_bytes orelse in.bytes;
-        if (std.mem.startsWith(u8, in.name, "s3://") or (in.logical_size != 0 and in.logical_size != bytes.len))
+        if (@import("../remote_url.zig").isRemoteUrl(in.name) or (in.logical_size != 0 and in.logical_size != bytes.len))
             return null;
         if (decision == .full_match or rg.num_rows <= 0) return 1;
         const read = try arena.alloc(bool, plan.filter_cols.len);

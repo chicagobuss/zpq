@@ -899,7 +899,7 @@ fn writeAggregateParquet(
     const prof = profile.threadOf(args.profiler, .main);
     var bytes_out: u64 = 0;
     if (args.output) |out_path| {
-        if (std.mem.startsWith(u8, out_path, "s3://")) {
+        if (@import("../core/remote_url.zig").isRemoteUrl(out_path)) {
             return error.BadOutputUrl;
         }
         const t_footer = nowMonoNs();

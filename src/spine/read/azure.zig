@@ -1,0 +1,312 @@
+//! Objects in Azure Blob Storage (`az://`, `azure://`, `abfs://`, `abfss://`, and `https://<acct>.blob.core.*`).
+//!
+//! Azure Blob Storage rejects HTTP suffix byte ranges (`Range: bytes=-N`), so `get(.last)` performs one `HEAD` to
+//! learn the blob's length and ETag, followed by one bounded `GET` pinned to that ETag. That adds one `HEAD` per
+//! `Object.open` compared with S3 (and zero extra requests for data ranges); objects smaller than `t.tail` come back
+//! whole from that single `GET` just like HTTP suffix ranges, and empty blobs return an empty `Part` after `HEAD`
+//! without sending a 416 `GET`.
+const std = @import("std");
+const s3 = @import("../../io/s3.zig");
+const azure_auth = @import("../../io/azure_auth.zig");
+const http = @import("../../io/http.zig");
+const tls = @import("../../io/tls.zig");
+const remote_url = @import("../../core/remote_url.zig");
+const store = @import("object.zig");
+const A = std.mem.Allocator;
+
+pub const Object = struct {
+    io: std.Io,
+    pool: s3.AnyPool,
+    credentials: s3.Credentials,
+    url: s3.Url,
+
+    pub fn owns(path: []const u8) bool {
+        return remote_url.isAzureUrl(path);
+    }
+
+    /// Strip any inline SAS query string so secrets never leave `read/`.
+    pub fn publicName(path: []const u8) []const u8 {
+        return remote_url.stripQuery(path);
+    }
+
+    pub fn open(t: *store.Transport, path: []const u8) !Object {
+        var url = try s3.Url.parse(path);
+        const pub_name = publicName(path);
+        if (url.sas.len == 0) {
+            if (t.lookupSecret(pub_name)) |secret| url.sas = secret;
+        }
+        const creds = blk: {
+            t.lock.lockUncancelable(t.io);
+            defer t.lock.unlock(t.io);
+            const a = t.storeAllocatorLocked();
+            break :blk try s3.Credentials.fromEnvForUrl(a, t.env, url);
+        };
+        return .{ .io = t.io, .pool = try t.connections(), .credentials = creds, .url = url };
+    }
+
+    const HeadInfo = struct { version: []const u8, len: usize };
+
+    fn sendRequest(
+        o: Object,
+        a: A,
+        method: http.Method,
+        range: ?s3.Range,
+        if_match: ?[]const u8,
+        into: ?[]u8,
+    ) !http.Response {
+        const az = o.credentials.azure orelse return error.NoCredentials;
+        const host = try s3.hostFor(a, o.credentials, o.url.bucket);
+        const criteria = try s3.poolCriteria(a, o.credentials, o.url.bucket);
+        const path = try s3.pathFor(a, o.credentials, o.url.bucket, o.url.key);
+        const Send = struct {
+            io: std.Io,
+            az: azure_auth.Config,
+            host: []const u8,
+            path: []const u8,
+            method: http.Method,
+            range: ?s3.Range,
+            if_match: ?[]const u8,
+            into: ?[]u8,
+
+            fn send(self: @This(), ra: A, conn: *tls.Connection) !http.Response {
+                var range_buf: [64]u8 = undefined;
+                var extra: [2]http.Header = undefined;
+                var n_extra: usize = 0;
+                if (self.range) |r| {
+                    extra[n_extra] = .{
+                        .name = "Range",
+                        .value = std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ r.start, r.end }) catch return error.BadResponse,
+                    };
+                    n_extra += 1;
+                }
+                if (self.if_match) |etag| {
+                    extra[n_extra] = .{ .name = "If-Match", .value = etag };
+                    n_extra += 1;
+                }
+                const auth = azure_auth.authorizeRequest(
+                    ra,
+                    self.io,
+                    self.az,
+                    @tagName(self.method),
+                    self.path,
+                    null,
+                    extra[0..n_extra],
+                    0,
+                    .{},
+                ) catch |err| return s3.mapAzureAuthError(err);
+                const request: http.Request = .{
+                    .method = self.method,
+                    .host = self.host,
+                    .path = auth.target,
+                    .headers = auth.headers,
+                    .keep_error_status = self.range != null or self.if_match != null,
+                };
+                const resp = if (self.into) |target|
+                    try http.sendRequestInto(ra, conn, request, target, null)
+                else
+                    try http.sendRequest(ra, conn, request);
+                return s3.withAzureSecret(resp, auth.secret);
+            }
+        };
+        return s3.requestViaPool(o.io, o.pool, a, criteria, .{
+            .idempotent = true,
+            .method = method,
+        }, Send{
+            .io = o.io,
+            .az = az,
+            .host = host,
+            .path = path,
+            .method = method,
+            .range = range,
+            .if_match = if_match,
+            .into = into,
+        }, Send.send);
+    }
+
+    fn headProperties(o: Object, a: A, expected: ?[]const u8) !HeadInfo {
+        const resp = try o.sendRequest(a, .HEAD, null, expected, null);
+        if (expected) |etag| {
+            if (resp.status == 404 or resp.status == 412) return error.SourceChanged;
+            (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
+        }
+        if (resp.status != 200) return error.BadResponse;
+        const tag = resp.header("ETag") orelse return error.MissingETag;
+        // A weak tag (W/"...") promises the same meaning, not the same bytes.
+        if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
+        const clen = resp.header("Content-Length") orelse return error.BadResponse;
+        const len = std.fmt.parseInt(usize, std.mem.trim(u8, clen, " \t"), 10) catch return error.BadResponse;
+        return .{ .version = try a.dupe(u8, tag), .len = len };
+    }
+
+    pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
+        switch (range) {
+            .span => |r| {
+                if (r.len == 0) return error.BadRange;
+                const resp = try o.sendRequest(a, .GET, .span(r.start, r.start + r.len - 1), version, into);
+                if (version) |etag| {
+                    if (resp.status == 404 or resp.status == 412) return error.SourceChanged;
+                    (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
+                }
+                return .from(resp);
+            },
+            .last => |n| {
+                if (n == 0) return error.BadRange;
+                const head = try o.headProperties(a, version);
+                if (head.len == 0) return .{
+                    .bytes = if (into) |buf| buf[0..0] else &.{},
+                    .start = 0,
+                    .total = 0,
+                    .version = head.version,
+                };
+                const take = @min(n, head.len);
+                const span_into = if (into) |buf| blk: {
+                    if (buf.len < take) return error.BadRange;
+                    break :blk buf[0..take];
+                } else null;
+                return o.get(a, .{ .span = .{ .start = head.len - take, .len = take } }, head.version, span_into);
+            },
+        }
+    }
+
+    /// Match the CLI's single star in the last part of the name, returning only secret-free public names and keeping
+    /// any inline SAS in `Transport` for `open` / `reopen`.
+    pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
+        const pat_path = publicName(path);
+        const pat_query = if (pat_path.len < path.len) path[pat_path.len..] else "";
+        const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
+            const url = try s3.Url.parse(path);
+            const pub_name = try a.dupe(u8, pat_path);
+            if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
+            const one = try a.alloc([]const u8, 1);
+            one[0] = pub_name;
+            return one;
+        };
+        const slash = std.mem.lastIndexOfScalar(u8, pat_path, '/') orelse return error.BadArgs;
+        if (star <= slash) return error.BadArgs;
+        if (std.mem.indexOfScalarPos(u8, pat_path, star + 1, '*') != null) return error.BadArgs;
+
+        const base_prefix = pat_path[0 .. slash + 1];
+        const placeholder_url = try std.fmt.allocPrint(a, "{s}placeholder{s}", .{ base_prefix, pat_query });
+        const url = try s3.Url.parse(placeholder_url);
+        const dir_key_prefix = url.key[0 .. url.key.len - "placeholder".len];
+        const name_prefix = pat_path[slash + 1 .. star];
+        const tail = pat_path[star + 1 ..];
+        const list_prefix = try std.fmt.allocPrint(a, "{s}{s}", .{ dir_key_prefix, name_prefix });
+
+        const creds = try s3.Credentials.fromEnvForUrl(a, t.env, url);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try listBlobsViaPool(t.io, try t.connections(), a, creds, url.bucket, list_prefix)) |key| {
+            if (key.len < list_prefix.len + tail.len or !std.mem.startsWith(u8, key, list_prefix)) continue;
+            if (std.mem.indexOfScalar(u8, key[list_prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
+            if (key.len == 0 or key[key.len - 1] == '/') continue;
+            const rel = key[dir_key_prefix.len..];
+            const pub_name = try std.fmt.allocPrint(a, "{s}{s}", .{ base_prefix, rel });
+            if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
+            try out.append(a, pub_name);
+        }
+        if (out.items.len == 0) return error.NoFiles;
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn less(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.lessThan(u8, left, right);
+            }
+        }.less);
+        return out.items;
+    }
+};
+
+fn listBlobsViaPool(
+    io: std.Io,
+    pool: s3.AnyPool,
+    arena: A,
+    creds: s3.Credentials,
+    container: []const u8,
+    prefix: []const u8,
+) ![]const []const u8 {
+    const List = struct {
+        io: std.Io,
+        creds: s3.Credentials,
+        host: []const u8,
+        container: []const u8,
+        prefix: []const u8,
+        marker: ?[]const u8,
+
+        fn send(self: @This(), a: A, conn: *tls.Connection) !http.Response {
+            const az = self.creds.azure.?;
+            const list_path: []const u8 = if (az.path_prefix.len > 0)
+                try std.fmt.allocPrint(a, "{s}/{s}", .{ az.path_prefix, self.container })
+            else
+                try std.fmt.allocPrint(a, "/{s}", .{self.container});
+
+            var q: std.ArrayList(u8) = .empty;
+            try q.appendSlice(a, "comp=list");
+            if (self.marker) |tok| {
+                try q.appendSlice(a, "&marker=");
+                try q.appendSlice(a, try urlEncodeQuery(a, tok));
+            }
+            try q.appendSlice(a, "&maxresults=5000");
+            if (self.prefix.len > 0) {
+                try q.appendSlice(a, "&prefix=");
+                try q.appendSlice(a, try urlEncodeQuery(a, self.prefix));
+            }
+            try q.appendSlice(a, "&restype=container");
+
+            const auth = azure_auth.authorizeRequest(a, self.io, az, "GET", list_path, q.items, &.{}, 0, .{}) catch |err|
+                return s3.mapAzureAuthError(err);
+            const resp = try http.sendRequest(a, conn, .{
+                .method = .GET,
+                .host = self.host,
+                .path = auth.target,
+                .headers = auth.headers,
+            });
+            return s3.withAzureSecret(resp, auth.secret);
+        }
+    };
+
+    var req: List = .{
+        .io = io,
+        .creds = creds,
+        .host = try s3.hostFor(arena, creds, container),
+        .container = container,
+        .prefix = prefix,
+        .marker = null,
+    };
+    const criteria = try s3.poolCriteria(arena, creds, container);
+    var all: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const resp = try s3.requestViaPool(io, pool, arena, criteria, .{ .idempotent = true, .method = .GET }, req, List.send);
+        if (resp.status != 200) return s3.refusal(.ListObjectsV2, container, prefix, resp, creds).err;
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, resp.body, pos, "<Blob>")) |start| {
+            const block_end = std.mem.indexOfPos(u8, resp.body, start, "</Blob>") orelse break;
+            const block = resp.body[start..block_end];
+            if (extractTag(block, "<Name>", "</Name>")) |name| {
+                try all.append(arena, try arena.dupe(u8, try s3.xmlUnescape(arena, name)));
+            }
+            pos = block_end + "</Blob>".len;
+        }
+        const next_marker = if (extractTag(resp.body, "<NextMarker>", "</NextMarker>")) |tok| blk: {
+            const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+            break :blk if (trimmed.len > 0) try arena.dupe(u8, try s3.xmlUnescape(arena, trimmed)) else null;
+        } else null;
+        req.marker = next_marker orelse return all.items;
+    }
+}
+
+fn extractTag(xml: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
+    const start = std.mem.indexOf(u8, xml, open_tag) orelse return null;
+    const val_start = start + open_tag.len;
+    const end = std.mem.indexOfPos(u8, xml, val_start, close_tag) orelse return null;
+    return xml[val_start..end];
+}
+
+fn urlEncodeQuery(a: A, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |b| {
+        const ok = (b >= 'A' and b <= 'Z') or
+            (b >= 'a' and b <= 'z') or
+            (b >= '0' and b <= '9') or
+            b == '-' or b == '_' or b == '.' or b == '~';
+        if (ok) try out.append(a, b) else try out.print(a, "%{X:0>2}", .{b});
+    }
+    return out.items;
+}

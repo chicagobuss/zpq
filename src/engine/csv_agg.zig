@@ -258,7 +258,7 @@ const Planned = struct {
 };
 
 fn mapInput(path: []const u8, failure: *csv_write.Failure) !local_fs.Mapped {
-    if (std.mem.startsWith(u8, path, "s3://")) return error.CsvRemoteInput;
+    if (@import("../core/remote_url.zig").isRemoteUrl(path)) return error.CsvRemoteInput;
     return local_fs.mapFile(path) catch |e| switch (e) {
         error.EmptyFile => {
             failure.* = .{ .kind = .empty, .line = 1 };

@@ -17,7 +17,7 @@ pub const File = struct { path: []const u8, mapped: local_fs.Mapped, meta: schem
 
 /// A match is a scan arm even if two paths name the same underlying file.
 pub fn expand(a: std.mem.Allocator, files: plan.Sources, pattern: []const u8) ![]plan.Arm {
-    if (std.mem.startsWith(u8, pattern, "s3://")) return error.NotOneLocalFile;
+    if (@import("../../core/remote_url.zig").isRemoteUrl(pattern)) return error.NotOneLocalFile;
     const paths: []const []const u8 = if (std.mem.indexOfScalar(u8, pattern, '*') == null)
         &.{pattern}
     else listing: {
@@ -82,7 +82,7 @@ pub const Sources = struct {
     pub fn identity(s: *Sources, path: []const u8) !Id {
         // A single-file request (including a CTE arm) must never open a pattern as a literal path.
         const listed = std.mem.indexOfScalar(u8, path, '*') != null;
-        if (listed or std.mem.startsWith(u8, path, "s3://")) return error.NotOneLocalFile;
+        if (listed or @import("../../core/remote_url.zig").isRemoteUrl(path)) return error.NotOneLocalFile;
         if (s.paths.get(path)) |id| return id;
         const stamp = try local_fs.pathStamp(path);
         for (s.list.items, 0..) |f, i| if (std.meta.eql(f.mapped.stamp, stamp)) {

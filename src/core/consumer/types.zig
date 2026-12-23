@@ -149,7 +149,7 @@ pub fn resolveDecodeFailure(diag: ?*Diag, metas: []const schema.FileMetaData, in
         break;
     };
     d.detail = .{ .decode = .{
-        .input = inputs[file].name,
+        .input = @import("../remote_url.zig").stripQuery(inputs[file].name),
         .row_group = rg,
         .column = path,
         .page = site.page,

@@ -789,7 +789,7 @@ pub fn tryLoadSimpleSelect(
     if (args.filter != null or args.kind() != .rows) return false;
     if (args.row_order.rows.len > 0 or args.row_order.limit != null or args.row_order.offset != 0) return false;
     if (args.plan_source) |ps| if (ps.join != null) return false;
-    for (args.inputs) |p| if (std.mem.startsWith(u8, p, "s3://")) return false;
+    for (args.inputs) |p| if (@import("../core/remote_url.zig").isRemoteUrl(p)) return false;
     if (try @import("csv_write.zig").csvInput(args) != null) return false;
 
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);

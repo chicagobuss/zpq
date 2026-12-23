@@ -30,10 +30,10 @@ const Source = struct {
     fn open(arena: std.mem.Allocator, env: std.process.Environ, path: []const u8) !Source {
         var self: Source = .{ .arena = arena };
         errdefer self.close();
-        if (std.mem.startsWith(u8, path, "s3://")) {
+        if (s3.isRemoteUrl(path)) {
             const url = try s3.Url.parse(path);
             self.key = url.key;
-            self.client = try s3.Client.init(arena, try s3.Credentials.fromEnv(env), url.bucket);
+            self.client = try s3.Client.init(arena, try s3.Credentials.fromEnvForUrl(arena, env, url), url.bucket);
             const r = try self.client.?.head(arena, self.key);
             if (r.status != 200) return error.BadResponse;
             self.etag = r.header("ETag");
@@ -548,7 +548,7 @@ pub fn inspect(arena: std.mem.Allocator, env: std.process.Environ, path: []const
         group.* = .{ .ordinal = i, .rows = rg.num_rows, .uncompressed_bytes = rg.total_byte_size, .columns = cols };
     }
     return .{
-        .path = path,
+        .path = zpq.core.remote_url.stripQuery(path),
         .parquet_version = meta.version,
         .created_by = meta.created_by,
         .rows = meta.num_rows,

@@ -642,7 +642,7 @@ pub const Profiler = struct {
             .arena = .init(gpa),
         };
         p.meta = meta;
-        p.meta.query = p.arena.allocator().dupe(u8, meta.query) catch "";
+        p.meta.query = @import("core/remote_url.zig").redactQueriesAlloc(p.arena.allocator(), meta.query) catch "";
         p.usage_start = usage(.process);
         p.rss_reset = resetPeakRss();
         p.start_rss = currentRss();
@@ -719,7 +719,18 @@ pub const Profiler = struct {
     }
 
     pub fn setFiles(self: *Profiler, names: []const []const u8) void {
-        self.files = self.dupeNames(names) catch &.{};
+        const a = self.arena.allocator();
+        const out = a.alloc([]const u8, names.len) catch {
+            self.files = &.{};
+            return;
+        };
+        for (names, out) |n, *o| {
+            o.* = a.dupe(u8, @import("core/remote_url.zig").stripQuery(n)) catch {
+                self.files = &.{};
+                return;
+            };
+        }
+        self.files = out;
     }
 
     /// Display names for leaf column indexes. Owner thread only, before workers start.
@@ -751,7 +762,7 @@ pub const Profiler = struct {
     }
 
     pub fn fileName(self: *const Profiler, i: u64) []const u8 {
-        return if (i < self.files.len) self.files[@intCast(i)] else "?";
+        return if (i < self.files.len) @import("core/remote_url.zig").stripQuery(self.files[@intCast(i)]) else "?";
     }
 
     pub fn columnName(self: *const Profiler, i: u64) []const u8 {
@@ -944,7 +955,7 @@ pub const Profiler = struct {
         });
         if (m.lambda_memory_mb) |mb| try w.print("{d}", .{mb}) else try w.writeAll("null");
         try w.print(",\"start_unix_s\":{d},\"query\":", .{self.epoch_real_s});
-        try writeJsonString(w, utf8Prefix(m.query, max_query));
+        try writeRedactedJsonString(w, m.query, max_query);
         try w.writeAll(",\"s3_preconnect_ns\":");
         if (m.s3_preconnect_ns) |ns| try w.print("{d}", .{ns}) else try w.writeAll("null");
         try w.print(",\"s3_preconnect_opened\":{d}", .{m.s3_preconnect_opened});
@@ -963,6 +974,20 @@ pub fn enumName(comptime E: type, v: u64) []const u8 {
 pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     try json_string.writeJsonString(w, s);
+    try w.writeByte('"');
+}
+
+fn writeRedactedJsonString(w: *std.Io.Writer, s: []const u8, max_bytes: usize) !void {
+    try w.writeByte('"');
+    var remaining = max_bytes;
+    var it: @import("core/remote_url.zig").RedactedSlices = .{ .text = s };
+    while (remaining > 0) {
+        const chunk = it.next() orelse break;
+        const cut = utf8Prefix(chunk, remaining);
+        try json_string.writeJsonString(w, cut);
+        remaining -= cut.len;
+        if (cut.len < chunk.len) break;
+    }
     try w.writeByte('"');
 }
 

@@ -79,6 +79,22 @@ pub fn credentialsFromEnv(env: std.process.Environ) error{ NoCredentials, NoRegi
     return creds;
 }
 
+/// Remote store credentials for `url` (S3 or native Azure Blob).
+pub fn credentialsFromEnvForUrl(
+    arena: std.mem.Allocator,
+    env: std.process.Environ,
+    url: s3.Url,
+) error{ NoCredentials, NoRegion, BadInputUrl, OutOfMemory }!s3.Credentials {
+    var creds = s3.Credentials.fromEnvForUrl(arena, env, url) catch |err| switch (err) {
+        error.NoRegion => return error.NoRegion,
+        error.BadS3Url => return error.BadInputUrl,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NoCredentials,
+    };
+    if (!creds.isAzure() and system.onLambda(env)) creds.path_style = true;
+    return creds;
+}
+
 // ============================================================
 // Input opening — mmap for local, parallel range-fetch for s3
 // ============================================================
@@ -337,8 +353,8 @@ pub fn fetchS3Schema(
     path: []const u8,
     arena: std.mem.Allocator,
 ) !schema.FileMetaData {
-    const creds = try credentialsFromEnv(ctx.env);
     const url = s3.Url.parse(path) catch return error.BadInputUrl;
+    const creds = try credentialsFromEnvForUrl(arena, ctx.env, url);
 
     const pool = try arena.create(s3.Pool(POOL_SIZE));
     try pool.init(ctx.gpa);
@@ -396,7 +412,7 @@ pub fn openInputs(
     var s3_indices: std.ArrayList(usize) = .empty;
     var local_indices: std.ArrayList(usize) = .empty;
     for (paths, 0..) |p, i| {
-        if (std.mem.startsWith(u8, p, "s3://")) {
+        if (s3.isRemoteUrl(p)) {
             try s3_indices.append(arena, i);
         } else {
             try local_indices.append(arena, i);
@@ -529,25 +545,24 @@ const RemoteInputs = struct {
 
     fn open(self: *const RemoteInputs) !?OpenedInputs {
         var windowed = false;
-        const creds = try credentialsFromEnv(self.ctx.env);
+
+        // Parse and validate remote URLs, group by bucket/container + provider/account. The current rule:
+        // all remote inputs share one target per call (matches lambda's existing constraint).
+        var s3_urls = try self.arena.alloc(s3.Url, self.s3_indices.items.len);
+        var bucket: []const u8 = undefined;
+        for (self.s3_indices.items, 0..) |idx, k| {
+            s3_urls[k] = s3.Url.parse(self.paths[idx]) catch return error.BadInputUrl;
+            if (k == 0) bucket = s3_urls[k].bucket;
+            if (!s3_urls[k].sameTarget(s3_urls[0])) return error.CrossBucketNotSupported;
+        }
+
+        const creds = try credentialsFromEnvForUrl(self.arena, self.ctx.env, s3_urls[0]);
 
         var read_exec = readExecutor(self.ctx.gpa);
         defer read_exec.deinit();
         var read_ctx = self.ctx;
         read_ctx.io = read_exec.io();
         read_ctx.diag = self.args.diag orelse self.ctx.diag;
-
-        // Parse and validate s3 URLs, group by bucket. The current rule:
-        // all s3 inputs share one bucket per call (matches lambda's
-        // existing constraint). Cross-bucket scans are a separate
-        // feature.
-        var s3_urls = try self.arena.alloc(s3.Url, self.s3_indices.items.len);
-        var bucket: []const u8 = undefined;
-        for (self.s3_indices.items, 0..) |idx, k| {
-            s3_urls[k] = s3.Url.parse(self.paths[idx]) catch return error.BadInputUrl;
-            if (k == 0) bucket = s3_urls[k].bucket;
-            if (!std.mem.eql(u8, s3_urls[k].bucket, bucket)) return error.CrossBucketNotSupported;
-        }
 
         // Resolve a pool — either persistent (Lambda) or freshly built
         // (CLI). Either way, after this we have a `*s3.Pool(POOL_SIZE)`

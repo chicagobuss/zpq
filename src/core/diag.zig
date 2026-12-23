@@ -4,6 +4,7 @@
 //! query, so it describes that one.
 
 const std = @import("std");
+const remote_url = @import("remote_url.zig");
 
 pub const Diag = struct {
     /// The column or output name the error is about.
@@ -25,7 +26,7 @@ pub const Diag = struct {
 
     pub fn setInput(diag: ?*Diag, name: []const u8, cause: ?anyerror) void {
         const d = diag orelse return;
-        d.input = name;
+        d.input = remote_url.stripQuery(name);
         d.cause = cause;
     }
 
@@ -33,9 +34,20 @@ pub const Diag = struct {
     pub fn set(diag: ?*Diag, name: []const u8, detail: Detail) void {
         const d = diag orelse return;
         d.column.set(name);
-        d.detail = detail;
+        d.detail = sanitizeDetail(detail);
     }
 };
+
+fn sanitizeDetail(detail: Detail) Detail {
+    var out = detail;
+    switch (out) {
+        .schema_mismatch => |*m| m.first_input = remote_url.stripQuery(m.first_input),
+        .column_types => |*t| t.first_input = remote_url.stripQuery(t.first_input),
+        .decode => |*d| d.input = remote_url.stripQuery(d.input),
+        else => {},
+    }
+    return out;
+}
 
 /// A name copied into fixed storage, so it outlives the arenas of the query that failed. Truncated past the buffer.
 pub const Text = struct {
@@ -149,6 +161,7 @@ pub const LocalIoFailure = struct {
 pub const S3Failure = struct {
     op: Op,
     phase: Phase,
+    provider: remote_url.Provider = .s3,
     bucket: Text = .{},
     key: Text = .{},
     /// The error, for the `connect` and `request` phases.
@@ -200,7 +213,8 @@ pub const S3Failure = struct {
     pub fn format(self: S3Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.op.name());
         if (self.bucket.len > 0) {
-            try w.print(" s3://{s}", .{self.bucket.get()});
+            const prefix = if (self.provider == .azure) "az://" else "s3://";
+            try w.print(" {s}{s}", .{ prefix, self.bucket.get() });
             if (self.key.len > 0) try w.print("/{s}", .{self.key.get()});
         }
         try w.writeAll(": ");
@@ -208,7 +222,8 @@ pub const S3Failure = struct {
             .connect => try w.writeAll("failed while connecting"),
             .request => try w.writeAll("failed after the request was sent"),
             .response => {
-                const code = if (self.code.len > 0) self.code.get() else "(no S3 error code)";
+                const no_code = if (self.provider == .azure) "(no Azure error code)" else "(no S3 error code)";
+                const code = if (self.code.len > 0) self.code.get() else no_code;
                 try w.print("{d} {s}", .{ self.status, code });
                 if (self.message.len > 0) try w.print(": {s}", .{self.message.get()});
             },

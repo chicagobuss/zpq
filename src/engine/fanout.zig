@@ -219,7 +219,7 @@ fn selectSnapshots(a: A, sources: V, inputs: []const V) !V {
     var out = object();
     for (inputs) |input| {
         const path = try string(input);
-        if (std.mem.startsWith(u8, path, "s3://")) try put(a, &out, path, try member(sources, path));
+        if (@import("../core/remote_url.zig").isRemoteUrl(path)) try put(a, &out, path, try member(sources, path));
     }
     return out;
 }
@@ -287,7 +287,7 @@ fn agreeSources(a: A, answers: []const V, inputs: []const V, parts: []const Spli
 }
 
 fn requireSource(snapshots: types.SourceSnapshots, path: []const u8) !void {
-    if (std.mem.startsWith(u8, path, "s3://") and !snapshots.contains(path)) return error.InvalidWorkerResponse;
+    if (@import("../core/remote_url.zig").isRemoteUrl(path) and !snapshots.contains(path)) return error.InvalidWorkerResponse;
 }
 
 fn requireBuildSources(snapshots: types.SourceSnapshots, build: syntax.Build) error{InvalidWorkerResponse}!void {
@@ -831,7 +831,7 @@ fn runOnce(a: A, backing: A, transport: Transport, request: V, opts: Options, re
     for (inputs) |url| {
         const path = try string(url);
         patterned = patterned or std.mem.indexOfScalar(u8, path, '*') != null;
-        remote = remote or std.mem.startsWith(u8, path, "s3://");
+        remote = remote or @import("../core/remote_url.zig").isRemoteUrl(path);
     }
     if (patterned) if (request.object.get("join")) |v| {
         if (v != .null) return error.JoinGlobNotSupported;

@@ -280,7 +280,7 @@ fn planQuietly(q: sql_open.Open, schemas: *frontend.JoinSchemas) !join_sql.Plan 
     const paths = (try join_sql.tablesAdmit(a, folded, q.admit)) orelse return error.UnsupportedJoin;
     const metas = try a.alloc(*const schema.FileMetaData, paths.len);
     for (paths, metas) |path, *meta| {
-        if (std.mem.startsWith(u8, path, "s3://")) return error.UnsupportedJoin;
+        if (@import("../core/remote_url.zig").isRemoteUrl(path)) return error.UnsupportedJoin;
         meta.* = try settledFooter(a, schemas, path);
     }
     const owners: sql_parser.Owners = .{ .metas = metas };

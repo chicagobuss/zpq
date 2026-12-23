@@ -696,7 +696,7 @@ pub fn refuse(
             };
             Diag.setInput(diag, names[file].name, null);
             Diag.set(diag, leaf.element.name, .{ .column_types = .{
-                .first_input = names[first].name,
+                .first_input = @import("../remote_url.zig").stripQuery(names[first].name),
                 .first_type = k0.name(e0),
                 .other_type = k.name(e),
                 .why = why,

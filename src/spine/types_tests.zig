@@ -1584,9 +1584,12 @@ test "spine types: no program reads a lane that the tile leaves out" {
     const eval = programs.evaluator();
     const passes = try eval.eval(bound.relations[1].does.rows.filter.?, tile, scratch);
     try std.testing.expectEqualSlices(bool, &.{ true, false }, passes.data.boolean);
+    // Two of the columns are only for the filter, which doesn't hand them on.
+    var left = tile;
+    left.columns = tile.columns[0..2] ++ tile.columns[4..];
     const projected = bound.relations[2].does.rows.project.?;
     for (projected[0..5]) |program| {
-        const out_col = try eval.eval(program, tile, scratch);
+        const out_col = try eval.eval(program, left, scratch);
         const got_i64: i64 = switch (out_col.data) {
             .int => |vs| vs[0],
             .dictionary => |d| d.values.int[d.codes[0]],
@@ -1594,9 +1597,9 @@ test "spine types: no program reads a lane that the tile leaves out" {
         };
         try std.testing.expectEqual(@as(i64, 2), got_i64);
     }
-    try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], tile, scratch)).data.bytes[0]);
-    try std.testing.expectEqual(2, (try eval.eval(projected[6], tile, scratch)).data.int[0]);
-    for (projected[7..]) |program| _ = try eval.eval(program, tile, scratch);
+    try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], left, scratch)).data.bytes[0]);
+    try std.testing.expectEqual(2, (try eval.eval(projected[6], left, scratch)).data.int[0]);
+    for (projected[7..]) |program| _ = try eval.eval(program, left, scratch);
 }
 
 test "spine types: native INT128 expressions, comparisons, DECIMAL boundary, and masks" {
@@ -2033,7 +2036,9 @@ test "spine types: firstFailure resolves multi-item WHERE and SELECT failures in
     var earliest_row: usize = wf.row;
     var earliest_err: anyerror = wf.err;
     var item_keep = [_]u64{passing};
+    // The filter hands on `a` and `b` only.
     var item_tile = full_tile;
+    item_tile.columns = full_tile.columns[1..3];
     item_tile.keep = &item_keep;
     if (try programs.firstFailure(proj[0], item_tile, scratch)) |f1| {
         try t.expectEqual(@as(usize, 7), f1.row);

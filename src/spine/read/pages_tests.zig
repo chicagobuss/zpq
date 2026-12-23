@@ -173,3 +173,31 @@ test "spine read: a page without bounds, or with NaN for one, may have any value
         try t.expectEqual(0, counts.take(.ruled_out_by_page));
     }
 }
+
+test "spine read: a column that only the filter reads isn't read where every row passes" {
+    // The footer proves these. Whoever reads the column all the same meets the damage.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, dir ++ "decimal_int96_page_index.parquet", a, .limited(1 << 20));
+    const meta = try metadata.open(a, bytes);
+    for (meta.row_groups.items) |rg| {
+        const cm = rg.columns.items[0].meta_data.?;
+        const from: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
+        @memset(bytes[from..][0..@intCast(cm.total_compressed_size)], 0xff);
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = bytes });
+    const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+    for ([_][]const u8{
+        "SELECT count(*) AS n FROM '{s}' WHERE id >= 0",
+        "SELECT count(d9) AS n FROM '{s}' WHERE id >= 0 AND id < 100000",
+        "SELECT count(*) AS n FROM (SELECT d9 FROM '{s}' WHERE id >= 0 ORDER BY d9 LIMIT 3000) q",
+    }) |words| {
+        errdefer std.debug.print("{s}\n", .{words});
+        const sql = try std.mem.replaceOwned(u8, a, words, "{s}", file);
+        try t.expectEqualStrings("{\"n\":3000}\n", try answer(a, sql));
+    }
+}

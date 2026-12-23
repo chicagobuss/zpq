@@ -196,7 +196,21 @@ const Need = enum {
             y.raise(x.*, changed);
         }
     }
+
+    /// The same, but what is needed before alone isn't passed on.
+    fn passed(before: []Need, after: []Need, changed: *bool) void {
+        for (before, after) |*x, *y| {
+            x.raise(y.*, changed);
+            if (y.* != .nothing) y.raise(x.*, changed);
+        }
+    }
 };
+
+/// Whether `rel` only leaves out rows of a source. Then it can leave out the columns too that it alone looks at.
+fn isFilterOfSource(relations: []const c.Bound.Relation, rel: c.Bound.Relation) bool {
+    return rel.does == .rows and rel.does.rows.project == null and rel.does.rows.filter != null and
+        relations[rel.inputs[0].index()].does == .source;
+}
 
 /// Drop unused columns from every bound relation and compact slot indices in place, allocating fresh schema slices so
 /// relations that originally shared a backing slice (`result` project/sort/final-project) never alias. A source's column
@@ -255,7 +269,9 @@ fn prune(
             Programs.forEachRelationProgram(.visit, {}, rel.does, &mark) catch unreachable;
             switch (rel.does) {
                 .source => {},
-                .rows => |rp| if (rp.project == null) Need.same(inputs[0], own, &changed),
+                .rows => |rp| if (rp.project == null) {
+                    if (isFilterOfSource(relations, rel.*)) Need.passed(inputs[0], own, &changed) else Need.same(inputs[0], own, &changed);
+                },
                 .group => for (own) |*need| need.raise(.value, &changed),
                 .join => |join| if (join.out) |out| {
                     // A key may need a column's value where whoever reads it afterwards only asks for its presence.
@@ -393,7 +409,16 @@ fn prune(
             .in1_map = if (rel.inputs.len > 1) maps[rel.inputs[1].index()] else &.{},
             .join_map = join_map,
         };
+        const drops = isFilterOfSource(relations, rel.*) and kept < relations[rel.inputs[0].index()].schema.len;
         rel.does = try Programs.forEachRelationProgram(.map, arena, rel.does, &remapper);
+        if (drops) {
+            const project = try arena.alloc(c.ProgramId, kept);
+            const before = relations[rel.inputs[0].index()].schema;
+            for (map.*, remapper.in0_map) |to, from| if (to) |place| {
+                project[place.slot] = try programs.column(before, from.?.slot);
+            };
+            rel.does.rows.project = project;
+        }
         rel.schema = new_schema;
     }
     for (scalars) |*s| s.field.meaning = relations[s.relation.index()].schema[0].meaning;

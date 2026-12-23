@@ -250,12 +250,12 @@ test "plan: every comparison with a constant is a cut, on any type" {
         "SELECT a FROM t WHERE a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL",
         .{},
         \\0: t (a, b, d, f)
-        \\1: 0 -> where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL
+        \\1: 0 -> where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL select a
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b, d, f), a >= 5, a < 9, d > 0.5, f = true, d is not null, b one of 2 values; the filter asks no more than this
-        \\    [1] where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL
+        \\    [1] where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL select a
         \\    [2] select a
         \\    =>    [3] in input order
         \\
@@ -269,12 +269,12 @@ test "plan: a cut says less than the filter where it must, and then the filter s
         "SELECT a FROM t WHERE b <> 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)",
         .{},
         \\0: t (a, b, d)
-        \\1: 0 -> where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)
+        \\1: 0 -> where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0) select a
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b, d), a one of 2 values, b is null, b is not null
-        \\    [1] where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)
+        \\    [1] where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0) select a
         \\    [2] select a
         \\    =>    [3] in input order
         \\
@@ -335,19 +335,19 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         .{ .workers = 3, .memory = 1 << 20 },
         \\0: t (a, d)
         \\1: dim (k, name, rate)
-        \\2: 1 -> where rate > 1.0
-        \\3: 0 -> where d < 3.0
+        \\2: 1 -> where rate > 1.0 select k, name
+        \\3: 0 -> where d < 3.0 select a
         \\4: 3, 2 -> inner join on a = k
         \\5: 4 -> group by name: sum(a)
         \\6: 5 -> select name, sum(a)
         \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
-        \\    [1] where rate > 1.0
+        \\    [1] where rate > 1.0 select k, name
         \\    =>    [2] table of k with name
         \\  phase 1
         \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
-        \\    [4] where d < 3.0
+        \\    [4] where d < 3.0 select a
         \\    [5] inner join with [2] on a
         \\    =>    [6] group by name: sum(a), general loop
         \\  phase 2, 1 worker or more, as what it reads is worth
@@ -366,18 +366,18 @@ test "plan: a left join keeps rows without a match, so the read gets only what t
         .{},
         \\0: far (a, b)
         \\1: dim (k, name, rate)
-        \\2: 1 -> where rate > 1.0
-        \\3: 0 -> where b = 'x'
+        \\2: 1 -> where rate > 1.0 select k, name
+        \\3: 0 -> where b = 'x' select a
         \\4: 3, 2 -> left join on a = k
         \\5: 4 -> select a, name
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
-        \\    [1] where rate > 1.0
+        \\    [1] where rate > 1.0 select k, name
         \\    =>    [2] table of k with name
         \\  phase 1
         \\    from [3] far (a, b), b = 'x'; the filter asks no more than this
-        \\    [4] where b = 'x'
+        \\    [4] where b = 'x' select a
         \\    [5] left join with [2] on a
         \\    [6] select a, name
         \\    =>    [7] in input order
@@ -686,18 +686,18 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         "SELECT b, count(*) AS n FROM t WHERE a > 1 GROUP BY b ORDER BY n DESC, b LIMIT 5 OFFSET 2",
         .{ .workers = 2 },
         \\0: t (a, b)
-        \\1: 0 -> where a > 1
+        \\1: 0 -> where a > 1 select b
         \\2: 1 -> group by b: count(*)
         \\3: 2 -> select b, count(*)
         \\4: 3 -> order by n desc nulls last, b asc nulls last, limit 5, offset 2
         \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 1 if memory runs out, or attempt 2 if rows are out by then
         \\  phase 0
         \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
-        \\    [3] where a > 1
+        \\    [3] where a > 1 select b
         \\    =>    [4] group by b: count(*), only candidates for the 7 largest
         \\  phase 1
         \\    from [0] t (a, b) as codes, a > 1, b only as found in [4]; the filter asks no more than this
-        \\    [1] where a > 1
+        \\    [1] where a > 1 select b
         \\    =>    [5] group by b: count(*), general loop
         \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [5] what it holds
@@ -709,7 +709,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out, or attempt 3 if rows are out by then
         \\  phase 0
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
-        \\    [1] where a > 1
+        \\    [1] where a > 1 select b
         \\    =>    [2] group by b: count(*), general loop
         \\  phase 1, 1 worker or more, as what it reads is worth
         \\    from [2] what it holds
@@ -985,14 +985,14 @@ test "plan: QUALIFY leaves rows out once the windows are known" {
         "SELECT a, rank() OVER (ORDER BY d) AS r FROM t WHERE f QUALIFY r <= 2 AND row_number() OVER (ORDER BY d) > 1 AND b = 'x'",
         .{},
         \\0: t (a, b, d, f)
-        \\1: 0 -> where f
+        \\1: 0 -> where f select a, b, d
         \\2: 1 -> rank, row_number over order by d asc nulls last; keeps a, b
         \\3: 2 -> where rank <= 2 AND row_number > 1 AND b = 'x'
         \\4: 3 -> select a, rank
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b, d, f), f = true; the filter asks no more than this
-        \\    [1] where f
+        \\    [1] where f select a, b, d
         \\    =>    [2] rank, row_number over order by d asc nulls last; keeps a, b
         \\  phase 1
         \\    from [2] what it holds
@@ -3340,12 +3340,12 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
     // Without a join it cuts what is read. Alternatives inside a branch are looked through as well.
     try expect("SELECT a FROM t WHERE (a = 1 AND b = 'x') OR ((a = 1 AND b = 'y') OR (a = 1 AND d > 2.0))", .{},
         \\0: t (a, b, d)
-        \\1: 0 -> where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0)
+        \\1: 0 -> where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0) select a
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b, d), a = 1
-        \\    [1] where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0)
+        \\    [1] where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0) select a
         \\    [2] select a
         \\    =>    [3] in input order
         \\
@@ -3353,12 +3353,12 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
     // One branch asks for nothing else: the read is cut, and the others are still looked at.
     try expect("SELECT a FROM t WHERE (a = 1 AND b = 'x') OR a = 1", .{},
         \\0: t (a, b)
-        \\1: 0 -> where a = 1 AND (a = 1 AND b = 'x' OR a = 1)
+        \\1: 0 -> where a = 1 AND (a = 1 AND b = 'x' OR a = 1) select a
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b), a = 1
-        \\    [1] where a = 1 AND (a = 1 AND b = 'x' OR a = 1)
+        \\    [1] where a = 1 AND (a = 1 AND b = 'x' OR a = 1) select a
         \\    [2] select a
         \\    =>    [3] in input order
         \\

@@ -2226,15 +2226,9 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
     const shape = [_]C.Bound.Shape{
         .{ .name = "st", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = 2 } } },
     };
-    const layout = try buildLayout(a, &out_schema, &shape, &.{ &.{}, &.{} }, false);
-    defer {
-        a.free(layout.elements);
-        for (layout.leaves) |leaf| {
-            a.free(leaf.path);
-            a.free(leaf.around);
-        }
-        a.free(layout.leaves);
-    }
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{} }, false);
     try t.expectEqual(@as(usize, 3), layout.elements.len);
     try t.expectEqualStrings("st__sum", layout.elements[1].name);
     try t.expectEqual(@as(?i32, 38), layout.elements[1].precision);

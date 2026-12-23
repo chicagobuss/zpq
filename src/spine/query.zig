@@ -97,6 +97,7 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set);
             },
         }
+        q.bound.sources = try learned(arena, allocator, transport, &q.bound);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
@@ -118,6 +119,23 @@ pub const Query = struct {
             return read.describe(files.transport, arena, files.brief, name);
         }
     };
+
+    /// The sources with what the planner and the readers want to know of the columns that the query uses.
+    fn learned(
+        arena: std.mem.Allocator,
+        allocator: std.mem.Allocator,
+        transport: ?*Transport,
+        bound: *const c.Bound,
+    ) ![]const c.Source {
+        const all = try arena.dupe(c.Source, bound.sources);
+        for (all, 0..) |*source, id| {
+            var columns: std.ArrayList(c.ColumnId) = .empty;
+            for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
+                try columns.appendSlice(arena, relation.does.source.columns);
+            source.* = try read.learn(transport, arena, allocator, source.*, columns.items);
+        }
+        return all;
+    }
 
     pub fn deinit(q: *Query) void {
         lp.arena_destroy(q.parse);

@@ -1367,9 +1367,9 @@ test "plan: long flat AND and UNION ALL chains stay iterative through bind and c
     for (0..2500) |_| try and_sql.appendSlice(a, " AND a = 1");
     var p1: Programs = .{ .arena = a, .parse = parse };
     const b1 = try bind.bind(a, &p1, .{ .describe = describe }, and_sql.items, .{});
-    // Bound again with every condition that comes, they would take hundreds of times this.
-    try t.expect(arena.queryCapacity() < 32 << 20);
     _ = try choose.choose(a, &b1, &p1, .{});
+    // Bound again with every condition that comes, or listed for the read again, they would take a hundred times this.
+    try t.expect(arena.queryCapacity() < 32 << 20);
 
     var union_sql: std.ArrayList(u8) = .empty;
     try union_sql.appendSlice(a, "SELECT a FROM t");

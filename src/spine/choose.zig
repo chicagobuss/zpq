@@ -198,8 +198,7 @@ const Planner = struct {
                 const from = try p.arms(relation.inputs[0]);
                 if (!p.scan_all) if (rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
-                    for (demands.list.items) |one| try p.narrow(from, relation.inputs[0], one.slot, .{ .demand = one });
-                    for (demands.scalars.items) |one| try p.narrowScalar(from, relation.inputs[0], one);
+                    try p.narrow(from, relation.inputs[0], demands);
                     try p.settle(from, relation.inputs[0], rows, demands.exact);
                 };
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
@@ -219,8 +218,7 @@ const Planner = struct {
                     } else true;
                     if (early and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                         const key = p.programs.of(join.left_keys[0]);
-                        const less: Less = .{ .keys_of = held };
-                        if (key.does == .column) try p.narrow(one[0..1], relation.inputs[0], key.does.column, less);
+                        if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held);
                     }
                     if (early and does == .keep) try p.askEarly(one.read, relation.inputs[0], join.left_keys, asks);
                     try one.steps.append(p.arena, asks);
@@ -409,24 +407,41 @@ const Planner = struct {
         }
     }
 
-    const Less = union(enum) {
-        demand: Programs.Demand,
-        /// The keys that this earlier step will have sealed.
-        keys_of: c.StepId,
-    };
+    /// Rows of relation `id` that can't meet these demands are of no use to anyone. Tell the reads they come from.
+    fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, demands: Programs.Demands) !void {
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            if (target.op != .read) continue;
+            const plan = &target.op.read;
+            // All in one list, since a condition can have thousands of parts.
+            var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, plan.cuts.len + demands.list.items.len + demands.scalars.items.len);
+            cuts.appendSliceAssumeCapacity(plan.cuts);
+            for (demands.list.items) |d| {
+                const place = p.origin(id, d.slot) orelse continue;
+                if (target.relation != place.relation) continue;
+                cuts.appendAssumeCapacity(.{ .column = .{ .id = place.column, .set = d.set, .keep_null = d.keep_null } });
+            }
+            for (demands.scalars.items) |d| {
+                const producer = p.scalar_steps[d.scalar.index()] orelse return error.MissingScalarProducer;
+                const place = p.origin(id, d.slot) orelse continue;
+                if (target.relation != place.relation) continue;
+                cuts.appendAssumeCapacity(.{ .scalar_cmp = .{ .producer = producer, .column = place.column, .op = d.op } });
+                if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
+                    target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
+                }
+            }
+            plan.cuts = cuts.items;
+        }
+    }
 
-    /// Rows whose column `slot` of relation `id` lies outside of `less` are of no use to anyone. Tell the reads they
-    /// come from.
-    fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, slot: usize, less: Less) !void {
+    /// The same for rows whose column `slot` is none of the keys that the earlier step `held` will have sealed.
+    fn narrowToKeys(p: *Planner, from: []const Draft, id: c.RelationId, slot: usize, held: c.StepId) !void {
         const place = p.origin(id, slot) orelse return;
         for (from) |one| {
             const target = p.stepAt(one.read);
             if (target.op != .read or target.relation != place.relation) continue;
-            const cut: c.Cut = switch (less) {
-                .demand => |d| .{ .column = .{ .id = place.column, .set = d.set, .keep_null = d.keep_null } },
-                .keys_of => |producer| .{ .keys_of = .{ .producer = producer, .column = place.column } },
-            };
-            if (less == .keys_of) target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{less.keys_of} });
+            const cut: c.Cut = .{ .keys_of = .{ .producer = held, .column = place.column } };
+            target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{held} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
     }
@@ -450,20 +465,6 @@ const Planner = struct {
         keep.step = probe;
         const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns };
         plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
-    }
-
-    fn narrowScalar(p: *Planner, from: []const Draft, id: c.RelationId, d: Programs.ScalarDemand) !void {
-        const producer = p.scalar_steps[d.scalar.index()] orelse return error.MissingScalarProducer;
-        const place = p.origin(id, d.slot) orelse return;
-        for (from) |one| {
-            const target = p.stepAt(one.read);
-            if (target.op != .read or target.relation != place.relation) continue;
-            const cut: c.Cut = .{ .scalar_cmp = .{ .producer = producer, .column = place.column, .op = d.op } };
-            if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
-                target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
-            }
-            target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
-        }
     }
 
     /// Tell the read of source `id` the filter of `rows`, so that it can begin with the columns that the filter reads.
@@ -865,7 +866,7 @@ const Planner = struct {
         if (p.programs.of(key).field.lane() == .bytes) for ([_][]const Draft{ first, from }) |drafts| {
             for (drafts) |one| p.stepAt(one.read).op.read.mode = .codes;
         };
-        try p.narrow(from, input, p.programs.of(key).does.column, .{ .keys_of = found });
+        try p.narrowToKeys(from, input, p.programs.of(key).does.column, found);
     }
 
     /// The columns of a source that nobody looks at if all that is wanted of relation `id` is this one key.

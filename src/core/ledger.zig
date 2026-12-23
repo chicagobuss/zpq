@@ -204,6 +204,10 @@ pub const Charged = struct {
     /// independence may opt in with `.grow_in_place = true`.
     grow_in_place: bool = false,
 
+    /// Every block begins at a multiple of this. An arena pads for alignment by where its block begins, so otherwise the
+    /// same work could take a few bytes more one time than another, or a whole block.
+    const start: std.mem.Alignment = .@"16";
+
     pub fn allocator(self: *Charged) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
@@ -226,7 +230,7 @@ pub const Charged = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (!self.take(len)) return null;
-        return self.child.rawAlloc(len, alignment, ret) orelse {
+        return self.child.rawAlloc(len, alignment.max(start), ret) orelse {
             self.budget.release(len);
             return null;
         };
@@ -235,7 +239,7 @@ pub const Charged = struct {
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (new_len > memory.len and (!self.grow_in_place or !self.take(new_len - memory.len))) return false;
-        if (!self.child.rawResize(memory, alignment, new_len, ret)) {
+        if (!self.child.rawResize(memory, alignment.max(start), new_len, ret)) {
             if (new_len > memory.len) self.budget.release(new_len - memory.len);
             return false;
         }
@@ -254,7 +258,7 @@ pub const Charged = struct {
                 // `refused` to the caller's fallback `alloc(new)`.
                 if (self.budget.drawExact(new_len) == null) return null;
                 if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
-                const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse {
+                const p = self.child.rawRemap(memory, alignment.max(start), new_len, ret) orelse {
                     self.budget.release(new_len);
                     return null;
                 };
@@ -263,7 +267,7 @@ pub const Charged = struct {
             }
             if (!self.take(new_len - memory.len)) return null;
         }
-        const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse {
+        const p = self.child.rawRemap(memory, alignment.max(start), new_len, ret) orelse {
             if (new_len > memory.len) self.budget.release(new_len - memory.len);
             return null;
         };
@@ -273,7 +277,7 @@ pub const Charged = struct {
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const self: *Charged = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ret);
+        self.child.rawFree(memory, alignment.max(start), ret);
         self.budget.release(memory.len);
     }
 };
@@ -321,6 +325,26 @@ test "an arena over Charged without growth in place draws the same whatever its 
         peak.* = budget.peak.load(.monotonic);
     }
     try std.testing.expectEqual(peaks[0], peaks[1]);
+}
+
+test "an arena over Charged draws the same wherever its child's blocks begin" {
+    const t = std.testing;
+    // One block after another without a gap, from a different place each time.
+    var drawn: [8]usize = undefined;
+    var memory: [64 << 10]u8 align(64) = undefined;
+    for (&drawn, 0..) |*most, k| {
+        var room: std.heap.FixedBufferAllocator = .init(memory[8 * k ..]);
+        var budget: SharedBudget = .{ .limit = 1 << 20 };
+        var charged: Charged = .{ .child = room.allocator(), .budget = &budget };
+        var arena: std.heap.ArenaAllocator = .init(charged.allocator());
+        defer arena.deinit();
+        for (0..200) |i| {
+            _ = try arena.allocator().alloc(u8, 1 + i % 23);
+            _ = try arena.allocator().create(i128);
+        }
+        most.* = budget.peak.load(.monotonic);
+    }
+    for (drawn) |most| try t.expectEqual(drawn[0], most);
 }
 
 test "ArrayList over Charged draws identical peak bytes over fresh and fragmented allocators" {

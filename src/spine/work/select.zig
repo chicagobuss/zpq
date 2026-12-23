@@ -173,6 +173,56 @@ test "select: rows before one that fails go out, and the error comes only when m
     try t.expectEqual(1, fails.calls);
 }
 
+test "select: the first row that fails says what the error is, whichever program was evaluated first" {
+    const t = std.testing;
+    const Fails = struct {
+        /// Where the condition and the two columns fail, in the order they are evaluated in.
+        at: [3]usize,
+        /// The one row that doesn't meet the condition.
+        unmet: usize,
+
+        fn evaluate(ctx: *const anyopaque, program: c.ProgramId, tile: c.Tile, lease: c.Lease) anyerror!c.Column {
+            const f: *const @This() = @ptrCast(@alignCast(ctx));
+            const errors = [_]anyerror{ error.InFilter, error.InFirst, error.InSecond };
+            const at = f.at[program.index()];
+            if (at < tile.len and c.isSet(tile.keep, at)) return errors[program.index()];
+            const met = try lease.allocator.alloc(bool, tile.len);
+            for (met, 0..) |*m, lane| m.* = lane != f.unmet;
+            return .{ .data = .{ .boolean = met } };
+        }
+    };
+    const step: c.Step = .{
+        .relation = .of(0),
+        .schema = &.{},
+        .inputs = &.{},
+        .op = .{ .rows = .{ .filter = .of(0), .project = &.{ .of(1), .of(2) } } },
+    };
+    const cases = [_]struct { fails: Fails, rows: usize, err: anyerror }{
+        .{ .fails = .{ .at = .{ 9, 7, 3 }, .unmet = 100 }, .rows = 3, .err = error.InSecond },
+        // Without row 3, nothing fails before row 7.
+        .{ .fails = .{ .at = .{ 9, 7, 3 }, .unmet = 3 }, .rows = 6, .err = error.InFirst },
+        .{ .fails = .{ .at = .{ 9, 9, 9 }, .unmet = 100 }, .rows = 9, .err = error.InFilter },
+        .{ .fails = .{ .at = .{ 10, 9, 9 }, .unmet = 100 }, .rows = 9, .err = error.InFirst },
+        .{ .fails = .{ .at = .{ 0, 0, 0 }, .unmet = 100 }, .rows = 0, .err = error.InFilter },
+    };
+    for (cases) |case| {
+        const lent: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+        const running = try start(step, &.{}, lent, 1, .{ .ctx = &case.fails, .evaluate = Fails.evaluate });
+        defer running.deinit(running.ctx);
+        const w = running.worker(running.ctx, 0);
+        var out: usize = 0;
+        var reply: anyerror!c.Reply = w.tile(w.ctx, .{ .columns = &.{}, .len = 16 });
+        const err = while (reply) |got| : (reply = w.more(w.ctx)) {
+            try t.expect(got.flow == .more);
+            if (got.output) |offer| for (0..16) |lane| {
+                out += @intFromBool(c.isSet(offer.tile.keep, lane));
+            };
+        } else |err| err;
+        try t.expectEqual(case.err, err);
+        try t.expectEqual(case.rows, out);
+    }
+}
+
 /// The rows of `input` for which a condition is true, as bits. False if there are none.
 fn passing(keep: []u64, condition: c.Column, input: c.Tile) !bool {
     if (rows.columnType(condition) != .boolean) return error.ExpectedBooleanColumn;

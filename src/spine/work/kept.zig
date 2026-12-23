@@ -534,8 +534,8 @@ test "spine kept: rows are kept as they are, in whatever way tiles say them, for
         // Lanes that are dropped because they are NULL need bits, also in a column that has none otherwise.
         const bits = said.bits or keep == .drops_nulls;
         if (!codes and all_kept) try t.expect(seen.get(.kept_copied)[form][@backingInt(keep)]);
-        if (!codes and !all_kept or codes and !bits) try t.expect(seen.get(.kept_picked)[form][@backingInt(keep)]);
-        if (codes and bits) try t.expect(seen.get(.kept_checked)[form][@backingInt(keep)]);
+        if (if (codes) all_kept and !bits else !all_kept) try t.expect(seen.get(.kept_picked)[form][@backingInt(keep)]);
+        if (codes and (bits or !all_kept)) try t.expect(seen.get(.kept_checked)[form][@backingInt(keep)]);
     };
 }
 

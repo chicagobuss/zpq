@@ -49,6 +49,8 @@ pub const Codes = struct {
         count_room: []u64 = &.{},
         /// Which dictionary that is. A name holds only within a segment: the next arm of a UNION ALL can use it again.
         dictionary: ?struct { segment: u64, id: u64 } = null,
+        /// Whether a tile before this one had it. If none had, no code is known yet.
+        again: bool = false,
     };
 
     const Number = struct {
@@ -94,7 +96,8 @@ pub const Codes = struct {
         for (keys, codes.known[0..keys.len]) |key, *known| {
             known.codes = block.Codes.of(key) orelse return false;
             const dictionary = known.codes.dictionary;
-            if (known.dictionary) |last| if (last.segment == input.segment and last.id == dictionary.id) continue;
+            known.again = if (known.dictionary) |last| last.segment == input.segment and last.id == dictionary.id else false;
+            if (known.again) continue;
             const n = 1 + switch (dictionary.values) {
                 inline else => |values| values.len,
             };
@@ -144,6 +147,7 @@ pub const Codes = struct {
     /// Count the rows whose group is known, and return the tile with only the others, if there are any.
     pub fn countKnown(codes: *Codes, a: Allocator, input: c.Tile) !?c.Tile {
         const known = &codes.known[0];
+        if (!known.again) return input;
         const others = try a.alloc(u64, (input.len + 63) / 64);
         @memset(others, 0);
         var any = false;

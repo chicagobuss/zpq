@@ -94,7 +94,8 @@ pub fn bindNode(
     var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set, .as_rows = !groups };
     const table = try b.query(root);
     if (!groups) for (table.columns) |name| if (name.whole) return b.isGroup(table.columns, name);
-    for (table.columns) |name| try b.use(name, .presence);
+    // Whether the answer is a copy is for the planner to say. It refuses such a column if not.
+    for (table.columns) |name| if (!groups or !name.copy_only) try b.use(name, .presence);
     try b.bindFilters(table.relation, b.scalars.items);
     const wanted = try shape.wanted(arena, table.columns, b.schemaOf(table.relation), groups);
     const kept = try needed(arena, b.relations.items, table.relation, b.scalars.items);
@@ -356,6 +357,8 @@ fn prune(
                             Diag.set(programs.diag, name, .{ .unsupported_type = .of(one.type) });
                             return error.UnsupportedColumn;
                         },
+                        // Every other use was refused where the query names it.
+                        .copy_only => {},
                         .mismatch => |conflict| if (slot.wants != .presence) return disagree(programs.diag, name, from.paths, conflict),
                     }
                 };
@@ -497,6 +500,8 @@ pub const Name = struct {
     repeated: bool = false,
     /// The type of a column that no query can use yet, as its file calls it.
     unsupported: ?[]const u8 = null,
+    /// But a file that is copied as a whole may have it. See `Source.Unsupported.Reason`.
+    copy_only: bool = false,
     /// Its files disagree on the type. A query may pass it on and ask which rows have a value, but not for the value.
     conflicting: ?struct { its: c.Source.Conflict, paths: []const []const u8 } = null,
     /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
@@ -801,13 +806,15 @@ const Binder = struct {
         const order = list(s.order_by);
         for (items) |*item| {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
-            var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node };
+            var lookup: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .asked = item.node, .alone = item.node };
             try walk(item.node, &lookup);
             if (item.from == null) {
                 if (slotOf(item.node)) |slot| {
                     if (slot < scalar_slot) {
                         item.from = .{
                             .column = item.name,
+                            .unsupported = input.columns[slot].unsupported,
+                            .copy_only = input.columns[slot].copy_only,
                             .conflicting = input.columns[slot].conflicting,
                             .bare_null = input.columns[slot].bare_null,
                         };
@@ -1249,7 +1256,8 @@ const Binder = struct {
                 .lacks = if (place) |one| if (one.optional.len > 0) one.optional else try b.allTrue(path.len) else &.{},
                 .group = b.groups,
                 .repeated = if (place) |one| one.repeated else false,
-                .unsupported = if (refused) |one| if (one.reason == .unsupported) one.type else null else null,
+                .unsupported = if (refused) |one| if (one.reason != .mismatch) one.type else null else null,
+                .copy_only = if (refused) |one| one.reason == .copy_only else false,
                 .conflicting = if (refused) |one| if (one.reason == .mismatch) .{ .its = one.reason.mismatch, .paths = described.paths } else null else null,
                 .origin = origin,
             };
@@ -2612,6 +2620,8 @@ const Binder = struct {
         inner: usize = 0,
         /// The column, if there is one, that isn't asked for its value where it stands.
         asked: ?*Node = null,
+        /// What the SELECT list has as an item of its own. A column there is only passed on.
+        alone: ?*Node = null,
         /// The name, if there is one, that means an item before it means a column: what ORDER BY has by itself.
         item_first: ?*Node = null,
         spelling: Spelling = .exact,
@@ -2664,7 +2674,9 @@ const Binder = struct {
                 }
                 return l.unknown(node);
             };
-            try l.b.use(l.names[slot], wants);
+            // One field of a group is not all that its file has of the group, and nothing but that can be copied.
+            const name = l.names[slot];
+            if (!name.copy_only or node != l.alone or name.path.len > 0) try l.b.use(name, wants);
             return l.b.becomes(node, slot);
         }
 

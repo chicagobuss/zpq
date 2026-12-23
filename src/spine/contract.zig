@@ -61,7 +61,8 @@ pub const Source = struct {
     /// type, in order. Such a field has a name and a place, and its meaning is
     /// unused. The binder refuses a query that uses one, so neither steps nor
     /// readers see it. Where files disagree, a query may still ask which rows
-    /// have a value (ReadSlot).
+    /// have a value (ReadSlot). And a whole file that is written as it is may
+    /// have columns that are `copy_only`.
     unsupported: []const Unsupported = &.{},
     /// Columns that lie in a group of the file, in order. Any other column has
     /// one literal name, even if that contains a dot. Field.name is a label to
@@ -83,6 +84,10 @@ pub const Source = struct {
             unsupported,
             /// Each file can be read, but there is no one type for all.
             mismatch: Conflict,
+            /// It may travel only in a whole raw frame of this source. No
+            /// reader may decode it into a tile. So a read of such a column
+            /// hands out frames alone, in every attempt, or fails.
+            copy_only,
         };
     };
     /// What the column is in the first file, and in the first other one that
@@ -698,7 +703,8 @@ pub const ReadPlan = struct {
     /// leave the other columns undecoded where no row stays. It marks a tile with those that it has asked for.
     tests: []const KeyTest = &.{},
     /// Raw is for identity copies. Forward a filtered frame only with proof
-    /// of the whole predicate, including NULLs. Otherwise send tiles.
+    /// of the whole predicate, including NULLs. Otherwise send tiles. That
+    /// doesn't hold for a read with a copy-only slot: it sends frames alone.
     ///
     /// On tiles, any value column may be plain or dictionary-coded, even in
     /// decoded mode. The form may change between tiles. Codes asks READ to

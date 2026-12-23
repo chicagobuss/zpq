@@ -232,9 +232,13 @@ fn finishDescribe(
         }
         all.merge(next, i);
     }
+    const copied = footers and for (metas, 0..) |*meta, i| {
+        if (!canCopyMeta(meta) or (i > 0 and !meta.sameSchemaBytes(&metas[0]))) break false;
+    } else true;
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
     for (all.unsupported, all.conflicts, 0..) |ty, conflict, id| if (ty) |name_in_file| {
-        try unsupported.append(arena, .{ .column = .of(id), .type = name_in_file });
+        const reason: C.Source.Unsupported.Reason = if (copied and isRepeated(&metas[0], id)) .copy_only else .unsupported;
+        try unsupported.append(arena, .{ .column = .of(id), .type = name_in_file, .reason = reason });
     } else if (conflict) |its| {
         try unsupported.append(arena, .{ .column = .of(id), .reason = .{ .mismatch = its } });
     };
@@ -242,6 +246,13 @@ fn finishDescribe(
     source.unsupported = unsupported.items;
     source.nested = all.nested;
     return source;
+}
+
+/// Whether a row can have several values of a column.
+fn isRepeated(meta: *const schema.FileMetaData, id: usize) bool {
+    var walk: schema.LeafIterator = undefined;
+    const leaf = meta.leafAt(id, &walk) orelse return false;
+    return leaf.max_rep > 0;
 }
 
 /// Give every column the one type its files settle on. That can depend on more than their schemas: a UINT64 beside
@@ -407,6 +418,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     return out;
 }
 
+const canCopyMeta = @import("parquet.zig").canCopyMeta;
 pub const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 
 /// What the file calls a type.
@@ -419,7 +431,7 @@ fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
         else => return @tagName(lt),
     };
     if (e.converted_type) |ct| return @tagName(ct);
-    return if (e.type) |ty| @tagName(ty) else "a group of fields";
+    return if (e.type) |ty| @tagName(ty) else "a group with repeated fields";
 }
 
 const CsvDescribed = struct { fields: []C.Field, cfg: Snapshot.CsvConfig };

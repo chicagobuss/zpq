@@ -60,7 +60,7 @@ pub const Fs = if (has_host) @import("../../local_fs.zig") else struct {
         ino: u64 = 0,
         size: u64 = 0,
         mtime_sec: i64 = 0,
-        mtime_nsec: u64 = 0,
+        mtime_nsec: u32 = 0,
     };
     pub const Mapped = struct {
         bytes: []const u8,

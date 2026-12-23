@@ -220,7 +220,16 @@ pub fn forgetPlace() void {
     consumer.setDecodeFailure(null);
 }
 
-fn canCopyMeta(meta: *const schema.FileMetaData) bool {
+/// Whether a read has a column that may leave the file only with its whole row group. Then it hands out frames alone.
+pub fn mustCopy(source: C.Source, plan: C.ReadPlan) !bool {
+    for (source.unsupported) |one| if (one.reason == .copy_only) for (plan.columns) |slot| {
+        if (slot.column == one.column) return if (plan.mode == .raw) true else error.UnsupportedColumn;
+    };
+    return false;
+}
+
+/// Whether every row group of such a file can be written as it is, next to rows that were encoded.
+pub fn canCopyMeta(meta: *const schema.FileMetaData) bool {
     if (column_types.converted(meta, null)) return false;
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {

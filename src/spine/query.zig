@@ -166,6 +166,7 @@ pub const Query = struct {
         }
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
+        try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources);
         // Only the parser's memory can pass the limit, and binding adds to it too.
@@ -287,12 +288,48 @@ pub const Query = struct {
         };
     }
 
+    /// Whether the plan writes whole row groups as they are where it can.
+    fn copies(plan: *const c.Plan) bool {
+        for (plan.attempts) |attempt| for (attempt.steps) |step| {
+            if (step.op == .read and step.op.read.mode == .raw) return true;
+        };
+        return false;
+    }
+
+    /// Refuse a column that nothing but a copy could write, unless every attempt copies its source. The binder let it
+    /// through for the answer.
+    fn copyOnly(q: *const Query) !void {
+        for (q.bound.relations) |relation| if (relation.does == .source) {
+            const id = relation.does.source.id;
+            const source = q.bound.sources[id.index()];
+            for (source.unsupported) |one| for (relation.does.source.columns) |slot| {
+                if (one.reason != .copy_only or one.column != slot.column) continue;
+                for (q.plan.attempts) |*attempt| if (!copiesSource(attempt, id)) {
+                    // Not the column but the filter is what is too much.
+                    for (q.bound.relations) |other| if (other.does == .rows and other.does.rows.filter != null)
+                        return error.NestedReencodeNotSupported;
+                    const name = source.schema[slot.column.index()].name;
+                    Diag.set(q.programs.diag, name, .{ .unsupported_type = .of(one.type) });
+                    return error.UnsupportedColumn;
+                };
+            };
+        };
+    }
+
+    /// Whether this attempt reads the source, and only to copy it.
+    fn copiesSource(attempt: *const c.Attempt, id: c.SourceId) bool {
+        var copied = false;
+        for (attempt.steps) |step| if (step.op == .read and step.op.read.source == id) {
+            if (step.op.read.mode != .raw) return false;
+            copied = true;
+        };
+        return copied;
+    }
+
     /// Steps work with FLOAT16 as DOUBLE, and it is written as that too, unless whole row groups are copied.
     fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, plan: *const c.Plan) !c.Schema {
         const columns = try arena.dupe(c.Field, bound.relations[bound.root.index()].schema);
-        for (plan.attempts) |attempt| for (attempt.steps) |step| {
-            if (step.op == .read and step.op.read.mode == .raw) return columns;
-        };
+        if (copies(plan)) return columns;
         for (columns) |*field| if (field.meaning == .float and field.meaning.float == .f16) {
             field.meaning = c.Meaning.float64;
         };

@@ -10,6 +10,7 @@ const filter_eval = @import("../core/filter/eval.zig");
 const fast = @import("../core/writer/fastpath.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const Settings = @import("choose.zig").Settings;
 
@@ -509,4 +510,111 @@ test "spine nested: a field is written as a flat column where it is named, and a
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectError(case[1], Written.of(a, try over(a, case[0], nested), .{}));
     }
+}
+
+/// Every chunk of a file, one after another: what a copy may not change.
+fn chunks(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    var meta = try metadata.open(a, bytes);
+    defer meta.deinit(a);
+    var out: std.ArrayList(u8) = .empty;
+    for (meta.row_groups.items) |rg| for (rg.columns.items) |one| {
+        const at = fast.chunkRange(&one.meta_data.?, bytes.len).?;
+        try out.appendSlice(a, bytes[at.start..][0..at.len]);
+    };
+    return out.items;
+}
+
+/// All columns of a flat file, with commas between.
+fn columnNames(a: std.mem.Allocator, file: []const u8) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, try over(a, "SELECT * FROM $", file), .{}, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (q.schema(), 0..) |field, i| try out.writer.print("{s}\"{s}\"", .{ if (i > 0) ", " else "", field.name });
+    return out.written();
+}
+
+test "spine nested: a file with lists is written as it is, and only as a whole" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ dir ++ "format_repeated.parquet", "Int32_list, String_list, group_of_lists", "Int32_list" },
+        .{ dir ++ "format_repeated_group.parquet", "id, phoneNumbers", "phoneNumbers.phone.number" },
+    }) |case| {
+        const file, const all, const first = case;
+        const before: Written = .{ .a = a, .bytes = .fromOwnedSlice(
+            try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 20)),
+        ) };
+        const named = try std.fmt.allocPrint(a, "SELECT {s} FROM $", .{all});
+        for ([_][]const u8{ "SELECT * FROM $", "SELECT * FROM (SELECT * FROM $)", named }) |words| {
+            const after: Written = try .of(a, try over(a, words, file), .{});
+            try t.expectEqual(1, after.copied);
+            try t.expectEqualStrings(try before.fields(), try after.fields());
+            try t.expectEqualSlices(u8, try chunks(a, before.bytes.items), try chunks(a, after.bytes.items));
+        }
+        // Whatever takes a look at single rows can't be done yet, and the message names the column.
+        for ([_][]const u8{
+            "SELECT * FROM $ LIMIT 2",
+            "SELECT *, 1 AS one FROM $",
+            "SELECT DISTINCT * FROM $",
+            "SELECT * FROM $ UNION ALL SELECT * FROM $",
+            "SELECT x.* FROM $ x CROSS JOIN $ y",
+            "SELECT * FROM $ LIMIT 0",
+        }) |words| {
+            errdefer std.debug.print("{s} over {s}\n", .{ words, file });
+            var diag: Diag = .{};
+            var q: query.Query = undefined;
+            const sql = try over(a, words, file);
+            if (q.initSource(t.allocator, .{ .sql = sql }, null, .{ .copies = true }, null, &diag)) {
+                q.deinit();
+                return error.TestUnexpectedResult;
+            } else |err| {
+                // A query may be refused for more than the column.
+                if (err == error.UnsupportedQuery) continue;
+                try t.expect(err == error.UnsupportedColumn);
+                try t.expectEqualStrings(first, diag.column.get());
+            }
+        }
+        // Rows have no place for a list.
+        try t.expectEqualStrings("UnsupportedColumn", try answer(a, .{ .sql = try over(a, "SELECT * FROM $", file) }, .{}, null));
+    }
+    const group = dir ++ "format_repeated_group.parquet";
+    // Single rows of a list can't be written yet, so neither can those that a filter leaves.
+    for ([_][]const u8{ "SELECT * FROM $ WHERE id = 3", "SELECT id, phoneNumbers FROM $ WHERE id > 2" }) |words|
+        try t.expectError(error.NestedReencodeNotSupported, Written.of(a, try over(a, words, group), .{}));
+    // A column that the answer leaves out has to fail all the same, so a copy won't do.
+    const failing = "SELECT id, phoneNumbers FROM (SELECT *, 1 // (id - id) AS bad FROM '" ++ group ++ "') x";
+    try t.expectError(error.UnsupportedColumn, Written.of(a, failing, .{}));
+    const flat_file = dir ++ "bloom_keys.parquet";
+    const names = try columnNames(a, flat_file);
+    const plain = try std.fmt.allocPrint(a, "SELECT {s} FROM (SELECT * FROM '{s}') x", .{ names, flat_file });
+    try t.expect((try Written.of(a, plain, .{})).copied > 0);
+    const bad = try std.fmt.allocPrint(a, "SELECT {s} FROM (SELECT *, 1 // (id - id) AS bad FROM '{s}') x", .{ names, flat_file });
+    const rows = try answer(a, .{ .sql = bad }, .{}, null);
+    const written = if (Written.of(a, bad, .{})) |_| "written" else |err| @errorName(err);
+    try t.expectEqualStrings("DivisionByZero", rows);
+    try t.expectEqualStrings("DivisionByZero", written);
+
+    // Without row groups there is nothing to copy, and the columns are the same.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const whole = try std.Io.Dir.cwd().readFileAlloc(io, group, a, .limited(1 << 20));
+    var meta = try metadata.open(a, whole);
+    meta.row_groups.clearRetainingCapacity();
+    meta.num_rows = 0;
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(footer.bytes().len), .little);
+    const bytes = try std.mem.concat(a, u8, &.{ "PAR1", footer.bytes(), &len, "PAR1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.parquet", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(io, "empty.parquet", a);
+    const empty: Written = try .of(a, try over(a, "SELECT * FROM $", path), .{});
+    const full: Written = try .of(a, "SELECT * FROM '" ++ group ++ "'", .{});
+    try t.expectEqualStrings(try full.fields(), try empty.fields());
+
+    const twice: Written = try .of(a, "SELECT * FROM 'ci/fixtures/parquet/format_repeated_grou*.parquet'", .{});
+    try t.expectEqual(1, twice.copied);
 }

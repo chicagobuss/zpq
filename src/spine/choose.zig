@@ -1093,13 +1093,17 @@ const Planner = struct {
         var has_filter = false;
         var id = root;
         while (true) : (id = p.relationAt(id).inputs[0]) switch (p.relationAt(id).does) {
-            .rows => |rows| if (rows.filter) |filter| {
+            .rows => |rows| {
+                // Nobody evaluates anything over a copy. A column that fails has to, even if the answer leaves it out.
+                if (rows.project) |all| for (all) |program| if (p.programs.canFail(program)) return false;
+                const filter = rows.filter orelse continue;
                 has_filter = true;
                 if (!(try p.programs.demands(p.arena, filter)).exact) return false;
             },
             .source => |source| {
                 const s = p.sourceAt(source.id);
                 if (s.schema.len != width) return false;
+                if (has_filter) for (s.unsupported) |one| if (one.reason == .copy_only) return false;
                 // INT96 is always written as INT64 nanoseconds, never copied as pages.
                 for (s.schema) |field| if (field.meaning == .int96) return false;
                 // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.

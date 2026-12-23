@@ -34,6 +34,8 @@ pub const Leaf = struct {
     /// The slots that say whether the groups around it are there, from the outermost, for those that may not be.
     around: []const usize = &.{},
     nullable: bool,
+    /// A row can have several values of it. Such a column comes in whole row groups alone.
+    repeated: bool = false,
 
     pub fn maxLevel(leaf: Leaf) u32 {
         return @intCast(leaf.around.len + @intFromBool(leaf.nullable));

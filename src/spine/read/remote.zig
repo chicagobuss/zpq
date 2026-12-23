@@ -86,6 +86,8 @@ const Remote = struct {
     pieces: []Piece = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// See `parquet.mustCopy`.
+    copies: bool,
     /// If it goes best first.
     visits: ?best.Visits = null,
     /// What the steps after this one lend it.
@@ -154,7 +156,10 @@ const Remote = struct {
         } else if (n == 0) {
             p.state = .here;
         } else {
-            if (r.held >= window.segments or n > window.bytes - r.paid) return false;
+            // One that must stay in one piece may be larger than the window. It comes alone, once a worker wants it.
+            const alone = n > window.bytes;
+            if (alone and (!wanted or r.held > 0)) return false;
+            if (!alone and (r.held >= window.segments or n > window.bytes -| r.paid)) return false;
             p.bytes = r.memory().alloc(u8, n) catch |err| {
                 r.fail(p, err);
                 return true;
@@ -181,7 +186,7 @@ const Remote = struct {
     }
     /// Whether to fetch only the pages that are due.
     fn tooLarge(r: *const Remote, p: *const Piece) bool {
-        return p.size > r.plan.window.bytes;
+        return !r.copies and p.size > r.plan.window.bytes;
     }
     fn pay(r: *Remote, p: *Piece, n: usize) void {
         p.paid = n;
@@ -335,6 +340,7 @@ const Remote = struct {
         if (r.plan.mode == .raw and p.feeds == null)
             if (try g.whole(w.scratch.allocator(), p.bytes, r.cuts)) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from };
+        if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = if (p.feeds) |feeds|
             .{ .feeds = feeds }
         else
@@ -498,8 +504,9 @@ pub fn open(
 ) !C.Reader {
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
+    const copies = try parquet.mustCopy(src, plan);
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .from_steps = lent, .free = lease.bytes };
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .copies = copies, .from_steps = lent, .free = lease.bytes };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();

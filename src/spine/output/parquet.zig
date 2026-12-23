@@ -277,6 +277,7 @@ pub const ParquetSink = struct {
             },
             .tile => |t| {
                 if (t.columns.len != self.out_schema.len) return error.SchemaMismatch;
+                if (self.layout) |all| for (all.leaves) |leaf| if (leaf.repeated) return error.SchemaMismatch;
                 try self.collect(t);
             },
         }
@@ -644,6 +645,8 @@ fn checkFrameSchema(
     }
     for (leaves) |leaf| {
         const e = &frame_elems[leaf.element];
+        // All there is to it are the file's own elements, compared above.
+        if (leaf.repeated) continue;
         if ((e.repetition_type != .REQUIRED) != leaf.nullable) return error.SchemaMismatch;
         if (!storageMatchesField(e, out_schema[leaf.slot])) return error.SchemaMismatch;
     }
@@ -816,14 +819,19 @@ const Build = struct {
                 var field = b.out_schema[column.slot];
                 field.name = one.name;
                 field.nullable = column.nullable;
+                const own = b.sources[column.slot];
+                const repeated = isRepeated(own);
                 try b.leaves.append(b.arena, .{
                     .slot = column.slot,
                     .element = b.elements.items.len,
                     .path = try b.arena.dupe([]const u8, b.path.items),
                     .around = try b.arena.dupe(usize, b.around.items),
                     .nullable = field.nullable or field.meaning == .null_only,
+                    .repeated = repeated,
                 });
-                try b.elements.append(b.arena, try elementOf(b.arena, field, b.sources[column.slot]));
+                var element = if (repeated) own[own.len - 1] else try elementOf(b.arena, field, own);
+                element.name = one.name;
+                try b.elements.append(b.arena, element);
                 return column.slot;
             },
             .group => |group| {
@@ -848,7 +856,8 @@ const Build = struct {
                 if (own.len > b.path.items.len) {
                     var e = own[b.path.items.len - 1];
                     e.name = one.name;
-                    e.repetition_type = how;
+                    // In a LIST or MAP nobody asked which groups can be missing.
+                    if (!isRepeated(own)) e.repetition_type = how;
                     e.num_children = @intCast(group.fields.len);
                     b.elements.items[at] = e;
                 }
@@ -857,6 +866,12 @@ const Build = struct {
         }
     }
 };
+
+/// Whether a column of a file can have several values in a row. `own` has it and what is around it.
+fn isRepeated(own: []const Element) bool {
+    for (own) |e| if (e.repetition_type == .REPEATED) return true;
+    return false;
+}
 
 fn groupElement(name: []const u8, how: ?schema.FieldRepetitionType, fields: usize) schema.SchemaElement {
     return .{

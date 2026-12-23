@@ -1018,3 +1018,115 @@ test "spine read: to find the first keys that appear S3 is asked for the first r
         }
     }
 }
+
+test "spine read: a list leaves S3 only in its whole row group, also one larger than the window" {
+    const parquet = @import("../output/parquet.zig");
+    const File = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            try w.bytes.appendSlice(t.allocator, bytes);
+        }
+        fn reset(ctx: *anyopaque) !void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            w.bytes.clearRetainingCapacity();
+        }
+        /// Every attempt with this window, and the first with so much memory.
+        fn run(w: *@This(), a: std.mem.Allocator, q: *const query.Query, window: ?C.Window, peak: ?usize) !usize {
+            const attempts = try a.dupe(C.Attempt, q.plan.attempts);
+            for (attempts, 0..) |*one, n| {
+                const steps = try a.dupe(C.Step, one.steps);
+                for (steps) |*step| if (step.op == .read) {
+                    step.op.read.window = window orelse step.op.read.window;
+                };
+                one.steps = steps;
+                if (n == 0) one.budget.peak = peak orelse one.budget.peak;
+            }
+            const spec: C.Plan = .{ .bound = q.plan.bound, .attempts = attempts };
+            var state: C.Run = .{ .plan = &spec };
+            var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = w, .write = write, .reset = reset });
+            defer sink.deinit();
+            const start = @import("../work.zig").start;
+            try drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = q.transport, .start = start }, &state, sink.sink());
+            try t.expectEqual(2, sink.raw_rgs_copied);
+            return state.attempt;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/format_repeated_group.parquet"); // a row group of 205 bytes
+    defer f.deinit();
+    try f.server.serveBytes("obj2", f.bytes);
+    const both = "s3://bkt/obj*";
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, both);
+    const columns = try a.alloc(C.ReadSlot, src.schema.len);
+    for (columns, 0..) |*slot, i| slot.* = .of(i);
+    for ([_]usize{ 1, 100, 300, 1 << 20 }) |bytes| for ([_]usize{ 1, 4 }) |segments| {
+        var p: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = columns,
+            .mode = .raw,
+            .window = .{ .bytes = bytes, .segments = segments, .jobs = 2 },
+        };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 64 << 20 }, src, p, 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        for (0..2) |n| {
+            try t.expect(try r.segment(0, n));
+            const frame = (try r.nextTile(0, .{})).?.offer.frame;
+            try t.expectEqual(6, frame.rows);
+            try t.expect(std.mem.indexOf(u8, f.bytes, frame.bytes) != null);
+            try t.expect(try r.nextTile(0, .{}) == null);
+        }
+        // No other read may touch such a column.
+        p.mode = .decoded;
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+        try t.expect(if (read.open(&f.transport, lease, src, p, 1, &.{}, none, .{})) |_| false else |err| err == error.UnsupportedColumn);
+        // Too little memory at any point says so.
+        p.mode = .raw;
+        var after: usize = 0;
+        while (true) : (after += 1) {
+            var short = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = after });
+            const failed: ?anyerror = if (oneFrame(&f.transport, short.allocator(), src, p)) |_| null else |err| err;
+            if (!short.has_induced_failure) {
+                try t.expect(failed == null);
+                break;
+            }
+            try t.expect(failed.? == error.OutOfMemory);
+        }
+    };
+
+    // The same from the plan of a query, whose first attempt is short of memory.
+    var q: query.Query = undefined;
+    try q.init(t.allocator, "SELECT * FROM '" ++ both ++ "'", .{ .copies = true, .memory = 64 << 20 }, &f.transport, null);
+    defer q.deinit();
+    var want: File = .{};
+    defer want.bytes.deinit(t.allocator);
+    try t.expectEqual(0, try want.run(a, &q, null, null));
+    var got: File = .{};
+    defer got.bytes.deinit(t.allocator);
+    try t.expect(try got.run(a, &q, .{ .segments = 1, .bytes = 100 }, 4 << 10) > 0);
+    try t.expectEqualSlices(u8, want.bytes.items, got.bytes.items);
+
+    // Where nothing has to stay whole, a large row group still comes in tiles.
+    var flat: Fixture = undefined;
+    try flat.start();
+    defer flat.deinit();
+    const other = try read.describe(&flat.transport, a, t.allocator, &flat.endings, url);
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)}, .mode = .raw, .window = .{ .bytes = 100 } };
+    const r = try read.open(&flat.transport, .{ .allocator = t.allocator, .bytes = 64 << 20 }, other, p, 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    try t.expect((try r.nextTile(0, .{})).?.offer == .tile);
+}
+
+fn oneFrame(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, p: C.ReadPlan) !void {
+    const r = try read.open(ctx, .{ .allocator = a, .bytes = 64 << 20 }, src, p, 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    try t.expect((try r.nextTile(0, .{})).?.offer == .frame);
+}

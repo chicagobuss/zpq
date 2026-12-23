@@ -135,6 +135,8 @@ const Local = struct {
     workers: []Worker = &.{},
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    /// See `parquet.mustCopy`.
+    copies: bool,
     /// If it goes best first.
     visits: ?best.Visits = null,
     lent: C.Lent,
@@ -254,6 +256,7 @@ const Local = struct {
             if (try w.group.whole(w.scratch.allocator(), part, r.cuts)) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = left };
         }
+        if (r.copies) return error.UnsupportedColumn;
         const all: P.Span = .{ .start = 0, .len = bytes.len };
         const from: tiles.From = .{ .parts = .{ .spans = &.{all}, .bytes = bytes } };
         return w.tiles.offer(&w.scratch, w.group, from, r.plan, w.from, r.cuts);
@@ -299,8 +302,10 @@ pub fn open(
     evaluator: C.Evaluator,
     lent: C.Lent,
 ) !C.Reader {
+    const copies = try P.mustCopy(source, plan);
     const r = try lease.allocator.create(Local);
     r.* = .{
+        .copies = copies,
         .plan = plan,
         .arena = .init(lease.allocator),
         .cuts = cuts,

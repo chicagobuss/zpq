@@ -6,9 +6,8 @@
 //! Surface: =, !=, <, <=, >, >= with AND/OR.
 
 const std = @import("std");
-const bytes = @import("../bytes.zig");
-const keyEql = bytes.keyEql;
-const keyOrder = bytes.keyOrder;
+const cmp = @import("../cmp.zig");
+const keyEql = @import("../bytes.zig").keyEql;
 
 pub const Operator = enum {
     Eq,
@@ -17,6 +16,17 @@ pub const Operator = enum {
     LtEq,
     Gt,
     GtEq,
+
+    pub inline fn toCmp(self: Operator) cmp.Op {
+        return switch (self) {
+            .Eq => .eq,
+            .NotEq => .ne,
+            .Lt => .lt,
+            .LtEq => .le,
+            .Gt => .gt,
+            .GtEq => .ge,
+        };
+    }
 
     pub fn negate(self: Operator) Operator {
         return switch (self) {
@@ -49,29 +59,13 @@ pub fn applyOp(comptime T: type, a: T, op: Operator, b: T) bool {
 /// complement of its `negate`, so NOT stays a flip of the operator. `a > b` alone kept no NaN row, and so neither did
 /// `NOT (a < b)`.
 pub inline fn floatOp(op: Operator, comptime T: type, a: T, b: T) @TypeOf(a == b) {
-    const a_nan = a != a;
-    const b_nan = b != b;
-    return switch (op) {
-        .Eq => (a == b) | (a_nan & b_nan),
-        .NotEq => (a != b) & !(a_nan & b_nan),
-        .Lt => (a < b) | (b_nan & !a_nan),
-        .LtEq => (a <= b) | b_nan,
-        .Gt => (a > b) | (a_nan & !b_nan),
-        .GtEq => (a >= b) | a_nan,
-    };
+    return cmp.floatOp(op.toCmp(), T, a, b);
 }
 
 /// String comparison via lexicographic byte order, with length-checked vector equality for `=` / `!=`
 /// and 8-byte word-wise prefix skipping for range comparisons.
 pub inline fn applyOpStrComptime(comptime op: Operator, a: []const u8, b: []const u8) bool {
-    return switch (op) {
-        .Eq => keyEql(a, b),
-        .NotEq => !keyEql(a, b),
-        .Lt => keyOrder(a, b) == .lt,
-        .LtEq => keyOrder(a, b) != .gt,
-        .Gt => keyOrder(a, b) == .gt,
-        .GtEq => keyOrder(a, b) != .lt,
-    };
+    return cmp.evalOp(comptime op.toCmp(), []const u8, a, b);
 }
 
 /// String comparison via lexicographic byte order.

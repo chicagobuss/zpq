@@ -26,6 +26,7 @@ const rules = [_]Rule{
             "core/types.zig",
             "core/resolver.zig",
             "core/rules.zig",
+            "core/cmp.zig",
             "core/expr/ast.zig",
             "core/expr/eval.zig",
             "core/expr/join_order.zig",
@@ -47,7 +48,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, shapes, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/dec_sum.zig", "core/scratch.zig" },
+        &.{ contract, shapes, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/scratch.zig" },
     },
     .{
         &.{"spine/output/"},

@@ -3,6 +3,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
+const cmp = @import("../../core/cmp.zig");
 const Allocator = std.mem.Allocator;
 const rows = @This();
 
@@ -36,11 +37,11 @@ pub const Value = union(C.Lane) {
     pub fn order(a: Value, b: Value) std.math.Order {
         std.debug.assert(@as(C.Lane, a) == @as(C.Lane, b));
         return switch (a) {
-            .boolean => |av| std.math.order(@intFromBool(av), @intFromBool(b.boolean)),
-            .int => |av| std.math.order(av, b.int),
-            .wide => |av| std.math.order(av, b.wide),
-            .double => |av| orderDouble(av, b.double),
-            .bytes => |av| bytes.keyOrder(av, b.bytes),
+            .boolean => |av| cmp.orderScalar(bool, av, b.boolean),
+            .int => |av| cmp.orderScalar(i64, av, b.int),
+            .wide => |av| cmp.orderScalar(i128, av, b.wide),
+            .double => |av| cmp.orderScalar(f64, av, b.double),
+            .bytes => |av| cmp.orderScalar(C.Text, av, b.bytes),
         };
     }
 };
@@ -364,15 +365,7 @@ pub fn Values(comptime T: type) type {
 
 /// Total SQL/DuckDB ordering for doubles: `-0.0 == +0.0`, `NaN == NaN`, `NaN > +inf`.
 fn orderDouble(a: f64, b: f64) std.math.Order {
-    const an = std.math.isNan(a);
-    const bn = std.math.isNan(b);
-    if (an or bn) {
-        if (an and bn) return .eq;
-        return if (an) .gt else .lt;
-    }
-    if (a < b) return .lt;
-    if (a > b) return .gt;
-    return .eq;
+    return cmp.orderScalar(f64, a, b);
 }
 
 /// Composite key equality across columns or `RowSet`s under the given NULL rule

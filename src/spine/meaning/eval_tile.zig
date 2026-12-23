@@ -17,6 +17,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
+const core_cmp = @import("../../core/cmp.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const in_set = @import("../../core/filter/in_set.zig");
 const eval_arith = @import("eval_arith.zig");
@@ -69,35 +70,10 @@ fn cmpMode(comptime lane: c.Lane) ExecMode {
     };
 }
 
-fn BoolOf(comptime V: type) type {
-    return if (@typeInfo(V) == .vector) @Vector(@typeInfo(V).vector.len, bool) else bool;
-}
-
-/// Single definition of all six comparison operators across both scalar `T` and `@Vector(N, T)`.
-/// Lane rules (boolean ordering, float total order with NaN > +inf and -0 == +0, byte slices) live once per lane.
-pub inline fn cmpOp(comptime op: filter_ast.Operator, comptime T: type, a: anytype, b: anytype) BoolOf(@TypeOf(a)) {
-    if (comptime T == bool) {
-        const ai = @intFromBool(a);
-        const bi = @intFromBool(b);
-        return switch (op) {
-            .Eq => ai == bi,
-            .NotEq => ai != bi,
-            .Lt => ai < bi,
-            .LtEq => ai <= bi,
-            .Gt => ai > bi,
-            .GtEq => ai >= bi,
-        };
-    }
-    if (comptime T == f64) return filter_ast.floatOp(op, @TypeOf(a), a, b);
-    if (comptime T == c.Text) return filter_ast.applyOpStrComptime(op, a, b);
-    return switch (op) {
-        .Eq => a == b,
-        .NotEq => a != b,
-        .Lt => a < b,
-        .LtEq => a <= b,
-        .Gt => a > b,
-        .GtEq => a >= b,
-    };
+/// Single definition of all six comparison operators across both scalar `T` and `@Vector(N, T)`,
+/// delegated to the shared `core/cmp.zig` kernel used by both filters and steps.
+pub inline fn cmpOp(comptime op: filter_ast.Operator, comptime T: type, a: anytype, b: anytype) core_cmp.BoolOf(@TypeOf(a)) {
+    return core_cmp.evalOp(comptime op.toCmp(), T, a, b);
 }
 
 fn plainSlice(comptime lane: c.Lane, p: c.Plain) []const laneType(lane) {
@@ -192,65 +168,8 @@ fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule 
         fn evalPlain(col: c.Column, rhs_s: Scalar, mask: []u64, len: usize) void {
             const vals = colSlice(lane, col.data);
             const rhs = scalarValue(lane, rhs_s);
-            switch (comptime mode) {
-                .vector => |N| {
-                    shapes.mark(.eval_tile_vec);
-                    comptime std.debug.assert(N == 64);
-                    const V = @Vector(N, T);
-                    const nv: V = @splat(rhs);
-                    const full_words = len / 64;
-                    for (0..full_words) |w| {
-                        var word = mask[w];
-                        if (col.valid.len > 0) word &= col.valid[w];
-                        if (word == 0) {
-                            mask[w] = 0;
-                            continue;
-                        }
-                        const v: V = vals[w * 64 ..][0..64].*;
-                        mask[w] = word & @as(u64, @bitCast(cmpOp(op, T, v, nv)));
-                    }
-                    if (full_words * 64 < len) {
-                        const base = full_words * 64;
-                        var word = mask[full_words];
-                        if (col.valid.len > 0) word &= col.valid[full_words];
-                        var out: u64 = 0;
-                        var bits = word;
-                        while (bits != 0) : (bits &= bits - 1) {
-                            const i: u6 = @intCast(@ctz(bits));
-                            out |= @as(u64, @intFromBool(cmpOp(op, T, vals[base + i], rhs))) << i;
-                        }
-                        mask[full_words] = out;
-                    }
-                },
-                .scalar_only => {
-                    const words = wordCount(len);
-                    for (0..words) |w| {
-                        var word = mask[w];
-                        if (col.valid.len > 0) word &= col.valid[w];
-                        if (word == 0) {
-                            mask[w] = 0;
-                            continue;
-                        }
-                        const base = w * 64;
-                        const rem = @min(64, len - base);
-                        if (word == fullMask(rem)) {
-                            var out: u64 = 0;
-                            for (vals[base..][0..rem], 0..) |v, i| {
-                                out |= @as(u64, @intFromBool(cmpOp(op, T, v, rhs))) << @intCast(i);
-                            }
-                            mask[w] = out;
-                        } else {
-                            var bits = word;
-                            var out: u64 = 0;
-                            while (bits != 0) : (bits &= bits - 1) {
-                                const i: u6 = @intCast(@ctz(bits));
-                                out |= @as(u64, @intFromBool(cmpOp(op, T, vals[base + i], rhs))) << i;
-                            }
-                            mask[w] = out;
-                        }
-                    }
-                },
-            }
+            if (comptime mode == .vector) shapes.mark(.eval_tile_vec);
+            core_cmp.evalPlainMask(comptime op.toCmp(), T, vals, rhs, col.valid, mask, len);
         }
 
         fn evalScalar(lhs_s: Scalar, rhs_s: Scalar) bool {

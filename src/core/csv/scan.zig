@@ -379,6 +379,9 @@ pub const Text = struct {
     quoted: bool,
 };
 
+/// A field of so many bytes gets as much memory as it needs, and none for a longer one that may come.
+pub const long = 1 << 20;
+
 /// Decode one raw field. A quoted field with doubled quotes is copied into `scratch` (grown as needed); every
 /// other field is a slice of `raw`.
 pub fn decodeField(
@@ -395,7 +398,10 @@ pub fn decodeField(
     const body = raw[1 .. raw.len - 1];
     const first = std.mem.indexOfScalar(u8, body, quote) orelse return .{ .bytes = body, .quoted = true };
     scratch.clearRetainingCapacity();
-    try scratch.ensureTotalCapacity(a, body.len);
+    if (body.len < long)
+        try scratch.ensureTotalCapacity(a, body.len)
+    else
+        try scratch.ensureTotalCapacityPrecise(a, body.len);
     scratch.appendSliceAssumeCapacity(body[0..first]);
     var i = first;
     while (i < body.len) : (i += 1) {

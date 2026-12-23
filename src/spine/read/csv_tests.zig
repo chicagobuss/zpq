@@ -43,6 +43,44 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     try t.expectEqualStrings("d\ne", tile.columns[0].data.bytes[3]);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, tile.columns[1].data.int);
 }
+
+test "spine read: a long CSV text with doubled quotes is held once" {
+    const ledger = @import("../../core/ledger.zig");
+    const Scratch = @import("../../core/scratch.zig").Scratch;
+    const long = 2 * scan.long;
+    const fields: C.Schema = &.{.{ .name = "t", .meaning = .text }};
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(0)} };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(t.allocator);
+    try bytes.appendSlice(t.allocator, "t\n\"a\"\"b\"\n\"");
+    try bytes.appendNTimes(t.allocator, '"', 2 * long);
+    try bytes.appendSlice(t.allocator, "\"\n\"c\"\"d\"\n\"\"\"\"\n");
+    // Room for the text as it is in the file, which is twice what it is without the doubled quotes.
+    var budget: ledger.SharedBudget = .{ .limit = 2 * long + (256 << 10) };
+    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+    var scratch: Scratch = .init(charged.allocator(), 0);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const cfg = try csv.framed(a, charged.allocator(), bytes.items, 1, .{});
+    try t.expectEqual(null, cfg.broken);
+    const reading: csv.Reading = try .init(a, bytes.items, fields, cfg, plan);
+    var want: usize = 0;
+    for (cfg.parts.?) |part| {
+        var records = reading.records(part);
+        const tile = (try reading.offer(a, &records, 0, part.rows, C.Lease.most_rows, &.{})).tile;
+        for (tile.columns[0].data.bytes) |text| {
+            switch (want) {
+                0 => try t.expectEqualStrings("a\"b", text),
+                1 => try t.expect(text.len == long and std.mem.allEqual(u8, text, '"')),
+                2 => try t.expectEqualStrings("c\"d", text),
+                else => try t.expectEqualStrings("\"", text),
+            }
+            want += 1;
+        }
+    }
+    try t.expectEqual(4, want);
+}
+
 test "spine read: a CSV column that is only asked which rows have a value may hold anything" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

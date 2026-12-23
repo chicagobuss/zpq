@@ -113,7 +113,13 @@ pub const Records = struct {
             if (column == columns) return error.CsvFieldCount;
             if (field.has_quote) {
                 const text = try r.decoded(field, &scratch, a);
-                if (run == 0) try to.take(rows, column, text, text.bytes.ptr == scratch.items.ptr);
+                if (run == 0) {
+                    const own = text.bytes.ptr == scratch.items.ptr;
+                    // A long one isn't held twice: it stays where it is, and the next one gets other memory.
+                    const stays = own and text.bytes.len >= scan.long;
+                    if (stays) scratch = .empty;
+                    try to.take(rows, column, text, own and !stays);
+                }
             } else if (run == 0) try to.plain(rows, column, field.start, field.end);
             column += 1;
             if (!field.last) continue;

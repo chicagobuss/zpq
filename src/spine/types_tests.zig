@@ -751,10 +751,10 @@ test "spine types: DATE, TIME, and TIMESTAMP order, cuts, expressions, GROUP BY,
         got_join,
     );
 
-    // 4. SUM over DATE is refused (UnsupportedType).
+    // 4. SUM over DATE is refused (TypeMismatch).
     const sql_bad_sum = try std.fmt.allocPrint(a, "SELECT SUM(d) AS s FROM '{s}'", .{path});
     defer a.free(sql_bad_sum);
-    try t.expectError(error.UnsupportedType, runJsonl(a, sql_bad_sum, 1));
+    try t.expectError(error.TypeMismatch, runJsonl(a, sql_bad_sum, 1));
 
     // 5. Parquet output preserves DATE, TIME (unit + UTC), and TIMESTAMP (unit + UTC) — both raw-copy and tile-encoded.
     const sql_raw = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{path});
@@ -1350,9 +1350,13 @@ test "spine types: a column of nothing but NULL beside a file with any other typ
         try t.expect(std.mem.startsWith(u8, got, "{\"h\":null,\"g\":-2}\n{\"h\":null,\"g\":-1}\n{\"h\":"));
         const groups = try std.fmt.allocPrint(a, "SELECT h, count(*) AS n FROM '{s}/*.parquet' WHERE g < 0 GROUP BY h", .{dir});
         defer a.free(groups);
-        const grouped = try runJsonl(a, groups, 2);
-        defer a.free(grouped);
-        try t.expectEqualStrings("{\"h\":null,\"n\":2}\n", grouped);
+        if (meaning == .interval) {
+            try t.expectError(error.UnsupportedQuery, runJsonl(a, groups, 2));
+        } else {
+            const grouped = try runJsonl(a, groups, 2);
+            defer a.free(grouped);
+            try t.expectEqualStrings("{\"h\":null,\"n\":2}\n", grouped);
+        }
     };
 }
 

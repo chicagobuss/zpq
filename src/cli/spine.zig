@@ -462,3 +462,111 @@ test "spine cli: zero-column projection under count(*) reads only filter column 
     defer a.free(out_bytes);
     try std.testing.expectEqualStrings("{\"n\":2}\n", out_bytes);
 }
+
+test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const a_path = try std.fs.path.join(a, &.{ dir_path, "a.csv" });
+    defer a.free(a_path);
+    const b_path = try std.fs.path.join(a, &.{ dir_path, "b.csv" });
+    defer a.free(b_path);
+    const c_path = try std.fs.path.join(a, &.{ dir_path, "c.csv" });
+    defer a.free(c_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "ax,k,av\n10,1,x\n20,2,y\n30,,z\n40,1,x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "bx,k,bv\n100,1,b1\n200,3,b3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.csv", .data = "cx,cy,cv\n10,100,c1\n40,100,c2\n" });
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    const runQuery = struct {
+        fn go(alloc: std.mem.Allocator, io_: std.Io, tmp_: *std.testing.TmpDir, dir_: []const u8, sql_: []const u8, tr: *spine.Transport, dg: *zpq.core.diag.Diag) ![]u8 {
+            const out_p = try std.fs.path.join(alloc, &.{ dir_, "res.jsonl" });
+            defer alloc.free(out_p);
+            try run(alloc, io_, .{ .sql = sql_, .output = out_p, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, tr, dg);
+            return tmp_.dir.readFileAlloc(io_, "res.jsonl", alloc, .limited(1 << 20));
+        }
+    }.go;
+
+    // 1. SELECT DISTINCT without ORDER BY: verify as an unordered set of lines.
+    const sql_dist_set = try std.fmt.allocPrint(a, "SELECT DISTINCT k, av FROM '{s}'", .{a_path});
+    defer a.free(sql_dist_set);
+    const out_dist_set = try runQuery(a, io, &tmp, dir_path, sql_dist_set, &transport, &diag);
+    defer a.free(out_dist_set);
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(a);
+    var it = std.mem.tokenizeScalar(u8, out_dist_set, '\n');
+    while (it.next()) |ln| try lines.append(a, ln);
+    try std.testing.expectEqual(@as(usize, 3), lines.items.len);
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    try std.testing.expectEqualStrings("{\"k\":1,\"av\":\"x\"}", lines.items[0]);
+    try std.testing.expectEqualStrings("{\"k\":2,\"av\":\"y\"}", lines.items[1]);
+    try std.testing.expectEqualStrings("{\"k\":null,\"av\":\"z\"}", lines.items[2]);
+
+    // 2. SELECT DISTINCT with ORDER BY + LIMIT, over expression, and over aggregate result.
+    const sql_dist_expr = try std.fmt.allocPrint(a, "SELECT DISTINCT ax + 1 AS x FROM '{s}' ORDER BY x DESC LIMIT 2", .{a_path});
+    defer a.free(sql_dist_expr);
+    const out_dist_expr = try runQuery(a, io, &tmp, dir_path, sql_dist_expr, &transport, &diag);
+    defer a.free(out_dist_expr);
+    try std.testing.expectEqualStrings("{\"x\":41}\n{\"x\":31}\n", out_dist_expr);
+
+    const sql_dist_agg = try std.fmt.allocPrint(a, "SELECT DISTINCT count(*) AS n FROM '{s}' GROUP BY k ORDER BY n", .{a_path});
+    defer a.free(sql_dist_agg);
+    const out_dist_agg = try runQuery(a, io, &tmp, dir_path, sql_dist_agg, &transport, &diag);
+    defer a.free(out_dist_agg);
+    try std.testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n", out_dist_agg);
+
+    // 3. 2-table and 3-table (out-of-order) comma joins + unconnected refusal.
+    const sql_comma2 = try std.fmt.allocPrint(a, "SELECT a.ax, b.bv FROM '{s}' a, '{s}' b WHERE a.k = b.k ORDER BY a.ax", .{ a_path, b_path });
+    defer a.free(sql_comma2);
+    const out_comma2 = try runQuery(a, io, &tmp, dir_path, sql_comma2, &transport, &diag);
+    defer a.free(out_comma2);
+    try std.testing.expectEqualStrings("{\"ax\":10,\"bv\":\"b1\"}\n{\"ax\":40,\"bv\":\"b1\"}\n", out_comma2);
+
+    const sql_comma3 = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a, '{s}' b, '{s}' c WHERE a.ax = c.cx AND c.cy = b.bx ORDER BY a.ax", .{ a_path, b_path, c_path });
+    defer a.free(sql_comma3);
+    const out_comma3 = try runQuery(a, io, &tmp, dir_path, sql_comma3, &transport, &diag);
+    defer a.free(out_comma3);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\",\"cx\":10,\"cy\":100,\"cv\":\"c1\"}\n" ++
+            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\",\"cx\":40,\"cy\":100,\"cv\":\"c2\"}\n",
+        out_comma3,
+    );
+
+    const sql_cartesian = try std.fmt.allocPrint(a, "SELECT a.ax FROM '{s}' a, '{s}' b WHERE a.ax = 10", .{ a_path, b_path });
+    defer a.free(sql_cartesian);
+    try std.testing.expectError(error.UnsupportedQuery, runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag));
+
+    // 4. INNER and LEFT JOIN ... USING including SELECT * and qualified/unqualified key refs.
+    const sql_using_star = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });
+    defer a.free(sql_using_star);
+    const out_using_star = try runQuery(a, io, &tmp, dir_path, sql_using_star, &transport, &diag);
+    defer a.free(out_using_star);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"bx\":100,\"bv\":\"b1\"}\n" ++
+            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"bx\":100,\"bv\":\"b1\"}\n",
+        out_using_star,
+    );
+
+    const sql_using_left = try std.fmt.allocPrint(a, "SELECT ax, k, a.k AS ak, b.k AS bk FROM '{s}' a LEFT JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });
+    defer a.free(sql_using_left);
+    const out_using_left = try runQuery(a, io, &tmp, dir_path, sql_using_left, &transport, &diag);
+    defer a.free(out_using_left);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"ak\":1,\"bk\":1}\n" ++
+            "{\"ax\":20,\"k\":2,\"ak\":2,\"bk\":null}\n" ++
+            "{\"ax\":30,\"k\":null,\"ak\":null,\"bk\":null}\n" ++
+            "{\"ax\":40,\"k\":1,\"ak\":1,\"bk\":1}\n",
+        out_using_left,
+    );
+}

@@ -642,9 +642,9 @@ test "spine types: UINT8/16/32/64 order, filter cuts, GROUP BY/SUM, JOIN/UNION, 
         defer a.free(dir_path);
         const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
         defer a.free(sql);
-        // Unsettled UINT64 (with stats >= 2^63) beside INT64 marks `v` unsupported: reading it refuses,
+        // Unsettled UINT64 (with stats >= 2^63) beside INT64 marks `v` mismatched: reading it refuses,
         // while a query that does not touch `v` still answers.
-        try t.expectError(error.UnsupportedColumn, runJsonl(a, sql, 1));
+        try t.expectError(error.SchemaMismatch, runJsonl(a, sql, 1));
         const sql_cnt = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}/*.parquet'", .{dir_path});
         defer a.free(sql_cnt);
         const got_cnt = try runJsonl(a, sql_cnt, 2);
@@ -1223,7 +1223,7 @@ test "spine types: unused conflicting column, post-agg intdiv/overflow, and comp
 
         const sql_bad = try std.fmt.allocPrint(a, "SELECT h FROM '{s}/*.parquet'", .{dir_path});
         defer a.free(sql_bad);
-        try t.expectError(error.UnsupportedColumn, runJsonl(a, sql_bad, 1));
+        try t.expectError(error.SchemaMismatch, runJsonl(a, sql_bad, 1));
     }
 
     // 2. Post-aggregate `sum(n) // 2` is integer division (6513, not 6513.5), `sum(w) * 3` overflows i64,

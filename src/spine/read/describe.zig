@@ -54,7 +54,9 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
             kept.csv = described.cfg;
             const types = try arena.alloc(?[]const u8, described.fields.len);
             @memset(types, null);
-            own.* = .{ .fields = described.fields, .unsupported = types };
+            const mismatch = try arena.alloc(bool, described.fields.len);
+            @memset(mismatch, false);
+            own.* = .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
         } else {
             meta.* = try parse(arena, try footerOf(arena, file.bytes));
             kept.meta = meta;
@@ -70,8 +72,12 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const all = columns[0];
     for (columns[1..]) |next| try all.merge(next);
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
-    for (all.unsupported, 0..) |ty, id| if (ty) |name_in_file| {
-        try unsupported.append(arena, .{ .column = .of(id), .type = name_in_file });
+    for (all.unsupported, all.mismatch, 0..) |ty, mm, id| if (ty) |name_in_file| {
+        try unsupported.append(arena, .{
+            .column = .of(id),
+            .type = name_in_file,
+            .reason = if (mm) .mismatch else .unsupported,
+        });
     };
     const snapshot = try arena.create(Snapshot.Snapshot);
     snapshot.* = .{ .files = files };
@@ -105,15 +111,23 @@ const Columns = struct {
     fields: []C.Field,
     /// The file's name for a type we can't handle; null for those we can.
     unsupported: []?[]const u8,
+    /// True when `unsupported[i]` is a multi-file type conflict rather than an unsupported type.
+    mismatch: []bool,
 
     fn merge(all: Columns, next: Columns) !void {
         if (all.fields.len != next.fields.len) return error.SchemaMismatch;
-        for (all.fields, all.unsupported, next.fields, next.unsupported) |*f, *ty, g, other| {
+        for (all.fields, all.unsupported, all.mismatch, next.fields, next.unsupported) |*f, *ty, *mm, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
-            ty.* = ty.* orelse other;
-            // Files whose column types cannot settle into one meaning mark the column unsupported
-            // so queries that do not read it still answer, and reading it refuses cleanly.
-            if (ty.* == null and !f.meaning.eql(g.meaning)) ty.* = "conflicting types";
+            if (ty.* == null and other != null) {
+                ty.* = other;
+                mm.* = false;
+            }
+            // Files whose column types cannot settle into one meaning mark the column mismatched
+            // so queries that do not read it still answer, and reading it refuses with SchemaMismatch.
+            if (ty.* == null and !f.meaning.eql(g.meaning)) {
+                ty.* = "conflicting types";
+                mm.* = true;
+            }
             f.nullable = f.nullable or g.nullable;
         }
     }
@@ -124,7 +138,9 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     const out: Columns = .{
         .fields = try a.alloc(C.Field, labels.names.len),
         .unsupported = try a.alloc(?[]const u8, labels.names.len),
+        .mismatch = try a.alloc(bool, labels.names.len),
     };
+    @memset(out.mismatch, false);
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
         const i = leaf.index;
@@ -303,4 +319,21 @@ test "spine read: a folder may hold CSV and Parquet files, whichever comes first
         // The other columns are missing from the CSV file, which only a look at both can tell.
         try t.expectError(error.SchemaMismatch, describe(null, a, all));
     }
+}
+
+test "spine read: conflicting column types across files are marked as mismatch" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "id,v\n1,10\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "id,v\n2,hello\n" });
+    const glob = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
+    const src = try describe(null, a, glob);
+    try t.expectEqual(@as(usize, 1), src.unsupported.len);
+    try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
+    try t.expectEqual(C.Source.Unsupported.Reason.mismatch, src.unsupported[0].reason);
 }

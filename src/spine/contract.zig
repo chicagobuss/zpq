@@ -438,7 +438,11 @@ pub const Tile = struct {
     /// Offset within this segment, including masked lanes. Fanout assigns
     /// consecutive output ordinals across tiles, resumes and padded rows.
     first: u64 = 0,
-    keep: []const u64 = &.{}, // empty means all kept
+    /// Empty means all lanes are kept. Excluded lanes must contain initialized values of their Zig storage type. Flat
+    /// text slices must remain readable for the tile's lifetime (use ""). Regardless of valid, an excluded lane may
+    /// hold an out-of-range dictionary code or a number outside its SQL type. Check keep before indexing by a code or
+    /// doing anything that could fail on that lane. Excluded lanes must never affect the result or cause an error.
+    keep: []const u64 = &.{},
     /// The matching rows step skips this predicate and clears the proof on use.
     passed_filter: ?ProgramId = null,
 

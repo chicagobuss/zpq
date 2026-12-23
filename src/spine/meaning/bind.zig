@@ -3440,12 +3440,37 @@ pub fn lacksFunction(name: []const u8) bool {
     return (aggregates.get(name) orelse return false) == null;
 }
 
+const clock_names = .{ .time = "TIME", .timestamp = "TIMESTAMP" };
+
+/// What a file's column is, in a sentence about two files. Times have their unit there, as nothing else may tell them apart.
+fn storedAs(meaning: c.Meaning) []const u8 {
+    return switch (meaning) {
+        .int96 => "INT96 TIMESTAMP",
+        inline .time, .timestamp => |clock, tag| switch (clock.unit) {
+            inline else => |unit| if (clock.utc)
+                comptime (@field(clock_names, @tagName(tag)) ++ " (" ++ @tagName(unit) ++ "econds, UTC)")
+            else
+                comptime (@field(clock_names, @tagName(tag)) ++ " (" ++ @tagName(unit) ++ "econds)"),
+        },
+        else => meaning.name(),
+    };
+}
+
+test storedAs {
+    const t = std.testing;
+    try t.expectEqualStrings("TIMESTAMP (microseconds, UTC)", storedAs(.{ .timestamp = .{ .unit = .micros } }));
+    try t.expectEqualStrings("TIMESTAMP (nanoseconds)", storedAs(.{ .timestamp = .{ .unit = .nanos, .utc = false } }));
+    try t.expectEqualStrings("TIME (milliseconds)", storedAs(.{ .time = .{ .unit = .millis, .utc = false } }));
+    try t.expectEqualStrings("INT96 TIMESTAMP", storedAs(.int96));
+    try t.expectEqualStrings("SMALLINT", storedAs(.int16));
+}
+
 /// Two files have no one type for this column.
 fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict: c.Source.Conflict) error{SchemaMismatch} {
     if (paths.len > conflict.other) Diag.disagree(diag, name, paths[0], paths[conflict.other], .{ .column_types = .{
         .first_input = "",
-        .first_type = conflict.type.name(),
-        .other_type = conflict.other_type.name(),
+        .first_type = storedAs(conflict.type),
+        .other_type = storedAs(conflict.other_type),
         .why = if (conflict.type == .time and conflict.other_type == .time)
             .times
         else if (conflict.type == .int and conflict.other_type == .int)

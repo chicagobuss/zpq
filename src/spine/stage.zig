@@ -3,7 +3,8 @@
 //!     Shared.workers: []Worker     one state per worker
 //!     Shared.seal(s) !Outcome      once, after every worker has drained
 //!     Shared.deinit(s) void
-//!     Worker.tile(w, Tile) !Reply  and Worker.frame(w, Frame) !Reply for a step that takes undecoded chunks
+//!     Worker.tile(w, Tile) !Reply  and Worker.frame(w, Frame) !Reply for a step that takes undecoded chunks, or
+//!                                  Worker.summary(w, Summary) !Reply for one that takes counts in place of rows
 //!     Worker.more(w) !Reply        needed only by a step that answers `more`
 //!     Worker.end(w, segment) !Reply, Worker.drain(w) !Reply    when there is something to do then
 
@@ -37,6 +38,7 @@ fn workerOf(comptime Worker: type, worker: *Worker) c.Worker {
             switch (offer) {
                 .tile => |tile| if (@hasDecl(Worker, "tile")) return of(ctx).tile(tile),
                 .frame => |frame| if (@hasDecl(Worker, "frame")) return of(ctx).frame(frame),
+                .summary => |summary| if (@hasDecl(Worker, "summary")) return of(ctx).summary(summary),
             }
             return error.UnexpectedOffer;
         }

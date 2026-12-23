@@ -120,7 +120,7 @@ const Attempt = struct {
 
     /// Run one arm: its workers, and the reader's pumps beside them.
     fn arm(a: *Attempt, spec: c.Arm, keeper: c.Store, phase: *Phase) !void {
-        if (phase.first > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
+        if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
         const stores = try a.arena.alloc(c.Store, spec.steps.len + 1);
         for (spec.steps, stores[0..spec.steps.len]) |id, *store| store.* = try a.start(id);
         stores[spec.steps.len] = keeper;
@@ -153,9 +153,9 @@ const Attempt = struct {
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
         if (failed < phase.enough.load(.monotonic)) {
-            for (workers) |w| if (w.failure) |err| if (phase.first + w.at.?.segment == failed) return err;
+            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.?.segment == failed) return err;
         }
-        phase.first +|= shared.count.load(.monotonic);
+        phase.before +|= shared.count.load(.monotonic);
     }
 
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `more` asks for
@@ -195,13 +195,13 @@ const Attempt = struct {
             .read => |plan| plan,
             else => return stored.open(a.products[id].?, a.lease(0), a.spec.workers),
         };
-        const bounds: c.Feedback = switch (plan.bounds) {
-            .none => .{},
-            .constant => |range| .{ .lower = range.lower, .upper = range.upper },
-            .after_seal => |sealed| try stored.bounds(a.products[sealed].?, .{ .allocator = a.arena, .bytes = a.budget.available() }),
+        const cuts = try a.arena.dupe(c.Cut, plan.cuts);
+        for (cuts) |*cut| if (cut.* == .after_seal) {
+            const product = a.products[cut.after_seal.producer].?;
+            cut.* = try stored.resolve(cut.*, product, .{ .allocator = a.arena, .bytes = 0 });
         };
         const source = a.query.plan.bound.sources[plan.source];
-        return a.host.open(a.host.transport, a.lease(plan.window.bytes), source, plan, a.spec.workers, bounds);
+        return a.host.open(a.host.transport, a.lease(plan.window.bytes), source, plan, a.spec.workers, .{ .cuts = cuts });
     }
 
     fn window(a: *const Attempt, id: c.Id) c.Window {
@@ -211,8 +211,8 @@ const Attempt = struct {
         };
     }
 
-    /// All leases draw on the attempt's one ledger. `bytes` is what the borrower may count on: a read its window, a
-    /// step what is free now.
+    /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have. `bytes` promises
+    /// nothing: it is the window a read was planned with or, for a step, all that is free at this moment.
     fn lease(a: *const Attempt, bytes: usize) c.Lease {
         return .{ .allocator = a.memory, .bytes = if (bytes > 0) bytes else a.budget.available() };
     }
@@ -246,8 +246,8 @@ const Attempt = struct {
 
 /// What a phase's arms share. Segments are numbered through all of them, in the order the plan lists the arms.
 const Phase = struct {
-    /// The number of the current arm's first segment.
-    first: u64 = 0,
+    /// How many segments the arms before the current one had.
+    before: u64 = 0,
     /// The first segment a LIMIT was met in, and the first that failed. Neither needs what comes after it, but all that
     /// comes before it still counts, and a failure counts only if the rows before it were not enough. So the answer or
     /// the error is the same with any number of workers.
@@ -338,7 +338,7 @@ const Arm = struct {
     }
 
     fn needs(arm: *const Arm, segment: usize) bool {
-        const n = arm.phase.first + segment;
+        const n = arm.phase.before + segment;
         return segment < arm.count.load(.monotonic) and
             n <= arm.phase.enough.load(.monotonic) and n <= arm.phase.failed.load(.monotonic);
     }
@@ -354,14 +354,15 @@ const Worker = struct {
     at: ?c.Cursor = null,
     /// The same segment, for the others to see.
     taken: ?usize = null,
-    feedback: c.Feedback = .{},
+    /// Nobody needs the rest of the segment.
+    stop: bool = false,
     failure: ?anyerror = null,
 
     fn run(w: *Worker) void {
         const arm = w.arm;
         w.work() catch |err| {
             w.failure = err;
-            _ = arm.phase.failed.fetchMin(arm.phase.first + w.at.?.segment, .monotonic);
+            _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?.segment, .monotonic);
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
         };
         arm.leave(w);
@@ -372,14 +373,14 @@ const Worker = struct {
     fn work(w: *Worker) !void {
         const arm = w.arm;
         while (try w.enter()) |segment| {
-            const n = arm.phase.first + segment;
+            const n = arm.phase.before + segment;
             while (try w.next()) |offer| {
                 try w.push(0, stamp(offer, n));
                 w.at.?.row = end(offer);
                 if (arm.budget.tight()) arm.pause();
-                w.feedback.stop = w.hasEnough() or !arm.needs(segment);
+                w.stop = w.hasEnough() or !arm.needs(segment);
             }
-            if (w.feedback.stop) return;
+            if (w.stop) return;
             // In a pause, null need not be the segment's end. Going back in finds out.
             if (arm.tight.load(.monotonic)) return;
             for (w.steps, 0..) |step, i| try w.follow(i, try step.endBlock(step.ctx, n));
@@ -392,7 +393,7 @@ const Worker = struct {
     /// worker leaves and comes back when the others are gone. Most often it was their tiles that took the room.
     fn next(w: *Worker) !?c.Offer {
         const arm = w.arm;
-        while (true) return arm.reader.nextTile(w.n, w.feedback) catch |err| {
+        while (true) return arm.reader.nextTile(w.n, .{ .stop = w.stop }) catch |err| {
             if (err != error.OutOfMemory or arm.mode != .parallel) return err;
             arm.pause();
             continue;
@@ -422,14 +423,15 @@ const Worker = struct {
     fn follow(w: *Worker, i: usize, first: c.Reply) anyerror!void {
         var reply = first;
         while (true) {
-            if (reply.tight) w.arm.pause();
             if (reply.enough) |segment| {
                 std.debug.assert(i + 1 == w.steps.len and reply.flow == .next); // the keeper, with nothing left to hand out
                 _ = w.arm.phase.enough.fetchMin(segment, .monotonic);
             }
             if (reply.output) |offer| try w.push(i + 1, offer);
             switch (reply.flow) {
-                .next => |feedback| return narrow(&w.feedback, feedback),
+                // A step that learns on the way what can be left out has to be heard. None does so far, and dropping what
+                // one says would never be noticed.
+                .next => |feedback| return if (feedback.cuts.len > 0) error.UnheardFeedback,
                 .more => if (w.hasEnough()) return,
                 .not_proven => |reason| return setback(reason),
             }
@@ -439,7 +441,7 @@ const Worker = struct {
 
     /// A LIMIT was met in this worker's segment or before it.
     fn hasEnough(w: *const Worker) bool {
-        return w.arm.phase.enough.load(.monotonic) <= w.arm.phase.first + w.at.?.segment;
+        return w.arm.phase.enough.load(.monotonic) <= w.arm.phase.before + w.at.?.segment;
     }
 
     fn earlier(_: void, a: Worker, b: Worker) bool {
@@ -470,21 +472,20 @@ const Share = struct {
     }
 };
 
-/// What the reader may leave out only grows: bounds from one step and then another are both true.
-fn narrow(bounds: *c.Feedback, more: c.Feedback) void {
-    if (more.lower) |lower| bounds.lower = @max(lower, bounds.lower orelse lower);
-    if (more.upper) |upper| bounds.upper = @min(upper, bounds.upper orelse upper);
-}
-
 fn stamp(offer: c.Offer, segment: usize) c.Offer {
     var stamped = offer;
-    if (stamped == .tile) stamped.tile.segment = segment;
+    switch (stamped) {
+        .tile => |*tile| tile.segment = segment,
+        .summary => |*summary| summary.segment = segment,
+        .frame => {}, // knows its place in the file by itself
+    }
     return stamped;
 }
 
 fn end(offer: c.Offer) u64 {
     return switch (offer) {
         .tile => |tile| tile.first + tile.len,
+        .summary => |summary| summary.first + summary.rows,
         .frame => |frame| frame.rows,
     };
 }

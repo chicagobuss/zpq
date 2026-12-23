@@ -109,6 +109,7 @@ pub const ParquetSink = struct {
             .tile => |t| {
                 _ = try self.tiles.append(t);
             },
+            .summary => return error.UnexpectedSummary,
         }
     }
 

@@ -537,13 +537,15 @@ const Binder = struct {
                 }
                 if (sums) {
                     const arg = try b.value(relation, f.node.u.function.args.items[0]);
-                    const ty = b.programs.of(arg).field.ty;
+                    const summed = b.programs.of(arg).field;
+                    const ty = summed.ty;
                     if (ty != .int and ty != .double) return error.UnsupportedType;
                     try calls.append(b.arena, .{ .partition_sum = arg });
-                    try fields.append(b.arena, .{ .name = "", .ty = ty, .nullable = true });
+                    const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
+                    try fields.append(b.arena, .{ .name = called, .ty = ty, .nullable = true });
                 } else if (std.ascii.eqlIgnoreCase(name, "rank")) {
                     try calls.append(b.arena, .rank);
-                    try fields.append(b.arena, .{ .name = "", .ty = .int });
+                    try fields.append(b.arena, .{ .name = "rank", .ty = .int });
                 } else return error.UnsupportedQuery;
                 _ = try b.becomes(f.node, fields.items.len - 1);
                 _ = find.found.orderedRemove(i);

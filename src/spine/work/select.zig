@@ -30,7 +30,9 @@ const Select = struct {
             _ = w.scratch.reset(.retain_capacity);
             const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = s.lease.bytes };
             var out = input;
-            if (s.plan.filter) |filter| {
+            out.passed_filter = null;
+            // The reader may have proven already that all these rows pass.
+            if (s.plan.filter) |filter| if (input.passed_filter != filter) {
                 const passes = try s.evaluator.eval(filter, input, lease);
                 const keep = try lease.allocator.alloc(u64, (input.len + 63) / 64);
                 @memset(keep, 0);
@@ -44,7 +46,7 @@ const Select = struct {
                 };
                 if (!any) return .{};
                 out.keep = keep;
-            }
+            };
             if (s.plan.project.len > 0) {
                 const columns = try lease.allocator.alloc(c.Column, s.plan.project.len);
                 for (columns, s.plan.project) |*column, program| column.* = try s.evaluator.eval(program, out, lease);

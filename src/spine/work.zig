@@ -18,7 +18,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
         .window => @import("work/window.zig").start,
         .copy => @import("work/copy.zig").start,
         .limit => @import("work/limit.zig").start,
-        .read => return error.UnsupportedStep,
+        .read, .encode => return error.UnsupportedStep,
     };
     return begin(step, products, lease, workers, evaluator);
 }

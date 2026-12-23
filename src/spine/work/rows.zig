@@ -126,6 +126,7 @@ pub fn columnType(col: C.Column) C.Type {
             .double => .double,
             .text => .text,
         },
+        .omitted => unreachable, // only the filter that is settled reads it
     };
 }
 
@@ -147,6 +148,7 @@ pub fn value(col: C.Column, row: usize) ?Value {
                 .text => |s| .{ .text = s[code] },
             };
         },
+        .omitted => unreachable,
     };
 }
 

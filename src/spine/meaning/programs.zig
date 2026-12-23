@@ -72,46 +72,104 @@ pub const Programs = struct {
         return p.add(.{ .does = .{ .condition = bound }, .field = .{ .name = try p.nameOf(node, fields), .ty = .boolean }, .reads = reads });
     }
 
-    pub const Range = struct {
-        column: usize,
-        lower: ?i64 = null,
-        upper: ?i64 = null,
-        /// The condition asks nothing else.
-        whole: bool = true,
+    /// What a condition asks of single columns, one cut for each comparison. Column ids are the input's slots.
+    pub const Cuts = struct {
+        list: std.ArrayList(c.Cut) = .empty,
+        /// Every row that passes the condition passes all cuts. If this is set, every other row fails one.
+        exact: bool = true,
     };
 
-    /// The range that a condition leaves one integer column, if it says anything of the kind.
-    pub fn range(p: *const Programs, id: c.Id) ?Range {
-        var found: ?Range = null;
-        var whole = true;
-        limits(p.of(id).does.condition, &found, &whole);
-        if (found) |*r| r.whole = whole;
-        return found;
+    pub fn cuts(p: *const Programs, a: std.mem.Allocator, id: c.Id) !Cuts {
+        var all: Cuts = .{};
+        try collect(a, p.of(id).does.condition, &all);
+        return all;
     }
 
-    fn limits(filter: filter_ast.Filter, found: *?Range, whole: *bool) void {
-        switch (filter) {
-            .and_filter => |all| for (all.children) |one| limits(one, found, whole),
-            .int64 => |leaf| {
-                const r: *Range = if (found.*) |*r| r else first: {
-                    found.* = .{ .column = leaf.col_idx };
-                    break :first &found.*.?;
-                };
-                const v = leaf.value;
-                const ends: [2]?i64 = if (leaf.col_idx != r.column) .{ null, null } else switch (leaf.op) {
-                    .Eq => .{ v, v },
-                    .GtEq => .{ v, null },
-                    .LtEq => .{ null, v },
-                    .Gt => .{ std.math.add(i64, v, 1) catch null, null },
-                    .Lt => .{ null, std.math.sub(i64, v, 1) catch null },
-                    .NotEq => .{ null, null },
-                };
-                if (ends[0]) |lower| r.lower = @max(r.lower orelse lower, lower);
-                if (ends[1]) |upper| r.upper = @min(r.upper orelse upper, upper);
-                if (ends[0] == null and ends[1] == null) whole.* = false;
+    fn collect(a: std.mem.Allocator, filter: filter_ast.Filter, all: *Cuts) !void {
+        const cut: @FieldType(c.Cut, "column") = switch (filter) {
+            .and_filter => |every| {
+                for (every.children) |one| try collect(a, one, all);
+                if (every.null_member) all.exact = false;
+                return;
             },
-            else => whole.* = false,
+            .or_filter => |any| try oneOf(a, any) orelse {
+                all.exact = false;
+                return;
+            },
+            .null_check => |check| .{
+                .id = @intCast(check.col_idx),
+                .set = if (check.is_not) .all else .none,
+                .keep_null = !check.is_not,
+            },
+            inline .int64, .double, .string, .boolean => |leaf| cut: {
+                const set = try compared(a, leaf);
+                if (set == .all) all.exact = false;
+                break :cut .{ .id = @intCast(leaf.col_idx), .set = set, .keep_null = false };
+            },
+            else => {
+                all.exact = false;
+                return;
+            },
+        };
+        try all.list.append(a, .{ .column = cut });
+    }
+
+    /// The values that pass a comparison with a constant. All of them, if there is no better way to say it.
+    fn compared(a: std.mem.Allocator, leaf: anytype) !c.KeySet {
+        const v = leaf.value;
+        const T = @TypeOf(v);
+        if (leaf.op == .Eq) return .{ .keys = @unionInit(c.Plain, kindOf(T), try a.dupe(T, &.{v})) };
+        if (T == bool) return if (leaf.op == .NotEq) .{ .keys = .{ .boolean = try a.dupe(bool, &.{!v}) } } else .all;
+        return if (leaf.op == .NotEq) .all else .{ .range = @unionInit(c.Range, kindOf(T), switch (leaf.op) {
+            .Eq, .NotEq => unreachable,
+            .Gt, .GtEq => .{ .lower = v, .lower_inclusive = leaf.op == .GtEq },
+            .Lt, .LtEq => .{ .upper = v, .upper_inclusive = leaf.op == .LtEq },
+        }) };
+    }
+
+    /// `x IN (...)`, or the same written with OR. Null if the alternatives are anything but values of one column.
+    fn oneOf(a: std.mem.Allocator, any: filter_ast.Composite) !?@FieldType(c.Cut, "column") {
+        if (any.children.len == 0) return null;
+        switch (any.children[0]) {
+            inline .int64, .double, .string => |first, tag| {
+                const T = @TypeOf(first.value);
+                const keys = try a.alloc(T, any.children.len);
+                for (keys, any.children) |*key, child| {
+                    if (child != tag) return null;
+                    const leaf = @field(child, @tagName(tag));
+                    if (leaf.op != .Eq or leaf.col_idx != first.col_idx) return null;
+                    key.* = leaf.value;
+                }
+                std.mem.sortUnstable(T, keys, {}, less(T));
+                var n: usize = 1;
+                for (keys[1..]) |key| if (less(T)({}, keys[n - 1], key)) {
+                    keys[n] = key;
+                    n += 1;
+                };
+                const set: c.KeySet = .{ .keys = @unionInit(c.Plain, kindOf(T), keys[0..n]) };
+                return .{ .id = @intCast(first.col_idx), .set = set, .keep_null = false };
+            },
+            else => return null,
         }
+    }
+
+    fn kindOf(comptime T: type) []const u8 {
+        return switch (T) {
+            i64 => "int",
+            f64 => "double",
+            bool => "boolean",
+            c.Text => "text",
+            else => comptime unreachable,
+        };
+    }
+
+    /// The order a filter compares in: NaN is above every number.
+    fn less(comptime T: type) fn (void, T, T) bool {
+        return struct {
+            fn less(_: void, x: T, y: T) bool {
+                return if (T == c.Text) std.mem.lessThan(u8, x, y) else filter_ast.applyOp(T, x, .Lt, y);
+            }
+        }.less;
     }
 
     fn nameOf(p: *Programs, node: *const tree.Node, fields: c.Schema) ![]const u8 {
@@ -199,6 +257,8 @@ fn batchColumn(a: std.mem.Allocator, column: c.Column, n: usize) !filter_eval.Ba
         .dictionary => |dictionary| switch (dictionary.values) {
             inline else => |values, tag| view(@field(c.Type, @tagName(tag)), try spread(a, values, dictionary.codes, column.valid), levels),
         },
+        // The reader left it out because no one but a filter it has settled reads it.
+        .omitted => error.ColumnNotRead,
         inline else => |values, tag| view(@field(c.Type, @tagName(tag)), values, levels),
     };
 }

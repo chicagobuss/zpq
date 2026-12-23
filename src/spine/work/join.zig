@@ -216,45 +216,6 @@ pub fn startBuild(
 // Probe step
 // ---------------------------------------------------------------------------
 
-/// Drop-safe reader feedback from a sealed `JoinTable`. Never sets `stop`,
-/// which is reserved for the driver (`contract.zig`). LEFT and ANTI never drop
-/// probe rows.
-pub fn feedbackFor(plan: C.ProbePlan, table: C.JoinTable) C.Feedback {
-    const index = JT.JoinIndex.fromTable(table);
-    return switch (plan.kind) {
-        .inner, .semi => blk: {
-            if (index.non_null_key_rows == 0) {
-                if (index.isSingleIntKey()) break :blk .{ .membership = .{ .sorted = &.{} }, .keep_null = false };
-                if (index.isSingleTextKey()) break :blk .{ .text_keys = &.{}, .keep_null = false };
-                break :blk .{ .keep_null = false };
-            }
-            if (index.isSingleIntKey()) break :blk .{
-                .lower = index.min_int,
-                .upper = index.max_int,
-                .membership = table.membership,
-                .keep_null = false,
-            };
-            if (index.isSingleTextKey()) break :blk .{
-                .text_keys = index.unique_text_keys,
-                .keep_null = false,
-            };
-            break :blk .{ .keep_null = false };
-        },
-        .not_in => blk: {
-            if (plan.residual == null and plan.keys.len == 1 and table.build_has_null) {
-                if (index.isSingleIntKey()) break :blk .{ .membership = .{ .sorted = &.{} }, .keep_null = false };
-                if (index.isSingleTextKey()) break :blk .{ .text_keys = &.{}, .keep_null = false };
-                break :blk .{ .keep_null = false };
-            }
-            if (plan.residual == null and plan.keys.len == 1 and !table.build_empty) {
-                break :blk .{ .keep_null = false };
-            }
-            break :blk .{};
-        },
-        .left, .anti => .{},
-    };
-}
-
 /// Read-only probe store. Future RIGHT/FULL joins would track per-probe matched
 /// build rows here rather than mutating the sealed `JoinIndex`.
 const ProbeStore = struct {
@@ -462,7 +423,7 @@ const ProbeStore = struct {
             const store = w.store;
             if (out_len == 0) {
                 std.debug.assert(!has_more);
-                return .{ .flow = .{ .next = feedbackFor(store.plan, store.table) } };
+                return .{};
             }
             _ = w.out_arena.reset(.retain_capacity);
             const a = w.out_arena.allocator();
@@ -482,7 +443,7 @@ const ProbeStore = struct {
                     .segment = t.segment,
                     .first = first,
                 } },
-                .flow = if (has_more) .more else .{ .next = feedbackFor(store.plan, store.table) },
+                .flow = if (has_more) .more else .{ .next = .{} },
             };
         }
 
@@ -782,18 +743,14 @@ const TestEval = struct {
     }
 };
 
-fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *R.RowSet) !C.Feedback {
+fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *R.RowSet) !void {
     var reply = try w.take(w.ctx, .{ .tile = tile });
     if (reply.output) |o| _ = try out.append(o.tile);
     while (reply.flow == .more) {
         reply = try w.resumeWork(w.ctx);
         if (reply.output) |o| _ = try out.append(o.tile);
     }
-    return switch (reply.flow) {
-        .next => |fb| fb,
-        .more => unreachable,
-        .not_proven => error.UnexpectedNotProven,
-    };
+    if (reply.flow == .not_proven) return error.UnexpectedNotProven;
 }
 
 fn sortedPerm(alloc: Allocator, set: *const R.RowSet) ![]usize {
@@ -825,7 +782,7 @@ fn expectRowSetsEqual(alloc: Allocator, a: *const R.RowSet, b: *const R.RowSet) 
     }
 }
 
-test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order parity, and tight budget rollback" {
+test "query 4: key set variants, 1/3/8-thread out-of-order parity, and tight budget rollback" {
     const t = std.testing;
     const eval = TestEval.evaluator();
     const dim_schema: C.Schema = &.{
@@ -839,14 +796,14 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         .op = .{ .build = .{ .keys = &.{0}, .unique = true } },
     };
 
-    const MemCase = struct { keys: []const i64, valid: []const u64, tag: std.meta.Tag(C.Membership) };
+    const MemCase = struct { keys: []const i64, valid: []const u64, tag: ?std.meta.Tag(C.Membership) };
     const cases = [_]MemCase{
         .{ .keys = &.{ 10, 12, 11 }, .valid = &.{}, .tag = .range },
         .{ .keys = &.{ 100, 102, 105, 110 }, .valid = &.{}, .tag = .dense },
         .{ .keys = &.{ -1_000_000, 0, 1_000_000 }, .valid = &.{}, .tag = .sorted },
-        .{ .keys = &.{ 99, 100 }, .valid = &.{0}, .tag = .sorted },
+        .{ .keys = &.{ 99, 100 }, .valid = &.{0}, .tag = null },
     };
-    for (cases, 0..) |mc, ci| {
+    for (cases) |mc| {
         var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
         const vals = [_]i64{ 1, 2, 3, 4 };
         const store = try startBuild(build_step, &.{}, bl.lease(), 1, eval);
@@ -863,25 +820,14 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
             },
         } });
         const jt = (try store.seal(store.ctx)).sealed.lookup;
-        try t.expect(jt.membership != null);
-        try t.expectEqual(mc.tag, std.meta.activeTag(jt.membership.?));
-
-        const fb_inner = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .inner }, jt);
-        const fb_left = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .left }, jt);
-        const fb_anti = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .anti }, jt);
-        try t.expect(!fb_inner.stop);
-        try t.expect(!fb_inner.keep_null);
-        if (ci == 3) {
-            try t.expect(jt.build_has_null);
-            try t.expect(!jt.build_empty);
-            try t.expect(!fb_inner.membership.?.mayContain(std.math.minInt(i64), std.math.maxInt(i64)));
-        } else {
-            try t.expect(fb_inner.membership.?.contains(mc.keys[0]));
-            try t.expect(!fb_inner.membership.?.contains(999999));
-        }
-        try t.expectEqual(@as(?i64, null), fb_left.lower);
-        try t.expect(!fb_left.stop and fb_left.keep_null);
-        try t.expect(!fb_anti.stop and fb_anti.keep_null);
+        const tag = mc.tag orelse {
+            try t.expect(jt.build_has_null and !jt.build_empty);
+            try t.expectEqual(.none, std.meta.activeTag(jt.key_set));
+            continue;
+        };
+        try t.expectEqual(tag, std.meta.activeTag(jt.key_set.membership));
+        try t.expect(jt.key_set.membership.contains(mc.keys[0]));
+        try t.expect(!jt.key_set.membership.contains(999999));
     }
 
     {
@@ -894,13 +840,7 @@ test "query 4: membership variants, initial feedback, 1/3/8-thread out-of-order 
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expect(jt.build_empty);
         try t.expect(!jt.build_has_null);
-        const fb_in = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .inner }, jt);
-        const fb_semi = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .semi }, jt);
-        try t.expect(!fb_in.stop and !fb_in.keep_null);
-        try t.expect(!fb_semi.stop and !fb_semi.keep_null);
-        try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .left }, jt).stop);
-        try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .anti }, jt).stop);
-        try t.expect(!feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt).stop);
+        try t.expectEqual(.none, std.meta.activeTag(jt.key_set));
     }
 
     const out_schema: C.Schema = &.{
@@ -1072,8 +1012,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
-        const fb = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
-        try t.expect(!fb.stop and fb.keep_null);
+        try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
 
         const want_bv = [_]?i64{ 10, 20, 30, 40, 50, null, 300, null };
         try t.expectEqual(want_bv.len, out.len);
@@ -1098,7 +1037,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
+        try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
 
         const want_bv = [_]?i64{ 30, 40, 50, null, null, null };
         try t.expectEqual(want_bv.len, out.len);
@@ -1119,7 +1058,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
+        try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
 
         const want_bv = [_]?i64{ 10, 20, null, 300, null };
         try t.expectEqual(want_bv.len, out.len);
@@ -1142,7 +1081,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_schema);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
+        try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
         try t.expectEqual(@as(usize, 4), out.len);
         for (0..4) |i| {
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
@@ -1213,10 +1152,9 @@ test "query 6: shared UNION ALL build probed concurrently by two independent pro
         store: C.Store,
         tile: C.Tile,
         out: *R.RowSet,
-        fb: C.Feedback = .{},
         ok: bool = false,
         fn run(ctx: *@This()) void {
-            ctx.fb = driveWorkerTile(ctx.store.worker(ctx.store.ctx, 0), ctx.tile, ctx.out) catch return;
+            driveWorkerTile(ctx.store.worker(ctx.store.ctx, 0), ctx.tile, ctx.out) catch return;
             ctx.ok = true;
         }
     };
@@ -1236,8 +1174,9 @@ test "query 6: shared UNION ALL build probed concurrently by two independent pro
     t2.join();
 
     try t.expect(c1.ok and c2.ok);
-    try t.expect(!c1.fb.stop);
-    try t.expectEqual(@as(usize, 3), c1.fb.text_keys.?.len);
+    const names = jt.key_set.keys.text;
+    try t.expectEqual(3, names.len);
+    for (names[1..], names[0 .. names.len - 1]) |name, before| try t.expect(std.mem.lessThan(u8, before, name));
     try t.expectEqual(@as(usize, 6), out1.len);
     try t.expectEqual(@as(usize, 1), out2.len);
 }
@@ -1284,15 +1223,10 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             defer ps.deinit(ps.ctx);
             var out = try R.RowSet.initSchema(t.allocator, s);
             defer out.deinit();
-            _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
+            try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
             try t.expectEqual(tc.want.len, out.len);
             for (tc.want, 0..) |wv, i| try t.expectEqual(wv, out.value(1, i).?.int);
         }
-        const fb_ni = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt);
-        try t.expect(!fb_ni.stop and !fb_ni.keep_null);
-        try t.expect(!fb_ni.membership.?.mayContain(std.math.minInt(i64), std.math.maxInt(i64)));
-        try t.expect(feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in, .residual = 202 }, jt).keep_null);
-
         const ps_res = try startProbe(.{
             .relation = 2,
             .inputs = &.{0},
@@ -1302,7 +1236,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         defer ps_res.deinit(ps_res.ctx);
         var out_res = try R.RowSet.initSchema(t.allocator, s);
         defer out_res.deinit();
-        _ = try driveWorkerTile(ps_res.worker(ps_res.ctx, 0), probe_tile, &out_res);
+        try driveWorkerTile(ps_res.worker(ps_res.ctx, 0), probe_tile, &out_res);
         try t.expectEqual(@as(usize, 3), out_res.len);
     }
 
@@ -1330,7 +1264,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, s);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
+        try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 3,
             .columns = &.{
                 .{ .data = .{ .int = &.{ 1, 1, 1 } } },
@@ -1369,7 +1303,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, out_s);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
+        try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 2,
             .columns = &.{
                 .{ .data = .{ .double = &.{ 0.0, nan } } },
@@ -1403,7 +1337,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
         defer ps.deinit(ps.ctx);
         var out = try R.RowSet.initSchema(t.allocator, s);
         defer out.deinit();
-        _ = try driveWorkerTile(ps.worker(ps.ctx, 0), .{
+        try driveWorkerTile(ps.worker(ps.ctx, 0), .{
             .len = 3,
             .keep = &.{0b101},
             .columns = &.{.{

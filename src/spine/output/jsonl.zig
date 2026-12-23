@@ -34,6 +34,7 @@ pub const Sink = struct {
         const tile = switch (offer) {
             .tile => |t| t,
             .frame => return error.UnexpectedFrame,
+            .summary => return error.UnexpectedSummary,
         };
         if (tile.columns.len != self.schema.len) return error.SchemaMismatch;
         const w = self.writer;
@@ -93,6 +94,7 @@ fn writeCell(w: *std.Io.Writer, col: C.Column, row: usize) !void {
                 .text => |v| try writeJsonTextQuoted(w, v[code]),
             }
         },
+        .omitted => return error.ColumnNotRead,
     }
 }
 

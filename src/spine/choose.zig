@@ -58,7 +58,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
 }
 
 /// The groups with the largest counts are wanted, and no others: `group` is that relation.
-const Top = struct { group: c.Id, wanted: usize, key: Origin };
+const Top = struct { group: c.Id, wanted: usize };
 
 /// A column as it stands in a source, which `relation` reads.
 const Origin = struct { relation: c.Id, column: c.Id };
@@ -95,10 +95,14 @@ const Planner = struct {
         }
         // LIMIT 0 needs no input to know its answer.
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
-        if (p.copies and p.whole(p.bound.root)) {
+        if (p.copies and try p.whole(p.bound.root)) {
             p.steps.items[arms_[0].read].op.read.mode = .raw;
             last = .copy;
         }
+        if (last == .limit and last.limit.limit != null) for (arms_) |one| {
+            const op = &p.steps.items[one.read].op;
+            if (op.* == .read) op.read.window.may_stop_early = true;
+        };
         const answer = try p.phase(arms_, p.bound.root, &.{}, last);
         return .{
             .steps = p.steps.items,
@@ -141,8 +145,11 @@ const Planner = struct {
         switch (relation.does) {
             .rows => |rows| {
                 const from = try p.arms(relation.inputs[0]);
-                if (rows.filter) |filter| if (p.programs.range(filter)) |range|
-                    try p.narrow(from, relation.inputs[0], range.column, .{ .constant = .{ .lower = range.lower, .upper = range.upper } });
+                if (rows.filter) |filter| {
+                    const cuts = try p.programs.cuts(p.arena, filter);
+                    for (cuts.list.items) |cut| try p.narrow(from, relation.inputs[0], cut.column.id, .{ .cut = cut });
+                    if (cuts.exact) try p.settle(from, relation.inputs[0], rows);
+                }
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
                 return from;
             },
@@ -152,7 +159,7 @@ const Planner = struct {
                 const from = try p.arms(relation.inputs[0]);
                 if ((join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                     const key = p.programs.of(join.left_keys[0]);
-                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .after_seal = table });
+                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .keys_of = table });
                 }
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{table}, .{ .probe = join.probe(table) }));
                 return from;
@@ -168,6 +175,8 @@ const Planner = struct {
         return one;
     }
 
+    /// A read of the whole source `id`. While the steps above it are planned, `narrow`, `settle` and `onlyCandidates` add
+    /// what it can leave out.
     fn read(p: *Planner, id: c.Id) !c.Id {
         const source = p.bound.relations[id].does.source;
         return p.step(id, &.{}, .{ .read = .{
@@ -220,17 +229,48 @@ const Planner = struct {
         }
     }
 
-    /// Rows outside `bounds` in column `slot` are of no use to anyone. Tell the read they come from, if it is one that
-    /// can leave them out. The first bounds stay.
-    fn narrow(p: *Planner, from: []const Draft, id: c.Id, slot: usize, bounds: @FieldType(c.ReadPlan, "bounds")) !void {
+    const Less = union(enum) {
+        /// Known now, except that its column is still a slot of the relation.
+        cut: c.Cut,
+        /// The keys that this earlier step will have sealed.
+        keys_of: c.Id,
+    };
+
+    /// Rows whose column `slot` of relation `id` lies outside of `less` are of no use to anyone. Tell the reads they
+    /// come from.
+    fn narrow(p: *Planner, from: []const Draft, id: c.Id, slot: usize, less: Less) !void {
         const place = p.origin(id, slot) orelse return;
         for (from) |one| {
             const target = &p.steps.items[one.read];
-            if (target.op != .read or target.relation != place.relation or target.op.read.bounds != .none) continue;
-            target.op.read.key = place.column;
-            target.op.read.bounds = bounds;
-            if (bounds == .after_seal) target.inputs = try p.arena.dupe(c.Id, &.{bounds.after_seal});
+            if (target.op != .read or target.relation != place.relation) continue;
+            var cut: c.Cut = undefined;
+            switch (less) {
+                .cut => |known| {
+                    cut = known;
+                    cut.column.id = place.column;
+                },
+                .keys_of => |producer| {
+                    cut = .{ .after_seal = .{ .producer = producer, .target = .{ .column = place.column } } };
+                    target.inputs = try std.mem.concat(p.arena, c.Id, &.{ target.inputs, &.{producer} });
+                },
+            }
+            target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
+    }
+
+    /// The filter of `rows` asks no more of source `id` than the read's cuts do. Where the reader sees that a whole row
+    /// group passes, the filter has no work, and columns that only it reads need not be there.
+    fn settle(p: *Planner, from: []const Draft, id: c.Id, rows: c.RowsPlan) !void {
+        if (p.bound.relations[id].does != .source) return;
+        const columns = p.bound.relations[id].does.source.columns;
+        var only: std.ArrayList(c.Id) = .empty;
+        for (p.programs.of(rows.filter.?).reads) |slot| {
+            const wanted = rows.project.len == 0 or for (rows.project) |program| {
+                if (std.mem.indexOfScalar(usize, p.programs.of(program).reads, slot) != null) break true;
+            } else false;
+            if (!wanted) try only.append(p.arena, columns[slot]);
+        }
+        for (from) |one| p.steps.items[one.read].op.read.filter = .{ .program = rows.filter.?, .only = only.items };
     }
 
     // ---- quicker ways ----
@@ -258,11 +298,20 @@ const Planner = struct {
             const key = p.programs.of(group.keys[0]);
             if (key.does != .column or key.field.ty != .text) continue;
             const place = p.origin(p.bound.relations[id].inputs[0], key.does.column) orelse continue;
+            const source = p.bound.sources[p.bound.relations[place.relation].does.source.id];
             // The counts of the first read say nothing about a file that changed before the second.
-            if (!p.bound.sources[p.bound.relations[place.relation].does.source.id].canReplayPinned()) continue;
-            return .{ .group = id, .wanted = sort.limit.? +| sort.offset, .key = place };
+            if (!source.canReplayPinned()) continue;
+            const wanted = sort.limit.? +| sort.offset;
+            // With so few keys, counting all of them once is less work than reading twice.
+            if (factsOf(source, place.column).distinct_upper) |most| if (most <= wanted *| 4) continue;
+            return .{ .group = id, .wanted = wanted };
         }
         return null;
+    }
+
+    fn factsOf(source: c.Source, column: c.Id) c.ColumnFacts {
+        const facts = source.facts orelse return .{};
+        return if (column < facts.columns.len) facts.columns[column] else .{};
     }
 
     /// Read `from` once before, counting by dictionary code only, to find the keys that can be among the largest. Then
@@ -272,25 +321,21 @@ const Planner = struct {
         const first = try p.arms(p.bound.relations[top.group].inputs[0]);
         for (first) |one| p.steps.items[one.read].op.read.mode = .codes;
         const found = try p.phase(first, top.group, &.{}, .{ .group = grouping.plan(.{ .candidates = top.wanted }) });
-        for (from) |one| {
-            const target = &p.steps.items[one.read];
-            target.op.read.mode = .codes;
-            target.op.read.key = top.key.column;
-            target.op.read.bounds = .{ .after_seal = found };
-            target.inputs = try p.arena.dupe(c.Id, &.{found});
-        }
+        for (from) |one| p.steps.items[one.read].op.read.mode = .codes;
+        const group = p.bound.relations[top.group];
+        try p.narrow(from, group.inputs[0], p.programs.of(grouping.keys[0]).does.column, .{ .keys_of = found });
     }
 
-    /// The answer is every column of one source, in order, and its rows are all those in the range the reader knows. So
-    /// a row group that lies in the range can be copied without a look inside.
-    fn whole(p: *const Planner, root: c.Id) bool {
+    /// The answer is every column of one source, in order, and its rows are all those that pass the reader's cuts. So a
+    /// row group that passes as a whole can be copied without a look inside.
+    fn whole(p: *const Planner, root: c.Id) !bool {
         for (p.bound.relations[root].schema, 0..) |_, slot| {
             const place = p.origin(root, slot) orelse return false;
             if (place.column != slot) return false;
         }
         var id = root;
         while (true) : (id = p.bound.relations[id].inputs[0]) switch (p.bound.relations[id].does) {
-            .rows => |rows| if (rows.filter) |filter| if (!(p.programs.range(filter) orelse return false).whole) return false,
+            .rows => |rows| if (rows.filter) |filter| if (!(try p.programs.cuts(p.arena, filter)).exact) return false,
             .source => |source| return p.bound.sources[source.id].schema.len == p.bound.relations[root].schema.len,
             else => return false,
         };

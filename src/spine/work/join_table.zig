@@ -33,8 +33,6 @@ pub const JoinIndex = struct {
     non_null_key_rows: usize,
     has_null_key: bool,
     unique: bool,
-    min_int: ?i64,
-    max_int: ?i64,
     /// Always carries `schema.len` typed columns (even at 0 rows) so LEFT JOIN
     /// can gather NULL-padded rows without a separate empty-build path.
     payload_tile: C.Tile,
@@ -42,8 +40,7 @@ pub const JoinIndex = struct {
     tile_storage: [1]C.Tile,
     buckets: []Bucket,
     order: []u32,
-    membership: ?C.Membership,
-    unique_text_keys: []C.Text,
+    key_set: C.KeySet = .all,
 
     pub fn build(
         alloc: Allocator,
@@ -69,22 +66,21 @@ pub const JoinIndex = struct {
             .non_null_key_rows = 0,
             .has_null_key = false,
             .unique = require_unique,
-            .min_int = null,
-            .max_int = null,
             .payload_tile = .{ .columns = &.{}, .len = 0 },
             .key_tile = .{ .columns = &.{}, .len = 0 },
             .tile_storage = .{.{ .columns = &.{}, .len = 0 }},
             .buckets = &.{},
             .order = &.{},
-            .membership = null,
-            .unique_text_keys = &.{},
         };
         errdefer idx.arena.deinit();
 
         const a = idx.arena.allocator();
         idx.payload_tile = try R.gather(a, .{ .set = payload }, .{ .rows = perm }, .{});
         idx.tile_storage = .{idx.payload_tile};
-        if (row_count == 0) return .{ .ok = idx };
+        if (row_count == 0) {
+            idx.key_set = .none;
+            return .{ .ok = idx };
+        }
 
         const kset = keys orelse return error.KeyCountMismatch;
         idx.key_tile = try R.gather(a, .{ .set = kset }, .{ .rows = perm }, .{});
@@ -168,51 +164,53 @@ pub const JoinIndex = struct {
             }
         }
 
-        // Frozen membership summary for single-column int or text keys.
-        if (idx.isSingleIntKey()) {
-            if (num_groups == 0) {
-                idx.membership = .{ .sorted = &.{} };
-            } else {
-                const sorted = try alloc.alloc(i64, num_groups);
-                defer alloc.free(sorted);
-                var si: usize = 0;
-                for (groups) |g| {
-                    if (!g.used) continue;
-                    sorted[si] = idx.key_tile.columns[0].data.int[g.rep];
-                    si += 1;
-                }
-                std.mem.sort(i64, sorted, {}, std.sort.asc(i64));
-                const lo = sorted[0];
-                const hi = sorted[sorted.len - 1];
-                idx.min_int = lo;
-                idx.max_int = hi;
-                const span: u64 = @bitCast(hi -% lo);
-                if (span < std.math.maxInt(u64) and span + 1 == sorted.len) {
-                    idx.membership = .{ .range = .{ .lo = lo, .hi = hi } };
-                } else if (span < 65536 and (span / 64 + 1) <= sorted.len) {
-                    const n_words: usize = @intCast(span / 64 + 1);
-                    const bits = try a.alloc(u64, n_words);
-                    @memset(bits, 0);
-                    for (sorted) |k| {
-                        const off: usize = @intCast(@as(u64, @bitCast(k -% lo)));
-                        bits[off >> 6] |= @as(u64, 1) << @truncate(off);
-                    }
-                    idx.membership = .{ .dense = .{ .base = lo, .bits = bits } };
-                } else {
-                    idx.membership = .{ .sorted = try a.dupe(i64, sorted) };
-                }
+        // What a reader of the other side can leave rows out by.
+        if (num_groups == 0) {
+            idx.key_set = .none;
+        } else if (idx.isSingleIntKey()) {
+            const sorted = try alloc.alloc(i64, num_groups);
+            defer alloc.free(sorted);
+            var si: usize = 0;
+            for (groups) |g| {
+                if (!g.used) continue;
+                sorted[si] = idx.key_tile.columns[0].data.int[g.rep];
+                si += 1;
             }
-        } else if (idx.isSingleTextKey() and num_groups > 0) {
-            idx.unique_text_keys = try a.alloc(C.Text, num_groups);
+            std.mem.sort(i64, sorted, {}, std.sort.asc(i64));
+            const lo = sorted[0];
+            const hi = sorted[sorted.len - 1];
+            const span: u64 = @bitCast(hi -% lo);
+            if (span < std.math.maxInt(u64) and span + 1 == sorted.len) {
+                idx.key_set = .{ .membership = .{ .range = .{ .lo = lo, .hi = hi } } };
+            } else if (span < 65536 and (span / 64 + 1) <= sorted.len) {
+                const n_words: usize = @intCast(span / 64 + 1);
+                const bits = try a.alloc(u64, n_words);
+                @memset(bits, 0);
+                for (sorted) |k| {
+                    const off: usize = @intCast(@as(u64, @bitCast(k -% lo)));
+                    bits[off >> 6] |= @as(u64, 1) << @truncate(off);
+                }
+                idx.key_set = .{ .membership = .{ .dense = .{ .base = lo, .bits = bits } } };
+            } else {
+                idx.key_set = .{ .membership = .{ .sorted = try a.dupe(i64, sorted) } };
+            }
+        } else if (idx.isSingleTextKey()) {
+            const sorted = try a.alloc(C.Text, num_groups);
             var ti: usize = 0;
             for (groups) |g| {
                 if (!g.used) continue;
-                idx.unique_text_keys[ti] = idx.key_tile.columns[0].data.text[g.rep];
+                sorted[ti] = idx.key_tile.columns[0].data.text[g.rep];
                 ti += 1;
             }
+            std.mem.sortUnstable(C.Text, sorted, {}, textBefore);
+            idx.key_set = .{ .keys = .{ .text = sorted } };
         }
 
         return .{ .ok = idx };
+    }
+
+    fn textBefore(_: void, x: C.Text, y: C.Text) bool {
+        return std.mem.lessThan(u8, x, y);
     }
 
     pub fn isSingleIntKey(self: *const JoinIndex) bool {
@@ -258,7 +256,7 @@ pub const JoinIndex = struct {
             .index = self,
             .build_empty = self.row_count == 0,
             .build_has_null = self.has_null_key,
-            .membership = self.membership,
+            .key_set = self.key_set,
         };
     }
 

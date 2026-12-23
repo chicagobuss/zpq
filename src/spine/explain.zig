@@ -64,16 +64,9 @@ pub const Explain = struct {
                 for (read.columns, 0..) |column, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "", source.schema[column].name });
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
-                if (read.key) |key| switch (read.bounds) {
-                    .none => {},
-                    .constant => |range| {
-                        try e.out.print(", {s} from ", .{source.schema[key].name});
-                        if (range.lower) |lower| try e.out.print("{d}", .{lower}) else try e.out.writeAll("the lowest");
-                        try e.out.writeAll(" to ");
-                        if (range.upper) |upper| try e.out.print("{d}", .{upper}) else try e.out.writeAll("the highest");
-                    },
-                    .after_seal => |sealed| try e.out.print(", {s} only as found in [{d}]", .{ source.schema[key].name, sealed }),
-                };
+                for (read.cuts) |cut| try e.leftOut(source, cut);
+                if (read.filter != null) try e.out.writeAll("; the filter asks no more than this");
+                if (read.window.may_stop_early) try e.out.writeAll("; may stop early");
             },
             else => if (from) try e.out.writeAll("what it holds") else switch (one.op) {
                 .read => unreachable,
@@ -81,7 +74,7 @@ pub const Explain = struct {
                 .group => |g| {
                     try e.group(g.keys, g.calls);
                     switch (g.loop) {
-                        .candidates => |wanted| try e.out.print(", only which can be among the {d} largest", .{wanted}),
+                        .candidates => |wanted| try e.out.print(", only candidates for the {d} largest", .{wanted}),
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
                 },
@@ -98,10 +91,51 @@ pub const Explain = struct {
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),
                 .limit => |cut| try e.sort(.{ .limit = cut.limit, .offset = cut.offset }),
+                .encode => try e.out.writeAll("encode"),
                 .copy => try e.out.writeAll("copy"),
             },
         }
         try e.out.writeAll("\n");
+    }
+
+    /// Something the reader can leave rows out by.
+    fn leftOut(e: Explain, source: c.Source, one: c.Cut) !void {
+        switch (one) {
+            .positions => |list_| try e.out.print(", only {d} rows", .{list_.len}),
+            .after_seal => |after| switch (after.target) {
+                .column => |id| try e.out.print(", {s} only as found in [{d}]", .{ source.schema[id].name, after.producer }),
+                .positions => try e.out.print(", only the rows found in [{d}]", .{after.producer}),
+            },
+            .column => |column| {
+                const name = source.schema[column.id].name;
+                switch (column.set) {
+                    .all => try e.out.print(", {s} is {s}null", .{ name, if (column.keep_null) "anything or " else "not " }),
+                    .none => try e.out.print(", {s} is null", .{name}),
+                    .membership => try e.out.print(", {s} one of a set", .{name}),
+                    .keys => |keys_| switch (keys_) {
+                        inline else => |all| if (all.len == 1)
+                            try e.compared(name, "=", all[0])
+                        else
+                            try e.out.print(", {s} one of {d} values", .{ name, all.len }),
+                    },
+                    .range => |range| switch (range) {
+                        inline else => |span| {
+                            if (span.lower) |v| try e.compared(name, if (span.lower_inclusive) ">=" else ">", v);
+                            if (span.upper) |v| try e.compared(name, if (span.upper_inclusive) "<=" else "<", v);
+                        },
+                    },
+                }
+            },
+        }
+    }
+
+    fn compared(e: Explain, name: []const u8, sign: []const u8, v: anytype) !void {
+        try e.out.print(", {s} {s} ", .{ name, sign });
+        try switch (@TypeOf(v)) {
+            c.Text => e.out.print("'{s}'", .{v}),
+            bool => e.out.print("{}", .{v}),
+            else => e.out.print("{d}", .{v}),
+        };
     }
 
     fn rows(e: Explain, p: c.RowsPlan) !void {

@@ -1,4 +1,4 @@
-//! What an earlier phase sealed, read again: as the segments of a later arm, or as the bounds of its reader.
+//! What an earlier phase sealed, read again: as the segments of a later arm, or as what its reader may leave out.
 
 const std = @import("std");
 const c = @import("contract.zig");
@@ -6,23 +6,34 @@ const c = @import("contract.zig");
 /// Groups are gathered this many at a time. Each gathering is a segment, so workers can share them.
 const groups_per_segment = 2048;
 
-/// The bounds a sealed result sets for a read of the rows that can still matter: a join's keys, or the text keys of the
-/// groups that are candidates. Lives as long as `lease`.
-pub fn bounds(product: c.Product, lease: c.Lease) !c.Feedback {
-    const tile = switch (product) {
-        .lookup => |table| return .{ .membership = table.membership },
-        .rows => return .{},
-        .groups => |groups| try gather(groups, 0, groups.len, lease),
+/// A cut that had to wait for `product`, now that it is known: a join's keys, or the keys of the groups that are
+/// candidates. Lives as long as `lease` and `product`.
+pub fn resolve(waiting: c.Cut, product: c.Product, lease: c.Lease) !c.Cut {
+    const id = switch (waiting.after_seal.target) {
+        .column => |id| id,
+        .positions => return error.UnsupportedPlan, // no step keeps track of source positions yet
     };
-    if (tile.len == 0 or tile.columns[0].data != .text) return .{};
-    const keys = tile.columns[0];
-    const present = try lease.allocator.alloc(c.Text, tile.len);
-    var n: usize = 0;
-    for (keys.data.text, 0..) |key, i| if (has(keys.valid, i)) {
-        present[n] = key;
-        n += 1;
-    };
-    return .{ .text_keys = present[0..n], .keep_null = n < tile.len };
+    switch (product) {
+        .lookup => |table| return .{ .column = .{ .id = id, .set = table.key_set, .keep_null = false } },
+        .groups => |groups| {
+            const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
+            if (keys.data != .text) return error.UnsupportedPlan;
+            const present = try lease.allocator.alloc(c.Text, groups.len);
+            var n: usize = 0;
+            for (keys.data.text, 0..) |key, i| if (has(keys.valid, i)) {
+                present[n] = key;
+                n += 1;
+            };
+            std.mem.sortUnstable(c.Text, present[0..n], {}, before);
+            const set: c.KeySet = .{ .keys = .{ .text = present[0..n] } };
+            return .{ .column = .{ .id = id, .set = set, .keep_null = n < groups.len } };
+        },
+        .rows => return error.UnsupportedPlan,
+    }
+}
+
+fn before(_: void, a: c.Text, b: c.Text) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
